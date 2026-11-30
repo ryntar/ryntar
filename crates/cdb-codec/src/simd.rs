@@ -120,15 +120,13 @@ pub fn sum_f64(v: &[f64], validity: Option<&Bitmap>) -> (f64, u64) {
                     s += (k.sum)(c);
                     n += 64;
                 } else if w != 0 {
-                    let mut w = w;
-                    while w != 0 {
-                        let i = w.trailing_zeros() as usize;
-                        w &= w - 1;
-                        if let Some(x) = c.get(i) {
-                            s += *x;
-                            n += 1;
-                        }
+                    // выбор без ветвлений: null даёт вклад 0.0 — цикл векторизуется
+                    let mut acc = [0.0f64; 4];
+                    for (i, x) in c.iter().enumerate() {
+                        acc[i & 3] += if (w >> i) & 1 == 1 { *x } else { 0.0 };
                     }
+                    s += (acc[0] + acc[2]) + (acc[1] + acc[3]);
+                    n += w.count_ones() as u64;
                 }
             }
             (s, n)
@@ -148,10 +146,19 @@ pub fn min_max_f64(v: &[f64], validity: Option<&Bitmap>) -> Option<(f64, f64)> {
             (mn, mx) = (k.minmax)(v);
         }
         Some(b) => {
-            for i in b.iter_ones() {
-                if let Some(x) = v.get(i) {
-                    mn = mn.min(*x);
-                    mx = mx.max(*x);
+            for (c, &w) in v.chunks(64).zip(b.words()) {
+                if w == 0 {
+                    continue;
+                }
+                for (i, x) in c.iter().enumerate() {
+                    let ok = (w >> i) & 1 == 1;
+                    let (lo, hi) = if ok {
+                        (*x, *x)
+                    } else {
+                        (f64::INFINITY, f64::NEG_INFINITY)
+                    };
+                    mn = if lo < mn { lo } else { mn };
+                    mx = if hi > mx { hi } else { mx };
                 }
             }
         }

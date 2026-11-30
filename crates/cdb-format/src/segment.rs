@@ -647,6 +647,7 @@ impl SegmentReader {
         let t = Instant::now();
         let b = self.storage.read_at(&self.path, off, len)?;
         METRICS.stage_read_seconds.observe(t.elapsed());
+        cdb_common::stage::add(cdb_common::stage::Stage::Read, t.elapsed().as_nanos() as u64);
         if crc(&b) != want_crc {
             METRICS.checksum_failures_total.inc();
             return Err(Error::corrupt(format!(
@@ -729,6 +730,7 @@ impl SegmentReader {
         let t = Instant::now();
         let blk = Arc::new(EncodedBlock::parse(meta.ty.kind(), self.rows_in_block(b), &stored)?);
         METRICS.stage_decode_seconds.observe(t.elapsed());
+        cdb_common::stage::add(cdb_common::stage::Stage::Decode, t.elapsed().as_nanos() as u64);
         self.cache.insert(key, blk.clone(), blk.heap_bytes());
         Ok(blk)
     }

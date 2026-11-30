@@ -1,1 +1,17 @@
+//! Движок: батчи, выражения, сканирование, top-N, агрегации, таблицы, шардинг, репликация.
+pub mod agg;
+pub mod batch;
+pub mod datagen;
+pub mod expr;
+pub mod hll;
+pub mod naive;
+pub mod query;
+pub mod scan;
+pub mod schema;
+pub mod segbuild;
+pub mod topn;
 
+pub use batch::{Array, Batch};
+pub use expr::Expr;
+pub use scan::{Pred, SegmentView};
+pub use schema::{ColumnDef, TableSchema, Value};

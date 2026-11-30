@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc b89a6a24f63d1c4e4389427a5c5294f92d890a68c1ac733f7617f36f0d760bd5 # shrinks to e = Coalesce(Mul(Add(Lit(0.0), Lit(0.0)), Col(0)), Sub(Null, Null)), rows = [[None, None, None, None]]
