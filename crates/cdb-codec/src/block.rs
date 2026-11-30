@@ -27,6 +27,9 @@ pub struct BlockStats {
     pub has_minmax: bool,
     /// В блоке есть NaN (в min/max они не входят, но при сортировке NaN — наибольшее значение).
     pub has_nan: bool,
+    /// Сумма заданных значений блока: для F64 — биты f64 в `sum[0]`, для I64 — i128 (младшая и старшая половины).
+    /// Позволяет считать sum/avg по целиком выбранным блокам без чтения данных.
+    pub sum: [u64; 2],
     pub min: u64,
     pub max: u64,
 }
@@ -63,7 +66,7 @@ fn presence_header(rows: usize, validity: Option<&Bitmap>, raw: &mut Vec<u8>) ->
 }
 
 macro_rules! encode_block {
-    ($name:ident, $t:ty, $zero:expr, $enc:expr, $stats:expr) => {
+    ($name:ident, $t:ty, $zero:expr, $enc:expr, $stats:expr, $sum:expr) => {
         /// Закодировать блок; `validity = None` — все значения заданы. Результат дописывается в `out`.
         pub fn $name(values: &[$t], validity: Option<&Bitmap>, comp: Compression, out: &mut Vec<u8>) -> BlockStats {
             let rows = values.len();
@@ -73,6 +76,7 @@ macro_rules! encode_block {
                 null_count: (rows - validity.map_or(rows, |b| b.count_ones())) as u32,
                 ..Default::default()
             };
+            stats.sum = $sum(values, validity);
             let vals: std::borrow::Cow<'_, [$t]> = match p {
                 P_ALL => std::borrow::Cow::Borrowed(values),
                 P_NONE => std::borrow::Cow::Owned(vec![]),
@@ -113,6 +117,18 @@ fn stats_i64(vals: &[i64], s: &mut BlockStats) {
         s.max = *mx as u64;
     }
 }
+fn sum_i64(values: &[i64], validity: Option<&Bitmap>) -> [u64; 2] {
+    let s: i128 = values
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| validity.is_none_or(|v| v.get(*i)))
+        .map(|(_, v)| *v as i128)
+        .sum();
+    [s as u64, (s >> 64) as u64]
+}
+fn sum_f64(values: &[f64], validity: Option<&Bitmap>) -> [u64; 2] {
+    [crate::simd::sum_f64(values, validity).0.to_bits(), 0]
+}
 fn stats_f64(vals: &[f64], s: &mut BlockStats) {
     let (mut mn, mut mx) = (f64::INFINITY, f64::NEG_INFINITY);
     let mut any = false;
@@ -137,14 +153,16 @@ encode_block!(
     i64,
     0i64,
     |v: &[i64], _c, raw: &mut Vec<u8>| int::encode(v, raw),
-    stats_i64
+    stats_i64,
+    sum_i64
 );
 encode_block!(
     encode_block_f64,
     f64,
     0f64,
     |v: &[f64], c, raw: &mut Vec<u8>| double::encode(v, F64Scheme::Auto, c, raw),
-    stats_f64
+    stats_f64,
+    sum_f64
 );
 
 #[derive(Debug)]

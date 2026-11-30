@@ -654,9 +654,33 @@ impl Evaluator<'_> {
                     let (ox, vx) = opnd_or_null(&self.regs[x])?;
                     let (oy, vy) = opnd_or_null(&self.regs[y])?;
                     let mut out = self.pool.pop().unwrap_or_default();
+                    // выбор по словам битовой карты: без обращения к биту на каждый элемент, цикл без ветвлений
                     out.clear();
-                    out.extend((0..n).map(|i| if pick.get(i) { ox.at(i) } else { oy.at(i) }));
-                    let valid = Bitmap::from_fn(n, |i| if pick.get(i) { vx.is(i) } else { vy.is(i) });
+                    out.resize(n, 0.0);
+                    let pw = pick.words();
+                    macro_rules! select {
+                        ($a:expr, $b:expr) => {
+                            for (w, chunk) in out.chunks_mut(64).enumerate() {
+                                let (bits, base) = (pw[w], w * 64);
+                                for (k, o) in chunk.iter_mut().enumerate() {
+                                    let (x, y): (f64, f64) = ($a(base + k), $b(base + k));
+                                    *o = if (bits >> k) & 1 == 1 { x } else { y };
+                                }
+                            }
+                        };
+                    }
+                    match (ox, oy) {
+                        (Opnd::V(a), Opnd::V(b)) => select!(|i: usize| a[i], |i: usize| b[i]),
+                        (Opnd::V(a), Opnd::C(c)) => select!(|i: usize| a[i], |_| c),
+                        (Opnd::C(c), Opnd::V(b)) => select!(|_| c, |i: usize| b[i]),
+                        (Opnd::C(c), Opnd::C(d)) => select!(|_| c, |_| d),
+                    }
+                    let words: Vec<u64> = pw
+                        .iter()
+                        .enumerate()
+                        .map(|(w, p)| (p & vx.word(w)) | (!p & vy.word(w)))
+                        .collect();
+                    let valid = Bitmap::from_words(words, n);
                     Reg::Num {
                         vals: out,
                         valid: (!valid.all()).then_some(valid),
@@ -736,12 +760,13 @@ enum Validity<'a> {
     Map(&'a Bitmap),
 }
 impl Validity<'_> {
+    /// Слово `w` карты заданности (64 строки).
     #[inline]
-    fn is(&self, i: usize) -> bool {
+    fn word(&self, w: usize) -> u64 {
         match self {
-            Validity::All => true,
-            Validity::None => false,
-            Validity::Map(b) => b.get(i),
+            Validity::All => !0,
+            Validity::None => 0,
+            Validity::Map(b) => b.words().get(w).copied().unwrap_or(0),
         }
     }
 }

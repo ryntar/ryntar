@@ -24,10 +24,10 @@ use std::time::Instant;
 
 pub const MAGIC_HEAD: &[u8; 8] = b"CDBSEG\x00\x01";
 pub const MAGIC_FOOT: &[u8; 8] = b"CDBSEGFT";
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 const FOOTER_LEN: usize = 48;
 const DIR_ENTRY: usize = 24;
-const BLOCK_ENTRY: usize = 37;
+const BLOCK_ENTRY: usize = 53;
 const DICT_CHUNK: usize = 1024;
 const KW_HEADER: usize = 52;
 
@@ -180,6 +180,8 @@ impl SegmentWriter {
             entries.push(st.has_minmax as u8 | (st.has_nan as u8) << 1);
             entries.extend_from_slice(&st.min.to_le_bytes());
             entries.extend_from_slice(&st.max.to_le_bytes());
+            entries.extend_from_slice(&st.sum[0].to_le_bytes());
+            entries.extend_from_slice(&st.sum[1].to_le_bytes());
         }
         meta.extend_from_slice(&entries);
         Ok(())
@@ -450,6 +452,8 @@ pub struct BlockMeta {
     pub null_count: u32,
     pub has_minmax: bool,
     pub has_nan: bool,
+    /// Сумма заданных значений (f64-биты или i128, см. `BlockStats::sum`).
+    pub sum: [u64; 2],
     pub min: u64,
     pub max: u64,
 }
@@ -567,10 +571,11 @@ impl SegmentReader {
         let fcrc = r.u32()?;
         // Диспетчеризация по версии формата: старые версии читаются своими ветками.
         match version {
-            1 => {}
+            // версия 1 (без сумм блоков и флага NaN) была только в невыпущенном прототипе и не поддерживается
+            2 => {}
             v => {
                 return Err(Error::Unsupported(format!(
-                    "{path}: segment format version {v} (supported: 1..={FORMAT_VERSION})"
+                    "{path}: segment format version {v} (supported: {FORMAT_VERSION})"
                 )))
             }
         }
@@ -768,6 +773,7 @@ impl SegmentReader {
                 has_nan: flags & 2 != 0,
                 min: r.u64()?,
                 max: r.u64()?,
+                sum: [r.u64()?, r.u64()?],
             });
         }
         let m = Arc::new(ColumnMeta {

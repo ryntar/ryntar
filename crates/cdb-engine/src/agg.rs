@@ -248,6 +248,34 @@ pub fn segment_agg(
         .filter(|x| x.1 > 0)
         .collect();
 
+    // Быстрый путь группировки: одна keyword-колонка с небольшим словарём и агрегаты по double-колонкам.
+    // Состояния лежат плоскими массивами по коду группы (сумма, счётчик, min, max), без хеш-таблиц и без
+    // общей «толстой» структуры состояния — внутренний цикл сводится к `sum[code[i]] += v[i]`.
+    let fast: Option<Vec<(u64, Vec<AggState>)>> = match gcols.as_slice() {
+        [(Some(gm), card)]
+            if *card <= 1 << 16
+                && args.iter().zip(aggs).all(|(a, s)| match a {
+                    Arg::Star => true,
+                    Arg::Num(m) => m.ty == ColType::F64 && s.func != AggFunc::CountDistinct,
+                    _ => false,
+                }) =>
+        {
+            Some(dense_group(
+                view,
+                sel,
+                gm,
+                *card as usize,
+                aggs,
+                &args,
+                &blocks,
+                budget,
+            )?)
+        }
+        _ => None,
+    };
+    let all_blocks = blocks;
+    let blocks: &[(usize, u64)] = if fast.is_some() { &[] } else { &all_blocks };
+
     // быстрый путь count_distinct по keyword без фильтра: достаточно словаря, строки не читаем
     let dict_only: Vec<bool> = aggs
         .iter()
@@ -296,7 +324,7 @@ pub fn segment_agg(
     let na = aggs.len();
     let dense_ok = radix <= 1 << 20;
     let chunk = (blocks.len() / (rayon::current_num_threads() * 2).max(1)).clamp(1, 8);
-    let parts: Vec<Result<Local>> = crate::par::map_chunks(view.par, &blocks, chunk, |part| {
+    let parts: Vec<Result<Local>> = crate::par::map_chunks(view.par, blocks, chunk, |part| {
         view.scope(|| {
             let mut local = Local {
                 dense: if dense_ok {
@@ -418,10 +446,16 @@ pub fn segment_agg(
                         Arg::Num(m) => {
                             let bm = &m.blocks[b];
                             let is_int = m.ty == ColType::I64;
-                            // блок выбран целиком и нужны только count/min/max → хватает метаданных блока
-                            if single && full && matches!(spec.func, AggFunc::Count | AggFunc::Min | AggFunc::Max) {
+                            // блок выбран целиком → count/sum/min/max/avg/stats берутся из метаданных блока,
+                            // сами данные не читаются и не распаковываются
+                            if single && full && !distinct {
                                 let s = state!(0);
                                 s.count += (n as u32 - bm.null_count) as u64;
+                                if is_int {
+                                    s.isum += ((bm.sum[1] as u128) << 64 | bm.sum[0] as u128) as i128;
+                                } else if (bm.null_count as usize) < n {
+                                    s.sum += f64::from_bits(bm.sum[0]);
+                                }
                                 if bm.has_minmax {
                                     if is_int {
                                         s.imin = s.imin.min(bm.min as i64);
@@ -617,11 +651,14 @@ pub fn segment_agg(
         }
     }
     let mut it = total.states.into_iter();
-    let merged: Vec<(u64, Vec<AggState>)> = total
-        .keys
-        .iter()
-        .map(|k| (*k, it.by_ref().take(na).collect()))
-        .collect();
+    let merged: Vec<(u64, Vec<AggState>)> = match fast {
+        Some(m) => m,
+        None => total
+            .keys
+            .iter()
+            .map(|k| (*k, it.by_ref().take(na).collect()))
+            .collect(),
+    };
     // коды групп → строки (каждая строка словаря читается один раз)
     let mut dict_cache: Vec<HashMap<u64, Vec<u8>>> = gcols.iter().map(|_| HashMap::new()).collect();
     let mut groups: HashMap<GroupKey, Vec<AggState>> = HashMap::with_capacity(merged.len());
@@ -645,4 +682,297 @@ pub fn segment_agg(
         groups.insert(key, states);
     }
     Ok(Partial { groups })
+}
+
+/// Плоские аккумуляторы одного агрегата по коду группы.
+struct DenseAcc {
+    cnt: Vec<u64>,
+    sum: Vec<f64>,
+    min: Vec<f64>,
+    max: Vec<f64>,
+}
+
+/// Группировка по одной keyword-колонке с плотными массивами состояний (см. вызов).
+/// Группа `card - 1` — строки с null в колонке группировки.
+#[allow(clippy::too_many_arguments)]
+fn dense_group(
+    view: &SegmentView,
+    sel: &RoaringBitmap,
+    gm: &Arc<ColumnMeta>,
+    card: usize,
+    aggs: &[AggSpec],
+    args: &[Arg],
+    blocks: &[(usize, u64)],
+    budget: &Mutex<Reservation>,
+) -> Result<Vec<(u64, Vec<AggState>)>> {
+    let reader = &view.reader;
+    let na = aggs.len();
+    let br = reader.block_rows() as u32;
+    let need_minmax: Vec<bool> = aggs
+        .iter()
+        .map(|a| matches!(a.func, AggFunc::Min | AggFunc::Max | AggFunc::Stats))
+        .collect();
+    let chunk = (blocks.len() / (rayon::current_num_threads() * 2).max(1)).clamp(1, 16);
+    let nchunks = if view.par {
+        blocks.len().div_ceil(chunk).max(1)
+    } else {
+        1
+    };
+    budget
+        .lock()
+        .map_err(|_| Error::Unavailable("budget lock poisoned".into()))?
+        .grow(nchunks * card * (8 + na * 32))?;
+    type Part = (Vec<u64>, Vec<DenseAcc>);
+    let parts: Vec<Result<Part>> = crate::par::map_chunks(view.par, blocks, chunk, |part| {
+        view.scope(|| {
+            let mut rows_cnt = vec![0u64; card];
+            let mut accs: Vec<DenseAcc> = (0..na)
+                .map(|ai| DenseAcc {
+                    cnt: vec![0; card],
+                    sum: vec![0.0; card],
+                    min: if need_minmax[ai] {
+                        vec![f64::INFINITY; card]
+                    } else {
+                        Vec::new()
+                    },
+                    max: if need_minmax[ai] {
+                        vec![f64::NEG_INFINITY; card]
+                    } else {
+                        Vec::new()
+                    },
+                })
+                .collect();
+            let (mut gid, mut fv, mut rows_buf) = (Vec::<u32>::new(), Vec::<f64>::new(), Vec::<u32>::new());
+            let null_g = (card - 1) as u32;
+            let (mut hist, mut touched) = (Vec::<u64>::new(), Vec::<u32>::new());
+            let mut runs: Vec<(u32, u32, u32)> = Vec::new();
+            for &(b, cnt) in part {
+                let start = b as u32 * br;
+                let n = reader.rows_in_block(b);
+                let full = cnt as usize == n;
+                let gblk = reader.block(gm, b)?;
+                stage::timed(Stage::Decode, || gblk.decode_u32(&mut gid))?;
+                if let Some(v) = gblk.validity() {
+                    for (i, g) in gid.iter_mut().enumerate() {
+                        if !v.get(i) {
+                            *g = null_g;
+                        }
+                    }
+                }
+                // коды берутся из файла: защищаемся от значений вне словаря, чтобы индексация не паниковала
+                if gid.iter().any(|g| *g as usize >= card) {
+                    return Err(Error::corrupt("dictionary code out of range in group column"));
+                }
+                hist.clear();
+                // серии одинаковых кодов (данные часто отсортированы по измерениям): если серий мало,
+                // агрегаты считаются по сериям — сумма серии в регистрах (векторное ядро), одно обновление
+                // состояния группы на серию вместо зависимости «запись → чтение» на каждой строке
+                runs.clear();
+                if full {
+                    let mut st = 0usize;
+                    for i in 1..=n {
+                        if i == n || gid[i] != gid[st] {
+                            runs.push((gid[st], st as u32, i as u32));
+                            st = i;
+                        }
+                        if runs.len() * 8 > n {
+                            runs.clear();
+                            break;
+                        }
+                    }
+                }
+                rows_buf.clear();
+                if !runs.is_empty() {
+                    for &(g, st, en) in &runs {
+                        rows_cnt[g as usize] += (en - st) as u64;
+                    }
+                } else if full {
+                    for g in &gid {
+                        rows_cnt[*g as usize] += 1;
+                    }
+                } else {
+                    rows_buf.extend(sel.range(start..start + n as u32).map(|r| r - start));
+                    for i in &rows_buf {
+                        rows_cnt[gid[*i as usize] as usize] += 1;
+                    }
+                }
+                for (ai, arg) in args.iter().enumerate() {
+                    let Arg::Num(m) = arg else { continue };
+                    if m.blocks[b].null_count as usize == n {
+                        continue;
+                    }
+                    let mut block_hist = false;
+                    let blk = reader.block(m, b)?;
+                    stage::timed(Stage::Decode, || blk.decode_f64(&mut fv))?;
+                    let valid = blk.validity();
+                    let acc = &mut accs[ai];
+                    let mm = need_minmax[ai];
+                    macro_rules! upd {
+                        ($i:expr) => {{
+                            let (g, v) = (gid[$i] as usize, fv[$i]);
+                            acc.cnt[g] += 1;
+                            acc.sum[g] += v;
+                            if mm {
+                                if v < acc.min[g] {
+                                    acc.min[g] = v;
+                                }
+                                if v > acc.max[g] {
+                                    acc.max[g] = v;
+                                }
+                            }
+                        }};
+                    }
+                    if !runs.is_empty() {
+                        for &(g, st, en) in &runs {
+                            let (g, st, en) = (g as usize, st as usize, en as usize);
+                            let vals = &fv[st..en];
+                            let (sum, c, mn, mx) = match &valid {
+                                None => {
+                                    let (mn, mx) = if mm {
+                                        simd::min_max_f64(vals, None).unwrap_or((f64::INFINITY, f64::NEG_INFINITY))
+                                    } else {
+                                        (f64::INFINITY, f64::NEG_INFINITY)
+                                    };
+                                    (simd::sum_f64(vals, None).0, vals.len() as u64, mn, mx)
+                                }
+                                Some(v) => {
+                                    // пропуски: выбор без ветвлений по биту карты, 4 независимых аккумулятора
+                                    let w = v.words();
+                                    let (mut acc4, mut c, mut mn, mut mx) =
+                                        ([0.0f64; 4], 0u64, f64::INFINITY, f64::NEG_INFINITY);
+                                    for (k, x) in vals.iter().enumerate() {
+                                        let i = st + k;
+                                        let on = (w[i >> 6] >> (i & 63)) & 1;
+                                        acc4[k & 3] += if on == 1 { *x } else { 0.0 };
+                                        c += on;
+                                        if mm {
+                                            let (lo, hi) = if on == 1 {
+                                                (*x, *x)
+                                            } else {
+                                                (f64::INFINITY, f64::NEG_INFINITY)
+                                            };
+                                            mn = if lo < mn { lo } else { mn };
+                                            mx = if hi > mx { hi } else { mx };
+                                        }
+                                    }
+                                    ((acc4[0] + acc4[2]) + (acc4[1] + acc4[3]), c, mn, mx)
+                                }
+                            };
+                            acc.cnt[g] += c;
+                            acc.sum[g] += sum;
+                            if mm {
+                                acc.min[g] = acc.min[g].min(mn);
+                                acc.max[g] = acc.max[g].max(mx);
+                            }
+                        }
+                        continue;
+                    }
+                    match (&valid, full) {
+                        (None, true) if !mm => {
+                            // без пропусков счётчик значений равен числу строк группы в блоке — его даёт
+                            // гистограмма блока, а в цикле остаётся одно сложение на строку
+                            for (g, v) in gid.iter().zip(&fv) {
+                                acc.sum[*g as usize] += *v;
+                            }
+                            block_hist = true;
+                        }
+                        (None, true) => {
+                            for (g, v) in gid.iter().zip(&fv) {
+                                let (g, v) = (*g as usize, *v);
+                                acc.sum[g] += v;
+                                acc.min[g] = if v < acc.min[g] { v } else { acc.min[g] };
+                                acc.max[g] = if v > acc.max[g] { v } else { acc.max[g] };
+                            }
+                            block_hist = true;
+                        }
+                        (Some(v), true) if !mm => {
+                            // пропуски: вклад null обнуляется маской, без ветвления на строку
+                            for (w, (gs, vs)) in gid.chunks(64).zip(fv.chunks(64)).enumerate() {
+                                let bits = v.words()[w];
+                                for (k, (g, x)) in gs.iter().zip(vs).enumerate() {
+                                    let on = (bits >> k) & 1;
+                                    acc.cnt[*g as usize] += on;
+                                    acc.sum[*g as usize] += if on == 1 { *x } else { 0.0 };
+                                }
+                            }
+                        }
+                        (Some(v), true) => v.iter_ones().for_each(|i| upd!(i)),
+                        (v, false) => {
+                            for &ri in &rows_buf {
+                                let i = ri as usize;
+                                if v.as_ref().is_none_or(|v| v.get(i)) {
+                                    upd!(i)
+                                }
+                            }
+                        }
+                    }
+                    if block_hist {
+                        if hist.is_empty() {
+                            // гистограмма групп блока считается один раз на блок
+                            hist.resize(card, 0);
+                            for g in &gid {
+                                hist[*g as usize] += 1;
+                            }
+                            touched.clear();
+                            touched.extend((0..card as u32).filter(|g| hist[*g as usize] > 0));
+                        }
+                        for g in &touched {
+                            acc.cnt[*g as usize] += hist[*g as usize];
+                        }
+                    }
+                }
+            }
+            Ok((rows_cnt, accs))
+        })
+    });
+    let mut rows_cnt = vec![0u64; card];
+    let mut total: Vec<DenseAcc> = (0..na)
+        .map(|_| DenseAcc {
+            cnt: vec![0; card],
+            sum: vec![0.0; card],
+            min: vec![f64::INFINITY; card],
+            max: vec![f64::NEG_INFINITY; card],
+        })
+        .collect();
+    for p in parts {
+        let (rc, accs) = p?;
+        for g in 0..card {
+            rows_cnt[g] += rc[g];
+        }
+        for (t, a) in total.iter_mut().zip(&accs) {
+            for g in 0..card {
+                t.cnt[g] += a.cnt[g];
+                t.sum[g] += a.sum[g];
+            }
+            for (g, v) in a.min.iter().enumerate() {
+                t.min[g] = t.min[g].min(*v);
+            }
+            for (g, v) in a.max.iter().enumerate() {
+                t.max[g] = t.max[g].max(*v);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for g in 0..card {
+        if rows_cnt[g] == 0 {
+            continue;
+        }
+        let states = (0..na)
+            .map(|ai| match &args[ai] {
+                Arg::Star => AggState {
+                    count: rows_cnt[g],
+                    ..Default::default()
+                },
+                _ => AggState {
+                    count: total[ai].cnt[g],
+                    sum: total[ai].sum[g],
+                    min: total[ai].min[g],
+                    max: total[ai].max[g],
+                    ..Default::default()
+                },
+            })
+            .collect();
+        out.push((g as u64, states));
+    }
+    Ok(out)
 }

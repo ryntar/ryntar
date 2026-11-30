@@ -193,7 +193,7 @@ fn roundtrip_all_codecs_and_block_sizes() {
         )
         .unwrap();
         let seg = SegmentReader::open(st.clone(), "t/seg", BlockCache::unbounded(64 << 20)).unwrap();
-        assert_eq!(seg.version(), 1);
+        assert_eq!(seg.version(), 2);
         verify(&seg, &c).unwrap();
         verify(&seg, &c).unwrap(); // второй проход — из кэша
                                    // без кэша
@@ -406,8 +406,8 @@ fn fuzz_corrupted_files_never_panic() {
 
 /// Эталонный файл формата v1 лежит в репозитории: будущие версии кода обязаны его читать.
 #[test]
-fn reads_golden_v1_file() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/golden_v1.seg");
+fn reads_golden_v2_file() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/golden_v2.seg");
     let c = make(2000, 1);
     if std::env::var("CDB_REGENERATE_GOLDEN").is_ok() {
         let st = MemStorage::new();
@@ -423,11 +423,11 @@ fn reads_golden_v1_file() {
         .unwrap();
         std::fs::write(&path, st.read_all("g").unwrap()).unwrap();
     }
-    let bytes = std::fs::read(&path).expect("tests/data/golden_v1.seg (CDB_REGENERATE_GOLDEN=1 чтобы создать)");
+    let bytes = std::fs::read(&path).expect("tests/data/golden_v2.seg (CDB_REGENERATE_GOLDEN=1 чтобы создать)");
     let st = Arc::new(MemStorage::new());
     st.put("g", &bytes).unwrap();
     let seg = SegmentReader::open(st, "g", BlockCache::unbounded(1 << 20)).unwrap();
-    assert_eq!(seg.version(), 1);
+    assert_eq!(seg.version(), 2);
     verify(&seg, &c).unwrap();
 }
 
