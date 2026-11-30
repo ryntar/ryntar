@@ -107,6 +107,7 @@ fn run() -> Result<()> {
         "serve" => serve(&cli, &env, cfg),
         "gen" => tools::gen(&cfg, &tools::Flags(cli.rest.clone())),
         "bench" => tools::bench(&cfg, &tools::Flags(cli.rest.clone())),
+        "export" => tools::export(&cfg, &tools::Flags(cli.rest.clone())),
         "e2e" => tools::e2e(&cfg, &tools::Flags(cli.rest.clone())),
         "hwprobe" => hw::probe(&cfg.data_dir),
         "compact" => tools::compact(&cfg, &tools::Flags(cli.rest.clone())),

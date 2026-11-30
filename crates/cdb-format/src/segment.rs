@@ -499,6 +499,7 @@ const K_BLOCK: u8 = 0;
 const K_DICT_CHUNK: u8 = 3;
 const K_BLOOM: u8 = 4;
 const K_POSTINGS: u8 = 5;
+const K_DICT_HASH: u8 = 6;
 
 pub struct SegmentReader {
     storage: Arc<dyn Storage>,
@@ -857,6 +858,23 @@ impl SegmentReader {
         let sv = Arc::new(sv);
         self.cache.insert(key, sv.clone(), 64 + sv.heap_bytes());
         Ok(sv)
+    }
+
+    /// Хеши всех значений словаря по порядку кодов (для HyperLogLog): считаются один раз на сегмент и колонку
+    /// и лежат в кэше. `None` — словарь слишком велик (> 1 млн значений), хешировать нужно по месту.
+    pub fn dict_hashes(&self, meta: &ColumnMeta) -> Result<Option<Arc<Vec<u64>>>> {
+        let n = Self::kw(meta)?.dict_count as usize;
+        if n > 1 << 20 {
+            return Ok(None);
+        }
+        let key = self.key(K_DICT_HASH, meta.id, 0);
+        if let Some(h) = self.cache.get_as::<Vec<u64>>(&key) {
+            return Ok(Some(h));
+        }
+        let all = self.dict_all(meta)?;
+        let h: Arc<Vec<u64>> = Arc::new(all.iter().map(cdb_common::hash::hash_bytes).collect());
+        self.cache.insert(key, h.clone(), 32 + n * 8);
+        Ok(Some(h))
     }
 
     /// Весь словарь колонки по порядку кодов (для слияния сегментов).

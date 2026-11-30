@@ -730,3 +730,59 @@ pub fn e2e(cfg: &Config, f: &Flags) -> Result<()> {
     println!("| пиковый RSS процесса | {:.0} МБ |", peak_rss_mb());
     Ok(())
 }
+
+/// `coredb export`: те же сгенерированные данные (тот же seed) в CSV на stdout — для загрузки в другие движки.
+/// null пишется как `\N`, строки — в кавычках.
+pub fn export(_cfg: &Config, f: &Flags) -> Result<()> {
+    use std::io::Write;
+    let rows = f.num("rows", 1_000_000)?;
+    let doubles = f.num("doubles", 30)? as u32;
+    let spec = GenSpec {
+        seed: 20_251_201,
+        doubles,
+        longs: 2,
+    };
+    let schema = spec.schema()?;
+    let out = std::io::stdout();
+    let mut w = std::io::BufWriter::with_capacity(4 << 20, out.lock());
+    let io = |e| Error::io("write stdout", e);
+    if f.has("header") {
+        let names: Vec<&str> = schema.columns.iter().map(|c| c.name.as_str()).collect();
+        writeln!(w, "{}", names.join(",")).map_err(io)?;
+    }
+    let chunk = 20_000u64.min(rows.max(1));
+    let mut start = 0u64;
+    let mut line = String::with_capacity(1 << 16);
+    while start < rows {
+        let n = chunk.min(rows - start) as usize;
+        let b = spec.batch(start, n);
+        for r in 0..n {
+            line.clear();
+            for (ci, def) in schema.columns.iter().enumerate() {
+                if ci > 0 {
+                    line.push(',');
+                }
+                match b.value(def.id, r) {
+                    Value::Null => line.push_str("\\N"),
+                    Value::F64(v) => {
+                        use std::fmt::Write as _;
+                        let _ = write!(line, "{v}");
+                    }
+                    Value::I64(v) => {
+                        use std::fmt::Write as _;
+                        let _ = write!(line, "{v}");
+                    }
+                    Value::Str(s) => {
+                        line.push('"');
+                        line.push_str(&String::from_utf8_lossy(&s).replace('"', "\"\""));
+                        line.push('"');
+                    }
+                }
+            }
+            line.push('\n');
+            w.write_all(line.as_bytes()).map_err(io)?;
+        }
+        start += n as u64;
+    }
+    w.flush().map_err(io)
+}

@@ -323,6 +323,8 @@ pub fn segment_agg(
             let mut gkeys: Vec<u64> = Vec::new();
             let mut rows_buf: Vec<u32> = Vec::new();
             let mut kw_hash: Vec<HashMap<i64, u64>> = args.iter().map(|_| HashMap::new()).collect();
+            let mut kw_seen: Vec<Option<Bitmap>> = args.iter().map(|_| None).collect();
+            let mut codes32: Vec<u32> = Vec::new();
             for &(b, cnt) in part {
                 let r = block_range(b);
                 let n = r.len();
@@ -487,7 +489,23 @@ pub fn segment_agg(
                         Arg::Kw(m) => {
                             let blk = reader.block(m, b)?;
                             let valid = blk.validity();
-                            if distinct {
+                            if distinct && single {
+                                // без группировки: отмечаем встреченные коды в битовой карте словаря, а строки
+                                // словаря хешируем один раз на код после прохода (а не на каждую строку)
+                                stage::timed(Stage::Decode, || blk.decode_u32(&mut codes32))?;
+                                let card = m.kw.map_or(0, |k| k.dict_count) as usize;
+                                let seen = kw_seen[ai].get_or_insert_with(|| Bitmap::new(card, false));
+                                match (&valid, full) {
+                                    (None, true) => codes32.iter().for_each(|c| seen.set(*c as usize)),
+                                    _ => {
+                                        for_rows!(|i| {
+                                            if valid.as_ref().is_none_or(|v| v.get(i)) {
+                                                seen.set(codes32[i] as usize);
+                                            }
+                                        });
+                                    }
+                                }
+                            } else if distinct {
                                 stage::timed(Stage::Decode, || blk.decode_i64(&mut codes))?;
                                 let cache = &mut kw_hash[ai];
                                 for_rows!(|i| {
@@ -538,6 +556,26 @@ pub fn segment_agg(
                                         state!(i).add_f64(vals[i]);
                                     }
                                 });
+                            }
+                        }
+                    }
+                }
+            }
+            for (ai, seen) in kw_seen.iter().enumerate() {
+                if let (Some(seen), Arg::Kw(m)) = (seen, &args[ai]) {
+                    let g = local.index(0, na) as usize;
+                    match reader.dict_hashes(m)? {
+                        Some(hashes) => {
+                            for code in seen.iter_ones() {
+                                if let Some(h) = hashes.get(code) {
+                                    local.states[g * na + ai].add_hash(*h);
+                                }
+                            }
+                        }
+                        None => {
+                            for code in seen.iter_ones() {
+                                let h = hash_bytes(&reader.dict_get(m, code as u32)?);
+                                local.states[g * na + ai].add_hash(h);
                             }
                         }
                     }
