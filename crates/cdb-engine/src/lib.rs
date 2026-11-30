@@ -1,6 +1,7 @@
 //! Движок: батчи, выражения, сканирование, top-N, агрегации, таблицы, шардинг, репликация.
 pub mod agg;
 pub mod batch;
+pub mod cluster;
 pub mod datagen;
 pub mod expr;
 pub mod hll;
