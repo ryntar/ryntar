@@ -25,6 +25,8 @@ pub enum Kind {
 pub struct BlockStats {
     pub null_count: u32,
     pub has_minmax: bool,
+    /// В блоке есть NaN (в min/max они не входят, но при сортировке NaN — наибольшее значение).
+    pub has_nan: bool,
     pub min: u64,
     pub max: u64,
 }
@@ -119,6 +121,8 @@ fn stats_f64(vals: &[f64], s: &mut BlockStats) {
             any = true;
             mn = mn.min(*v);
             mx = mx.max(*v);
+        } else {
+            s.has_nan = true;
         }
     }
     if any {
@@ -209,7 +213,8 @@ impl EncodedBlock {
         if rows > 1 << 24 {
             return Err(Error::corrupt(format!("block row count {rows} too large")));
         }
-        let raw = compress::unwrap(stored)?.into_owned();
+        // верхняя оценка размера блока: карта присутствия + худший случай кодека (8 байт значение + 12 байт исключение)
+        let raw = compress::unwrap_bounded(stored, rows.saturating_mul(24) + 4096)?.into_owned();
         let mut r = Rd::new(&raw);
         let (presence, nvals) = match r.u8()? {
             P_ALL => (Presence::All, rows),

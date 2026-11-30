@@ -74,7 +74,7 @@ impl Engine {
             self.cfg.io_mode == IoMode::Mmap,
             true,
         )?);
-        Table::open(storage, table, self.cache(), self.ctx.clone())
+        Table::open_read_only(storage, table, self.cache(), self.ctx.clone())
     }
 }
 

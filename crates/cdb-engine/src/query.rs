@@ -133,6 +133,22 @@ fn slow_log(kind: &'static str, started: Instant, profile: &Profile, ctx: &ExecC
     }
 }
 
+/// Граница запроса: паника в любой рабочей задаче превращается в ошибку запроса, процесс и пул потоков живут дальше.
+fn no_panic<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(r) => r,
+        Err(p) => {
+            let msg = p
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| p.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".into());
+            log!(Module::Exec, Level::Error, "panic inside query execution"; panic = &msg);
+            Err(Error::Internal(format!("query execution panicked: {msg}")))
+        }
+    }
+}
+
 fn fail<T>(r: Result<T>) -> Result<T> {
     if let Err(e) = &r {
         METRICS.queries_failed_total.inc();
@@ -145,7 +161,7 @@ fn fail<T>(r: Result<T>) -> Result<T> {
 
 /// Фильтр → сортировка → страница.
 pub fn exec_topn(ctx: &ExecCtx, schema: &TableSchema, segs: &[SegmentView], q: &TopNQuery) -> Result<TopNResult> {
-    fail(exec_topn_inner(ctx, schema, segs, q))
+    fail(no_panic(|| exec_topn_inner(ctx, schema, segs, q)))
 }
 
 fn exec_topn_inner(ctx: &ExecCtx, schema: &TableSchema, segs: &[SegmentView], q: &TopNQuery) -> Result<TopNResult> {
@@ -312,7 +328,7 @@ pub fn fetch_row(ctx: &ExecCtx, view: &SegmentView, row: u32, cols: &[u32]) -> R
 
 /// Агрегации с группировкой.
 pub fn exec_agg(ctx: &ExecCtx, schema: &TableSchema, segs: &[SegmentView], q: &AggQuery) -> Result<AggResult> {
-    fail(exec_agg_inner(ctx, schema, segs, q))
+    fail(no_panic(|| exec_agg_inner(ctx, schema, segs, q)))
 }
 
 fn exec_agg_inner(ctx: &ExecCtx, schema: &TableSchema, segs: &[SegmentView], q: &AggQuery) -> Result<AggResult> {

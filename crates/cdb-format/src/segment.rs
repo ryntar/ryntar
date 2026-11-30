@@ -177,7 +177,7 @@ impl SegmentWriter {
             entries.extend_from_slice(&len.to_le_bytes());
             entries.extend_from_slice(&c.to_le_bytes());
             entries.extend_from_slice(&st.null_count.to_le_bytes());
-            entries.push(st.has_minmax as u8);
+            entries.push(st.has_minmax as u8 | (st.has_nan as u8) << 1);
             entries.extend_from_slice(&st.min.to_le_bytes());
             entries.extend_from_slice(&st.max.to_le_bytes());
         }
@@ -449,6 +449,7 @@ pub struct BlockMeta {
     pub crc: u32,
     pub null_count: u32,
     pub has_minmax: bool,
+    pub has_nan: bool,
     pub min: u64,
     pub max: u64,
 }
@@ -614,6 +615,10 @@ impl SegmentReader {
     pub fn path(&self) -> &str {
         &self.path
     }
+    /// Идентификатор файла в кэше блоков.
+    pub fn file_id(&self) -> u64 {
+        self.file_id
+    }
     pub fn version(&self) -> u32 {
         self.version
     }
@@ -702,6 +707,15 @@ impl SegmentReader {
         } else {
             None
         };
+        if kw
+            .as_ref()
+            .is_some_and(|k: &KwMeta| k.dict_count as u64 > self.num_rows)
+        {
+            return Err(Error::corrupt(format!(
+                "{}: column {id} dictionary is larger than the row count",
+                self.path
+            )));
+        }
         if r.remaining() != nblocks * BLOCK_ENTRY {
             return Err(Error::corrupt(format!(
                 "{}: column {id} metadata size mismatch",
@@ -710,12 +724,14 @@ impl SegmentReader {
         }
         let mut blocks = Vec::with_capacity(nblocks);
         for _ in 0..nblocks {
+            let (off, len, crc, null_count, flags) = (r.u64()?, r.u32()?, r.u32()?, r.u32()?, r.u8()?);
             blocks.push(BlockMeta {
-                off: r.u64()?,
-                len: r.u32()?,
-                crc: r.u32()?,
-                null_count: r.u32()?,
-                has_minmax: r.u8()? != 0,
+                off,
+                len,
+                crc,
+                null_count,
+                has_minmax: flags & 1 != 0,
+                has_nan: flags & 2 != 0,
                 min: r.u64()?,
                 max: r.u64()?,
             });

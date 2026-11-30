@@ -21,6 +21,8 @@ pub enum Error {
     },
     Unavailable(String),
     Unsupported(String),
+    /// Внутренняя ошибка (паника в рабочей задаче перехвачена на границе запроса).
+    Internal(String),
     /// Искусственный сбой (тесты восстановления).
     Injected(String),
 }
@@ -46,6 +48,7 @@ impl fmt::Display for Error {
             ),
             Error::Unavailable(m) => write!(f, "unavailable: {m}"),
             Error::Unsupported(m) => write!(f, "unsupported: {m}"),
+            Error::Internal(m) => write!(f, "internal error: {m}"),
             Error::Injected(m) => write!(f, "injected failure: {m}"),
         }
     }

@@ -176,8 +176,16 @@ pub fn segment_topn(
                     continue;
                 }
                 let bm = &meta.blocks[b];
-                let bound = if !bm.has_minmax {
-                    0
+                // NaN при сортировке — наибольшее значение, а в min/max блока не входит
+                let nan_key = f64_key(f64::NAN);
+                let bound = if bm.has_nan && sort.desc {
+                    nan_key
+                } else if !bm.has_minmax {
+                    if bm.has_nan {
+                        !nan_key
+                    } else {
+                        0
+                    }
                 } else {
                     let (mn, mx) = if is_f64 {
                         (f64_key(f64::from_bits(bm.min)), f64_key(f64::from_bits(bm.max)))
@@ -208,13 +216,14 @@ pub fn segment_topn(
                     let has_nulls = bm.null_count > 0;
                     // отсечение: граница блока строго хуже k-го кандидата (своего или чужого)
                     let thr = tk.threshold().unwrap_or(0).max(shared.load(Ordering::Relaxed));
-                    let prunable = bm.has_minmax && bound < thr;
-                    if (prunable || !bm.has_minmax) && !has_nulls {
+                    let valueless = !bm.has_minmax && !bm.has_nan; // в блоке только null
+                    let prunable = !valueless && bound < thr;
+                    if (prunable || valueless) && !has_nulls {
                         cdb_common::metrics::METRICS.blocks_pruned_total.inc();
                         continue;
                     }
                     let blk = view.reader.block(&meta, b)?;
-                    if prunable || !bm.has_minmax {
+                    if prunable || valueless {
                         // значения блока не нужны, но null-строки могут понадобиться
                         if let Some(v) = blk.validity() {
                             nulls.extend(sel.range(r.clone()).filter(|row| !v.get((row - r.start) as usize)));

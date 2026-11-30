@@ -3,7 +3,7 @@ pub use cdb_common::config::Compression;
 use cdb_common::{Error, Result};
 
 /// Максимальный размер распакованного блока (защита от «бомб» в повреждённых файлах).
-pub const MAX_RAW: usize = 1 << 30;
+pub const MAX_RAW: usize = 256 << 20;
 
 /// Обернуть `raw`: `[codec u8][raw_len u32, если сжато][данные]`. Сжатие применяется, только если даёт ≥ 5%.
 pub fn wrap(codec: Compression, raw: &[u8], out: &mut Vec<u8>) {
@@ -27,6 +27,12 @@ pub fn wrap(codec: Compression, raw: &[u8], out: &mut Vec<u8>) {
 
 /// Развернуть; для несжатых данных возвращает срез без копирования.
 pub fn unwrap(stored: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>> {
+    unwrap_bounded(stored, MAX_RAW)
+}
+
+/// То же с явным пределом распакованного размера: вызывающий знает, сколько данных может быть в блоке,
+/// и повреждённый заголовок не заставит выделить сотни мегабайт.
+pub fn unwrap_bounded(stored: &[u8], max_raw: usize) -> Result<std::borrow::Cow<'_, [u8]>> {
     let (&tag, rest) = stored.split_first().ok_or_else(|| Error::corrupt("empty block"))?;
     if tag == 0 {
         return Ok(std::borrow::Cow::Borrowed(rest));
@@ -35,7 +41,7 @@ pub fn unwrap(stored: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>> {
         return Err(Error::corrupt("compressed block header truncated"));
     }
     let raw_len = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
-    if raw_len > MAX_RAW {
+    if raw_len > max_raw {
         return Err(Error::corrupt(format!("declared raw block size {raw_len} too large")));
     }
     let data = &rest[4..];

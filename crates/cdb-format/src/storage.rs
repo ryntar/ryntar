@@ -32,6 +32,12 @@ pub trait Storage: Send + Sync + 'static {
     /// Все файлы под префиксом-каталогом (рекурсивно), пути относительно корня хранилища.
     fn list(&self, dir: &str) -> Result<Vec<String>>;
 
+    /// Эксклюзивная блокировка (файл-замок): защищает каталог таблицы от второго пишущего процесса.
+    /// Возвращённый объект держит блокировку до уничтожения. По умолчанию — пустая операция.
+    fn lock_exclusive(&self, _path: &str) -> Result<Box<dyn std::any::Any + Send + Sync>> {
+        Ok(Box::new(()))
+    }
+
     /// Записать файл целиком.
     fn put(&self, path: &str, data: &[u8]) -> Result<()> {
         let mut w = self.create(path)?;
@@ -263,6 +269,31 @@ impl Storage for LocalFs {
             Err(e) => Err(Error::io(format!("delete {}", full.display()), e)),
         }
     }
+    fn lock_exclusive(&self, path: &str) -> Result<Box<dyn std::any::Any + Send + Sync>> {
+        use std::os::fd::AsRawFd;
+        let full = self.full(path)?;
+        if let Some(p) = full.parent() {
+            io_ctx!(std::fs::create_dir_all(p), "mkdir {}", p.display())?;
+        }
+        let f = io_ctx!(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&full),
+            "open lock file {}",
+            full.display()
+        )?;
+        // SAFETY: flock вызывается с валидным открытым дескриптором и не работает с памятью процесса.
+        let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            return Err(Error::Unavailable(format!(
+                "{} is locked by another writer (process or table handle)",
+                full.display()
+            )));
+        }
+        Ok(Box::new(f)) // блокировка снимается при закрытии файла
+    }
     fn list(&self, dir: &str) -> Result<Vec<String>> {
         let base = self.full(dir)?;
         let mut out = Vec::new();
@@ -392,6 +423,15 @@ pub struct FaultyStorage {
     budget: Arc<AtomicI64>,
     crashed: Arc<AtomicBool>,
     ops: Mutex<u64>,
+    /// Сколько чтений ещё пройдёт успешно (отрицательное — без ограничения).
+    reads_left: AtomicI64,
+    /// Портить каждое N-е чтение (0 — не портить): переворачивается один бит.
+    corrupt_every: AtomicI64,
+    read_counter: AtomicI64,
+    /// Задержка каждого чтения, микросекунды («медленный диск»).
+    read_delay_us: AtomicI64,
+    /// Вместо «падения» возвращать ошибку «диск полон» и продолжать работать.
+    disk_full: AtomicBool,
 }
 impl FaultyStorage {
     pub fn new(inner: Arc<dyn Storage>, write_budget_bytes: i64) -> Self {
@@ -400,10 +440,33 @@ impl FaultyStorage {
             budget: Arc::new(AtomicI64::new(write_budget_bytes)),
             crashed: Arc::new(AtomicBool::new(false)),
             ops: Mutex::new(0),
+            reads_left: AtomicI64::new(-1),
+            corrupt_every: AtomicI64::new(0),
+            read_counter: AtomicI64::new(0),
+            read_delay_us: AtomicI64::new(0),
+            disk_full: AtomicBool::new(false),
         }
     }
     pub fn crashed(&self) -> bool {
         self.crashed.load(Ordering::SeqCst)
+    }
+    /// После `n` успешных чтений каждое следующее возвращает ошибку ввода-вывода (-1 — снять ограничение).
+    pub fn fail_reads_after(&self, n: i64) {
+        self.reads_left.store(n, Ordering::SeqCst);
+    }
+    /// Портить каждое `n`-е чтение (0 — выключить).
+    pub fn corrupt_every(&self, n: i64) {
+        self.corrupt_every.store(n, Ordering::SeqCst);
+    }
+    pub fn set_read_delay(&self, d: std::time::Duration) {
+        self.read_delay_us.store(d.as_micros() as i64, Ordering::SeqCst);
+    }
+    /// Режим «диск полон»: запись сверх бюджета даёт ошибку ENOSPC, но хранилище остаётся рабочим
+    /// (чтение, удаление и запись после освобождения места продолжают работать).
+    pub fn set_disk_full_mode(&self, on: bool, budget: i64) {
+        self.disk_full.store(on, Ordering::SeqCst);
+        self.budget.store(budget, Ordering::SeqCst);
+        self.crashed.store(false, Ordering::SeqCst);
     }
     /// Остаток «бюджета» записи (для измерения объёма записи операции).
     pub fn remaining(&self) -> i64 {
@@ -456,9 +519,68 @@ impl StorageWrite for FaultyWriter {
         }
     }
 }
+/// Писатель режима «диск полон»: при нехватке места — ошибка ENOSPC, недописанный файл удаляется.
+struct FullWriter {
+    inner: Option<Box<dyn StorageWrite>>,
+    budget: Arc<AtomicI64>,
+    path: String,
+    storage: Arc<dyn Storage>,
+}
+impl StorageWrite for FullWriter {
+    fn write_all(&mut self, buf: &[u8]) -> Result<()> {
+        if self.budget.fetch_sub(buf.len() as i64, Ordering::SeqCst) < buf.len() as i64 {
+            self.budget.fetch_add(buf.len() as i64, Ordering::SeqCst);
+            if let Some(w) = self.inner.take() {
+                let _ = w.finish();
+            }
+            let _ = self.storage.delete(&self.path);
+            return Err(Error::io(
+                format!("write {}", self.path),
+                std::io::Error::other("no space left on device (ENOSPC, injected)"),
+            ));
+        }
+        match self.inner.as_mut() {
+            Some(w) => w.write_all(buf),
+            None => Err(Error::io(
+                format!("write {}", self.path),
+                std::io::Error::other("no space left on device (ENOSPC, injected)"),
+            )),
+        }
+    }
+    fn finish(mut self: Box<Self>) -> Result<u64> {
+        match self.inner.take() {
+            Some(w) => w.finish(),
+            None => Err(Error::io(
+                format!("finish {}", self.path),
+                std::io::Error::other("no space left on device (ENOSPC, injected)"),
+            )),
+        }
+    }
+}
+
 impl Storage for FaultyStorage {
     fn read_at(&self, path: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
-        self.inner.read_at(path, offset, len)
+        let delay = self.read_delay_us.load(Ordering::Relaxed);
+        if delay > 0 {
+            std::thread::sleep(std::time::Duration::from_micros(delay as u64));
+        }
+        let left = self.reads_left.load(Ordering::SeqCst);
+        if left == 0 {
+            return Err(Error::io(
+                format!("read {path}"),
+                std::io::Error::other("injected read error (EIO)"),
+            ));
+        }
+        if left > 0 {
+            self.reads_left.fetch_sub(1, Ordering::SeqCst);
+        }
+        let mut b = self.inner.read_at(path, offset, len)?;
+        let every = self.corrupt_every.load(Ordering::Relaxed);
+        if every > 0 && !b.is_empty() && self.read_counter.fetch_add(1, Ordering::Relaxed) % every == every - 1 {
+            let i = b.len() / 2;
+            b[i] ^= 0x10;
+        }
+        Ok(b)
     }
     fn size(&self, path: &str) -> Result<u64> {
         self.inner.size(path)
@@ -466,7 +588,19 @@ impl Storage for FaultyStorage {
     fn exists(&self, path: &str) -> Result<bool> {
         self.inner.exists(path)
     }
+    fn lock_exclusive(&self, path: &str) -> Result<Box<dyn std::any::Any + Send + Sync>> {
+        self.inner.lock_exclusive(path)
+    }
     fn create(&self, path: &str) -> Result<Box<dyn StorageWrite>> {
+        if self.disk_full.load(Ordering::SeqCst) {
+            let w = self.inner.create(path)?;
+            return Ok(Box::new(FullWriter {
+                inner: Some(w),
+                budget: self.budget.clone(),
+                path: path.to_string(),
+                storage: self.inner.clone(),
+            }));
+        }
         self.check(1)?;
         Ok(Box::new(FaultyWriter {
             inner: Some(self.inner.create(path)?),
@@ -475,11 +609,15 @@ impl Storage for FaultyStorage {
         }))
     }
     fn rename(&self, from: &str, to: &str) -> Result<()> {
-        self.check(1)?;
+        if !self.disk_full.load(Ordering::SeqCst) {
+            self.check(1)?;
+        }
         self.inner.rename(from, to)
     }
     fn delete(&self, path: &str) -> Result<()> {
-        self.check(1)?;
+        if !self.disk_full.load(Ordering::SeqCst) {
+            self.check(1)?;
+        }
         self.inner.delete(path)
     }
     fn list(&self, dir: &str) -> Result<Vec<String>> {

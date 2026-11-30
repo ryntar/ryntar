@@ -38,10 +38,10 @@ fn make(n: usize, seed: u64) -> Cols {
     let h = |i: usize, s: u64| hash_u64(seed ^ (i as u64) ^ (s << 40));
     Cols {
         f: (0..n).map(|i| (h(i, 1) % 100_000) as f64 / 100.0 - 300.0).collect(),
-        fv: Bitmap::from_fn(n, |i| h(i, 2) % 5 != 0),
+        fv: Bitmap::from_fn(n, |i| i == 0 || h(i, 2) % 5 != 0),
         i: (0..n).map(|i| (h(i, 3) % 5000) as i64 - 2500).collect(),
         k: StrVec::from_iter((0..n).map(|i| WORDS[(h(i, 4) % 12) as usize].as_bytes())),
-        kv: Bitmap::from_fn(n, |i| h(i, 5) % 10 != 0),
+        kv: Bitmap::from_fn(n, |i| i == 0 || h(i, 5) % 10 != 0),
         uniq: {
             let mut s = StrVec::new();
             for i in 0..n {
@@ -50,7 +50,7 @@ fn make(n: usize, seed: u64) -> Cols {
             s
         },
         sparse: (0..n).map(|i| i as f64 * 0.5).collect(),
-        sv: Bitmap::from_fn(n, |i| i % 997 == 5),
+        sv: Bitmap::from_fn(n, |i| i % 997 == 5 || i + 1 == n),
     }
 }
 

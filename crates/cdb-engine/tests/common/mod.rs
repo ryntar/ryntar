@@ -64,6 +64,9 @@ pub fn gen_rows(n: usize, seed: u64, key_prefix: &str) -> Vec<Vec<Value>> {
                     2 => Value::F64(1e300),
                     3 => Value::F64(-1e300),
                     4 => Value::F64(5e-324),
+                    5 => Value::F64(f64::NAN),
+                    6 => Value::F64(f64::INFINITY),
+                    7 => Value::F64(f64::NEG_INFINITY),
                     _ => Value::F64((h(i, 8) % 2_000_001) as f64 / 100.0 - 10_000.0),
                 },
                 if null(9, 3) {
@@ -192,6 +195,9 @@ pub fn sorts() -> Vec<SortSpec> {
 }
 
 pub fn close(a: f64, b: f64) -> bool {
+    if (a.is_nan() && b.is_nan()) || (a.is_infinite() && b.is_infinite() && a.signum() == b.signum()) {
+        return true;
+    }
     a == b
         || (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1e-300)
         || (a.abs() > 1e290 && b.abs() > 1e290 && (a / b - 1.0).abs() < 1e-9)

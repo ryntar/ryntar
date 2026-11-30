@@ -3,13 +3,27 @@ use cdb_common::{Error, Result};
 use cdb_format::ColType;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub enum Value {
     Null,
     F64(f64),
     I64(i64),
     Str(Vec<u8>),
 }
+/// Равенство значений побитовое для double: NaN равен NaN, а −0.0 отличается от +0.0.
+/// Так сравниваются результаты запросов (движок возвращает ровно те биты, что были загружены).
+impl PartialEq for Value {
+    fn eq(&self, o: &Value) -> bool {
+        match (self, o) {
+            (Value::Null, Value::Null) => true,
+            (Value::F64(a), Value::F64(b)) => a.to_bits() == b.to_bits(),
+            (Value::I64(a), Value::I64(b)) => a == b,
+            (Value::Str(a), Value::Str(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
 impl Value {
     pub fn str(s: &str) -> Value {
         Value::Str(s.as_bytes().to_vec())

@@ -148,6 +148,29 @@ impl BlockCache {
         METRICS.cache_bytes.add(weight as i64);
     }
 
+    /// Убрать из кэша все записи одного файла (сегмент удалён после слияния).
+    pub fn purge_file(&self, file: u64) {
+        for sh in &self.shards {
+            let Ok(mut s) = sh.lock() else { continue };
+            let mut freed = 0usize;
+            for idx in 0..s.slots.len() {
+                if s.slots[idx].as_ref().is_some_and(|e| e.key.file == file) {
+                    if let Some(e) = s.slots[idx].take() {
+                        s.map.remove(&e.key);
+                        s.free.push(idx);
+                        freed += e.weight;
+                    }
+                }
+            }
+            if freed > 0 {
+                s.bytes -= freed;
+                self.bytes.fetch_sub(freed, Ordering::Relaxed);
+                self.budget.release(Pool::Cache, freed);
+                METRICS.cache_bytes.add(-(freed as i64));
+            }
+        }
+    }
+
     pub fn clear(&self) {
         for sh in &self.shards {
             if let Ok(mut s) = sh.lock() {

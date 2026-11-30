@@ -134,10 +134,12 @@ pub struct Table {
     schema: Arc<TableSchema>,
     opts: TableOptions,
     hosted: Option<Vec<u32>>,
+    read_only: bool,
+    _lock: Option<Box<dyn std::any::Any + Send + Sync>>,
     state: RwLock<Arc<TableState>>,
     commit_lock: Mutex<()>,
     next_seg: AtomicU64,
-    retired: Mutex<Vec<(String, Weak<SegmentReader>)>>,
+    retired: Mutex<Vec<(String, u64, Weak<SegmentReader>)>>,
 }
 
 /// Маршрутизация: номер шарда по ключу документа.
@@ -233,7 +235,18 @@ impl Table {
     }
 
     pub fn open(storage: Arc<dyn Storage>, dir: &str, cache: Arc<BlockCache>, ctx: ExecCtx) -> Result<Arc<Table>> {
-        Self::open_shards(storage, dir, cache, ctx, None)
+        Self::open_impl(storage, dir, cache, ctx, None, false)
+    }
+
+    /// Открыть таблицу только для чтения: без блокировки каталога и без восстановления (ничего не удаляет),
+    /// запись через такой объект запрещена. Так открываются читающие процессы рядом с пишущим.
+    pub fn open_read_only(
+        storage: Arc<dyn Storage>,
+        dir: &str,
+        cache: Arc<BlockCache>,
+        ctx: ExecCtx,
+    ) -> Result<Arc<Table>> {
+        Self::open_impl(storage, dir, cache, ctx, None, true)
     }
 
     /// Открыть таблицу, загрузив только перечисленные шарды (узел кластера с частью шардов).
@@ -245,6 +258,24 @@ impl Table {
         ctx: ExecCtx,
         hosted: Option<Vec<u32>>,
     ) -> Result<Arc<Table>> {
+        Self::open_impl(storage, dir, cache, ctx, hosted, false)
+    }
+
+    fn open_impl(
+        storage: Arc<dyn Storage>,
+        dir: &str,
+        cache: Arc<BlockCache>,
+        ctx: ExecCtx,
+        hosted: Option<Vec<u32>>,
+        read_only: bool,
+    ) -> Result<Arc<Table>> {
+        // пишущий владелец каталога один: второй процесс (или второй объект таблицы) получит понятную ошибку,
+        // а не удалит чужие подготовленные файлы при «восстановлении»
+        let lock = if read_only {
+            None
+        } else {
+            Some(storage.lock_exclusive(&format!("{dir}/LOCK"))?)
+        };
         let version =
             manifest::read_current(&*storage, dir)?.ok_or_else(|| Error::NotFound(format!("table '{dir}'")))?;
         let tm = manifest::read_table_manifest(&*storage, dir, version)?;
@@ -261,6 +292,8 @@ impl Table {
             schema: Arc::new(schema),
             opts,
             hosted,
+            read_only,
+            _lock: lock,
             state: RwLock::new(Arc::new(TableState {
                 manifest: tm.clone(),
                 shards: Vec::new(),
@@ -270,7 +303,9 @@ impl Table {
             retired: Mutex::new(Vec::new()),
         };
         let state = table.load_state(tm, &HashMap::new())?;
-        table.recover(&state)?;
+        if !read_only {
+            table.recover(&state)?;
+        }
         *table
             .state
             .write()
@@ -322,6 +357,7 @@ impl Table {
     fn referenced(&self, st: &TableState) -> HashSet<String> {
         let mut r = HashSet::new();
         r.insert(manifest::current_path(&self.dir));
+        r.insert(format!("{}/LOCK", self.dir));
         r.insert(manifest::table_manifest_path(&self.dir, st.manifest.version));
         for (s, sh) in st.shards.iter().enumerate() {
             if let Some(sh) = sh {
@@ -567,7 +603,7 @@ impl Table {
                 .flat_map(|s| s.segments.iter())
                 .find(|v| v.reader.path() == f)
             {
-                Some(v) => retired.push((f.clone(), Arc::downgrade(&v.reader))),
+                Some(v) => retired.push((f.clone(), v.reader.file_id(), Arc::downgrade(&v.reader))),
                 None => {
                     let _ = self.storage.delete(f);
                 }
@@ -584,9 +620,11 @@ impl Table {
     pub fn gc(&self) -> usize {
         let Ok(mut retired) = self.retired.lock() else { return 0 };
         let before = retired.len();
-        retired.retain(|(file, weak)| {
+        retired.retain(|(file, file_id, weak)| {
             if weak.strong_count() == 0 {
                 let _ = self.storage.delete(file);
+                // блоки удалённого сегмента больше никому не нужны — освобождаем кэш сразу, не дожидаясь вытеснения
+                self.cache.purge_file(*file_id);
                 false
             } else {
                 true
@@ -610,6 +648,9 @@ impl Table {
 
     /// Пометить удалёнными строки, подходящие под предикат. Возвращает число удалённых строк.
     pub fn delete(&self, pred: &Pred) -> Result<u64> {
+        if self.read_only {
+            return Err(Error::invalid("table is opened read-only"));
+        }
         let _g = self
             .commit_lock
             .lock()
@@ -646,6 +687,9 @@ impl Table {
     /// Слить сегменты шарда с перечисленными id в один (удалённые строки отбрасываются).
     /// Колонки переносятся по одной — в памяти одновременно одна колонка.
     pub fn compact(&self, shard: u32, ids: &[u64]) -> Result<bool> {
+        if self.read_only {
+            return Err(Error::invalid("table is opened read-only"));
+        }
         let snap = self.snapshot();
         let sh = snap
             .shards
@@ -920,6 +964,9 @@ impl Txn<'_> {
     /// Можно вызывать из нескольких потоков одновременно.
     pub fn stage(&self, batch: &Batch) -> Result<()> {
         let t = self.table;
+        if t.read_only {
+            return Err(Error::invalid("table is opened read-only"));
+        }
         if batch.rows == 0 {
             return Ok(());
         }

@@ -253,7 +253,8 @@ impl SegmentView {
                 METRICS.blocks_pruned_total.inc();
                 return Ok(Out::Skip);
             }
-            if bm.null_count == 0 && contains_all(bm.min, bm.max) {
+            // блок с NaN нельзя принять целиком по min/max: NaN не удовлетворяет ни одному сравнению
+            if bm.null_count == 0 && !bm.has_nan && contains_all(bm.min, bm.max) {
                 return Ok(Out::Full); // блок подходит целиком — не читаем его
             }
             let blk = self.reader.block(meta, b)?;
