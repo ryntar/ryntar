@@ -1,0 +1,449 @@
+use cdb_codec::compress::Compression;
+use cdb_codec::Bitmap;
+use cdb_common::hash::hash_u64;
+use cdb_common::Result;
+use cdb_format::segment::{KeywordOpts, SegmentReader, SegmentWriter, WriteOpts};
+use cdb_format::storage::{MemStorage, Storage, StorageWrite};
+use cdb_format::{BlockCache, ColType, StrVec};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+const WORDS: [&str; 12] = [
+    "clinic",
+    "клиника",
+    "医院",
+    "病院",
+    "병원",
+    "عيادة",
+    "מרפאה",
+    "क्लिनिक",
+    "คลินิก",
+    "Größe",
+    "niño",
+    "İstanbul 🏥",
+];
+
+struct Cols {
+    f: Vec<f64>,
+    fv: Bitmap,
+    i: Vec<i64>,
+    k: StrVec,
+    kv: Bitmap,
+    uniq: StrVec,
+    sparse: Vec<f64>,
+    sv: Bitmap,
+}
+
+fn make(n: usize, seed: u64) -> Cols {
+    let h = |i: usize, s: u64| hash_u64(seed ^ (i as u64) ^ (s << 40));
+    Cols {
+        f: (0..n).map(|i| (h(i, 1) % 100_000) as f64 / 100.0 - 300.0).collect(),
+        fv: Bitmap::from_fn(n, |i| h(i, 2) % 5 != 0),
+        i: (0..n).map(|i| (h(i, 3) % 5000) as i64 - 2500).collect(),
+        k: StrVec::from_iter((0..n).map(|i| WORDS[(h(i, 4) % 12) as usize].as_bytes())),
+        kv: Bitmap::from_fn(n, |i| h(i, 5) % 10 != 0),
+        uniq: {
+            let mut s = StrVec::new();
+            for i in 0..n {
+                s.push(format!("doc-{:08}-{}", h(i, 6) % 100_000_000, i).as_bytes());
+            }
+            s
+        },
+        sparse: (0..n).map(|i| i as f64 * 0.5).collect(),
+        sv: Bitmap::from_fn(n, |i| i % 997 == 5),
+    }
+}
+
+fn write(st: &dyn Storage, path: &str, c: &Cols, opts: WriteOpts) -> Result<u64> {
+    let n = c.f.len();
+    let mut w = SegmentWriter::create(st, path, opts)?;
+    w.write_f64(0, &c.f, Some(&c.fv))?;
+    w.write_i64(1, &c.i, None)?;
+    w.write_keyword(2, &c.k, Some(&c.kv), KeywordOpts::default())?;
+    w.write_keyword(
+        3,
+        &c.uniq,
+        None,
+        KeywordOpts {
+            inverted: None,
+            bloom: true,
+        },
+    )?;
+    w.write_f64(4, &c.sparse, Some(&c.sv))?;
+    w.write_f64(5, &vec![1.0; n], Some(&Bitmap::new(n, false)))?; // полностью пустая
+    w.write_i64(9, &c.i, Some(&c.fv))?; // «дырка» в id
+    Ok(w.finish()?.bytes)
+}
+
+fn verify(seg: &SegmentReader, c: &Cols) -> Result<()> {
+    let n = c.f.len();
+    assert_eq!(seg.num_rows() as usize, n);
+    assert!(seg.column(5)?.is_none(), "пустая колонка не хранится");
+    assert!(seg.column(7)?.is_none());
+    assert_eq!(seg.column_type(2), Some(ColType::Keyword));
+    let (mf, mi, mk, mu, ms, m9) = (
+        seg.column(0)?.unwrap(),
+        seg.column(1)?.unwrap(),
+        seg.column(2)?.unwrap(),
+        seg.column(3)?.unwrap(),
+        seg.column(4)?.unwrap(),
+        seg.column(9)?.unwrap(),
+    );
+    let br = seg.block_rows();
+    let (mut vf, mut vi, mut vk) = (Vec::new(), Vec::new(), Vec::new());
+    for b in 0..seg.num_blocks() {
+        let base = b * br;
+        let blk = seg.block(&mf, b)?;
+        blk.decode_f64(&mut vf)?;
+        let val = blk.validity();
+        let st = &mf.blocks[b];
+        let mut nulls = 0;
+        for r in 0..blk.rows() {
+            let ok = val.as_ref().is_none_or(|v| v.get(r));
+            assert_eq!(ok, c.fv.get(base + r));
+            if ok {
+                assert_eq!(vf[r].to_bits(), c.f[base + r].to_bits());
+                assert!(f64::from_bits(st.min) <= vf[r] && vf[r] <= f64::from_bits(st.max));
+            } else {
+                nulls += 1;
+            }
+        }
+        assert_eq!(nulls, st.null_count);
+        seg.block(&mi, b)?.decode_i64(&mut vi)?;
+        assert_eq!(&vi[..], &c.i[base..base + vi.len()]);
+        let kb = seg.block(&mk, b)?;
+        kb.decode_i64(&mut vk)?;
+        for r in (0..kb.rows()).step_by(7) {
+            match kb.get_i64(r)? {
+                Some(code) => {
+                    assert!(c.kv.get(base + r));
+                    assert_eq!(seg.dict_get(&mk, code as u32)?, c.k.get(base + r));
+                }
+                None => assert!(!c.kv.get(base + r)),
+            }
+        }
+        let sb = seg.block(&ms, b)?;
+        for r in 0..sb.rows() {
+            assert_eq!(sb.get_f64(r)?, c.sv.get(base + r).then(|| c.sparse[base + r]));
+        }
+        let b9 = seg.block(&m9, b)?;
+        for r in (0..b9.rows()).step_by(13) {
+            assert_eq!(b9.get_i64(r)?, c.fv.get(base + r).then(|| c.i[base + r]));
+        }
+    }
+    // словарь: поиск, ранги, обратный индекс
+    let kw = mk.kw.unwrap();
+    let mut sorted: Vec<&[u8]> = (0..n).filter(|i| c.kv.get(*i)).map(|i| c.k.get(i)).collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(kw.dict_count as usize, sorted.len());
+    assert!(kw.has_inverted());
+    for (code, w) in sorted.iter().enumerate() {
+        assert_eq!(seg.dict_lookup(&mk, w)?, Some(code as u32));
+        assert_eq!(seg.dict_rank(&mk, w, false)?, code as u32);
+        assert_eq!(seg.dict_rank(&mk, w, true)?, code as u32 + 1);
+        let post = seg.postings(&mk, code as u32)?.unwrap();
+        let expect: Vec<u32> = (0..n)
+            .filter(|i| c.kv.get(*i) && c.k.get(*i) == *w)
+            .map(|i| i as u32)
+            .collect();
+        assert_eq!(post.iter().collect::<Vec<_>>(), expect);
+    }
+    assert_eq!(seg.dict_lookup(&mk, b"zzz-missing")?, None);
+    assert_eq!(seg.dict_rank(&mk, b"", false)?, 0);
+    assert_eq!(seg.dict_rank(&mk, &[0xff; 4], true)? as usize, sorted.len());
+    // уникальная колонка: словарь из многих чанков, bloom, без обратного индекса
+    let ku = mu.kw.unwrap();
+    assert_eq!(ku.dict_count as usize, n);
+    assert!(ku.has_bloom());
+    assert_eq!(ku.has_inverted(), n <= 1024);
+    let ub = seg.block(&mu, 0)?;
+    for r in (0..ub.rows()).step_by(31) {
+        let code = ub.get_i64(r)?.unwrap() as u32;
+        assert_eq!(seg.dict_get(&mu, code)?, c.uniq.get(r));
+        assert_eq!(seg.dict_lookup(&mu, c.uniq.get(r))?, Some(code));
+        assert_eq!(seg.bloom_may_contain(&mu, c.uniq.get(r))?, Some(true));
+    }
+    let fp = (0..2000)
+        .filter(|i| seg.bloom_may_contain(&mu, format!("absent-{i}").as_bytes()).unwrap() == Some(true))
+        .count();
+    assert!(fp < 100, "bloom: {fp} ложных срабатываний из 2000");
+    assert!(seg.dict_get(&mu, n as u32).is_err());
+    Ok(())
+}
+
+#[test]
+fn roundtrip_all_codecs_and_block_sizes() {
+    for (n, block_rows, comp) in [
+        (10_000, 1024, Compression::Lz4),
+        (5_000, 65536, Compression::None),
+        (3_333, 256, Compression::Zstd),
+        (1100, 16, Compression::Lz4),
+    ] {
+        let st = Arc::new(MemStorage::new());
+        let c = make(n, n as u64);
+        write(
+            &*st,
+            "t/seg",
+            &c,
+            WriteOpts {
+                block_rows,
+                compression: comp,
+            },
+        )
+        .unwrap();
+        let seg = SegmentReader::open(st.clone(), "t/seg", BlockCache::unbounded(64 << 20)).unwrap();
+        assert_eq!(seg.version(), 1);
+        verify(&seg, &c).unwrap();
+        verify(&seg, &c).unwrap(); // второй проход — из кэша
+                                   // без кэша
+        let seg = SegmentReader::open(st, "t/seg", BlockCache::unbounded(0)).unwrap();
+        verify(&seg, &c).unwrap();
+    }
+}
+
+#[test]
+fn empty_segment_and_writer_errors() {
+    let st = Arc::new(MemStorage::new());
+    let w = SegmentWriter::create(&*st, "e", WriteOpts::default()).unwrap();
+    assert_eq!(w.finish().unwrap().rows, 0);
+    let seg = SegmentReader::open(st.clone(), "e", BlockCache::unbounded(1 << 20)).unwrap();
+    assert_eq!((seg.num_rows(), seg.num_blocks()), (0, 0));
+    let mut w = SegmentWriter::create(&*st, "x", WriteOpts::default()).unwrap();
+    w.write_f64(0, &[1.0, 2.0], None).unwrap();
+    assert!(w.write_f64(0, &[1.0, 2.0], None).is_err(), "повтор колонки");
+    assert!(w.write_i64(1, &[1], None).is_err(), "другое число строк");
+    assert!(SegmentWriter::create(
+        &*st,
+        "y",
+        WriteOpts {
+            block_rows: 1,
+            compression: Compression::None
+        }
+    )
+    .is_err());
+    assert!(SegmentReader::open(st.clone(), "missing", BlockCache::unbounded(0)).is_err());
+    st.put("short", b"abc").unwrap();
+    assert!(SegmentReader::open(st, "short", BlockCache::unbounded(0)).is_err());
+}
+
+/// Хранилище, считающее операции чтения.
+struct Counting {
+    inner: MemStorage,
+    reads: AtomicU64,
+    bytes: AtomicU64,
+}
+impl Storage for Counting {
+    fn read_at(&self, p: &str, o: u64, l: usize) -> Result<Vec<u8>> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        self.bytes.fetch_add(l as u64, Ordering::Relaxed);
+        self.inner.read_at(p, o, l)
+    }
+    fn size(&self, p: &str) -> Result<u64> {
+        self.inner.size(p)
+    }
+    fn exists(&self, p: &str) -> Result<bool> {
+        self.inner.exists(p)
+    }
+    fn create(&self, p: &str) -> Result<Box<dyn StorageWrite>> {
+        self.inner.create(p)
+    }
+    fn rename(&self, a: &str, b: &str) -> Result<()> {
+        self.inner.rename(a, b)
+    }
+    fn delete(&self, p: &str) -> Result<()> {
+        self.inner.delete(p)
+    }
+    fn list(&self, d: &str) -> Result<Vec<String>> {
+        self.inner.list(d)
+    }
+}
+
+#[test]
+fn one_column_of_2000_costs_three_reads() {
+    let st = Arc::new(Counting {
+        inner: MemStorage::new(),
+        reads: AtomicU64::new(0),
+        bytes: AtomicU64::new(0),
+    });
+    let n = 20_000;
+    let mut w = SegmentWriter::create(&*st, "wide", WriteOpts::default()).unwrap();
+    for col in 0..2000u32 {
+        let v: Vec<f64> = (0..n as u64)
+            .map(|i| (hash_u64(i ^ ((col as u64) << 32)) % 10_000) as f64 / 100.0)
+            .collect();
+        w.write_f64(col, &v, None).unwrap();
+    }
+    let total = w.finish().unwrap().bytes;
+    st.reads.store(0, Ordering::Relaxed);
+    st.bytes.store(0, Ordering::Relaxed);
+    let seg = SegmentReader::open(st.clone(), "wide", BlockCache::unbounded(64 << 20)).unwrap();
+    assert_eq!(
+        st.reads.load(Ordering::Relaxed),
+        1,
+        "открытие = одно чтение (футер + каталог 2000 колонок)"
+    );
+    let m = seg.column(1234).unwrap().unwrap();
+    let blk = seg.block(&m, 0).unwrap();
+    assert_eq!(
+        blk.get_f64(77).unwrap(),
+        Some((hash_u64(77 ^ (1234u64 << 32)) % 10_000) as f64 / 100.0)
+    );
+    assert_eq!(
+        st.reads.load(Ordering::Relaxed),
+        3,
+        "колонка = +1 чтение метаданных +1 чтение блока"
+    );
+    let read = st.bytes.load(Ordering::Relaxed);
+    assert!(read < 120_000, "прочитано {read} байт из {total}");
+    // повторно — всё из кэша
+    let m = seg.column(1234).unwrap().unwrap();
+    seg.block(&m, 0).unwrap();
+    assert_eq!(st.reads.load(Ordering::Relaxed), 3);
+}
+
+/// Детерминированный мутационный fuzz: повреждённый файл даёт ошибку (или верные данные), но не падение.
+#[test]
+fn fuzz_corrupted_files_never_panic() {
+    let st = MemStorage::new();
+    let c = make(3000, 7);
+    write(
+        &st,
+        "seg",
+        &c,
+        WriteOpts {
+            block_rows: 512,
+            compression: Compression::Lz4,
+        },
+    )
+    .unwrap();
+    let good = st.read_all("seg").unwrap();
+    let iterations: u64 = std::env::var("CDB_FUZZ_ITERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4000);
+    let (mut errs, mut oks) = (0u64, 0u64);
+    for it in 0..iterations {
+        let mut bad = good.clone();
+        let r = |k: u64| hash_u64(it * 1000 + k);
+        match it % 6 {
+            0 => {
+                let i = (r(1) % bad.len() as u64) as usize;
+                bad[i] ^= 1 << (r(2) % 8);
+            }
+            1 => bad.truncate((r(1) % bad.len() as u64) as usize),
+            2 => {
+                // мусор в хвосте (футер/каталог/метаданные)
+                let tail = (r(1) % 4000).min(bad.len() as u64 - 1) as usize;
+                let i = bad.len() - 1 - tail;
+                bad[i] = r(2) as u8;
+            }
+            3 => {
+                let i = (r(1) % bad.len() as u64) as usize;
+                let l = ((r(2) % 64) as usize).min(bad.len() - i);
+                bad[i..i + l].fill(r(3) as u8);
+            }
+            4 => {
+                // правдоподобная порча: меняем байт в футере и пересчитываем его CRC,
+                // чтобы проверить защиту полей, а не только контрольную сумму
+                let n = bad.len();
+                let i = n - 48 + (r(1) % 32) as usize;
+                bad[i] = r(2) as u8;
+                let crc = crc32fast::hash(&bad[n - 48..n - 16]);
+                bad[n - 16..n - 12].copy_from_slice(&crc.to_le_bytes());
+            }
+            _ => {
+                let extra = (r(1) % 100) as usize;
+                bad.extend(std::iter::repeat(r(2) as u8).take(extra));
+                if extra == 0 {
+                    bad.clear();
+                }
+            }
+        }
+        let st2 = Arc::new(MemStorage::new());
+        st2.put("seg", &bad).unwrap();
+        let res = std::panic::catch_unwind(|| -> Result<()> {
+            let seg = SegmentReader::open(st2.clone(), "seg", BlockCache::unbounded(0))?;
+            let ids: Vec<u32> = seg.column_ids().collect();
+            let mut any_err = None;
+            for id in ids {
+                let step = || -> Result<()> {
+                    let Some(m) = seg.column(id)? else { return Ok(()) };
+                    let mut out = Vec::new();
+                    for b in 0..m.blocks.len().min(seg.num_blocks()) {
+                        let blk = seg.block(&m, b)?;
+                        blk.decode_f64(&mut out)?;
+                        let _ = blk.validity();
+                        let _ = blk.get_f64(blk.rows() / 2)?;
+                    }
+                    if let Some(kw) = m.kw {
+                        for code in [0, kw.dict_count / 2, kw.dict_count.saturating_sub(1), kw.dict_count] {
+                            let _ = seg.dict_get(&m, code)?;
+                            let _ = seg.postings(&m, code)?;
+                        }
+                        let _ = seg.dict_lookup(&m, b"clinic")?;
+                        let _ = seg.dict_rank(&m, "клиника".as_bytes(), true)?;
+                    }
+                    Ok(())
+                };
+                if let Err(e) = step() {
+                    any_err = Some(e);
+                }
+            }
+            any_err.map_or(Ok(()), Err)
+        });
+        match res {
+            Ok(Ok(())) => oks += 1,
+            Ok(Err(_)) => errs += 1,
+            Err(_) => panic!("паника на итерации {it} (вид порчи {})", it % 6),
+        }
+    }
+    assert!(
+        errs > iterations / 2,
+        "повреждения обнаруживаются: ошибок {errs}, прошло {oks}"
+    );
+}
+
+/// Эталонный файл формата v1 лежит в репозитории: будущие версии кода обязаны его читать.
+#[test]
+fn reads_golden_v1_file() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/golden_v1.seg");
+    let c = make(2000, 1);
+    if std::env::var("CDB_REGENERATE_GOLDEN").is_ok() {
+        let st = MemStorage::new();
+        write(
+            &st,
+            "g",
+            &c,
+            WriteOpts {
+                block_rows: 512,
+                compression: Compression::Lz4,
+            },
+        )
+        .unwrap();
+        std::fs::write(&path, st.read_all("g").unwrap()).unwrap();
+    }
+    let bytes = std::fs::read(&path).expect("tests/data/golden_v1.seg (CDB_REGENERATE_GOLDEN=1 чтобы создать)");
+    let st = Arc::new(MemStorage::new());
+    st.put("g", &bytes).unwrap();
+    let seg = SegmentReader::open(st, "g", BlockCache::unbounded(1 << 20)).unwrap();
+    assert_eq!(seg.version(), 1);
+    verify(&seg, &c).unwrap();
+}
+
+mod prop {
+    use super::*;
+    use proptest::prelude::*;
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(40))]
+        #[test]
+        fn random_segments_roundtrip(n in 1usize..3000, seed in any::<u64>(), br in 16u32..2000, comp in 0u8..3) {
+            let st = Arc::new(MemStorage::new());
+            let c = make(n, seed);
+            let comp = [Compression::None, Compression::Lz4, Compression::Zstd][comp as usize];
+            write(&*st, "p", &c, WriteOpts { block_rows: br, compression: comp }).unwrap();
+            let seg = SegmentReader::open(st, "p", BlockCache::unbounded(8 << 20)).unwrap();
+            verify(&seg, &c).unwrap();
+        }
+    }
+}

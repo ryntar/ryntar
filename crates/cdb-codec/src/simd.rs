@@ -1,0 +1,201 @@
+//! Вычислительные ядра с выбором реализации при старте по возможностям CPU.
+//!
+//! Ядра написаны в виде, который компилятор векторизует сам; на x86-64 тот же код дополнительно
+//! компилируется с `avx2` и выбирается при старте, на ARM64 NEON входит в базовый набор.
+use crate::bitmap::Bitmap;
+use std::sync::OnceLock;
+
+#[inline(always)]
+fn sum_impl(v: &[f64]) -> f64 {
+    let mut acc = [0.0f64; 8];
+    let mut chunks = v.chunks_exact(8);
+    for c in &mut chunks {
+        for i in 0..8 {
+            acc[i] += c[i];
+        }
+    }
+    let mut s = ((acc[0] + acc[4]) + (acc[1] + acc[5])) + ((acc[2] + acc[6]) + (acc[3] + acc[7]));
+    for x in chunks.remainder() {
+        s += *x;
+    }
+    s
+}
+
+#[inline(always)]
+fn minmax_impl(v: &[f64]) -> (f64, f64) {
+    let (mut mn, mut mx) = ([f64::INFINITY; 4], [f64::NEG_INFINITY; 4]);
+    let mut chunks = v.chunks_exact(4);
+    for c in &mut chunks {
+        for i in 0..4 {
+            mn[i] = if c[i] < mn[i] { c[i] } else { mn[i] };
+            mx[i] = if c[i] > mx[i] { c[i] } else { mx[i] };
+        }
+    }
+    let (mut a, mut b) = (
+        mn[0].min(mn[1]).min(mn[2].min(mn[3])),
+        mx[0].max(mx[1]).max(mx[2].max(mx[3])),
+    );
+    for x in chunks.remainder() {
+        a = a.min(*x);
+        b = b.max(*x);
+    }
+    (a, b)
+}
+
+#[inline(always)]
+fn range_impl(v: &[f64], lo: f64, hi: f64, out: &mut [u64]) {
+    for (w, c) in out.iter_mut().zip(v.chunks(64)) {
+        let mut bits = 0u64;
+        for (i, x) in c.iter().enumerate() {
+            bits |= ((*x >= lo && *x <= hi) as u64) << i;
+        }
+        *w = bits;
+    }
+}
+
+struct Kernels {
+    name: &'static str,
+    sum: fn(&[f64]) -> f64,
+    minmax: fn(&[f64]) -> (f64, f64),
+    range: fn(&[f64], f64, f64, &mut [u64]),
+}
+
+#[cfg(target_arch = "x86_64")]
+mod x86 {
+    #[target_feature(enable = "avx2")]
+    pub fn sum(v: &[f64]) -> f64 {
+        super::sum_impl(v)
+    }
+    #[target_feature(enable = "avx2")]
+    pub fn minmax(v: &[f64]) -> (f64, f64) {
+        super::minmax_impl(v)
+    }
+    #[target_feature(enable = "avx2")]
+    pub fn range(v: &[f64], lo: f64, hi: f64, out: &mut [u64]) {
+        super::range_impl(v, lo, hi, out)
+    }
+}
+
+fn kernels() -> &'static Kernels {
+    static K: OnceLock<Kernels> = OnceLock::new();
+    K.get_or_init(|| {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            return Kernels {
+                name: "avx2",
+                // SAFETY: функции с target_feature(avx2) вызываются только после проверки
+                // is_x86_feature_detected!("avx2") строкой выше.
+                sum: |v| unsafe { x86::sum(v) },
+                minmax: |v| unsafe { x86::minmax(v) },
+                range: |v, lo, hi, out| unsafe { x86::range(v, lo, hi, out) },
+            };
+        }
+        Kernels {
+            name: if cfg!(target_arch = "aarch64") {
+                "neon"
+            } else {
+                "baseline"
+            },
+            sum: |v| sum_impl(v),
+            minmax: |v| minmax_impl(v),
+            range: |v, lo, hi, out| range_impl(v, lo, hi, out),
+        }
+    })
+}
+
+/// Имя выбранной реализации (для лога при старте).
+pub fn level() -> &'static str {
+    kernels().name
+}
+
+/// Сумма и число заданных значений.
+pub fn sum_f64(v: &[f64], validity: Option<&Bitmap>) -> (f64, u64) {
+    let k = kernels();
+    match validity {
+        None => ((k.sum)(v), v.len() as u64),
+        Some(b) => {
+            let (mut s, mut n) = (0.0, 0u64);
+            for (c, &w) in v.chunks(64).zip(b.words()) {
+                if w == !0 && c.len() == 64 {
+                    s += (k.sum)(c);
+                    n += 64;
+                } else if w != 0 {
+                    let mut w = w;
+                    while w != 0 {
+                        let i = w.trailing_zeros() as usize;
+                        w &= w - 1;
+                        if let Some(x) = c.get(i) {
+                            s += *x;
+                            n += 1;
+                        }
+                    }
+                }
+            }
+            (s, n)
+        }
+    }
+}
+
+/// Минимум и максимум по заданным значениям; `None`, если их нет. NaN игнорируются.
+pub fn min_max_f64(v: &[f64], validity: Option<&Bitmap>) -> Option<(f64, f64)> {
+    let k = kernels();
+    let (mut mn, mut mx) = (f64::INFINITY, f64::NEG_INFINITY);
+    match validity {
+        None => {
+            if v.is_empty() {
+                return None;
+            }
+            (mn, mx) = (k.minmax)(v);
+        }
+        Some(b) => {
+            for i in b.iter_ones() {
+                if let Some(x) = v.get(i) {
+                    mn = mn.min(*x);
+                    mx = mx.max(*x);
+                }
+            }
+        }
+    }
+    (mn <= mx).then_some((mn, mx))
+}
+
+/// Битовая карта строк, где `lo <= v <= hi` (null не исключаются — это делает вызывающий).
+pub fn range_f64(v: &[f64], lo: f64, hi: f64) -> Bitmap {
+    let mut words = vec![0u64; v.len().div_ceil(64)];
+    (kernels().range)(v, lo, hi, &mut words);
+    Bitmap::from_words(words, v.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn matches_scalar(v in proptest::collection::vec(-1e6f64..1e6, 0..500), seed in any::<u64>(), lo in -1e6f64..0.0, hi in 0.0f64..1e6) {
+            let b = Bitmap::from_fn(v.len(), |i| cdb_common::hash::hash_u64(seed ^ i as u64) % 3 != 0);
+            let (s, n) = sum_f64(&v, None);
+            let naive: f64 = v.iter().sum();
+            prop_assert!((s - naive).abs() <= 1e-6 * (1.0 + naive.abs()));
+            prop_assert_eq!(n as usize, v.len());
+            let (s, n) = sum_f64(&v, Some(&b));
+            let naive: f64 = v.iter().enumerate().filter(|(i, _)| b.get(*i)).map(|(_, x)| *x).sum();
+            prop_assert!((s - naive).abs() <= 1e-6 * (1.0 + naive.abs()));
+            prop_assert_eq!(n as usize, b.count_ones());
+            let mm = min_max_f64(&v, None);
+            let nmin = v.iter().cloned().fold(f64::INFINITY, f64::min);
+            let nmax = v.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            prop_assert_eq!(mm, (!v.is_empty()).then_some((nmin, nmax)));
+            let r = range_f64(&v, lo, hi);
+            for (i, x) in v.iter().enumerate() { prop_assert_eq!(r.get(i), *x >= lo && *x <= hi); }
+        }
+    }
+
+    #[test]
+    fn level_is_reported() {
+        assert!(["neon", "avx2", "baseline"].contains(&level()));
+        assert!(min_max_f64(&[], None).is_none());
+        assert!(min_max_f64(&[1.0], Some(&Bitmap::new(1, false))).is_none());
+    }
+}

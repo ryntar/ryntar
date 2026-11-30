@@ -1,0 +1,406 @@
+//! Кодеки целых: const, frame-of-reference + bit-packing, delta, RLE. Выбор — по статистике вектора.
+//!
+//! Вектор самоограничен при известном числе значений `n`:
+//! * `0 CONST`  value:i64
+//! * `1 FOR`    min:i64 width:u8 packed[n]
+//! * `2 DELTA`  first:i64 min_delta:i64 width:u8 packed[n-1]
+//! * `3 RLE`    runs:u32 values:vector[runs] lengths:vector[runs]
+use crate::bitpack::{self, packed_len, width_of};
+use crate::Rd;
+use cdb_common::{Error, Result};
+
+pub const T_CONST: u8 = 0;
+pub const T_FOR: u8 = 1;
+pub const T_DELTA: u8 = 2;
+pub const T_RLE: u8 = 3;
+
+/// Принудительный выбор схемы (для бенчмарков и тестов).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IntScheme {
+    Auto,
+    For,
+    Delta,
+    Rle,
+}
+
+pub fn encode(values: &[i64], out: &mut Vec<u8>) {
+    encode_with(values, IntScheme::Auto, out)
+}
+
+pub fn encode_with(values: &[i64], scheme: IntScheme, out: &mut Vec<u8>) {
+    let n = values.len();
+    if n == 0 {
+        out.push(T_CONST);
+        out.extend_from_slice(&0i64.to_le_bytes());
+        return;
+    }
+    let (mut min, mut max) = (values[0], values[0]);
+    let (mut dmin, mut dmax) = (i64::MAX, i64::MIN);
+    let mut runs = 1usize;
+    let mut max_run = 1usize;
+    let mut cur_run = 1usize;
+    for w in values.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        min = min.min(b);
+        max = max.max(b);
+        let d = b.wrapping_sub(a);
+        dmin = dmin.min(d);
+        dmax = dmax.max(d);
+        if a == b {
+            cur_run += 1;
+        } else {
+            runs += 1;
+            max_run = max_run.max(cur_run);
+            cur_run = 1;
+        }
+    }
+    max_run = max_run.max(cur_run);
+    if min == max && scheme == IntScheme::Auto {
+        out.push(T_CONST);
+        out.extend_from_slice(&min.to_le_bytes());
+        return;
+    }
+    let w_for = width_of(max.wrapping_sub(min) as u64);
+    let for_size = 9 + packed_len(n, w_for);
+    // ширина дельт: при переполнении разности считаем честно по значениям
+    let w_delta = if n >= 2 {
+        let mut m = 0u64;
+        if dmax.checked_sub(dmin).is_some() {
+            m = dmax.wrapping_sub(dmin) as u64;
+        } else {
+            for w in values.windows(2) {
+                m = m.max(w[1].wrapping_sub(w[0]).wrapping_sub(dmin) as u64);
+            }
+        }
+        width_of(m)
+    } else {
+        0
+    };
+    let delta_size = 17 + packed_len(n.saturating_sub(1), w_delta);
+    let rle_size = 4 + 9 + packed_len(runs, w_for) + 9 + packed_len(runs, width_of(max_run as u64));
+    let pick = match scheme {
+        IntScheme::For => T_FOR,
+        IntScheme::Delta => T_DELTA,
+        IntScheme::Rle => T_RLE,
+        // FOR допускает точечный доступ, поэтому альтернатива должна быть заметно меньше
+        IntScheme::Auto => {
+            if rle_size * 10 < for_size * 8 && rle_size <= delta_size {
+                T_RLE
+            } else if delta_size * 10 < for_size * 8 {
+                T_DELTA
+            } else {
+                T_FOR
+            }
+        }
+    };
+    out.push(pick);
+    match pick {
+        T_FOR => {
+            out.extend_from_slice(&min.to_le_bytes());
+            out.push(w_for as u8);
+            let tmp: Vec<u64> = values.iter().map(|v| v.wrapping_sub(min) as u64).collect();
+            bitpack::pack(&tmp, w_for, out);
+        }
+        T_DELTA => {
+            out.extend_from_slice(&values[0].to_le_bytes());
+            let dmin = if n >= 2 { dmin } else { 0 };
+            out.extend_from_slice(&dmin.to_le_bytes());
+            out.push(w_delta as u8);
+            let tmp: Vec<u64> = values
+                .windows(2)
+                .map(|w| w[1].wrapping_sub(w[0]).wrapping_sub(dmin) as u64)
+                .collect();
+            bitpack::pack(&tmp, w_delta, out);
+        }
+        _ => {
+            let mut vals = Vec::with_capacity(runs);
+            let mut lens = Vec::with_capacity(runs);
+            let mut cur = values[0];
+            let mut len = 0i64;
+            for &v in values {
+                if v == cur {
+                    len += 1;
+                } else {
+                    vals.push(cur);
+                    lens.push(len);
+                    cur = v;
+                    len = 1;
+                }
+            }
+            vals.push(cur);
+            lens.push(len);
+            out.extend_from_slice(&(vals.len() as u32).to_le_bytes());
+            encode_with(&vals, IntScheme::For, out);
+            encode_with(&lens, IntScheme::For, out);
+        }
+    }
+}
+
+/// Разобранный вектор: точечный доступ для CONST/FOR, полная распаковка для остальных.
+#[derive(Debug)]
+pub enum IntView<'a> {
+    Const(i64),
+    For {
+        min: i64,
+        width: u32,
+        data: &'a [u8],
+    },
+    Delta {
+        first: i64,
+        min_delta: i64,
+        width: u32,
+        data: &'a [u8],
+    },
+    Rle {
+        values: Vec<i64>,
+        lengths: Vec<i64>,
+    },
+}
+
+impl<'a> IntView<'a> {
+    /// Разобрать вектор из `n` значений; возвращает вид и число потреблённых байт.
+    pub fn parse(buf: &'a [u8], n: usize) -> Result<(Self, usize)> {
+        Self::parse_depth(buf, n, 0)
+    }
+
+    fn parse_depth(buf: &'a [u8], n: usize, depth: u8) -> Result<(Self, usize)> {
+        let mut r = Rd::new(buf);
+        let view = match r.u8()? {
+            T_CONST => IntView::Const(r.i64()?),
+            T_FOR => {
+                let min = r.i64()?;
+                let width = r.u8()? as u32;
+                if width > 64 {
+                    return Err(Error::corrupt("FOR width > 64"));
+                }
+                let data = r.take(packed_len(n, width))?;
+                IntView::For { min, width, data }
+            }
+            T_DELTA => {
+                let first = r.i64()?;
+                let min_delta = r.i64()?;
+                let width = r.u8()? as u32;
+                if width > 64 {
+                    return Err(Error::corrupt("DELTA width > 64"));
+                }
+                let data = r.take(packed_len(n.saturating_sub(1), width))?;
+                IntView::Delta {
+                    first,
+                    min_delta,
+                    width,
+                    data,
+                }
+            }
+            T_RLE => {
+                if depth > 0 {
+                    return Err(Error::corrupt("nested RLE"));
+                }
+                let runs = r.u32()? as usize;
+                if runs == 0 || runs > n {
+                    return Err(Error::corrupt(format!("RLE run count {runs} invalid for {n} values")));
+                }
+                let (vv, used) = Self::parse_depth(r.rest(), runs, 1)?;
+                r.take(used)?;
+                let mut values = Vec::new();
+                vv.decode(runs, &mut values)?;
+                let (lv, used) = Self::parse_depth(r.rest(), runs, 1)?;
+                r.take(used)?;
+                let mut lengths = Vec::new();
+                lv.decode(runs, &mut lengths)?;
+                let mut total = 0u64;
+                for &l in &lengths {
+                    if l <= 0 {
+                        return Err(Error::corrupt("RLE run length <= 0"));
+                    }
+                    total += l as u64;
+                    if total > n as u64 {
+                        return Err(Error::corrupt("RLE runs exceed value count"));
+                    }
+                }
+                if total != n as u64 {
+                    return Err(Error::corrupt("RLE runs do not cover all values"));
+                }
+                IntView::Rle { values, lengths }
+            }
+            t => return Err(Error::corrupt(format!("unknown int encoding tag {t}"))),
+        };
+        Ok((view, r.pos))
+    }
+
+    /// Точечный доступ; `None`, если схема требует полной распаковки.
+    #[inline]
+    pub fn get(&self, i: usize) -> Option<i64> {
+        match self {
+            IntView::Const(v) => Some(*v),
+            IntView::For { min, width, data } => Some((bitpack::get(data, *width, i) as i64).wrapping_add(*min)),
+            _ => None,
+        }
+    }
+
+    pub fn is_const(&self) -> Option<i64> {
+        match self {
+            IntView::Const(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    /// Серии (значение, длина), если вектор закодирован RLE — для вычислений без распаковки.
+    pub fn runs(&self) -> Option<(&[i64], &[i64])> {
+        match self {
+            IntView::Rle { values, lengths } => Some((values, lengths)),
+            _ => None,
+        }
+    }
+
+    /// Распаковать все `n` значений в `out` (очищается).
+    pub fn decode(&self, n: usize, out: &mut Vec<i64>) -> Result<()> {
+        out.clear();
+        out.resize(n, 0);
+        match self {
+            IntView::Const(v) => out.fill(*v),
+            IntView::For { min, width, data } => {
+                // SAFETY-free: i64 и u64 одного размера, работаем через отдельный буфер без transmute
+                unpack_i64(data, *width, *min, out)?;
+            }
+            IntView::Delta {
+                first,
+                min_delta,
+                width,
+                data,
+            } => {
+                if n > 0 {
+                    unpack_i64(data, *width, *min_delta, &mut out[1..])?;
+                    out[0] = *first;
+                    let mut acc = *first;
+                    for v in &mut out[1..] {
+                        acc = acc.wrapping_add(*v);
+                        *v = acc;
+                    }
+                }
+            }
+            IntView::Rle { values, lengths } => {
+                let mut pos = 0usize;
+                for (v, l) in values.iter().zip(lengths) {
+                    let end = pos + *l as usize; // сумма длин проверена в parse
+                    out[pos..end].fill(*v);
+                    pos = end;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn unpack_i64(data: &[u8], width: u32, base: i64, out: &mut [i64]) -> Result<()> {
+    bitpack::validate(data, out.len(), width)?;
+    if width == 0 {
+        out.fill(base);
+        return Ok(());
+    }
+    // распаковка порциями через стековый буфер u64 — без unsafe-приведения срезов
+    let mut tmp = [0u64; 256];
+    let mut done = 0usize;
+    let w = width as usize;
+    while done < out.len() {
+        let k = (out.len() - done).min(256);
+        let bit = done * w;
+        // 256 значений × width бит кратно 8 → порция начинается на границе байта
+        bitpack::unpack_add(&data[bit >> 3..], width, base as u64, &mut tmp[..k])?;
+        for (o, t) in out[done..done + k].iter_mut().zip(&tmp[..k]) {
+            *o = *t as i64;
+        }
+        done += k;
+    }
+    Ok(())
+}
+
+/// Распаковать вектор целиком; возвращает число потреблённых байт.
+pub fn decode(buf: &[u8], n: usize, out: &mut Vec<i64>) -> Result<usize> {
+    let (v, used) = IntView::parse(buf, n)?;
+    v.decode(n, out)?;
+    Ok(used)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn rt(values: &[i64], scheme: IntScheme) -> u8 {
+        let mut buf = Vec::new();
+        encode_with(values, scheme, &mut buf);
+        buf.extend_from_slice(&[0xAA; 3]); // хвост не должен мешать
+        let mut out = Vec::new();
+        let used = decode(&buf, values.len(), &mut out).unwrap();
+        assert_eq!(used, buf.len() - 3);
+        assert_eq!(out, values);
+        let (view, _) = IntView::parse(&buf, values.len()).unwrap();
+        for (i, v) in values.iter().enumerate() {
+            if let Some(g) = view.get(i) {
+                assert_eq!(g, *v);
+            }
+        }
+        buf[0]
+    }
+
+    #[test]
+    fn scheme_selection() {
+        assert_eq!(rt(&[7; 1000], IntScheme::Auto), T_CONST);
+        assert_eq!(rt(&[], IntScheme::Auto), T_CONST);
+        let sorted: Vec<i64> = (0..5000).map(|i| 1_700_000_000_000 + i * 1000).collect();
+        assert_eq!(rt(&sorted, IntScheme::Auto), T_DELTA);
+        let runs: Vec<i64> = (0..5000).map(|i| (i / 500) * 1_000_003).collect();
+        assert_eq!(rt(&runs, IntScheme::Auto), T_RLE);
+        let small: Vec<i64> = (0..5000u64)
+            .map(|i| (cdb_common::hash::hash_u64(i) % 1000) as i64 - 500)
+            .collect();
+        assert_eq!(rt(&small, IntScheme::Auto), T_FOR);
+        rt(&[i64::MIN, i64::MAX, 0, -1, 1, i64::MIN, i64::MAX], IntScheme::Auto);
+        for s in [IntScheme::For, IntScheme::Delta, IntScheme::Rle] {
+            rt(&[i64::MIN, i64::MAX, 0, -1, 1, i64::MAX, i64::MAX], s);
+            rt(&[5], s);
+            rt(&small, s);
+        }
+    }
+
+    #[test]
+    fn corrupt_inputs_error() {
+        let mut out = Vec::new();
+        assert!(decode(&[], 10, &mut out).is_err());
+        assert!(decode(&[9, 0, 0], 10, &mut out).is_err());
+        assert!(decode(&[T_FOR, 0, 0, 0, 0, 0, 0, 0, 0, 65], 10, &mut out).is_err());
+        assert!(decode(&[T_FOR, 0, 0, 0, 0, 0, 0, 0, 0, 8, 1, 2], 10, &mut out).is_err());
+        // RLE: серии не покрывают n
+        let mut buf = Vec::new();
+        encode_with(&[1, 1, 2, 2, 2], IntScheme::Rle, &mut buf);
+        assert!(decode(&buf, 6, &mut out).is_err());
+        assert!(decode(&buf, 4, &mut out).is_err());
+        // вложенный RLE запрещён
+        let mut nested = vec![T_RLE, 1, 0, 0, 0];
+        nested.extend_from_slice(&buf);
+        assert!(decode(&nested, 5, &mut out).is_err());
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(300))]
+        #[test]
+        fn roundtrip_any(v in proptest::collection::vec(any::<i64>(), 0..600)) {
+            for s in [IntScheme::Auto, IntScheme::For, IntScheme::Delta, IntScheme::Rle] { rt(&v, s); }
+        }
+        #[test]
+        fn roundtrip_small_range(base in any::<i64>(), v in proptest::collection::vec(0i64..40, 1..2000)) {
+            let v: Vec<i64> = v.iter().map(|x| base.wrapping_add(*x)).collect();
+            rt(&v, IntScheme::Auto);
+        }
+        #[test]
+        fn roundtrip_runs(v in proptest::collection::vec((any::<i32>(), 1usize..50), 1..60)) {
+            let v: Vec<i64> = v.iter().flat_map(|(x, n)| std::iter::repeat(*x as i64).take(*n)).collect();
+            for s in [IntScheme::Auto, IntScheme::Rle, IntScheme::Delta] { rt(&v, s); }
+        }
+        #[test]
+        fn garbage_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..200), n in 0usize..5000) {
+            let mut out = Vec::new();
+            let _ = decode(&bytes, n, &mut out);
+        }
+    }
+}

@@ -1,0 +1,908 @@
+//! Неизменяемый колоночный сегмент.
+//!
+//! ```text
+//! [magic 8] [данные: блоки колонок, чанки словарей, обратные индексы, bloom]
+//! [метаданные колонок: по одному блобу на колонку]
+//! [каталог: записи по 24 байта, отсортированы по col_id]
+//! [футер 48 байт: версия, block_rows, num_rows, num_cols, crc и смещение каталога, magic]
+//! ```
+//! Открытие сегмента = одно чтение хвоста файла (футер + каталог). Доступ к колонке: двоичный поиск
+//! (или прямое попадание при плотных id) по каталогу фиксированных записей + одно чтение её блоба
+//! метаданных; остальные 2000 колонок не разбираются. Полностью пустая колонка в файл не пишется вовсе.
+use crate::cache::{BlockCache, CacheKey};
+use crate::storage::{Storage, StorageWrite};
+use crate::strvec::StrVec;
+use cdb_codec::compress::{self, Compression};
+use cdb_codec::{encode_block_f64, encode_block_i64, Bitmap, BlockStats, EncodedBlock, Kind, Rd};
+use cdb_common::hash::hash_bytes;
+use cdb_common::metrics::METRICS;
+use cdb_common::{Error, Result};
+use roaring::RoaringBitmap;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+pub const MAGIC_HEAD: &[u8; 8] = b"CDBSEG\x00\x01";
+pub const MAGIC_FOOT: &[u8; 8] = b"CDBSEGFT";
+pub const FORMAT_VERSION: u32 = 1;
+const FOOTER_LEN: usize = 48;
+const DIR_ENTRY: usize = 24;
+const BLOCK_ENTRY: usize = 37;
+const DICT_CHUNK: usize = 1024;
+const KW_HEADER: usize = 52;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum ColType {
+    F64 = 0,
+    I64 = 1,
+    Keyword = 2,
+}
+impl ColType {
+    fn from_u8(v: u8) -> Result<Self> {
+        Ok(match v {
+            0 => ColType::F64,
+            1 => ColType::I64,
+            2 => ColType::Keyword,
+            t => return Err(Error::corrupt(format!("unknown column type {t}"))),
+        })
+    }
+    pub fn kind(self) -> Kind {
+        if self == ColType::F64 {
+            Kind::F64
+        } else {
+            Kind::I64
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct WriteOpts {
+    pub block_rows: u32,
+    pub compression: Compression,
+}
+impl Default for WriteOpts {
+    fn default() -> Self {
+        WriteOpts {
+            block_rows: 65536,
+            compression: Compression::Lz4,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KeywordOpts {
+    /// Обратный индекс: `None` — автоматически (кардинальность ≤ max(1024, rows/16)).
+    pub inverted: Option<bool>,
+    pub bloom: bool,
+}
+
+fn crc(b: &[u8]) -> u32 {
+    crc32fast::hash(b)
+}
+
+// ============================================================ запись
+
+struct ColEntry {
+    id: u32,
+    ty: ColType,
+    meta: Vec<u8>,
+}
+
+pub struct SegmentWriter {
+    w: Box<dyn StorageWrite>,
+    pos: u64,
+    opts: WriteOpts,
+    cols: Vec<ColEntry>,
+    rows: Option<usize>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SegmentSummary {
+    pub rows: u64,
+    pub bytes: u64,
+    pub columns: u32,
+}
+
+impl SegmentWriter {
+    pub fn create(storage: &dyn Storage, path: &str, opts: WriteOpts) -> Result<Self> {
+        if !(16..=1 << 20).contains(&opts.block_rows) {
+            return Err(Error::invalid(format!("block_rows {} out of range", opts.block_rows)));
+        }
+        let mut w = storage.create(path)?;
+        w.write_all(MAGIC_HEAD)?;
+        Ok(SegmentWriter {
+            w,
+            pos: 8,
+            opts,
+            cols: Vec::new(),
+            rows: None,
+        })
+    }
+
+    fn emit(&mut self, bytes: &[u8]) -> Result<(u64, u32, u32)> {
+        let off = self.pos;
+        self.w.write_all(bytes)?;
+        self.pos += bytes.len() as u64;
+        Ok((off, bytes.len() as u32, crc(bytes)))
+    }
+
+    fn check_rows(&mut self, id: u32, n: usize) -> Result<()> {
+        if n > u32::MAX as usize {
+            return Err(Error::invalid("segment too large: more than 2^32-1 rows"));
+        }
+        if self.cols.iter().any(|c| c.id == id) {
+            return Err(Error::invalid(format!("column {id} written twice")));
+        }
+        match self.rows {
+            Some(r) if r != n => Err(Error::invalid(format!("column {id} has {n} rows, expected {r}"))),
+            _ => {
+                self.rows = Some(n);
+                Ok(())
+            }
+        }
+    }
+
+    fn write_blocks<T: Copy>(
+        &mut self,
+        values: &[T],
+        validity: Option<&Bitmap>,
+        enc: impl Fn(&[T], Option<&Bitmap>, Compression, &mut Vec<u8>) -> BlockStats,
+        meta: &mut Vec<u8>,
+    ) -> Result<()> {
+        let br = self.opts.block_rows as usize;
+        let nblocks = values.len().div_ceil(br);
+        meta.extend_from_slice(&(nblocks as u32).to_le_bytes());
+        let mut entries = Vec::with_capacity(nblocks * BLOCK_ENTRY);
+        let mut buf = Vec::new();
+        for b in 0..nblocks {
+            let (s, e) = (b * br, ((b + 1) * br).min(values.len()));
+            let sub = validity.map(|v| Bitmap::from_fn(e - s, |i| v.get(s + i)));
+            let sub = sub.as_ref().filter(|m| !m.all());
+            buf.clear();
+            let st = enc(&values[s..e], sub, self.opts.compression, &mut buf);
+            let (off, len, c) = self.emit(&buf)?;
+            entries.extend_from_slice(&off.to_le_bytes());
+            entries.extend_from_slice(&len.to_le_bytes());
+            entries.extend_from_slice(&c.to_le_bytes());
+            entries.extend_from_slice(&st.null_count.to_le_bytes());
+            entries.push(st.has_minmax as u8);
+            entries.extend_from_slice(&st.min.to_le_bytes());
+            entries.extend_from_slice(&st.max.to_le_bytes());
+        }
+        meta.extend_from_slice(&entries);
+        Ok(())
+    }
+
+    fn all_null(validity: Option<&Bitmap>, n: usize) -> bool {
+        n > 0 && validity.is_some_and(|v| v.none())
+    }
+
+    /// Записать колонку double. Полностью пустая колонка не занимает в файле ничего.
+    pub fn write_f64(&mut self, id: u32, values: &[f64], validity: Option<&Bitmap>) -> Result<()> {
+        self.check_rows(id, values.len())?;
+        if Self::all_null(validity, values.len()) {
+            return Ok(());
+        }
+        let mut meta = Vec::new();
+        self.write_blocks(values, validity, encode_block_f64, &mut meta)?;
+        self.cols.push(ColEntry {
+            id,
+            ty: ColType::F64,
+            meta,
+        });
+        Ok(())
+    }
+
+    pub fn write_i64(&mut self, id: u32, values: &[i64], validity: Option<&Bitmap>) -> Result<()> {
+        self.check_rows(id, values.len())?;
+        if Self::all_null(validity, values.len()) {
+            return Ok(());
+        }
+        let mut meta = Vec::new();
+        self.write_blocks(values, validity, encode_block_i64, &mut meta)?;
+        self.cols.push(ColEntry {
+            id,
+            ty: ColType::I64,
+            meta,
+        });
+        Ok(())
+    }
+
+    /// Записать keyword-колонку: отсортированный словарь сегмента (порядок кодов = порядок байтов),
+    /// блоки кодов, опционально обратный индекс и bloom-фильтр.
+    pub fn write_keyword(
+        &mut self,
+        id: u32,
+        values: &StrVec,
+        validity: Option<&Bitmap>,
+        kopts: KeywordOpts,
+    ) -> Result<()> {
+        let n = values.len();
+        self.check_rows(id, n)?;
+        if Self::all_null(validity, n) {
+            return Ok(());
+        }
+        let is_valid = |i: usize| validity.is_none_or(|v| v.get(i));
+        let mut uniq: HashMap<&[u8], u32> = HashMap::new();
+        for i in (0..n).filter(|i| is_valid(*i)) {
+            uniq.entry(values.get(i)).or_insert(0);
+        }
+        let mut sorted: Vec<&[u8]> = uniq.keys().copied().collect();
+        sorted.sort_unstable();
+        for (code, k) in sorted.iter().enumerate() {
+            if let Some(c) = uniq.get_mut(k) {
+                *c = code as u32;
+            }
+        }
+        let card = sorted.len();
+        let codes: Vec<i64> = (0..n)
+            .map(|i| {
+                if is_valid(i) {
+                    uniq.get(values.get(i)).copied().unwrap_or(0) as i64
+                } else {
+                    0
+                }
+            })
+            .collect();
+
+        // словарь чанками
+        let mut index = Vec::new();
+        index.extend_from_slice(&(card.div_ceil(DICT_CHUNK) as u32).to_le_bytes());
+        let (mut raw, mut stored) = (Vec::new(), Vec::new());
+        for chunk in sorted.chunks(DICT_CHUNK) {
+            raw.clear();
+            raw.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+            for s in chunk {
+                raw.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            }
+            for s in chunk {
+                raw.extend_from_slice(s);
+            }
+            stored.clear();
+            compress::wrap(self.opts.compression, &raw, &mut stored);
+            let (off, len, c) = self.emit(&stored)?;
+            index.extend_from_slice(&off.to_le_bytes());
+            index.extend_from_slice(&len.to_le_bytes());
+            index.extend_from_slice(&c.to_le_bytes());
+            index.extend_from_slice(&(chunk[0].len() as u32).to_le_bytes());
+            index.extend_from_slice(chunk[0]);
+        }
+        let (idx_off, idx_len, idx_crc) = self.emit(&index)?;
+
+        // обратный индекс: код → Roaring-битмап строк
+        let want_inv = kopts.inverted.unwrap_or(card <= 1024.max(n / 16));
+        let (mut inv_off, mut inv_len) = (0u64, 0u64);
+        if want_inv && card > 0 {
+            let mut bms = vec![RoaringBitmap::new(); card];
+            for i in (0..n).filter(|i| is_valid(*i)) {
+                bms[codes[i] as usize].push(i as u32);
+            }
+            let mut blob = vec![0u8; (card + 1) * 8];
+            for (c, bm) in bms.iter().enumerate() {
+                let start = blob.len() as u64;
+                blob[c * 8..c * 8 + 8].copy_from_slice(&start.to_le_bytes());
+                let mut ser = Vec::with_capacity(bm.serialized_size());
+                bm.serialize_into(&mut ser)
+                    .map_err(|e| Error::io("serialize roaring", e))?;
+                blob.extend_from_slice(&crc(&ser).to_le_bytes());
+                blob.extend_from_slice(&ser);
+            }
+            let end = blob.len() as u64;
+            blob[card * 8..card * 8 + 8].copy_from_slice(&end.to_le_bytes());
+            let (o, _, _) = self.emit(&blob)?;
+            inv_off = o;
+            inv_len = blob.len() as u64;
+        }
+
+        // bloom по значениям словаря
+        let (mut bloom_off, mut bloom_len, mut bloom_crc) = (0u64, 0u32, 0u32);
+        if kopts.bloom && card > 0 {
+            let bloom = Bloom::build(sorted.iter().copied(), card);
+            let blob = bloom.to_bytes();
+            (bloom_off, bloom_len, bloom_crc) = self.emit(&blob)?;
+        }
+
+        let mut meta = Vec::new();
+        let mut kw = Vec::with_capacity(KW_HEADER);
+        kw.extend_from_slice(&(card as u32).to_le_bytes());
+        kw.extend_from_slice(&idx_off.to_le_bytes());
+        kw.extend_from_slice(&idx_len.to_le_bytes());
+        kw.extend_from_slice(&idx_crc.to_le_bytes());
+        kw.extend_from_slice(&inv_off.to_le_bytes());
+        kw.extend_from_slice(&inv_len.to_le_bytes());
+        kw.extend_from_slice(&bloom_off.to_le_bytes());
+        kw.extend_from_slice(&bloom_len.to_le_bytes());
+        kw.extend_from_slice(&bloom_crc.to_le_bytes());
+        let mut blocks = Vec::new();
+        self.write_blocks(&codes, validity, encode_block_i64, &mut blocks)?;
+        // раскладка: num_blocks, kw-заголовок, записи блоков
+        meta.extend_from_slice(&blocks[..4]);
+        meta.extend_from_slice(&kw);
+        meta.extend_from_slice(&blocks[4..]);
+        self.cols.push(ColEntry {
+            id,
+            ty: ColType::Keyword,
+            meta,
+        });
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<SegmentSummary> {
+        let rows = self.rows.unwrap_or(0) as u64;
+        self.cols.sort_by_key(|c| c.id);
+        let cols = std::mem::take(&mut self.cols);
+        let mut dir = Vec::with_capacity(cols.len() * DIR_ENTRY);
+        for c in &cols {
+            let (off, len, crc) = self.emit(&c.meta)?;
+            dir.extend_from_slice(&c.id.to_le_bytes());
+            dir.extend_from_slice(&len.to_le_bytes());
+            dir.extend_from_slice(&off.to_le_bytes());
+            dir.extend_from_slice(&crc.to_le_bytes());
+            dir.push(c.ty as u8);
+            dir.extend_from_slice(&[0, 0, 0]);
+        }
+        let (dir_off, _, dir_crc) = self.emit(&dir)?;
+        let mut f = Vec::with_capacity(FOOTER_LEN);
+        f.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        f.extend_from_slice(&self.opts.block_rows.to_le_bytes());
+        f.extend_from_slice(&rows.to_le_bytes());
+        f.extend_from_slice(&(cols.len() as u32).to_le_bytes());
+        f.extend_from_slice(&dir_crc.to_le_bytes());
+        f.extend_from_slice(&dir_off.to_le_bytes());
+        let fcrc = crc(&f);
+        f.extend_from_slice(&fcrc.to_le_bytes());
+        f.extend_from_slice(&[0; 4]);
+        f.extend_from_slice(MAGIC_FOOT);
+        self.emit(&f)?;
+        let bytes = self.w.finish()?;
+        METRICS.segments_written_total.inc();
+        Ok(SegmentSummary {
+            rows,
+            bytes,
+            columns: cols.len() as u32,
+        })
+    }
+}
+
+// ============================================================ bloom
+
+/// Bloom-фильтр: ~10 бит на значение, 7 хешей (двойное хеширование), ложноположительных ~1%.
+pub struct Bloom {
+    nbits: u64,
+    k: u8,
+    words: Vec<u64>,
+}
+impl Bloom {
+    fn build<'a>(keys: impl Iterator<Item = &'a [u8]>, n: usize) -> Self {
+        let nbits = ((n as u64 * 10).max(64)).div_ceil(64) * 64;
+        let mut b = Bloom {
+            nbits,
+            k: 7,
+            words: vec![0; (nbits / 64) as usize],
+        };
+        for key in keys {
+            let h = hash_bytes(key);
+            let (h1, h2) = (h, (h >> 32) | 1);
+            for i in 0..b.k as u64 {
+                let bit = h1.wrapping_add(i.wrapping_mul(h2)) % nbits;
+                b.words[(bit / 64) as usize] |= 1 << (bit % 64);
+            }
+        }
+        b
+    }
+    fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(9 + self.words.len() * 8);
+        out.extend_from_slice(&self.nbits.to_le_bytes());
+        out.push(self.k);
+        for w in &self.words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out
+    }
+    fn parse(b: &[u8]) -> Result<Self> {
+        let mut r = Rd::new(b);
+        let nbits = r.u64()?;
+        let k = r.u8()?;
+        if nbits == 0 || nbits % 64 != 0 || k == 0 || k > 32 || (nbits / 8) as usize != r.remaining() {
+            return Err(Error::corrupt("bloom filter header invalid"));
+        }
+        let words = r
+            .rest()
+            .chunks_exact(8)
+            .map(|c| u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+            .collect();
+        Ok(Bloom { nbits, k, words })
+    }
+    pub fn may_contain(&self, key: &[u8]) -> bool {
+        let h = hash_bytes(key);
+        let (h1, h2) = (h, (h >> 32) | 1);
+        (0..self.k as u64).all(|i| {
+            let bit = h1.wrapping_add(i.wrapping_mul(h2)) % self.nbits;
+            self.words
+                .get((bit / 64) as usize)
+                .is_some_and(|w| w >> (bit % 64) & 1 == 1)
+        })
+    }
+}
+
+// ============================================================ чтение
+
+#[derive(Clone, Copy, Debug)]
+pub struct BlockMeta {
+    pub off: u64,
+    pub len: u32,
+    pub crc: u32,
+    pub null_count: u32,
+    pub has_minmax: bool,
+    pub min: u64,
+    pub max: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct KwMeta {
+    pub dict_count: u32,
+    idx: (u64, u32, u32),
+    inv: (u64, u64),
+    bloom: (u64, u32, u32),
+}
+impl KwMeta {
+    pub fn has_inverted(&self) -> bool {
+        self.inv.1 > 0
+    }
+    pub fn has_bloom(&self) -> bool {
+        self.bloom.1 > 0
+    }
+}
+
+#[derive(Debug)]
+pub struct ColumnMeta {
+    pub id: u32,
+    pub ty: ColType,
+    pub blocks: Vec<BlockMeta>,
+    pub kw: Option<KwMeta>,
+}
+
+struct DictIndex {
+    chunks: Vec<(u64, u32, u32)>,
+    first: StrVec,
+}
+
+#[derive(Clone, Copy)]
+struct DirEnt {
+    id: u32,
+    meta_len: u32,
+    meta_off: u64,
+    meta_crc: u32,
+    ty: ColType,
+}
+
+const K_BLOCK: u8 = 0;
+const K_META: u8 = 1;
+const K_DICT_IDX: u8 = 2;
+const K_DICT_CHUNK: u8 = 3;
+const K_BLOOM: u8 = 4;
+const K_POSTINGS: u8 = 5;
+
+pub struct SegmentReader {
+    storage: Arc<dyn Storage>,
+    path: String,
+    file_id: u64,
+    cache: Arc<BlockCache>,
+    version: u32,
+    block_rows: u32,
+    num_rows: u64,
+    data_end: u64,
+    dir: Vec<DirEnt>,
+}
+
+impl std::fmt::Debug for SegmentReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "SegmentReader({}, rows={}, cols={})",
+            self.path,
+            self.num_rows,
+            self.dir.len()
+        )
+    }
+}
+
+impl SegmentReader {
+    /// Открыть сегмент: одно чтение хвоста файла (футер + каталог колонок).
+    pub fn open(storage: Arc<dyn Storage>, path: &str, cache: Arc<BlockCache>) -> Result<Arc<Self>> {
+        let size = storage.size(path)?;
+        if size < (8 + FOOTER_LEN) as u64 {
+            return Err(Error::corrupt(format!(
+                "{path}: file too small for a segment ({size} bytes)"
+            )));
+        }
+        let tail_len = size.min(64 * 1024) as usize;
+        let tail_off = size - tail_len as u64;
+        let tail = storage.read_at(path, tail_off, tail_len)?;
+        let f = &tail[tail_len - FOOTER_LEN..];
+        if &f[40..48] != MAGIC_FOOT {
+            return Err(Error::corrupt(format!("{path}: bad footer magic")));
+        }
+        let mut r = Rd::new(f);
+        let version = r.u32()?;
+        let block_rows = r.u32()?;
+        let num_rows = r.u64()?;
+        let num_cols = r.u32()? as usize;
+        let dir_crc = r.u32()?;
+        let dir_off = r.u64()?;
+        let fcrc = r.u32()?;
+        // Диспетчеризация по версии формата: старые версии читаются своими ветками.
+        match version {
+            1 => {}
+            v => {
+                return Err(Error::Unsupported(format!(
+                    "{path}: segment format version {v} (supported: 1..={FORMAT_VERSION})"
+                )))
+            }
+        }
+        if fcrc != crc(&f[..32]) {
+            METRICS.checksum_failures_total.inc();
+            return Err(Error::corrupt(format!("{path}: footer checksum mismatch")));
+        }
+        let dir_len = num_cols
+            .checked_mul(DIR_ENTRY)
+            .ok_or_else(|| Error::corrupt("directory size overflow"))?;
+        let footer_off = size - FOOTER_LEN as u64;
+        if !(16..=1 << 20).contains(&block_rows)
+            || num_rows > u32::MAX as u64
+            || dir_off < 8
+            || dir_off.checked_add(dir_len as u64) != Some(footer_off)
+        {
+            return Err(Error::corrupt(format!("{path}: footer fields out of range")));
+        }
+        let dir_bytes: std::borrow::Cow<'_, [u8]> = if dir_off >= tail_off {
+            let s = (dir_off - tail_off) as usize;
+            std::borrow::Cow::Borrowed(&tail[s..s + dir_len])
+        } else {
+            std::borrow::Cow::Owned(storage.read_at(path, dir_off, dir_len)?)
+        };
+        if crc(&dir_bytes) != dir_crc {
+            METRICS.checksum_failures_total.inc();
+            return Err(Error::corrupt(format!("{path}: column directory checksum mismatch")));
+        }
+        let mut dir = Vec::with_capacity(num_cols);
+        let mut prev: Option<u32> = None;
+        for e in dir_bytes.chunks_exact(DIR_ENTRY) {
+            let mut r = Rd::new(e);
+            let ent = DirEnt {
+                id: r.u32()?,
+                meta_len: r.u32()?,
+                meta_off: r.u64()?,
+                meta_crc: r.u32()?,
+                ty: ColType::from_u8(r.u8()?)?,
+            };
+            if prev.is_some_and(|p| p >= ent.id) || ent.meta_off < 8 || ent.meta_off + ent.meta_len as u64 > dir_off {
+                return Err(Error::corrupt(format!("{path}: column directory entry invalid")));
+            }
+            prev = Some(ent.id);
+            dir.push(ent);
+        }
+        let file_id = hash_bytes(path.as_bytes()) ^ cdb_common::hash::hash_u64(size ^ ((dir_crc as u64) << 32));
+        Ok(Arc::new(SegmentReader {
+            storage,
+            path: path.to_string(),
+            file_id,
+            cache,
+            version,
+            block_rows,
+            num_rows,
+            data_end: dir_off,
+            dir,
+        }))
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+    pub fn version(&self) -> u32 {
+        self.version
+    }
+    pub fn num_rows(&self) -> u64 {
+        self.num_rows
+    }
+    pub fn block_rows(&self) -> usize {
+        self.block_rows as usize
+    }
+    pub fn num_blocks(&self) -> usize {
+        (self.num_rows as usize).div_ceil(self.block_rows as usize)
+    }
+    /// Число строк в блоке `b`.
+    pub fn rows_in_block(&self, b: usize) -> usize {
+        let br = self.block_rows as usize;
+        (self.num_rows as usize).saturating_sub(b * br).min(br)
+    }
+    pub fn column_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.dir.iter().map(|d| d.id)
+    }
+
+    fn dir_entry(&self, id: u32) -> Option<&DirEnt> {
+        // плотные id: прямое попадание за O(1); иначе двоичный поиск по фиксированным записям
+        if let Some(e) = self.dir.get(id as usize).filter(|e| e.id == id) {
+            return Some(e);
+        }
+        self.dir.binary_search_by_key(&id, |e| e.id).ok().map(|i| &self.dir[i])
+    }
+    pub fn column_type(&self, id: u32) -> Option<ColType> {
+        self.dir_entry(id).map(|e| e.ty)
+    }
+
+    fn key(&self, kind: u8, a: u32, b: u32) -> CacheKey {
+        CacheKey {
+            file: self.file_id,
+            kind,
+            a,
+            b,
+        }
+    }
+
+    fn read_checked(&self, off: u64, len: usize, want_crc: u32, what: &str) -> Result<Vec<u8>> {
+        if off < 8 || off.checked_add(len as u64).is_none_or(|e| e > self.data_end) {
+            return Err(Error::corrupt(format!("{}: {what} range out of bounds", self.path)));
+        }
+        let t = Instant::now();
+        let b = self.storage.read_at(&self.path, off, len)?;
+        METRICS.stage_read_seconds.observe(t.elapsed());
+        if crc(&b) != want_crc {
+            METRICS.checksum_failures_total.inc();
+            return Err(Error::corrupt(format!(
+                "{}: {what} checksum mismatch at offset {off}",
+                self.path
+            )));
+        }
+        Ok(b)
+    }
+
+    /// Метаданные колонки; `None` — колонки в сегменте нет (все значения null).
+    pub fn column(&self, id: u32) -> Result<Option<Arc<ColumnMeta>>> {
+        let Some(ent) = self.dir_entry(id).copied() else {
+            return Ok(None);
+        };
+        let key = self.key(K_META, id, 0);
+        if let Some(m) = self.cache.get_as::<ColumnMeta>(&key) {
+            return Ok(Some(m));
+        }
+        let b = self.read_checked(ent.meta_off, ent.meta_len as usize, ent.meta_crc, "column metadata")?;
+        let mut r = Rd::new(&b);
+        let nblocks = r.u32()? as usize;
+        if nblocks != self.num_blocks() {
+            return Err(Error::corrupt(format!(
+                "{}: column {id} has {nblocks} blocks, expected {}",
+                self.path,
+                self.num_blocks()
+            )));
+        }
+        let kw = if ent.ty == ColType::Keyword {
+            Some(KwMeta {
+                dict_count: r.u32()?,
+                idx: (r.u64()?, r.u32()?, r.u32()?),
+                inv: (r.u64()?, r.u64()?),
+                bloom: (r.u64()?, r.u32()?, r.u32()?),
+            })
+        } else {
+            None
+        };
+        if r.remaining() != nblocks * BLOCK_ENTRY {
+            return Err(Error::corrupt(format!(
+                "{}: column {id} metadata size mismatch",
+                self.path
+            )));
+        }
+        let mut blocks = Vec::with_capacity(nblocks);
+        for _ in 0..nblocks {
+            blocks.push(BlockMeta {
+                off: r.u64()?,
+                len: r.u32()?,
+                crc: r.u32()?,
+                null_count: r.u32()?,
+                has_minmax: r.u8()? != 0,
+                min: r.u64()?,
+                max: r.u64()?,
+            });
+        }
+        let m = Arc::new(ColumnMeta {
+            id,
+            ty: ent.ty,
+            blocks,
+            kw,
+        });
+        self.cache.insert(key, m.clone(), 64 + nblocks * 40);
+        Ok(Some(m))
+    }
+
+    /// Блок колонки (закодированный, без общего сжатия) — из кэша или с диска с проверкой CRC.
+    pub fn block(&self, meta: &ColumnMeta, b: usize) -> Result<Arc<EncodedBlock>> {
+        let key = self.key(K_BLOCK, meta.id, b as u32);
+        if let Some(blk) = self.cache.get_as::<EncodedBlock>(&key) {
+            return Ok(blk);
+        }
+        let bm = meta
+            .blocks
+            .get(b)
+            .ok_or_else(|| Error::invalid(format!("block {b} out of range")))?;
+        let stored = self.read_checked(bm.off, bm.len as usize, bm.crc, "block")?;
+        METRICS.blocks_read_total.inc();
+        let t = Instant::now();
+        let blk = Arc::new(EncodedBlock::parse(meta.ty.kind(), self.rows_in_block(b), &stored)?);
+        METRICS.stage_decode_seconds.observe(t.elapsed());
+        self.cache.insert(key, blk.clone(), blk.heap_bytes());
+        Ok(blk)
+    }
+
+    fn kw(meta: &ColumnMeta) -> Result<&KwMeta> {
+        meta.kw
+            .as_ref()
+            .ok_or_else(|| Error::invalid(format!("column {} is not a keyword column", meta.id)))
+    }
+
+    fn dict_index(&self, meta: &ColumnMeta) -> Result<Arc<DictIndex>> {
+        let kw = Self::kw(meta)?;
+        let key = self.key(K_DICT_IDX, meta.id, 0);
+        if let Some(i) = self.cache.get_as::<DictIndex>(&key) {
+            return Ok(i);
+        }
+        let b = self.read_checked(kw.idx.0, kw.idx.1 as usize, kw.idx.2, "dictionary index")?;
+        let mut r = Rd::new(&b);
+        let n = r.u32()? as usize;
+        if n != (kw.dict_count as usize).div_ceil(DICT_CHUNK) {
+            return Err(Error::corrupt("dictionary chunk count mismatch"));
+        }
+        let mut chunks = Vec::with_capacity(n);
+        let mut first = StrVec::with_capacity(n, 0);
+        for _ in 0..n {
+            chunks.push((r.u64()?, r.u32()?, r.u32()?));
+            let l = r.u32()? as usize;
+            first.push(r.take(l)?);
+        }
+        let idx = Arc::new(DictIndex { chunks, first });
+        self.cache
+            .insert(key, idx.clone(), 64 + n * 16 + idx.first.heap_bytes());
+        Ok(idx)
+    }
+
+    fn dict_chunk(&self, meta: &ColumnMeta, idx: &DictIndex, c: usize) -> Result<Arc<StrVec>> {
+        let key = self.key(K_DICT_CHUNK, meta.id, c as u32);
+        if let Some(ch) = self.cache.get_as::<StrVec>(&key) {
+            return Ok(ch);
+        }
+        let (off, len, crc) = *idx
+            .chunks
+            .get(c)
+            .ok_or_else(|| Error::corrupt("dictionary chunk out of range"))?;
+        let stored = self.read_checked(off, len as usize, crc, "dictionary chunk")?;
+        let raw = compress::unwrap(&stored)?;
+        let mut r = Rd::new(&raw);
+        let n = r.u32()? as usize;
+        let expect = (Self::kw(meta)?.dict_count as usize - c * DICT_CHUNK).min(DICT_CHUNK);
+        if n != expect {
+            return Err(Error::corrupt("dictionary chunk entry count mismatch"));
+        }
+        let lens: Vec<usize> = (0..n).map(|_| r.u32().map(|v| v as usize)).collect::<Result<_>>()?;
+        let mut sv = StrVec::with_capacity(n, r.remaining());
+        for l in lens {
+            sv.push(r.take(l)?);
+        }
+        let sv = Arc::new(sv);
+        self.cache.insert(key, sv.clone(), 64 + sv.heap_bytes());
+        Ok(sv)
+    }
+
+    /// Строка по коду словаря.
+    pub fn dict_get(&self, meta: &ColumnMeta, code: u32) -> Result<Vec<u8>> {
+        if code >= Self::kw(meta)?.dict_count {
+            return Err(Error::corrupt(format!("dictionary code {code} out of range")));
+        }
+        let idx = self.dict_index(meta)?;
+        let ch = self.dict_chunk(meta, &idx, code as usize / DICT_CHUNK)?;
+        Ok(ch.get(code as usize % DICT_CHUNK).to_vec())
+    }
+
+    /// Число значений словаря, строго меньших `key` (`inclusive = false`) или ≤ `key` (`true`).
+    /// Словарь отсортирован по байтам, поэтому диапазон строк превращается в диапазон кодов.
+    pub fn dict_rank(&self, meta: &ColumnMeta, key: &[u8], inclusive: bool) -> Result<u32> {
+        let idx = self.dict_index(meta)?;
+        let n = idx.first.len();
+        // последний чанк, первый ключ которого ≤ key (или < key)
+        let pp = partition_point(n, |i| {
+            if inclusive {
+                idx.first.get(i) <= key
+            } else {
+                idx.first.get(i) < key
+            }
+        });
+        if pp == 0 {
+            return Ok(0);
+        }
+        let c = pp - 1;
+        let ch = self.dict_chunk(meta, &idx, c)?;
+        let within = partition_point(ch.len(), |i| if inclusive { ch.get(i) <= key } else { ch.get(i) < key });
+        Ok((c * DICT_CHUNK + within) as u32)
+    }
+
+    /// Код значения, если оно есть в словаре сегмента.
+    pub fn dict_lookup(&self, meta: &ColumnMeta, key: &[u8]) -> Result<Option<u32>> {
+        if let Some(false) = self.bloom_may_contain(meta, key)? {
+            return Ok(None);
+        }
+        let lo = self.dict_rank(meta, key, false)?;
+        let hi = self.dict_rank(meta, key, true)?;
+        Ok((hi > lo).then_some(lo))
+    }
+
+    /// Проверка bloom-фильтра; `None` — фильтра нет.
+    pub fn bloom_may_contain(&self, meta: &ColumnMeta, key_bytes: &[u8]) -> Result<Option<bool>> {
+        let kw = Self::kw(meta)?;
+        if !kw.has_bloom() {
+            return Ok(None);
+        }
+        let key = self.key(K_BLOOM, meta.id, 0);
+        let bloom = match self.cache.get_as::<Bloom>(&key) {
+            Some(b) => b,
+            None => {
+                let b = self.read_checked(kw.bloom.0, kw.bloom.1 as usize, kw.bloom.2, "bloom filter")?;
+                let bl = Arc::new(Bloom::parse(&b)?);
+                self.cache.insert(key, bl.clone(), 32 + bl.words.len() * 8);
+                bl
+            }
+        };
+        Ok(Some(bloom.may_contain(key_bytes)))
+    }
+
+    /// Строки со значением `code` из обратного индекса; `None` — индекса у колонки нет.
+    pub fn postings(&self, meta: &ColumnMeta, code: u32) -> Result<Option<Arc<RoaringBitmap>>> {
+        let kw = Self::kw(meta)?;
+        if !kw.has_inverted() {
+            return Ok(None);
+        }
+        if code >= kw.dict_count {
+            return Err(Error::corrupt(format!("postings code {code} out of range")));
+        }
+        let key = self.key(K_POSTINGS, meta.id, code);
+        if let Some(b) = self.cache.get_as::<RoaringBitmap>(&key) {
+            return Ok(Some(b));
+        }
+        let (inv_off, inv_len) = kw.inv;
+        let bad = || Error::corrupt(format!("{}: inverted index entry invalid", self.path));
+        if inv_off.checked_add(inv_len).is_none_or(|e| e > self.data_end) || inv_len < (kw.dict_count as u64 + 1) * 8 {
+            return Err(bad());
+        }
+        let t = Instant::now();
+        let o = self.storage.read_at(&self.path, inv_off + code as u64 * 8, 16)?;
+        let mut r = Rd::new(&o);
+        let (s, e) = (r.u64()?, r.u64()?);
+        if s < (kw.dict_count as u64 + 1) * 8 || e < s + 4 || e > inv_len || e - s > (1 << 30) {
+            return Err(bad());
+        }
+        let b = self.storage.read_at(&self.path, inv_off + s, (e - s) as usize)?;
+        METRICS.stage_read_seconds.observe(t.elapsed());
+        let want = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        if crc(&b[4..]) != want {
+            METRICS.checksum_failures_total.inc();
+            return Err(Error::corrupt(format!("{}: postings checksum mismatch", self.path)));
+        }
+        let bm = RoaringBitmap::deserialize_from(&b[4..]).map_err(|e| Error::corrupt(format!("postings: {e}")))?;
+        if bm.max().is_some_and(|m| m as u64 >= self.num_rows) {
+            return Err(bad());
+        }
+        let bm = Arc::new(bm);
+        self.cache.insert(key, bm.clone(), 32 + bm.serialized_size());
+        Ok(Some(bm))
+    }
+}
+
+fn partition_point(n: usize, pred: impl Fn(usize) -> bool) -> usize {
+    let (mut lo, mut hi) = (0, n);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if pred(mid) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}

@@ -1,0 +1,28 @@
+# cargo-fuzz (нужен nightly): cargo +nightly fuzz run segment_read
+[package]
+name = "cdb-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+cdb-codec = { path = "../crates/cdb-codec" }
+cdb-format = { path = "../crates/cdb-format" }
+
+[workspace]
+
+[[bin]]
+name = "segment_read"
+path = "fuzz_targets/segment_read.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "block_decode"
+path = "fuzz_targets/block_decode.rs"
+test = false
+doc = false
