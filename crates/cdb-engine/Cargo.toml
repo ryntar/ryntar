@@ -1,0 +1,6 @@
+[package]
+name = "cdb-engine"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

@@ -1,0 +1,15 @@
+[package]
+name = "cdb-common"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+toml.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "common"
+harness = false

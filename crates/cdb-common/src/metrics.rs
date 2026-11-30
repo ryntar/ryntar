@@ -1,0 +1,186 @@
+//! Метрики на атомиках и экспорт в текстовом формате Prometheus.
+use std::fmt::Write;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::time::Duration;
+
+#[derive(Default)]
+pub struct Counter(AtomicU64);
+impl Counter {
+    pub const fn new() -> Self {
+        Counter(AtomicU64::new(0))
+    }
+    #[inline]
+    pub fn inc(&self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+    #[inline]
+    pub fn add(&self, n: u64) {
+        self.0.fetch_add(n, Ordering::Relaxed);
+    }
+    pub fn get(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+#[derive(Default)]
+pub struct Gauge(AtomicI64);
+impl Gauge {
+    pub const fn new() -> Self {
+        Gauge(AtomicI64::new(0))
+    }
+    pub fn set(&self, v: i64) {
+        self.0.store(v, Ordering::Relaxed);
+    }
+    pub fn add(&self, v: i64) {
+        self.0.fetch_add(v, Ordering::Relaxed);
+    }
+    pub fn get(&self) -> i64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+const NB: usize = 28; // границы 2^i микросекунд: 1 мкс … ~134 с
+
+/// Гистограмма задержек с экспоненциальными корзинами.
+pub struct Histogram {
+    buckets: [AtomicU64; NB],
+    sum_ns: AtomicU64,
+    count: AtomicU64,
+}
+impl Default for Histogram {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl Histogram {
+    pub const fn new() -> Self {
+        const Z: AtomicU64 = AtomicU64::new(0);
+        Histogram {
+            buckets: [Z; NB],
+            sum_ns: Z,
+            count: Z,
+        }
+    }
+    #[inline]
+    pub fn observe(&self, d: Duration) {
+        let ns = d.as_nanos() as u64;
+        let us = ns / 1000;
+        let idx = if us == 0 {
+            0
+        } else {
+            (64 - us.leading_zeros() as usize).min(NB - 1)
+        };
+        self.buckets[idx].fetch_add(1, Ordering::Relaxed);
+        self.sum_ns.fetch_add(ns, Ordering::Relaxed);
+        self.count.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn count(&self) -> u64 {
+        self.count.load(Ordering::Relaxed)
+    }
+    /// Оценка квантиля по верхней границе корзины, секунды.
+    pub fn quantile(&self, q: f64) -> f64 {
+        let total = self.count();
+        if total == 0 {
+            return 0.0;
+        }
+        let target = (q * total as f64).ceil() as u64;
+        let mut acc = 0;
+        for (i, b) in self.buckets.iter().enumerate() {
+            acc += b.load(Ordering::Relaxed);
+            if acc >= target {
+                return (1u64 << i) as f64 / 1e6;
+            }
+        }
+        (1u64 << (NB - 1)) as f64 / 1e6
+    }
+    fn render(&self, name: &str, help: &str, out: &mut String) {
+        let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} histogram");
+        let mut acc = 0;
+        for (i, b) in self.buckets.iter().enumerate() {
+            acc += b.load(Ordering::Relaxed);
+            let _ = writeln!(out, "{name}_bucket{{le=\"{}\"}} {acc}", (1u64 << i) as f64 / 1e6);
+        }
+        let _ = writeln!(out, "{name}_bucket{{le=\"+Inf\"}} {}", self.count());
+        let _ = writeln!(out, "{name}_sum {}", self.sum_ns.load(Ordering::Relaxed) as f64 / 1e9);
+        let _ = writeln!(out, "{name}_count {}", self.count());
+    }
+}
+
+macro_rules! metrics {
+    ($( $kind:ident $name:ident $help:literal ),* $(,)?) => {
+        /// Все метрики процесса. Статические → обновление без блокировок и выделений.
+        pub struct Metrics { $(pub $name: $kind),* }
+        pub static METRICS: Metrics = Metrics { $($name: $kind::new()),* };
+        impl Metrics {
+            pub fn render_prometheus(&self, out: &mut String) {
+                $( metrics!(@render $kind, self.$name, concat!("coredb_", stringify!($name)), $help, out); )*
+            }
+        }
+    };
+    (@render Counter, $m:expr, $n:expr, $h:expr, $out:expr) => {
+        let _ = writeln!($out, "# HELP {} {}\n# TYPE {} counter\n{} {}", $n, $h, $n, $n, $m.get());
+    };
+    (@render Gauge, $m:expr, $n:expr, $h:expr, $out:expr) => {
+        let _ = writeln!($out, "# HELP {} {}\n# TYPE {} gauge\n{} {}", $n, $h, $n, $n, $m.get());
+    };
+    (@render Histogram, $m:expr, $n:expr, $h:expr, $out:expr) => { $m.render($n, $h, $out); };
+}
+
+metrics! {
+    Counter queries_total "Queries executed",
+    Counter queries_failed_total "Queries failed",
+    Counter queries_rejected_memory_total "Queries rejected by memory budget",
+    Counter slow_queries_total "Queries slower than the slow-log threshold",
+    Histogram query_seconds "Query latency",
+    Histogram stage_read_seconds "Time spent reading blocks from storage",
+    Histogram stage_decode_seconds "Time spent decoding blocks",
+    Counter rows_scanned_total "Rows examined by scans",
+    Counter blocks_read_total "Blocks read from storage",
+    Counter blocks_pruned_total "Blocks skipped by min/max or index",
+    Counter bytes_read_total "Bytes read from storage",
+    Counter bytes_written_total "Bytes written to storage",
+    Counter cache_hits_total "Block cache hits",
+    Counter cache_misses_total "Block cache misses",
+    Counter cache_evictions_total "Block cache evictions",
+    Gauge cache_bytes "Bytes held by the block cache",
+    Gauge memory_used_bytes "Tracked memory in use",
+    Gauge memory_limit_bytes "Configured memory limit",
+    Counter ingest_rows_total "Rows ingested",
+    Counter ingest_batches_total "Batches committed",
+    Histogram ingest_commit_seconds "Batch commit latency",
+    Counter merges_total "Segment merges completed",
+    Counter segments_written_total "Segments written",
+    Counter replication_files_total "Files copied by replication",
+    Counter replication_bytes_total "Bytes copied by replication",
+    Counter checksum_failures_total "Checksum mismatches detected",
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn prometheus_text() {
+        let h = Histogram::new();
+        h.observe(Duration::from_micros(3));
+        h.observe(Duration::from_millis(2));
+        h.observe(Duration::from_secs(1000));
+        assert_eq!(h.count(), 3);
+        assert!(h.quantile(0.5) >= 0.002 && h.quantile(0.5) <= 0.0041);
+        let mut s = String::new();
+        h.render("x_seconds", "help", &mut s);
+        assert!(s.contains("x_seconds_bucket{le=\"0.000004\"} 1"));
+        assert!(s.contains("x_seconds_bucket{le=\"+Inf\"} 3"));
+        assert!(s.contains("x_seconds_count 3"));
+        METRICS.queries_total.inc();
+        METRICS.cache_bytes.set(42);
+        let mut out = String::new();
+        METRICS.render_prometheus(&mut out);
+        assert!(out.contains("# TYPE coredb_queries_total counter"));
+        assert!(out.contains("coredb_cache_bytes 42"));
+        assert!(out.contains("# TYPE coredb_query_seconds histogram"));
+        for line in out.lines().filter(|l| !l.starts_with('#')) {
+            let (_, v) = line.rsplit_once(' ').unwrap();
+            assert!(v.parse::<f64>().is_ok(), "{line}");
+        }
+    }
+}

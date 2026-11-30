@@ -1,0 +1,12 @@
+[package]
+name = "cdb-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "coredb"
+path = "src/main.rs"
+
+[dependencies]
+cdb-common.workspace = true
+signal-hook.workspace = true
