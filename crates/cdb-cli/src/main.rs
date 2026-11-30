@@ -6,9 +6,11 @@ use cdb_common::{log, Error, Result};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+mod tools;
+
 fn usage() -> String {
     let mut s = String::from(
-        "coredb <команда> [--config файл.toml] [опции]\n\nКоманды:\n  config   вывести итоговую конфигурацию (TOML)\n  serve    запустить узел и ждать SIGTERM/SIGINT\n  help     эта справка\n\nОпции (флаг --имя, переменная COREDB_ИМЯ, ключ TOML):\n",
+        "coredb <команда> [--config файл.toml] [опции]\n\nКоманды:\n  config   вывести итоговую конфигурацию (TOML)\n  serve    запустить узел и ждать SIGTERM/SIGINT\n  gen      сгенерировать и загрузить тестовую таблицу: --table T --rows N --doubles K [--shards S] [--batch-rows B] [--loaders L] [--compact]\n  compact  слить сегменты таблицы: --table T\n  bench    сквозные замеры на таблице: --table T [--iters N] [--cold-iters N]\n  help     эта справка\n\nОпции (флаг --имя, переменная COREDB_ИМЯ, ключ TOML):\n",
     );
     for (k, d, h) in config::OPTIONS {
         s.push_str(&format!(
@@ -97,6 +99,9 @@ fn run() -> Result<()> {
             Ok(())
         }
         "serve" => serve(&cli, &env, cfg),
+        "gen" => tools::gen(&cfg, &tools::Flags(cli.rest.clone())),
+        "bench" => tools::bench(&cfg, &tools::Flags(cli.rest.clone())),
+        "compact" => tools::compact(&cfg, &tools::Flags(cli.rest.clone())),
         other => Err(Error::InvalidArgument(format!(
             "неизвестная команда '{other}'; см. coredb help"
         ))),

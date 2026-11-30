@@ -321,7 +321,7 @@ impl ColSource for BlockSource<'_> {
         if blk.all_null() {
             return Ok(Loaded::AllNull);
         }
-        blk.decode_f64(out)?;
+        cdb_common::stage::timed(cdb_common::stage::Stage::Decode, || blk.decode_f64(out))?;
         Ok(Loaded::Values(blk.validity()))
     }
 }

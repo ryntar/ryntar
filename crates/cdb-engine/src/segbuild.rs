@@ -134,17 +134,48 @@ pub fn write_segment(
             return Err(Error::invalid(format!("batch column {id} is not in the schema")));
         }
     }
+    if batch.columns.is_empty() && batch.rows > 0 {
+        return Err(Error::invalid("batch has rows but no columns"));
+    }
     let perm = sort_permutation(schema, batch);
+    write_segment_with(
+        storage,
+        path,
+        schema,
+        perm.as_deref(),
+        opts,
+        &mut |def| Ok(batch.column(def.id).map(std::borrow::Cow::Borrowed)),
+        &mut |_| {},
+    )
+}
+
+/// Потоковая запись сегмента: колонки запрашиваются по одной (в памяти одновременно одна колонка),
+/// `perm` — порядок строк, `progress(байт записано)` вызывается после каждой колонки (для ограничения скорости).
+pub fn write_segment_with<'a>(
+    storage: &dyn Storage,
+    path: &str,
+    schema: &TableSchema,
+    perm: Option<&[u32]>,
+    opts: WriteOpts,
+    get: &mut dyn FnMut(&crate::schema::ColumnDef) -> Result<Option<std::borrow::Cow<'a, Array>>>,
+    progress: &mut dyn FnMut(u64),
+) -> Result<SegmentSummary> {
     let mut w = SegmentWriter::create(storage, path, opts)?;
     for def in &schema.columns {
-        let Some(a) = batch.column(def.id) else { continue };
-        let validity = match &perm {
+        let Some(a) = get(def)? else { continue };
+        let a: &Array = &a;
+        let n = a.len();
+        let validity = match perm {
             Some(p) => gather_validity(a.validity(), p),
             None => a.validity().cloned(),
         };
         let validity = validity.as_ref();
+        let kopts = KeywordOpts {
+            inverted: def.inverted,
+            bloom: def.bloom || def.id == schema.doc_key,
+        };
         match (def.ty, a) {
-            (ColType::F64, Array::F64 { values, .. }) => match &perm {
+            (ColType::F64, Array::F64 { values, .. }) => match perm {
                 Some(p) => w.write_f64(
                     def.id,
                     &p.iter().map(|i| values[*i as usize]).collect::<Vec<_>>(),
@@ -153,13 +184,13 @@ pub fn write_segment(
                 None => w.write_f64(def.id, values, validity)?,
             },
             (ColType::F64, Array::I64 { values, .. }) => {
-                let v: Vec<f64> = match &perm {
+                let v: Vec<f64> = match perm {
                     Some(p) => p.iter().map(|i| values[*i as usize] as f64).collect(),
                     None => values.iter().map(|x| *x as f64).collect(),
                 };
                 w.write_f64(def.id, &v, validity)?
             }
-            (ColType::I64, Array::I64 { values, .. }) => match &perm {
+            (ColType::I64, Array::I64 { values, .. }) => match perm {
                 Some(p) => w.write_i64(
                     def.id,
                     &p.iter().map(|i| values[*i as usize]).collect::<Vec<_>>(),
@@ -167,30 +198,20 @@ pub fn write_segment(
                 )?,
                 None => w.write_i64(def.id, values, validity)?,
             },
-            (ColType::Keyword, Array::Str { values, .. }) => {
-                let kopts = KeywordOpts {
-                    inverted: def.inverted,
-                    bloom: def.bloom || def.id == schema.doc_key,
-                };
-                match &perm {
-                    Some(p) => {
-                        let mut s = StrVec::with_capacity(p.len(), values.data_len());
-                        for i in p {
-                            s.push(values.get(*i as usize));
-                        }
-                        w.write_keyword(def.id, &s, validity, kopts)?
+            (ColType::Keyword, Array::Str { values, .. }) => match perm {
+                Some(p) => {
+                    let mut s = StrVec::with_capacity(p.len(), values.data_len());
+                    for i in p {
+                        s.push(values.get(*i as usize));
                     }
-                    None => w.write_keyword(def.id, values, validity, kopts)?,
+                    w.write_keyword(def.id, &s, validity, kopts)?
                 }
-            }
+                None => w.write_keyword(def.id, values, validity, kopts)?,
+            },
             (ColType::Keyword, Array::Dict { codes, dict, .. }) => {
-                let kopts = KeywordOpts {
-                    inverted: def.inverted,
-                    bloom: def.bloom || def.id == schema.doc_key,
-                };
-                let mut s = StrVec::with_capacity(batch.rows, 0);
-                for i in 0..batch.rows {
-                    let src = perm.as_ref().map_or(i, |p| p[i] as usize);
+                let mut s = StrVec::with_capacity(n, 0);
+                for i in 0..n {
+                    let src = perm.map_or(i, |p| p[i] as usize);
                     s.push(dict.get(codes[src] as usize));
                 }
                 w.write_keyword(def.id, &s, validity, kopts)?
@@ -202,9 +223,7 @@ pub fn write_segment(
                 )))
             }
         }
-    }
-    if batch.columns.is_empty() && batch.rows > 0 {
-        return Err(Error::invalid("batch has rows but no columns"));
+        progress(w.position());
     }
     w.finish()
 }

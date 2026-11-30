@@ -405,6 +405,10 @@ impl FaultyStorage {
     pub fn crashed(&self) -> bool {
         self.crashed.load(Ordering::SeqCst)
     }
+    /// Остаток «бюджета» записи (для измерения объёма записи операции).
+    pub fn remaining(&self) -> i64 {
+        self.budget.load(Ordering::SeqCst)
+    }
     fn check(&self, cost: i64) -> Result<()> {
         if let Ok(mut o) = self.ops.lock() {
             *o += 1;

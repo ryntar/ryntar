@@ -286,8 +286,9 @@ pub fn segment_topn(
                 }
                 Ok((tk, nulls))
             };
-            let first = process(head);
-            let mut parts: Vec<Result<(TopK, Vec<u32>)>> = tail.par_chunks(chunk).map(process).collect();
+            let first = view.scope(|| process(head));
+            let mut parts: Vec<Result<(TopK, Vec<u32>)>> =
+                tail.par_chunks(chunk).map(|p| view.scope(|| process(p))).collect();
             parts.insert(0, first);
             let mut acc = TopK::new(k);
             for p in parts {
@@ -309,22 +310,24 @@ pub fn segment_topn(
             let parts: Vec<Result<(TopK, Vec<u32>)>> = blocks
                 .par_chunks(chunk)
                 .map(|part| {
-                    let mut ev = ce.evaluator();
-                    let mut tk = TopK::new(k);
-                    let mut nulls = Vec::new();
-                    for &b in part {
-                        let r = block_range(b);
-                        let (vals, valid) = ev.eval_num_block(view, b)?;
-                        for row in sel.range(r.clone()) {
-                            let i = (row - r.start) as usize;
-                            if valid.is_none_or(|v| v.get(i)) {
-                                tk.offer(ord_of(f64_key(vals[i]), sort.desc), row);
-                            } else {
-                                nulls.push(row);
+                    view.scope(|| {
+                        let mut ev = ce.evaluator();
+                        let mut tk = TopK::new(k);
+                        let mut nulls = Vec::new();
+                        for &b in part {
+                            let r = block_range(b);
+                            let (vals, valid) = ev.eval_num_block(view, b)?;
+                            for row in sel.range(r.clone()) {
+                                let i = (row - r.start) as usize;
+                                if valid.is_none_or(|v| v.get(i)) {
+                                    tk.offer(ord_of(f64_key(vals[i]), sort.desc), row);
+                                } else {
+                                    nulls.push(row);
+                                }
                             }
                         }
-                    }
-                    Ok((tk, nulls))
+                        Ok((tk, nulls))
+                    })
                 })
                 .collect();
             let mut acc = TopK::new(k);

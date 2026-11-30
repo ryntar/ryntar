@@ -26,6 +26,8 @@ pub struct Scratch {
 pub struct SegmentView {
     pub reader: Arc<SegmentReader>,
     pub deletes: Option<Arc<RoaringBitmap>>,
+    /// Профиль текущего запроса: в него рабочие потоки складывают времена стадий.
+    pub profile: Option<Arc<cdb_common::stage::Profile>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -88,7 +90,26 @@ fn add_block_bits(sel: &mut RoaringBitmap, base: u32, bits: &Bitmap) {
 
 impl SegmentView {
     pub fn new(reader: Arc<SegmentReader>) -> Self {
-        SegmentView { reader, deletes: None }
+        SegmentView {
+            reader,
+            deletes: None,
+            profile: None,
+        }
+    }
+    pub fn with_profile(&self, profile: Arc<cdb_common::stage::Profile>) -> Self {
+        SegmentView {
+            reader: self.reader.clone(),
+            deletes: self.deletes.clone(),
+            profile: Some(profile),
+        }
+    }
+    /// Выполнить листовую задачу, отнеся её времена стадий к профилю запроса.
+    #[inline]
+    pub fn scope<T>(&self, f: impl FnOnce() -> T) -> T {
+        match &self.profile {
+            Some(p) => p.scope(f),
+            None => f(),
+        }
     }
     pub fn num_rows(&self) -> u32 {
         self.reader.num_rows() as u32

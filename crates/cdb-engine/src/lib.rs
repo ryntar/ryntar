@@ -9,6 +9,8 @@ pub mod query;
 pub mod scan;
 pub mod schema;
 pub mod segbuild;
+pub mod table;
+pub mod text;
 pub mod topn;
 
 pub use batch::{Array, Batch};

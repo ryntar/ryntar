@@ -1,0 +1,318 @@
+//! Текст: проверка UTF-8 при загрузке, нормализация NFC, интерфейсы правил сравнения и токенизаторов.
+//! Сами языковые токенизаторы здесь не реализуются — только точки расширения.
+use cdb_codec::Bitmap;
+use cdb_common::{Error, Result};
+use cdb_format::StrVec;
+use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::sync::Arc;
+use unicode_normalization::{is_nfc_quick, IsNormalized, UnicodeNormalization};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
+pub enum Utf8Policy {
+    /// Некорректные байты — ошибка загрузки.
+    #[default]
+    Reject,
+    /// Некорректные последовательности заменяются на U+FFFD.
+    Replace,
+}
+
+/// Проверить (и при необходимости исправить/нормализовать) строки колонки.
+/// Возвращает `Borrowed`, если ничего менять не пришлось.
+pub fn sanitize<'a>(
+    values: &'a StrVec,
+    validity: Option<&Bitmap>,
+    policy: Utf8Policy,
+    nfc: bool,
+    column: &str,
+) -> Result<Cow<'a, StrVec>> {
+    let mut out: Option<StrVec> = None;
+    for i in 0..values.len() {
+        let raw = values.get(i);
+        if validity.is_some_and(|v| !v.get(i)) {
+            if let Some(o) = &mut out {
+                o.push(b"");
+            }
+            continue;
+        }
+        let text: Cow<'_, str> = match std::str::from_utf8(raw) {
+            Ok(s) => Cow::Borrowed(s),
+            Err(e) => match policy {
+                Utf8Policy::Reject => {
+                    return Err(Error::invalid(format!(
+                        "column '{column}', row {i}: invalid UTF-8 at byte {}",
+                        e.valid_up_to()
+                    )));
+                }
+                Utf8Policy::Replace => String::from_utf8_lossy(raw),
+            },
+        };
+        let text: Cow<'_, str> = if nfc && is_nfc_quick(text.chars()) != IsNormalized::Yes {
+            Cow::Owned(text.nfc().collect())
+        } else {
+            text
+        };
+        match (&mut out, &text) {
+            (None, Cow::Borrowed(_)) => {}
+            (None, Cow::Owned(s)) => {
+                // первая изменённая строка: копируем всё, что было до неё
+                let mut o = StrVec::with_capacity(values.len(), values.data_len());
+                for j in 0..i {
+                    o.push(values.get(j));
+                }
+                o.push(s.as_bytes());
+                out = Some(o);
+            }
+            (Some(o), t) => o.push(t.as_bytes()),
+        }
+    }
+    Ok(match out {
+        Some(o) => Cow::Owned(o),
+        None => Cow::Borrowed(values),
+    })
+}
+
+/// Правило сравнения строк (collation). По умолчанию keyword сравниваются по байтам.
+pub trait Collation: Send + Sync {
+    fn name(&self) -> &str;
+    fn compare(&self, a: &str, b: &str) -> Ordering;
+    /// Ключ сортировки: побайтное сравнение ключей должно совпадать с `compare`.
+    fn sort_key(&self, s: &str, out: &mut Vec<u8>);
+}
+
+/// Побайтное сравнение (для UTF-8 совпадает с порядком кодовых точек).
+pub struct ByteCollation;
+impl Collation for ByteCollation {
+    fn name(&self) -> &str {
+        "bytes"
+    }
+    fn compare(&self, a: &str, b: &str) -> Ordering {
+        a.as_bytes().cmp(b.as_bytes())
+    }
+    fn sort_key(&self, s: &str, out: &mut Vec<u8>) {
+        out.extend_from_slice(s.as_bytes());
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Token {
+    /// Байтовые смещения в исходном тексте.
+    pub start: usize,
+    pub end: usize,
+    pub text: String,
+}
+
+/// Токенизатор языка (русский, китайский, арабский и т.д. подключаются снаружи).
+pub trait Tokenizer: Send + Sync {
+    fn name(&self) -> &str;
+    fn tokenize(&self, text: &str, emit: &mut dyn FnMut(Token));
+}
+
+/// Реестр подключаемых правил сравнения и токенизаторов.
+#[derive(Default)]
+pub struct TextRegistry {
+    collations: HashMap<String, Arc<dyn Collation>>,
+    tokenizers: HashMap<String, Arc<dyn Tokenizer>>,
+}
+
+impl TextRegistry {
+    pub fn new() -> Self {
+        let mut r = TextRegistry::default();
+        r.register_collation(Arc::new(ByteCollation));
+        r
+    }
+    pub fn register_collation(&mut self, c: Arc<dyn Collation>) {
+        self.collations.insert(c.name().to_string(), c);
+    }
+    pub fn register_tokenizer(&mut self, t: Arc<dyn Tokenizer>) {
+        self.tokenizers.insert(t.name().to_string(), t);
+    }
+    pub fn collation(&self, name: &str) -> Result<Arc<dyn Collation>> {
+        self.collations
+            .get(name)
+            .cloned()
+            .ok_or_else(|| Error::NotFound(format!("collation '{name}'")))
+    }
+    pub fn tokenizer(&self, name: &str) -> Result<Arc<dyn Tokenizer>> {
+        self.tokenizers
+            .get(name)
+            .cloned()
+            .ok_or_else(|| Error::NotFound(format!("tokenizer '{name}'")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MULTI: [&str; 12] = [
+        "clinic",
+        "Клиника",
+        "клиника",
+        "医院",
+        "病院",
+        "병원",
+        "عيادة",
+        "מרפאה",
+        "क्लिनिक",
+        "คลินิก",
+        "Größe",
+        "İstanbul 🏥",
+    ];
+
+    #[test]
+    fn utf8_validation_and_replacement() {
+        let mut v = StrVec::from_iter(MULTI.iter().map(|s| s.as_bytes()));
+        // корректные многоязычные строки проходят без копирования
+        assert!(matches!(
+            sanitize(&v, None, Utf8Policy::Reject, false, "c").unwrap(),
+            Cow::Borrowed(_)
+        ));
+        v.push(&[b'o', b'k', 0xff, 0xfe, b'!']);
+        v.push(&[0xe4, 0xb8]); // оборванная последовательность
+        v.push("после".as_bytes());
+        let err = sanitize(&v, None, Utf8Policy::Reject, false, "name")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("column 'name', row 12") && err.contains("byte 2"), "{err}");
+        let fixed = sanitize(&v, None, Utf8Policy::Replace, false, "name").unwrap();
+        assert_eq!(fixed.get(12), "ok\u{fffd}\u{fffd}!".as_bytes());
+        assert_eq!(fixed.get(13), "\u{fffd}".as_bytes());
+        assert_eq!(fixed.get(14), "после".as_bytes());
+        assert_eq!(fixed.get(3), "医院".as_bytes());
+        assert_eq!(fixed.len(), v.len());
+        // null-строки не проверяются
+        let valid = Bitmap::from_fn(v.len(), |i| i != 12 && i != 13);
+        assert!(sanitize(&v, Some(&valid), Utf8Policy::Reject, false, "c").is_ok());
+    }
+
+    #[test]
+    fn nfc_normalization() {
+        // «й» и «é» в разложенном виде (NFD) → составные символы
+        let v = StrVec::from_iter([
+            "и\u{306}од".as_bytes(),
+            "cafe\u{301}".as_bytes(),
+            "한\u{1100}\u{1161}".as_bytes(),
+            "plain".as_bytes(),
+            "가".as_bytes(),
+        ]);
+        let n = sanitize(&v, None, Utf8Policy::Reject, true, "c").unwrap();
+        assert_eq!(n.get(0), "йод".as_bytes());
+        assert_eq!(n.get(1), "café".as_bytes());
+        assert_eq!(n.get(2), "한가".as_bytes());
+        assert_eq!(n.get(3), b"plain");
+        // без опции строки не меняются
+        assert_eq!(
+            sanitize(&v, None, Utf8Policy::Reject, false, "c").unwrap().get(1),
+            "cafe\u{301}".as_bytes()
+        );
+        // уже нормализованные данные не копируются
+        let ok = StrVec::from_iter(MULTI.iter().map(|s| s.as_bytes()));
+        assert!(matches!(
+            sanitize(&ok, None, Utf8Policy::Reject, true, "c").unwrap(),
+            Cow::Borrowed(_)
+        ));
+    }
+
+    /// Пример подключаемого правила: без учёта регистра (простое приведение Unicode).
+    struct CaseInsensitive;
+    impl Collation for CaseInsensitive {
+        fn name(&self) -> &str {
+            "ci"
+        }
+        fn compare(&self, a: &str, b: &str) -> Ordering {
+            a.to_lowercase().cmp(&b.to_lowercase())
+        }
+        fn sort_key(&self, s: &str, out: &mut Vec<u8>) {
+            out.extend_from_slice(s.to_lowercase().as_bytes());
+        }
+    }
+
+    /// Пример подключаемого токенизатора: по пробельным символам Unicode.
+    struct Whitespace;
+    impl Tokenizer for Whitespace {
+        fn name(&self) -> &str {
+            "whitespace"
+        }
+        fn tokenize(&self, text: &str, emit: &mut dyn FnMut(Token)) {
+            let mut start = None;
+            for (i, ch) in text.char_indices().chain(std::iter::once((text.len(), ' '))) {
+                match (ch.is_whitespace(), start) {
+                    (false, None) => start = Some(i),
+                    (true, Some(s)) => {
+                        emit(Token {
+                            start: s,
+                            end: i,
+                            text: text[s..i].to_string(),
+                        });
+                        start = None;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pluggable_collations_and_tokenizers_on_multilingual_text() {
+        let mut reg = TextRegistry::new();
+        reg.register_collation(Arc::new(CaseInsensitive));
+        reg.register_tokenizer(Arc::new(Whitespace));
+        assert!(reg.collation("ru_RU").is_err());
+        assert!(reg.tokenizer("kuromoji").is_err());
+
+        // байтовый порядок = порядок кодовых точек: латиница < кириллица < иврит < арабский < деванагари < тайский < CJK < хангыль
+        let bytes = reg.collation("bytes").unwrap();
+        let mut sorted = MULTI.to_vec();
+        sorted.sort_by(|a, b| bytes.compare(a, b));
+        assert_eq!(
+            sorted,
+            vec![
+                "Größe",
+                "clinic",
+                "İstanbul 🏥",
+                "Клиника",
+                "клиника",
+                "מרפאה",
+                "عيادة",
+                "क्लिनिक",
+                "คลินิก",
+                "医院",
+                "病院",
+                "병원"
+            ]
+        );
+        let mut by_cp = MULTI.to_vec();
+        by_cp.sort_by(|a, b| a.chars().cmp(b.chars()));
+        assert_eq!(sorted, by_cp);
+
+        // подключённое правило меняет порядок, а ключи сортировки согласованы с compare
+        let ci = reg.collation("ci").unwrap();
+        assert_eq!(ci.compare("Клиника", "клиника"), Ordering::Equal);
+        assert_eq!(bytes.compare("Клиника", "клиника"), Ordering::Less);
+        for a in MULTI {
+            for b in MULTI {
+                for c in [&bytes, &ci] {
+                    let (mut ka, mut kb) = (Vec::new(), Vec::new());
+                    c.sort_key(a, &mut ka);
+                    c.sort_key(b, &mut kb);
+                    assert_eq!(ka.cmp(&kb), c.compare(a, b), "{} {a} {b}", c.name());
+                }
+            }
+        }
+
+        // токенизатор: смещения в байтах корректны для многобайтовых символов
+        let tok = reg.tokenizer("whitespace").unwrap();
+        let text = "Северная клиника  第一医院\u{3000}عيادة النور 🏥";
+        let mut tokens = Vec::new();
+        tok.tokenize(text, &mut |t| tokens.push(t));
+        assert_eq!(
+            tokens.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(),
+            vec!["Северная", "клиника", "第一医院", "عيادة", "النور", "🏥"]
+        );
+        for t in &tokens {
+            assert_eq!(&text[t.start..t.end], t.text);
+        }
+    }
+}

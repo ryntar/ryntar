@@ -78,6 +78,46 @@ impl Array {
                 Array::Dict { codes, .. } => codes.capacity() * 4,
             }
     }
+    /// Выбрать строки по индексам (gather).
+    pub fn take(&self, idx: &[u32]) -> Array {
+        let validity = self
+            .validity()
+            .map(|v| Bitmap::from_fn(idx.len(), |i| v.get(idx[i] as usize)));
+        match self {
+            Array::F64 { values, .. } => Array::F64 {
+                values: idx.iter().map(|i| values[*i as usize]).collect(),
+                validity,
+            },
+            Array::I64 { values, .. } => Array::I64 {
+                values: idx.iter().map(|i| values[*i as usize]).collect(),
+                validity,
+            },
+            Array::Str { values, .. } => {
+                let mut s = StrVec::with_capacity(idx.len(), 0);
+                for i in idx {
+                    s.push(values.get(*i as usize));
+                }
+                Array::Str { values: s, validity }
+            }
+            Array::Dict { codes, dict, .. } => Array::Dict {
+                codes: idx.iter().map(|i| codes[*i as usize]).collect(),
+                validity,
+                dict: dict.clone(),
+            },
+        }
+    }
+    /// Байты строки `i` (для строковых массивов).
+    pub fn str_at(&self, i: usize) -> Option<&[u8]> {
+        if !self.is_valid(i) {
+            return None;
+        }
+        match self {
+            Array::Str { values, .. } => Some(values.get(i)),
+            Array::Dict { codes, dict, .. } => Some(dict.get(codes[i] as usize)),
+            _ => None,
+        }
+    }
+
     /// Собрать массив из значений (тип — по первому не-null; пустой/целиком null → F64).
     pub fn from_values(vals: &[Value]) -> Array {
         let n = vals.len();
@@ -133,6 +173,12 @@ impl Batch {
     }
     pub fn heap_bytes(&self) -> usize {
         self.columns.iter().map(|(_, a)| a.heap_bytes()).sum()
+    }
+    pub fn take(&self, idx: &[u32]) -> Batch {
+        Batch {
+            rows: idx.len(),
+            columns: self.columns.iter().map(|(c, a)| (*c, a.take(idx))).collect(),
+        }
     }
 }
 

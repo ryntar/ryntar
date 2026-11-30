@@ -105,7 +105,7 @@ pub const OPTIONS: &[(&str, &str, &str)] = &[
     ("default_shards", "1", "число шардов новой таблицы по умолчанию"),
     ("default_replicas", "0", "число реплик по умолчанию"),
     ("compression", "lz4", "общее сжатие блоков: none | lz4 | zstd"),
-    ("block_rows", "65536", "строк в блоке колонки"),
+    ("block_rows", "8192", "строк в блоке колонки"),
     ("log_level", "info", "off | error | warn | info | debug | trace"),
     ("log_format", "text", "text | json"),
     ("log_modules", "", "уровни по модулям: exec=debug,merge=warn"),

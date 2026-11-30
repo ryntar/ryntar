@@ -63,7 +63,7 @@ pub struct WriteOpts {
 impl Default for WriteOpts {
     fn default() -> Self {
         WriteOpts {
-            block_rows: 65536,
+            block_rows: 8192,
             compression: Compression::Lz4,
         }
     }
@@ -94,6 +94,7 @@ pub struct SegmentWriter {
     opts: WriteOpts,
     cols: Vec<ColEntry>,
     rows: Option<usize>,
+    hasher: crc32fast::Hasher,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -101,6 +102,8 @@ pub struct SegmentSummary {
     pub rows: u64,
     pub bytes: u64,
     pub columns: u32,
+    /// CRC32 всего файла — проверяется при репликации.
+    pub crc32: u32,
 }
 
 impl SegmentWriter {
@@ -110,18 +113,27 @@ impl SegmentWriter {
         }
         let mut w = storage.create(path)?;
         w.write_all(MAGIC_HEAD)?;
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(MAGIC_HEAD);
         Ok(SegmentWriter {
             w,
             pos: 8,
             opts,
             cols: Vec::new(),
             rows: None,
+            hasher,
         })
+    }
+
+    /// Сколько байт уже записано.
+    pub fn position(&self) -> u64 {
+        self.pos
     }
 
     fn emit(&mut self, bytes: &[u8]) -> Result<(u64, u32, u32)> {
         let off = self.pos;
         self.w.write_all(bytes)?;
+        self.hasher.update(bytes);
         self.pos += bytes.len() as u64;
         Ok((off, bytes.len() as u32, crc(bytes)))
     }
@@ -360,6 +372,7 @@ impl SegmentWriter {
             rows,
             bytes,
             columns: cols.len() as u32,
+            crc32: self.hasher.finalize(),
         })
     }
 }
@@ -791,6 +804,19 @@ impl SegmentReader {
         let sv = Arc::new(sv);
         self.cache.insert(key, sv.clone(), 64 + sv.heap_bytes());
         Ok(sv)
+    }
+
+    /// Весь словарь колонки по порядку кодов (для слияния сегментов).
+    pub fn dict_all(&self, meta: &ColumnMeta) -> Result<StrVec> {
+        let idx = self.dict_index(meta)?;
+        let mut out = StrVec::with_capacity(Self::kw(meta)?.dict_count as usize, 0);
+        for c in 0..idx.chunks.len() {
+            let ch = self.dict_chunk(meta, &idx, c)?;
+            for s in ch.iter() {
+                out.push(s);
+            }
+        }
+        Ok(out)
     }
 
     /// Строка по коду словаря.

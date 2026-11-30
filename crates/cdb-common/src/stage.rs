@@ -43,7 +43,7 @@ pub fn snapshot() -> [u64; 6] {
 }
 
 /// Профиль одного запроса: суммы по стадиям со всех рабочих потоков.
-#[derive(Default)]
+#[derive(Default, Debug)]
 pub struct Profile {
     ns: [AtomicU64; 6],
 }

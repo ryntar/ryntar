@@ -253,10 +253,13 @@ fn exec_topn_inner(ctx: &ExecCtx, schema: &TableSchema, segs: &[SegmentView], q:
             SortBy::Col(c) => schema.ty(*c)?,
             SortBy::Expr(_) => ColType::F64,
         };
-        let mut rows = Vec::with_capacity(end.saturating_sub(q.offset));
-        for idx in q.offset.min(end)..end {
+        // поздняя материализация страницы: строки читаются параллельно (на холодных данных каждая ячейка —
+        // это чтение блока с диска)
+        let start = q.offset.min(end);
+        let page_keys: Vec<Option<Vec<u8>>> = (start..end).map(|i| keys[i].take()).collect();
+        let build = |idx: usize, known: Option<Vec<u8>>| -> Result<Row> {
             let (si, c) = all[idx];
-            let key = match keys[idx].take() {
+            let key = match known {
                 Some(k) => k,
                 None => key_of(si, &c)?,
             };
@@ -268,21 +271,46 @@ fn exec_topn_inner(ctx: &ExecCtx, schema: &TableSchema, segs: &[SegmentView], q:
             } else {
                 Value::F64(key_f64(raw))
             };
-            let mut values = Vec::with_capacity(q.columns.len());
-            for col in &q.columns {
-                values.push(segs[si].cell(*col, c.row)?);
-            }
-            rows.push(Row {
+            let values = q
+                .columns
+                .iter()
+                .map(|col| segs[si].cell(*col, c.row))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(Row {
                 key,
                 sort_value,
                 values,
-            });
-        }
+            })
+        };
+        let rows: Vec<Row> = if end - start > 1 {
+            ctx.pool.install(|| {
+                page_keys
+                    .into_par_iter()
+                    .enumerate()
+                    .map(|(o, k)| build(start + o, k))
+                    .collect::<Result<Vec<_>>>()
+            })?
+        } else {
+            page_keys
+                .into_iter()
+                .enumerate()
+                .map(|(o, k)| build(start + o, k))
+                .collect::<Result<Vec<_>>>()?
+        };
         stage::add(Stage::Fetch, t.elapsed().as_nanos() as u64);
         Ok(rows)
     })?;
     slow_log("topn", started, &profile, ctx, segs.len(), total);
     Ok(TopNResult { total, rows: page })
+}
+
+/// Прочитать строку целиком (или набор колонок) точечным доступом, параллельно по колонкам.
+pub fn fetch_row(ctx: &ExecCtx, view: &SegmentView, row: u32, cols: &[u32]) -> Result<Vec<Value>> {
+    if cols.len() < 64 {
+        return cols.iter().map(|c| view.cell(*c, row)).collect();
+    }
+    ctx.pool
+        .install(|| cols.par_iter().with_min_len(32).map(|c| view.cell(*c, row)).collect())
 }
 
 /// Агрегации с группировкой.
@@ -292,7 +320,9 @@ pub fn exec_agg(ctx: &ExecCtx, schema: &TableSchema, segs: &[SegmentView], q: &A
 
 fn exec_agg_inner(ctx: &ExecCtx, schema: &TableSchema, segs: &[SegmentView], q: &AggQuery) -> Result<AggResult> {
     let started = Instant::now();
-    let profile = Profile::new();
+    let profile = Arc::new(Profile::new());
+    let with_profile: Vec<SegmentView> = segs.iter().map(|v| v.with_profile(profile.clone())).collect();
+    let segs = &with_profile[..];
     for g in &q.group_by {
         if schema.ty(*g)? != ColType::Keyword {
             return Err(Error::Unsupported("group by is supported for keyword columns".into()));

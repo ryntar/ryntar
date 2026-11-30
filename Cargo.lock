@@ -118,7 +118,10 @@ dependencies = [
 name = "cdb-cli"
 version = "0.1.0"
 dependencies = [
+ "cdb-codec",
  "cdb-common",
+ "cdb-engine",
+ "cdb-format",
  "signal-hook",
 ]
 
