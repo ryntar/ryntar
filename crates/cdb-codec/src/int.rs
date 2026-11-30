@@ -394,7 +394,7 @@ mod tests {
         }
         #[test]
         fn roundtrip_runs(v in proptest::collection::vec((any::<i32>(), 1usize..50), 1..60)) {
-            let v: Vec<i64> = v.iter().flat_map(|(x, n)| std::iter::repeat(*x as i64).take(*n)).collect();
+            let v: Vec<i64> = v.iter().flat_map(|(x, n)| std::iter::repeat_n(*x as i64, *n)).collect();
             for s in [IntScheme::Auto, IntScheme::Rle, IntScheme::Delta] { rt(&v, s); }
         }
         #[test]

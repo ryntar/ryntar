@@ -494,7 +494,7 @@ impl Evaluator<'_> {
                                     // деление: при нулевом делителе результат null (значение-заглушка 0)
                                     zip_num!(oa, ob, out, n, |x, y| if y != 0.0 { x / y } else { 0.0 });
                                     let zeros = match ob {
-                                        Opnd::V(v) => v.iter().any(|y| *y == 0.0),
+                                        Opnd::V(v) => v.contains(&0.0),
                                         Opnd::C(y) => y == 0.0,
                                     };
                                     if zeros {

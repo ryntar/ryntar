@@ -13,3 +13,6 @@ criterion.workspace = true
 [[bench]]
 name = "common"
 harness = false
+
+[lints]
+workspace = true

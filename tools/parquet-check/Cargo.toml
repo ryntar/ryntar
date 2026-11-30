@@ -1,0 +1,14 @@
+# Отдельный от workspace стенд: проверка масштабируемости метаданных Parquet на 2000 колонок (ADR-0001).
+[package]
+name = "parquet-check"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+parquet = { version = "55", default-features = false }
+
+[workspace]
+
+[profile.release]
+opt-level = 3

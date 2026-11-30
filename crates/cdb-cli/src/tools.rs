@@ -254,7 +254,7 @@ pub fn bench(cfg: &Config, f: &Flags) -> Result<()> {
     println!("Потоков: {}, кэш блоков: {} МБ, ввод-вывод: {:?}. Открытие таблицы (манифесты + футеры сегментов + восстановление): {open_ms:.2} мс.\n", cfg.threads, cfg.block_cache_size >> 20, cfg.io_mode);
     drop(snap);
 
-    let d = |i: u64| spec.double_col((i % spec.doubles as u64) as u32);
+    let _d = |i: u64| spec.double_col((i % spec.doubles as u64) as u32);
     // «плотные» колонки (индекс % 100 < 60) — по ним сортируем
     let dense = |i: u64| {
         let mut c = hash_u64(i) % spec.doubles as u64;

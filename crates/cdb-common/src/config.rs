@@ -136,7 +136,7 @@ pub fn parse_size(s: &str) -> Option<u64> {
     .find_map(|(suf, m)| t.strip_suffix(suf).map(|n| (n.trim().to_string(), *m)))
     .unwrap_or((t.clone(), 1));
     let v: f64 = num.parse().ok()?;
-    (v.is_finite() && v >= 0.0).then(|| (v * mult as f64) as u64)
+    (v.is_finite() && v >= 0.0).then_some((v * mult as f64) as u64)
 }
 
 fn size_or_percent(key: &str, s: &str, base: u64) -> Result<u64> {

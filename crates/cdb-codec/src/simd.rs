@@ -181,7 +181,7 @@ mod tests {
     proptest! {
         #[test]
         fn matches_scalar(v in proptest::collection::vec(-1e6f64..1e6, 0..500), seed in any::<u64>(), lo in -1e6f64..0.0, hi in 0.0f64..1e6) {
-            let b = Bitmap::from_fn(v.len(), |i| cdb_common::hash::hash_u64(seed ^ i as u64) % 3 != 0);
+            let b = Bitmap::from_fn(v.len(), |i| !cdb_common::hash::hash_u64(seed ^ i as u64).is_multiple_of(3));
             let (s, n) = sum_f64(&v, None);
             let naive: f64 = v.iter().sum();
             prop_assert!((s - naive).abs() <= 1e-6 * (1.0 + naive.abs()));

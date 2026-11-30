@@ -421,7 +421,9 @@ impl Bloom {
         }
         let words = r
             .rest()
-            .chunks_exact(8)
+            .as_chunks::<8>()
+            .0
+            .iter()
             .map(|c| u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
             .collect();
         Ok(Bloom { nbits, k, words })
@@ -580,7 +582,7 @@ impl SegmentReader {
         }
         let mut dir = Vec::with_capacity(num_cols);
         let mut prev: Option<u32> = None;
-        for e in dir_bytes.chunks_exact(DIR_ENTRY) {
+        for e in dir_bytes.as_chunks::<DIR_ENTRY>().0 {
             let mut r = Rd::new(e);
             let ent = DirEnt {
                 id: r.u32()?,

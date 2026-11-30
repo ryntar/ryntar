@@ -24,6 +24,7 @@ unicode-normalization = "0.1"
 signal-hook = "0.3"
 proptest = "1"
 criterion = { version = "0.5", default-features = false }
+mimalloc = { version = "0.1", default-features = false }
 
 [profile.release]
 opt-level = 3
@@ -36,3 +37,16 @@ inherits = "release"
 
 [profile.test]
 opt-level = 1
+
+# Сознательные отступления от clippy (остальные предупреждения в CI — ошибки):
+[workspace.lints.clippy]
+# индексные циклы по нескольким параллельным массивам в вычислительных ядрах читаются лучше
+needless_range_loop = "allow"
+# `const` с атомиком используется только как инициализатор массива атомиков
+declare_interior_mutable_const = "allow"
+# сравнения вида `!(v < t)` нужны ради NaN: несравнимое значение должно пройти дальше, а не отсечься
+neg_cmp_op_on_partial_ord = "allow"
+# chunks_exact(8) с ручным разбором байтов оставлен ради совместимости со старыми версиями компилятора
+chunks_exact_to_as_chunks = "allow"
+# Expr::add/sub/... и StrVec::from_iter — именованные конструкторы, а не реализации трейтов
+should_implement_trait = "allow"

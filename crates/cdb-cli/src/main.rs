@@ -8,6 +8,11 @@ use std::sync::Arc;
 
 mod tools;
 
+// Аллокатор выбран по бенчмарку (docs/adr/0007): mimalloc; отключается сборкой без feature `mimalloc`.
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn usage() -> String {
     let mut s = String::from(
         "coredb <команда> [--config файл.toml] [опции]\n\nКоманды:\n  config   вывести итоговую конфигурацию (TOML)\n  serve    запустить узел и ждать SIGTERM/SIGINT\n  gen      сгенерировать и загрузить тестовую таблицу: --table T --rows N --doubles K [--shards S] [--batch-rows B] [--loaders L] [--compact]\n  compact  слить сегменты таблицы: --table T\n  bench    сквозные замеры на таблице: --table T [--iters N] [--cold-iters N]\n  help     эта справка\n\nОпции (флаг --имя, переменная COREDB_ИМЯ, ключ TOML):\n",

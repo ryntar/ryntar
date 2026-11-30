@@ -1,0 +1,47 @@
+name: ci
+on: [push, pull_request]
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  check:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest] # x86-64 (AVX2-ветка SIMD, cgroup, affinity) и ARM64 (Apple Silicon)
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - run: cargo test --workspace --release
+        env:
+          CDB_FUZZ_ITERS: 20000 # мутационный fuzz чтения сегмента, больше итераций в release
+
+  miri:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      # unsafe-код: SIMD-диспетчеризация и кодеки (cdb-codec), учёт памяти и логгер (cdb-common).
+      # mmap и sysctl — FFI, которые miri не исполняет; они покрыты обычными тестами.
+      - run: cargo miri test -p cdb-codec -p cdb-common --lib
+        env:
+          MIRIFLAGS: -Zmiri-disable-isolation
+          PROPTEST_CASES: 8
+
+  fuzz-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - run: cargo install cargo-fuzz --locked
+      - run: cd fuzz && cargo fuzz run segment_read -- -max_total_time=120
+      - run: cd fuzz && cargo fuzz run block_decode -- -max_total_time=120

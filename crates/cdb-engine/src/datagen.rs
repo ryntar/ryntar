@@ -106,13 +106,13 @@ impl GenSpec {
         let v = (h % card).min((h >> 20) % card);
         Some(match name {
             "name" => {
-                if h % 50 == 0 {
+                if h.is_multiple_of(50) {
                     return None;
                 }
                 NAMES[(h % 14) as usize].to_string()
             }
             "region" => {
-                if h % 40 == 0 {
+                if h.is_multiple_of(40) {
                     return None;
                 }
                 format!("region-{v:02}")

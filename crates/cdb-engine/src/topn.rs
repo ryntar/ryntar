@@ -154,9 +154,8 @@ pub fn segment_topn(
     let block_range = |b: usize| (b as u32 * br)..(b as u32 * br + view.reader.rows_in_block(b) as u32);
 
     let mut null_rows: Vec<u32> = Vec::new();
-    let top: TopK;
 
-    match &sort.by {
+    let top: TopK = match &sort.by {
         SortBy::Col(col) => {
             let meta = view.reader.column(*col)?;
             let Some(meta) = meta else {
@@ -296,7 +295,7 @@ pub fn segment_topn(
                 acc.merge_from(tk);
                 null_rows.extend(nulls);
             }
-            top = acc;
+            acc
         }
         SortBy::Expr(e) => {
             let ce = CompiledExpr::compile(e)?;
@@ -336,9 +335,9 @@ pub fn segment_topn(
                 acc.merge_from(tk);
                 null_rows.extend(nulls);
             }
-            top = acc;
+            acc
         }
-    }
+    };
     finish(view, &dk, top, null_rows, sort, k)
 }
 

@@ -271,11 +271,8 @@ fn exec_topn_inner(ctx: &ExecCtx, schema: &TableSchema, segs: &[SegmentView], q:
             } else {
                 Value::F64(key_f64(raw))
             };
-            let values = q
-                .columns
-                .iter()
-                .map(|col| segs[si].cell(*col, c.row))
-                .collect::<Result<Vec<_>>>()?;
+            // широкая строка (сотни и тысячи колонок) читается параллельно по колонкам
+            let values = fetch_row(ctx, &segs[si], c.row, &q.columns)?;
             Ok(Row {
                 key,
                 sort_value,

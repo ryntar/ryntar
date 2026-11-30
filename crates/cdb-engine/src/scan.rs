@@ -360,7 +360,7 @@ impl SegmentView {
                     keys.iter().copied().max().unwrap_or(0),
                 );
                 // −0.0 и +0.0 равны по значению, но различаются ключом — расширяем границы на них
-                let zero = want.iter().any(|v| *v == 0.0);
+                let zero = want.contains(&0.0);
                 self.scan_blocks(
                     &meta,
                     restrict,
@@ -373,7 +373,7 @@ impl SegmentView {
                         blk.decode_f64(&mut sc.f)?;
                         Ok(Bitmap::from_fn(sc.f.len(), |i| want.iter().any(|w| sc.f[i] == *w)))
                     },
-                    |blk, i| Ok(blk.get_f64(i)?.is_some_and(|v| want.iter().any(|w| v == *w))),
+                    |blk, i| Ok(blk.get_f64(i)?.is_some_and(|v| want.contains(&v))),
                 )
             }
         }

@@ -13,3 +13,10 @@ signal-hook.workspace = true
 cdb-codec.workspace = true
 cdb-format.workspace = true
 cdb-engine.workspace = true
+mimalloc = { workspace = true, optional = true }
+
+[features]
+default = ["mimalloc"]
+
+[lints]
+workspace = true

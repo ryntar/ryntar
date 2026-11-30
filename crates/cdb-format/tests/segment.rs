@@ -354,7 +354,7 @@ fn fuzz_corrupted_files_never_panic() {
             }
             _ => {
                 let extra = (r(1) % 100) as usize;
-                bad.extend(std::iter::repeat(r(2) as u8).take(extra));
+                bad.extend(std::iter::repeat_n(r(2) as u8, extra));
                 if extra == 0 {
                     bad.clear();
                 }

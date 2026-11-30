@@ -555,7 +555,7 @@ mod tests {
         let s = check_f64(&vals, &sparse, Compression::Lz4);
         assert!(s < 400, "разреженный блок: {s} байт на 66 значений");
         let half: Vec<bool> = (0..n as u64)
-            .map(|i| cdb_common::hash::hash_u64(i ^ 99) % 2 == 0)
+            .map(|i| cdb_common::hash::hash_u64(i ^ 99).is_multiple_of(2))
             .collect();
         let h = check_f64(&vals, &half, Compression::Lz4);
         let a = check_f64(&vals, &all, Compression::Lz4);

@@ -1,18 +1,17 @@
 //! Сверка движка с наивной эталонной реализацией на случайных данных и запросах.
 mod common;
 use cdb_codec::compress::Compression;
-use cdb_common::hash::hash_u64;
-use cdb_engine::agg::{AggArg, AggFunc, AggOut, AggSpec};
+use cdb_engine::agg::{AggArg, AggFunc, AggSpec};
 use cdb_engine::expr::CmpOp;
 use cdb_engine::naive::NaiveTable;
-use cdb_engine::query::{exec_agg, exec_topn, AggQuery, AggResult, ExecCtx, TopNQuery};
-use cdb_engine::schema::{col, TableSchema, Value};
+use cdb_engine::query::{exec_agg, exec_topn, AggQuery, ExecCtx, TopNQuery};
+use cdb_engine::schema::Value;
 use cdb_engine::segbuild::write_segment;
 use cdb_engine::topn::{SortBy, SortSpec};
-use cdb_engine::{Array, Batch, Expr, Pred, SegmentView};
+use cdb_engine::{Expr, Pred, SegmentView};
 use cdb_format::segment::WriteOpts;
 use cdb_format::storage::MemStorage;
-use cdb_format::{BlockCache, ColType, SegmentReader};
+use cdb_format::{BlockCache, SegmentReader};
 use common::*;
 use std::sync::Arc;
 
@@ -450,4 +449,23 @@ fn slow_log_has_stage_breakdown() {
         field(agg, "aggregate_ms") > 0.0 && field(agg, "decode_ms") > 0.0,
         "{agg}"
     );
+}
+
+/// Привязка потоков к ядрам (на Linux — sched_setaffinity, на прочих ОС — пустая операция): пул работает.
+#[test]
+fn pinned_thread_pool_executes_queries() {
+    let f = fixture(2000, 2, 8, 128);
+    let ctx = ExecCtx::new(3, cdb_common::mem::MemoryBudget::unlimited(), 1_000_000, true).unwrap();
+    let q = TopNQuery {
+        filter: Pred::All,
+        sort: SortSpec {
+            by: SortBy::Col(4),
+            desc: true,
+            nulls_first: false,
+        },
+        offset: 0,
+        limit: 10,
+        columns: vec![3],
+    };
+    assert_eq!(exec_topn(&ctx, &f.naive.schema, &f.segs, &q).unwrap(), f.naive.topn(&q));
 }

@@ -17,7 +17,15 @@ crc32fast.workspace = true
 [dev-dependencies]
 proptest.workspace = true
 criterion.workspace = true
+mimalloc.workspace = true
 
 [[bench]]
 name = "engine"
 harness = false
+
+[[bench]]
+name = "alloc"
+harness = false
+
+[lints]
+workspace = true
