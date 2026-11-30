@@ -38,6 +38,9 @@ const P_ALL: u8 = 0;
 const P_NONE: u8 = 1;
 const P_BITMAP: u8 = 2;
 const P_SPARSE: u8 = 3;
+/// Битовая карта + только заданные значения (подряд). Применяется, когда пропусков ≥ 1/8: вектор значений
+/// короче, серий-заполнителей нет; номер значения строки — ранг бита (индекс рангов строится при разборе).
+const P_COMPACT: u8 = 4;
 
 fn presence_header(rows: usize, validity: Option<&Bitmap>, raw: &mut Vec<u8>) -> (u8, Vec<u32>) {
     let valid = validity.map_or(rows, |b| b.count_ones());
@@ -56,6 +59,15 @@ fn presence_header(rows: usize, validity: Option<&Bitmap>, raw: &mut Vec<u8>) ->
         let p64: Vec<i64> = pos.iter().map(|p| *p as i64).collect();
         int::encode(&p64, raw);
         (P_SPARSE, pos)
+    } else if (rows - valid) * 8 >= rows {
+        raw.push(P_COMPACT);
+        let pos: Vec<u32> = validity
+            .map(|b| b.iter_ones().map(|i| i as u32).collect())
+            .unwrap_or_default();
+        if let Some(b) = validity {
+            b.to_bytes(raw);
+        }
+        (P_COMPACT, pos)
     } else {
         raw.push(P_BITMAP);
         if let Some(b) = validity {
@@ -80,7 +92,7 @@ macro_rules! encode_block {
             let vals: std::borrow::Cow<'_, [$t]> = match p {
                 P_ALL => std::borrow::Cow::Borrowed(values),
                 P_NONE => std::borrow::Cow::Owned(vec![]),
-                P_SPARSE => std::borrow::Cow::Owned(pos.iter().map(|i| values[*i as usize]).collect()),
+                P_SPARSE | P_COMPACT => std::borrow::Cow::Owned(pos.iter().map(|i| values[*i as usize]).collect()),
                 _ => {
                     // плотный вектор: null заменяем предыдущим заданным значением
                     let b = validity.unwrap_or_else(|| unreachable_bitmap());
@@ -165,12 +177,49 @@ encode_block!(
     sum_f64
 );
 
+thread_local! {
+    /// Буфер плотных значений при распаковке компактного блока (переиспользуется между блоками).
+    static COMPACT_F64: std::cell::RefCell<Vec<f64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Разложить подряд идущие заданные значения по строкам согласно карте (на месте null — ноль).
+fn expand<T: Copy + Default>(bm: &Bitmap, vals: &[T], out: &mut Vec<T>) {
+    out.clear();
+    out.resize(bm.len(), T::default());
+    let mut k = 0usize;
+    for (wi, &word) in bm.words().iter().enumerate() {
+        let base = wi * 64;
+        if word == !0 {
+            // слово без пропусков — копирование куском
+            if let (Some(dst), Some(src)) = (out.get_mut(base..base + 64), vals.get(k..k + 64)) {
+                dst.copy_from_slice(src);
+            }
+            k += 64;
+            continue;
+        }
+        let mut w = word;
+        while w != 0 {
+            let i = w.trailing_zeros() as usize;
+            w &= w - 1;
+            if let (Some(o), Some(v)) = (out.get_mut(base + i), vals.get(k)) {
+                *o = *v;
+            }
+            k += 1;
+        }
+    }
+}
+
 #[derive(Debug)]
 enum Presence {
     All,
     None,
     Bitmap(Bitmap),
     Sparse(Vec<u32>),
+    /// Карта заданности + префиксные суммы единиц по словам (ранг за O(1)).
+    Compact {
+        bm: Bitmap,
+        ranks: Vec<u32>,
+    },
 }
 
 /// Описание быстрого точечного доступа (без разбора заголовков на каждое обращение).
@@ -241,6 +290,19 @@ impl EncodedBlock {
                 Presence::Bitmap(Bitmap::from_bytes(r.take(rows.div_ceil(8))?, rows)),
                 rows,
             ),
+            P_COMPACT => {
+                let bm = Bitmap::from_bytes(r.take(rows.div_ceil(8))?, rows);
+                let mut ranks = Vec::with_capacity(bm.words().len());
+                let mut acc = 0u32;
+                for w in bm.words() {
+                    ranks.push(acc);
+                    acc += w.count_ones();
+                }
+                if acc == 0 {
+                    return Err(Error::corrupt("compact block without values"));
+                }
+                (Presence::Compact { bm, ranks }, acc as usize)
+            }
             P_SPARSE => {
                 let cnt = r.u32()? as usize;
                 if cnt == 0 || cnt > rows {
@@ -324,6 +386,7 @@ impl EncodedBlock {
             Presence::All => None,
             Presence::None => Some(Bitmap::new(self.rows, false)),
             Presence::Bitmap(b) => Some(b.clone()),
+            Presence::Compact { bm, .. } => Some(bm.clone()),
             Presence::Sparse(pos) => {
                 let mut b = Bitmap::new(self.rows, false);
                 for p in pos {
@@ -343,6 +406,11 @@ impl EncodedBlock {
             Presence::All => Some(row),
             Presence::None => None,
             Presence::Bitmap(b) => b.get(row).then_some(row),
+            Presence::Compact { bm, ranks } => {
+                let w = bm.words()[row >> 6];
+                let bit = 1u64 << (row & 63);
+                (w & bit != 0).then(|| ranks[row >> 6] as usize + (w & (bit - 1)).count_ones() as usize)
+            }
             Presence::Sparse(pos) => pos.binary_search(&(row as u32)).ok(),
         }
     }
@@ -493,6 +561,11 @@ impl EncodedBlock {
                     out[*p as usize] = v;
                 }
             }
+            Presence::Compact { bm, .. } => {
+                let mut vals = Vec::new();
+                int::decode(self.vals(), self.nvals, &mut vals)?;
+                expand(bm, &vals, out);
+            }
             _ => {
                 int::decode(self.vals(), self.nvals, out)?;
             }
@@ -545,6 +618,14 @@ impl EncodedBlock {
                 for (p, v) in pos.iter().zip(vals) {
                     out[*p as usize] = v;
                 }
+            }
+            Presence::Compact { bm, .. } => {
+                COMPACT_F64.with(|c| -> Result<()> {
+                    let mut vals = c.try_borrow_mut().map_err(|_| Error::corrupt("scratch busy"))?;
+                    double::decode(self.vals(), self.nvals, &mut vals)?;
+                    expand(bm, &vals, out);
+                    Ok(())
+                })?;
             }
             _ => {
                 double::decode(self.vals(), self.nvals, out)?;

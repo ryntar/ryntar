@@ -84,7 +84,7 @@ pub fn encode_with(values: &[i64], scheme: IntScheme, out: &mut Vec<u8>) {
         IntScheme::Rle => T_RLE,
         // FOR допускает точечный доступ, поэтому альтернатива должна быть заметно меньше
         IntScheme::Auto => {
-            if rle_size * 10 < for_size * 8 && rle_size <= delta_size {
+            if runs * 4 <= n && rle_size * 10 < for_size * 8 && rle_size <= delta_size {
                 T_RLE
             } else if delta_size * 10 < for_size * 8 {
                 T_DELTA
@@ -266,11 +266,50 @@ impl<'a> IntView<'a> {
                 let min = *min;
                 bitpack::unpack_map(data, *width, out, move |x| f((x as i64).wrapping_add(min)))?;
             }
-            _ => {
-                let mut tmp = Vec::new();
-                self.decode(n, &mut tmp)?;
+            IntView::Rle { values, lengths } => {
+                // серии пишутся сразу в выходной тип, без промежуточного вектора i64
                 out.clear();
-                out.extend(tmp.iter().map(|v| f(*v)));
+                out.reserve(n);
+                for (v, l) in values.iter().zip(lengths) {
+                    let x = f(*v);
+                    out.extend(std::iter::repeat_n(x, *l as usize)); // сумма длин проверена в parse
+                }
+            }
+            IntView::Delta {
+                first,
+                min_delta,
+                width,
+                data,
+            } => {
+                out.clear();
+                if n > 0 {
+                    out.resize(n, T::default());
+                    // дельты распаковываются во временный стековый буфер порциями и сразу суммируются
+                    let (mut acc, md) = (*first, *min_delta);
+                    out[0] = f(acc);
+                    let mut tmp = [0i64; 256];
+                    let mut done = 1usize;
+                    let w = *width as usize;
+                    bitpack::validate(data, n - 1, *width)?;
+                    while done < n {
+                        let k = (n - done).min(256);
+                        let bit = (done - 1) * w;
+                        if bit % 8 == 0 {
+                            bitpack::unpack_map(&data[bit / 8..], *width, &mut tmp[..k], move |x| {
+                                (x as i64).wrapping_add(md)
+                            })?;
+                        } else {
+                            for (j, t) in tmp[..k].iter_mut().enumerate() {
+                                *t = (bitpack::get(data, *width, done - 1 + j) as i64).wrapping_add(md);
+                            }
+                        }
+                        for (o, d) in out[done..done + k].iter_mut().zip(&tmp[..k]) {
+                            acc = acc.wrapping_add(*d);
+                            *o = f(acc);
+                        }
+                        done += k;
+                    }
+                }
             }
         }
         Ok(())
