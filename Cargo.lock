@@ -122,6 +122,8 @@ dependencies = [
  "cdb-common",
  "cdb-engine",
  "cdb-format",
+ "crc32fast",
+ "libc",
  "mimalloc",
  "signal-hook",
 ]

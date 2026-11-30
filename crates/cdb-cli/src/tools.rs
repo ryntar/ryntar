@@ -219,16 +219,12 @@ pub fn compact(cfg: &Config, f: &Flags) -> Result<()> {
 
 struct Lat(Vec<f64>);
 impl Lat {
-    fn summary(&mut self) -> String {
+    fn q(&mut self, p: f64) -> f64 {
         self.0.sort_by(|a, b| a.total_cmp(b));
-        let q = |p: f64| self.0[((self.0.len() as f64 * p) as usize).min(self.0.len() - 1)];
-        format!(
-            "{:.2} | {:.2} | {:.2} | {:.2}",
-            q(0.5),
-            q(0.95),
-            q(0.99),
-            self.0[self.0.len() - 1]
-        )
+        if self.0.is_empty() {
+            return 0.0;
+        }
+        self.0[((self.0.len() as f64 * p) as usize).min(self.0.len() - 1)]
     }
 }
 
@@ -238,25 +234,39 @@ fn time_ms<T>(f: impl FnOnce() -> Result<T>) -> Result<(f64, T)> {
     Ok((t.elapsed().as_secs_f64() * 1e3, r))
 }
 
-pub fn bench(cfg: &Config, f: &Flags) -> Result<()> {
-    let eng = Engine::new(cfg)?;
-    let name = f.get("table").unwrap_or("bench");
-    let iters = f.num("iters", 300)? as usize;
-    let cold_iters = f.num("cold-iters", 100)? as usize;
-    let t_open = Instant::now();
-    let table = Table::open(eng.storage.clone(), name, eng.cache(), eng.ctx.clone())?;
-    let open_ms = t_open.elapsed().as_secs_f64() * 1e3;
-    let spec = spec_of(&table);
-    let snap = table.snapshot();
-    let rows = snap.live_rows();
-    let ncols = table.schema().columns.len();
-    println!("### Таблица `{name}`: {rows} строк × {ncols} колонок ({} double), {} шард(ов), {} сегментов, {:.1} МБ, {:.1} байт/строку\n", spec.doubles, snap.manifest.num_shards, snap.segment_count(), snap.disk_bytes() as f64 / 1e6, snap.disk_bytes() as f64 / rows.max(1) as f64);
-    println!("Потоков: {}, кэш блоков: {} МБ, ввод-вывод: {:?}. Открытие таблицы (манифесты + футеры сегментов + восстановление): {open_ms:.2} мс.\n", cfg.threads, cfg.block_cache_size >> 20, cfg.io_mode);
-    drop(snap);
+/// Пиковый RSS процесса, МБ.
+pub fn peak_rss_mb() -> f64 {
+    // SAFETY: getrusage заполняет переданную структуру; указатель валиден на время вызова.
+    let ru = unsafe {
+        let mut ru: libc::rusage = std::mem::zeroed();
+        libc::getrusage(libc::RUSAGE_SELF, &mut ru);
+        ru
+    };
+    if cfg!(target_os = "macos") {
+        ru.ru_maxrss as f64 / 1e6
+    } else {
+        ru.ru_maxrss as f64 / 1e3
+    }
+}
 
-    let _d = |i: u64| spec.double_col((i % spec.doubles as u64) as u32);
-    // «плотные» колонки (индекс % 100 < 60) — по ним сортируем
-    let dense = |i: u64| {
+#[derive(Default)]
+struct ScenarioResult {
+    name: String,
+    cold_p50: f64,
+    cold_p99: f64,
+    warm_p50: f64,
+    warm_p99: f64,
+    warm_p999: f64,
+    qps_1: f64,
+    qps_n: f64,
+    conc_p99: f64,
+}
+
+/// Сценарии бенчмарка: имя → запрос по номеру итерации (возвращает число совпавших строк).
+type Scenario<'a> = (String, Box<dyn Fn(&Table, u64) -> Result<u64> + Sync + 'a>, usize);
+
+fn scenarios<'a>(spec: &'a GenSpec, rows: u64, ncols: usize, all_cols: &'a [u32]) -> Vec<Scenario<'a>> {
+    let dense = move |i: u64| {
         let mut c = hash_u64(i) % spec.doubles as u64;
         while c % 100 >= 60 {
             c = (c + 1) % spec.doubles as u64;
@@ -265,7 +275,7 @@ pub fn bench(cfg: &Config, f: &Flags) -> Result<()> {
     };
     let owner = |i: u64| Value::Str(format!("DO_{:04}", hash_u64(i) % 200).into_bytes());
     let group = |i: u64| Value::Str(format!("G{:04}", hash_u64(i ^ 77) % 300).into_bytes());
-    let page_cols = |i: u64| {
+    let page_cols = move |i: u64| {
         vec![
             COL_GROUP,
             COL_OWNER,
@@ -280,121 +290,7 @@ pub fn bench(cfg: &Config, f: &Flags) -> Result<()> {
         desc: true,
         nulls_first: false,
     };
-    type QF<'a> = Box<dyn Fn(u64) -> TopNQuery + 'a>;
-    let scenarios: Vec<(&str, QF)> = vec![
-        (
-            "фильтр owner = X → сортировка по double → 50 строк",
-            Box::new(|i| TopNQuery {
-                filter: Pred::Eq(COL_OWNER, owner(i)),
-                sort: sort(dense(i)),
-                offset: 0,
-                limit: 50,
-                columns: page_cols(i),
-            }),
-        ),
-        (
-            "фильтр group = X (ключ сортировки сегмента) → сортировка → 50 строк",
-            Box::new(|i| TopNQuery {
-                filter: Pred::Eq(COL_GROUP, group(i)),
-                sort: sort(dense(i)),
-                offset: 0,
-                limit: 50,
-                columns: page_cols(i),
-            }),
-        ),
-        (
-            "фильтр owner IN (3) AND lob = Y AND exists(m) → сортировка → 50 строк",
-            Box::new(|i| TopNQuery {
-                filter: Pred::And(vec![
-                    Pred::In(COL_OWNER, vec![owner(i), owner(i + 1000), owner(i + 2000)]),
-                    Pred::Eq(3, Value::Str(format!("line_of_business_id-{}", i % 4).into_bytes())),
-                    Pred::Exists(dense(i + 9)),
-                ]),
-                sort: sort(dense(i)),
-                offset: 0,
-                limit: 50,
-                columns: page_cols(i),
-            }),
-        ),
-        (
-            "фильтр owner = X AND диапазон по double → сортировка → страница 3 (offset 100)",
-            Box::new(|i| TopNQuery {
-                filter: Pred::And(vec![
-                    Pred::Eq(COL_OWNER, owner(i)),
-                    Pred::range(
-                        spec.double_col(0),
-                        Some((Value::F64(2000.0), true)),
-                        Some((Value::F64(8000.0), false)),
-                    ),
-                ]),
-                sort: SortSpec {
-                    by: SortBy::Col(dense(i)),
-                    desc: false,
-                    nulls_first: false,
-                },
-                offset: 100,
-                limit: 50,
-                columns: page_cols(i),
-            }),
-        ),
-        (
-            "без фильтра → сортировка по double → 50 строк",
-            Box::new(|i| TopNQuery {
-                filter: Pred::All,
-                sort: sort(dense(i)),
-                offset: 0,
-                limit: 50,
-                columns: page_cols(i),
-            }),
-        ),
-        (
-            "фильтр owner = X → сортировка по выражению a / b → 50 строк",
-            Box::new(|i| TopNQuery {
-                filter: Pred::Eq(COL_OWNER, owner(i)),
-                sort: SortSpec {
-                    by: SortBy::Expr(Expr::col(dense(i)).div(Expr::col(dense(i + 5)))),
-                    desc: true,
-                    nulls_first: false,
-                },
-                offset: 0,
-                limit: 50,
-                columns: page_cols(i),
-            }),
-        ),
-    ];
-    println!(
-        "| сценарий (фильтр + сортировка + страница) | режим | p50, мс | p95 | p99 | макс |\n|---|---|---|---|---|---|"
-    );
-    for (label, mk) in &scenarios {
-        // тёплый: один процесс, кэш блоков заполняется по ходу; запросы с разными параметрами
-        for i in 0..20 {
-            table.topn(&mk(1_000_000 + i))?;
-        }
-        let mut warm = Lat(Vec::new());
-        let mut total = 0u64;
-        for i in 0..iters as u64 {
-            let (ms, r) = time_ms(|| table.topn(&mk(i)))?;
-            warm.0.push(ms);
-            total += r.total;
-        }
-        println!("| {label} | тёплый | {} |", warm.summary());
-        // холодный: каждый запрос — на заново открытой таблице с пустым кэшем (время открытия включено)
-        let (mut cold, mut cold_q) = (Lat(Vec::new()), Lat(Vec::new()));
-        for i in 0..cold_iters as u64 {
-            let t0 = Instant::now();
-            let t = eng.open_cold(name)?;
-            let (ms, _) = time_ms(|| t.topn(&mk(i + 5000)))?;
-            cold.0.push(t0.elapsed().as_secs_f64() * 1e3);
-            cold_q.0.push(ms);
-        }
-        println!("| | холодный (открытие + запрос) | {} |", cold.summary());
-        println!("| | холодный (только запрос) | {} |", cold_q.summary());
-        let _ = total;
-    }
-
-    println!("\n| агрегация | режим | p50, мс | p95 | p99 | макс |\n|---|---|---|---|---|---|");
     let agg = |func, arg| AggSpec { func, arg };
-    // выражение над всеми double-колонками: сумма отношений соседних колонок
     let pairs = (spec.doubles / 2).max(1);
     let mut e = Expr::col(spec.double_col(0)).div(Expr::col(spec.double_col(1)));
     for p in 1..pairs {
@@ -404,154 +300,433 @@ pub fn bench(cfg: &Config, f: &Flags) -> Result<()> {
                 .coalesce(Expr::lit(0.0)),
         );
     }
-    type AF<'a> = Box<dyn Fn(u64) -> AggQuery + 'a>;
-    let aggs: Vec<(String, AF, usize)> = vec![
+    let (e1, e2) = (e.clone(), e);
+    let heavy = if ncols > 500 { 40 } else { 8 };
+    vec![
         (
-            "sum + avg + min + max по double, все строки".into(),
-            Box::new(|i| AggQuery {
-                filter: Pred::All,
-                group_by: vec![],
-                aggs: vec![agg(AggFunc::Stats, AggArg::Col(dense(i)))],
+            "topn: owner = X → sort double → 50".into(),
+            Box::new(move |t: &Table, i| {
+                Ok(t.topn(&TopNQuery {
+                    filter: Pred::Eq(COL_OWNER, owner(i)),
+                    sort: sort(dense(i)),
+                    offset: 0,
+                    limit: 50,
+                    columns: page_cols(i),
+                })?
+                .total)
             }),
-            iters / 3,
+            1,
         ),
         (
-            "stats по 4 колонкам, фильтр owner = X".into(),
-            Box::new(|i| AggQuery {
-                filter: Pred::Eq(COL_OWNER, owner(i)),
-                group_by: vec![],
-                aggs: (0..4).map(|k| agg(AggFunc::Stats, AggArg::Col(dense(i + k)))).collect(),
+            "topn: group = X (ключ сортировки) → sort → 50".into(),
+            Box::new(move |t: &Table, i| {
+                Ok(t.topn(&TopNQuery {
+                    filter: Pred::Eq(COL_GROUP, group(i)),
+                    sort: sort(dense(i)),
+                    offset: 0,
+                    limit: 50,
+                    columns: page_cols(i),
+                })?
+                .total)
             }),
-            iters / 3,
+            1,
         ),
         (
-            "group by owner (200 групп): sum × 2".into(),
-            Box::new(|i| AggQuery {
-                filter: Pred::All,
-                group_by: vec![COL_OWNER],
-                aggs: vec![
-                    agg(AggFunc::Sum, AggArg::Col(dense(i))),
-                    agg(AggFunc::Sum, AggArg::Col(dense(i + 1))),
-                ],
+            "topn: owner IN (3) AND lob = Y AND exists(m) → sort → 50".into(),
+            Box::new(move |t: &Table, i| {
+                let f = Pred::And(vec![
+                    Pred::In(COL_OWNER, vec![owner(i), owner(i + 1000), owner(i + 2000)]),
+                    Pred::Eq(3, Value::Str(format!("line_of_business_id-{}", i % 4).into_bytes())),
+                    Pred::Exists(dense(i + 9)),
+                ]);
+                Ok(t.topn(&TopNQuery {
+                    filter: f,
+                    sort: sort(dense(i)),
+                    offset: 0,
+                    limit: 50,
+                    columns: page_cols(i),
+                })?
+                .total)
             }),
-            iters / 10,
+            1,
         ),
         (
-            "count_distinct(pcp_id) (HLL), фильтр group = X".into(),
-            Box::new(|i| AggQuery {
-                filter: Pred::Eq(COL_GROUP, group(i)),
-                group_by: vec![],
-                aggs: vec![agg(AggFunc::CountDistinct, AggArg::Col(6))],
+            "topn: owner = X AND range(double) → sort asc → offset 100".into(),
+            Box::new(move |t: &Table, i| {
+                let f = Pred::And(vec![
+                    Pred::Eq(COL_OWNER, owner(i)),
+                    Pred::range(
+                        spec.double_col(0),
+                        Some((Value::F64(2000.0), true)),
+                        Some((Value::F64(8000.0), false)),
+                    ),
+                ]);
+                Ok(t.topn(&TopNQuery {
+                    filter: f,
+                    sort: SortSpec {
+                        by: SortBy::Col(dense(i)),
+                        desc: false,
+                        nulls_first: false,
+                    },
+                    offset: 100,
+                    limit: 50,
+                    columns: page_cols(i),
+                })?
+                .total)
             }),
-            iters / 3,
+            1,
+        ),
+        (
+            "topn: без фильтра → sort double → 50".into(),
+            Box::new(move |t: &Table, i| {
+                Ok(t.topn(&TopNQuery {
+                    filter: Pred::All,
+                    sort: sort(dense(i)),
+                    offset: 0,
+                    limit: 50,
+                    columns: page_cols(i),
+                })?
+                .total)
+            }),
+            1,
+        ),
+        (
+            "topn: owner = X → sort по выражению a / b → 50".into(),
+            Box::new(move |t: &Table, i| {
+                Ok(t.topn(&TopNQuery {
+                    filter: Pred::Eq(COL_OWNER, owner(i)),
+                    sort: SortSpec {
+                        by: SortBy::Expr(Expr::col(dense(i)).div(Expr::col(dense(i + 5)))),
+                        desc: true,
+                        nulls_first: false,
+                    },
+                    offset: 0,
+                    limit: 50,
+                    columns: page_cols(i),
+                })?
+                .total)
+            }),
+            1,
+        ),
+        (
+            "agg: stats(double), все строки".into(),
+            Box::new(move |t: &Table, i| {
+                Ok(t.agg(&AggQuery {
+                    filter: Pred::All,
+                    group_by: vec![],
+                    aggs: vec![agg(AggFunc::Stats, AggArg::Col(dense(i)))],
+                })?
+                .total)
+            }),
+            2,
+        ),
+        (
+            "agg: stats × 4, owner = X".into(),
+            Box::new(move |t: &Table, i| {
+                Ok(t.agg(&AggQuery {
+                    filter: Pred::Eq(COL_OWNER, owner(i)),
+                    group_by: vec![],
+                    aggs: (0..4).map(|k| agg(AggFunc::Stats, AggArg::Col(dense(i + k)))).collect(),
+                })?
+                .total)
+            }),
+            1,
+        ),
+        (
+            "agg: group by owner (200), sum × 2".into(),
+            Box::new(move |t: &Table, i| {
+                Ok(t.agg(&AggQuery {
+                    filter: Pred::All,
+                    group_by: vec![COL_OWNER],
+                    aggs: vec![
+                        agg(AggFunc::Sum, AggArg::Col(dense(i))),
+                        agg(AggFunc::Sum, AggArg::Col(dense(i + 1))),
+                    ],
+                })?
+                .total)
+            }),
+            4,
+        ),
+        (
+            "agg: count_distinct(pcp_id), group = X".into(),
+            Box::new(move |t: &Table, i| {
+                Ok(t.agg(&AggQuery {
+                    filter: Pred::Eq(COL_GROUP, group(i)),
+                    group_by: vec![],
+                    aggs: vec![agg(AggFunc::CountDistinct, AggArg::Col(6))],
+                })?
+                .total)
+            }),
+            2,
         ),
         (
             format!(
-                "sum выражения над всеми {} double-колонками ({} отношений a/b), все строки",
-                spec.doubles, pairs
+                "expr: sum по {} отношениям a/b ({} колонок), все строки",
+                pairs, spec.doubles
             ),
-            Box::new(|_| AggQuery {
-                filter: Pred::All,
-                group_by: vec![],
-                aggs: vec![agg(AggFunc::Sum, AggArg::Expr(e.clone()))],
+            Box::new(move |t: &Table, _| {
+                Ok(t.agg(&AggQuery {
+                    filter: Pred::All,
+                    group_by: vec![],
+                    aggs: vec![agg(AggFunc::Sum, AggArg::Expr(e1.clone()))],
+                })?
+                .total)
             }),
-            (iters / 60).max(3),
+            heavy,
         ),
         (
-            format!(
-                "sum выражения над всеми {} double-колонками, фильтр owner = X",
-                spec.doubles
-            ),
-            Box::new(|i| AggQuery {
-                filter: Pred::Eq(COL_OWNER, owner(i)),
-                group_by: vec![],
-                aggs: vec![agg(AggFunc::Sum, AggArg::Expr(e.clone()))],
+            format!("expr: sum по {} отношениям a/b, owner = X", pairs),
+            Box::new(move |t: &Table, i| {
+                Ok(t.agg(&AggQuery {
+                    filter: Pred::Eq(COL_OWNER, owner(i)),
+                    group_by: vec![],
+                    aggs: vec![agg(AggFunc::Sum, AggArg::Expr(e2.clone()))],
+                })?
+                .total)
             }),
-            (iters / 60).max(3),
+            heavy,
         ),
-    ];
-    for (label, mk, n) in &aggs {
-        let (cold_ms, _) = {
-            let t = eng.open_cold(name)?;
-            time_ms(|| t.agg(&mk(999)))?
-        };
-        let mut warm = Lat(Vec::new());
-        for i in 0..(*n).max(3) as u64 {
-            warm.0.push(time_ms(|| table.agg(&mk(i)))?.0);
-        }
-        println!("| {label} | тёплый | {} |", warm.summary());
-        println!("| | холодный, первый запрос | {cold_ms:.2} | | | |");
-    }
+        (
+            format!("row: вся строка ({ncols} колонок) первой в top-N по owner"),
+            Box::new(move |t: &Table, i| {
+                Ok(t.topn(&TopNQuery {
+                    filter: Pred::Eq(COL_OWNER, owner(i)),
+                    sort: sort(dense(i)),
+                    offset: 0,
+                    limit: 1,
+                    columns: all_cols.to_vec(),
+                })?
+                .total)
+            }),
+            if ncols > 500 { 4 } else { 1 },
+        ),
+        (
+            format!("row: get(key), вся строка ({ncols} колонок)"),
+            Box::new(move |t: &Table, i| {
+                Ok(t.get(GenSpec::doc_key(hash_u64(i * 13) % rows.max(1)).as_bytes())?
+                    .map_or(0, |_| 1))
+            }),
+            if ncols > 500 { 4 } else { 1 },
+        ),
+    ]
+}
 
-    // чтение документа целиком
-    println!("\n| чтение целой строки ({ncols} колонок) | p50, мс | p95 | p99 | макс |\n|---|---|---|---|---|");
-    let key = |i: u64| GenSpec::doc_key(hash_u64(i * 13) % rows.max(1));
+pub fn bench(cfg: &Config, f: &Flags) -> Result<()> {
+    let eng = Engine::new(cfg)?;
+    let name = f.get("table").unwrap_or("bench");
+    let iters = f.num("iters", 2000)? as usize;
+    let cold_iters = f.num("cold-iters", 100)? as usize;
+    let params = f.num("params", 200)?; // сколько разных наборов параметров крутится в тёплом режиме
+    let conc_secs = f.num("conc-secs", 2)?;
+    let only = f.get("only");
+    let t_open = Instant::now();
+    let table = Table::open(eng.storage.clone(), name, eng.cache(), eng.ctx.clone())?;
+    let open_ms = t_open.elapsed().as_secs_f64() * 1e3;
+    let spec = spec_of(&table);
+    let snap = table.snapshot();
+    let rows = snap.live_rows();
+    let ncols = table.schema().columns.len();
+    println!("### Таблица `{name}`: {rows} строк × {ncols} колонок ({} double), {} шард(ов), {} сегментов, {:.1} МБ, {:.1} байт/строку\n", spec.doubles, snap.manifest.num_shards, snap.segment_count(), snap.disk_bytes() as f64 / 1e6, snap.disk_bytes() as f64 / rows.max(1) as f64);
+    println!(
+        "Потоков: {}, кэш блоков: {} МБ, ввод-вывод: {:?}. Открытие таблицы: {open_ms:.2} мс.",
+        cfg.threads,
+        cfg.block_cache_size >> 20,
+        cfg.io_mode
+    );
+    println!("Холодный = заново открытая таблица с пустым кэшем блоков (время открытия включено). Тёплый = {iters} запросов по кругу из {params} наборов параметров после прогрева. Параллельно = {} клиентов {conc_secs} с.\n", cfg.threads);
+    drop(snap);
     let all_cols: Vec<u32> = table.schema().columns.iter().map(|c| c.id).collect();
-    // строки берём из результата top-N: (сегмент, строка) уже известны → только точечные чтения колонок
-    let q = TopNQuery {
-        filter: Pred::All,
-        sort: sort(dense(1)),
-        offset: 0,
-        limit: 50,
-        columns: vec![],
-    };
-    let page_all = TopNQuery {
-        columns: all_cols.clone(),
-        ..q.clone()
-    };
-    let mut lat = Lat(Vec::new());
-    for _ in 0..(iters / 30).max(3) {
-        let base = time_ms(|| table.topn(&q))?.0;
-        let full = time_ms(|| table.topn(&page_all))?.0;
-        lat.0.push((full - base).max(0.0) / 50.0);
-    }
-    println!(
-        "| одна строка из страницы top-N, тёплый (на строку) | {} |",
-        lat.summary()
-    );
-    let mut lat = Lat(Vec::new());
-    for i in 0..(cold_iters / 10).max(3) as u64 {
-        let t = eng.open_cold(name)?;
-        let q1 = TopNQuery {
-            filter: Pred::Eq(COL_OWNER, owner(i)),
-            sort: sort(dense(i)),
-            offset: 0,
-            limit: 1,
-            columns: vec![],
-        };
-        let base = time_ms(|| t.topn(&q1))?.0;
-        let t = eng.open_cold(name)?;
-        let full = time_ms(|| {
-            t.topn(&TopNQuery {
-                columns: all_cols.clone(),
-                ..q1.clone()
-            })
-        })?
-        .0;
-        lat.0.push((full - base).max(0.0));
-    }
-    println!(
-        "| одна строка, холодный (пустой кэш; сверх запроса без колонок) | {} |",
-        lat.summary()
-    );
-    let mut lat = Lat(Vec::new());
-    for i in 0..(iters / 30).max(3) as u64 {
-        let (ms, r) = time_ms(|| table.get(key(i).as_bytes()))?;
-        if r.is_none() {
-            return Err(Error::corrupt("generated key not found"));
+    let scs = scenarios(&spec, rows, ncols, &all_cols);
+    println!("| сценарий | холодный p50 | p99 | тёплый p50 | p99 | p99.9 | QPS, 1 клиент | QPS, {} клиентов | p99 при них |\n|---|---|---|---|---|---|---|---|---|", cfg.threads);
+    let mut results = Vec::new();
+    for (label, run, weight) in &scs {
+        if only.is_some_and(|o| !label.contains(o)) {
+            continue;
         }
-        lat.0.push(ms);
+        let n_warm = (iters / weight).max(20);
+        let n_cold = (cold_iters / weight).max(5);
+        let np = params.min(n_warm as u64).max(1);
+        let mut cold = Lat(Vec::new());
+        for i in 0..n_cold as u64 {
+            let t0 = Instant::now();
+            let t = eng.open_cold(name)?;
+            run(&t, i + 5000)?;
+            cold.0.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        for i in 0..np {
+            run(&table, i)?; // прогрев: все блоки, которые понадобятся, уже в кэше
+        }
+        let mut warm = Lat(Vec::new());
+        let t_all = Instant::now();
+        for i in 0..n_warm as u64 {
+            warm.0.push(time_ms(|| run(&table, i % np))?.0);
+        }
+        let qps_1 = n_warm as f64 / t_all.elapsed().as_secs_f64();
+        // параллельные клиенты
+        let clients = cfg.threads.max(1);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let conc: Vec<Result<Vec<f64>>> = std::thread::scope(|s| {
+            let hs: Vec<_> = (0..clients)
+                .map(|c| {
+                    let (stop, table) = (&stop, &table);
+                    s.spawn(move || -> Result<Vec<f64>> {
+                        let mut lat = Vec::new();
+                        let mut i = c as u64 * 7919;
+                        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                            lat.push(time_ms(|| run(table, i % np))?.0);
+                            i += 1;
+                        }
+                        Ok(lat)
+                    })
+                })
+                .collect();
+            std::thread::sleep(Duration::from_secs(conc_secs));
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            hs.into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err(Error::Unavailable("client thread panicked".into())))
+                })
+                .collect()
+        });
+        let mut all = Lat(Vec::new());
+        for c in conc {
+            all.0.extend(c?);
+        }
+        let qps_n = all.0.len() as f64 / conc_secs as f64;
+        let r = ScenarioResult {
+            name: label.clone(),
+            cold_p50: cold.q(0.5),
+            cold_p99: cold.q(0.99),
+            warm_p50: warm.q(0.5),
+            warm_p99: warm.q(0.99),
+            warm_p999: warm.q(0.999),
+            qps_1,
+            qps_n,
+            conc_p99: all.q(0.99),
+        };
+        println!(
+            "| {} | {:.2} | {:.2} | {:.3} | {:.3} | {:.3} | {:.0} | {:.0} | {:.2} |",
+            r.name, r.cold_p50, r.cold_p99, r.warm_p50, r.warm_p99, r.warm_p999, r.qps_1, r.qps_n, r.conc_p99
+        );
+        results.push(r);
     }
     println!(
-        "| `get(key)`: поиск по ключу документа + вся строка, тёплый | {} |",
-        lat.summary()
-    );
-
-    println!(
-        "\nПамять: учтено {} МБ из лимита {} МБ (кэш блоков {} МБ).",
+        "\nПамять: учтено трекером {} МБ из лимита {} МБ (кэш блоков {} МБ); пиковый RSS процесса {:.0} МБ.",
         eng.budget.used() >> 20,
         eng.budget.limit() >> 20,
-        eng.budget.pool_used(cdb_common::mem::Pool::Cache) >> 20
+        eng.budget.pool_used(cdb_common::mem::Pool::Cache) >> 20,
+        peak_rss_mb()
     );
+    if let Some(path) = f.get("json") {
+        let mut out = String::from("{\n");
+        for (i, r) in results.iter().enumerate() {
+            out.push_str(&format!("  {:?}: {{\"cold_p50\": {:.4}, \"cold_p99\": {:.4}, \"warm_p50\": {:.4}, \"warm_p99\": {:.4}, \"warm_p999\": {:.4}, \"qps_1\": {:.1}, \"qps_n\": {:.1}}}{}\n", r.name, r.cold_p50, r.cold_p99, r.warm_p50, r.warm_p99, r.warm_p999, r.qps_1, r.qps_n, if i + 1 < results.len() { "," } else { "" }));
+        }
+        out.push_str("}\n");
+        std::fs::write(path, out).map_err(|e| Error::io(format!("write {path}"), e))?;
+    }
+    Ok(())
+}
+
+/// Сквозной сценарий в одном процессе: загрузка → публикация → холодный запрос → тёплый запрос.
+pub fn e2e(cfg: &Config, f: &Flags) -> Result<()> {
+    let eng = Engine::new(cfg)?;
+    let name = f.get("table").unwrap_or("e2e");
+    let rows = f.num("rows", 2_000_000)?;
+    let doubles = f.num("doubles", 30)? as u32;
+    let batch_rows = f.num("batch-rows", if doubles > 500 { 20_000 } else { 500_000 })?;
+    let spec = GenSpec {
+        seed: 20_251_201,
+        doubles,
+        longs: 2,
+    };
+    let opts = TableOptions {
+        shards: cfg.default_shards,
+        block_rows: cfg.block_rows,
+        compression: cfg.compression.as_str().into(),
+        max_segments_per_shard: 64,
+        ..Default::default()
+    };
+    let t0 = Instant::now();
+    let table = Table::create(
+        eng.storage.clone(),
+        name,
+        spec.schema()?,
+        opts,
+        eng.cache(),
+        eng.ctx.clone(),
+    )?;
+    let (mut gen_s, mut stage_s, mut commit_s) = (0.0, 0.0, 0.0);
+    let mut start = 0u64;
+    while start < rows {
+        let n = batch_rows.min(rows - start) as usize;
+        let t = Instant::now();
+        let b = spec.batch(start, n);
+        gen_s += t.elapsed().as_secs_f64();
+        let txn = table.begin();
+        let t = Instant::now();
+        txn.stage(&b)?;
+        stage_s += t.elapsed().as_secs_f64();
+        let t = Instant::now();
+        txn.commit()?;
+        commit_s += t.elapsed().as_secs_f64();
+        start += n as u64;
+    }
+    let total = t0.elapsed().as_secs_f64();
+    let ncols = table.schema().columns.len();
+    let snap = table.snapshot();
+    let q = |i: u64| TopNQuery {
+        filter: Pred::Eq(
+            COL_OWNER,
+            Value::Str(format!("DO_{:04}", hash_u64(i) % 200).into_bytes()),
+        ),
+        sort: SortSpec {
+            by: SortBy::Col(spec.double_col((i % 10) as u32)),
+            desc: true,
+            nulls_first: false,
+        },
+        offset: 0,
+        limit: 50,
+        columns: vec![COL_GROUP, COL_OWNER, spec.double_col(0), spec.double_col(1)],
+    };
+    drop(table);
+    // первый запрос после публикации: новый процесс моделируется заново открытой таблицей
+    let (first_ms, _) = time_ms(|| eng.open_cold(name)?.topn(&q(1)))?;
+    let table = eng.open_cold(name)?;
+    let mut cold = Lat(Vec::new());
+    for i in 0..10 {
+        cold.0.push(time_ms(|| table.topn(&q(i)))?.0);
+    }
+    let mut warm = Lat(Vec::new());
+    for i in 0..2000 {
+        warm.0.push(time_ms(|| table.topn(&q(i % 10)))?.0);
+    }
+    println!("| сквозной сценарий: {rows} строк × {ncols} колонок | значение |\n|---|---|");
+    println!("| генерация данных (не входит в загрузку) | {gen_s:.2} с |");
+    println!(
+        "| загрузка: кодирование + запись сегментов | {stage_s:.2} с = {:.0} тыс. строк/с = {:.1} млн значений/с |",
+        rows as f64 / stage_s / 1e3,
+        rows as f64 * ncols as f64 / stage_s / 1e6
+    );
+    println!(
+        "| публикация (манифесты + fsync + CURRENT), {} версий | {commit_s:.2} с |",
+        snap.version() - 1
+    );
+    println!("| всего от создания таблицы до опубликованных данных | {total:.2} с |");
+    println!(
+        "| на диске | {:.1} МБ = {:.1} байт/строку |",
+        snap.disk_bytes() as f64 / 1e6,
+        snap.disk_bytes() as f64 / rows as f64
+    );
+    println!("| первый запрос после публикации (открытие + холодный top-N) | {first_ms:.2} мс |");
+    println!("| первые 10 запросов (разные параметры), p50 | {:.2} мс |", cold.q(0.5));
+    println!(
+        "| тёплый top-N: p50 / p99 / p99.9 | {:.3} / {:.3} / {:.3} мс |",
+        warm.q(0.5),
+        warm.q(0.99),
+        warm.q(0.999)
+    );
+    println!("| пиковый RSS процесса | {:.0} МБ |", peak_rss_mb());
     Ok(())
 }

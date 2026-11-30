@@ -6,6 +6,7 @@ use cdb_common::{log, Error, Result};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+mod hw;
 mod tools;
 
 // Аллокатор выбран по бенчмарку (docs/adr/0007): mimalloc; отключается сборкой без feature `mimalloc`.
@@ -106,6 +107,8 @@ fn run() -> Result<()> {
         "serve" => serve(&cli, &env, cfg),
         "gen" => tools::gen(&cfg, &tools::Flags(cli.rest.clone())),
         "bench" => tools::bench(&cfg, &tools::Flags(cli.rest.clone())),
+        "e2e" => tools::e2e(&cfg, &tools::Flags(cli.rest.clone())),
+        "hwprobe" => hw::probe(&cfg.data_dir),
         "compact" => tools::compact(&cfg, &tools::Flags(cli.rest.clone())),
         other => Err(Error::InvalidArgument(format!(
             "неизвестная команда '{other}'; см. coredb help"

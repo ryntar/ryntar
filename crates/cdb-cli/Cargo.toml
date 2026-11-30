@@ -10,6 +10,8 @@ path = "src/main.rs"
 [dependencies]
 cdb-common.workspace = true
 signal-hook.workspace = true
+crc32fast.workspace = true
+libc.workspace = true
 cdb-codec.workspace = true
 cdb-format.workspace = true
 cdb-engine.workspace = true
