@@ -11,7 +11,6 @@ use cdb_common::stage::{self, Stage};
 use cdb_common::{Error, Result};
 use cdb_format::segment::ColumnMeta;
 use cdb_format::ColType;
-use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -297,100 +296,98 @@ pub fn segment_agg(
     let na = aggs.len();
     let dense_ok = radix <= 1 << 20;
     let chunk = (blocks.len() / (rayon::current_num_threads() * 2).max(1)).clamp(1, 8);
-    let parts: Vec<Result<Local>> = blocks
-        .par_chunks(chunk)
-        .map(|part| {
-            view.scope(|| {
-                let mut local = Local {
-                    dense: if dense_ok {
-                        vec![0u32; radix as usize]
+    let parts: Vec<Result<Local>> = crate::par::map_chunks(view.par, &blocks, chunk, |part| {
+        view.scope(|| {
+            let mut local = Local {
+                dense: if dense_ok {
+                    vec![0u32; radix as usize]
+                } else {
+                    Vec::new()
+                },
+                hash: HashMap::new(),
+                keys: Vec::new(),
+                states: Vec::new(),
+            };
+            let mut gidx: Vec<u32> = Vec::new();
+            let mut evals: Vec<Option<crate::expr::Evaluator<'_>>> = args
+                .iter()
+                .map(|a| {
+                    if let Arg::Expr(ce) = a {
+                        Some(ce.evaluator())
                     } else {
-                        Vec::new()
-                    },
-                    hash: HashMap::new(),
-                    keys: Vec::new(),
-                    states: Vec::new(),
-                };
-                let mut gidx: Vec<u32> = Vec::new();
-                let mut evals: Vec<Option<crate::expr::Evaluator<'_>>> = args
-                    .iter()
-                    .map(|a| {
-                        if let Arg::Expr(ce) = a {
-                            Some(ce.evaluator())
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                let (mut fv, mut iv, mut codes) = (Vec::<f64>::new(), Vec::<i64>::new(), Vec::<i64>::new());
-                let mut gkeys: Vec<u64> = Vec::new();
-                let mut rows_buf: Vec<u32> = Vec::new();
-                let mut kw_hash: Vec<HashMap<i64, u64>> = args.iter().map(|_| HashMap::new()).collect();
-                for &(b, cnt) in part {
-                    let r = block_range(b);
-                    let n = r.len();
-                    let full = cnt as usize == n;
-                    rows_buf.clear();
-                    if !full {
-                        rows_buf.extend(sel.range(r.clone()).map(|x| x - r.start));
+                        None
                     }
-                    // ключи групп для строк блока
-                    let single = gcols.is_empty();
-                    if !single {
-                        gkeys.clear();
-                        gkeys.resize(n, 0);
-                        let mut mult = 1u64;
-                        for (m, card) in &gcols {
-                            match m {
-                                None => gkeys.iter_mut().for_each(|k| *k += (card - 1) * mult),
-                                Some(m) => {
-                                    let blk = reader.block(m, b)?;
-                                    stage::timed(Stage::Decode, || blk.decode_i64(&mut codes))?;
-                                    let valid = blk.validity();
-                                    for i in 0..n {
-                                        let c = if valid.as_ref().is_none_or(|v| v.get(i)) {
-                                            codes[i] as u64
-                                        } else {
-                                            card - 1
-                                        };
-                                        gkeys[i] += c * mult;
-                                    }
+                })
+                .collect();
+            let (mut fv, mut iv, mut codes) = (Vec::<f64>::new(), Vec::<i64>::new(), Vec::<i64>::new());
+            let mut gkeys: Vec<u64> = Vec::new();
+            let mut rows_buf: Vec<u32> = Vec::new();
+            let mut kw_hash: Vec<HashMap<i64, u64>> = args.iter().map(|_| HashMap::new()).collect();
+            for &(b, cnt) in part {
+                let r = block_range(b);
+                let n = r.len();
+                let full = cnt as usize == n;
+                rows_buf.clear();
+                if !full {
+                    rows_buf.extend(sel.range(r.clone()).map(|x| x - r.start));
+                }
+                // ключи групп для строк блока
+                let single = gcols.is_empty();
+                if !single {
+                    gkeys.clear();
+                    gkeys.resize(n, 0);
+                    let mut mult = 1u64;
+                    for (m, card) in &gcols {
+                        match m {
+                            None => gkeys.iter_mut().for_each(|k| *k += (card - 1) * mult),
+                            Some(m) => {
+                                let blk = reader.block(m, b)?;
+                                stage::timed(Stage::Decode, || blk.decode_i64(&mut codes))?;
+                                let valid = blk.validity();
+                                for i in 0..n {
+                                    let c = if valid.as_ref().is_none_or(|v| v.get(i)) {
+                                        codes[i] as u64
+                                    } else {
+                                        card - 1
+                                    };
+                                    gkeys[i] += c * mult;
                                 }
                             }
-                            mult = mult.wrapping_mul(*card);
                         }
+                        mult = mult.wrapping_mul(*card);
                     }
-                    let before = local.keys.len();
-                    // плотные индексы групп для выбранных строк; без группировки — единственная группа 0
-                    if single {
-                        local.index(0, na);
+                }
+                let before = local.keys.len();
+                // плотные индексы групп для выбранных строк; без группировки — единственная группа 0
+                if single {
+                    local.index(0, na);
+                } else {
+                    gidx.clear();
+                    gidx.resize(n, 0);
+                    if full {
+                        for i in 0..n {
+                            gidx[i] = local.index(gkeys[i], na);
+                        }
                     } else {
-                        gidx.clear();
-                        gidx.resize(n, 0);
-                        if full {
-                            for i in 0..n {
-                                gidx[i] = local.index(gkeys[i], na);
-                            }
-                        } else {
-                            for i in &rows_buf {
-                                gidx[*i as usize] = local.index(gkeys[*i as usize], na);
-                            }
+                        for i in &rows_buf {
+                            gidx[*i as usize] = local.index(gkeys[*i as usize], na);
                         }
                     }
-                    let added = local.keys.len() - before;
-                    if added > 0 {
-                        let mut res = budget
-                            .lock()
-                            .map_err(|_| Error::Unavailable("budget lock poisoned".into()))?;
-                        res.grow(added * (NULL_GROUP_BYTES + na * std::mem::size_of::<AggState>()))?;
-                    }
+                }
+                let added = local.keys.len() - before;
+                if added > 0 {
+                    let mut res = budget
+                        .lock()
+                        .map_err(|_| Error::Unavailable("budget lock poisoned".into()))?;
+                    res.grow(added * (NULL_GROUP_BYTES + na * std::mem::size_of::<AggState>()))?;
+                }
 
-                    for (ai, (spec, arg)) in aggs.iter().zip(&args).enumerate() {
-                        if dict_only[ai] {
-                            continue;
-                        }
-                        // обход выбранных строк: f(индекс в блоке)
-                        macro_rules! for_rows {
+                for (ai, (spec, arg)) in aggs.iter().zip(&args).enumerate() {
+                    if dict_only[ai] {
+                        continue;
+                    }
+                    // обход выбранных строк: f(индекс в блоке)
+                    macro_rules! for_rows {
                         (|$i:ident| $body:block) => {
                             if full {
                                 for $i in 0..n $body
@@ -399,157 +396,156 @@ pub fn segment_agg(
                             }
                         };
                     }
-                        macro_rules! state {
-                            ($i:expr) => {
-                                &mut local.states[if single { 0 } else { gidx[$i] as usize } * na + ai]
-                            };
+                    macro_rules! state {
+                        ($i:expr) => {
+                            &mut local.states[if single { 0 } else { gidx[$i] as usize } * na + ai]
+                        };
+                    }
+                    let distinct = spec.func == AggFunc::CountDistinct;
+                    match arg {
+                        Arg::Star => {
+                            if single {
+                                state!(0).count += cnt;
+                            } else {
+                                for_rows!(|i| {
+                                    state!(i).count += 1;
+                                });
+                            }
                         }
-                        let distinct = spec.func == AggFunc::CountDistinct;
-                        match arg {
-                            Arg::Star => {
-                                if single {
-                                    state!(0).count += cnt;
-                                } else {
-                                    for_rows!(|i| {
-                                        state!(i).count += 1;
-                                    });
-                                }
-                            }
-                            Arg::Missing => {}
-                            Arg::Num(m) => {
-                                let bm = &m.blocks[b];
-                                let is_int = m.ty == ColType::I64;
-                                // блок выбран целиком и нужны только count/min/max → хватает метаданных блока
-                                if single && full && matches!(spec.func, AggFunc::Count | AggFunc::Min | AggFunc::Max) {
-                                    let s = state!(0);
-                                    s.count += (n as u32 - bm.null_count) as u64;
-                                    if bm.has_minmax {
-                                        if is_int {
-                                            s.imin = s.imin.min(bm.min as i64);
-                                            s.imax = s.imax.max(bm.max as i64);
-                                        } else {
-                                            s.min = s.min.min(f64::from_bits(bm.min));
-                                            s.max = s.max.max(f64::from_bits(bm.max));
-                                        }
-                                    }
-                                    continue;
-                                }
-                                if bm.null_count as usize == n {
-                                    continue;
-                                }
-                                let blk = reader.block(m, b)?;
-                                if !full && (cnt as usize) * 16 <= n && !distinct {
-                                    // выбранных строк мало: точечный доступ без распаковки блока
-                                    for &ri in &rows_buf {
-                                        let i = ri as usize;
-                                        if is_int {
-                                            if let Some(v) = blk.get_i64(i)? {
-                                                state!(i).add_i64(v);
-                                            }
-                                        } else if let Some(v) = blk.get_f64(i)? {
-                                            state!(i).add_f64(v);
-                                        }
-                                    }
-                                    continue;
-                                }
-                                let valid = blk.validity();
-                                if is_int && !distinct {
-                                    stage::timed(Stage::Decode, || blk.decode_i64(&mut iv))?;
-                                    for_rows!(|i| {
-                                        if valid.as_ref().is_none_or(|v| v.get(i)) {
-                                            state!(i).add_i64(iv[i]);
-                                        }
-                                    });
-                                } else {
-                                    stage::timed(Stage::Decode, || blk.decode_f64(&mut fv))?;
-                                    if distinct {
-                                        for_rows!(|i| {
-                                            if valid.as_ref().is_none_or(|v| v.get(i)) {
-                                                state!(i).add_hash(num_hash(fv[i]));
-                                            }
-                                        });
-                                    } else if single && full {
-                                        // векторные ядра по целому блоку
-                                        let (sum, c) = simd::sum_f64(&fv, valid.as_ref());
-                                        let s = state!(0);
-                                        s.sum += sum;
-                                        s.count += c;
-                                        if let Some((mn, mx)) = simd::min_max_f64(&fv, valid.as_ref()) {
-                                            s.min = s.min.min(mn);
-                                            s.max = s.max.max(mx);
-                                        }
+                        Arg::Missing => {}
+                        Arg::Num(m) => {
+                            let bm = &m.blocks[b];
+                            let is_int = m.ty == ColType::I64;
+                            // блок выбран целиком и нужны только count/min/max → хватает метаданных блока
+                            if single && full && matches!(spec.func, AggFunc::Count | AggFunc::Min | AggFunc::Max) {
+                                let s = state!(0);
+                                s.count += (n as u32 - bm.null_count) as u64;
+                                if bm.has_minmax {
+                                    if is_int {
+                                        s.imin = s.imin.min(bm.min as i64);
+                                        s.imax = s.imax.max(bm.max as i64);
                                     } else {
-                                        for_rows!(|i| {
-                                            if valid.as_ref().is_none_or(|v| v.get(i)) {
-                                                state!(i).add_f64(fv[i]);
-                                            }
-                                        });
+                                        s.min = s.min.min(f64::from_bits(bm.min));
+                                        s.max = s.max.max(f64::from_bits(bm.max));
                                     }
                                 }
+                                continue;
                             }
-                            Arg::Kw(m) => {
-                                let blk = reader.block(m, b)?;
-                                let valid = blk.validity();
-                                if distinct {
-                                    stage::timed(Stage::Decode, || blk.decode_i64(&mut codes))?;
-                                    let cache = &mut kw_hash[ai];
-                                    for_rows!(|i| {
-                                        if valid.as_ref().is_none_or(|v| v.get(i)) {
-                                            let code = codes[i];
-                                            let h = match cache.get(&code) {
-                                                Some(h) => *h,
-                                                None => {
-                                                    let h = hash_bytes(&reader.dict_get(m, code as u32)?);
-                                                    cache.insert(code, h);
-                                                    h
-                                                }
-                                            };
-                                            state!(i).add_hash(h);
+                            if bm.null_count as usize == n {
+                                continue;
+                            }
+                            let blk = reader.block(m, b)?;
+                            if !full && (cnt as usize) * 16 <= n && !distinct {
+                                // выбранных строк мало: точечный доступ без распаковки блока
+                                for &ri in &rows_buf {
+                                    let i = ri as usize;
+                                    if is_int {
+                                        if let Some(v) = blk.get_i64(i)? {
+                                            state!(i).add_i64(v);
                                         }
-                                    });
-                                } else {
-                                    for_rows!(|i| {
-                                        if valid.as_ref().is_none_or(|v| v.get(i)) {
-                                            state!(i).count += 1;
-                                        }
-                                    });
+                                    } else if let Some(v) = blk.get_f64(i)? {
+                                        state!(i).add_f64(v);
+                                    }
                                 }
+                                continue;
                             }
-                            Arg::Expr(_) => {
-                                let Some(ev) = evals[ai].as_mut() else {
-                                    return Err(Error::corrupt("evaluator missing"));
-                                };
-                                let (vals, valid): (&[f64], Option<&Bitmap>) = ev.eval_num_block(view, b)?;
+                            let valid = blk.validity();
+                            if is_int && !distinct {
+                                stage::timed(Stage::Decode, || blk.decode_i64(&mut iv))?;
+                                for_rows!(|i| {
+                                    if valid.as_ref().is_none_or(|v| v.get(i)) {
+                                        state!(i).add_i64(iv[i]);
+                                    }
+                                });
+                            } else {
+                                stage::timed(Stage::Decode, || blk.decode_f64(&mut fv))?;
                                 if distinct {
                                     for_rows!(|i| {
-                                        if valid.is_none_or(|v| v.get(i)) {
-                                            state!(i).add_hash(num_hash(vals[i]));
+                                        if valid.as_ref().is_none_or(|v| v.get(i)) {
+                                            state!(i).add_hash(num_hash(fv[i]));
                                         }
                                     });
                                 } else if single && full {
-                                    let (sum, c) = simd::sum_f64(vals, valid);
+                                    // векторные ядра по целому блоку
+                                    let (sum, c) = simd::sum_f64(&fv, valid.as_ref());
                                     let s = state!(0);
                                     s.sum += sum;
                                     s.count += c;
-                                    if let Some((mn, mx)) = simd::min_max_f64(vals, valid) {
+                                    if let Some((mn, mx)) = simd::min_max_f64(&fv, valid.as_ref()) {
                                         s.min = s.min.min(mn);
                                         s.max = s.max.max(mx);
                                     }
                                 } else {
                                     for_rows!(|i| {
-                                        if valid.is_none_or(|v| v.get(i)) {
-                                            state!(i).add_f64(vals[i]);
+                                        if valid.as_ref().is_none_or(|v| v.get(i)) {
+                                            state!(i).add_f64(fv[i]);
                                         }
                                     });
                                 }
                             }
                         }
+                        Arg::Kw(m) => {
+                            let blk = reader.block(m, b)?;
+                            let valid = blk.validity();
+                            if distinct {
+                                stage::timed(Stage::Decode, || blk.decode_i64(&mut codes))?;
+                                let cache = &mut kw_hash[ai];
+                                for_rows!(|i| {
+                                    if valid.as_ref().is_none_or(|v| v.get(i)) {
+                                        let code = codes[i];
+                                        let h = match cache.get(&code) {
+                                            Some(h) => *h,
+                                            None => {
+                                                let h = hash_bytes(&reader.dict_get(m, code as u32)?);
+                                                cache.insert(code, h);
+                                                h
+                                            }
+                                        };
+                                        state!(i).add_hash(h);
+                                    }
+                                });
+                            } else {
+                                for_rows!(|i| {
+                                    if valid.as_ref().is_none_or(|v| v.get(i)) {
+                                        state!(i).count += 1;
+                                    }
+                                });
+                            }
+                        }
+                        Arg::Expr(_) => {
+                            let Some(ev) = evals[ai].as_mut() else {
+                                return Err(Error::corrupt("evaluator missing"));
+                            };
+                            let (vals, valid): (&[f64], Option<&Bitmap>) = ev.eval_num_block(view, b)?;
+                            if distinct {
+                                for_rows!(|i| {
+                                    if valid.is_none_or(|v| v.get(i)) {
+                                        state!(i).add_hash(num_hash(vals[i]));
+                                    }
+                                });
+                            } else if single && full {
+                                let (sum, c) = simd::sum_f64(vals, valid);
+                                let s = state!(0);
+                                s.sum += sum;
+                                s.count += c;
+                                if let Some((mn, mx)) = simd::min_max_f64(vals, valid) {
+                                    s.min = s.min.min(mn);
+                                    s.max = s.max.max(mx);
+                                }
+                            } else {
+                                for_rows!(|i| {
+                                    if valid.is_none_or(|v| v.get(i)) {
+                                        state!(i).add_f64(vals[i]);
+                                    }
+                                });
+                            }
+                        }
                     }
                 }
-                Ok(local)
-            })
+            }
+            Ok(local)
         })
-        .collect();
+    });
 
     // слияние частей сегмента по коду группы — в ту же плоскую таблицу, без выделений на группу
     let mut total = Local {

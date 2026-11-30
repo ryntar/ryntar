@@ -6,6 +6,7 @@ pub mod datagen;
 pub mod expr;
 pub mod hll;
 pub mod naive;
+pub mod par;
 pub mod query;
 pub mod scan;
 pub mod schema;

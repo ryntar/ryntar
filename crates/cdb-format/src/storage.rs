@@ -16,7 +16,17 @@ pub trait StorageWrite: Send {
     fn finish(self: Box<Self>) -> Result<u64>;
 }
 
+/// Открытый на чтение файл: позиционное чтение без поиска по пути и без общих блокировок.
+pub trait ReadAt: Send + Sync {
+    fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>>;
+}
+
 pub trait Storage: Send + Sync + 'static {
+    /// Открыть неизменяемый файл для многократного чтения. `None` — хранилище не даёт отдельного описателя,
+    /// читатель будет вызывать `read_at(path, ..)`.
+    fn open_read(&self, _path: &str) -> Result<Option<Arc<dyn ReadAt>>> {
+        Ok(None)
+    }
     fn read_at(&self, path: &str, offset: u64, len: usize) -> Result<Vec<u8>>;
     fn read_all(&self, path: &str) -> Result<Vec<u8>> {
         let n = self.size(path)?;
@@ -117,6 +127,14 @@ impl LocalFs {
         if let Some(h) = self.handles.read().ok().and_then(|m| m.get(path).cloned()) {
             return Ok(h);
         }
+        let h = Arc::new(self.open_handle(path)?);
+        if let Ok(mut m) = self.handles.write() {
+            m.insert(path.to_string(), h.clone());
+        }
+        Ok(h)
+    }
+
+    fn open_handle(&self, path: &str) -> Result<Handle> {
         let full = self.full(path)?;
         let file = File::open(&full).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
@@ -157,10 +175,6 @@ impl LocalFs {
         } else {
             Handle::File(file)
         };
-        let h = Arc::new(h);
-        if let Ok(mut m) = self.handles.write() {
-            m.insert(path.to_string(), h.clone());
-        }
         Ok(h)
     }
 }
@@ -187,11 +201,15 @@ impl StorageWrite for LocalWriter {
     }
 }
 
-impl Storage for LocalFs {
-    fn read_at(&self, path: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
-        let h = self.handle(path)?;
+struct LocalFile {
+    handle: Arc<Handle>,
+    path: String,
+}
+impl LocalFile {
+    fn read(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let path = &self.path;
         let mut buf = vec![0u8; len];
-        match &*h {
+        match &*self.handle {
             Handle::File(f) => {
                 use std::os::unix::fs::FileExt;
                 f.read_exact_at(&mut buf, offset).map_err(|e| {
@@ -217,6 +235,43 @@ impl Storage for LocalFs {
         }
         METRICS.bytes_read_total.add(len as u64);
         Ok(buf)
+    }
+}
+impl ReadAt for LocalFile {
+    fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        self.read(offset, len)
+    }
+}
+
+impl Storage for LocalFs {
+    fn read_at(&self, path: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
+        LocalFile {
+            handle: self.handle(path)?,
+            path: path.to_string(),
+        }
+        .read(offset, len)
+    }
+    /// Собственный дескриптор (или отображение) для читателя сегмента: закрывается вместе с читателем,
+    /// в общую карту дескрипторов не попадает.
+    fn open_read(&self, path: &str) -> Result<Option<Arc<dyn ReadAt>>> {
+        Ok(Some(Arc::new(LocalFile {
+            handle: Arc::new(self.open_handle(path)?),
+            path: path.to_string(),
+        })))
+    }
+    /// Файлы, которые читаются целиком (CURRENT, манифесты, карты удалений), могут быть заменены переименованием —
+    /// в том числе другим процессом. Поэтому они читаются свежим открытием, мимо кэша дескрипторов:
+    /// кэшируются только неизменяемые сегменты, которые читаются через `read_at`.
+    fn read_all(&self, path: &str) -> Result<Vec<u8>> {
+        let full = self.full(path)?;
+        match std::fs::read(&full) {
+            Ok(b) => {
+                METRICS.bytes_read_total.add(b.len() as u64);
+                Ok(b)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(Error::NotFound(format!("file {path}"))),
+            Err(e) => Err(Error::io(format!("read {}", full.display()), e)),
+        }
     }
     fn size(&self, path: &str) -> Result<u64> {
         let full = self.full(path)?;

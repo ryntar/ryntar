@@ -148,6 +148,26 @@ impl BlockCache {
         METRICS.cache_bytes.add(weight as i64);
     }
 
+    /// Учесть в бюджете закреплённую (невытесняемую) память — метаданные открытых сегментов.
+    /// Если места нет, вытесняются блоки; возвращает число реально учтённых байт.
+    pub fn pin(&self, bytes: usize) -> usize {
+        for attempt in 0..(4 * SHARDS) {
+            if self.budget.try_reserve(Pool::Cache, bytes).is_ok() {
+                return bytes;
+            }
+            let Ok(mut s) = self.shards[attempt % SHARDS].lock() else {
+                continue;
+            };
+            self.evict_one(&mut s);
+        }
+        0 // бюджет исчерпан: метаданные всё равно нужны для работы, но остаются неучтёнными
+    }
+    pub fn unpin(&self, bytes: usize) {
+        if bytes > 0 {
+            self.budget.release(Pool::Cache, bytes);
+        }
+    }
+
     /// Убрать из кэша все записи одного файла (сегмент удалён после слияния).
     pub fn purge_file(&self, file: u64) {
         for sh in &self.shards {

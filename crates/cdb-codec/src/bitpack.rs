@@ -101,6 +101,108 @@ pub fn unpack_add(buf: &[u8], width: u32, base: u64, out: &mut [u64]) -> Result<
     Ok(())
 }
 
+/// Распаковка с известной на этапе компиляции шириной `W` (1..=56): 8 значений занимают ровно `W` байт,
+/// смещения и сдвиги внутри восьмёрки — константы, поэтому цикл разворачивается в прямолинейный код
+/// без ветвлений и проверок границ на каждое значение. `f` применяется к значению сразу (один проход:
+/// распаковка + смещение FOR + преобразование типа).
+#[inline(always)]
+fn unpack_const<const W: usize, T: Copy>(buf: &[u8], out: &mut [T], f: impl Fn(u64) -> T) {
+    let mask = (1u64 << W) - 1;
+    let groups = out.len() / 8;
+    for (g, o) in out.chunks_exact_mut(8).enumerate() {
+        let c = &buf[g * W..][..W + 8];
+        for i in 0..8 {
+            let bit = i * W;
+            let b = bit >> 3;
+            let x = u64::from_le_bytes([
+                c[b],
+                c[b + 1],
+                c[b + 2],
+                c[b + 3],
+                c[b + 4],
+                c[b + 5],
+                c[b + 6],
+                c[b + 7],
+            ]);
+            o[i] = f((x >> (bit & 7)) & mask);
+        }
+    }
+    for i in groups * 8..out.len() {
+        out[i] = f(get(buf, W as u32, i));
+    }
+}
+
+/// Распаковать `out.len()` значений ширины `width`, применяя `f` к каждому (смещение, приведение типа,
+/// деление на степень десяти и т.п.). Длина буфера проверяется один раз.
+pub fn unpack_map<T: Copy>(buf: &[u8], width: u32, out: &mut [T], f: impl Fn(u64) -> T + Copy) -> Result<()> {
+    check(buf, out.len(), width)?;
+    match width {
+        0 => out.fill(f(0)),
+        1 => unpack_const::<1, T>(buf, out, f),
+        2 => unpack_const::<2, T>(buf, out, f),
+        3 => unpack_const::<3, T>(buf, out, f),
+        4 => unpack_const::<4, T>(buf, out, f),
+        5 => unpack_const::<5, T>(buf, out, f),
+        6 => unpack_const::<6, T>(buf, out, f),
+        7 => unpack_const::<7, T>(buf, out, f),
+        8 => unpack_const::<8, T>(buf, out, f),
+        9 => unpack_const::<9, T>(buf, out, f),
+        10 => unpack_const::<10, T>(buf, out, f),
+        11 => unpack_const::<11, T>(buf, out, f),
+        12 => unpack_const::<12, T>(buf, out, f),
+        13 => unpack_const::<13, T>(buf, out, f),
+        14 => unpack_const::<14, T>(buf, out, f),
+        15 => unpack_const::<15, T>(buf, out, f),
+        16 => unpack_const::<16, T>(buf, out, f),
+        17 => unpack_const::<17, T>(buf, out, f),
+        18 => unpack_const::<18, T>(buf, out, f),
+        19 => unpack_const::<19, T>(buf, out, f),
+        20 => unpack_const::<20, T>(buf, out, f),
+        21 => unpack_const::<21, T>(buf, out, f),
+        22 => unpack_const::<22, T>(buf, out, f),
+        23 => unpack_const::<23, T>(buf, out, f),
+        24 => unpack_const::<24, T>(buf, out, f),
+        25 => unpack_const::<25, T>(buf, out, f),
+        26 => unpack_const::<26, T>(buf, out, f),
+        27 => unpack_const::<27, T>(buf, out, f),
+        28 => unpack_const::<28, T>(buf, out, f),
+        29 => unpack_const::<29, T>(buf, out, f),
+        30 => unpack_const::<30, T>(buf, out, f),
+        31 => unpack_const::<31, T>(buf, out, f),
+        32 => unpack_const::<32, T>(buf, out, f),
+        33 => unpack_const::<33, T>(buf, out, f),
+        34 => unpack_const::<34, T>(buf, out, f),
+        35 => unpack_const::<35, T>(buf, out, f),
+        36 => unpack_const::<36, T>(buf, out, f),
+        37 => unpack_const::<37, T>(buf, out, f),
+        38 => unpack_const::<38, T>(buf, out, f),
+        39 => unpack_const::<39, T>(buf, out, f),
+        40 => unpack_const::<40, T>(buf, out, f),
+        41 => unpack_const::<41, T>(buf, out, f),
+        42 => unpack_const::<42, T>(buf, out, f),
+        43 => unpack_const::<43, T>(buf, out, f),
+        44 => unpack_const::<44, T>(buf, out, f),
+        45 => unpack_const::<45, T>(buf, out, f),
+        46 => unpack_const::<46, T>(buf, out, f),
+        47 => unpack_const::<47, T>(buf, out, f),
+        48 => unpack_const::<48, T>(buf, out, f),
+        49 => unpack_const::<49, T>(buf, out, f),
+        50 => unpack_const::<50, T>(buf, out, f),
+        51 => unpack_const::<51, T>(buf, out, f),
+        52 => unpack_const::<52, T>(buf, out, f),
+        53 => unpack_const::<53, T>(buf, out, f),
+        54 => unpack_const::<54, T>(buf, out, f),
+        55 => unpack_const::<55, T>(buf, out, f),
+        56 => unpack_const::<56, T>(buf, out, f),
+        _ => {
+            for (i, o) in out.iter_mut().enumerate() {
+                *o = f(get(buf, width, i));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Точечный доступ к i-му значению без распаковки блока. Вызывающий проверил длину через [`validate`].
 #[inline]
 pub fn get(buf: &[u8], width: u32, i: usize) -> u64 {
@@ -143,6 +245,17 @@ mod tests {
             for (i, v) in vals.iter().enumerate() {
                 assert_eq!(get(&buf, width, i), *v, "width {width} i {i}");
             }
+            // специализированная распаковка: все длины хвоста 0..=17 и преобразование на лету
+            for n in (0..=17).chain([64, 299, 300]) {
+                let mut m = vec![0i64; n];
+                unpack_map(&buf, width, &mut m, |x| (x as i64).wrapping_add(7)).unwrap();
+                let want: Vec<i64> = vals[..n].iter().map(|v| (*v as i64).wrapping_add(7)).collect();
+                assert_eq!(m, want, "unpack_map width {width} n {n}");
+            }
+            assert!(
+                unpack_map(&buf[..buf.len().saturating_sub(1)], width, &mut vec![0u64; 300], |x| x).is_err()
+                    || width == 0
+            );
             if width > 0 {
                 assert!(unpack_add(&buf[..buf.len() - 1], width, 0, &mut out).is_err());
             }

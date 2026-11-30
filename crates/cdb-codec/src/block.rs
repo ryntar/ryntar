@@ -442,9 +442,32 @@ impl EncodedBlock {
         Ok(())
     }
 
+    /// Распаковать целый блок как `u32` (коды словаря) — вдвое меньше памяти и пропускной способности
+    /// шины, чем `i64`. Значения вне диапазона u32 усекаются: вызывающий использует это только для кодов.
+    pub fn decode_u32(&self, out: &mut Vec<u32>) -> Result<()> {
+        if self.kind != Kind::I64 {
+            return Err(Error::InvalidArgument("decode_u32 on a double block".into()));
+        }
+        if matches!(self.presence, Presence::All | Presence::Bitmap(_)) {
+            return IntView::parse(self.vals(), self.nvals)?
+                .0
+                .decode_map(self.nvals, out, |v| v as u32);
+        }
+        let mut tmp = Vec::new();
+        self.decode_i64(&mut tmp)?;
+        out.clear();
+        out.extend(tmp.iter().map(|v| *v as u32));
+        Ok(())
+    }
+
     /// Распаковать как double (целые блоки приводятся к f64).
     pub fn decode_f64(&self, out: &mut Vec<f64>) -> Result<()> {
         if self.kind == Kind::I64 {
+            if matches!(self.presence, Presence::All | Presence::Bitmap(_)) {
+                return IntView::parse(self.vals(), self.nvals)?
+                    .0
+                    .decode_map(self.nvals, out, |v| v as f64);
+            }
             let mut tmp = Vec::new();
             self.decode_i64(&mut tmp)?;
             out.clear();

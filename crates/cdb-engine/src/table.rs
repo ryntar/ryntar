@@ -347,6 +347,7 @@ impl Table {
                     reader,
                     deletes,
                     profile: None,
+                    par: true,
                 });
             }
             shards.push(Some(ShardState { manifest: sm, segments }));

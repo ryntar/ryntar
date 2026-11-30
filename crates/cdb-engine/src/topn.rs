@@ -12,7 +12,6 @@ use cdb_common::stage::{self, Stage};
 use cdb_common::{Error, Result};
 use cdb_format::segment::ColumnMeta;
 use cdb_format::ColType;
-use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -296,7 +295,7 @@ pub fn segment_topn(
             };
             let first = view.scope(|| process(head));
             let mut parts: Vec<Result<(TopK, Vec<u32>)>> =
-                tail.par_chunks(chunk).map(|p| view.scope(|| process(p))).collect();
+                crate::par::map_chunks(view.par, tail, chunk, |p| view.scope(|| process(p)));
             parts.insert(0, first);
             let mut acc = TopK::new(k);
             for p in parts {
@@ -315,29 +314,26 @@ pub fn segment_topn(
                 .filter(|b| sel.range_cardinality(block_range(*b)) > 0)
                 .collect();
             let chunk = (blocks.len() / (rayon::current_num_threads() * 2).max(1)).clamp(1, 8);
-            let parts: Vec<Result<(TopK, Vec<u32>)>> = blocks
-                .par_chunks(chunk)
-                .map(|part| {
-                    view.scope(|| {
-                        let mut ev = ce.evaluator();
-                        let mut tk = TopK::new(k);
-                        let mut nulls = Vec::new();
-                        for &b in part {
-                            let r = block_range(b);
-                            let (vals, valid) = ev.eval_num_block(view, b)?;
-                            for row in sel.range(r.clone()) {
-                                let i = (row - r.start) as usize;
-                                if valid.is_none_or(|v| v.get(i)) {
-                                    tk.offer(ord_of(f64_key(vals[i]), sort.desc), row);
-                                } else {
-                                    nulls.push(row);
-                                }
+            let parts: Vec<Result<(TopK, Vec<u32>)>> = crate::par::map_chunks(view.par, &blocks, chunk, |part| {
+                view.scope(|| {
+                    let mut ev = ce.evaluator();
+                    let mut tk = TopK::new(k);
+                    let mut nulls = Vec::new();
+                    for &b in part {
+                        let r = block_range(b);
+                        let (vals, valid) = ev.eval_num_block(view, b)?;
+                        for row in sel.range(r.clone()) {
+                            let i = (row - r.start) as usize;
+                            if valid.is_none_or(|v| v.get(i)) {
+                                tk.offer(ord_of(f64_key(vals[i]), sort.desc), row);
+                            } else {
+                                nulls.push(row);
                             }
                         }
-                        Ok((tk, nulls))
-                    })
+                    }
+                    Ok((tk, nulls))
                 })
-                .collect();
+            });
             let mut acc = TopK::new(k);
             for p in parts {
                 let (tk, nulls) = p?;

@@ -23,6 +23,20 @@ pub struct ExecCtx {
     pub pool: Arc<rayon::ThreadPool>,
     pub budget: Arc<MemoryBudget>,
     pub slow_threshold: Duration,
+    /// Число запросов, выполняющихся прямо сейчас (для выбора степени параллелизма).
+    active: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// Отметка «запрос выполняется»; снимается при уничтожении.
+pub struct ActiveQuery {
+    active: Arc<std::sync::atomic::AtomicUsize>,
+    /// Дробить ли этот запрос на задачи пула.
+    pub par: bool,
+}
+impl Drop for ActiveQuery {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 impl ExecCtx {
@@ -41,7 +55,29 @@ impl ExecCtx {
             pool: Arc::new(pool),
             budget,
             slow_threshold: Duration::from_millis(slow_ms),
+            active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         })
+    }
+
+    /// Начать запрос и решить, параллелить ли его. Пока одновременных запросов мало (не больше четверти
+    /// потоков), каждый использует весь пул — минимальная задержка. Когда их много, ядра уже заняты, и запрос
+    /// выполняется целиком на потоке клиента — максимальная пропускная способность без очередей в пуле.
+    pub fn enter(&self) -> ActiveQuery {
+        let now = self.active.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let threads = self.pool.current_num_threads();
+        ActiveQuery {
+            active: self.active.clone(),
+            par: threads > 1 && now <= (threads / 4).max(1),
+        }
+    }
+
+    /// Выполнить замыкание в пуле (если запрос параллельный) или на текущем потоке.
+    pub fn run<T: Send>(&self, par: bool, f: impl FnOnce() -> T + Send) -> T {
+        if par {
+            self.pool.install(f)
+        } else {
+            f()
+        }
     }
     /// Контекст для тестов: без ограничений памяти.
     pub fn for_tests(threads: usize) -> Self {
@@ -60,6 +96,7 @@ fn unreachable_ctx() -> ExecCtx {
         ),
         budget: MemoryBudget::unlimited(),
         slow_threshold: Duration::MAX,
+        active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     }
 }
 
@@ -159,6 +196,27 @@ fn fail<T>(r: Result<T>) -> Result<T> {
     r
 }
 
+/// Первая фаза запроса — фильтр по всем сегментам.
+///
+/// Проверялся вариант «тяжёлый запрос дробится на задачи пула даже под нагрузкой» (порог 400 тыс. выбранных
+/// строк). Измерение на 10 млн строк при 10 клиентах: top-N без фильтра 318 → 638 QPS, но p99 54 → 166 мс;
+/// group by: 72 → 64 QPS и p99 172 мс → 2,1 с (задачи пула раздаются нечестно, запросы голодают).
+/// Отвергнуто: под нагрузкой запрос выполняется на потоке клиента, справедливость обеспечивает планировщик ОС.
+fn filter_phase(
+    ctx: &ExecCtx,
+    par: bool,
+    segs: &[SegmentView],
+    pred: &Pred,
+    profile: &Arc<Profile>,
+) -> Result<(Vec<roaring::RoaringBitmap>, bool)> {
+    let sels: Vec<Result<roaring::RoaringBitmap>> = ctx.run(par, || {
+        crate::par::map_range(par, segs.len(), |si| {
+            profile.scope(|| stage::timed(Stage::Filter, || segs[si].filter(pred)))
+        })
+    });
+    Ok((sels.into_iter().collect::<Result<Vec<_>>>()?, par))
+}
+
 /// Фильтр → сортировка → страница.
 pub fn exec_topn(ctx: &ExecCtx, schema: &TableSchema, segs: &[SegmentView], q: &TopNQuery) -> Result<TopNResult> {
     fail(no_panic(|| exec_topn_inner(ctx, schema, segs, q)))
@@ -166,7 +224,11 @@ pub fn exec_topn(ctx: &ExecCtx, schema: &TableSchema, segs: &[SegmentView], q: &
 
 fn exec_topn_inner(ctx: &ExecCtx, schema: &TableSchema, segs: &[SegmentView], q: &TopNQuery) -> Result<TopNResult> {
     let started = Instant::now();
-    let profile = Profile::new();
+    let profile = Arc::new(Profile::new());
+    let aq = ctx.enter();
+    let par = aq.par;
+    let with_profile: Vec<SegmentView> = segs.iter().map(|v| v.for_query(profile.clone(), par)).collect();
+    let segs = &with_profile[..];
     let k = q
         .offset
         .checked_add(q.limit)
@@ -187,17 +249,17 @@ fn exec_topn_inner(ctx: &ExecCtx, schema: &TableSchema, segs: &[SegmentView], q:
     let _res = ctx.budget.reserve(Pool::Query, est)?;
 
     let shared = AtomicU64::new(0);
-    let per_seg: Vec<Result<(u64, Vec<Cand>)>> = ctx.pool.install(|| {
-        segs.par_iter()
-            .map(|view| {
-                let sel = profile.scope(|| stage::timed(Stage::Filter, || view.filter(&q.filter)))?;
-                let t = Instant::now();
-                let cands = segment_topn(view, &sel, &q.sort, k, schema.doc_key, &shared)?;
-                // время сортировки учитываем целиком: внутри идёт параллельный обход блоков
-                profile.scope(|| stage::add(Stage::Sort, t.elapsed().as_nanos() as u64));
-                Ok((sel.len(), cands))
-            })
-            .collect()
+    let (sels, par) = filter_phase(ctx, par, segs, &q.filter, &profile)?;
+    let per_seg: Vec<Result<(u64, Vec<Cand>)>> = ctx.run(par, || {
+        crate::par::map_range(par, segs.len(), |si| {
+            let view = &segs[si];
+            let sel = &sels[si];
+            let t = Instant::now();
+            let cands = segment_topn(view, sel, &q.sort, k, schema.doc_key, &shared)?;
+            // время сортировки учитываем целиком: внутри идёт параллельный обход блоков
+            profile.scope(|| stage::add(Stage::Sort, t.elapsed().as_nanos() as u64));
+            Ok((sel.len(), cands))
+        })
     });
     let mut total = 0u64;
     let mut all: Vec<(usize, Cand)> = Vec::new();
@@ -288,14 +350,14 @@ fn exec_topn_inner(ctx: &ExecCtx, schema: &TableSchema, segs: &[SegmentView], q:
                 Value::F64(key_f64(raw))
             };
             // широкая строка (сотни и тысячи колонок) читается параллельно по колонкам
-            let values = fetch_row(ctx, &segs[si], c.row, &q.columns)?;
+            let values = fetch_row_par(ctx, par, &segs[si], c.row, &q.columns)?;
             Ok(Row {
                 key,
                 sort_value,
                 values,
             })
         };
-        let rows: Vec<Row> = if end - start > 1 {
+        let rows: Vec<Row> = if end - start > 1 && par {
             ctx.pool.install(|| {
                 page_keys
                     .into_par_iter()
@@ -319,7 +381,12 @@ fn exec_topn_inner(ctx: &ExecCtx, schema: &TableSchema, segs: &[SegmentView], q:
 
 /// Прочитать строку целиком (или набор колонок) точечным доступом, параллельно по колонкам.
 pub fn fetch_row(ctx: &ExecCtx, view: &SegmentView, row: u32, cols: &[u32]) -> Result<Vec<Value>> {
-    if cols.len() < 64 {
+    let aq = ctx.enter();
+    fetch_row_par(ctx, aq.par, view, row, cols)
+}
+
+fn fetch_row_par(ctx: &ExecCtx, par: bool, view: &SegmentView, row: u32, cols: &[u32]) -> Result<Vec<Value>> {
+    if cols.len() < 64 || !par {
         return cols.iter().map(|c| view.cell(*c, row)).collect();
     }
     ctx.pool
@@ -334,7 +401,9 @@ pub fn exec_agg(ctx: &ExecCtx, schema: &TableSchema, segs: &[SegmentView], q: &A
 fn exec_agg_inner(ctx: &ExecCtx, schema: &TableSchema, segs: &[SegmentView], q: &AggQuery) -> Result<AggResult> {
     let started = Instant::now();
     let profile = Arc::new(Profile::new());
-    let with_profile: Vec<SegmentView> = segs.iter().map(|v| v.with_profile(profile.clone())).collect();
+    let aq = ctx.enter();
+    let par = aq.par;
+    let with_profile: Vec<SegmentView> = segs.iter().map(|v| v.for_query(profile.clone(), par)).collect();
     let segs = &with_profile[..];
     for g in &q.group_by {
         if schema.ty(*g)? != ColType::Keyword {
@@ -362,16 +431,16 @@ fn exec_agg_inner(ctx: &ExecCtx, schema: &TableSchema, segs: &[SegmentView], q: 
     let res = Mutex::new(res);
     let unfiltered = q.filter == Pred::All;
 
-    let parts: Vec<Result<(u64, agg::Partial)>> = ctx.pool.install(|| {
-        segs.par_iter()
-            .map(|view| {
-                let sel = profile.scope(|| stage::timed(Stage::Filter, || view.filter(&q.filter)))?;
-                let t = Instant::now();
-                let p = agg::segment_agg(view, &sel, &q.group_by, &q.aggs, &res, unfiltered)?;
-                profile.scope(|| stage::add(Stage::Aggregate, t.elapsed().as_nanos() as u64));
-                Ok((sel.len(), p))
-            })
-            .collect()
+    let (sels, par) = filter_phase(ctx, par, segs, &q.filter, &profile)?;
+    let parts: Vec<Result<(u64, agg::Partial)>> = ctx.run(par, || {
+        crate::par::map_range(par, segs.len(), |si| {
+            let view = &segs[si];
+            let sel = &sels[si];
+            let t = Instant::now();
+            let p = agg::segment_agg(view, sel, &q.group_by, &q.aggs, &res, unfiltered)?;
+            profile.scope(|| stage::add(Stage::Aggregate, t.elapsed().as_nanos() as u64));
+            Ok((sel.len(), p))
+        })
     });
     let mut total = 0;
     let mut merged: HashMap<GroupKey, Vec<AggState>> = HashMap::new();

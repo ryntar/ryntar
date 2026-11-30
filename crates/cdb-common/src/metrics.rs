@@ -3,22 +3,43 @@ use std::fmt::Write;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 
-#[derive(Default)]
-pub struct Counter(AtomicU64);
+const STRIPES: usize = 16;
+
+#[repr(align(128))]
+struct Padded(AtomicU64);
+
+thread_local! {
+    /// Номер полосы потока: потоки пишут в разные кэш-линии, счётчик на горячем пути не становится
+    /// точкой ложного (и истинного) разделения кэш-линий между ядрами.
+    static STRIPE: usize = {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        (NEXT.fetch_add(1, Ordering::Relaxed) as usize) % STRIPES
+    };
+}
+
+/// Счётчик из 16 выровненных по кэш-линии полос; `get` суммирует полосы.
+pub struct Counter([Padded; STRIPES]);
+impl Default for Counter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 impl Counter {
     pub const fn new() -> Self {
-        Counter(AtomicU64::new(0))
+        const Z: Padded = Padded(AtomicU64::new(0));
+        Counter([Z; STRIPES])
     }
     #[inline]
     pub fn inc(&self) {
-        self.0.fetch_add(1, Ordering::Relaxed);
+        self.add(1);
     }
     #[inline]
     pub fn add(&self, n: u64) {
-        self.0.fetch_add(n, Ordering::Relaxed);
+        let i = STRIPE.try_with(|s| *s).unwrap_or(0);
+        self.0[i].0.fetch_add(n, Ordering::Relaxed);
     }
     pub fn get(&self) -> u64 {
-        self.0.load(Ordering::Relaxed)
+        self.0.iter().map(|p| p.0.load(Ordering::Relaxed)).sum()
     }
 }
 

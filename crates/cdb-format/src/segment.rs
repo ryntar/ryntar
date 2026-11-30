@@ -476,8 +476,11 @@ pub struct ColumnMeta {
     pub ty: ColType,
     pub blocks: Vec<BlockMeta>,
     pub kw: Option<KwMeta>,
+    /// Индекс словаря (первые ключи чанков) — загружается один раз и живёт вместе с метаданными.
+    dict_index: std::sync::OnceLock<Arc<DictIndex>>,
 }
 
+#[derive(Debug)]
 struct DictIndex {
     chunks: Vec<(u64, u32, u32)>,
     first: StrVec,
@@ -493,8 +496,6 @@ struct DirEnt {
 }
 
 const K_BLOCK: u8 = 0;
-const K_META: u8 = 1;
-const K_DICT_IDX: u8 = 2;
 const K_DICT_CHUNK: u8 = 3;
 const K_BLOOM: u8 = 4;
 const K_POSTINGS: u8 = 5;
@@ -509,6 +510,18 @@ pub struct SegmentReader {
     num_rows: u64,
     data_end: u64,
     dir: Vec<DirEnt>,
+    /// Собственный описатель файла (если хранилище его даёт): чтение без поиска по пути и общих блокировок.
+    file: Option<Arc<dyn crate::storage::ReadAt>>,
+    /// Метаданные колонок: загружаются по первому обращению и дальше читаются без блокировок.
+    metas: Vec<std::sync::OnceLock<Arc<ColumnMeta>>>,
+    /// Байты метаданных, учтённые в бюджете памяти (возвращаются при закрытии сегмента).
+    pinned: std::sync::atomic::AtomicUsize,
+}
+
+impl Drop for SegmentReader {
+    fn drop(&mut self) {
+        self.cache.unpin(self.pinned.load(std::sync::atomic::Ordering::Relaxed));
+    }
 }
 
 impl std::fmt::Debug for SegmentReader {
@@ -526,6 +539,7 @@ impl std::fmt::Debug for SegmentReader {
 impl SegmentReader {
     /// Открыть сегмент: одно чтение хвоста файла (футер + каталог колонок).
     pub fn open(storage: Arc<dyn Storage>, path: &str, cache: Arc<BlockCache>) -> Result<Arc<Self>> {
+        let file = storage.open_read(path)?;
         let size = storage.size(path)?;
         if size < (8 + FOOTER_LEN) as u64 {
             return Err(Error::corrupt(format!(
@@ -534,7 +548,10 @@ impl SegmentReader {
         }
         let tail_len = size.min(64 * 1024) as usize;
         let tail_off = size - tail_len as u64;
-        let tail = storage.read_at(path, tail_off, tail_len)?;
+        let tail = match &file {
+            Some(f) => f.read_at(tail_off, tail_len)?,
+            None => storage.read_at(path, tail_off, tail_len)?,
+        };
         let f = &tail[tail_len - FOOTER_LEN..];
         if &f[40..48] != MAGIC_FOOT {
             return Err(Error::corrupt(format!("{path}: bad footer magic")));
@@ -603,12 +620,15 @@ impl SegmentReader {
             storage,
             path: path.to_string(),
             file_id,
-            cache,
             version,
             block_rows,
             num_rows,
             data_end: dir_off,
+            metas: (0..dir.len()).map(|_| std::sync::OnceLock::new()).collect(),
+            pinned: std::sync::atomic::AtomicUsize::new(cache.pin(dir.len() * 40 + 256)),
             dir,
+            file,
+            cache,
         }))
     }
 
@@ -640,12 +660,26 @@ impl SegmentReader {
         self.dir.iter().map(|d| d.id)
     }
 
-    fn dir_entry(&self, id: u32) -> Option<&DirEnt> {
+    #[inline]
+    fn dir_index(&self, id: u32) -> Option<usize> {
         // плотные id: прямое попадание за O(1); иначе двоичный поиск по фиксированным записям
-        if let Some(e) = self.dir.get(id as usize).filter(|e| e.id == id) {
-            return Some(e);
+        if self.dir.get(id as usize).is_some_and(|e| e.id == id) {
+            return Some(id as usize);
         }
-        self.dir.binary_search_by_key(&id, |e| e.id).ok().map(|i| &self.dir[i])
+        self.dir.binary_search_by_key(&id, |e| e.id).ok()
+    }
+    fn dir_entry(&self, id: u32) -> Option<&DirEnt> {
+        self.dir_index(id).map(|i| &self.dir[i])
+    }
+    fn read_raw(&self, off: u64, len: usize) -> Result<Vec<u8>> {
+        match &self.file {
+            Some(f) => f.read_at(off, len),
+            None => self.storage.read_at(&self.path, off, len),
+        }
+    }
+    fn pin(&self, bytes: usize) {
+        self.pinned
+            .fetch_add(self.cache.pin(bytes), std::sync::atomic::Ordering::Relaxed);
     }
     pub fn column_type(&self, id: u32) -> Option<ColType> {
         self.dir_entry(id).map(|e| e.ty)
@@ -665,8 +699,7 @@ impl SegmentReader {
             return Err(Error::corrupt(format!("{}: {what} range out of bounds", self.path)));
         }
         let t = Instant::now();
-        let b = self.storage.read_at(&self.path, off, len)?;
-        METRICS.stage_read_seconds.observe(t.elapsed());
+        let b = self.read_raw(off, len)?;
         cdb_common::stage::add(cdb_common::stage::Stage::Read, t.elapsed().as_nanos() as u64);
         if crc(&b) != want_crc {
             METRICS.checksum_failures_total.inc();
@@ -680,13 +713,13 @@ impl SegmentReader {
 
     /// Метаданные колонки; `None` — колонки в сегменте нет (все значения null).
     pub fn column(&self, id: u32) -> Result<Option<Arc<ColumnMeta>>> {
-        let Some(ent) = self.dir_entry(id).copied() else {
+        let Some(di) = self.dir_index(id) else {
             return Ok(None);
         };
-        let key = self.key(K_META, id, 0);
-        if let Some(m) = self.cache.get_as::<ColumnMeta>(&key) {
-            return Ok(Some(m));
+        if let Some(m) = self.metas[di].get() {
+            return Ok(Some(m.clone()));
         }
+        let ent = self.dir[di];
         let b = self.read_checked(ent.meta_off, ent.meta_len as usize, ent.meta_crc, "column metadata")?;
         let mut r = Rd::new(&b);
         let nblocks = r.u32()? as usize;
@@ -741,9 +774,12 @@ impl SegmentReader {
             ty: ent.ty,
             blocks,
             kw,
+            dict_index: std::sync::OnceLock::new(),
         });
-        self.cache.insert(key, m.clone(), 64 + nblocks * 40);
-        Ok(Some(m))
+        if self.metas[di].set(m.clone()).is_ok() {
+            self.pin(96 + nblocks * 40);
+        }
+        Ok(self.metas[di].get().cloned())
     }
 
     /// Блок колонки (закодированный, без общего сжатия) — из кэша или с диска с проверкой CRC.
@@ -760,7 +796,6 @@ impl SegmentReader {
         METRICS.blocks_read_total.inc();
         let t = Instant::now();
         let blk = Arc::new(EncodedBlock::parse(meta.ty.kind(), self.rows_in_block(b), &stored)?);
-        METRICS.stage_decode_seconds.observe(t.elapsed());
         cdb_common::stage::add(cdb_common::stage::Stage::Decode, t.elapsed().as_nanos() as u64);
         self.cache.insert(key, blk.clone(), blk.heap_bytes());
         Ok(blk)
@@ -774,9 +809,8 @@ impl SegmentReader {
 
     fn dict_index(&self, meta: &ColumnMeta) -> Result<Arc<DictIndex>> {
         let kw = Self::kw(meta)?;
-        let key = self.key(K_DICT_IDX, meta.id, 0);
-        if let Some(i) = self.cache.get_as::<DictIndex>(&key) {
-            return Ok(i);
+        if let Some(i) = meta.dict_index.get() {
+            return Ok(i.clone());
         }
         let b = self.read_checked(kw.idx.0, kw.idx.1 as usize, kw.idx.2, "dictionary index")?;
         let mut r = Rd::new(&b);
@@ -792,8 +826,9 @@ impl SegmentReader {
             first.push(r.take(l)?);
         }
         let idx = Arc::new(DictIndex { chunks, first });
-        self.cache
-            .insert(key, idx.clone(), 64 + n * 16 + idx.first.heap_bytes());
+        if meta.dict_index.set(idx.clone()).is_ok() {
+            self.pin(64 + n * 16 + idx.first.heap_bytes());
+        }
         Ok(idx)
     }
 
@@ -917,14 +952,14 @@ impl SegmentReader {
             return Err(bad());
         }
         let t = Instant::now();
-        let o = self.storage.read_at(&self.path, inv_off + code as u64 * 8, 16)?;
+        let o = self.read_raw(inv_off + code as u64 * 8, 16)?;
+        cdb_common::stage::add(cdb_common::stage::Stage::Read, t.elapsed().as_nanos() as u64);
         let mut r = Rd::new(&o);
         let (s, e) = (r.u64()?, r.u64()?);
         if s < (kw.dict_count as u64 + 1) * 8 || e < s + 4 || e > inv_len || e - s > (1 << 30) {
             return Err(bad());
         }
-        let b = self.storage.read_at(&self.path, inv_off + s, (e - s) as usize)?;
-        METRICS.stage_read_seconds.observe(t.elapsed());
+        let b = self.read_raw(inv_off + s, (e - s) as usize)?;
         let want = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
         if crc(&b[4..]) != want {
             METRICS.checksum_failures_total.inc();

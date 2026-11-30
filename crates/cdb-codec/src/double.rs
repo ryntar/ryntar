@@ -323,15 +323,9 @@ impl<'a> F64View<'a> {
                 exc_pos,
                 exc_bits,
             } => {
-                SCRATCH.with(|s| -> Result<()> {
-                    let mut tmp = s.try_borrow_mut().map_err(|_| Error::corrupt("scratch busy"))?;
-                    ints.decode(n, &mut tmp)?;
-                    let p = *pow;
-                    for (o, i) in out.iter_mut().zip(tmp.iter()) {
-                        *o = *i as f64 / p;
-                    }
-                    Ok(())
-                })?;
+                // один проход: распаковка бит + смещение FOR + i64 → f64 + деление на 10^e
+                let p = *pow;
+                ints.decode_map(n, out, move |i| i as f64 / p)?;
                 for (p, b) in exc_pos.iter().zip(exc_bits) {
                     out[*p as usize] = f64::from_bits(*b); // позиции проверены в parse
                 }

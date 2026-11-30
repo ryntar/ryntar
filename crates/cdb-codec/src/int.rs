@@ -252,6 +252,30 @@ impl<'a> IntView<'a> {
         }
     }
 
+    /// Распаковать с преобразованием на лету (один проход для CONST/FOR): `out[i] = f(значение)`.
+    /// Используется для ALP (`i64 → f64 / 10^e`), кодов словаря (`→ u32`) и приведения long к double.
+    pub fn decode_map<T: Copy + Default>(&self, n: usize, out: &mut Vec<T>, f: impl Fn(i64) -> T + Copy) -> Result<()> {
+        match self {
+            IntView::Const(v) => {
+                out.clear();
+                out.resize(n, f(*v));
+            }
+            IntView::For { min, width, data } => {
+                out.clear();
+                out.resize(n, T::default());
+                let min = *min;
+                bitpack::unpack_map(data, *width, out, move |x| f((x as i64).wrapping_add(min)))?;
+            }
+            _ => {
+                let mut tmp = Vec::new();
+                self.decode(n, &mut tmp)?;
+                out.clear();
+                out.extend(tmp.iter().map(|v| f(*v)));
+            }
+        }
+        Ok(())
+    }
+
     /// Распаковать все `n` значений в `out` (очищается).
     pub fn decode(&self, n: usize, out: &mut Vec<i64>) -> Result<()> {
         out.clear();
@@ -292,26 +316,7 @@ impl<'a> IntView<'a> {
 }
 
 fn unpack_i64(data: &[u8], width: u32, base: i64, out: &mut [i64]) -> Result<()> {
-    bitpack::validate(data, out.len(), width)?;
-    if width == 0 {
-        out.fill(base);
-        return Ok(());
-    }
-    // распаковка порциями через стековый буфер u64 — без unsafe-приведения срезов
-    let mut tmp = [0u64; 256];
-    let mut done = 0usize;
-    let w = width as usize;
-    while done < out.len() {
-        let k = (out.len() - done).min(256);
-        let bit = done * w;
-        // 256 значений × width бит кратно 8 → порция начинается на границе байта
-        bitpack::unpack_add(&data[bit >> 3..], width, base as u64, &mut tmp[..k])?;
-        for (o, t) in out[done..done + k].iter_mut().zip(&tmp[..k]) {
-            *o = *t as i64;
-        }
-        done += k;
-    }
-    Ok(())
+    bitpack::unpack_map(data, width, out, move |x| (x as i64).wrapping_add(base))
 }
 
 /// Распаковать вектор целиком; возвращает число потреблённых байт.

@@ -10,7 +10,6 @@ use cdb_common::metrics::METRICS;
 use cdb_common::{Error, Result};
 use cdb_format::segment::{ColumnMeta, SegmentReader};
 use cdb_format::ColType;
-use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use std::sync::Arc;
 
@@ -28,6 +27,8 @@ pub struct SegmentView {
     pub deletes: Option<Arc<RoaringBitmap>>,
     /// Профиль текущего запроса: в него рабочие потоки складывают времена стадий.
     pub profile: Option<Arc<cdb_common::stage::Profile>>,
+    /// Разрешено ли дробить работу на задачи пула (см. `par.rs`); решает исполнитель запроса.
+    pub par: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -94,13 +95,16 @@ impl SegmentView {
             reader,
             deletes: None,
             profile: None,
+            par: true,
         }
     }
-    pub fn with_profile(&self, profile: Arc<cdb_common::stage::Profile>) -> Self {
+    /// Представление сегмента для одного запроса: профиль стадий и режим параллелизма.
+    pub fn for_query(&self, profile: Arc<cdb_common::stage::Profile>, par: bool) -> Self {
         SegmentView {
             reader: self.reader.clone(),
             deletes: self.deletes.clone(),
             profile: Some(profile),
+            par,
         }
     }
     /// Выполнить листовую задачу, отнеся её времена стадий к профилю запроса.
@@ -276,10 +280,23 @@ impl SegmentView {
         };
         let nb = meta.blocks.len();
         let outs: Vec<Result<Out>> = if nb >= 4 {
-            (0..nb)
-                .into_par_iter()
-                .map_init(Scratch::default, |sc, b| one(b, sc))
-                .collect()
+            // блоки проверяются пачками: один буфер распаковки на пачку
+            let chunk = if self.par {
+                (nb / (rayon::current_num_threads() * 4).max(1)).clamp(1, 64)
+            } else {
+                nb
+            };
+            crate::par::map_range(self.par, nb.div_ceil(chunk), |ci| {
+                self.scope(|| {
+                    let mut sc = Scratch::default();
+                    (ci * chunk..((ci + 1) * chunk).min(nb))
+                        .map(|b| one(b, &mut sc))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .into_iter()
+            .flatten()
+            .collect()
         } else {
             let mut sc = Scratch::default();
             (0..nb).map(|b| one(b, &mut sc)).collect()
