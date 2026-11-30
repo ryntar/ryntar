@@ -7,7 +7,38 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// Хешер для ключей кэша: ключ уже хорошо перемешан (`hash_u64`), SipHash из std здесь лишний —
+/// он занимал заметную долю времени точечных чтений.
+#[derive(Default)]
+pub struct KeyHasher(u64);
+impl std::hash::Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.0 = (self.0 ^ *b as u64).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    fn write_u64(&mut self, v: u64) {
+        self.0 = v;
+    }
+}
+type KeyMap = HashMap<CacheKey, usize, std::hash::BuildHasherDefault<KeyHasher>>;
+
+impl CacheKey {
+    #[inline]
+    fn mixed(&self) -> u64 {
+        cdb_common::hash::hash_u64(self.file ^ ((self.kind as u64) << 56) ^ ((self.a as u64) << 24) ^ self.b as u64)
+    }
+}
+impl std::hash::Hash for CacheKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(self.mixed());
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CacheKey {
     pub file: u64,
     pub kind: u8,
@@ -26,7 +57,7 @@ struct Entry {
 
 #[derive(Default)]
 struct Shard {
-    map: HashMap<CacheKey, usize>,
+    map: KeyMap,
     slots: Vec<Option<Entry>>,
     free: Vec<usize>,
     hand: usize,
@@ -60,8 +91,8 @@ impl BlockCache {
     }
 
     fn shard(&self, k: &CacheKey) -> &Mutex<Shard> {
-        let h = cdb_common::hash::hash_u64(k.file ^ ((k.kind as u64) << 56) ^ ((k.a as u64) << 24) ^ k.b as u64);
-        &self.shards[(h as usize) % SHARDS]
+        // шард выбирается по старшим битам хеша, таблица внутри шарда — по младшим
+        &self.shards[(k.mixed() >> 40) as usize % SHARDS]
     }
 
     pub fn get(&self, k: &CacheKey) -> Option<CacheValue> {

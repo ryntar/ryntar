@@ -326,6 +326,55 @@ impl ColSource for BlockSource<'_> {
     }
 }
 
+/// Источник «только выбранные строки блока»: значения берутся точечным доступом к закодированным блокам.
+/// Нужен, когда фильтр оставил в блоке немного строк: распаковывать ради них блоки всех колонок выражения
+/// (а их могут быть тысячи) незачем.
+struct GatherSource<'a> {
+    view: &'a SegmentView,
+    block: usize,
+    rows: &'a [u32],
+}
+impl ColSource for GatherSource<'_> {
+    fn rows(&self) -> usize {
+        self.rows.len()
+    }
+    fn load(&mut self, col: u32, out: &mut Vec<f64>) -> Result<Loaded> {
+        let Some(meta) = self.view.reader.column(col)? else {
+            return Ok(Loaded::AllNull);
+        };
+        if meta.ty == cdb_format::ColType::Keyword {
+            return Err(Error::invalid(format!(
+                "column {col} is a keyword column and cannot be used in arithmetic"
+            )));
+        }
+        let blk = self.view.reader.block(&meta, self.block)?;
+        if blk.all_null() {
+            return Ok(Loaded::AllNull);
+        }
+        let n = self.rows.len();
+        if blk.gather_f64_dense(self.rows, out) {
+            let has_nulls = meta.blocks.get(self.block).is_some_and(|b| b.null_count > 0);
+            if !has_nulls {
+                return Ok(Loaded::Values(None));
+            }
+            let valid = Bitmap::from_fn(n, |k| blk.is_valid(self.rows[k] as usize));
+            return Ok(Loaded::Values((!valid.all()).then_some(valid)));
+        }
+        out.clear();
+        let mut valid = Bitmap::new(n, true);
+        for (k, r) in self.rows.iter().enumerate() {
+            match blk.get_f64(*r as usize)? {
+                Some(v) => out.push(v),
+                None => {
+                    out.push(0.0);
+                    valid.clear(k);
+                }
+            }
+        }
+        Ok(Loaded::Values((!valid.all()).then_some(valid)))
+    }
+}
+
 /// Колонки в памяти (тесты, наивная сверка).
 pub struct SliceSource<'a> {
     pub rows: usize,
@@ -738,6 +787,16 @@ impl Evaluator<'_> {
         }
     }
 
+    /// Вычислить выражение только для перечисленных строк блока (номера внутри блока, по возрастанию):
+    /// колонки читаются точечно, без распаковки блоков. Результат — по одному значению на строку из `rows`.
+    pub fn eval_num_rows(
+        &mut self,
+        view: &SegmentView,
+        block: usize,
+        rows: &[u32],
+    ) -> Result<(&[f64], Option<&Bitmap>)> {
+        self.eval_num(&mut GatherSource { view, block, rows })
+    }
     pub fn eval_num_block(&mut self, view: &SegmentView, block: usize) -> Result<(&[f64], Option<&Bitmap>)> {
         self.eval_num(&mut BlockSource { view, block })
     }

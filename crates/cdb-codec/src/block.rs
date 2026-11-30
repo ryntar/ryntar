@@ -381,6 +381,46 @@ impl EncodedBlock {
         }
     }
 
+    /// Задано ли значение строки.
+    #[inline]
+    pub fn is_valid(&self, row: usize) -> bool {
+        self.value_index(row).is_some()
+    }
+
+    /// Пакетное точечное чтение double по номерам строк блока: плотный цикл без ветвлений на строку
+    /// (несколько инструкций на значение), поэтому процессор держит в полёте много независимых обращений
+    /// к памяти одновременно. Работает для ALP поверх FOR/CONST без исключений; на месте null возвращается
+    /// значение-заполнитель — вызывающий проверяет `is_valid` только для интересующих его строк.
+    /// Возвращает `false`, если кодировка блока не подходит (тогда `out` не заполнен).
+    pub fn gather_f64_dense(&self, idx: &[u32], out: &mut Vec<f64>) -> bool {
+        if self.kind != Kind::F64 || !matches!(self.presence, Presence::All | Presence::Bitmap(_)) {
+            return false;
+        }
+        let Fast::Alp {
+            pow, inner, exc_pos, ..
+        } = &self.fast
+        else {
+            return false;
+        };
+        if !exc_pos.is_empty() || idx.iter().any(|i| *i as usize >= self.rows) {
+            return false;
+        }
+        out.clear();
+        let pow = *pow;
+        match &**inner {
+            Fast::ConstI(v) => out.resize(idx.len(), *v as f64 / pow),
+            Fast::ForI { min, width, off } => {
+                let (data, width, min) = (&self.raw[*off..], *width, *min);
+                out.extend(
+                    idx.iter()
+                        .map(|i| (bitpack::get(data, width, *i as usize) as i64).wrapping_add(min) as f64 / pow),
+                );
+            }
+            _ => return false,
+        }
+        true
+    }
+
     /// Значение строки без распаковки блока (если кодировка позволяет; иначе блок распаковывается один раз).
     pub fn get_i64(&self, row: usize) -> Result<Option<i64>> {
         let Some(idx) = self.value_index(row) else {

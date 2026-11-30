@@ -168,12 +168,33 @@ pub fn segment_topn(
             }
             let is_f64 = meta.ty == ColType::F64;
             // блоки с кандидатами и их лучшая возможная граница
-            let mut blocks: Vec<(usize, u64, u64)> = Vec::new(); // (блок, число выбранных, лучшая граница ord)
-            for b in 0..nblocks {
-                let cnt = sel.range_cardinality(block_range(b));
-                if cnt == 0 {
-                    continue;
+            // Редкая выборка: строки выписываются один раз одним проходом по битмапу и делятся по блокам,
+            // вместо отдельного итератора Roaring и подсчёта мощности диапазона на каждый блок.
+            let sparse = sel.len() * 16 <= view.num_rows() as u64;
+            let rows_all: Vec<u32> = if sparse { sel.iter().collect() } else { Vec::new() };
+            let mut per_block: Vec<(usize, u64, usize)> = Vec::new(); // (блок, число выбранных, начало в rows_all)
+            if sparse {
+                let mut i = 0usize;
+                while i < rows_all.len() {
+                    let b = (rows_all[i] / br) as usize;
+                    let end_row = (b as u32 + 1).saturating_mul(br);
+                    let mut j = i + 1;
+                    while j < rows_all.len() && rows_all[j] < end_row {
+                        j += 1;
+                    }
+                    per_block.push((b, (j - i) as u64, i));
+                    i = j;
                 }
+            } else {
+                for b in 0..nblocks {
+                    let cnt = sel.range_cardinality(block_range(b));
+                    if cnt > 0 {
+                        per_block.push((b, cnt, usize::MAX));
+                    }
+                }
+            }
+            let mut blocks: Vec<(usize, u64, u64, usize)> = Vec::new(); // (блок, выбрано, лучшая граница ord, начало строк)
+            for (b, cnt, start) in per_block {
                 let bm = &meta.blocks[b];
                 // NaN при сортировке — наибольшее значение, а в min/max блока не входит
                 let nan_key = f64_key(f64::NAN);
@@ -197,18 +218,19 @@ pub fn segment_topn(
                         !mn
                     }
                 };
-                blocks.push((b, cnt, bound));
+                blocks.push((b, cnt, bound, start));
             }
             blocks.sort_unstable_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
             let chunk = (blocks.len() / (rayon::current_num_threads() * 2).max(1)).clamp(1, 16);
             // лучший блок обрабатывается первым и один: он задаёт порог, по которому остальные
             // блоки отсекаются целиком или почти целиком
             let (head, tail) = blocks.split_at(blocks.len().min(1));
-            let process = |part: &[(usize, u64, u64)]| -> Result<(TopK, Vec<u32>)> {
+            let process = |part: &[(usize, u64, u64, usize)]| -> Result<(TopK, Vec<u32>)> {
                 let mut tk = TopK::new(k);
                 let mut nulls = Vec::new();
                 let (mut fv, mut iv) = (Vec::new(), Vec::new());
-                for &(b, cnt, bound) in part {
+                let mut idx: Vec<u32> = Vec::new();
+                for &(b, cnt, bound, start) in part {
                     let bm = &meta.blocks[b];
                     let r = block_range(b);
                     let rows = r.len() as u64;
@@ -230,8 +252,31 @@ pub fn segment_topn(
                         continue;
                     }
                     if cnt * 16 <= rows {
-                        // мало выбранных строк: точечный доступ без распаковки
-                        for row in sel.range(r.clone()) {
+                        // мало выбранных строк: точечный доступ без распаковки; значения хуже текущего порога
+                        // отбрасываются одним сравнением, не доходя до кучи
+                        let mut local_thr = tk.threshold().map_or(0, |t| t.max(thr));
+                        let batched = start != usize::MAX && is_f64 && !sort.nulls_first && local_thr > 0 && {
+                            idx.clear();
+                            idx.extend(rows_all[start..start + cnt as usize].iter().map(|row| row - r.start));
+                            blk.gather_f64_dense(&idx, &mut fv)
+                        };
+                        if batched {
+                            // пакетное чтение: значения всех выбранных строк блока одним плотным циклом, затем
+                            // сравнение с порогом; null (значение-заполнитель) отсеивается только у прошедших порог.
+                            // Куча уже полна (порог есть), а null идут последними — пропущенные null не нужны.
+                            let t = crate::segbuild::key_f64(if sort.desc { local_thr } else { !local_thr });
+                            for (k, v) in fv.iter().enumerate() {
+                                let pass = if sort.desc { !(*v < t) } else { !(*v > t) };
+                                if pass && blk.is_valid(idx[k] as usize) {
+                                    tk.offer(ord_of(f64_key(*v), sort.desc), r.start + idx[k]);
+                                }
+                            }
+                            if let Some(t) = tk.threshold() {
+                                shared.fetch_max(t, Ordering::Relaxed);
+                            }
+                            continue;
+                        }
+                        let mut visit = |row: u32| -> Result<()> {
                             let i = (row - r.start) as usize;
                             let key = if is_f64 {
                                 blk.get_f64(i)?.map(f64_key)
@@ -239,8 +284,26 @@ pub fn segment_topn(
                                 blk.get_i64(i)?.map(i64_key)
                             };
                             match key {
-                                Some(key) => tk.offer(ord_of(key, sort.desc), row),
+                                Some(key) => {
+                                    let ord = ord_of(key, sort.desc);
+                                    if ord >= local_thr {
+                                        tk.offer(ord, row);
+                                        if let Some(t) = tk.threshold() {
+                                            local_thr = local_thr.max(t);
+                                        }
+                                    }
+                                }
                                 None => nulls.push(row),
+                            }
+                            Ok(())
+                        };
+                        if start != usize::MAX {
+                            for &row in &rows_all[start..start + cnt as usize] {
+                                visit(row)?;
+                            }
+                        } else {
+                            for row in sel.range(r.clone()) {
+                                visit(row)?;
                             }
                         }
                     } else {
@@ -319,8 +382,24 @@ pub fn segment_topn(
                     let mut ev = ce.evaluator();
                     let mut tk = TopK::new(k);
                     let mut nulls = Vec::new();
+                    let mut rows_in: Vec<u32> = Vec::new();
                     for &b in part {
                         let r = block_range(b);
+                        let cnt = sel.range_cardinality(r.clone()) as usize;
+                        if cnt * 16 <= r.len() {
+                            // редкая выборка: выражение считается только по выбранным строкам
+                            rows_in.clear();
+                            rows_in.extend(sel.range(r.clone()).map(|row| row - r.start));
+                            let (vals, valid) = ev.eval_num_rows(view, b, &rows_in)?;
+                            for (k, ri) in rows_in.iter().enumerate() {
+                                if valid.is_none_or(|v| v.get(k)) {
+                                    tk.offer(ord_of(f64_key(vals[k]), sort.desc), r.start + ri);
+                                } else {
+                                    nulls.push(r.start + ri);
+                                }
+                            }
+                            continue;
+                        }
                         let (vals, valid) = ev.eval_num_block(view, b)?;
                         for row in sel.range(r.clone()) {
                             let i = (row - r.start) as usize;

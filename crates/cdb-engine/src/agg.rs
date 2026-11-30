@@ -568,6 +568,20 @@ pub fn segment_agg(
                             let Some(ev) = evals[ai].as_mut() else {
                                 return Err(Error::corrupt("evaluator missing"));
                             };
+                            if !full && (cnt as usize) * 16 <= n {
+                                // в блоке выбрано мало строк: выражение считается только по ним (точечное чтение колонок)
+                                let (vals, valid) = ev.eval_num_rows(view, b, &rows_buf)?;
+                                for (k, ri) in rows_buf.iter().enumerate() {
+                                    if valid.is_none_or(|v| v.get(k)) {
+                                        if distinct {
+                                            state!(*ri as usize).add_hash(num_hash(vals[k]));
+                                        } else {
+                                            state!(*ri as usize).add_f64(vals[k]);
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
                             let (vals, valid): (&[f64], Option<&Bitmap>) = ev.eval_num_block(view, b)?;
                             if distinct {
                                 for_rows!(|i| {
