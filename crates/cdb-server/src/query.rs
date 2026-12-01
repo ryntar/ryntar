@@ -1058,7 +1058,7 @@ impl<'a> ShardCtx<'a> {
                 },
             ) = (docs.as_ref(), q)
             {
-                if (d.len() as u64) * 4 < rows as u64 {
+                if d.len() * 4 < rows as u64 {
                     if let Some(f) = self.field(field) {
                         let b = |v: &Option<J>| v.as_ref().and_then(num_value);
                         let (gt, gte, lt, lte) = (b(gt), b(gte), b(lt), b(lte));

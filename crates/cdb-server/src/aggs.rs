@@ -587,10 +587,6 @@ fn prep(d: &AggDef, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Prep> {
             .collect::<EsResult<_>>()?,
         _ => vec![],
     };
-    let card = match dv.as_deref() {
-        Some(Dv::K { dict, .. }) => dict.len(),
-        _ => 0,
-    };
     let const_key = (field_name == Some("_index")).then(|| TKey::S(Arc::from(ctx.index.name.as_str())));
     Ok(Prep {
         dv,
@@ -1035,15 +1031,13 @@ impl ShardAggs {
         }
         // встреченные коды корневых cardinality → значения
         for (p, s) in preps.iter().zip(self.states.iter_mut()) {
-            if let (St::Card(set), Some(dv)) = (s, p.dv.as_deref()) {
-                if let Dv::K { dict, .. } = dv {
-                    for (w, bits) in p.seen.iter().enumerate() {
-                        let mut b = *bits;
-                        while b != 0 {
-                            let c = w * 64 + b.trailing_zeros() as usize;
-                            b &= b - 1;
-                            set.insert(TKey::S(dict[c].clone()));
-                        }
+            if let (St::Card(set), Some(Dv::K { dict, .. })) = (s, p.dv.as_deref()) {
+                for (w, bits) in p.seen.iter().enumerate() {
+                    let mut b = *bits;
+                    while b != 0 {
+                        let c = w * 64 + b.trailing_zeros() as usize;
+                        b &= b - 1;
+                        set.insert(TKey::S(dict[c].clone()));
                     }
                 }
             }

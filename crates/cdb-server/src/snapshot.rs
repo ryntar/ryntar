@@ -170,7 +170,7 @@ fn create(n: &Node, repo: &str, snap: &str, b: &J) -> EsResult<Response> {
             for f in &segs {
                 for (ext, size, crc) in &f.files {
                     let bn = blob_name(&f.base, ext);
-                    if st.list(&bn)?.iter().any(|x| *x == bn) {
+                    if st.list(&bn)?.contains(&bn) {
                         reused += 1;
                         continue;
                     }
@@ -362,7 +362,7 @@ fn restore(n: &Node, repo: &str, snap: &str, b: &J) -> EsResult<Response> {
             for f in &segs {
                 for (ext, size, crc) in &f.files {
                     let dst = format!("idx/{}.{ext}", f.base);
-                    if n.store.list(&dst)?.iter().any(|x| *x == dst) {
+                    if n.store.list(&dst)?.contains(&dst) {
                         continue;
                     }
                     let (len, c) =

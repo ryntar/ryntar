@@ -1243,6 +1243,7 @@ impl Node {
         Ok(())
     }
 
+    #[allow(dead_code)]
     fn latest_manifest(&self, uuid: &str, shard: u32) -> EsResult<Option<J>> {
         Ok(self.latest_manifest_named(uuid, shard)?.map(|x| x.1))
     }
@@ -1500,6 +1501,7 @@ impl Node {
             .unwrap_or(false)
     }
 
+    #[allow(dead_code)]
     pub fn holds_copies(&self) -> usize {
         self.copies.lock().map(|c| c.len()).unwrap_or(0)
     }
@@ -1600,7 +1602,7 @@ impl ShardExec for Remote<'_> {
         for n in self.order(i) {
             let body = json!({"uuid": rs.uuid, "shard": rs.shard, "idx": i, "body": self.body, "params": self.params, "k": k, "ctx": rs.ctx.as_ref().map(|c| c.1.clone())});
             let res = if n == self.node.conf.id {
-                self.node.shard_query(&body).map(|(r, tok)| (r, tok))
+                self.node.shard_query(&body)
             } else {
                 match self.node.node_addr(&n) {
                     Some(addr) => self
@@ -1867,7 +1869,7 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
             Ok(r) => Ok(Response {
                 status: 200,
                 body: bincode::serialize(&r).unwrap_or_default(),
-                content_type: "application/octet-stream".into(),
+                content_type: "application/octet-stream",
                 headers: vec![],
             }),
             Err(e) => Err(e),

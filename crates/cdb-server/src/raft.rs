@@ -209,7 +209,8 @@ impl Raft {
         let req = json!({"term": term, "candidate": self.id, "last_index": li, "last_term": lt});
         let votes = Arc::new(Mutex::new(1usize));
         let mut hs = Vec::new();
-        for (pid, addr) in self.peers.iter().filter(|p| p.0 != self.id).cloned() {
+        for (pid, addr) in self.peers.iter().filter(|p| p.0 != self.id) {
+            let (pid, addr) = (pid.clone(), addr.clone());
             let me = self.clone();
             let req = req.clone();
             let votes = votes.clone();
@@ -258,7 +259,8 @@ impl Raft {
 
     fn broadcast(self: &Arc<Self>) {
         let mut hs = Vec::new();
-        for (pid, addr) in self.peers.iter().filter(|p| p.0 != self.id).cloned() {
+        for (pid, addr) in self.peers.iter().filter(|p| p.0 != self.id) {
+            let (pid, addr) = (pid.clone(), addr.clone());
             let me = self.clone();
             hs.push(std::thread::spawn(move || me.replicate(&pid, &addr)));
         }

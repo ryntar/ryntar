@@ -12,6 +12,7 @@ pub trait ObjectStore: Send + Sync {
     fn get(&self, name: &str) -> EsResult<Option<Vec<u8>>>;
     fn list(&self, prefix: &str) -> EsResult<Vec<String>>;
     fn delete(&self, name: &str) -> EsResult<()>;
+    #[allow(dead_code)]
     fn describe(&self) -> String;
     /// Потоковое чтение объекта (размер, поток); None — нет объекта. По умолчанию — через `get`.
     fn open(&self, name: &str) -> EsResult<Option<(u64, Box<dyn Read + Send>)>> {

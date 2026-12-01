@@ -1986,7 +1986,7 @@ impl Index {
         let reader = SegmentReader::open(self.storage.clone(), &format!("{base}.seg"), self.cache.clone())?;
         let id_map = m.ids.iter().enumerate().map(|(r, s)| (s.clone(), r as u32)).collect();
         let vers = m.vers.clone();
-        seg_opened(&base);
+        seg_opened(base);
         let seg = Seg {
             id,
             base: base.to_string(),
@@ -2016,6 +2016,7 @@ impl Index {
     }
 
     /// Последний выданный seq_no шарда.
+    #[allow(dead_code)]
     pub fn shard_seq(&self, shard: u32) -> u64 {
         self.shards[shard as usize]
             .write
@@ -2085,7 +2086,7 @@ impl Index {
             });
         }
         // операции буфера новее манифеста остаются (их повторит промоутированная копия)
-        let mut keep: Vec<PendingDoc> = std::mem::take(&mut w.pending)
+        let keep: Vec<PendingDoc> = std::mem::take(&mut w.pending)
             .into_iter()
             .filter(|p| p.seq_no > upto)
             .collect();

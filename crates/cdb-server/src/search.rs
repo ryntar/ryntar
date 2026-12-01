@@ -5,7 +5,6 @@ use crate::error::{EsError, EsResult};
 use crate::index::{Dv, Index, SegState, ShardSnapshot};
 use crate::mapping::{FType, FieldDef};
 use crate::query::{self, ShardCtx, Q};
-use rayon::prelude::*;
 use serde_json::{json, Map, Value as J};
 use std::cmp::Ordering;
 use std::sync::Arc;
