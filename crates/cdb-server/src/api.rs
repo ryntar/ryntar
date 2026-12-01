@@ -133,7 +133,8 @@ impl Server {
             (_, ["_cluster", "health", idx]) => self.health(req, Some(idx)),
             ("GET", ["_cat", "indices"]) => self.cat_indices(req, None),
             ("GET", ["_cat", "indices", idx]) => self.cat_indices(req, Some(idx)),
-            ("GET", ["_cat", "aliases"]) => self.cat_aliases(req),
+            ("GET", ["_cat", "aliases"]) => self.cat_aliases(req, None),
+            ("GET", ["_cat", "aliases", name]) => self.cat_aliases(req, Some(name)),
             ("GET", ["_cat", "health"]) => self.cat_health(req),
             ("GET", ["_cat", "count", idx]) => self.cat_count(req, idx),
             ("GET", ["_alias"]) | ("GET", ["_aliases"]) => self.get_aliases(None, None),
@@ -294,10 +295,13 @@ impl Server {
         Self::cat_table(req, &["health", "status", "index", "uuid", "pri", "rep", "docs.count", "docs.deleted", "store.size", "pri.store.size", "dataset.size"], rows)
     }
 
-    fn cat_aliases(&self, req: &Request) -> EsResult<Response> {
+    fn cat_aliases(&self, req: &Request, name: Option<&&str>) -> EsResult<Response> {
         let cat = self.cat();
         let mut rows = Vec::new();
         for (a, m) in &cat.aliases {
+            if name.is_some_and(|n| !n.split(',').any(|p| util::wildcard(p, a))) {
+                continue;
+            }
             for (i, meta) in m {
                 rows.push(vec![a.clone(), i.clone(), if meta.filter.is_some() { "*".into() } else { "-".into() }, "-".into(), "-".into(), meta.is_write.map_or("-".into(), |w| w.to_string())]);
             }
@@ -597,13 +601,23 @@ impl Server {
         }
     }
 
-    fn item_ok(index: &Index, id: &str, o: &crate::index::OpOutcome, status: u16) -> J {
+    fn item_ok(index: &Index, id: &str, o: &crate::index::OpOutcome, status: u16, forced_refresh: bool) -> J {
         let reps = index.settings.read().map(|s| s.replicas).unwrap_or(0);
-        json!({
-            "_index": index.name, "_id": id, "_version": o.version, "result": o.result.name(),
-            "_shards": {"total": 1 + reps, "successful": 1, "failed": 0},
-            "_seq_no": o.seq_no, "_primary_term": 1, "status": status
-        })
+        let mut v = json!({
+            "_index": index.name, "_id": id, "_version": o.version, "result": o.result.name()
+        });
+        if forced_refresh {
+            v["forced_refresh"] = J::Bool(true);
+        }
+        v["_shards"] = json!({"total": 1 + reps, "successful": 1, "failed": 0});
+        v["_seq_no"] = json!(o.seq_no);
+        v["_primary_term"] = json!(1);
+        v["status"] = json!(status);
+        v
+    }
+
+    fn forced(req: &Request) -> bool {
+        matches!(req.param("refresh"), Some("" | "true"))
     }
 
     fn item_err(index: &str, id: &str, e: &EsError) -> J {
@@ -652,7 +666,8 @@ impl Server {
             (None, _) if upsert.is_some() => upsert.cloned().unwrap_or(J::Null),
             (None, _) => {
                 let mut e = EsError::new(404, "document_missing_exception", format!("[{id}]: document missing"));
-                e.extra = vec![("index_uuid".into(), J::String(index.uuid.clone())), ("shard".into(), J::String("0".into())), ("index".into(), J::String(index.name.clone()))];
+                let sh = util::shard_for_id(id, index.shard_count());
+                e.extra = vec![("index_uuid".into(), J::String(index.uuid.clone())), ("shard".into(), J::String(sh.to_string())), ("index".into(), J::String(index.name.clone()))];
                 return Err(e);
             }
             (Some(_), None) => return Err(EsError::new(400, "action_request_validation_exception", "Validation Failed: 1: script or doc is missing;")),
@@ -745,7 +760,7 @@ impl Server {
             })();
             match res {
                 Ok((index, id, o, st)) => {
-                    items.push(json!({ action.as_str(): Self::item_ok(&index, &id, &o, st) }));
+                    items.push(json!({ action.as_str(): Self::item_ok(&index, &id, &o, st, Self::forced(req)) }));
                     if !touched.iter().any(|t| t.name == index.name) {
                         touched.push(index);
                     }
@@ -765,7 +780,7 @@ impl Server {
         let create = create || req.param("op_type") == Some("create");
         let (id, o) = self.do_index(&index, id.map(|s| s.to_string()), &req.body, create)?;
         self.after_write(req, &[index.clone()])?;
-        let mut b = Self::item_ok(&index, &id, &o, 0);
+        let mut b = Self::item_ok(&index, &id, &o, 0, Self::forced(req));
         if let Some(x) = b.as_object_mut() {
             x.remove("status");
         }
@@ -777,7 +792,7 @@ impl Server {
         let index = self.cat().write_index(idx)?.ok_or_else(|| EsError::index_not_found(idx))?;
         let o = index.delete_doc(id)?;
         self.after_write(req, &[index.clone()])?;
-        let mut b = Self::item_ok(&index, id, &o, 0);
+        let mut b = Self::item_ok(&index, id, &o, 0, Self::forced(req));
         if let Some(x) = b.as_object_mut() {
             x.remove("status");
         }
@@ -789,7 +804,7 @@ impl Server {
         let body = body_json(req)?;
         let o = self.do_update(&index, id, &body)?;
         self.after_write(req, &[index.clone()])?;
-        let mut b = Self::item_ok(&index, id, &o, 0);
+        let mut b = Self::item_ok(&index, id, &o, 0, Self::forced(req));
         if let Some(x) = b.as_object_mut() {
             x.remove("status");
         }
@@ -929,7 +944,14 @@ impl Server {
             }
         }
         let scroll = req.param("scroll").map(parse_keep_alive);
-        let (mut out, _page) = search::search(&targets, &sreq, &self.pool)?;
+        let (mut out, _page) = search::search(&targets, &sreq, &self.pool).map_err(|e| {
+            // ошибки исполнения на шардах ES оборачивает в search_phase_execution_exception
+            if matches!(e.typ.as_str(), "illegal_argument_exception" | "script_exception" | "query_shard_exception") {
+                EsError::shard_failure(e, targets.first().map(|t| t.index.name.as_str()).unwrap_or(""))
+            } else {
+                e
+            }
+        })?;
         if let Some(ka) = scroll {
             let id = util::new_id();
             let next = sreq.from + sreq.size;

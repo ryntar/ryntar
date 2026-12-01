@@ -7,13 +7,15 @@ pub struct EsError {
     pub typ: String,
     pub reason: String,
     pub extra: Vec<(String, J)>,
+    /// исходная ошибка шарда (для search_phase_execution_exception: идёт в root_cause и caused_by)
+    pub inner: Option<Box<EsError>>,
 }
 
 pub type EsResult<T> = Result<T, EsError>;
 
 impl EsError {
     pub fn new(status: u16, typ: &str, reason: impl Into<String>) -> Self {
-        EsError { status, typ: typ.into(), reason: reason.into(), extra: vec![] }
+        EsError { status, typ: typ.into(), reason: reason.into(), extra: vec![], inner: None }
     }
     pub fn illegal(reason: impl Into<String>) -> Self {
         Self::new(400, "illegal_argument_exception", reason)
@@ -51,15 +53,40 @@ impl EsError {
     pub fn rejected(reason: impl Into<String>) -> Self {
         Self::new(429, "es_rejected_execution_exception", reason)
     }
-    pub fn to_json(&self) -> J {
+    /// Ошибка выполнения на шардах, как её отдаёт ES: search_phase_execution_exception «all shards failed».
+    pub fn shard_failure(inner: EsError, index: &str) -> EsError {
+        let status = inner.status;
+        let mut e = EsError::new(status, "search_phase_execution_exception", "all shards failed");
+        let cause = inner.cause();
+        e.extra = vec![
+            ("phase".into(), J::String("query".into())),
+            ("grouped".into(), J::Bool(true)),
+            ("failed_shards".into(), json!([{"shard": 0, "index": index, "node": "coredb-0", "reason": J::Object(cause.clone())}])),
+            ("caused_by".into(), J::Object(cause)),
+        ];
+        e.inner = Some(Box::new(inner));
+        e
+    }
+
+    fn cause(&self) -> serde_json::Map<String, J> {
         let mut cause = serde_json::Map::new();
         cause.insert("type".into(), J::String(self.typ.clone()));
         cause.insert("reason".into(), J::String(self.reason.clone()));
         for (k, v) in &self.extra {
             cause.insert(k.clone(), v.clone());
         }
-        let mut top = cause.clone();
-        top.insert("root_cause".into(), J::Array(vec![J::Object(cause)]));
+        cause
+    }
+
+    pub fn to_json(&self) -> J {
+        let cause = self.cause();
+        let root = match &self.inner {
+            Some(i) => i.cause(),
+            None => cause.clone(),
+        };
+        let mut top = serde_json::Map::new();
+        top.insert("root_cause".into(), J::Array(vec![J::Object(root)]));
+        top.extend(cause);
         json!({"error": J::Object(top), "status": self.status})
     }
 }
