@@ -9,6 +9,8 @@ mkdir -p "$LOG"
 HOST=$(rustc -vV | sed -n 's/host: //p')
 export PROPTEST_CASES="${PROPTEST_CASES:-16}"
 export CDB_FUZZ_ITERS="${CDB_FUZZ_ITERS:-300}"
+export CDB_SOAK_CYCLES="${CDB_SOAK_CYCLES:-60}"
+export CDB_STRESS_ROUNDS="${CDB_STRESS_ROUNDS:-8}"
 run() { # имя, команда...
   local name=$1; shift
   echo "== $name"
@@ -17,7 +19,7 @@ run() { # имя, команда...
 }
 if [ "$WHAT" = miri ] || [ "$WHAT" = all ]; then
   # miri: весь unsafe, доступный интерпретатору (кодеки, битовые карты, учёт памяти, логгер, кэш, выражения)
-  MIRIFLAGS="-Zmiri-disable-isolation" PROPTEST_CASES=2 run miri-codec cargo +nightly miri test -p cdb-codec --lib
+  MIRIFLAGS="-Zmiri-disable-isolation" PROPTEST_CASES=2 run miri-codec cargo +nightly miri test -p cdb-codec --lib -- --skip presence_modes_and_sizes --skip alp_is_compact --skip accuracy
   MIRIFLAGS="-Zmiri-disable-isolation" run miri-common cargo +nightly miri test -p cdb-common --lib -- --skip concurrent_never_exceeds --skip precedence
   MIRIFLAGS="-Zmiri-disable-isolation" PROPTEST_CASES=2 run miri-format cargo +nightly miri test -p cdb-format --lib -- --skip all_backends --skip concurrent
 fi

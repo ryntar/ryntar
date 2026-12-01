@@ -294,7 +294,7 @@ impl<'a> IntView<'a> {
                     while done < n {
                         let k = (n - done).min(256);
                         let bit = (done - 1) * w;
-                        if bit % 8 == 0 {
+                        if bit.is_multiple_of(8) {
                             bitpack::unpack_map(&data[bit / 8..], *width, &mut tmp[..k], move |x| {
                                 (x as i64).wrapping_add(md)
                             })?;

@@ -366,8 +366,23 @@ impl EncodedBlock {
     pub fn rows(&self) -> usize {
         self.rows
     }
+    /// Память блока для учёта в кэше. Оценка сверху: для кодировок без точечного доступа сюда заранее
+    /// входит распакованный вектор, который появится при первом точечном чтении (раньше он не учитывался,
+    /// и реальная память кэша превышала учтённую в разы на широких таблицах).
     pub fn heap_bytes(&self) -> usize {
-        self.raw.capacity() + 96 + self.decoded.get().map_or(0, |_| self.nvals * 8)
+        let presence = match &self.presence {
+            Presence::Bitmap(b) => b.heap_bytes(),
+            Presence::Sparse(p) => p.capacity() * 4,
+            Presence::Compact { bm, ranks } => bm.heap_bytes() + ranks.capacity() * 4,
+            _ => 0,
+        };
+        let (exceptions, slow) = match &self.fast {
+            Fast::Alp { inner, exc_pos, .. } => (exc_pos.capacity() * 12, matches!(**inner, Fast::Slow)),
+            Fast::BitsI(inner) => (0, matches!(**inner, Fast::Slow)),
+            Fast::Slow => (0, !matches!(self.presence, Presence::None)),
+            _ => (0, false),
+        };
+        self.raw.capacity() + 160 + presence + exceptions + if slow { self.nvals * 8 } else { 0 }
     }
     pub fn all_null(&self) -> bool {
         matches!(self.presence, Presence::None)

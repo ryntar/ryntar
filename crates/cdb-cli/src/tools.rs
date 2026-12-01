@@ -544,7 +544,11 @@ pub fn bench(cfg: &Config, f: &Flags) -> Result<()> {
             continue;
         }
         let n_warm = (iters / weight).max(20);
-        let n_cold = (cold_iters / weight).max(5);
+        let n_cold = if cold_iters == 0 {
+            0
+        } else {
+            (cold_iters / weight).max(5)
+        };
         let np = params.min(n_warm as u64).max(1);
         let mut cold = Lat(Vec::new());
         for i in 0..n_cold as u64 {
