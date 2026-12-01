@@ -19,6 +19,16 @@ the cluster recovered. The causes found:
    writes and published a manifest of an old term; the new primary saw a "foreign" latest manifest, fenced
    itself, and an empty copy came up from storage without its unpublished writes (rolling_upgrade: 135 losses).
 8. Snapshot and restore read a segment file entirely into memory: the coordinator (512 MB limit) crashed with OOM.
+9. `set_routing` replaced the whole routing with a value the leader had computed from an older state. A
+   `shard_failed` / `shard_started` committed in between was lost: a replica removed because it missed operations
+   could come back as started (and later be promoted); terms could go backwards (drain_data: 121 lost writes, all
+   acknowledged during the 0.7 s an empty copy acted as primary).
+10. A node that applied the state in a jump (missed "copy removed", saw "copy assigned again") kept its old local copy
+    and reported it as started.
+11. The allocator removed the copy it had just added for rebalancing (the excess-replica rule ran before the copy
+    started) and re-added it on the next tick: endless recoveries (thousands of routing changes per minute).
+12. Objects of replaced segments and of deleted indices were never removed from the object store (7.1 GB for a
+    1.5 GB data set); together with build-context bloat this filled the host disk and the Docker VM died.
 
 ## Decision
 
@@ -37,6 +47,14 @@ the cluster recovered. The causes found:
    retries on the new primary) and removes no one; `shard_failed` with a stale term is ignored by the master.
    Publication fencing triggers only on a manifest of the same or a higher term.
 8. Copying objects (snapshot, restore, uploading segments to a node) — as a stream with crc32 computed on the fly.
+9. Compare-and-set routing updates: `set_routing` carries the routing it was computed from (`expect`) and is applied
+   only if the current routing is still equal to it and the term does not decrease.
+10. Allocation ids: every assigned copy gets a new id in the routing; `shard_started` must carry the matching id; a
+    node drops and recreates a local copy whose id changed.
+11. One in-flight extra copy is allowed (trimmed by the victim rule after it starts); rebalancing moves only a
+    replica, from the most loaded node that holds one. Unit tests check that the allocator reaches a fixed point.
+12. Object-store GC (at most once a minute per shard, from the primary after a publish): delete segment objects not
+    referenced by the retained manifests or the primary's snapshot; delete all objects of a deleted index.
 
 ## Consequences
 

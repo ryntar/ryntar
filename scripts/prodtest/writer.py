@@ -94,7 +94,27 @@ def verify(url, log):
     print(json.dumps({"acked": len(acked), "total": total, "missing_acked": missing, "ok": ok}))
     sys.exit(0 if ok else 1)
 
+def churn(url, secs, n):
+    """Soak writer: overwrites a fixed set of n ids in a loop (index size stays bounded, merges keep running)."""
+    req("PUT", f"{url}/prodtest_soak", json.dumps({"settings": {"number_of_shards": 3, "number_of_replicas": 1}}).encode())
+    end = time.time() + secs
+    i, acked, errors = 0, 0, {}
+    while time.time() < end:
+        ids = [f"s{(i + k) % n:08d}" for k in range(200)]
+        body = "".join(json.dumps({"index": {"_index": "prodtest_soak", "_id": d}}) + "\n" + json.dumps({"n": i + k, "t": time.time(), "pad": "x" * 200}) + "\n" for k, d in enumerate(ids))
+        st, r = req("POST", f"{url}/_bulk", body.encode(), "application/x-ndjson")
+        if st == 200 and isinstance(r, dict):
+            acked += sum(1 for it in r.get("items", []) if it.get("index", {}).get("status") in (200, 201))
+        else:
+            errors[f"http{st}"] = errors.get(f"http{st}", 0) + 1
+        i += 200
+        time.sleep(0.05)
+    print(json.dumps({"written": i, "acked": acked, "errors": errors}))
+
 if __name__ == "__main__":
+    if sys.argv[1] == "churn":
+        churn(sys.argv[2], float(sys.argv[3]), int(sys.argv[4]))
+        sys.exit(0)
     if sys.argv[1] == "run":
         run(sys.argv[2], float(sys.argv[3]), sys.argv[4])
     else:

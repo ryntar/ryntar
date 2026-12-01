@@ -138,6 +138,10 @@ The remaining 36 mismatches are only `ml_*`: dictionary-based segmentation (ICU 
 | 1. Cluster: Raft, placement, replicas, coordinator | core done | 3 processes: compare 462/498 without replicas and with replicas (raw and official) — same as on a single node; kill -9 of the leader: queries without errors, green in ~3 s |
 | 2. Object storage | fs and GCS JSON API with retries | fs verified; GCS — emulator in Kubernetes (below) |
 | 3. Snapshots | `_snapshot` (repo, create, list, delete, restore, rename), incremental, `max_snapshots` | second snapshot: 0 copied / 60 reused; deleting the cluster and storage → restore in 6 s → compare 462/498 |
+| 4. Kubernetes | Helm chart (masters, data StatefulSet + PVC, coordinator, PDB, anti-affinity, probes, drain), kind 1+3, fake-gcs | `make prod-up` → green, compare 462/498 on 3 data nodes with 1 replica |
+| 5. Failure / upgrade / restore tests | `make prod-test` (12 scenarios under load with acked-write verification) | see `docs/prod-readiness.md`; bugs found and fixed on the way: ADR-0032 items 1–12 |
+| 6. Observability | labelled Prometheus metrics, Grafana dashboard, alert rules, OTLP traces, slow log | metrics/slow log checked on a local server; dashboards and alerts installed by `deploy/monitoring/install.sh` |
+| 7. PHP client compatibility | not started (postponed by the user's request) | — |
 
 
 ## Phase 6: performance under load

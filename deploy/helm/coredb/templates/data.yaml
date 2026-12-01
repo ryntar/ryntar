@@ -28,7 +28,10 @@ metadata: {name: {{ .Release.Name }}-data}
 spec:
   serviceName: {{ .Release.Name }}-data
   replicas: {{ .Values.data.replicas }}
-  podManagementPolicy: Parallel
+  # OrderedReady: a rolling update replaces one data pod at a time and waits for it to be Ready (= its shard copies
+  # recovered). With Parallel, not-ready pods are replaced without waiting — an update during a red cluster or
+  # while copies recover deleted all data pods at once.
+  podManagementPolicy: OrderedReady
   updateStrategy: {type: RollingUpdate}
   selector: {matchLabels: {app: coredb, role: data}}
   template:

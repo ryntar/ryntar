@@ -2526,11 +2526,16 @@ fn shard_bulk(n: &Node, b: &J) -> EsResult<J> {
                     .map(|rep| {
                         let addr = s.nodes.get(rep).map(|x| x.addr.clone());
                         let payload = &payload;
+                        let iname = index.name.as_str();
                         sc.spawn(move || match addr {
                             Some(a) => match n.post(&a, "/_internal/shard/replicate", payload) {
                                 Ok(_) => None,
                                 Err(e) if e.typ == "stale_primary_term_exception" => Some((rep.clone(), true)),
-                                Err(_) => Some((rep.clone(), false)),
+                                Err(e) => {
+                                    cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "replication to replica failed";
+                                        index = iname, shard = sh as u64, replica = rep.as_str(), error = format!("{}: {}", e.typ, e.reason).as_str());
+                                    Some((rep.clone(), false))
+                                }
                             },
                             None => Some((rep.clone(), false)),
                         })
@@ -2551,6 +2556,10 @@ fn shard_bulk(n: &Node, b: &J) -> EsResult<J> {
                     ),
                 ));
             }
+            // durability when no started replica holds these operations (all failed, or none started yet): there is no
+            // local translog, so before acknowledging, the primary publishes them to the object store (ADR-0032)
+            let started_acked = r.replicas.iter().filter(|x| r.is_started(x) && !failed.iter().any(|f| &f.0 == *x)).count();
+            let need_durable = im.replicas > 0 && started_acked == 0;
             for (rep, _) in failed {
                 crate::obs::count(
                     "replication_failures_total",
@@ -2568,6 +2577,12 @@ fn shard_bulk(n: &Node, b: &J) -> EsResult<J> {
                             ),
                         )
                     })?;
+            }
+            if need_durable {
+                drop(_g);
+                crate::obs::count("degraded_sync_publishes_total", &[("index", &index.name)], 1);
+                n.publish(&index, sh)?;
+                return Ok(json!({"items": items}));
             }
         }
     }
