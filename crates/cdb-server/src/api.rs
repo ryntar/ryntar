@@ -961,8 +961,7 @@ impl Server {
         if let Some(p) = pit {
             out["pit_id"] = p.get("id").cloned().unwrap_or(J::Null);
         }
-        out["took"] = json!(t0.elapsed().as_millis() as u64);
-        ok(out)
+        ok(with_took_first(out, t0))
     }
 
     fn expire<T>(&self, m: &mut HashMap<String, T>)
@@ -995,8 +994,7 @@ impl Server {
         sreq.track_total = sreq.track_total.or(Some(10_000));
         let (mut out, _) = search::search(&targets, &sreq, &self.pool)?;
         out["_scroll_id"] = J::String(raw_id);
-        out["took"] = json!(t0.elapsed().as_millis() as u64);
-        ok(out)
+        ok(with_took_first(out, t0))
     }
 
     fn clear_scroll(&self, req: &Request, path_id: Option<&&str>) -> EsResult<Response> {
@@ -1158,6 +1156,17 @@ impl HasExpiry for Scroll {
     fn expires(&self) -> Instant {
         self.expires
     }
+}
+
+/// Порядок полей ответа поиска как у ES: `_scroll_id`/`pit_id`, затем `took`, затем остальное.
+fn with_took_first(out: J, t0: Instant) -> J {
+    let mut m = Map::new();
+    let J::Object(o) = out else { return out };
+    let (ids, rest): (Vec<_>, Vec<_>) = o.into_iter().filter(|(k, _)| k != "took").partition(|(k, _)| k == "_scroll_id" || k == "pit_id");
+    m.extend(ids);
+    m.insert("took".into(), json!(t0.elapsed().as_millis() as u64));
+    m.extend(rest);
+    J::Object(m)
 }
 
 fn scroll_id_encode(id: &str) -> String {

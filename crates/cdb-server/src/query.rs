@@ -233,6 +233,14 @@ pub fn parse(v: &J) -> EsResult<Q> {
             let rings = crate::index::parse_shape(shape).ok_or_else(|| EsError::parsing("failed to parse geo_shape shape"))?;
             Q::GeoShape { field, rings, relation: p.get("relation").and_then(|x| x.as_str()).unwrap_or("intersects").to_string() }
         }
+        // запросы ES, которые сервер знает, но не исполняет
+        other @ ("wildcard" | "regexp" | "fuzzy" | "query_string" | "simple_query_string" | "nested" | "has_child" | "has_parent"
+        | "parent_id" | "function_score" | "script_score" | "script" | "more_like_this" | "terms_set" | "intervals" | "boosting"
+        | "geo_distance" | "geo_polygon" | "geo_grid" | "distance_feature" | "rank_feature" | "knn" | "percolate" | "pinned"
+        | "wrapper" | "combined_fields" | "span_term" | "span_near" | "span_or" | "span_not" | "span_first" | "span_multi"
+        | "span_containing" | "span_within" | "field_masking_span" | "semantic" | "sparse_vector" | "text_expansion" | "shape") => {
+            return Err(EsError::unsupported(format!("query [{other}]")))
+        }
         other => return Err(EsError::parsing(format!("unknown query [{other}]"))),
     })
 }

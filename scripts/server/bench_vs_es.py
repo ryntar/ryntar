@@ -11,6 +11,9 @@
 import argparse, glob, http.client, json, os, statistics, subprocess, threading, time, urllib.parse
 
 
+ES_SUFFIX = ""
+
+
 def load_queries(stand):
     out = []
     for f in sorted(glob.glob(os.path.join(stand, "queries", "*.json"))):
@@ -31,6 +34,9 @@ def category(q):
     return "filter"
 
 
+ES_PORT = None
+
+
 class Client:
     def __init__(self, url):
         u = urllib.parse.urlparse(url)
@@ -38,6 +44,8 @@ class Client:
         self.c = http.client.HTTPConnection(self.host, self.port, timeout=120)
 
     def post(self, path, body):
+        if self.port == ES_PORT and ES_SUFFIX and path.endswith("/_search"):
+            path = path + ("&" if "?" in path else "?") + ES_SUFFIX
         t = time.perf_counter()
         try:
             self.c.request("POST", path, body=body, headers={"content-type": "application/json"})
@@ -68,7 +76,7 @@ def latency(queries, urls, reps):
         for _ in range(reps):
             for n in urls:
                 dt, st = clients[n].post(path, body)
-                if st < 500:
+                if st < 300:
                     res[n]["all"].append(dt * 1000)
                     res[n][cat].append(dt * 1000)
     out = {}
@@ -142,10 +150,14 @@ def main():
     ap.add_argument("--container", default="esbench-es")
     ap.add_argument("--data-dir", default="/tmp/cdbs/server")
     ap.add_argument("--out", default="docs/server-bench.json")
+    ap.add_argument("--es-no-request-cache", action="store_true", help="добавлять request_cache=false к запросам ES")
     a = ap.parse_args()
+    global ES_SUFFIX, ES_PORT
+    ES_PORT = urllib.parse.urlparse(a.es).port
+    ES_SUFFIX = "request_cache=false" if a.es_no_request_cache else ""
     qs = load_queries(a.stand)
     urls = {"es": a.es, "coredb": a.ours}
-    report = {"queries": len(qs), "reps": a.reps}
+    report = {"queries": len(qs), "reps": a.reps, "es_request_cache": not a.es_no_request_cache}
     print(f"латентность: {len(qs)} запросов × {a.reps}")
     report["latency"] = latency(qs, urls, a.reps)
     report["memory_after_latency"] = {"es": mem_es(a.container), "coredb": mem_ours()}
