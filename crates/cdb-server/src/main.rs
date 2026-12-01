@@ -145,6 +145,8 @@ fn main() {
     index::STRUCTS
         .cap
         .store(cfg.memory_limit * 45 / 100, std::sync::atomic::Ordering::Relaxed);
+    // indexing buffers of all shards: 10% of the memory limit (each shard still flushes at 48 MiB)
+    index::PENDING_BUDGET.store((cfg.memory_limit / 10) as usize, std::sync::atomic::Ordering::Relaxed);
     let cache = cdb_format::BlockCache::new(cfg.block_cache_size.min(cfg.memory_limit * 15 / 100), budget.clone());
     let threads = if cfg.threads == 0 {
         std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
@@ -207,6 +209,8 @@ fn main() {
     let cluster_node = if masters.is_empty() {
         None
     } else {
+        // cluster mode: replication buffers and recoveries need headroom — the structure cache gets 30% of the limit
+        index::STRUCTS.cap.store(cfg.memory_limit * 30 / 100, std::sync::atomic::Ordering::Relaxed);
         // cluster mode: --masters id=host:port,...; the node — --node-id, --advertise, --zone, --roles, --store
         let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "node-0".into());
         let id = flag(&rest, "node-id", "COREDB_NODE_ID", &host);

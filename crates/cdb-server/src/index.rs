@@ -19,7 +19,7 @@ use cdb_format::{BlockCache, ColType, SegmentReader, StrVec};
 use roaring::RoaringBitmap;
 use serde_json::Value as J;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 /// Document field value (after coercion to the mapping type).
@@ -470,12 +470,41 @@ impl ShardSnapshot {
 /// Shard indexing buffer threshold after which it is flushed into an unpublished segment.
 const FLUSH_BYTES: usize = 48 << 20;
 
+/// Indexing buffers of all shards of the process (estimate) and the node-wide budget for them: above the budget a
+/// shard flushes its buffer once it holds at least 4 MiB (many shards × 48 MiB used to exceed the container limit).
+pub static PENDING_TOTAL: AtomicUsize = AtomicUsize::new(0);
+pub static PENDING_BUDGET: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+fn over_pending_budget(w: &ShardWrite) -> bool {
+    w.pending_bytes >= FLUSH_BYTES
+        || (w.pending_bytes >= 4 << 20 && PENDING_TOTAL.load(Ordering::Relaxed) > PENDING_BUDGET.load(Ordering::Relaxed))
+}
+
+impl ShardWrite {
+    fn sync_pending(&mut self) {
+        if self.pending_bytes >= self.accounted {
+            PENDING_TOTAL.fetch_add(self.pending_bytes - self.accounted, Ordering::Relaxed);
+        } else {
+            PENDING_TOTAL.fetch_sub(self.accounted - self.pending_bytes, Ordering::Relaxed);
+        }
+        self.accounted = self.pending_bytes;
+    }
+}
+
+impl Drop for ShardWrite {
+    fn drop(&mut self) {
+        PENDING_TOTAL.fetch_sub(self.accounted, Ordering::Relaxed);
+    }
+}
+
 pub struct ShardWrite {
     /// seq_no up to which operations were published by the last refresh, inclusive
     published_seq: u64,
     pending: Vec<PendingDoc>,
     /// buffer memory estimate
     pending_bytes: usize,
+    /// part of `pending_bytes` already added to PENDING_TOTAL
+    accounted: usize,
     /// segments flushed from the buffer but not yet published (become visible on refresh)
     flushed: Vec<SegState>,
     pending_deletes: Vec<(u64, u32)>,
@@ -680,6 +709,7 @@ impl Index {
                     published_seq: 0,
                     pending: Vec::new(),
                     pending_bytes: 0,
+                    accounted: 0,
                     flushed: Vec::new(),
                     pending_deletes: Vec::new(),
                     ids: HashMap::new(),
@@ -991,7 +1021,8 @@ impl Index {
             },
         );
         w.dirty = true;
-        if w.pending_bytes >= FLUSH_BYTES {
+        w.sync_pending();
+        if over_pending_budget(&w) {
             self.flush_locked(&mut w, shard.id)?;
         }
         Ok(OpOutcome {
@@ -1108,6 +1139,7 @@ impl Index {
     fn flush_locked(&self, w: &mut ShardWrite, shard_id: u32) -> EsResult<()> {
         let pending = std::mem::take(&mut w.pending);
         w.pending_bytes = 0;
+        w.sync_pending();
         // live versions from the buffer (last write per _id)
         let mut keep: Vec<PendingDoc> = Vec::with_capacity(pending.len());
         for (i, p) in pending.into_iter().enumerate() {
@@ -2135,6 +2167,7 @@ impl Index {
         let keep = revived;
         w.pending = Vec::new();
         w.pending_bytes = 0;
+        w.sync_pending();
         w.flushed.clear();
         w.pending_deletes.clear();
         w.ids = ids;
@@ -2223,7 +2256,8 @@ impl Index {
                 );
                 w.next_seq = w.next_seq.max(seq_no + 1);
                 w.dirty = true;
-                if w.pending_bytes >= FLUSH_BYTES {
+                w.sync_pending();
+        if over_pending_budget(&w) {
                     self.flush_locked(&mut w, shard)?;
                 }
             }

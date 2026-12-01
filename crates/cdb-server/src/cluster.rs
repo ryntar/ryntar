@@ -594,6 +594,27 @@ pub fn allocate(s: &CState) -> Vec<(String, String, u32, Routing, Routing)> {
 
 // ------------------------------------------------------------------ node
 
+/// `Read` over a local storage file (1 MiB reads), for streaming uploads.
+struct LocalFileReader<'a> {
+    st: &'a dyn cdb_format::storage::Storage,
+    path: String,
+    pos: u64,
+    size: u64,
+}
+
+impl std::io::Read for LocalFileReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos >= self.size {
+            return Ok(0);
+        }
+        let n = buf.len().min(1 << 20).min((self.size - self.pos) as usize);
+        let d = self.st.read_at(&self.path, self.pos, n).map_err(|e| std::io::Error::other(e.to_string()))?;
+        buf[..d.len()].copy_from_slice(&d);
+        self.pos += d.len() as u64;
+        Ok(d.len())
+    }
+}
+
 #[derive(Clone)]
 pub struct NodeConf {
     pub id: String,
@@ -628,7 +649,8 @@ pub struct Node {
     pub store: Arc<dyn ObjectStore>,
     agent: ureq::Agent,
     copies: Mutex<HashMap<(String, u32), Copy>>,
-    uploaded: Mutex<HashSet<String>>,
+    /// segments known to be in the object store: base → (ext, size, crc32) of its files (no re-reading to publish)
+    uploaded: Mutex<HashMap<String, Vec<(String, u64, u32)>>>,
     shard_locks: Mutex<HashMap<(String, u32), Arc<Mutex<()>>>>,
     /// pinned shard snapshots: PIT/scroll and the fetch phase
     ctxs: Mutex<HashMap<String, (Arc<Index>, u32, Arc<crate::index::ShardSnapshot>, Instant)>>,
@@ -745,7 +767,7 @@ impl Node {
             store,
             agent,
             copies: Mutex::new(HashMap::new()),
-            uploaded: Mutex::new(HashSet::new()),
+            uploaded: Mutex::new(HashMap::new()),
             shard_locks: Mutex::new(HashMap::new()),
             gc_at: Mutex::new(HashMap::new()),
             ctxs: Mutex::new(HashMap::new()),
@@ -1373,13 +1395,10 @@ impl Node {
         }
         index.install_shared_segments(shard, out, upto)?;
         let mut up = self.uploaded.lock().map_err(err500)?;
-        for b in m["segs"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|x| x["base"].as_str())
-        {
-            up.insert(b.to_string());
+        if let Ok(segs) = serde_json::from_value::<Vec<SegFile>>(m["segs"].clone()) {
+            for f in segs {
+                up.insert(f.base.clone(), f.files.clone());
+            }
         }
         Ok(())
     }
@@ -1450,22 +1469,30 @@ impl Node {
         }
         let mut files = Vec::new();
         for (seg, del) in index.shard_segments(shard) {
-            let mut fl = Vec::new();
-            for ext in ["seg", "src", "meta"] {
-                let path = format!("{}.{ext}", seg.base);
-                let size = index.storage().size(&path).map_err(EsError::from)?;
-                let known = self.uploaded.lock().map(|u| u.contains(&seg.base)).unwrap_or(false);
-                let data = index
-                    .storage()
-                    .read_at(&path, 0, size as usize)
-                    .map_err(EsError::from)?;
-                let crc = objstore::crc(&data);
-                if !known {
-                    self.store.put(&format!("idx/{path}"), &data)?;
+            let known = self.uploaded.lock().ok().and_then(|u| u.get(&seg.base).cloned());
+            let fl = match known {
+                Some(fl) => fl,
+                None => {
+                    // new segment: upload each file as a stream, crc32 computed on the way (memory = one buffer)
+                    let mut fl = Vec::new();
+                    for ext in ["seg", "src", "meta"] {
+                        let path = format!("{}.{ext}", seg.base);
+                        let size = index.storage().size(&path).map_err(EsError::from)?;
+                        let mut cr = objstore::CrcReader {
+                            inner: LocalFileReader { st: index.storage().as_ref(), path: path.clone(), pos: 0, size },
+                            hasher: crc32fast::Hasher::new(),
+                            len: 0,
+                        };
+                        self.store.put_stream(&format!("idx/{path}"), &mut cr, size)?;
+                        if cr.len != size {
+                            return Err(EsError::new(500, "exception", format!("short read of [{path}]: {} of {size}", cr.len)));
+                        }
+                        fl.push((ext.to_string(), size, cr.hasher.finalize()));
+                    }
+                    self.uploaded.lock().map_err(err500)?.insert(seg.base.clone(), fl.clone());
+                    fl
                 }
-                fl.push((ext.to_string(), size, crc));
-            }
-            self.uploaded.lock().map_err(err500)?.insert(seg.base.clone());
+            };
             let deletes = match &del {
                 Some(d) => {
                     let mut b = Vec::new();
