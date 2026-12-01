@@ -144,6 +144,50 @@ impl Server {
         self.route_local(req)
     }
 
+    /// Сериализованный каталог (индексы: uuid, настройки, маппинг; алиасы) для сохранения на диск.
+    pub fn catalog_json(&self) -> J {
+        let cat = self.cat();
+        let mut idx = Map::new();
+        for (n, i) in &cat.indices {
+            let st = i.settings.read().map(|s| serde_json::to_value(&*s).unwrap_or(J::Null)).unwrap_or(J::Null);
+            idx.insert(n.clone(), json!({"settings": st, "mapping": serde_json::to_value(&*i.mapping()).unwrap_or(J::Null)}));
+        }
+        json!({"indices": idx, "aliases": serde_json::to_value(&cat.aliases).unwrap_or(J::Null)})
+    }
+
+    /// Записать каталог (атомарно: временный файл + rename), если он изменился с прошлой записи.
+    pub fn save_catalog(&self, last: &mut String) -> EsResult<()> {
+        let s = self.catalog_json().to_string();
+        if s == *last {
+            return Ok(());
+        }
+        let mut w = self.storage.create("catalog.json.tmp")?;
+        w.write_all(s.as_bytes())?;
+        w.finish()?;
+        self.storage.rename("catalog.json.tmp", "catalog.json")?;
+        *last = s;
+        Ok(())
+    }
+
+    /// Открыть индексы и их сегменты после перезапуска (одиночный режим).
+    pub fn load_catalog(&self) -> EsResult<usize> {
+        let Ok(size) = self.storage.size("catalog.json") else { return Ok(0) };
+        let raw = self.storage.read_at("catalog.json", 0, size as usize)?;
+        let v: J = serde_json::from_slice(&raw).map_err(|e| EsError::new(500, "corrupt_state_exception", e.to_string()))?;
+        let mut cat = self.cat_mut();
+        for (n, d) in v["indices"].as_object().into_iter().flatten() {
+            let settings: Settings = serde_json::from_value(d["settings"].clone()).map_err(|e| EsError::new(500, "corrupt_state_exception", e.to_string()))?;
+            let mapping: Mapping = serde_json::from_value(d["mapping"].clone()).map_err(|e| EsError::new(500, "corrupt_state_exception", e.to_string()))?;
+            let idx = Arc::new(Index::new(n, settings, mapping, self.storage.clone(), self.cache.clone())?);
+            idx.load_local()?;
+            cat.indices.insert(n.clone(), idx);
+        }
+        if let Ok(a) = serde_json::from_value(v["aliases"].clone()) {
+            cat.aliases = a;
+        }
+        Ok(cat.indices.len())
+    }
+
     /// Маршрутизация с ошибкой как значением (внутренние вызовы).
     pub(crate) fn handle_checked(&self, req: &Request) -> EsResult<Response> {
         let r = self.route(req)?;

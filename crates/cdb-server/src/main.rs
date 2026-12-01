@@ -108,8 +108,7 @@ fn main() {
         .memory_limit_bytes
         .set(cfg.memory_limit as i64);
     let data = cfg.data_dir.join("server");
-    // локальные файлы — кэш: в одиночном режиме данные не переживают перезапуск, в кластере берутся из хранилища
-    let _ = std::fs::remove_dir_all(&data);
+    // данные сохраняются между перезапусками: каталог + манифесты шардов (ADR-0027)
     let storage: Arc<dyn cdb_format::storage::Storage> = match cdb_format::storage::LocalFs::new(&data) {
         Ok(s) => Arc::new(s),
         Err(e) => {
@@ -136,6 +135,29 @@ fn main() {
         node_name: flag(&rest, "node-name", "COREDB_NODE_NAME", "coredb-0"),
     };
     let server = Arc::new(api::Server::new(conf, storage, cache, pool, budget));
+    if flag(&rest, "masters", "COREDB_MASTERS", "").is_empty() {
+        let t0 = Instant::now();
+        match server.load_catalog() {
+            Ok(n) => cdb_common::log!(Module::Core, Level::Info, "catalog loaded"; indices = n as u64, ms = t0.elapsed().as_millis() as u64),
+            Err(e) => {
+                eprintln!("error: load catalog: {}", e.reason);
+                std::process::exit(2);
+            }
+        }
+        let s3 = server.clone();
+        std::thread::Builder::new()
+            .name("catalog-saver".into())
+            .spawn(move || {
+                let mut last = String::new();
+                loop {
+                    std::thread::sleep(Duration::from_millis(500));
+                    if let Err(e) = s3.save_catalog(&mut last) {
+                        cdb_common::log!(Module::Core, Level::Warn, "catalog save failed"; error = e.reason.as_str());
+                    }
+                }
+            })
+            .expect("catalog saver");
+    }
 
     // SIGTERM/SIGINT поднимают `term`; сервер останавливается (`stop`) только после вывода узла из кластера
     let stop = Arc::new(AtomicBool::new(false));
@@ -178,6 +200,7 @@ fn main() {
         let stop = stop.clone();
         let term = term.clone();
         let node = cluster_node.clone();
+        let srv = server.clone();
         let grace = Duration::from_secs(flag(&rest, "drain-timeout-s", "COREDB_DRAIN_TIMEOUT_S", "120").parse().unwrap_or(120));
         std::thread::spawn(move || {
             while !term.load(Ordering::Relaxed) {
@@ -186,6 +209,13 @@ fn main() {
             if let Some(n) = node {
                 cdb_common::log!(Module::Core, Level::Info, "SIGTERM: draining node before exit");
                 n.drain(grace);
+            } else {
+                // одиночный режим: сбросить буферы в сегменты и сохранить каталог
+                let list: Vec<_> = srv.catalog.read().map(|c| c.indices.values().cloned().collect()).unwrap_or_default();
+                for i in list {
+                    let _ = i.refresh();
+                }
+                let _ = srv.save_catalog(&mut String::new());
             }
             stop.store(true, Ordering::Relaxed);
         });

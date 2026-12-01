@@ -505,7 +505,7 @@ fn insert_path(root: &mut Map<String, J>, path: &str, def: J) {
 }
 
 /// Настройки индекса, которые влияют на поведение.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct Settings {
     pub shards: u32,
     pub replicas: u32,

@@ -1059,6 +1059,8 @@ impl Index {
         }
         segs.retain(|s| s.live_count() > 0);
         w.dirty = false;
+        // манифест — до подмены снимка: удаление старых файлов (Drop сегмента) не опережает его
+        self.write_local_manifest(shard.id, &segs, w.published_seq)?;
         let snap = Arc::new(ShardSnapshot {
             segs,
             version: cur.version + 1,
@@ -1349,6 +1351,7 @@ impl Index {
                     deletes: None,
                 }]
             };
+            self.write_local_manifest(shard.id, &segs, w.published_seq)?;
             *shard
                 .snap
                 .write()
@@ -1606,6 +1609,7 @@ impl Index {
         w.dirty = !w.pending.is_empty();
         self.next_seg.fetch_max(max_id + 1, Ordering::SeqCst);
         let ver = sh.snapshot().version + 1;
+        self.write_local_manifest(shard, &states, upto.min(w.next_seq.saturating_sub(1)))?;
         *sh.snap.write().map_err(|_| EsError::new(500, "exception", "snapshot lock"))? = Arc::new(ShardSnapshot { segs: states, version: ver });
         Ok(())
     }
@@ -1640,6 +1644,53 @@ impl Index {
                 w.next_seq = w.next_seq.max(seq_no + 1);
                 w.dirty = true;
             }
+        }
+        Ok(())
+    }
+}
+
+impl Index {
+    /// Локальный манифест шарда (`{uuid}/{shard}/manifest.json`): по нему узел открывает сегменты после перезапуска.
+    pub fn write_local_manifest(&self, shard: u32, segs: &[SegState], seq: u64) -> EsResult<()> {
+        let mut list = Vec::new();
+        for s in segs {
+            let deletes = match &s.deletes {
+                Some(d) => {
+                    let mut b = Vec::new();
+                    d.serialize_into(&mut b).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
+                    Some(b)
+                }
+                None => None,
+            };
+            list.push(SegFile { id: s.seg.id, base: s.seg.base.clone(), files: vec![], deletes });
+        }
+        let body = serde_json::to_vec(&serde_json::json!({"seq": seq, "segs": list})).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
+        let path = format!("{}/{shard}/manifest.json", self.uuid);
+        let tmp = format!("{path}.tmp");
+        let mut w = self.storage.create(&tmp)?;
+        w.write_all(&body)?;
+        w.finish()?;
+        self.storage.rename(&tmp, &path)?;
+        Ok(())
+    }
+
+    /// Открыть шарды по локальным манифестам (одиночный режим после перезапуска).
+    pub fn load_local(&self) -> EsResult<()> {
+        for sh in 0..self.shard_count() {
+            let path = format!("{}/{sh}/manifest.json", self.uuid);
+            let Ok(size) = self.storage.size(&path) else { continue };
+            let raw = self.storage.read_at(&path, 0, size as usize)?;
+            let m: J = serde_json::from_slice(&raw).map_err(|e| EsError::new(500, "corrupt_index_exception", e.to_string()))?;
+            let files: Vec<SegFile> = serde_json::from_value(m["segs"].clone()).unwrap_or_default();
+            let mut segs = Vec::new();
+            for f in files {
+                let del = match &f.deletes {
+                    Some(b) => Some(RoaringBitmap::deserialize_from(&b[..]).map_err(|e| EsError::new(500, "exception", e.to_string()))?),
+                    None => None,
+                };
+                segs.push((Arc::new(self.open_segment(f.id, &f.base)?.0), del));
+            }
+            self.install_shared_segments(sh, segs, m["seq"].as_u64().unwrap_or(0))?;
         }
         Ok(())
     }
