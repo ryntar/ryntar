@@ -159,8 +159,11 @@ BM25 with Lucene arithmetic (float, SmallFloat norms, k1 + 1 in the weight) — 
    on fields with such texts and on mixed fields (`desc_mixed`: 352 of 543 documents are split differently).
    Queries on these fields work, but order and `_score` differ. How to close the ICU part is described in the report.
 2. **Explicit synonym rules** (`a, b => c`) in `synonym_graph` are rejected; comma-separated groups work.
-3. **Arrays with several values** in doc-valued fields (keyword, numbers, dates) and arrays of objects produce a
-   `document_parsing_exception` / "not supported" error (the bench data has none).
+3. **Arrays** of keyword, numeric, date and boolean values and arrays of objects are supported with the
+   Elasticsearch doc-values semantics (ADR-0033): any value matches a query, sorting takes the smallest value
+   ascending and the largest descending, metrics see every value, a bucket counts a document once. Not
+   supported: arrays of `geo_point`, the `nested` type (arrays of objects are flattened), and a sort `mode`
+   other than the default.
 4. **`reason` texts** in errors match in meaning and type, but not always verbatim (for example, the position `[1:17]`
    in a field parse error).
 5. **Cluster mode** (`--masters`) places replicas and survives the loss of a data node (ADR-0032). A single

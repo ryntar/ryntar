@@ -447,3 +447,42 @@ mod prop {
         }
     }
 }
+
+/// A keyword dictionary may hold values that no row stores (the further values of multi-valued fields).
+#[test]
+fn dictionary_may_be_wider_than_the_rows() {
+    let st = Arc::new(MemStorage::new());
+    let mut rows = StrVec::with_capacity(2, 0);
+    rows.push(b"m");
+    rows.push(b"b");
+    let extra: Vec<&[u8]> = vec![b"z", b"a", b"m", b"k", b"c"];
+    let mut w = SegmentWriter::create(&*st, "wide-dict", WriteOpts::default()).unwrap();
+    w.write_keyword_with_dict(
+        1,
+        &rows,
+        None,
+        &extra,
+        KeywordOpts {
+            inverted: Some(true),
+            bloom: true,
+        },
+    )
+    .unwrap();
+    w.finish().unwrap();
+    let seg = SegmentReader::open(st.clone(), "wide-dict", BlockCache::unbounded(1 << 20)).unwrap();
+    let m = seg.column(1).unwrap().unwrap();
+    // six distinct values for two rows, sorted; rows keep their own codes
+    let dict = seg.dict_all(&m).unwrap();
+    let words: Vec<&[u8]> = (0..dict.len()).map(|i| dict.get(i)).collect();
+    assert_eq!(words, vec![&b"a"[..], b"b", b"c", b"k", b"m", b"z"]);
+    let mut codes = Vec::new();
+    seg.block(&m, 0).unwrap().decode_u32(&mut codes).unwrap();
+    assert_eq!(codes, vec![4, 1]);
+    // a value present only in the dictionary: known to the bloom filter, stored by no row
+    assert_eq!(seg.bloom_may_contain(&m, b"z").unwrap(), Some(true));
+    assert_eq!(seg.postings(&m, 5).unwrap().map(|p| p.len()), Some(0));
+    assert_eq!(
+        seg.postings(&m, 4).unwrap().map(|p| p.iter().collect::<Vec<_>>()),
+        Some(vec![0])
+    );
+}

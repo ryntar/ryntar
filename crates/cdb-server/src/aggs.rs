@@ -574,6 +574,8 @@ struct Prep {
     seen: Vec<u64>,
     /// _index metafield: one key for the whole shard
     const_key: Option<TKey>,
+    /// further values of the field in this segment, if it is multi-valued there
+    multi: Option<Arc<crate::index::MultiCol>>,
     subs: Vec<Prep>,
 }
 
@@ -619,6 +621,7 @@ fn prep(d: &AggDef, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Prep> {
     };
     let const_key = (field_name == Some("_index")).then(|| TKey::S(Arc::from(ctx.index.name.as_str())));
     Ok(Prep {
+        multi: field.as_ref().and_then(|f| st.seg.multi.get(&f.col).cloned()),
         dv,
         field,
         docs,
@@ -683,6 +686,10 @@ fn met_add(m: &mut Met, kind: MetricKind, v: Option<f64>) {
 
 /// Dense loop for a root aggregation if its shape is supported; otherwise false (general row-by-row path).
 fn fast_collect(d: &AggDef, p: &mut Prep, s: &mut St, docs: &RoaringBitmap, rows: u32) -> bool {
+    // the dense loops read one value per row; a multi-valued column goes through the general path
+    if p.multi.is_some() {
+        return false;
+    }
     // the query covers the whole segment: iterate over a row range, without a bitmap iterator
     // (two statically compiled versions of the loop, no virtual call per row)
     if docs.len() == rows as u64 {
@@ -783,7 +790,179 @@ fn fast_inner<I: Iterator<Item = u32>>(d: &AggDef, p: &mut Prep, s: &mut St, it:
     }
 }
 
+/// One row against one aggregation. For a single-valued column — every column of a segment without arrays —
+/// this is exactly [`collect_primary`]: the check is one pointer test, inlined into the caller.
+#[inline(always)]
 fn collect_one(
+    d: &AggDef,
+    p: &mut Prep,
+    s: &mut St,
+    row: u32,
+    score: f32,
+    ctx: &ShardCtx<'_>,
+    st: &SegState,
+) -> EsResult<()> {
+    if p.multi.is_none() {
+        return collect_primary(d, p, s, row, score, ctx, st);
+    }
+    collect_multi(d, p, s, row, score, ctx, st)
+}
+
+/// A row of a multi-valued column: its first value, then the further ones.
+#[inline(never)]
+fn collect_multi(
+    d: &AggDef,
+    p: &mut Prep,
+    s: &mut St,
+    row: u32,
+    score: f32,
+    ctx: &ShardCtx<'_>,
+    st: &SegState,
+) -> EsResult<()> {
+    collect_primary(d, p, s, row, score, ctx, st)?;
+    if let Some(m) = p.multi.clone() {
+        let range = m.range(row);
+        if !range.is_empty() {
+            collect_extra(d, p, s, row, score, ctx, st, &m, range)?;
+        }
+    }
+    Ok(())
+}
+
+/// The further values of a multi-valued row, after its first value went through [`collect_primary`].
+/// Semantics follow Elasticsearch doc values: metrics see every value; a bucket aggregation counts the
+/// document once in every bucket one of its values falls into; sub-aggregations see the whole document.
+#[allow(clippy::too_many_arguments)]
+fn collect_extra(
+    d: &AggDef,
+    p: &mut Prep,
+    s: &mut St,
+    row: u32,
+    score: f32,
+    ctx: &ShardCtx<'_>,
+    st: &SegState,
+    m: &crate::index::MultiCol,
+    range: std::ops::Range<usize>,
+) -> EsResult<()> {
+    use crate::index::MvVals;
+    let r = row as usize;
+    let num = |i: usize| match &m.vals {
+        MvVals::I(v) => Some(v[i] as f64),
+        MvVals::F(v) => Some(v[i]),
+        MvVals::K(_) => None,
+    };
+    let key = |i: usize, dv: Option<&Dv>| match (&m.vals, dv) {
+        (MvVals::I(v), _) => Some(TKey::I(v[i])),
+        (MvVals::F(v), _) => Some(TKey::F(v[i].to_bits())),
+        (MvVals::K(c), Some(Dv::K { dict, .. })) => dict.get(c[i] as usize).map(|s| TKey::S(s.clone())),
+        _ => None,
+    };
+    match (&d.kind, s) {
+        (Kind::Metric { kind, .. }, St::Met(met)) => {
+            for i in range {
+                match num(i) {
+                    Some(v) => met_add(met, *kind, Some(v)),
+                    None if *kind == MetricKind::ValueCount => met.count += 1,
+                    None => {}
+                }
+            }
+        }
+        (Kind::Cardinality { .. }, St::Card(set)) => {
+            if let (true, MvVals::K(codes), Some(Dv::K { dict, .. })) = (p.root, &m.vals, p.dv.as_deref()) {
+                if p.seen.is_empty() {
+                    p.seen = vec![0u64; dict.len().div_ceil(64)];
+                }
+                for c in &codes[range] {
+                    p.seen[*c as usize >> 6] |= 1u64 << (c & 63);
+                }
+            } else {
+                for i in range {
+                    if let Some(k) = key(i, p.dv.as_deref()) {
+                        set.insert(k);
+                    }
+                }
+            }
+        }
+        (Kind::Terms { .. }, St::Terms { buckets, .. }) => {
+            // values are ascending: comparing with the previous one skips repeats (numbers may repeat)
+            let mut prev = key_of(p, r);
+            for i in range {
+                let k = key(i, p.dv.as_deref());
+                if k.is_none() || k == prev {
+                    continue;
+                }
+                prev = k.clone();
+                let Some(k) = k else { continue };
+                let b = buckets.entry(k).or_insert_with(|| Bucket {
+                    count: 0,
+                    subs: d.subs.iter().map(new_state).collect(),
+                });
+                b.count += 1;
+                for (j, sd) in d.subs.iter().enumerate() {
+                    collect_one(sd, &mut p.subs[j], &mut b.subs[j], row, score, ctx, st)?;
+                }
+            }
+        }
+        (Kind::Range { ranges, .. }, St::Many(bs)) => {
+            let within =
+                |v: f64, from: &Option<f64>, to: &Option<f64>| from.is_none_or(|f| v >= f) && to.is_none_or(|t| v < t);
+            let first = p.dv.as_ref().and_then(|dv| dv.f64(r));
+            for (j, (_, from, to)) in ranges.iter().enumerate() {
+                // the first value already counted the document in the ranges it falls into
+                if first.is_some_and(|v| within(v, from, to)) {
+                    continue;
+                }
+                if range.clone().filter_map(num).any(|v| within(v, from, to)) {
+                    bs[j].count += 1;
+                    for (i, sd) in d.subs.iter().enumerate() {
+                        collect_one(sd, &mut p.subs[i], &mut bs[j].subs[i], row, score, ctx, st)?;
+                    }
+                }
+            }
+        }
+        (
+            Kind::Histogram {
+                interval,
+                offset,
+                months,
+                ..
+            },
+            St::Hist(h, _),
+        ) => {
+            let bucket_of = |v: f64| {
+                f2key(if *months > 0 {
+                    crate::util_fmt::month_floor(v as i64, *months) as f64
+                } else {
+                    ((v - offset) / interval).floor() * interval + offset
+                })
+            };
+            let mut prev = p.dv.as_ref().and_then(|dv| dv.f64(r)).map(bucket_of);
+            for v in range.filter_map(num) {
+                let k = bucket_of(v);
+                if prev == Some(k) {
+                    continue;
+                }
+                prev = Some(k);
+                if h.len() >= limits::MAX_SHARD_HISTOGRAM_BUCKETS && !h.contains_key(&k) {
+                    return Err(limits::too_many_buckets(limits::MAX_SHARD_HISTOGRAM_BUCKETS));
+                }
+                let b = h.entry(k).or_insert_with(|| Bucket {
+                    count: 0,
+                    subs: d.subs.iter().map(new_state).collect(),
+                });
+                b.count += 1;
+                for (i, sd) in d.subs.iter().enumerate() {
+                    collect_one(sd, &mut p.subs[i], &mut b.subs[i], row, score, ctx, st)?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// One row against one aggregation, reading the row's value in the column.
+fn collect_primary(
     d: &AggDef,
     p: &mut Prep,
     s: &mut St,

@@ -11,7 +11,7 @@ use crate::text::{TextField, TextVals};
 use crate::util;
 use cdb_codec::compress::{self, Compression};
 use cdb_codec::Bitmap;
-use cdb_engine::scan::SegmentView;
+use cdb_engine::scan::{Pred, SegmentView};
 use cdb_format::cache::CacheKey;
 use cdb_format::segment::{KeywordOpts, SegmentWriter, WriteOpts};
 use cdb_format::storage::Storage;
@@ -38,8 +38,297 @@ pub enum Val {
 /// (text is indexed lazily from `_source`, see `Seg::text_field`).
 #[derive(Clone, Debug, Default)]
 pub struct ParsedDoc {
+    /// one value per column: for a multi-valued field — its smallest value
     pub vals: Vec<(u32, Val)>,
+    /// the further values of multi-valued fields, ascending within a column
+    pub extra: Vec<(u32, Val)>,
     pub ignored: Vec<String>,
+}
+
+impl ParsedDoc {
+    /// Restores "one value per column in `vals`, the further ones ascending in `extra`" after several objects
+    /// of an array contributed values to the same columns.
+    fn regroup(&mut self) -> EsResult<()> {
+        let mut all: Vec<(u32, Val)> = std::mem::take(&mut self.vals);
+        all.append(&mut self.extra);
+        // stable: geo values of one column keep their order (they are not comparable and must stay single)
+        all.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| Val::cmp_scalar(&a.1, &b.1)));
+        let mut prev: Option<(u32, Val)> = None;
+        for (col, v) in all {
+            match &prev {
+                Some((c, p)) if *c == col => {
+                    match (&v, p) {
+                        (Val::Geo(..) | Val::Shape(..), _) => {
+                            return Err(EsError::document_parsing(
+                                "[1:1] failed to parse: several geo values for one field inside an array of objects are not supported by this server",
+                            ))
+                        }
+                        // keywords form a set
+                        (Val::S(a), Val::S(b)) if a == b => continue,
+                        _ => {}
+                    }
+                    self.extra.push((col, v.clone()));
+                }
+                _ => self.vals.push((col, v.clone())),
+            }
+            prev = Some((col, v));
+        }
+        self.ignored.sort();
+        self.ignored.dedup();
+        Ok(())
+    }
+}
+
+impl Val {
+    /// Order of scalar values of one column (the doc-values order).
+    fn cmp_scalar(a: &Val, b: &Val) -> std::cmp::Ordering {
+        match (a, b) {
+            (Val::I(x), Val::I(y)) => x.cmp(y),
+            (Val::F(x), Val::F(y)) => x.total_cmp(y),
+            (Val::S(x), Val::S(y)) => x.as_bytes().cmp(y.as_bytes()),
+            _ => std::cmp::Ordering::Equal,
+        }
+    }
+}
+
+/// Values of a multi-valued column beyond the first. The column itself stays single-valued — it holds the
+/// smallest value of every row — so everything that reads one value per row (and every column without arrays)
+/// works exactly as before, with no per-row branch. Rows that have more values are listed here; code that must
+/// see all values of a field checks once per segment whether the column has this structure.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+pub struct MultiCol {
+    /// rows that have further values, ascending
+    pub rows: Vec<u32>,
+    /// `vals[offs[i]..offs[i + 1]]` are the further values of `rows[i]`, ascending, none smaller than the row's
+    /// value in the column
+    pub offs: Vec<u32>,
+    pub vals: MvVals,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+pub enum MvVals {
+    I(Vec<i64>),
+    F(Vec<f64>),
+    /// codes in the dictionary of the column (the dictionary holds these values too)
+    K(Vec<u32>),
+}
+
+impl MultiCol {
+    /// The further values of `row` as an index range into `vals` (empty for a single-valued row).
+    #[inline]
+    pub fn range(&self, row: u32) -> std::ops::Range<usize> {
+        match self.rows.binary_search(&row) {
+            Ok(i) => self.offs[i] as usize..self.offs[i + 1] as usize,
+            Err(_) => 0..0,
+        }
+    }
+
+    /// (row, range of its further values) for every multi-valued row, in row order.
+    pub fn iter(&self) -> impl Iterator<Item = (u32, std::ops::Range<usize>)> + '_ {
+        self.rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (*r, self.offs[i] as usize..self.offs[i + 1] as usize))
+    }
+}
+
+impl MultiCol {
+    /// Rows one of whose further values satisfies `test` (given the index of the value in `vals`).
+    fn rows_where(&self, test: impl Fn(usize) -> bool) -> RoaringBitmap {
+        let mut out = RoaringBitmap::new();
+        for (row, range) in self.iter() {
+            if range.into_iter().any(&test) {
+                out.push(row);
+            }
+        }
+        out
+    }
+
+    /// Rows one of whose further values satisfies a column predicate (`Eq`, `In`, `Range`; anything else
+    /// matches nothing here — it does not depend on which value of the row is looked at). `dict` is the
+    /// dictionary of a keyword column: predicates on strings are translated to codes once, the scan compares
+    /// integers.
+    pub fn matching(&self, p: &Pred, dict: &[Arc<str>]) -> RoaringBitmap {
+        use cdb_engine::schema::Value;
+        let num = |v: &Value| match v {
+            Value::I64(x) => Some(*x as f64),
+            Value::F64(x) => Some(*x),
+            _ => None,
+        };
+        match &self.vals {
+            MvVals::K(codes) => {
+                let code_of = |v: &Value| match v {
+                    Value::Str(s) => dict
+                        .binary_search_by(|d| d.as_bytes().cmp(s.as_slice()))
+                        .ok()
+                        .map(|c| c as u32),
+                    _ => None,
+                };
+                match p {
+                    Pred::Eq(_, v) => match code_of(v) {
+                        Some(c) => self.rows_where(|i| codes[i] == c),
+                        None => RoaringBitmap::new(),
+                    },
+                    Pred::In(_, vs) => {
+                        let mut want: Vec<u32> = vs.iter().filter_map(code_of).collect();
+                        want.sort_unstable();
+                        self.rows_where(|i| want.binary_search(&codes[i]).is_ok())
+                    }
+                    Pred::Range { lo, hi, .. } => {
+                        // the dictionary is sorted: a range of strings is a range of codes
+                        let bound = |b: &cdb_engine::scan::Bound, lower: bool| match &b.value {
+                            Value::Str(s) => Some(dict.partition_point(|d| {
+                                let o = d.as_bytes().cmp(s.as_slice());
+                                if lower == b.inclusive {
+                                    o.is_lt()
+                                } else {
+                                    o.is_le()
+                                }
+                            }) as u32),
+                            _ => None,
+                        };
+                        let from = lo.as_ref().map_or(Some(0), |b| bound(b, true));
+                        let to = hi.as_ref().map_or(Some(dict.len() as u32), |b| bound(b, false));
+                        match (from, to) {
+                            (Some(a), Some(b)) => self.rows_where(|i| codes[i] >= a && codes[i] < b),
+                            _ => RoaringBitmap::new(),
+                        }
+                    }
+                    _ => RoaringBitmap::new(),
+                }
+            }
+            MvVals::I(vals) => match p {
+                Pred::Eq(_, Value::I64(v)) => self.rows_where(|i| vals[i] == *v),
+                Pred::Eq(_, v) => match num(v) {
+                    Some(v) => self.rows_where(|i| vals[i] as f64 == v),
+                    None => RoaringBitmap::new(),
+                },
+                Pred::In(_, vs) => {
+                    let ints: Vec<i64> = vs
+                        .iter()
+                        .filter_map(|v| match v {
+                            Value::I64(x) => Some(*x),
+                            Value::F64(x) if x.fract() == 0.0 => Some(*x as i64),
+                            _ => None,
+                        })
+                        .collect();
+                    self.rows_where(|i| ints.contains(&vals[i]))
+                }
+                Pred::Range { lo, hi, .. } => {
+                    // integer bounds are compared exactly; fractional ones as numbers
+                    let ok = |x: i64, b: &cdb_engine::scan::Bound, lower: bool| match &b.value {
+                        Value::I64(v) => match (lower, b.inclusive) {
+                            (true, true) => x >= *v,
+                            (true, false) => x > *v,
+                            (false, true) => x <= *v,
+                            (false, false) => x < *v,
+                        },
+                        v => num(v).is_some_and(|v| match (lower, b.inclusive) {
+                            (true, true) => x as f64 >= v,
+                            (true, false) => x as f64 > v,
+                            (false, true) => x as f64 <= v,
+                            (false, false) => (x as f64) < v,
+                        }),
+                    };
+                    self.rows_where(|i| {
+                        lo.as_ref().is_none_or(|b| ok(vals[i], b, true))
+                            && hi.as_ref().is_none_or(|b| ok(vals[i], b, false))
+                    })
+                }
+                _ => RoaringBitmap::new(),
+            },
+            MvVals::F(vals) => match p {
+                Pred::Eq(_, v) => match num(v) {
+                    Some(v) => self.rows_where(|i| vals[i] == v),
+                    None => RoaringBitmap::new(),
+                },
+                Pred::In(_, vs) => {
+                    let want: Vec<f64> = vs.iter().filter_map(num).collect();
+                    self.rows_where(|i| want.contains(&vals[i]))
+                }
+                Pred::Range { lo, hi, .. } => {
+                    let ok = |x: f64, b: &cdb_engine::scan::Bound, lower: bool| {
+                        num(&b.value).is_some_and(|v| match (lower, b.inclusive) {
+                            (true, true) => x >= v,
+                            (true, false) => x > v,
+                            (false, true) => x <= v,
+                            (false, false) => x < v,
+                        })
+                    };
+                    self.rows_where(|i| {
+                        lo.as_ref().is_none_or(|b| ok(vals[i], b, true))
+                            && hi.as_ref().is_none_or(|b| ok(vals[i], b, false))
+                    })
+                }
+                _ => RoaringBitmap::new(),
+            },
+        }
+    }
+
+    /// From (row, value) pairs ordered by row, values of a row ascending.
+    fn build<T: Copy>(pairs: &[(u32, T)], wrap: impl FnOnce(Vec<T>) -> MvVals) -> MultiCol {
+        let mut rows = Vec::new();
+        let mut offs = Vec::new();
+        let mut vals = Vec::with_capacity(pairs.len());
+        for (row, v) in pairs {
+            if rows.last() != Some(row) {
+                rows.push(*row);
+                offs.push(vals.len() as u32);
+            }
+            vals.push(*v);
+        }
+        offs.push(vals.len() as u32);
+        MultiCol {
+            rows,
+            offs,
+            vals: wrap(vals),
+        }
+    }
+}
+
+/// Dictionary of a keyword column as the segment writer builds it: the distinct values, in byte order.
+fn sorted_dict<'a>(values: impl Iterator<Item = &'a [u8]>) -> Vec<&'a [u8]> {
+    let mut d: Vec<&[u8]> = values.collect();
+    d.sort_unstable();
+    d.dedup();
+    d
+}
+
+/// Multi-value structures of a segment by column.
+pub type MultiCols = HashMap<u32, Arc<MultiCol>>;
+
+/// Segment meta file: `SegMeta`, then — only when the segment has multi-valued rows — the multi-value
+/// structures. Files written before multi-valued fields existed simply end after the first part.
+fn encode_meta(meta: &SegMeta, multi: &MultiCols) -> EsResult<Vec<u8>> {
+    let e = |e: bincode::Error| EsError::new(500, "exception", e.to_string());
+    let mut out = bincode::serialize(meta).map_err(e)?;
+    if !multi.is_empty() {
+        let mut cols: Vec<(u32, &MultiCol)> = multi.iter().map(|(c, m)| (*c, &**m)).collect();
+        cols.sort_by_key(|c| c.0);
+        out.extend(bincode::serialize(&cols).map_err(e)?);
+    }
+    Ok(out)
+}
+
+fn decode_meta(raw: &[u8], base: &str) -> EsResult<(SegMeta, MultiCols)> {
+    let bad = |e: bincode::Error| EsError::new(500, "corrupt_index_exception", format!("segment meta [{base}]: {e}"));
+    let mut cur = std::io::Cursor::new(raw);
+    let meta: SegMeta = bincode::deserialize_from(&mut cur).map_err(bad)?;
+    let mut multi = MultiCols::new();
+    if (cur.position() as usize) < raw.len() {
+        let cols: Vec<(u32, MultiCol)> = bincode::deserialize_from(&mut cur).map_err(bad)?;
+        for (c, m) in cols {
+            if m.offs.len() != m.rows.len() + 1 {
+                return Err(EsError::new(
+                    500,
+                    "corrupt_index_exception",
+                    format!("segment meta [{base}]: multi-value offsets of column {c}"),
+                ));
+            }
+            multi.insert(c, Arc::new(m));
+        }
+    }
+    Ok((meta, multi))
 }
 
 pub struct PendingDoc {
@@ -166,6 +455,8 @@ pub struct Seg {
     pub ignored: HashMap<u32, Vec<String>>,
     /// geo_shape: rings per row, by field path.
     pub shapes: HashMap<String, Arc<Vec<Option<Arc<Vec<Vec<Vec<(f64, f64)>>>>>>>>,
+    /// further values of multi-valued columns (empty for most segments)
+    pub multi: MultiCols,
     storage: Arc<dyn Storage>,
     cache: Arc<BlockCache>,
 }
@@ -758,6 +1049,8 @@ impl Index {
             ));
         };
         let mut out = ParsedDoc::default();
+        // set when an array of objects was flattened: one column may then have received values several times
+        let mut flattened = false;
         let mut stack: Vec<(String, &serde_json::Map<String, J>)> = vec![(String::new(), root)];
         while let Some((prefix, obj)) = stack.pop() {
             for (k, v) in obj {
@@ -792,10 +1085,35 @@ impl Index {
                     };
                     let Some(probe) = probe else { continue };
                     if let J::Object(o) = probe {
-                        if matches!(v, J::Array(_)) {
-                            return Err(EsError::unsupported(format!("arrays of objects (field [{path}])")));
+                        let J::Array(items) = v else {
+                            stack.push((path, o));
+                            continue;
+                        };
+                        // An array of objects (type `object`, not `nested`) is flattened, as in Elasticsearch:
+                        // every leaf field collects its values from all the objects.
+                        if self.mapping().objects.contains(&path)
+                            || !self.mapping().fields.keys().any(|f| f.starts_with(&format!("{path}.")))
+                        {
+                            let mut m = self
+                                .mapping
+                                .write()
+                                .map_err(|_| EsError::new(500, "exception", "mapping lock"))?;
+                            if !m.objects.contains(&path) {
+                                m.dynamic_field(&path, probe)?;
+                            }
                         }
-                        stack.push((path, o));
+                        for item in items {
+                            match item {
+                                J::Object(o) => stack.push((path.clone(), o)),
+                                J::Null => {}
+                                _ => {
+                                    return Err(EsError::document_parsing(format!(
+                                        "[1:1] object mapping for [{path}] tried to parse field [{path}] as object, but found a concrete value"
+                                    )))
+                                }
+                            }
+                        }
+                        flattened = true;
                         continue;
                     }
                     let mut m = self
@@ -822,6 +1140,9 @@ impl Index {
                 }
                 self.index_value(&path, v, &mut out)?;
             }
+        }
+        if flattened {
+            out.regroup()?;
         }
         Ok(out)
     }
@@ -856,84 +1177,104 @@ impl Index {
                 // text is indexed lazily from _source (see Seg::text_field)
                 continue;
             }
-            let doc_valued = !matches!(def.ty, FType::GeoShape);
-            if doc_valued && values.len() > 1 {
+            // scalar doc-valued types take any number of values (see `MultiCol`); points keep one per document
+            if matches!(def.ty, FType::GeoPoint) && values.len() > 1 {
                 return Err(EsError::document_parsing(format!(
-                    "[1:1] failed to parse field [{}]: arrays with more than one value are not supported by this server",
+                    "[1:1] failed to parse field [{}]: arrays of geo_point values are not supported by this server",
                     def.path
                 )));
             }
-            let x = values[0];
-            let bad = |t: &str| {
-                EsError::document_parsing(format!(
-                    "[1:1] failed to parse field [{}] of type [{t}] in document",
-                    def.path
-                ))
+            let take = if matches!(def.ty, FType::GeoShape) {
+                1
+            } else {
+                values.len()
             };
-            let val = match &def.ty {
-                FType::Keyword { ignore_above } => {
-                    let s = match x {
-                        J::String(s) => s.clone(),
-                        J::Bool(b) => b.to_string(),
-                        J::Number(n) => n.to_string(),
-                        _ => return Err(bad("keyword")),
-                    };
-                    if ignore_above.is_some_and(|n| s.chars().count() > n) {
-                        out.ignored.push(def.path.clone());
-                        continue;
+            let mut got: Vec<Val> = Vec::with_capacity(take);
+            for &x in &values[..take] {
+                let bad = |t: &str| {
+                    EsError::document_parsing(format!(
+                        "[1:1] failed to parse field [{}] of type [{t}] in document",
+                        def.path
+                    ))
+                };
+                let val = match &def.ty {
+                    FType::Keyword { ignore_above } => {
+                        let s = match x {
+                            J::String(s) => s.clone(),
+                            J::Bool(b) => b.to_string(),
+                            J::Number(n) => n.to_string(),
+                            _ => return Err(bad("keyword")),
+                        };
+                        if ignore_above.is_some_and(|n| s.chars().count() > n) {
+                            out.ignored.push(def.path.clone());
+                            continue;
+                        }
+                        Val::S(s)
                     }
-                    Val::S(s)
-                }
-                t if t.is_integer() && !matches!(t, FType::Date { .. } | FType::Boolean) => {
-                    let n = match x {
-                        J::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f.trunc() as i64)),
-                        J::String(s) => s
-                            .trim()
-                            .parse::<i64>()
-                            .ok()
-                            .or_else(|| s.trim().parse::<f64>().ok().map(|f| f.trunc() as i64)),
-                        _ => None,
-                    };
-                    Val::I(n.ok_or_else(|| bad(t.name()))?)
-                }
-                FType::Date { .. } => Val::I(parse_date(x).ok_or_else(|| bad("date"))?),
-                FType::Boolean => Val::I(match x {
-                    J::Bool(b) => *b as i64,
-                    J::String(s) if s == "true" => 1,
-                    J::String(s) if s == "false" || s.is_empty() => 0,
-                    _ => return Err(bad("boolean")),
-                }),
-                t if t.is_float() => {
-                    let f = json_f64(x).ok_or_else(|| bad(t.name()))?;
-                    Val::F(match t {
-                        FType::Float => f as f32 as f64,
-                        FType::HalfFloat => f as f32 as f64,
-                        _ => f,
-                    })
-                }
-                FType::GeoPoint => {
-                    let (lat, lon) = parse_point(x).ok_or_else(|| bad("geo_point"))?;
-                    Val::Geo(lat, lon)
-                }
-                FType::GeoShape => {
-                    let polys = parse_shape(x).ok_or_else(|| bad("geo_shape"))?;
-                    let (mut a, mut b, mut c, mut d) =
-                        (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
-                    for p in &polys {
-                        for r in p {
-                            for (lon, lat) in r {
-                                a = a.min(*lat);
-                                b = b.max(*lat);
-                                c = c.min(*lon);
-                                d = d.max(*lon);
+                    t if t.is_integer() && !matches!(t, FType::Date { .. } | FType::Boolean) => {
+                        let n = match x {
+                            J::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f.trunc() as i64)),
+                            J::String(s) => s
+                                .trim()
+                                .parse::<i64>()
+                                .ok()
+                                .or_else(|| s.trim().parse::<f64>().ok().map(|f| f.trunc() as i64)),
+                            _ => None,
+                        };
+                        Val::I(n.ok_or_else(|| bad(t.name()))?)
+                    }
+                    FType::Date { .. } => Val::I(parse_date(x).ok_or_else(|| bad("date"))?),
+                    FType::Boolean => Val::I(match x {
+                        J::Bool(b) => *b as i64,
+                        J::String(s) if s == "true" => 1,
+                        J::String(s) if s == "false" || s.is_empty() => 0,
+                        _ => return Err(bad("boolean")),
+                    }),
+                    t if t.is_float() => {
+                        let f = json_f64(x).ok_or_else(|| bad(t.name()))?;
+                        Val::F(match t {
+                            FType::Float => f as f32 as f64,
+                            FType::HalfFloat => f as f32 as f64,
+                            _ => f,
+                        })
+                    }
+                    FType::GeoPoint => {
+                        let (lat, lon) = parse_point(x).ok_or_else(|| bad("geo_point"))?;
+                        Val::Geo(lat, lon)
+                    }
+                    FType::GeoShape => {
+                        let polys = parse_shape(x).ok_or_else(|| bad("geo_shape"))?;
+                        let (mut a, mut b, mut c, mut d) =
+                            (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+                        for p in &polys {
+                            for r in p {
+                                for (lon, lat) in r {
+                                    a = a.min(*lat);
+                                    b = b.max(*lat);
+                                    c = c.min(*lon);
+                                    d = d.max(*lon);
+                                }
                             }
                         }
+                        Val::Shape([a, b, c, d], Arc::new(polys))
                     }
-                    Val::Shape([a, b, c, d], Arc::new(polys))
+                    _ => continue,
+                };
+                got.push(val);
+            }
+            if got.len() > 1 {
+                // doc-values order, as in Lucene: keywords are a sorted set, numbers a sorted list with repeats
+                got.sort_by(Val::cmp_scalar);
+                if matches!(def.ty, FType::Keyword { .. }) {
+                    got.dedup_by(|a, b| Val::cmp_scalar(a, b).is_eq());
                 }
-                _ => continue,
-            };
-            out.vals.push((def.col, val));
+            }
+            let mut got = got.into_iter();
+            // the smallest value is the row's value in the column; the rest go to the multi-value side structure
+            if let Some(first) = got.next() {
+                out.vals.push((def.col, first));
+                out.extra.extend(got.map(|v| (def.col, v)));
+            }
         }
         Ok(())
     }
@@ -1000,7 +1341,7 @@ impl Index {
         w.pending_bytes += source.len()
             + id.len()
             + 96
-            + doc.vals.len() * 48
+            + (doc.vals.len() + doc.extra.len()) * 48
             + doc
                 .vals
                 .iter()
@@ -1346,6 +1687,7 @@ impl Index {
             },
         )?;
         drop(ids);
+        let mut multi = MultiCols::new();
         let mut shapes = HashMap::new();
         for d in mapping.fields.values().filter(|f| !f.ty.is_text()) {
             let ncols = match d.ty {
@@ -1361,13 +1703,48 @@ impl Index {
                     continue;
                 }
                 let vref = (!valid.all()).then_some(&valid);
+                // the multi-value structures of the inputs for this column (none for most columns)
+                let mvs: Vec<Option<&Arc<MultiCol>>> = segs.iter().map(|st| st.seg.multi.get(&col)).collect();
+                let has_mv = mvs.iter().any(|m| m.is_some());
                 match &d.ty {
                     FType::Keyword { .. } => {
                         let mut sv = StrVec::with_capacity(n, 0);
                         for &(si, r) in &rows {
                             sv.push(dvs[si as usize].str(r as usize).unwrap_or("").as_bytes());
                         }
-                        w.write_keyword(col, &sv, vref, KeywordOpts::default())?;
+                        if !has_mv {
+                            w.write_keyword(col, &sv, vref, KeywordOpts::default())?;
+                            continue;
+                        }
+                        // further values travel as strings: every input has its own dictionary
+                        let mut ex: Vec<(u32, &[u8])> = Vec::new();
+                        for (row, &(si, r)) in rows.iter().enumerate() {
+                            let (Some(m), Dv::K { dict, .. }) = (mvs[si as usize], &*dvs[si as usize]) else {
+                                continue;
+                            };
+                            if let MvVals::K(codes) = &m.vals {
+                                for c in &codes[m.range(r)] {
+                                    if let Some(s) = dict.get(*c as usize) {
+                                        ex.push((row as u32, s.as_bytes()));
+                                    }
+                                }
+                            }
+                        }
+                        let ex_vals: Vec<&[u8]> = ex.iter().map(|e| e.1).collect();
+                        w.write_keyword_with_dict(col, &sv, vref, &ex_vals, KeywordOpts::default())?;
+                        if !ex.is_empty() {
+                            let dict = sorted_dict(
+                                (0..n)
+                                    .filter(|i| valid.get(*i))
+                                    .map(|i| sv.get(i))
+                                    .chain(ex_vals.iter().copied()),
+                            );
+                            let pairs: Vec<(u32, u32)> = ex
+                                .iter()
+                                .map(|(r, v)| (*r, dict.binary_search(v).unwrap_or(0) as u32))
+                                .collect();
+                            multi.insert(col, Arc::new(MultiCol::build(&pairs, MvVals::K)));
+                        }
                     }
                     t if t.is_float() || matches!(t, FType::GeoPoint | FType::GeoShape) => {
                         let x: Vec<f64> = rows
@@ -1375,6 +1752,18 @@ impl Index {
                             .map(|&(si, r)| dvs[si as usize].f64(r as usize).unwrap_or(0.0))
                             .collect();
                         w.write_f64(col, &x, vref)?;
+                        if has_mv {
+                            let mut pairs: Vec<(u32, f64)> = Vec::new();
+                            for (row, &(si, r)) in rows.iter().enumerate() {
+                                if let Some(MultiCol { vals: MvVals::F(v), .. }) = mvs[si as usize].map(|m| &**m) {
+                                    let m = mvs[si as usize].expect("checked");
+                                    pairs.extend(v[m.range(r)].iter().map(|x| (row as u32, *x)));
+                                }
+                            }
+                            if !pairs.is_empty() {
+                                multi.insert(col, Arc::new(MultiCol::build(&pairs, MvVals::F)));
+                            }
+                        }
                     }
                     _ => {
                         let x: Vec<i64> = rows
@@ -1382,6 +1771,18 @@ impl Index {
                             .map(|&(si, r)| dvs[si as usize].i64(r as usize).unwrap_or(0))
                             .collect();
                         w.write_i64(col, &x, vref)?;
+                        if has_mv {
+                            let mut pairs: Vec<(u32, i64)> = Vec::new();
+                            for (row, &(si, r)) in rows.iter().enumerate() {
+                                if let Some(MultiCol { vals: MvVals::I(v), .. }) = mvs[si as usize].map(|m| &**m) {
+                                    let m = mvs[si as usize].expect("checked");
+                                    pairs.extend(v[m.range(r)].iter().map(|x| (row as u32, *x)));
+                                }
+                            }
+                            if !pairs.is_empty() {
+                                multi.insert(col, Arc::new(MultiCol::build(&pairs, MvVals::I)));
+                            }
+                        }
                     }
                 }
             }
@@ -1459,7 +1860,7 @@ impl Index {
             ignored: ignored.clone(),
             shapes: shapes.clone(),
         };
-        let mb = bincode::serialize(&meta).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
+        let mb = encode_meta(&meta, &multi)?;
         let mut mw = self.storage.create(&format!("{base}.meta"))?;
         mw.write_all(&mb)?;
         mw.finish()?;
@@ -1478,6 +1879,7 @@ impl Index {
             src_path,
             ignored,
             shapes,
+            multi,
             storage: self.storage.clone(),
             cache: self.cache.clone(),
         }))
@@ -1517,11 +1919,20 @@ impl Index {
                 col_rows.entry(*c).or_insert_with(|| vec![None; n])[row] = Some(v);
             }
         }
+        // further values of multi-valued rows by column: (row, value), in row order
+        let mut extra_rows: HashMap<u32, Vec<(u32, &Val)>> = HashMap::new();
+        for (row, &i) in order.iter().enumerate() {
+            for (c, v) in &docs[i].doc.extra {
+                extra_rows.entry(*c).or_default().push((row as u32, v));
+            }
+        }
+        let mut multi = MultiCols::new();
         let mut shapes = HashMap::new();
         for d in &defs {
             let Some(vals) = col_rows.get(&d.col) else { continue };
             let valid = Bitmap::from_fn(n, |i| vals[i].is_some());
             let vref = (!valid.all()).then_some(&valid);
+            let extra = extra_rows.get(&d.col);
             match &d.ty {
                 FType::Keyword { .. } => {
                     let mut s = StrVec::with_capacity(n, 0);
@@ -1531,7 +1942,33 @@ impl Index {
                             _ => b"",
                         });
                     }
-                    w.write_keyword(d.col, &s, vref, KeywordOpts::default())?;
+                    let Some(extra) = extra else {
+                        w.write_keyword(d.col, &s, vref, KeywordOpts::default())?;
+                        continue;
+                    };
+                    let ex: Vec<(u32, &[u8])> = extra
+                        .iter()
+                        .filter_map(|(r, v)| {
+                            if let Val::S(x) = v {
+                                Some((*r, x.as_bytes()))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    let ex_vals: Vec<&[u8]> = ex.iter().map(|e| e.1).collect();
+                    w.write_keyword_with_dict(d.col, &s, vref, &ex_vals, KeywordOpts::default())?;
+                    let dict = sorted_dict(
+                        (0..n)
+                            .filter(|i| valid.get(*i))
+                            .map(|i| s.get(i))
+                            .chain(ex_vals.iter().copied()),
+                    );
+                    let pairs: Vec<(u32, u32)> = ex
+                        .iter()
+                        .map(|(r, v)| (*r, dict.binary_search(v).unwrap_or(0) as u32))
+                        .collect();
+                    multi.insert(d.col, Arc::new(MultiCol::build(&pairs, MvVals::K)));
                 }
                 FType::GeoPoint => {
                     let lat: Vec<f64> = vals
@@ -1571,6 +2008,13 @@ impl Index {
                         .map(|v| if let Some(Val::F(f)) = v { *f } else { 0.0 })
                         .collect();
                     w.write_f64(d.col, &x, vref)?;
+                    if let Some(extra) = extra {
+                        let pairs: Vec<(u32, f64)> = extra
+                            .iter()
+                            .filter_map(|(r, v)| if let Val::F(f) = v { Some((*r, *f)) } else { None })
+                            .collect();
+                        multi.insert(d.col, Arc::new(MultiCol::build(&pairs, MvVals::F)));
+                    }
                 }
                 _ => {
                     let x: Vec<i64> = vals
@@ -1578,6 +2022,13 @@ impl Index {
                         .map(|v| if let Some(Val::I(f)) = v { *f } else { 0 })
                         .collect();
                     w.write_i64(d.col, &x, vref)?;
+                    if let Some(extra) = extra {
+                        let pairs: Vec<(u32, i64)> = extra
+                            .iter()
+                            .filter_map(|(r, v)| if let Val::I(f) = v { Some((*r, *f)) } else { None })
+                            .collect();
+                        multi.insert(d.col, Arc::new(MultiCol::build(&pairs, MvVals::I)));
+                    }
                 }
             }
         }
@@ -1637,7 +2088,7 @@ impl Index {
             ignored: ignored.clone(),
             shapes: shapes.clone(),
         };
-        let mb = bincode::serialize(&meta).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
+        let mb = encode_meta(&meta, &multi)?;
         let mut mw = self.storage.create(&format!("{base}.meta"))?;
         mw.write_all(&mb)?;
         mw.finish()?;
@@ -1654,6 +2105,7 @@ impl Index {
             src_path,
             ignored,
             shapes,
+            multi,
             storage: self.storage.clone(),
             cache: self.cache.clone(),
         };
@@ -2014,8 +2466,7 @@ impl Index {
             0,
             self.storage.size(&format!("{base}.meta"))? as usize,
         )?;
-        let m: SegMeta = bincode::deserialize(&raw)
-            .map_err(|e| EsError::new(500, "corrupt_index_exception", format!("segment meta [{base}]: {e}")))?;
+        let (m, multi) = decode_meta(&raw, base)?;
         let reader = SegmentReader::open(self.storage.clone(), &format!("{base}.seg"), self.cache.clone())?;
         let id_map = m.ids.iter().enumerate().map(|(r, s)| (s.clone(), r as u32)).collect();
         let vers = m.vers.clone();
@@ -2032,6 +2483,7 @@ impl Index {
             src_path: format!("{base}.src"),
             ignored: m.ignored,
             shapes: m.shapes,
+            multi,
             storage: self.storage.clone(),
             cache: self.cache.clone(),
         };
@@ -2392,4 +2844,82 @@ pub enum ReplicaOp {
         seq_no: u64,
         version: u64,
     },
+}
+
+#[cfg(test)]
+mod multi_tests {
+    use super::*;
+
+    fn meta() -> SegMeta {
+        SegMeta {
+            rows: 3,
+            ids: vec!["a".into(), "b".into(), "c".into()],
+            vers: vec![(1, 0), (1, 1), (2, 2)],
+            src_blocks: vec![(0, 10, 0)],
+            ignored: HashMap::new(),
+            shapes: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn meta_without_multi_values_is_the_old_format() {
+        // a segment without arrays is written byte for byte as before multi-valued fields existed
+        let old = bincode::serialize(&meta()).unwrap();
+        assert_eq!(encode_meta(&meta(), &MultiCols::new()).unwrap(), old);
+        let (m, multi) = decode_meta(&old, "seg").unwrap();
+        assert_eq!((m.rows, m.ids.len(), multi.len()), (3, 3, 0));
+    }
+
+    #[test]
+    fn multi_values_round_trip_and_are_validated() {
+        let col = MultiCol::build(&[(0u32, 5i64), (0, 9), (2, 7)], MvVals::I);
+        assert_eq!((col.rows.clone(), col.offs.clone()), (vec![0, 2], vec![0, 2, 3]));
+        assert_eq!(
+            (col.range(0), col.range(1), col.range(2), col.range(9)),
+            (0..2, 0..0, 2..3, 0..0)
+        );
+        let mut multi = MultiCols::new();
+        multi.insert(4, Arc::new(col.clone()));
+        let raw = encode_meta(&meta(), &multi).unwrap();
+        let (_, back) = decode_meta(&raw, "seg").unwrap();
+        assert_eq!(*back[&4], col);
+        // a truncated tail is an error, never a silently single-valued segment
+        assert!(decode_meta(&raw[..raw.len() - 3], "seg").is_err());
+        let broken = MultiCol {
+            rows: vec![0, 2],
+            offs: vec![0, 2],
+            vals: MvVals::I(vec![5, 9, 7]),
+        };
+        let mut bad = MultiCols::new();
+        bad.insert(4, Arc::new(broken));
+        assert!(decode_meta(&encode_meta(&meta(), &bad).unwrap(), "seg").is_err());
+    }
+
+    #[test]
+    fn predicates_over_further_values() {
+        use cdb_engine::schema::Value;
+        let ints = MultiCol::build(&[(1u32, 5i64), (1, 9), (4, 7)], MvVals::I);
+        let rows = |p: Pred| ints.matching(&p, &[]).iter().collect::<Vec<u32>>();
+        assert_eq!(rows(Pred::Eq(0, Value::I64(9))), vec![1]);
+        assert_eq!(rows(Pred::In(0, vec![Value::I64(7), Value::I64(5)])), vec![1, 4]);
+        assert_eq!(
+            rows(Pred::range(0, Some((Value::I64(6), true)), Some((Value::I64(7), true)))),
+            vec![4]
+        );
+        assert_eq!(rows(Pred::range(0, Some((Value::I64(7), false)), None)), vec![1]);
+        assert_eq!(rows(Pred::range(0, None, Some((Value::F64(5.5), false)))), vec![1]);
+        let dict: Vec<Arc<str>> = ["apple", "bar", "baz", "cat"].iter().map(|s| Arc::from(*s)).collect();
+        let words = MultiCol::build(&[(0u32, 1u32), (0, 3), (2, 2)], MvVals::K);
+        let rows = |p: Pred| words.matching(&p, &dict).iter().collect::<Vec<u32>>();
+        let s = |x: &str| Value::Str(x.as_bytes().to_vec());
+        assert_eq!(rows(Pred::Eq(0, s("cat"))), vec![0]);
+        assert_eq!(rows(Pred::Eq(0, s("dog"))), Vec::<u32>::new());
+        assert_eq!(rows(Pred::In(0, vec![s("baz"), s("zzz")])), vec![2]);
+        assert_eq!(
+            rows(Pred::range(0, Some((s("bar"), false)), Some((s("baz"), true)))),
+            vec![2]
+        );
+        assert_eq!(rows(Pred::range(0, Some((s("b"), true)), None)), vec![0, 2]);
+        assert_eq!(rows(Pred::range(0, None, Some((s("bar"), false)))), Vec::<u32>::new());
+    }
 }

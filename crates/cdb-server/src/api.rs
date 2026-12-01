@@ -2607,4 +2607,237 @@ mod server_tests {
         }
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    /// Arrays of values: every value is searchable, sorting takes the smallest (asc) or largest (desc) value,
+    /// metrics see all values, bucket aggregations count a document once per bucket — as Elasticsearch does.
+    #[test]
+    fn multi_valued_fields_follow_elasticsearch_semantics() {
+        let (s, dir) = server();
+        let map =
+            r#"{"mappings":{"properties":{"tags":{"type":"keyword"},"n":{"type":"long"},"f":{"type":"double"}}}}"#;
+        assert_eq!(call(&s, "PUT", "/mv", map).0, 200);
+        // two refreshes: two segments, each with multi-valued rows
+        let first = concat!(
+            r#"{"index":{"_index":"mv","_id":"1"}}"#,
+            "\n",
+            r#"{"tags":["b","a","b"],"n":[3,1,3],"f":[2.5,1.5]}"#,
+            "\n",
+            r#"{"index":{"_index":"mv","_id":"2"}}"#,
+            "\n",
+            r#"{"tags":["c"],"n":2,"f":0.5}"#,
+            "\n",
+        );
+        let second = concat!(
+            r#"{"index":{"_index":"mv","_id":"3"}}"#,
+            "\n",
+            r#"{"tags":["a","c","d"],"n":[10,5]}"#,
+            "\n",
+            r#"{"index":{"_index":"mv","_id":"4"}}"#,
+            "\n",
+            r#"{"tags":[],"n":[null]}"#,
+            "\n",
+        );
+        for b in [first, second] {
+            let (st, v) = call(&s, "POST", "/_bulk?refresh=true", b);
+            assert_eq!((st, &v["errors"]), (200, &json!(false)), "{v}");
+        }
+        let ids = |body: J| -> Vec<String> {
+            let (st, v) = call(&s, "POST", "/mv/_search", &body.to_string());
+            assert_eq!(st, 200, "{v}");
+            v["hits"]["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|h| h["_id"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let set = |body: J| {
+            let mut v = ids(body);
+            v.sort();
+            v.join(",")
+        };
+        let check = |stage: &str| {
+            // queries: a document matches when any of its values does
+            assert_eq!(set(json!({"query": {"term": {"tags": "a"}}})), "1,3", "{stage}");
+            assert_eq!(set(json!({"query": {"term": {"tags": "b"}}})), "1", "{stage}");
+            assert_eq!(set(json!({"query": {"terms": {"tags": ["d", "b"]}}})), "1,3", "{stage}");
+            assert_eq!(set(json!({"query": {"prefix": {"tags": "c"}}})), "2,3", "{stage}");
+            assert_eq!(set(json!({"query": {"range": {"tags": {"gte": "d"}}}})), "3", "{stage}");
+            assert_eq!(set(json!({"query": {"term": {"n": 3}}})), "1", "{stage}");
+            assert_eq!(set(json!({"query": {"terms": {"n": [5, 2]}}})), "2,3", "{stage}");
+            assert_eq!(set(json!({"query": {"range": {"n": {"gte": 9}}}})), "3", "{stage}");
+            assert_eq!(
+                set(json!({"query": {"range": {"n": {"gte": 3, "lte": 4}}}})),
+                "1",
+                "{stage}"
+            );
+            assert_eq!(set(json!({"query": {"range": {"f": {"gt": 2.0}}}})), "1", "{stage}");
+            assert_eq!(set(json!({"query": {"exists": {"field": "tags"}}})), "1,2,3", "{stage}");
+            assert_eq!(
+                set(json!({"query": {"bool": {"must_not": {"term": {"tags": "a"}}}}})),
+                "2,4",
+                "{stage}"
+            );
+            // a selective filter first, then a range over a double field (the path that reads the column directly)
+            let q = json!({"query": {"bool": {"filter": [{"term": {"tags": "b"}}, {"range": {"f": {"gte": 2.0}}}]}}});
+            assert_eq!(set(q), "1", "{stage}");
+            // sort: ascending by the smallest value, descending by the largest; missing last
+            assert_eq!(ids(json!({"sort": [{"n": "asc"}]})).join(","), "1,2,3,4", "{stage}");
+            assert_eq!(ids(json!({"sort": [{"n": "desc"}]})).join(","), "3,1,2,4", "{stage}");
+            assert_eq!(
+                ids(json!({"sort": [{"tags": "asc"}, {"n": "asc"}]})).join(","),
+                "1,3,2,4",
+                "{stage}"
+            );
+            assert_eq!(
+                ids(json!({"sort": [{"tags": "desc"}, {"n": "asc"}]})).join(","),
+                "3,2,1,4",
+                "{stage}"
+            );
+            assert_eq!(ids(json!({"sort": [{"f": "desc"}]})).join(","), "1,2,3,4", "{stage}");
+            // search_after continues inside the order by the largest value
+            let after = json!({"size": 2, "sort": [{"n": "desc"}], "search_after": [3]});
+            assert_eq!(ids(after).join(","), "2,4", "{stage}");
+            // aggregations
+            let aggs = json!({"size": 0, "aggs": {
+                "tags": {"terms": {"field": "tags", "order": {"_key": "asc"}}},
+                "by_n": {"terms": {"field": "n", "order": {"_key": "asc"}}},
+                "sum": {"sum": {"field": "n"}}, "cnt": {"value_count": {"field": "n"}},
+                "min": {"min": {"field": "n"}}, "max": {"max": {"field": "n"}}, "avg": {"avg": {"field": "n"}},
+                "tag_cnt": {"value_count": {"field": "tags"}},
+                "card_n": {"cardinality": {"field": "n"}}, "card_tags": {"cardinality": {"field": "tags"}},
+                "hist": {"histogram": {"field": "n", "interval": 5}},
+                "ranges": {"range": {"field": "n", "ranges": [{"to": 3}, {"from": 3}]}},
+                "none": {"missing": {"field": "tags"}},
+                "per_tag": {"terms": {"field": "tags", "order": {"_key": "asc"}}, "aggs": {"s": {"sum": {"field": "n"}}}}
+            }});
+            let (st, v) = call(&s, "POST", "/mv/_search", &aggs.to_string());
+            assert_eq!(st, 200, "{stage}: {v}");
+            let a = &v["aggregations"];
+            let buckets = |name: &str| -> Vec<(String, u64)> {
+                a[name]["buckets"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|b| {
+                        (
+                            b["key"].to_string().trim_matches('"').to_string(),
+                            b["doc_count"].as_u64().unwrap(),
+                        )
+                    })
+                    .collect()
+            };
+            let pairs = |v: &[(&str, u64)]| v.iter().map(|(k, c)| (k.to_string(), *c)).collect::<Vec<_>>();
+            assert_eq!(
+                buckets("tags"),
+                pairs(&[("a", 2), ("b", 1), ("c", 2), ("d", 1)]),
+                "{stage}"
+            );
+            // a number repeated inside one document counts the document once
+            assert_eq!(
+                buckets("by_n"),
+                pairs(&[("1", 1), ("2", 1), ("3", 1), ("5", 1), ("10", 1)]),
+                "{stage}"
+            );
+            assert_eq!(a["sum"]["value"], json!(24.0), "{stage}");
+            assert_eq!(a["cnt"]["value"], json!(6), "{stage}");
+            assert_eq!(
+                (&a["min"]["value"], &a["max"]["value"]),
+                (&json!(1.0), &json!(10.0)),
+                "{stage}"
+            );
+            assert_eq!(a["avg"]["value"], json!(4.0), "{stage}");
+            assert_eq!(a["tag_cnt"]["value"], json!(6), "{stage}");
+            assert_eq!(
+                (&a["card_n"]["value"], &a["card_tags"]["value"]),
+                (&json!(5), &json!(4)),
+                "{stage}"
+            );
+            assert_eq!(
+                buckets("hist"),
+                pairs(&[("0.0", 2), ("5.0", 1), ("10.0", 1)]),
+                "{stage}"
+            );
+            assert_eq!(buckets("ranges"), pairs(&[("*-3.0", 2), ("3.0-*", 2)]), "{stage}");
+            assert_eq!(a["none"]["doc_count"], json!(1), "{stage}");
+            // a sub-aggregation sees the whole document under each of its buckets
+            let per: Vec<f64> = a["per_tag"]["buckets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|b| b["s"]["value"].as_f64().unwrap())
+                .collect();
+            assert_eq!(per, vec![22.0, 7.0, 17.0, 15.0], "{stage}");
+        };
+        check("two segments");
+        assert_eq!(call(&s, "POST", "/mv/_forcemerge?max_num_segments=1", "").0, 200);
+        check("after merge");
+        // replacing and deleting documents with arrays
+        assert_eq!(
+            call(&s, "PUT", "/mv/_doc/1?refresh=true", r#"{"tags":"z","n":7}"#).0,
+            200
+        );
+        assert_eq!(set(json!({"query": {"term": {"tags": "a"}}})), "3");
+        assert_eq!(set(json!({"query": {"term": {"n": 3}}})), "");
+        assert_eq!(call(&s, "DELETE", "/mv/_doc/3?refresh=true", "").0, 200);
+        assert_eq!(set(json!({"query": {"terms": {"tags": ["a", "c", "d"]}}})), "2");
+        assert_eq!(call(&s, "POST", "/mv/_forcemerge?max_num_segments=1", "").0, 200);
+        assert_eq!(set(json!({"query": {"match_all": {}}})), "1,2,4");
+        // arrays of objects are flattened: each leaf field holds the values of all the objects;
+        // arrays of strings in a text field are all searchable
+        let doc = r#"{"items":[{"sku":"x1","qty":2},{"sku":"y2","qty":5},{"sku":"x1","qty":2}],"notes":["red apple","green pear"]}"#;
+        assert_eq!(call(&s, "PUT", "/ord/_doc/1?refresh=true", doc).0, 201);
+        assert_eq!(
+            call(
+                &s,
+                "PUT",
+                "/ord/_doc/2?refresh=true",
+                r#"{"items":{"sku":"z3","qty":1},"notes":"plum"}"#
+            )
+            .0,
+            201
+        );
+        let hits = |body: J| call(&s, "POST", "/ord/_search", &body.to_string()).1["hits"]["total"]["value"].clone();
+        assert_eq!(hits(json!({"query": {"term": {"items.sku.keyword": "y2"}}})), json!(1));
+        assert_eq!(hits(json!({"query": {"term": {"items.qty": 5}}})), json!(1));
+        assert_eq!(
+            hits(json!({"query": {"range": {"items.qty": {"gte": 1, "lte": 2}}}})),
+            json!(2)
+        );
+        assert_eq!(hits(json!({"query": {"match": {"notes": "pear"}}})), json!(1));
+        assert_eq!(hits(json!({"query": {"match": {"notes": "apple"}}})), json!(1));
+        let (_, v) = call(
+            &s,
+            "POST",
+            "/ord/_search",
+            r#"{"size":0,"aggs":{"q":{"sum":{"field":"items.qty"}},"k":{"cardinality":{"field":"items.sku.keyword"}}}}"#,
+        );
+        // numbers keep repeats (2 + 5 + 2 + 1), keywords are a set
+        assert_eq!(
+            (&v["aggregations"]["q"]["value"], &v["aggregations"]["k"]["value"]),
+            (&json!(10.0), &json!(3))
+        );
+        assert_eq!(
+            call(&s, "GET", "/ord/_doc/1", "").1["_source"]["items"][1]["sku"],
+            json!("y2")
+        );
+        // points still take one value per document
+        call(
+            &s,
+            "PUT",
+            "/geo",
+            r#"{"mappings":{"properties":{"p":{"type":"geo_point"}}}}"#,
+        );
+        assert_eq!(
+            call(
+                &s,
+                "PUT",
+                "/geo/_doc/1",
+                r#"{"p":[{"lat":1,"lon":2},{"lat":3,"lon":4}]}"#
+            )
+            .0,
+            400
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

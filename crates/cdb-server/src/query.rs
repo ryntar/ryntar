@@ -916,9 +916,30 @@ impl<'a> ShardCtx<'a> {
                     }
                 } else if let FType::Keyword { .. } = f.ty {
                     let dv = st.seg.dv(f.col)?;
-                    for r in 0..rows {
-                        if st.live(r) && dv.str(r as usize).is_some_and(|s| s.starts_with(value.as_str())) {
-                            docs.insert(r);
+                    if let crate::index::Dv::K { codes, valid, dict } = &*dv {
+                        // the dictionary is sorted, so the values with the prefix are one range of codes:
+                        // the scan compares integers, not strings
+                        let from = dict.partition_point(|d| d.as_bytes() < value.as_bytes()) as u32;
+                        let to = from + dict[from as usize..].partition_point(|d| d.starts_with(value.as_str())) as u32;
+                        if from < to {
+                            for (r, c) in codes.iter().enumerate() {
+                                if *c >= from && *c < to && valid.as_ref().is_none_or(|v| v.get(r)) && st.live(r as u32)
+                                {
+                                    docs.insert(r as u32);
+                                }
+                            }
+                            if let Some(crate::index::MultiCol {
+                                vals: crate::index::MvVals::K(mv),
+                                ..
+                            }) = st.seg.multi.get(&f.col).map(|m| &**m)
+                            {
+                                let m = &st.seg.multi[&f.col];
+                                for (r, range) in m.iter() {
+                                    if st.live(r) && mv[range].iter().any(|c| *c >= from && *c < to) {
+                                        docs.insert(r);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1149,7 +1170,24 @@ impl<'a> ShardCtx<'a> {
             return Ok(RoaringBitmap::new());
         };
         match mk(f)? {
-            Some(p) => st.view().filter(&p).map_err(EsError::from),
+            Some(p) => {
+                let mut docs = st.view().filter(&p).map_err(EsError::from)?;
+                // a multi-valued field matches when any of its values does: the column holds one value per
+                // row, the rest are checked here (only for segments that have such rows)
+                if let Some(m) = st.seg.multi.get(&f.col) {
+                    let dv = st.seg.dv(f.col)?;
+                    let dict: &[Arc<str>] = match &*dv {
+                        crate::index::Dv::K { dict, .. } => dict,
+                        _ => &[],
+                    };
+                    let mut extra = m.matching(&p, dict);
+                    if let Some(d) = &st.deletes {
+                        extra -= &**d;
+                    }
+                    docs |= extra;
+                }
+                Ok(docs)
+            }
             None => Ok(RoaringBitmap::new()),
         }
     }
@@ -1246,7 +1284,8 @@ impl<'a> ShardCtx<'a> {
             ) = (docs.as_ref(), q)
             {
                 if d.len() * 4 < rows as u64 {
-                    if let Some(f) = self.field(field) {
+                    // (a multi-valued column takes the general path: any of the row's values may match)
+                    if let Some(f) = self.field(field).filter(|f| !st.seg.multi.contains_key(&f.col)) {
                         let b = |v: &Option<J>| v.as_ref().and_then(num_value);
                         let (gt, gte, lt, lte) = (b(gt), b(gte), b(lt), b(lte));
                         let dv = st.seg.dv(f.col)?;
@@ -1353,7 +1392,17 @@ impl<'a> ShardCtx<'a> {
         for st in &self.snap.segs {
             let dv = st.seg.dv(f.col)?;
             let Dv::K { codes, valid, dict } = &*dv else { continue };
-            let code = dict.iter().position(|s| &**s == v).map(|c| c as u32);
+            // the dictionary is sorted: a binary search, not a scan
+            let code = dict
+                .binary_search_by(|s| s.as_bytes().cmp(v.as_bytes()))
+                .ok()
+                .map(|c| c as u32);
+            // documents holding the term among their further values count too
+            if let (Some(code), Some(m)) = (code, st.seg.multi.get(&f.col)) {
+                if let crate::index::MvVals::K(mv) = &m.vals {
+                    df += m.iter().filter(|(_, r)| mv[r.clone()].contains(&code)).count() as u64;
+                }
+            }
             match valid {
                 None => {
                     dc += codes.len() as u64;

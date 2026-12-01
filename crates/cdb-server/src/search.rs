@@ -414,6 +414,12 @@ enum KeySrc {
     F(Arc<Dv>, SK),
     I(Arc<Dv>, SK),
     S(Arc<Dv>, Option<Arc<str>>),
+    /// Descending sort over a multi-valued column: the key is the largest value of the row (sort mode `max`,
+    /// the Elasticsearch default for `desc`; ascending uses the smallest value, which is the column itself).
+    /// Separate variants keep the single-valued sources free of any check.
+    FMax(Arc<Dv>, Arc<crate::index::MultiCol>, SK),
+    IMax(Arc<Dv>, Arc<crate::index::MultiCol>, SK),
+    SMax(Arc<Dv>, Arc<crate::index::MultiCol>, Option<Arc<str>>),
     Missing(SK),
 }
 
@@ -433,14 +439,20 @@ fn key_sources(specs: &[SortSpec], ctx: &ShardCtx<'_>, st: &SegState) -> EsResul
                 }
                 Some(f) => {
                     let dv = st.seg.dv(f.col)?;
-                    match &f.ty {
-                        FType::Keyword { .. } => {
+                    let mv = if s.desc { st.seg.multi.get(&f.col).cloned() } else { None };
+                    match (&f.ty, mv) {
+                        (FType::Keyword { .. }, mv) => {
                             let m = s.missing_value.as_ref().map(|v| Arc::from(v.as_str().map(String::from).unwrap_or_else(|| v.to_string())));
                             // the segment dictionary already stores Arc<str>: the key is a pointer clone, no per-request copies
-                            KeySrc::S(dv, m)
+                            match mv {
+                                Some(mv) => KeySrc::SMax(dv, mv, m),
+                                None => KeySrc::S(dv, m),
+                            }
                         }
-                        t if t.is_float() => KeySrc::F(dv, missing_num(s, false)?),
-                        _ => KeySrc::I(dv, missing_num(s, true)?),
+                        (t, Some(mv)) if t.is_float() => KeySrc::FMax(dv, mv, missing_num(s, false)?),
+                        (t, None) if t.is_float() => KeySrc::F(dv, missing_num(s, false)?),
+                        (_, Some(mv)) => KeySrc::IMax(dv, mv, missing_num(s, true)?),
+                        (_, None) => KeySrc::I(dv, missing_num(s, true)?),
                     }
                 }
             },
@@ -457,6 +469,20 @@ fn make_key(k: &KeySrc, row: u32, score: f32, doc: i64, shard_doc: i64) -> SK {
         KeySrc::F(dv, m) => dv.f64(row as usize).map(SK::F).unwrap_or_else(|| m.clone()),
         KeySrc::I(dv, m) => dv.i64(row as usize).map(SK::I).unwrap_or_else(|| m.clone()),
         KeySrc::S(dv, m) => SK::S(dv.str_arc(row as usize).or_else(|| m.clone())),
+        // further values are ascending: the last one is the largest
+        KeySrc::FMax(dv, mv, m) => match (&mv.vals, mv.range(row).last()) {
+            (crate::index::MvVals::F(v), Some(i)) => SK::F(v[i]),
+            (crate::index::MvVals::I(v), Some(i)) => SK::F(v[i] as f64),
+            _ => dv.f64(row as usize).map(SK::F).unwrap_or_else(|| m.clone()),
+        },
+        KeySrc::IMax(dv, mv, m) => match (&mv.vals, mv.range(row).last()) {
+            (crate::index::MvVals::I(v), Some(i)) => SK::I(v[i]),
+            _ => dv.i64(row as usize).map(SK::I).unwrap_or_else(|| m.clone()),
+        },
+        KeySrc::SMax(dv, mv, m) => match (&mv.vals, &**dv, mv.range(row).last()) {
+            (crate::index::MvVals::K(c), Dv::K { dict, .. }, Some(i)) => SK::S(dict.get(c[i] as usize).cloned()),
+            _ => SK::S(dv.str_arc(row as usize).or_else(|| m.clone())),
+        },
         KeySrc::Missing(m) => m.clone(),
     }
 }
@@ -529,9 +555,9 @@ fn after_for_segment(specs: &[SortSpec], after: &[SK], srcs: &[KeySrc]) -> EsRes
             let (like, missing) = match src {
                 KeySrc::Score => (SK::Score(0.0), None),
                 KeySrc::Doc | KeySrc::ShardDoc => (SK::I(0), None),
-                KeySrc::F(_, m) => (SK::F(0.0), Some(m.clone())),
-                KeySrc::I(_, m) => (SK::I(0), Some(m.clone())),
-                KeySrc::S(_, m) => (SK::S(None), Some(SK::S(m.clone()))),
+                KeySrc::F(_, m) | KeySrc::FMax(_, _, m) => (SK::F(0.0), Some(m.clone())),
+                KeySrc::I(_, m) | KeySrc::IMax(_, _, m) => (SK::I(0), Some(m.clone())),
+                KeySrc::S(_, m) | KeySrc::SMax(_, _, m) => (SK::S(None), Some(SK::S(m.clone()))),
                 KeySrc::Missing(m) => (m.clone(), Some(m.clone())),
             };
             Ok(match (a, &like) {
@@ -704,6 +730,12 @@ pub fn run_shard(
             let srcs = key_sources(specs, &ctx, st)?;
             let after_seg = after.map(|a| after_for_segment(specs, a, &srcs)).transpose()?;
             let mut taken = 0usize;
+            // segment order follows the column (the smallest value); a descending sort over a multi-valued
+            // column orders by the largest one, so the shortcut does not hold for such a segment
+            let presorted = presorted
+                && !srcs
+                    .first()
+                    .is_some_and(|s| matches!(s, KeySrc::FMax(..) | KeySrc::IMax(..) | KeySrc::SMax(..)));
             if after.is_none() && req.cursor.is_none() && !presorted {
                 // top-k selection by rows: compare directly by columns (key by key, without a key vector
                 // per row); keys are created only for the k selected segment rows

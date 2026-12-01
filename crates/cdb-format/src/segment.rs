@@ -29,6 +29,8 @@ const FOOTER_LEN: usize = 48;
 const DIR_ENTRY: usize = 24;
 const BLOCK_ENTRY: usize = 53;
 const DICT_CHUNK: usize = 1024;
+/// Smallest entry of the dictionary chunk index: offset (8), length (4), crc (4), first-key length (4).
+const DICT_INDEX_ENTRY: u64 = 20;
 const KW_HEADER: usize = 52;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -231,6 +233,20 @@ impl SegmentWriter {
         validity: Option<&Bitmap>,
         kopts: KeywordOpts,
     ) -> Result<()> {
+        self.write_keyword_with_dict(id, values, validity, &[], kopts)
+    }
+
+    /// Like [`Self::write_keyword`], with `extra` values added to the column dictionary (and its bloom filter)
+    /// although no row stores them. A caller that keeps further values of a row outside the column (multi-valued
+    /// fields) can then address all of them by dictionary code, in one code space with the stored values.
+    pub fn write_keyword_with_dict(
+        &mut self,
+        id: u32,
+        values: &StrVec,
+        validity: Option<&Bitmap>,
+        extra: &[&[u8]],
+        kopts: KeywordOpts,
+    ) -> Result<()> {
         let n = values.len();
         self.check_rows(id, n)?;
         if Self::all_null(validity, n) {
@@ -240,6 +256,9 @@ impl SegmentWriter {
         let mut uniq: HashMap<&[u8], u32> = HashMap::new();
         for i in (0..n).filter(|i| is_valid(*i)) {
             uniq.entry(values.get(i)).or_insert(0);
+        }
+        for v in extra {
+            uniq.entry(v).or_insert(0);
         }
         let mut sorted: Vec<&[u8]> = uniq.keys().copied().collect();
         sorted.sort_unstable();
@@ -746,12 +765,16 @@ impl SegmentReader {
         } else {
             None
         };
+        // The dictionary may hold values no row stores (`write_keyword_with_dict`), so it is not bounded by the
+        // row count. What bounds it is its own chunk index: one entry of at least DICT_INDEX_ENTRY bytes per
+        // DICT_CHUNK values — a count that does not fit the index is corruption, caught before anything is
+        // allocated by it.
         if kw
             .as_ref()
-            .is_some_and(|k: &KwMeta| k.dict_count as u64 > self.num_rows)
+            .is_some_and(|k: &KwMeta| k.dict_count as u64 > (k.idx.1 as u64 / DICT_INDEX_ENTRY + 1) * DICT_CHUNK as u64)
         {
             return Err(Error::corrupt(format!(
-                "{}: column {id} dictionary is larger than the row count",
+                "{}: column {id} dictionary is larger than its index allows",
                 self.path
             )));
         }
