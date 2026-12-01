@@ -154,6 +154,8 @@ pub fn required_role(method: &str, parts: &[&str]) -> Role {
         "_validate",
         "_explain",
         "_termvectors",
+        "_terms_enum",
+        "_search_shards",
     ];
     const WRITE: &[&str] = &[
         "_bulk",

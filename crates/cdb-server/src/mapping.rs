@@ -547,6 +547,8 @@ pub fn flatten_settings(prefix: &str, v: &J, out: &mut BTreeMap<String, J>) {
                 flatten_settings(&p, x, out);
             }
         }
+        // no settings at all (an absent or null body)
+        _ if prefix.is_empty() => {}
         _ => {
             let key = if prefix.starts_with("index.") {
                 prefix.to_string()
@@ -556,6 +558,28 @@ pub fn flatten_settings(prefix: &str, v: &J, out: &mut BTreeMap<String, J>) {
             out.insert(key, v.clone());
         }
     }
+}
+
+/// Flat dotted settings (`{"a.b": 1}`) as the nested object Elasticsearch prints (`{"a": {"b": 1}}`).
+pub fn nest_settings<'a>(flat: impl IntoIterator<Item = (&'a String, &'a J)>) -> J {
+    let mut root = Map::new();
+    for (k, v) in flat {
+        let mut cur = &mut root;
+        let mut parts = k.split('.').peekable();
+        while let Some(p) = parts.next() {
+            if parts.peek().is_none() {
+                cur.insert(p.to_string(), v.clone());
+                break;
+            }
+            let next = cur.entry(p.to_string()).or_insert_with(|| json!({}));
+            if !next.is_object() {
+                *next = json!({});
+            }
+            let J::Object(m) = next else { break };
+            cur = m;
+        }
+    }
+    J::Object(root)
 }
 
 fn as_list(v: Option<&J>) -> Vec<String> {
@@ -642,11 +666,11 @@ impl Settings {
     }
 
     pub fn to_json(&self, name: &str) -> J {
-        let mut idx = Map::new();
+        let mut idx: BTreeMap<String, J> = BTreeMap::new();
         if let J::Object(raw) = &self.raw {
             for (k, v) in raw {
                 let key = k.strip_prefix("index.").unwrap_or(k);
-                if key == "analysis" || key.starts_with("analysis.") {
+                if key.is_empty() || key == "analysis" || key.starts_with("analysis.") {
                     continue;
                 }
                 idx.insert(
@@ -669,6 +693,6 @@ impl Settings {
         if !self.analysis.is_null() {
             idx.insert("analysis".into(), self.analysis.clone());
         }
-        json!({ "index": J::Object(idx) })
+        json!({ "index": nest_settings(&idx) })
     }
 }

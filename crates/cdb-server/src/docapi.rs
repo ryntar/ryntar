@@ -1,0 +1,648 @@
+//! Document and query utility APIs built on the core ones: `_mget`, `_explain`, `_validate/query`,
+//! `_field_caps`, `_terms_enum`, `_termvectors`. Everything that reads data goes through the server's own
+//! routing (`Server::call`), so in a cluster a request reaches the nodes that hold the shards.
+use crate::api::{body_json, ok, Server};
+use crate::error::{EsError, EsResult};
+use crate::http::{Request, Response};
+use crate::mapping::FType;
+use serde_json::{json, Map, Value as J};
+
+fn bad_method(req: &Request) -> EsError {
+    EsError::new(
+        405,
+        "illegal_argument_exception",
+        format!(
+            "Incorrect HTTP method for uri [{}] and method [{}], allowed: [GET, POST]",
+            req.path, req.method
+        ),
+    )
+}
+
+/// `_source` selection of one `_mget` entry as URL parameters of a document GET.
+fn source_params(spec: Option<&J>, req: &Request) -> EsResult<Vec<(String, String)>> {
+    let list = |v: &J| -> String {
+        match v {
+            J::String(s) => s.clone(),
+            J::Array(a) => a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(","),
+            _ => String::new(),
+        }
+    };
+    let mut out = Vec::new();
+    match spec {
+        None => {
+            for k in ["_source", "_source_includes", "_source_excludes"] {
+                if let Some(v) = req.param(k) {
+                    out.push((k.to_string(), v.to_string()));
+                }
+            }
+        }
+        Some(J::Bool(b)) => out.push(("_source".into(), b.to_string())),
+        Some(v @ (J::String(_) | J::Array(_))) => out.push(("_source_includes".into(), list(v))),
+        Some(J::Object(o)) => {
+            for (key, param) in [
+                ("includes", "_source_includes"),
+                ("include", "_source_includes"),
+                ("excludes", "_source_excludes"),
+                ("exclude", "_source_excludes"),
+            ] {
+                if let Some(v) = o.get(key) {
+                    out.push((param.to_string(), list(v)));
+                }
+            }
+        }
+        Some(_) => return Err(EsError::parsing("[_source] malformed")),
+    }
+    for k in ["realtime", "routing", "preference"] {
+        if let Some(v) = req.param(k) {
+            out.push((k.to_string(), v.to_string()));
+        }
+    }
+    Ok(out)
+}
+
+/// `GET|POST /_mget`, `/{index}/_mget`.
+pub fn mget(srv: &Server, req: &Request, default_index: Option<&str>) -> EsResult<Response> {
+    if !matches!(req.method.as_str(), "GET" | "POST") {
+        return Err(bad_method(req));
+    }
+    let body = body_json(req)?;
+    let mut entries: Vec<(Option<String>, String, Option<J>)> = Vec::new();
+    match (body.get("docs"), body.get("ids")) {
+        (Some(J::Array(docs)), _) => {
+            for d in docs {
+                let id = match d.get("_id") {
+                    Some(J::String(s)) => s.clone(),
+                    Some(J::Number(n)) => n.to_string(),
+                    _ => {
+                        return Err(EsError::new(
+                            400,
+                            "action_request_validation_exception",
+                            "Validation Failed: 1: id is missing;",
+                        ))
+                    }
+                };
+                let index = d
+                    .get("_index")
+                    .and_then(|x| x.as_str())
+                    .map(String::from)
+                    .or_else(|| default_index.map(String::from));
+                entries.push((index, id, d.get("_source").cloned()));
+            }
+        }
+        (None, Some(J::Array(ids))) => {
+            for id in ids {
+                let id = match id {
+                    J::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                entries.push((default_index.map(String::from), id, None));
+            }
+        }
+        _ => {
+            return Err(EsError::new(
+                400,
+                "action_request_validation_exception",
+                "Validation Failed: 1: no documents to get;",
+            ))
+        }
+    }
+    if entries.is_empty() {
+        return Err(EsError::new(
+            400,
+            "action_request_validation_exception",
+            "Validation Failed: 1: no documents to get;",
+        ));
+    }
+    let mut docs = Vec::with_capacity(entries.len());
+    for (index, id, source) in entries {
+        let Some(index) = index else {
+            return Err(EsError::new(
+                400,
+                "action_request_validation_exception",
+                "Validation Failed: 1: index is missing;",
+            ));
+        };
+        let path = format!("/{}/_doc/{}", index, crate::util::url_encode(&id));
+        let (status, v) = srv.call("GET", &path, source_params(source.as_ref(), req)?, &J::Null);
+        docs.push(match (status, v) {
+            (200 | 404, v) if v.get("found").is_some() => v,
+            (_, v) => json!({"_index": index, "_id": id, "error": v.get("error").cloned().unwrap_or(v)}),
+        });
+    }
+    ok(json!({ "docs": docs }))
+}
+
+/// `GET|POST /{index}/_explain/{id}`: how (and whether) one document matches a query.
+pub fn explain(srv: &Server, req: &Request, index: &str, id: &str) -> EsResult<Response> {
+    if !matches!(req.method.as_str(), "GET" | "POST") {
+        return Err(bad_method(req));
+    }
+    let body = srv.search_body(req)?;
+    let query = body.get("query").cloned().ok_or_else(|| {
+        EsError::new(
+            400,
+            "action_request_validation_exception",
+            "Validation Failed: 1: query is missing;",
+        )
+    })?;
+    let (status, doc) = srv.call(
+        "GET",
+        &format!("/{index}/_doc/{}", crate::util::url_encode(id)),
+        vec![],
+        &J::Null,
+    );
+    if status == 404 && doc.get("found").is_some() {
+        return Ok(Response::json(
+            404,
+            serde_json::to_vec(&json!({"_index": doc["_index"], "_id": id, "matched": false})).unwrap_or_default(),
+        ));
+    }
+    if status >= 400 {
+        return Err(error_of(status, &doc));
+    }
+    // the query runs as given (its scores are the explained ones); the document is singled out afterwards
+    let search = json!({
+        "query": query, "post_filter": {"ids": {"values": [id]}}, "size": 1, "explain": true, "_source": false
+    });
+    let (status, r) = srv.call("POST", &format!("/{index}/_search"), vec![], &search);
+    if status >= 400 {
+        return Err(error_of(status, &r));
+    }
+    let hit = r["hits"]["hits"].get(0);
+    let explanation = match hit {
+        Some(h) => h["_explanation"].clone(),
+        None => json!({"value": 0.0, "description": "no matching term", "details": []}),
+    };
+    ok(json!({"_index": doc["_index"], "_id": id, "matched": hit.is_some(), "explanation": explanation}))
+}
+
+/// An error response of an internal call as an error value.
+pub fn error_of(status: u16, v: &J) -> EsError {
+    let e = &v["error"];
+    let cause = e["root_cause"].get(0).unwrap_or(e);
+    EsError::new(
+        status,
+        cause["type"].as_str().or(e["type"].as_str()).unwrap_or("exception"),
+        cause["reason"]
+            .as_str()
+            .or(e["reason"].as_str())
+            .unwrap_or("request failed")
+            .to_string(),
+    )
+}
+
+/// `GET|POST /_validate/query`, `/{index}/_validate/query`.
+pub fn validate(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<Response> {
+    if !matches!(req.method.as_str(), "GET" | "POST") {
+        return Err(bad_method(req));
+    }
+    let explain = req.flag("explain");
+    let names: Vec<String> = srv
+        .cat()
+        .resolve(index.unwrap_or("_all"), true)?
+        .iter()
+        .map(|i| i.name.clone())
+        .collect();
+    let failed = |reason: String| -> EsResult<Response> {
+        let mut out = json!({"_shards": {"total": 1, "successful": 1, "failed": 0}, "valid": false});
+        if explain {
+            // without an index the error is reported once, as Elasticsearch does
+            let target: Vec<&str> = if names.is_empty() {
+                vec!["_all"]
+            } else {
+                names.iter().map(String::as_str).collect()
+            };
+            out["explanations"] = J::Array(
+                target
+                    .iter()
+                    .map(|n| json!({"index": n, "valid": false, "error": reason}))
+                    .collect(),
+            );
+        } else {
+            out["error"] = J::String(reason);
+        }
+        ok(out)
+    };
+    let body = match srv.search_body(req) {
+        Ok(b) => b,
+        Err(e) => return failed(format!("{}: {}", e.typ, e.reason)),
+    };
+    let query = body.get("query").cloned().unwrap_or(json!({"match_all": {}}));
+    let parsed = match crate::query::parse(&query) {
+        Ok(q) => q,
+        Err(e) => return failed(format!("{}: {}", e.typ, e.reason)),
+    };
+    // values are checked against the mappings by running the query for no hits
+    let path = match index {
+        Some(i) => format!("/{i}/_search"),
+        None => "/_search".to_string(),
+    };
+    let (status, r) = srv.call(
+        "POST",
+        &path,
+        vec![],
+        &json!({"query": query, "size": 0, "track_total_hits": false}),
+    );
+    if status == 400 {
+        let e = error_of(status, &r);
+        return failed(format!("{}: {}", e.typ, e.reason));
+    }
+    if status >= 400 {
+        return Err(error_of(status, &r));
+    }
+    let mut out = json!({"_shards": {"total": 1, "successful": 1, "failed": 0}, "valid": true});
+    if explain {
+        let text = crate::hitfields::describe(&parsed);
+        out["explanations"] = J::Array(
+            names
+                .iter()
+                .map(|n| json!({"index": n, "valid": true, "explanation": text}))
+                .collect(),
+        );
+    }
+    ok(out)
+}
+
+/// The family a type reports as in field capabilities, and whether it can be searched and aggregated.
+fn caps_of(ty: &FType) -> (&'static str, bool, bool) {
+    match ty {
+        FType::Text { .. } | FType::SearchAsYouType { .. } => ("text", true, false),
+        other => (other.name(), true, true),
+    }
+}
+
+/// `GET|POST /_field_caps`, `/{index}/_field_caps`.
+pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<Response> {
+    if !matches!(req.method.as_str(), "GET" | "POST") {
+        return Err(bad_method(req));
+    }
+    let body = body_json(req)?;
+    let patterns: Vec<String> = match (req.param("fields"), body.get("fields")) {
+        (Some(f), _) => f.split(',').map(String::from).collect(),
+        (None, Some(J::Array(a))) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
+        (None, Some(J::String(s))) => s.split(',').map(String::from).collect(),
+        _ => {
+            return Err(EsError::new(
+                400,
+                "action_request_validation_exception",
+                "Validation Failed: 1: specify at least one field;",
+            ))
+        }
+    };
+    let wanted = |name: &str| patterns.iter().any(|p| p == name || crate::util::wildcard(p, name));
+    let types: Option<Vec<&str>> = req.param("types").map(|t| t.split(',').collect());
+    let include_unmapped = req.flag("include_unmapped");
+    let allow_none = req.param("allow_no_indices") != Some("false");
+    let mut indices = srv.cat().resolve(index.unwrap_or("_all"), allow_none)?;
+    // index_filter: only indices where the query matches something
+    if let Some(filter) = body.get("index_filter").filter(|f| !f.is_null()) {
+        let mut kept = Vec::new();
+        for i in indices {
+            let search = json!({"query": filter, "size": 0, "terminate_after": 1, "track_total_hits": 1});
+            let (status, r) = srv.call("POST", &format!("/{}/_search", i.name), vec![], &search);
+            if status >= 400 {
+                return Err(error_of(status, &r));
+            }
+            if r["hits"]["total"]["value"].as_u64().unwrap_or(0) > 0 {
+                kept.push(i);
+            }
+        }
+        indices = kept;
+    }
+    let names: Vec<String> = indices.iter().map(|i| i.name.clone()).collect();
+    // field → type → (searchable, aggregatable, indices that map it so)
+    let mut fields: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<&'static str, (bool, bool, Vec<String>)>,
+    > = Default::default();
+    let mut add = |field: &str, ty: &'static str, searchable: bool, aggregatable: bool, index: &str| {
+        let e =
+            fields
+                .entry(field.to_string())
+                .or_default()
+                .entry(ty)
+                .or_insert((searchable, aggregatable, Vec::new()));
+        e.0 &= searchable;
+        e.1 &= aggregatable;
+        e.2.push(index.to_string());
+    };
+    const META: [(&str, bool, bool); 9] = [
+        ("_field_names", true, false),
+        ("_id", true, false),
+        ("_ignored", true, true),
+        ("_index", true, true),
+        ("_routing", true, false),
+        ("_seq_no", true, true),
+        ("_source", false, false),
+        ("_tier", true, true),
+        ("_version", false, true),
+    ];
+    for i in &indices {
+        let m = i.mapping();
+        for f in m.fields.values() {
+            // internal subfields of search_as_you_type are not reported
+            if f.shingle != 0 || !wanted(&f.path) {
+                continue;
+            }
+            let (ty, searchable, aggregatable) = caps_of(&f.ty);
+            add(&f.path, ty, searchable, aggregatable, &i.name);
+        }
+        for o in &m.objects {
+            if wanted(o) {
+                add(o, "object", false, false, &i.name);
+            }
+        }
+        for (name, searchable, aggregatable) in META {
+            if wanted(name) {
+                add(name, name, searchable, aggregatable, &i.name);
+            }
+        }
+    }
+    let mut out = Map::new();
+    for (field, by_type) in fields {
+        let conflict = by_type.len() > 1;
+        let mapped: usize = by_type.values().map(|v| v.2.len()).sum();
+        let mut entry = Map::new();
+        for (ty, (searchable, aggregatable, mut in_indices)) in by_type {
+            if types.as_ref().is_some_and(|t| !t.contains(&ty)) {
+                continue;
+            }
+            let mut c = json!({
+                "type": ty, "metadata_field": field.starts_with('_'),
+                "searchable": searchable, "aggregatable": aggregatable
+            });
+            if conflict {
+                in_indices.sort();
+                c["indices"] = json!(in_indices);
+            }
+            entry.insert(ty.to_string(), c);
+        }
+        if include_unmapped && mapped < names.len() && !entry.is_empty() {
+            entry.insert(
+                "unmapped".into(),
+                json!({"type": "unmapped", "metadata_field": false, "searchable": false, "aggregatable": false}),
+            );
+        }
+        if !entry.is_empty() {
+            out.insert(field, J::Object(entry));
+        }
+    }
+    ok(json!({"indices": names, "fields": out}))
+}
+
+/// `GET|POST /{index}/_terms_enum`: terms of a keyword field that start with a string.
+pub fn terms_enum(srv: &Server, req: &Request, index: &str) -> EsResult<Response> {
+    if !matches!(req.method.as_str(), "GET" | "POST") {
+        return Err(bad_method(req));
+    }
+    let body = body_json(req)?;
+    let field = body.get("field").and_then(|x| x.as_str()).ok_or_else(|| {
+        EsError::new(
+            400,
+            "action_request_validation_exception",
+            "Validation Failed: 1: field cannot be null;",
+        )
+    })?;
+    let prefix = body.get("string").and_then(|x| x.as_str()).unwrap_or("");
+    let size = body.get("size").and_then(|x| x.as_u64()).unwrap_or(10);
+    let case_insensitive = body.get("case_insensitive").and_then(|x| x.as_bool()).unwrap_or(false);
+    let after = body.get("search_after").and_then(|x| x.as_str());
+    // the prefix as a regular expression over whole terms
+    let mut pattern = String::new();
+    for c in prefix.chars() {
+        if case_insensitive && c.is_alphabetic() {
+            pattern.push('[');
+            pattern.extend(c.to_lowercase());
+            pattern.extend(c.to_uppercase());
+            pattern.push(']');
+        } else {
+            if !c.is_alphanumeric() {
+                pattern.push('\\');
+            }
+            pattern.push(c);
+        }
+    }
+    pattern.push_str(".*");
+    let mut query = json!({"match_all": {}});
+    if let Some(a) = after {
+        query = json!({"range": {field: {"gt": a}}});
+    }
+    if let Some(f) = body.get("index_filter").filter(|f| !f.is_null()) {
+        query = json!({"bool": {"filter": [query, f]}});
+    }
+    // one more than asked tells whether the list is complete; with search_after the range admits documents
+    // that also hold earlier terms, so those are skipped here
+    let search = json!({
+        "size": 0, "track_total_hits": false, "query": query,
+        "aggs": {"t": {"terms": {"field": field, "include": pattern, "size": size + 1 + after.map_or(0, |_| 1000), "order": {"_key": "asc"}}}}
+    });
+    let (status, r) = srv.call("POST", &format!("/{index}/_search"), vec![], &search);
+    if status >= 400 {
+        return Err(error_of(status, &r));
+    }
+    let mut terms: Vec<String> = r["aggregations"]["t"]["buckets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|b| match &b["key"] {
+            J::String(s) => Some(s.clone()),
+            J::Null => None,
+            other => Some(
+                b["key_as_string"]
+                    .as_str()
+                    .map_or_else(|| other.to_string(), String::from),
+            ),
+        })
+        .filter(|t| after.is_none_or(|a| t.as_str() > a))
+        .collect();
+    let complete = terms.len() as u64 <= size;
+    terms.truncate(size as usize);
+    ok(json!({"_shards": r["_shards"], "terms": terms, "complete": complete}))
+}
+
+/// `GET|POST /{index}/_termvectors/{id}`: terms of the text fields of one document, with positions and
+/// offsets, as the field's analyzer produces them.
+pub fn termvectors(srv: &Server, req: &Request, index: &str, id: Option<&str>) -> EsResult<Response> {
+    if !matches!(req.method.as_str(), "GET" | "POST") {
+        return Err(bad_method(req));
+    }
+    let t0 = std::time::Instant::now();
+    let body = body_json(req)?;
+    let flag = |name: &str, default: bool| -> bool {
+        match (req.param(name), body.get(name).and_then(|x| x.as_bool())) {
+            (Some(v), _) => v != "false",
+            (None, Some(b)) => b,
+            _ => default,
+        }
+    };
+    let (positions, offsets) = (flag("positions", true), flag("offsets", true));
+    let (term_stats, field_stats) = (flag("term_statistics", false), flag("field_statistics", true));
+    let wanted: Option<Vec<String>> = match (req.param("fields"), body.get("fields")) {
+        (Some(f), _) => Some(f.split(',').map(String::from).collect()),
+        (None, Some(J::Array(a))) => Some(a.iter().filter_map(|x| x.as_str().map(String::from)).collect()),
+        _ => None,
+    };
+    let idx = srv
+        .cat()
+        .resolve(index, false)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| EsError::index_not_found(index))?;
+    // the document: stored, or an artificial one given in the request
+    let (source, version, found_id) = match (id, body.get("doc")) {
+        (_, Some(doc)) => (doc.clone(), None, id.map(String::from)),
+        (Some(id), None) => {
+            let (status, d) = srv.call(
+                "GET",
+                &format!("/{index}/_doc/{}", crate::util::url_encode(id)),
+                vec![],
+                &J::Null,
+            );
+            if status == 404 && d.get("found").is_some() {
+                return ok(
+                    json!({"_index": idx.name, "_id": id, "found": false, "took": t0.elapsed().as_millis() as u64}),
+                );
+            }
+            if status >= 400 {
+                return Err(error_of(status, &d));
+            }
+            (d["_source"].clone(), d["_version"].as_u64(), Some(id.to_string()))
+        }
+        (None, None) => {
+            return Err(EsError::new(
+                400,
+                "action_request_validation_exception",
+                "Validation Failed: 1: id or doc is missing;",
+            ))
+        }
+    };
+    let mapping = idx.mapping().clone();
+    let mut vectors = Map::new();
+    for f in mapping.fields.values() {
+        if !f.ty.is_text() || f.shingle != 0 {
+            continue;
+        }
+        match &wanted {
+            Some(w) if !w.iter().any(|p| *p == f.path || crate::util::wildcard(p, &f.path)) => continue,
+            _ => {}
+        }
+        let analyzer = match &f.ty {
+            FType::Text { analyzer, .. } | FType::SearchAsYouType { analyzer } => idx.analyzers.get(analyzer)?,
+            _ => continue,
+        };
+        let mut values = Vec::new();
+        let path = if f.source_path.is_empty() {
+            &f.path
+        } else {
+            &f.source_path
+        };
+        crate::hitfields::source_values(&source, path, &mut values);
+        // term → (position, start, end) of every occurrence; arrays leave a position gap between values
+        let mut terms: std::collections::BTreeMap<String, Vec<(u32, usize, usize)>> = Default::default();
+        let (mut pos_base, mut off_base) = (0u32, 0usize);
+        for v in values {
+            let text = match v {
+                J::String(s) => s.clone(),
+                J::Number(_) | J::Bool(_) => v.to_string(),
+                _ => continue,
+            };
+            let mut last = 0;
+            for tok in analyzer.analyze(&text) {
+                let utf16 = |byte: usize| text[..byte].chars().map(|c| c.len_utf16()).sum::<usize>();
+                terms.entry(tok.term.clone()).or_default().push((
+                    pos_base + tok.pos,
+                    off_base + utf16(tok.start),
+                    off_base + utf16(tok.end),
+                ));
+                last = last.max(tok.pos + 1);
+            }
+            pos_base += last + 100;
+            off_base += text.chars().map(|c| c.len_utf16()).sum::<usize>() + 1;
+        }
+        if terms.is_empty() {
+            continue;
+        }
+        let mut field_out = Map::new();
+        let stats = if field_stats || term_stats {
+            let snaps: Vec<_> = idx.shards.iter().map(|s| s.snapshot()).collect();
+            let (mut doc_count, mut sum_ttf, mut sum_df) = (0u64, 0u64, 0u64);
+            let mut per_term: std::collections::HashMap<&str, (u64, u64)> = Default::default();
+            for snap in &snaps {
+                for st in &snap.segs {
+                    let tf = st.seg.text_field(f, &idx.analyzers)?;
+                    doc_count += tf.doc_count;
+                    sum_ttf += tf.sum_ttf;
+                    if field_stats {
+                        for t in &tf.terms {
+                            sum_df += tf.term(t).map_or(0, |p| p.docs.len() as u64);
+                        }
+                    }
+                    if term_stats {
+                        for t in terms.keys() {
+                            if let Some(p) = tf.term(t) {
+                                let e = per_term.entry(t.as_str()).or_default();
+                                e.0 += p.docs.len() as u64;
+                                e.1 += p.freqs.iter().map(|x| *x as u64).sum::<u64>();
+                            }
+                        }
+                    }
+                }
+            }
+            if field_stats {
+                field_out.insert(
+                    "field_statistics".into(),
+                    json!({"sum_doc_freq": sum_df, "doc_count": doc_count, "sum_ttf": sum_ttf}),
+                );
+            }
+            per_term
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect::<std::collections::HashMap<_, _>>()
+        } else {
+            Default::default()
+        };
+        let mut terms_out = Map::new();
+        for (term, occ) in &terms {
+            let mut t = Map::new();
+            if let Some((df, ttf)) = stats.get(term) {
+                t.insert("doc_freq".into(), json!(df));
+                t.insert("ttf".into(), json!(ttf));
+            }
+            t.insert("term_freq".into(), json!(occ.len()));
+            if positions || offsets {
+                let tokens: Vec<J> = occ
+                    .iter()
+                    .map(|(p, s, e)| {
+                        let mut o = Map::new();
+                        if positions {
+                            o.insert("position".into(), json!(p));
+                        }
+                        if offsets {
+                            o.insert("start_offset".into(), json!(s));
+                            o.insert("end_offset".into(), json!(e));
+                        }
+                        J::Object(o)
+                    })
+                    .collect();
+                t.insert("tokens".into(), J::Array(tokens));
+            }
+            terms_out.insert(term.clone(), J::Object(t));
+        }
+        field_out.insert("terms".into(), J::Object(terms_out));
+        vectors.insert(f.path.clone(), J::Object(field_out));
+    }
+    let mut out = Map::new();
+    out.insert("_index".into(), J::String(idx.name.clone()));
+    if let Some(id) = found_id {
+        out.insert("_id".into(), J::String(id));
+    }
+    if let Some(v) = version {
+        out.insert("_version".into(), json!(v));
+    } else {
+        out.insert("_version".into(), json!(0));
+    }
+    out.insert("found".into(), J::Bool(true));
+    out.insert("took".into(), json!(t0.elapsed().as_millis() as u64));
+    out.insert("term_vectors".into(), J::Object(vectors));
+    ok(J::Object(out))
+}

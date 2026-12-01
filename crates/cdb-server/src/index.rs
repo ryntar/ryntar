@@ -2234,7 +2234,13 @@ pub struct Catalog {
     pub aliases: BTreeMap<String, BTreeMap<String, AliasMeta>>,
     /// index templates (single node; in a cluster they live in the cluster state)
     pub templates: crate::templates::Templates,
+    /// named cluster-wide documents by section (cluster settings, stored scripts, ...); in a cluster they live
+    /// in the cluster state
+    pub meta: MetaDocs,
 }
+
+/// Cluster-wide named documents: section → name → body.
+pub type MetaDocs = BTreeMap<String, BTreeMap<String, J>>;
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
 pub struct AliasMeta {

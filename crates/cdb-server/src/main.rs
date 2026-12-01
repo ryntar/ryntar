@@ -5,6 +5,7 @@
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+mod admin;
 mod aggmath;
 mod aggs;
 mod analysis;
@@ -13,8 +14,10 @@ mod auth;
 mod byquery;
 mod cluster;
 mod datemath;
+mod docapi;
 mod error;
 mod geo;
+mod hitfields;
 mod hll;
 mod http;
 mod index;
@@ -332,6 +335,7 @@ fn main() {
         let port = addr.rsplit(':').next().unwrap_or("9200").to_string();
         let advertise = flag(&rest, "advertise", "COREDB_ADVERTISE", &format!("{host}:{port}"));
         let roles = flag(&rest, "roles", "COREDB_ROLES", "master,data,coordinator");
+        obs::set_node_id(id.clone());
         let conf = cluster::NodeConf {
             id: id.clone(),
             addr: advertise,

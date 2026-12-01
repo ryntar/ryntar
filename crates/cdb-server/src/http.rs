@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 #[derive(Debug)]
 pub struct Request {
     pub method: String,
-    /// Path without the query string, with %XX decoded.
+    /// Path without the query string, with %XX decoded — except an encoded slash and percent sign, which
+    /// stay as `%2F` and `%25` so that a segment (a document id) may contain a slash. `segments` gives the
+    /// fully decoded segments.
     pub path: String,
     pub query: Vec<(String, String)>,
     pub headers: Vec<(String, String)>,
@@ -25,6 +27,21 @@ impl Request {
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
+    }
+    /// Path segments, fully decoded.
+    pub fn segments(&self) -> Vec<String> {
+        self.path
+            .trim_matches('/')
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                if s.contains('%') {
+                    s.replace("%2F", "/").replace("%25", "%")
+                } else {
+                    s.to_string()
+                }
+            })
+            .collect()
     }
     pub fn param(&self, name: &str) -> Option<&str> {
         self.query
@@ -168,6 +185,40 @@ impl Gate {
 }
 
 pub type Handler = Arc<dyn Fn(&Request) -> Response + Send + Sync>;
+
+/// Decodes a request path, leaving an encoded slash and percent sign encoded (see `Request::path`).
+fn decode_path(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 3 <= b.len() {
+            let h = std::str::from_utf8(&b[i + 1..i + 3])
+                .ok()
+                .and_then(|h| u8::from_str_radix(h, 16).ok());
+            match h {
+                Some(b'/') => out.extend_from_slice(b"%2F"),
+                Some(b'%') => out.extend_from_slice(b"%25"),
+                Some(v) => out.push(v),
+                None => {
+                    // a stray percent sign is taken literally
+                    out.extend_from_slice(b"%25");
+                    i += 1;
+                    continue;
+                }
+            }
+            i += 3;
+            continue;
+        }
+        if b[i] == b'%' {
+            out.extend_from_slice(b"%25");
+        } else {
+            out.push(b[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
 
 fn decode_pct(s: &str, plus_space: bool) -> String {
     let b = s.as_bytes();
@@ -487,7 +538,7 @@ fn read_request(r: &mut Reader, limits: &Limits) -> Result<(Request, bool), Read
     Ok((
         Request {
             method,
-            path: decode_pct(p, false),
+            path: decode_path(p),
             query,
             headers,
             body,

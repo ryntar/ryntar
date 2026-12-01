@@ -49,6 +49,104 @@ pub enum OrderKey {
     Path(String),
 }
 
+/// `include` / `exclude` of a terms aggregation: which terms may form buckets.
+#[derive(Debug)]
+pub struct TermFilter {
+    include: Option<TermSet>,
+    exclude: Option<TermSet>,
+    /// `include: {partition, num_partitions}`: terms whose hash falls into one partition
+    partition: Option<(u32, u32)>,
+}
+
+#[derive(Debug)]
+enum TermSet {
+    Exact(std::collections::HashSet<String>),
+    Pattern(crate::multiterm::TermMatcher),
+}
+
+impl TermSet {
+    fn parse(v: &J) -> EsResult<TermSet> {
+        match v {
+            J::String(p) => Ok(TermSet::Pattern(crate::multiterm::TermMatcher::regexp(p, false)?)),
+            J::Array(a) => Ok(TermSet::Exact(
+                a.iter()
+                    .map(|x| match x {
+                        J::String(s) => s.clone(),
+                        other => other.to_string(),
+                    })
+                    .collect(),
+            )),
+            _ => Err(EsError::parsing(
+                "[include] and [exclude] must be a string pattern or an array of values",
+            )),
+        }
+    }
+
+    fn has(&self, term: &str) -> bool {
+        match self {
+            TermSet::Exact(s) => s.contains(term),
+            TermSet::Pattern(p) => p.is_match(term),
+        }
+    }
+}
+
+impl TermFilter {
+    fn parse(v: &J) -> EsResult<Option<Arc<TermFilter>>> {
+        let (inc, exc) = (v.get("include"), v.get("exclude"));
+        if inc.is_none() && exc.is_none() {
+            return Ok(None);
+        }
+        let mut f = TermFilter {
+            include: None,
+            exclude: None,
+            partition: None,
+        };
+        match inc {
+            Some(J::Object(o)) => {
+                let n = |k: &str| {
+                    o.get(k)
+                        .and_then(|x| x.as_u64())
+                        .ok_or_else(|| EsError::parsing(format!("[include] partitioning requires [{k}]")))
+                };
+                let (part, of) = (n("partition")? as u32, n("num_partitions")? as u32);
+                if of == 0 || part >= of {
+                    return Err(EsError::illegal(format!(
+                        "partition must be >=0 and < num_partitions, found partition [{part}] and num_partitions [{of}]"
+                    )));
+                }
+                f.partition = Some((part, of));
+            }
+            Some(other) => f.include = Some(TermSet::parse(other)?),
+            None => {}
+        }
+        if let Some(e) = exc {
+            f.exclude = Some(TermSet::parse(e)?);
+        }
+        Ok(Some(Arc::new(f)))
+    }
+
+    fn accepts(&self, key: &TKey) -> bool {
+        let owned;
+        let term: &str = match key {
+            TKey::S(s) => s,
+            TKey::I(i) => {
+                owned = i.to_string();
+                &owned
+            }
+            TKey::F(f) => {
+                owned = f64::from_bits(*f).to_string();
+                &owned
+            }
+        };
+        if let Some((part, of)) = self.partition {
+            if (crate::util::murmur3_x86_32(term.as_bytes(), 31) as u32).rem_euclid(of) != part {
+                return false;
+            }
+        }
+        self.include.as_ref().is_none_or(|s| s.has(term)) && !self.exclude.as_ref().is_some_and(|s| s.has(term))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Kind {
     Terms {
@@ -58,6 +156,8 @@ pub enum Kind {
         min_doc_count: u64,
         order: Vec<(OrderKey, bool)>,
         missing: Option<J>,
+        /// `include` / `exclude`
+        filter: Option<Arc<TermFilter>>,
     },
     Metric {
         kind: MetricKind,
@@ -510,6 +610,7 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                     min_doc_count: num("min_doc_count").unwrap_or(1),
                     order: parse_order(v.get("order"))?,
                     missing: v.get("missing").cloned(),
+                    filter: TermFilter::parse(v)?,
                 },
                 "sum" | "min" | "max" | "avg" | "stats" | "value_count" => Kind::Metric {
                     kind: match k.as_str() {
@@ -1808,6 +1909,7 @@ impl ShardAggs {
                             shard_size,
                             order,
                             min_doc_count,
+                            filter,
                             ..
                         },
                         St::Terms {
@@ -1819,6 +1921,10 @@ impl ShardAggs {
                             ..
                         },
                     ) => {
+                        // terms the request rules out form no bucket and are not counted as "other"
+                        if let Some(f) = filter {
+                            buckets.retain(|k, _| f.accepts(k));
+                        }
                         for b in buckets.values_mut() {
                             walk(&d.subs, &mut b.subs, single);
                         }
@@ -2752,7 +2858,7 @@ fn apply_pipelines(subs: &[AggDef], buckets: &mut Vec<Map<String, J>>) -> EsResu
                     if skip {
                         continue;
                     }
-                    let v = prog.eval(&params, &|_| None)?;
+                    let v = prog.eval(&params, &script::NoDoc)?;
                     let x = match v {
                         script::Val::Num(x) => x,
                         script::Val::Bool(_) | script::Val::Null | script::Val::Str(_) => {

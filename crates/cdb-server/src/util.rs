@@ -307,6 +307,16 @@ impl Pressure {
     }
 }
 
+/// A value as one segment of an internal request path: only the slash and the percent sign are escaped
+/// (see `http::Request::path`).
+pub fn url_encode(s: &str) -> String {
+    if s.contains(['/', '%']) {
+        s.replace('%', "%25").replace('/', "%2F")
+    } else {
+        s.to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

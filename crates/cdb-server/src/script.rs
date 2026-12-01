@@ -1,7 +1,9 @@
 //! A subset of painless: arithmetic, comparisons, logic, ternary operator, `params.x` / `params['x']`,
-//! `doc['f'].value`, `Math.*`. Everything else is a "not supported" error.
+//! `doc['f'].value` (numbers, dates as epoch milliseconds, booleans, keywords), `doc['f'].size()`,
+//! `doc['f'].empty`, `doc.containsKey('f')`, `_score`, `Math.*`. Everything else is a "not supported" error.
 use crate::error::{EsError, EsResult};
 use crate::query::limits;
+use serde_json::Value as J;
 use std::collections::HashMap;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -20,14 +22,100 @@ enum E {
     Null,
     Param(String),
     Doc(String),
+    /// number of values of a field in the document
+    DocSize(String),
+    /// whether the mapping has the field
+    DocHas(String),
+    Score,
     Un(char, Box<E>),
-    Bin(String, Box<E>, Box<E>),
+    Bin(Op, Box<E>, Box<E>),
     Tern(Box<E>, Box<E>, Box<E>),
     Call(String, Vec<E>),
 }
 
+/// A binary operator, resolved when the script is compiled.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Op {
+    Or,
+    And,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+}
+
+impl Op {
+    fn parse(o: &str) -> Option<Op> {
+        Some(match o {
+            "||" => Op::Or,
+            "&&" => Op::And,
+            "==" => Op::Eq,
+            "!=" => Op::Ne,
+            "<" => Op::Lt,
+            "<=" => Op::Le,
+            ">" => Op::Gt,
+            ">=" => Op::Ge,
+            "+" => Op::Add,
+            "-" => Op::Sub,
+            "*" => Op::Mul,
+            "/" => Op::Div,
+            "%" => Op::Rem,
+            _ => return None,
+        })
+    }
+
+    fn prec(self) -> u8 {
+        match self {
+            Op::Or => 1,
+            Op::And => 2,
+            Op::Eq | Op::Ne => 3,
+            Op::Lt | Op::Le | Op::Gt | Op::Ge => 4,
+            Op::Add | Op::Sub => 5,
+            Op::Mul | Op::Div | Op::Rem => 6,
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct Program {
     e: E,
+}
+
+/// What a script sees of the document it runs on.
+pub trait DocView {
+    /// First (smallest) value of the field; `Val::Null` when the document has none.
+    fn value(&self, field: &str) -> EsResult<Val>;
+    /// Number of values of the field in the document.
+    fn count(&self, field: &str) -> EsResult<usize> {
+        Ok(!matches!(self.value(field)?, Val::Null) as usize)
+    }
+    /// Whether the mapping has the field.
+    fn has(&self, _field: &str) -> bool {
+        false
+    }
+    fn score(&self) -> f64 {
+        0.0
+    }
+}
+
+/// A script that runs without a document (pipeline aggregations).
+pub struct NoDoc;
+
+impl DocView for NoDoc {
+    fn value(&self, field: &str) -> EsResult<Val> {
+        Err(EsError::new(
+            400,
+            "script_exception",
+            format!("runtime error: No field found for [{field}] in mapping"),
+        ))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -172,22 +260,11 @@ impl Parser {
         }
         Ok((c, hc))
     }
-    fn prec(o: &str) -> Option<u8> {
-        Some(match o {
-            "||" => 1,
-            "&&" => 2,
-            "==" | "!=" => 3,
-            "<" | "<=" | ">" | ">=" => 4,
-            "+" | "-" => 5,
-            "*" | "/" | "%" => 6,
-            _ => return None,
-        })
-    }
     fn bin(&mut self, min: u8) -> EsResult<Parsed> {
         let (mut lhs, mut h) = self.unary()?;
         while let Some(T::Op(o)) = self.t.get(self.i) {
-            let op = o.clone();
-            let Some(p) = Self::prec(&op) else { break };
+            let Some(op) = Op::parse(o) else { break };
+            let p = op.prec();
             // left-associative: the right operand takes only strictly higher-precedence operators
             if p <= min {
                 break;
@@ -259,22 +336,79 @@ impl Parser {
                     }
                 }
                 "doc" => {
-                    self.expect("[")?;
-                    let f = match self.t.get(self.i).cloned() {
-                        Some(T::Str(s)) => s,
-                        _ => return Err(unsupported("doc access")),
+                    let f = if self.peek_op("[") {
+                        self.i += 1;
+                        let f = match self.t.get(self.i).cloned() {
+                            Some(T::Str(s)) => s,
+                            _ => return Err(unsupported("doc access")),
+                        };
+                        self.i += 1;
+                        self.expect("]")?;
+                        f
+                    } else {
+                        // doc.containsKey('f') or the shortcut doc.field
+                        self.expect(".")?;
+                        match self.t.get(self.i).cloned() {
+                            Some(T::Id(m)) if m == "containsKey" => {
+                                self.i += 1;
+                                self.expect("(")?;
+                                let f = match self.t.get(self.i).cloned() {
+                                    Some(T::Str(s)) => s,
+                                    _ => return Err(unsupported("doc.containsKey of a non-literal")),
+                                };
+                                self.i += 1;
+                                self.expect(")")?;
+                                return Ok((E::DocHas(f), 1));
+                            }
+                            Some(T::Id(f)) => {
+                                self.i += 1;
+                                f
+                            }
+                            _ => return Err(unsupported("doc access")),
+                        }
+                    };
+                    self.expect(".")?;
+                    let member = match self.t.get(self.i).cloned() {
+                        Some(T::Id(v)) => v,
+                        _ => return Err(unsupported("doc[...] access")),
                     };
                     self.i += 1;
-                    self.expect("]")?;
-                    self.expect(".")?;
-                    match self.t.get(self.i).cloned() {
-                        Some(T::Id(v)) if v == "value" => {
-                            self.i += 1;
-                            Ok(E::Doc(f))
+                    let call = |p: &mut Self| -> EsResult<()> {
+                        p.expect("(")?;
+                        p.expect(")")
+                    };
+                    match member.as_str() {
+                        "value" => {}
+                        "getValue" => call(self)?,
+                        "size" => {
+                            call(self)?;
+                            return Ok((E::DocSize(f), 1));
                         }
-                        _ => Err(unsupported("doc[...] methods other than .value")),
+                        "length" => return Ok((E::DocSize(f), 1)),
+                        "empty" => return node(E::Bin(Op::Eq, Box::new(E::DocSize(f)), Box::new(E::Num(0.0))), 2),
+                        "isEmpty" => {
+                            call(self)?;
+                            return node(E::Bin(Op::Eq, Box::new(E::DocSize(f)), Box::new(E::Num(0.0))), 2);
+                        }
+                        _ => return Err(unsupported("doc[...] methods other than .value, .size() and .empty")),
                     }
+                    // a date value is its epoch milliseconds: the accessors that say so are accepted
+                    loop {
+                        match (self.t.get(self.i), self.t.get(self.i + 1)) {
+                            (Some(T::Op(d)), Some(T::Id(m))) if d == "." => match m.as_str() {
+                                "millis" => self.i += 2,
+                                "getMillis" | "toInstant" | "toEpochMilli" => {
+                                    self.i += 2;
+                                    call(self)?;
+                                }
+                                _ => return Err(unsupported("methods of a field value")),
+                            },
+                            _ => break,
+                        }
+                    }
+                    Ok(E::Doc(f))
                 }
+                "_score" => Ok(E::Score),
                 "Math" => {
                     self.expect(".")?;
                     let f = match self.t.get(self.i).cloned() {
@@ -361,19 +495,152 @@ fn truthy(v: &Val) -> EsResult<bool> {
 }
 
 impl Program {
-    pub fn eval(&self, params: &HashMap<String, Val>, doc: &dyn Fn(&str) -> Option<f64>) -> EsResult<Val> {
+    pub fn eval(&self, params: &HashMap<String, Val>, doc: &dyn DocView) -> EsResult<Val> {
         ev(&self.e, params, doc)
+    }
+
+    /// Fields of the document the script reads.
+    pub fn fields(&self) -> Vec<String> {
+        fn walk(e: &E, out: &mut Vec<String>) {
+            match e {
+                E::Doc(f) | E::DocSize(f) | E::DocHas(f) => {
+                    if !out.contains(f) {
+                        out.push(f.clone());
+                    }
+                }
+                E::Un(_, x) => walk(x, out),
+                E::Bin(_, a, b) => {
+                    walk(a, out);
+                    walk(b, out);
+                }
+                E::Tern(c, a, b) => {
+                    walk(c, out);
+                    walk(a, out);
+                    walk(b, out);
+                }
+                E::Call(_, args) => args.iter().for_each(|a| walk(a, out)),
+                E::Num(_) | E::Str(_) | E::Bool(_) | E::Null | E::Param(_) | E::Score => {}
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.e, &mut out);
+        out
+    }
+
+    /// Whether the script reads `_score`.
+    pub fn uses_score(&self) -> bool {
+        fn walk(e: &E) -> bool {
+            match e {
+                E::Score => true,
+                E::Un(_, x) => walk(x),
+                E::Bin(_, a, b) => walk(a) || walk(b),
+                E::Tern(c, a, b) => walk(c) || walk(a) || walk(b),
+                E::Call(_, args) => args.iter().any(walk),
+                _ => false,
+            }
+        }
+        walk(&self.e)
     }
 }
 
-fn ev(e: &E, p: &HashMap<String, Val>, doc: &dyn Fn(&str) -> Option<f64>) -> EsResult<Val> {
+/// `{"source": "...", "params": {...}}` or a bare string → compiled script and its parameters.
+pub fn parse_script(v: &J) -> EsResult<(Program, HashMap<String, Val>)> {
+    let src = match v {
+        J::String(s) => s.as_str(),
+        J::Object(o) => {
+            if let Some(lang) = o.get("lang").and_then(|x| x.as_str()) {
+                if lang != "painless" && lang != "expression" {
+                    return Err(EsError::illegal(format!("script_lang not supported [{lang}]")));
+                }
+            }
+            if o.contains_key("id") {
+                return Err(EsError::unsupported("stored scripts"));
+            }
+            o.get("source")
+                .or(o.get("inline"))
+                .and_then(|x| x.as_str())
+                .ok_or_else(|| {
+                    EsError::illegal("must specify either [source] for an inline script or [id] for a stored script")
+                })?
+        }
+        _ => return Err(EsError::parsing("[script] malformed")),
+    };
+    let mut params = HashMap::new();
+    for (k, x) in v.get("params").and_then(|p| p.as_object()).into_iter().flatten() {
+        params.insert(
+            k.clone(),
+            match x {
+                J::Number(n) => Val::Num(n.as_f64().unwrap_or(f64::NAN)),
+                J::Bool(b) => Val::Bool(*b),
+                J::String(s) => Val::Str(s.clone()),
+                J::Null => Val::Null,
+                _ => return Err(unsupported("list and map parameters")),
+            },
+        );
+    }
+    Ok((compile(src)?, params))
+}
+
+impl Val {
+    pub fn to_json(&self) -> J {
+        match self {
+            Val::Num(x) if x.fract() == 0.0 && x.abs() < 9.0e15 => J::from(*x as i64),
+            Val::Num(x) => serde_json::Number::from_f64(*x).map(J::Number).unwrap_or(J::Null),
+            Val::Bool(b) => J::Bool(*b),
+            Val::Str(s) => J::String(s.clone()),
+            Val::Null => J::Null,
+        }
+    }
+}
+
+/// A binary operator where a side is not a number: equality of any values, string concatenation and
+/// comparison. Arithmetic on anything else is an error.
+#[cold]
+#[inline(never)]
+fn mixed_op(op: Op, x: Val, y: Val) -> EsResult<Val> {
+    Ok(match (op, &x, &y) {
+        (Op::Eq, _, _) => Val::Bool(x == y),
+        (Op::Ne, _, _) => Val::Bool(x != y),
+        (Op::Add, Val::Str(_), _) | (Op::Add, _, Val::Str(_)) => {
+            let text = |v: &Val| match v {
+                Val::Str(s) => s.clone(),
+                other => other.to_json().to_string(),
+            };
+            Val::Str(text(&x) + &text(&y))
+        }
+        (Op::Lt, Val::Str(a), Val::Str(b)) => Val::Bool(a < b),
+        (Op::Le, Val::Str(a), Val::Str(b)) => Val::Bool(a <= b),
+        (Op::Gt, Val::Str(a), Val::Str(b)) => Val::Bool(a > b),
+        (Op::Ge, Val::Str(a), Val::Str(b)) => Val::Bool(a >= b),
+        _ => {
+            // raises the error that says which side is not a number
+            num(&x)?;
+            num(&y)?;
+            Val::Null
+        }
+    })
+}
+
+fn ev(e: &E, p: &HashMap<String, Val>, doc: &dyn DocView) -> EsResult<Val> {
     Ok(match e {
         E::Num(n) => Val::Num(*n),
         E::Str(s) => Val::Str(s.clone()),
         E::Bool(b) => Val::Bool(*b),
         E::Null => Val::Null,
         E::Param(n) => p.get(n).cloned().unwrap_or(Val::Null),
-        E::Doc(f) => doc(f).map(Val::Num).ok_or_else(|| EsError::new(400, "script_exception", format!("runtime error: A document doesn't have a value for a field! Use doc[<field>].size()==0 to check if a document is missing a field! [{f}]")))?,
+        E::Doc(f) => match doc.value(f)? {
+            Val::Null => {
+                return Err(EsError::new(
+                    400,
+                    "script_exception",
+                    format!("runtime error: A document doesn't have a value for a field! Use doc[<field>].size()==0 to check if a document is missing a field! [{f}]"),
+                ))
+            }
+            v => v,
+        },
+        E::DocSize(f) => Val::Num(doc.count(f)? as f64),
+        E::DocHas(f) => Val::Bool(doc.has(f)),
+        E::Score => Val::Num(doc.score()),
         E::Un('-', x) => Val::Num(-num(&ev(x, p, doc)?)?),
         E::Un(_, x) => Val::Bool(!truthy(&ev(x, p, doc)?)?),
         E::Tern(c, a, b) => {
@@ -383,34 +650,26 @@ fn ev(e: &E, p: &HashMap<String, Val>, doc: &dyn Fn(&str) -> Option<f64>) -> EsR
                 ev(b, p, doc)?
             }
         }
-        E::Bin(op, a, b) => {
-            if op == "&&" {
-                return Ok(Val::Bool(truthy(&ev(a, p, doc)?)? && truthy(&ev(b, p, doc)?)?));
-            }
-            if op == "||" {
-                return Ok(Val::Bool(truthy(&ev(a, p, doc)?)? || truthy(&ev(b, p, doc)?)?));
-            }
-            let (x, y) = (ev(a, p, doc)?, ev(b, p, doc)?);
-            match op.as_str() {
-                "==" => Val::Bool(x == y || matches!((&x, &y), (Val::Num(a), Val::Num(b)) if a == b)),
-                "!=" => Val::Bool(!(x == y || matches!((&x, &y), (Val::Num(a), Val::Num(b)) if a == b))),
-                _ => {
-                    let (x, y) = (num(&x)?, num(&y)?);
-                    match op.as_str() {
-                        "+" => Val::Num(x + y),
-                        "-" => Val::Num(x - y),
-                        "*" => Val::Num(x * y),
-                        "/" => Val::Num(x / y),
-                        "%" => Val::Num(x % y),
-                        "<" => Val::Bool(x < y),
-                        "<=" => Val::Bool(x <= y),
-                        ">" => Val::Bool(x > y),
-                        ">=" => Val::Bool(x >= y),
-                        _ => return Err(unsupported(op)),
-                    }
-                }
-            }
-        }
+        E::Bin(Op::And, a, b) => Val::Bool(truthy(&ev(a, p, doc)?)? && truthy(&ev(b, p, doc)?)?),
+        E::Bin(Op::Or, a, b) => Val::Bool(truthy(&ev(a, p, doc)?)? || truthy(&ev(b, p, doc)?)?),
+        E::Bin(op, a, b) => match (ev(a, p, doc)?, ev(b, p, doc)?) {
+            // numbers on both sides: the whole of arithmetic scripts
+            (Val::Num(x), Val::Num(y)) => match op {
+                Op::Add => Val::Num(x + y),
+                Op::Sub => Val::Num(x - y),
+                Op::Mul => Val::Num(x * y),
+                Op::Div => Val::Num(x / y),
+                Op::Rem => Val::Num(x % y),
+                Op::Eq => Val::Bool(x == y),
+                Op::Ne => Val::Bool(x != y),
+                Op::Lt => Val::Bool(x < y),
+                Op::Le => Val::Bool(x <= y),
+                Op::Gt => Val::Bool(x > y),
+                Op::Ge => Val::Bool(x >= y),
+                Op::And | Op::Or => return Err(unsupported("logical operator on numbers")),
+            },
+            (x, y) => mixed_op(*op, x, y)?,
+        },
         E::Call(f, args) => {
             let a: Vec<f64> = args.iter().map(|x| num(&ev(x, p, doc)?)).collect::<EsResult<_>>()?;
             let g = |i: usize| a.get(i).copied().unwrap_or(f64::NAN);
@@ -440,7 +699,23 @@ mod tests {
         let mut p = HashMap::new();
         p.insert("n".to_string(), Val::Num(3.0));
         p.insert("d".to_string(), Val::Num(4.0));
-        let none = |_: &str| None;
+        let none = NoDoc;
+        struct One;
+        impl DocView for One {
+            fn value(&self, field: &str) -> EsResult<Val> {
+                Ok(match field {
+                    "x" => Val::Num(1.0),
+                    "k" => Val::Str("a".into()),
+                    _ => Val::Null,
+                })
+            }
+            fn has(&self, field: &str) -> bool {
+                field == "x" || field == "k"
+            }
+            fn score(&self) -> f64 {
+                2.5
+            }
+        }
         assert_eq!(
             compile("params.d == 0 ? 0 : params.n / params.d")
                 .unwrap()
@@ -466,9 +741,25 @@ mod tests {
         assert_eq!(
             compile("Math.max(params.n, 10) + doc['x'].value")
                 .unwrap()
-                .eval(&p, &|_| Some(1.0))
+                .eval(&p, &One)
                 .unwrap(),
             Val::Num(11.0)
+        );
+        let run = |src: &str| compile(src).unwrap().eval(&p, &One).unwrap();
+        assert_eq!(run("doc['x'].size() + doc['zz'].size()"), Val::Num(1.0));
+        assert_eq!(run("doc['zz'].empty ? 7 : doc['zz'].value"), Val::Num(7.0));
+        assert_eq!(run("doc.containsKey('x') && !doc.containsKey('q')"), Val::Bool(true));
+        assert_eq!(run("_score * 2"), Val::Num(5.0));
+        assert_eq!(run("doc['k'].value + '-' + doc.x.value"), Val::Str("a-1".into()));
+        assert_eq!(run("doc['k'].value == 'a' && doc['k'].value < 'b'"), Val::Bool(true));
+        assert_eq!(
+            run("doc['x'].value.millis + doc['x'].value.toInstant().toEpochMilli()"),
+            Val::Num(2.0)
+        );
+        assert!(compile("doc['zz'].value").unwrap().eval(&p, &One).is_err());
+        assert_eq!(
+            compile("doc['a'].value + doc['b'].size() + _score").unwrap().fields(),
+            vec!["a", "b"]
         );
         assert!(compile("for (int i = 0; i < 3; i++) {}").is_err());
         assert!(compile("params.x.size()").is_err());
@@ -485,7 +776,7 @@ mod tests {
     #[test]
     fn deep_nesting_is_a_compile_error() {
         let run = || {
-            let none = |_: &str| None;
+            let none = NoDoc;
             let p = HashMap::new();
             for src in [
                 format!("{}1{}", "(".repeat(100_000), ")".repeat(100_000)),

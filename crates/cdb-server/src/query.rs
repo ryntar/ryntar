@@ -42,6 +42,8 @@ pub mod limits {
     pub const MAX_SCRIPT_NESTING: usize = 200;
     /// Height of a compiled expression tree (bounds evaluation recursion; covers long operator chains).
     pub const MAX_SCRIPT_TREE_HEIGHT: usize = 256;
+    /// `index.max_rescore_window` default: documents one rescorer may score again per shard.
+    pub const MAX_RESCORE_WINDOW: usize = 10_000;
     /// Maximum edit distance of a fuzzy term (Lucene's Levenshtein automata go no further).
     pub const MAX_FUZZY_EDITS: u32 = 2;
 
@@ -207,6 +209,34 @@ pub enum Q {
         rings: Vec<Vec<Vec<(f64, f64)>>>,
         relation: String,
     },
+    /// `geo_distance`: points within `meters` of (lat, lon)
+    GeoDistance {
+        field: String,
+        lat: f64,
+        lon: f64,
+        meters: f64,
+        plane: bool,
+        boost: f32,
+    },
+}
+
+/// The field of a geo query and its value: the one key of the body that is not an option.
+fn geo_field<'a>(name: &str, body: &'a J, options: &[&str]) -> EsResult<(String, &'a J)> {
+    let o = body
+        .as_object()
+        .ok_or_else(|| EsError::parsing(format!("[{name}] query malformed, no start_object after query name")))?;
+    let mut it = o
+        .iter()
+        .filter(|(k, _)| !matches!(k.as_str(), "boost" | "_name") && !options.contains(&k.as_str()));
+    let (f, p) = it
+        .next()
+        .ok_or_else(|| EsError::parsing(format!("failed to parse [{name}] query. field name is missing")))?;
+    if let Some((other, _)) = it.next() {
+        return Err(EsError::parsing(format!(
+            "failed to parse [{name}] query. unexpected field [{other}]"
+        )));
+    }
+    Ok((f.clone(), p))
 }
 
 fn boost_of(v: &J) -> f32 {
@@ -637,28 +667,94 @@ fn parse_q(v: &J) -> EsResult<Q> {
             }
         }
         "geo_bounding_box" => {
-            let (field, p) = single_field(name, body)?;
-            let pt = |k: &str| -> EsResult<(f64, f64)> {
-                let x = p
-                    .get(k)
-                    .ok_or_else(|| EsError::parsing(format!("failed to parse [geo_bounding_box]: missing [{k}]")))?;
-                let lat = x
-                    .get("lat")
-                    .and_then(|v| v.as_f64())
-                    .ok_or_else(|| EsError::parsing("geo_bounding_box: lat"))?;
-                let lon = x
-                    .get("lon")
-                    .and_then(|v| v.as_f64())
-                    .ok_or_else(|| EsError::parsing("geo_bounding_box: lon"))?;
-                Ok((lat, lon))
+            let (field, p) = geo_field(name, body, &["validation_method", "type", "ignore_unmapped"])?;
+            let bad = |what: &str| EsError::parsing(format!("failed to parse [geo_bounding_box] query. {what}"));
+            let pt = |k: &str| {
+                p.get(k)
+                    .map(|x| crate::geo::parse_point(x).ok_or_else(|| bad(&format!("could not parse [{k}]"))))
             };
-            let (tl, br) = (pt("top_left")?, pt("bottom_right")?);
+            let num = |k: &str| {
+                p.get(k)
+                    .map(|x| x.as_f64().ok_or_else(|| bad(&format!("[{k}] must be a number"))))
+            };
+            // corners in any of the accepted spellings: two opposite corners, or the four edges
+            let (top, left, bottom, right) = match (
+                pt("top_left").or(pt("topLeft")),
+                pt("bottom_right").or(pt("bottomRight")),
+                pt("top_right").or(pt("topRight")),
+                pt("bottom_left").or(pt("bottomLeft")),
+            ) {
+                (Some(tl), Some(br), _, _) => {
+                    let (tl, br) = (tl?, br?);
+                    (tl.0, tl.1, br.0, br.1)
+                }
+                (_, _, Some(tr), Some(bl)) => {
+                    let (tr, bl) = (tr?, bl?);
+                    (tr.0, bl.1, bl.0, tr.1)
+                }
+                _ => match (num("top"), num("left"), num("bottom"), num("right")) {
+                    (Some(t), Some(l), Some(b), Some(r)) => (t?, l?, b?, r?),
+                    _ => match p.get("wkt").and_then(|x| x.as_str()) {
+                        Some(w) => {
+                            // BBOX (left, right, top, bottom)
+                            let inner = w
+                                .trim()
+                                .strip_prefix("BBOX")
+                                .map(str::trim)
+                                .and_then(|x| x.strip_prefix('('))
+                                .and_then(|x| x.strip_suffix(')'))
+                                .ok_or_else(|| bad("could not parse [wkt]"))?;
+                            let n: Vec<f64> = inner.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                            if n.len() != 4 {
+                                return Err(bad("could not parse [wkt]"));
+                            }
+                            (n[2], n[0], n[3], n[1])
+                        }
+                        None => return Err(bad("bounding box corners are missing")),
+                    },
+                },
+            };
+            if top < bottom {
+                return Err(EsError::new(
+                    400,
+                    "query_shard_exception",
+                    format!("top is below bottom corner: {top} vs. {bottom}"),
+                ));
+            }
             Q::GeoBox {
                 field,
-                top: tl.0,
-                left: tl.1,
-                bottom: br.0,
-                right: br.1,
+                top,
+                left,
+                bottom,
+                right,
+            }
+        }
+        "geo_distance" => {
+            let (field, p) = geo_field(
+                name,
+                body,
+                &["distance", "distance_type", "validation_method", "ignore_unmapped"],
+            )?;
+            let (lat, lon) = crate::geo::parse_point(p)
+                .ok_or_else(|| EsError::parsing("failed to parse [geo_distance] query. could not parse the point"))?;
+            let distance = body
+                .get("distance")
+                .ok_or_else(|| EsError::parsing("geo_distance requires 'distance' to be specified"))?;
+            let meters = crate::geo::parse_distance(distance)
+                .filter(|m| *m >= 0.0)
+                .ok_or_else(|| EsError::illegal(format!("failed to parse distance [{}]", json_text(distance))))?;
+            let plane = match body.get("distance_type").and_then(|x| x.as_str()) {
+                None | Some("arc") => false,
+                Some("plane") => true,
+                Some(other) => return Err(EsError::illegal(format!("No GeoDistance defined for [{other}]"))),
+            };
+            Q::GeoDistance {
+                field,
+                lat,
+                lon,
+                meters,
+                plane,
+                boost: boost_of(body),
             }
         }
         "geo_shape" => {
@@ -682,8 +778,8 @@ fn parse_q(v: &J) -> EsResult<Q> {
         "query_string" => crate::querystring::parse_query_string(body)?,
         "simple_query_string" => crate::querystring::parse_simple_query_string(body)?,
         other @ ("nested" | "has_child" | "has_parent" | "parent_id" | "function_score" | "script_score" | "script"
-        | "more_like_this" | "terms_set" | "intervals" | "boosting" | "geo_distance" | "geo_polygon"
-        | "geo_grid" | "distance_feature" | "rank_feature" | "knn" | "percolate" | "pinned" | "wrapper"
+        | "more_like_this" | "terms_set" | "intervals" | "boosting" | "geo_polygon" | "geo_grid"
+        | "distance_feature" | "rank_feature" | "knn" | "percolate" | "pinned" | "wrapper"
         | "combined_fields" | "span_term" | "span_near" | "span_or" | "span_not" | "span_first"
         | "span_multi" | "span_containing" | "span_within" | "field_masking_span" | "semantic"
         | "sparse_vector" | "text_expansion" | "shape") => {
@@ -1214,6 +1310,53 @@ impl<'a> ShardCtx<'a> {
                     }
                 }
                 filt(docs, 1.0)
+            }
+            Q::GeoDistance {
+                field,
+                lat,
+                lon,
+                meters,
+                plane,
+                boost,
+            } => {
+                let mut docs = RoaringBitmap::new();
+                match self.field(field) {
+                    None => {}
+                    Some(f) if matches!(f.ty, FType::GeoPoint) => {
+                        let (la, lo) = (st.seg.dv(f.col)?, st.seg.dv(f.col + 1)?);
+                        // rows outside the latitude band of the circle are rejected without trigonometry
+                        let band = meters / 111_194.9 + 1e-9;
+                        for r in 0..rows {
+                            if !st.live(r) {
+                                continue;
+                            }
+                            if let (Some(y), Some(x)) = (la.f64(r as usize), lo.f64(r as usize)) {
+                                if (y - lat).abs() > band {
+                                    continue;
+                                }
+                                let d = if *plane {
+                                    crate::geo::plane_m(*lat, *lon, y, x)
+                                } else {
+                                    crate::geo::haversine_m(*lat, *lon, y, x)
+                                };
+                                if d <= *meters {
+                                    docs.insert(r);
+                                }
+                            }
+                        }
+                    }
+                    Some(f) => {
+                        return Err(EsError::new(
+                            400,
+                            "query_shard_exception",
+                            format!(
+                                "field [{field}] is of unsupported type [{}] for [geo_distance] query",
+                                f.ty.name()
+                            ),
+                        ))
+                    }
+                }
+                filt(docs, *boost)
             }
             Q::GeoShape { field, rings, relation } => {
                 if relation != "intersects" {

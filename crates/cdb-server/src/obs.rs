@@ -403,6 +403,18 @@ pub fn set_current(t: Option<Arc<Trace>>) {
     CURRENT.with(|c| *c.borrow_mut() = t);
 }
 
+static NODE_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Identifier of this node as responses name it (`_node` of an explained hit, `_nodes`, `_cat/nodes`).
+pub fn node_id() -> &'static str {
+    NODE_ID.get().map_or("node-0", |s| s.as_str())
+}
+
+/// Sets the node identifier once at startup (cluster mode: the configured node id).
+pub fn set_node_id(id: String) {
+    let _ = NODE_ID.set(id);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

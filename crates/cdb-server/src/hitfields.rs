@@ -1,0 +1,681 @@
+//! What a search hit carries besides `_source`: `fields`, `docvalue_fields`, `script_fields`, `_explanation`.
+//! Also the view of a segment row that scripts read (`doc['field'].value`).
+use crate::error::{EsError, EsResult};
+use crate::index::{Dv, MultiCol, SegState};
+use crate::mapping::{FType, FieldDef, Mapping};
+use crate::query::{ShardCtx, Q};
+use crate::script::{DocView, Val};
+use serde_json::{json, Map, Value as J};
+use std::sync::Arc;
+
+/// Columns of one segment bound to the fields a script reads: resolved once per segment, read per row.
+pub struct SegBinding {
+    cols: Vec<(String, Col)>,
+}
+
+enum Col {
+    Unmapped,
+    /// text has no doc values
+    Text,
+    Num(Arc<Dv>, Option<Arc<MultiCol>>),
+    Bool(Arc<Dv>, Option<Arc<MultiCol>>),
+    Str(Arc<Dv>, Option<Arc<MultiCol>>),
+}
+
+impl SegBinding {
+    pub fn new(fields: &[String], ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<SegBinding> {
+        let mut cols = Vec::with_capacity(fields.len());
+        for name in fields {
+            let col = match ctx.mapping.get(name) {
+                None => Col::Unmapped,
+                Some(f) if f.ty.is_text() => Col::Text,
+                Some(f) => {
+                    let dv = st.seg.dv(f.col)?;
+                    let mv = st.seg.multi.get(&f.col).cloned();
+                    match &f.ty {
+                        FType::Keyword { .. } => Col::Str(dv, mv),
+                        FType::Boolean => Col::Bool(dv, mv),
+                        _ => Col::Num(dv, mv),
+                    }
+                }
+            };
+            cols.push((name.clone(), col));
+        }
+        Ok(SegBinding { cols })
+    }
+
+    pub fn row(&self, row: u32, score: f32) -> RowDoc<'_> {
+        RowDoc { b: self, row, score }
+    }
+
+    fn col(&self, field: &str) -> EsResult<&Col> {
+        match self.cols.iter().find(|(n, _)| n == field) {
+            Some((_, Col::Unmapped)) | None => Err(EsError::new(
+                400,
+                "script_exception",
+                format!("runtime error: No field found for [{field}] in mapping"),
+            )),
+            Some((_, Col::Text)) => Err(EsError::illegal(format!(
+                "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [{field}] in order to load field data by uninverting the inverted index. Note that this can use significant memory."
+            ))),
+            Some((_, c)) => Ok(c),
+        }
+    }
+}
+
+/// One row of a segment as a script sees it.
+pub struct RowDoc<'a> {
+    b: &'a SegBinding,
+    row: u32,
+    score: f32,
+}
+
+impl DocView for RowDoc<'_> {
+    fn value(&self, field: &str) -> EsResult<Val> {
+        let r = self.row as usize;
+        Ok(match self.b.col(field)? {
+            Col::Num(dv, _) => dv.f64(r).map_or(Val::Null, Val::Num),
+            Col::Bool(dv, _) => dv.i64(r).map_or(Val::Null, |x| Val::Bool(x != 0)),
+            Col::Str(dv, _) => dv.str(r).map_or(Val::Null, |s| Val::Str(s.to_string())),
+            Col::Unmapped | Col::Text => Val::Null,
+        })
+    }
+
+    fn count(&self, field: &str) -> EsResult<usize> {
+        Ok(match self.b.col(field)? {
+            Col::Num(dv, mv) | Col::Bool(dv, mv) | Col::Str(dv, mv) => {
+                if dv.has(self.row as usize) {
+                    1 + mv.as_ref().map_or(0, |m| m.range(self.row).len())
+                } else {
+                    0
+                }
+            }
+            Col::Unmapped | Col::Text => 0,
+        })
+    }
+
+    fn has(&self, field: &str) -> bool {
+        self.b
+            .cols
+            .iter()
+            .any(|(n, c)| n == field && !matches!(c, Col::Unmapped))
+    }
+
+    fn score(&self) -> f64 {
+        self.score as f64
+    }
+}
+
+/// One entry of `fields` / `docvalue_fields`: a field name or pattern and an optional output format.
+#[derive(Clone, Debug)]
+pub struct FieldReq {
+    pub pattern: String,
+    pub format: Option<String>,
+}
+
+/// `["a", {"field": "b*", "format": "epoch_millis"}]`
+pub fn parse_field_list(name: &str, v: &J) -> EsResult<Vec<FieldReq>> {
+    let one = |x: &J| -> EsResult<FieldReq> {
+        match x {
+            J::String(s) => Ok(FieldReq {
+                pattern: s.clone(),
+                format: None,
+            }),
+            J::Object(o) => Ok(FieldReq {
+                pattern: o
+                    .get("field")
+                    .and_then(|f| f.as_str())
+                    .ok_or_else(|| EsError::parsing(format!("[{name}] requires [field]")))?
+                    .to_string(),
+                format: o.get("format").and_then(|f| f.as_str()).map(String::from),
+            }),
+            _ => Err(EsError::parsing(format!("[{name}] malformed"))),
+        }
+    };
+    match v {
+        J::Array(a) => a.iter().map(one).collect(),
+        x => Ok(vec![one(x)?]),
+    }
+}
+
+/// Leaf values of `_source` at a dotted path: descends objects and arrays; a key may itself contain dots.
+pub fn source_values<'a>(v: &'a J, path: &str, out: &mut Vec<&'a J>) {
+    match v {
+        J::Array(a) => a.iter().for_each(|x| source_values(x, path, out)),
+        J::Object(o) => {
+            if let Some(x) = o.get(path) {
+                leaves(x, out);
+            }
+            for (i, _) in path.match_indices('.') {
+                if let Some(x) = o.get(&path[..i]) {
+                    source_values(x, &path[i + 1..], out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn leaves<'a>(v: &'a J, out: &mut Vec<&'a J>) {
+    match v {
+        J::Array(a) => a.iter().for_each(|x| leaves(x, out)),
+        J::Null => {}
+        x => out.push(x),
+    }
+}
+
+fn num_of(v: &J) -> Option<f64> {
+    match v {
+        J::Number(n) => n.as_f64(),
+        J::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+fn f64_json(x: f64) -> J {
+    serde_json::Number::from_f64(x).map(J::Number).unwrap_or(J::Null)
+}
+
+/// A source value as the field type presents it (`fields` semantics); `None` — the value does not parse
+/// (ignored, as a malformed value is).
+fn typed_value(f: &FieldDef, v: &J, format: Option<&str>) -> Option<J> {
+    Some(match &f.ty {
+        FType::Keyword { ignore_above } => {
+            let s = match v {
+                J::String(s) => s.clone(),
+                J::Bool(b) => b.to_string(),
+                J::Number(n) => n.to_string(),
+                _ => return None,
+            };
+            if ignore_above.is_some_and(|n| s.chars().count() > n) {
+                return None;
+            }
+            J::String(s)
+        }
+        FType::Text { .. } | FType::SearchAsYouType { .. } => match v {
+            J::String(s) => J::String(s.clone()),
+            J::Bool(_) | J::Number(_) => J::String(v.to_string()),
+            _ => return None,
+        },
+        FType::Long | FType::Integer | FType::Short | FType::Byte => match v {
+            J::Number(n) if n.is_i64() || n.is_u64() => v.clone(),
+            other => J::from(num_of(other)?.trunc() as i64),
+        },
+        FType::Double => f64_json(num_of(v)?),
+        FType::Float | FType::HalfFloat => {
+            // the value the field stores: single precision, printed the way a float prints
+            let x = num_of(v)? as f32;
+            x.to_string().parse::<f64>().ok().map(f64_json)?
+        }
+        FType::Date { format: mapped } => {
+            let ms = crate::index::parse_date(v)?;
+            match format {
+                Some("epoch_millis") => J::String(ms.to_string()),
+                Some(fm) => J::String(crate::datemath::format_date(Some(fm), ms, &crate::tz::Zone::UTC)),
+                None => {
+                    let fm = mapped
+                        .split("||")
+                        .next()
+                        .filter(|m| !m.is_empty() && *m != "epoch_millis");
+                    J::String(crate::datemath::format_date(
+                        fm.filter(|m| *m != "strict_date_optional_time"),
+                        ms,
+                        &crate::tz::Zone::UTC,
+                    ))
+                }
+            }
+        }
+        FType::Boolean => match v {
+            J::Bool(_) => v.clone(),
+            J::String(s) if s == "true" => J::Bool(true),
+            J::String(s) if s == "false" || s.is_empty() => J::Bool(false),
+            _ => return None,
+        },
+        FType::GeoPoint => {
+            let (lat, lon) = crate::geo::parse_point(v)?;
+            json!({"type": "Point", "coordinates": [lon, lat]})
+        }
+        FType::GeoShape => v.clone(),
+    })
+}
+
+/// Field of the mapping whose values come from `_source` at this path.
+fn source_path(f: &FieldDef) -> &str {
+    if f.source_path.is_empty() {
+        &f.path
+    } else {
+        &f.source_path
+    }
+}
+
+/// `fields`: values of the requested fields read from `_source` and presented by their mapped type. Every value
+/// is an array. `sorted` gives `docvalue_fields` semantics: values in doc-values order, text fields refused.
+pub fn source_fields(
+    mapping: &Mapping,
+    src: &J,
+    reqs: &[FieldReq],
+    doc_values: bool,
+    out: &mut Map<String, J>,
+) -> EsResult<()> {
+    for r in reqs {
+        for f in mapping.matching(&r.pattern) {
+            // internal subfields of search_as_you_type are not fields of the document
+            if f.shingle != 0 {
+                continue;
+            }
+            if doc_values && f.ty.is_text() {
+                if r.pattern.contains('*') {
+                    continue;
+                }
+                return Err(EsError::illegal(format!(
+                    "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [{}] in order to load field data by uninverting the inverted index. Note that this can use significant memory.",
+                    f.path
+                )));
+            }
+            let mut raw = Vec::new();
+            if matches!(f.ty, FType::GeoPoint | FType::GeoShape) {
+                // a point or a shape is one value even when it is written as an array or an object
+                let mut holders = Vec::new();
+                source_holders(src, source_path(f), &mut holders);
+                raw = holders;
+            } else {
+                source_values(src, source_path(f), &mut raw);
+            }
+            let mut vals: Vec<J> = raw
+                .into_iter()
+                .filter_map(|v| typed_value(f, v, r.format.as_deref()))
+                .collect();
+            if vals.is_empty() {
+                continue;
+            }
+            if doc_values {
+                sort_doc_values(&f.ty, &mut vals);
+            }
+            out.insert(f.path.clone(), J::Array(vals));
+        }
+    }
+    Ok(())
+}
+
+/// Values at a path without descending into the value itself (geo values are objects or arrays).
+fn source_holders<'a>(v: &'a J, path: &str, out: &mut Vec<&'a J>) {
+    match v {
+        J::Array(a) => a.iter().for_each(|x| source_holders(x, path, out)),
+        J::Object(o) => {
+            if let Some(x) = o.get(path) {
+                if !x.is_null() {
+                    out.push(x);
+                }
+            }
+            for (i, _) in path.match_indices('.') {
+                if let Some(x) = o.get(&path[..i]) {
+                    source_holders(x, &path[i + 1..], out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Doc values order: numbers ascending (duplicates kept), keywords ascending and distinct.
+fn sort_doc_values(ty: &FType, vals: &mut Vec<J>) {
+    match ty {
+        FType::Keyword { .. } => {
+            vals.sort_by(|a, b| {
+                a.as_str()
+                    .unwrap_or("")
+                    .as_bytes()
+                    .cmp(b.as_str().unwrap_or("").as_bytes())
+            });
+            vals.dedup();
+        }
+        FType::Boolean => vals.sort_by_key(|v| v.as_bool().unwrap_or(false)),
+        t if t.is_numeric() && !matches!(t, FType::Date { .. }) => vals.sort_by(|a, b| {
+            a.as_f64()
+                .unwrap_or(0.0)
+                .partial_cmp(&b.as_f64().unwrap_or(0.0))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        }),
+        FType::Date { .. } => vals.sort_by_key(|v| v.as_str().and_then(crate::index::parse_date_str).unwrap_or(0)),
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// explain
+
+/// Evaluations of sub-queries on a segment, kept while the hits of one page are explained.
+pub struct Explainer<'a> {
+    ctx: &'a ShardCtx<'a>,
+    cache: std::collections::HashMap<(usize, usize), Arc<crate::query::Res>>,
+}
+
+fn node(value: f32, description: impl Into<String>, details: Vec<J>) -> J {
+    json!({"value": crate::search::score_json(value), "description": description.into(), "details": details})
+}
+
+impl<'a> Explainer<'a> {
+    pub fn new(ctx: &'a ShardCtx<'a>) -> Self {
+        Explainer {
+            ctx,
+            cache: std::collections::HashMap::new(),
+        }
+    }
+
+    fn eval(&mut self, q: &Q, seg_idx: usize, st: &SegState) -> EsResult<Arc<crate::query::Res>> {
+        let key = (q as *const Q as usize, seg_idx);
+        if let Some(r) = self.cache.get(&key) {
+            return Ok(r.clone());
+        }
+        let r = Arc::new(self.ctx.eval(q, st, true)?);
+        self.cache.insert(key, r.clone());
+        Ok(r)
+    }
+
+    /// Score of `row` under `q`, or `None` when the row does not match.
+    fn score(&mut self, q: &Q, seg_idx: usize, st: &SegState, row: u32) -> EsResult<Option<f32>> {
+        let r = self.eval(q, seg_idx, st)?;
+        if !r.docs.contains(row) {
+            return Ok(None);
+        }
+        Ok(Some(r.scores.as_ref().map_or(0.0, |s| s[row as usize])))
+    }
+
+    /// The explanation tree of a matching row; a non-matching one explains as `no matching clause`.
+    pub fn explain(&mut self, q: &Q, seg_idx: usize, st: &SegState, row: u32) -> EsResult<J> {
+        let Some(score) = self.score(q, seg_idx, st, row)? else {
+            return Ok(node(
+                0.0,
+                format!("no match on required clause ({})", describe(q)),
+                vec![],
+            ));
+        };
+        Ok(match q {
+            Q::MatchAll(_) => node(score, "*:*", vec![]),
+            Q::Bool {
+                must, filter, should, ..
+            } => {
+                let mut details = Vec::new();
+                for c in must.iter().chain(should) {
+                    if self.score(c, seg_idx, st, row)?.is_some() {
+                        details.push(self.explain(c, seg_idx, st, row)?);
+                    }
+                }
+                for c in filter {
+                    details.push(node(
+                        0.0,
+                        "match on required clause, product of:",
+                        vec![node(0.0, "# clause", vec![]), node(1.0, describe(c), vec![])],
+                    ));
+                }
+                if details.len() == 1 && filter.is_empty() {
+                    return Ok(details.remove(0));
+                }
+                node(score, "sum of:", details)
+            }
+            Q::DisMax { queries, tie, .. } => {
+                let mut details = Vec::new();
+                for c in queries {
+                    if self.score(c, seg_idx, st, row)?.is_some() {
+                        details.push(self.explain(c, seg_idx, st, row)?);
+                    }
+                }
+                let how = if *tie == 0.0 {
+                    "max of:".to_string()
+                } else {
+                    format!("max plus {tie} times others of:")
+                };
+                node(score, how, details)
+            }
+            Q::ConstantScore { filter, .. } => node(score, format!("ConstantScore({})", describe(filter)), vec![]),
+            Q::Match {
+                field, boost, analyzer, ..
+            } => match self.ctx.mapping.get(field).filter(|f| f.ty.is_text()) {
+                Some(f) => {
+                    let an = self.ctx.search_analyzer(f, analyzer.as_deref())?;
+                    let graph = self.ctx.query_graph(
+                        &an,
+                        match q {
+                            Q::Match { query, .. } => query,
+                            _ => "",
+                        },
+                    );
+                    let simple = graph.iter().all(|alts| alts.len() == 1 && alts[0].len() == 1);
+                    if !simple {
+                        return Ok(node(score, describe(q), vec![]));
+                    }
+                    let mut details = Vec::new();
+                    for alts in &graph {
+                        if let Some(d) = self.term_node(f, &alts[0][0], *boost, st, row)? {
+                            details.push(d);
+                        }
+                    }
+                    if details.len() == 1 {
+                        details.remove(0)
+                    } else {
+                        node(score, "sum of:", details)
+                    }
+                }
+                None => node(score, describe(q), vec![]),
+            },
+            Q::Term { field, value, boost } => match self.ctx.mapping.get(field).filter(|f| f.ty.is_text()) {
+                Some(f) => {
+                    let term = match value {
+                        J::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    self.term_node(f, &term, *boost, st, row)?
+                        .unwrap_or_else(|| node(score, describe(q), vec![]))
+                }
+                None => node(score, describe(q), vec![]),
+            },
+            other => node(score, describe(other), vec![]),
+        })
+    }
+
+    /// BM25 explanation of one term of a text field, in Lucene's wording.
+    fn term_node(&mut self, f: &FieldDef, term: &str, boost: f32, st: &SegState, row: u32) -> EsResult<Option<J>> {
+        let tf = st.seg.text_field(f, &self.ctx.index.analyzers)?;
+        let Some(p) = tf.term(term) else {
+            return Ok(None);
+        };
+        let Ok(i) = p.docs.binary_search(&row) else {
+            return Ok(None);
+        };
+        let freq = p.freqs[i] as f32;
+        let (dc, ttf) = self.ctx.field_stats(f)?;
+        let df = self.ctx.doc_freq(f, term)?;
+        let idf = crate::text::idf(df, dc);
+        let dl = crate::text::byte4_to_int(tf.norms[row as usize]) as f32;
+        let avgdl = if dc == 0 { 1.0 } else { (ttf as f64 / dc as f64) as f32 };
+        let (k1, b) = (crate::text::K1, crate::text::B);
+        let tf_part = freq / (freq + k1 * (1.0 - b + b * dl / avgdl));
+        let weight = boost * (k1 + 1.0);
+        let value = self.ctx.term_sim(f, term, boost)?.score(freq, tf.norms[row as usize]);
+        Ok(Some(node(
+            value,
+            format!("weight({}:{term} in {row}) [PerFieldSimilarity], result of:", f.path),
+            vec![node(
+                value,
+                format!("score(freq={freq:.1}), computed as boost * idf * tf from:"),
+                vec![
+                    node(weight, "boost", vec![]),
+                    node(
+                        idf,
+                        "idf, computed as log(1 + (N - n + 0.5) / (n + 0.5)) from:",
+                        vec![
+                            json!({"value": df, "description": "n, number of documents containing term", "details": []}),
+                            json!({"value": dc, "description": "N, total number of documents with field", "details": []}),
+                        ],
+                    ),
+                    node(
+                        tf_part,
+                        "tf, computed as freq / (freq + k1 * (1 - b + b * dl / avgdl)) from:",
+                        vec![
+                            node(freq, "freq, occurrences of term within document", vec![]),
+                            node(k1, "k1, term saturation parameter", vec![]),
+                            node(b, "b, length normalization parameter", vec![]),
+                            node(dl, "dl, length of field", vec![]),
+                            node(avgdl, "avgdl, average length of field", vec![]),
+                        ],
+                    ),
+                ],
+            )],
+        )))
+    }
+}
+
+/// A query in Lucene's `toString` spirit (`field:value`), for explanation descriptions.
+pub fn describe(q: &Q) -> String {
+    let text = |v: &J| match v {
+        J::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    let bound = |v: &Option<J>| v.as_ref().map_or("*".to_string(), &text);
+    match q {
+        Q::MatchAll(_) => "*:*".into(),
+        Q::MatchNone => "MatchNoDocsQuery(\"\")".into(),
+        Q::Term { field, value, .. } => format!("{field}:{}", text(value)),
+        Q::Terms { field, values, .. } => {
+            format!("{field}:({})", values.iter().map(&text).collect::<Vec<_>>().join(" "))
+        }
+        Q::Range {
+            field,
+            gt,
+            gte,
+            lt,
+            lte,
+            ..
+        } => format!(
+            "{field}:{}{} TO {}{}",
+            if gte.is_some() || gt.is_none() { '[' } else { '{' },
+            bound(if gte.is_some() { gte } else { gt }),
+            bound(if lte.is_some() { lte } else { lt }),
+            if lte.is_some() || lt.is_none() { ']' } else { '}' },
+        ),
+        Q::Exists { field, .. } => format!("FieldExistsQuery [field={field}]"),
+        Q::Ids(ids) => format!("_id:({})", ids.join(" ")),
+        Q::Prefix { field, value, .. } => format!("{field}:{value}*"),
+        Q::Bool {
+            must,
+            filter,
+            should,
+            must_not,
+            ..
+        } => {
+            let mut parts = Vec::new();
+            parts.extend(must.iter().map(|c| format!("+{}", describe(c))));
+            parts.extend(filter.iter().map(|c| format!("#{}", describe(c))));
+            parts.extend(should.iter().map(describe));
+            parts.extend(must_not.iter().map(|c| format!("-{}", describe(c))));
+            parts.join(" ")
+        }
+        Q::ConstantScore { filter, .. } => format!("ConstantScore({})", describe(filter)),
+        Q::DisMax { queries, .. } => {
+            format!("({})", queries.iter().map(describe).collect::<Vec<_>>().join(" | "))
+        }
+        Q::Match { field, query, .. } | Q::BoolPrefix { field, query, .. } => format!("{field}:{query}"),
+        Q::MatchPhrase { field, query, .. } => format!("{field}:\"{query}\""),
+        Q::MatchPhrasePrefix { field, query, .. } => format!("{field}:\"{query}*\""),
+        Q::MultiTerm { field, name, .. } => format!("{field}:{name}"),
+        Q::Fuzzy { field, value, .. } => format!("{field}:{value}~"),
+        Q::MultiMatch { fields, query, .. } => format!(
+            "({})",
+            fields
+                .iter()
+                .map(|(f, _)| format!("{f}:{query}"))
+                .collect::<Vec<_>>()
+                .join(" | ")
+        ),
+        Q::QueryString { .. } => "query_string".into(),
+        Q::GeoBox { field, .. } => format!("{field}:geo_bounding_box"),
+        Q::GeoShape { field, .. } => format!("{field}:geo_shape"),
+        Q::GeoDistance {
+            field,
+            lat,
+            lon,
+            meters,
+            ..
+        } => format!("{field}:{lat},{lon} +/- {meters} meters"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mapping::Mapping;
+
+    #[test]
+    fn fields_are_read_from_source_by_mapped_type() {
+        let mapping = Mapping::from_json(&json!({"properties": {
+            "k": {"type": "keyword", "ignore_above": 4},
+            "t": {"type": "text", "fields": {"raw": {"type": "keyword"}}},
+            "n": {"type": "long"},
+            "f": {"type": "float"},
+            "d": {"type": "date"},
+            "b": {"type": "boolean"},
+            "p": {"type": "geo_point"},
+            "o": {"properties": {"x": {"type": "integer"}}}
+        }}))
+        .unwrap();
+        let src = json!({
+            "k": ["b", "a", "toolong", "a"], "t": "Hello", "n": ["7", 3.9, 5], "f": 0.1,
+            "d": ["2026-01-02", 86400000], "b": "true", "p": {"lat": 1.5, "lon": 2},
+            "o": [{"x": 2}, {"x": "1"}], "extra": 1
+        });
+        let all = [FieldReq {
+            pattern: "*".into(),
+            format: None,
+        }];
+        let mut out = Map::new();
+        source_fields(&mapping, &src, &all, false, &mut out).unwrap();
+        assert_eq!(
+            J::Object(out),
+            json!({
+                "k": ["b", "a", "a"], "t": ["Hello"], "t.raw": ["Hello"], "n": [7, 3, 5], "f": [0.1],
+                "d": ["2026-01-02T00:00:00.000Z", "1970-01-02T00:00:00.000Z"], "b": [true],
+                "p": [{"type": "Point", "coordinates": [2.0, 1.5]}], "o.x": [2, 1]
+            })
+        );
+        // doc values order, a requested date format, and text refused by name but skipped by pattern
+        let reqs = [
+            FieldReq {
+                pattern: "k".into(),
+                format: None,
+            },
+            FieldReq {
+                pattern: "n".into(),
+                format: None,
+            },
+            FieldReq {
+                pattern: "d".into(),
+                format: Some("epoch_millis".into()),
+            },
+            FieldReq {
+                pattern: "t*".into(),
+                format: None,
+            },
+        ];
+        let mut out = Map::new();
+        source_fields(&mapping, &src, &reqs, true, &mut out).unwrap();
+        assert_eq!(
+            J::Object(out),
+            json!({"k": ["a", "b"], "n": [3, 5, 7], "d": ["86400000", "1767312000000"], "t.raw": ["Hello"]})
+        );
+        let text = [FieldReq {
+            pattern: "t".into(),
+            format: None,
+        }];
+        assert!(source_fields(&mapping, &src, &text, true, &mut Map::new()).is_err());
+    }
+
+    #[test]
+    fn source_paths_cross_arrays_and_dotted_keys() {
+        let src = json!({"a": [{"b": {"c": 1}}, {"b.c": [2, null, 3]}], "a.b.c": 4});
+        let mut out = Vec::new();
+        source_values(&src, "a.b.c", &mut out);
+        let mut got: Vec<i64> = out.iter().filter_map(|v| v.as_i64()).collect();
+        got.sort();
+        assert_eq!(got, vec![1, 2, 3, 4]);
+    }
+}

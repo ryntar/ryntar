@@ -5,6 +5,7 @@ use crate::error::{EsError, EsResult};
 use crate::index::{Dv, Index, SegState, ShardSnapshot};
 use crate::mapping::{FType, FieldDef};
 use crate::query::{self, ShardCtx, Q};
+use roaring::RoaringBitmap;
 use serde_json::{json, Map, Value as J};
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -25,6 +26,39 @@ pub enum SortField {
     Doc,
     ShardDoc,
     Field(String),
+    /// `_geo_distance`: distance from the nearest (or farthest) of the given points
+    Geo(Arc<GeoSort>),
+    /// `_script`: the value a script computes for the document
+    Script(Arc<ScriptSort>),
+}
+
+#[derive(Debug)]
+pub struct GeoSort {
+    pub field: String,
+    /// (lat, lon)
+    pub points: Vec<(f64, f64)>,
+    /// meters in the unit the distance is reported in
+    pub unit_m: f64,
+    pub plane: bool,
+    pub ignore_unmapped: bool,
+}
+
+#[derive(Debug)]
+pub struct ScriptSort {
+    pub prog: crate::script::Program,
+    pub params: std::collections::HashMap<String, crate::script::Val>,
+    /// `type: string` (otherwise the script yields a number)
+    pub string: bool,
+}
+
+/// Which value of a multi-valued field is the sort key.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SortMode {
+    Min,
+    Max,
+    Sum,
+    Avg,
+    Median,
 }
 
 #[derive(Clone, Debug)]
@@ -34,6 +68,20 @@ pub struct SortSpec {
     /// missing: _first → true
     pub missing_first: bool,
     pub missing_value: Option<J>,
+    /// `mode`; by default the smallest value ascending and the largest descending
+    pub mode: Option<SortMode>,
+}
+
+impl SortSpec {
+    pub fn score() -> SortSpec {
+        SortSpec {
+            field: SortField::Score,
+            desc: true,
+            missing_first: false,
+            missing_value: None,
+            mode: None,
+        }
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
@@ -122,6 +170,166 @@ pub struct SearchReq {
     pub version: bool,
     /// `seq_no_primary_term: true` — `_seq_no` and `_primary_term` in every hit
     pub seq_no: bool,
+    /// `min_score`: documents scoring lower do not match (hits, total and aggregations)
+    pub min_score: Option<f32>,
+    /// `terminate_after`: documents collected per shard before the query stops early (0 — no limit)
+    pub terminate_after: u64,
+    /// `explain: true` — `_explanation` in every hit
+    pub explain: bool,
+    /// `stored_fields`
+    pub stored: Stored,
+    /// `fields`: values read from `_source` and presented by the mapped type
+    pub fields: Vec<crate::hitfields::FieldReq>,
+    pub docvalue_fields: Vec<crate::hitfields::FieldReq>,
+    /// `script_fields`: (name, script)
+    pub script_fields: Vec<(String, Arc<ScriptSort>)>,
+    pub collapse: Option<Collapse>,
+    pub rescore: Vec<Rescore>,
+    /// `indices_boost`: (index name or pattern, boost); the first match applies
+    pub indices_boost: Vec<(String, f32)>,
+    pub profile: bool,
+    /// `timeout`: the instant after which shards stop and report what they have
+    pub deadline: Option<Instant>,
+}
+
+/// `stored_fields`: no field of this server is stored apart from `_source`, so the option only decides
+/// whether `_source` and the metadata are returned.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Stored {
+    /// option absent: `_source` by its own rules
+    Default,
+    /// `_none_`: neither `_source` nor `_id`
+    Nothing,
+    /// a list of stored fields: `_source` only if listed
+    Listed { source: bool },
+}
+
+/// `collapse`: one hit per distinct value of a field.
+#[derive(Clone, Debug)]
+pub struct Collapse {
+    pub field: String,
+    /// `inner_hits` definitions (name, request body)
+    pub inner_hits: Vec<(String, J)>,
+}
+
+/// `rescore`: the top documents of each shard are scored again by a second query.
+#[derive(Clone, Debug)]
+pub struct Rescore {
+    pub window: usize,
+    pub query: Q,
+    pub query_weight: f32,
+    pub rescore_weight: f32,
+    pub mode: RescoreMode,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum RescoreMode {
+    Total,
+    Multiply,
+    Avg,
+    Max,
+    Min,
+}
+
+fn parse_sort_mode(m: &Map<String, J>) -> EsResult<Option<SortMode>> {
+    Ok(match m.get("mode").and_then(|x| x.as_str()) {
+        None => None,
+        Some("min") => Some(SortMode::Min),
+        Some("max") => Some(SortMode::Max),
+        Some("sum") => Some(SortMode::Sum),
+        Some("avg") => Some(SortMode::Avg),
+        Some("median") => Some(SortMode::Median),
+        Some(other) => return Err(EsError::illegal(format!("Illegal sort mode: {other}"))),
+    })
+}
+
+fn parse_order(m: &Map<String, J>, default_desc: bool) -> EsResult<bool> {
+    match m.get("order").and_then(|x| x.as_str()) {
+        None => Ok(default_desc),
+        Some(o) if o.eq_ignore_ascii_case("desc") => Ok(true),
+        Some(o) if o.eq_ignore_ascii_case("asc") => Ok(false),
+        Some(o) => Err(EsError::illegal(format!("Unknown SortOrder [{o}]"))),
+    }
+}
+
+fn parse_geo_sort(m: &Map<String, J>) -> EsResult<SortSpec> {
+    let mut field = None;
+    for (k, v) in m {
+        match k.as_str() {
+            "order" | "unit" | "mode" | "distance_type" | "ignore_unmapped" => {}
+            "nested" | "nested_path" | "nested_filter" => {
+                return Err(EsError::unsupported(format!("sort option [{k}]")));
+            }
+            name => {
+                // one point, or an array of points; `[lon, lat]` is a single point
+                let pts: Vec<(f64, f64)> = match v {
+                    J::Array(a) if !(a.len() == 2 && a.iter().all(|x| x.is_number())) => a
+                        .iter()
+                        .map(crate::geo::parse_point)
+                        .collect::<Option<_>>()
+                        .ok_or_else(|| EsError::parsing("[_geo_distance] malformed point"))?,
+                    one => vec![crate::geo::parse_point(one)
+                        .ok_or_else(|| EsError::parsing("[_geo_distance] malformed point"))?],
+                };
+                if pts.is_empty() {
+                    return Err(EsError::parsing("[_geo_distance] requires at least one point"));
+                }
+                field = Some((name.to_string(), pts));
+            }
+        }
+    }
+    let (field, points) = field.ok_or_else(|| EsError::parsing("[_geo_distance] requires a field and a point"))?;
+    let unit = m.get("unit").and_then(|x| x.as_str()).unwrap_or("m");
+    let unit_m = crate::geo::unit_meters(unit)
+        .ok_or_else(|| EsError::illegal(format!("No matching distance unit found for [{unit}]")))?;
+    let plane = match m.get("distance_type").and_then(|x| x.as_str()) {
+        None | Some("arc") => false,
+        Some("plane") => true,
+        Some(other) => return Err(EsError::illegal(format!("No GeoDistance defined for [{other}]"))),
+    };
+    let mode = parse_sort_mode(m)?;
+    if matches!(mode, Some(SortMode::Sum)) {
+        return Err(EsError::illegal(
+            "sort_mode [sum] isn't supported for sorting by geo distance",
+        ));
+    }
+    Ok(SortSpec {
+        field: SortField::Geo(Arc::new(GeoSort {
+            field,
+            points,
+            unit_m,
+            plane,
+            ignore_unmapped: m.get("ignore_unmapped").and_then(|x| x.as_bool()).unwrap_or(false),
+        })),
+        desc: parse_order(m, false)?,
+        missing_first: false,
+        missing_value: None,
+        mode,
+    })
+}
+
+fn parse_script_sort(m: &Map<String, J>) -> EsResult<SortSpec> {
+    let script = m
+        .get("script")
+        .ok_or_else(|| EsError::parsing("[_script] requires [script]"))?;
+    let string = match m.get("type").and_then(|x| x.as_str()) {
+        Some("number") => false,
+        Some("string") => true,
+        Some(other) => {
+            return Err(EsError::illegal(format!(
+                "script sort of type [{other}] is not supported: use [number] or [string]"
+            )))
+        }
+        None => return Err(EsError::parsing("[_script] requires [type]")),
+    };
+    let (prog, params) = crate::script::parse_script(script)?;
+    Ok(SortSpec {
+        field: SortField::Script(Arc::new(ScriptSort { prog, params, string })),
+        desc: parse_order(m, false)?,
+        missing_first: false,
+        missing_value: None,
+        mode: None,
+    })
 }
 
 fn parse_sort_item(v: &J) -> EsResult<SortSpec> {
@@ -133,23 +341,22 @@ fn parse_sort_item(v: &J) -> EsResult<SortSpec> {
             f => SortField::Field(f.to_string()),
         };
         let default_desc = matches!(field, SortField::Score);
-        let (mut desc, mut missing_first, mut missing_value) = (default_desc, false, None);
+        let (mut desc, mut missing_first, mut missing_value, mut mode) = (default_desc, false, None, None);
         match opts {
             Some(J::String(o)) => desc = o.eq_ignore_ascii_case("desc"),
             Some(J::Object(m)) => {
-                if let Some(o) = m.get("order").and_then(|x| x.as_str()) {
-                    desc = o.eq_ignore_ascii_case("desc");
-                }
+                desc = parse_order(m, default_desc)?;
                 match m.get("missing") {
                     Some(J::String(s)) if s == "_first" => missing_first = true,
                     Some(J::String(s)) if s == "_last" => {}
                     Some(J::Null) | None => {}
                     Some(x) => missing_value = Some(x.clone()),
                 }
+                mode = parse_sort_mode(m)?;
                 for k in m.keys() {
                     if !matches!(
                         k.as_str(),
-                        "order" | "missing" | "unmapped_type" | "format" | "numeric_type"
+                        "order" | "missing" | "unmapped_type" | "format" | "numeric_type" | "mode"
                     ) {
                         return Err(EsError::unsupported(format!("sort option [{k}]")));
                     }
@@ -163,16 +370,19 @@ fn parse_sort_item(v: &J) -> EsResult<SortSpec> {
             desc,
             missing_first,
             missing_value,
+            mode,
         })
     };
     match v {
         J::String(s) => mk(s, None),
         J::Object(m) if m.len() == 1 => {
             let (k, o) = m.iter().next().ok_or_else(|| EsError::parsing("[sort] empty"))?;
-            if k == "_script" || k == "_geo_distance" {
-                return Err(EsError::unsupported(format!("sort by [{k}]")));
+            match (k.as_str(), o) {
+                ("_geo_distance", J::Object(g)) => parse_geo_sort(g),
+                ("_script", J::Object(sc)) => parse_script_sort(sc),
+                ("_geo_distance" | "_script", _) => Err(EsError::parsing(format!("[{k}] malformed"))),
+                _ => mk(k, Some(o)),
             }
-            mk(k, Some(o))
         }
         _ => Err(EsError::parsing("[sort] malformed")),
     }
@@ -231,13 +441,17 @@ impl SearchReq {
                     | "explain"
                     | "min_score"
                     | "terminate_after"
+                    | "fields"
+                    | "docvalue_fields"
+                    | "script_fields"
+                    | "collapse"
+                    | "rescore"
+                    | "indices_boost"
+                    | "profile"
+                    | "stats"
+                    | "ext"
             ) {
                 return Err(EsError::parsing(format!("Unknown key for a START_OBJECT in [{k}].")));
-            }
-        }
-        for k in ["explain", "min_score", "terminate_after", "stored_fields"] {
-            if o.contains_key(k) {
-                return Err(EsError::unsupported(format!("search option [{k}]")));
             }
         }
         let param = |n: &str| params.iter().rev().find(|(k, _)| k == n).map(|(_, v)| v.clone());
@@ -269,6 +483,206 @@ impl SearchReq {
             Some(x) => vec![parse_sort_item(x)?],
         };
         let explicit_sort = !sort.is_empty();
+        let flag = |k: &str| -> EsResult<bool> {
+            let text = match (o.get(k), param(k)) {
+                (Some(J::Bool(b)), _) => return Ok(*b),
+                (Some(J::String(s)), _) => s.clone(),
+                (None, Some(s)) => s,
+                (None, None) => return Ok(false),
+                _ => String::new(),
+            };
+            match text.as_str() {
+                "true" => Ok(true),
+                "false" => Ok(false),
+                _ => Err(EsError::illegal(format!(
+                    "Failed to parse value [{text}] as only [true] or [false] are allowed."
+                ))),
+            }
+        };
+        let min_score = match o.get("min_score") {
+            None | Some(J::Null) => None,
+            Some(v) => Some(
+                v.as_f64()
+                    .or_else(|| v.as_str().and_then(|x| x.parse().ok()))
+                    .ok_or_else(|| EsError::parsing("[min_score] must be a number"))? as f32,
+            ),
+        };
+        let terminate_after = num("terminate_after", 0)? as u64;
+        let stored = match o.get("stored_fields") {
+            None => match param("stored_fields").as_deref() {
+                None => Stored::Default,
+                Some("_none_") => Stored::Nothing,
+                Some(list) => Stored::Listed {
+                    source: list.split(',').any(|f| f == "_source"),
+                },
+            },
+            Some(J::String(x)) if x == "_none_" => Stored::Nothing,
+            Some(J::String(x)) => Stored::Listed { source: x == "_source" },
+            Some(J::Array(a)) => Stored::Listed {
+                source: a.iter().any(|x| x.as_str() == Some("_source")),
+            },
+            Some(_) => return Err(EsError::parsing("[stored_fields] malformed")),
+        };
+        if stored == Stored::Nothing && o.get("_source").is_some_and(|x| x != &J::Bool(false)) {
+            return Err(EsError::illegal(
+                "[stored_fields] cannot be disabled if [_source] is requested",
+            ));
+        }
+        let field_list = |k: &str| -> EsResult<Vec<crate::hitfields::FieldReq>> {
+            match (o.get(k), param(k)) {
+                (Some(v), _) => crate::hitfields::parse_field_list(k, v),
+                (None, Some(list)) => Ok(list
+                    .split(',')
+                    .filter(|f| !f.is_empty())
+                    .map(|f| crate::hitfields::FieldReq {
+                        pattern: f.to_string(),
+                        format: None,
+                    })
+                    .collect()),
+                (None, None) => Ok(vec![]),
+            }
+        };
+        let mut script_fields = Vec::new();
+        for (name, def) in o.get("script_fields").and_then(|x| x.as_object()).into_iter().flatten() {
+            let script = def
+                .get("script")
+                .ok_or_else(|| EsError::parsing(format!("[script_fields] [{name}] requires [script]")))?;
+            let (prog, params) = crate::script::parse_script(script)?;
+            script_fields.push((
+                name.clone(),
+                Arc::new(ScriptSort {
+                    prog,
+                    params,
+                    string: false,
+                }),
+            ));
+        }
+        let collapse = match o.get("collapse") {
+            None | Some(J::Null) => None,
+            Some(c) => {
+                let field = c
+                    .get("field")
+                    .and_then(|x| x.as_str())
+                    .ok_or_else(|| EsError::parsing("[collapse] requires [field]"))?
+                    .to_string();
+                let mut inner_hits = Vec::new();
+                let defs: Vec<&J> = match c.get("inner_hits") {
+                    None | Some(J::Null) => vec![],
+                    Some(J::Array(a)) => a.iter().collect(),
+                    Some(one) => vec![one],
+                };
+                for d in defs {
+                    let name = d.get("name").and_then(|x| x.as_str()).unwrap_or(&field).to_string();
+                    if inner_hits.iter().any(|(n, _)| *n == name) {
+                        return Err(EsError::illegal(format!(
+                            "[inner_hits] already contains an entry for key [{name}]"
+                        )));
+                    }
+                    inner_hits.push((name, d.clone()));
+                }
+                Some(Collapse { field, inner_hits })
+            }
+        };
+        let mut rescore = Vec::new();
+        let rescore_defs: Vec<&J> = match o.get("rescore") {
+            None | Some(J::Null) => vec![],
+            Some(J::Array(a)) => a.iter().collect(),
+            Some(one) => vec![one],
+        };
+        for d in rescore_defs {
+            let qd = d
+                .get("query")
+                .ok_or_else(|| EsError::parsing("[rescore] requires [query]: other rescorers are not supported"))?;
+            let weight = |k: &str| qd.get(k).and_then(|x| x.as_f64()).unwrap_or(1.0) as f32;
+            rescore.push(Rescore {
+                window: d.get("window_size").and_then(|x| x.as_u64()).unwrap_or(10) as usize,
+                query: query::parse(
+                    qd.get("rescore_query")
+                        .ok_or_else(|| EsError::parsing("[rescore] [query] requires [rescore_query]"))?,
+                )?,
+                query_weight: weight("query_weight"),
+                rescore_weight: weight("rescore_query_weight"),
+                mode: match qd.get("score_mode").and_then(|x| x.as_str()) {
+                    None | Some("total") => RescoreMode::Total,
+                    Some("multiply") => RescoreMode::Multiply,
+                    Some("avg") => RescoreMode::Avg,
+                    Some("max") => RescoreMode::Max,
+                    Some("min") => RescoreMode::Min,
+                    Some(other) => return Err(EsError::illegal(format!("[rescore] illegal score_mode [{other}]"))),
+                },
+            });
+        }
+        if !rescore.is_empty() && sort.iter().any(|x| !matches!(x.field, SortField::Score)) {
+            return Err(EsError::new(
+                400,
+                "action_request_validation_exception",
+                "Validation Failed: 1: Cannot use [sort] option in conjunction with [rescore].;",
+            ));
+        }
+        if let Some(r) = rescore.iter().find(|r| r.window > query::limits::MAX_RESCORE_WINDOW) {
+            return Err(EsError::illegal(format!(
+                "Rescore window [{}] is too large. It must be less than [{}]. This prevents allocating massive heaps for storing the results to be rescored. This limit can be set by changing the [index.max_rescore_window] index level setting.",
+                r.window,
+                query::limits::MAX_RESCORE_WINDOW
+            )));
+        }
+        if collapse.is_some() && !rescore.is_empty() {
+            return Err(EsError::illegal("cannot use `collapse` in conjunction with `rescore`"));
+        }
+        if collapse.is_some() && o.contains_key("search_after") && sort.len() != 1 {
+            return Err(EsError::illegal(
+                "Cannot use [collapse] in conjunction with [search_after] unless the search is sorted on the same field. Multiple sort fields are not allowed.",
+            ));
+        }
+        let mut indices_boost = Vec::new();
+        match o.get("indices_boost") {
+            None | Some(J::Null) => {}
+            Some(J::Array(a)) => {
+                for e in a {
+                    let m = e
+                        .as_object()
+                        .filter(|m| m.len() == 1)
+                        .ok_or_else(|| EsError::parsing("[indices_boost] entries must be objects with one index"))?;
+                    for (k, b) in m {
+                        indices_boost.push((
+                            k.clone(),
+                            b.as_f64()
+                                .ok_or_else(|| EsError::parsing("[indices_boost] boost must be a number"))?
+                                as f32,
+                        ));
+                    }
+                }
+            }
+            Some(J::Object(m)) => {
+                for (k, b) in m {
+                    indices_boost.push((
+                        k.clone(),
+                        b.as_f64()
+                            .ok_or_else(|| EsError::parsing("[indices_boost] boost must be a number"))?
+                            as f32,
+                    ));
+                }
+            }
+            Some(_) => return Err(EsError::parsing("[indices_boost] malformed")),
+        }
+        let deadline = match (
+            o.get("timeout").and_then(|x| x.as_str()).map(String::from),
+            param("timeout"),
+        ) {
+            (Some(t), _) | (None, Some(t)) => {
+                if t == "-1" {
+                    None
+                } else {
+                    let d = crate::util::parse_duration(&t).ok_or_else(|| {
+                        EsError::parsing(format!(
+                            "failed to parse setting [timeout] with value [{t}] as a time value: unit is missing or unrecognized"
+                        ))
+                    })?;
+                    Some(Instant::now() + d)
+                }
+            }
+            (None, None) => None,
+        };
         let track_total = match o.get("track_total_hits") {
             Some(J::Bool(true)) => Some(u64::MAX),
             Some(J::Bool(false)) => None,
@@ -323,9 +737,39 @@ impl SearchReq {
             track_scores: o.get("track_scores").and_then(|x| x.as_bool()).unwrap_or(false),
             post_filter: o.get("post_filter").map(query::parse).transpose()?,
             cursor: None,
-            version: o.get("version").and_then(|x| x.as_bool()).unwrap_or(false),
-            seq_no: o.get("seq_no_primary_term").and_then(|x| x.as_bool()).unwrap_or(false),
+            version: flag("version")?,
+            seq_no: flag("seq_no_primary_term")?,
+            min_score,
+            terminate_after,
+            explain: flag("explain")?,
+            stored,
+            fields: field_list("fields")?,
+            docvalue_fields: field_list("docvalue_fields")?,
+            script_fields,
+            collapse,
+            rescore,
+            indices_boost,
+            profile: flag("profile")?,
+            deadline,
         })
+    }
+
+    /// Boost of an index from `indices_boost` (the first entry whose name or pattern matches).
+    fn index_boost(&self, index: &str) -> f32 {
+        self.indices_boost
+            .iter()
+            .find(|(p, _)| p == index || crate::util::wildcard(p, index))
+            .map_or(1.0, |(_, b)| *b)
+    }
+
+    /// Whether the shard may take the shortcuts that assume a plain top-N query.
+    fn plain(&self, index: &str) -> bool {
+        self.min_score.is_none()
+            && self.terminate_after == 0
+            && self.rescore.is_empty()
+            && self.collapse.is_none()
+            && self.deadline.is_none()
+            && self.index_boost(index) == 1.0
     }
 
     fn needs_scores(&self) -> bool {
@@ -335,9 +779,17 @@ impl SearchReq {
                 .aggs
                 .as_ref()
                 .is_some_and(|a| a.to_string().contains("\"top_hits\""));
-        hits && (!self.explicit_sort
-            || self.track_scores
-            || self.sort.iter().any(|s| matches!(s.field, SortField::Score)))
+        self.min_score.is_some()
+            || (hits
+                && (!self.explicit_sort
+                    || self.track_scores
+                    || !self.rescore.is_empty()
+                    || self.script_fields.iter().any(|(_, f)| f.prog.uses_score())
+                    || self.sort.iter().any(|s| match &s.field {
+                        SortField::Score => true,
+                        SortField::Script(sc) => sc.prog.uses_score(),
+                        _ => false,
+                    })))
     }
 }
 
@@ -426,7 +878,31 @@ enum KeySrc {
     FMax(Arc<Dv>, Arc<crate::index::MultiCol>, SK),
     IMax(Arc<Dv>, Arc<crate::index::MultiCol>, SK),
     SMax(Arc<Dv>, Arc<crate::index::MultiCol>, Option<Arc<str>>),
+    /// Sort modes `sum`, `avg`, `median` over a multi-valued numeric column: a fractional key, or (`true`)
+    /// one rounded to an integer as an integer field sorts.
+    Agg(Arc<Dv>, Arc<crate::index::MultiCol>, SortMode, bool, SK),
+    /// Distance from the query points, in the requested unit; `true` — the farthest point counts (mode `max`).
+    Geo(Arc<Dv>, Arc<Dv>, Arc<GeoSort>, Option<SortMode>, bool),
+    /// A script per row. The first runtime error is kept aside and raised once the segment is done, so the
+    /// key functions of ordinary sorts stay infallible.
+    Script(
+        crate::hitfields::SegBinding,
+        Arc<ScriptSort>,
+        std::sync::Mutex<Option<EsError>>,
+    ),
     Missing(SK),
+}
+
+/// The runtime error a script sort hit on this segment, if any.
+fn key_errors(srcs: &[KeySrc]) -> EsResult<()> {
+    for s in srcs {
+        if let KeySrc::Script(_, _, err) = s {
+            if let Some(e) = err.lock().ok().and_then(|mut e| e.take()) {
+                return Err(e);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn key_sources(specs: &[SortSpec], ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Vec<KeySrc>> {
@@ -436,6 +912,33 @@ fn key_sources(specs: &[SortSpec], ctx: &ShardCtx<'_>, st: &SegState) -> EsResul
             SortField::Score => KeySrc::Score,
             SortField::Doc => KeySrc::Doc,
             SortField::ShardDoc => KeySrc::ShardDoc,
+            SortField::Geo(g) => match ctx.mapping.get(&g.field) {
+                Some(f) if matches!(f.ty, FType::GeoPoint) => {
+                    // an ascending sort takes the nearest of several query points, a descending one the farthest
+                    let far = matches!(s.mode, Some(SortMode::Max)) || (s.mode.is_none() && s.desc);
+                    KeySrc::Geo(st.seg.dv(f.col)?, st.seg.dv(f.col + 1)?, g.clone(), s.mode, far)
+                }
+                Some(f) => {
+                    return Err(EsError::illegal(format!(
+                        "unable to apply geo distance sort to field [{}] of type [{}]",
+                        g.field,
+                        f.ty.name()
+                    )))
+                }
+                None if g.ignore_unmapped => KeySrc::Missing(SK::F(f64::INFINITY)),
+                None => {
+                    return Err(EsError::new(
+                        400,
+                        "query_shard_exception",
+                        format!("failed to find mapper for [{}] for geo distance based sort", g.field),
+                    ))
+                }
+            },
+            SortField::Script(sc) => KeySrc::Script(
+                crate::hitfields::SegBinding::new(&sc.prog.fields(), ctx, st)?,
+                sc.clone(),
+                std::sync::Mutex::new(None),
+            ),
             SortField::Field(name) => match ctx.mapping.get(name) {
                 None => KeySrc::Missing(missing_num(s, false).unwrap_or(SK::S(None))),
                 Some(f) if f.ty.is_text() => {
@@ -445,7 +948,29 @@ fn key_sources(specs: &[SortSpec], ctx: &ShardCtx<'_>, st: &SegState) -> EsResul
                 }
                 Some(f) => {
                     let dv = st.seg.dv(f.col)?;
-                    let mv = if s.desc { st.seg.multi.get(&f.col).cloned() } else { None };
+                    let multi = st.seg.multi.get(&f.col);
+                    if let (Some(mode @ (SortMode::Sum | SortMode::Avg | SortMode::Median)), true) =
+                        (s.mode, matches!(f.ty, FType::Keyword { .. }))
+                    {
+                        return Err(EsError::illegal(format!(
+                            "sort mode [{}] is not supported for field [{name}] of type [keyword]: use [min] or [max]",
+                            format!("{mode:?}").to_lowercase()
+                        )));
+                    }
+                    if let (Some(mode @ (SortMode::Sum | SortMode::Avg | SortMode::Median)), Some(mv)) =
+                        (s.mode, multi)
+                    {
+                        let int = !f.ty.is_float();
+                        out.push(KeySrc::Agg(dv, mv.clone(), mode, int, missing_num(s, int)?));
+                        continue;
+                    }
+                    // the column holds the smallest value; the largest one needs the further values
+                    let largest = match s.mode {
+                        Some(SortMode::Max) => true,
+                        Some(_) => false,
+                        None => s.desc,
+                    };
+                    let mv = if largest { multi.cloned() } else { None };
                     match (&f.ty, mv) {
                         (FType::Keyword { .. }, mv) => {
                             let m = s.missing_value.as_ref().map(|v| Arc::from(v.as_str().map(String::from).unwrap_or_else(|| v.to_string())));
@@ -467,6 +992,7 @@ fn key_sources(specs: &[SortSpec], ctx: &ShardCtx<'_>, st: &SegState) -> EsResul
     Ok(out)
 }
 
+#[inline]
 fn make_key(k: &KeySrc, row: u32, score: f32, doc: i64, shard_doc: i64) -> SK {
     match k {
         KeySrc::Score => SK::Score(score),
@@ -490,6 +1016,94 @@ fn make_key(k: &KeySrc, row: u32, score: f32, doc: i64, shard_doc: i64) -> SK {
             _ => SK::S(dv.str_arc(row as usize).or_else(|| m.clone())),
         },
         KeySrc::Missing(m) => m.clone(),
+        KeySrc::Agg(..) | KeySrc::Geo(..) | KeySrc::Script(..) => make_key_rare(k, row, score),
+    }
+}
+
+/// Keys of the uncommon sorts (value modes over arrays, distance, script). Kept out of `make_key` so that the
+/// function the row loops call stays small enough to inline.
+#[cold]
+#[inline(never)]
+fn make_key_rare(k: &KeySrc, row: u32, score: f32) -> SK {
+    match k {
+        KeySrc::Agg(dv, mv, mode, int, m) => {
+            let Some(first) = dv.f64(row as usize) else {
+                return m.clone();
+            };
+            let r = mv.range(row);
+            let at = |i: usize| match &mv.vals {
+                crate::index::MvVals::F(v) => v[r.start + i],
+                crate::index::MvVals::I(v) => v[r.start + i] as f64,
+                crate::index::MvVals::K(_) => f64::NAN,
+            };
+            // all values of the row, ascending: the column value, then the further ones
+            let n = r.len() + 1;
+            let get = |i: usize| if i == 0 { first } else { at(i - 1) };
+            let x = match mode {
+                SortMode::Sum => (0..n).map(get).sum::<f64>(),
+                SortMode::Avg => (0..n).map(get).sum::<f64>() / n as f64,
+                _ if n % 2 == 1 => get(n / 2),
+                _ => (get(n / 2 - 1) + get(n / 2)) / 2.0,
+            };
+            if *int {
+                SK::I(x.round() as i64)
+            } else {
+                SK::F(x)
+            }
+        }
+        KeySrc::Geo(lat, lon, g, mode, far) => match (lat.f64(row as usize), lon.f64(row as usize)) {
+            (Some(la), Some(lo)) => {
+                let dist = |p: &(f64, f64)| {
+                    if g.plane {
+                        crate::geo::plane_m(la, lo, p.0, p.1)
+                    } else {
+                        crate::geo::haversine_m(la, lo, p.0, p.1)
+                    }
+                };
+                let mut all: Vec<f64> = g.points.iter().map(dist).collect();
+                let d = match mode {
+                    Some(SortMode::Avg) => all.iter().sum::<f64>() / all.len() as f64,
+                    Some(SortMode::Median) => {
+                        all.sort_by(|a, b| cmp_f64(*a, *b));
+                        let n = all.len();
+                        if n % 2 == 1 {
+                            all[n / 2]
+                        } else {
+                            (all[n / 2 - 1] + all[n / 2]) / 2.0
+                        }
+                    }
+                    _ if *far => all.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                    _ => all.iter().copied().fold(f64::INFINITY, f64::min),
+                };
+                SK::F(d / g.unit_m)
+            }
+            _ => SK::F(f64::INFINITY),
+        },
+        KeySrc::Script(bind, sc, err) => {
+            let fail = |e: EsError| {
+                if let Ok(mut slot) = err.lock() {
+                    slot.get_or_insert(e);
+                }
+                if sc.string {
+                    SK::S(None)
+                } else {
+                    SK::F(f64::NAN)
+                }
+            };
+            match sc.prog.eval(&sc.params, &bind.row(row, score)) {
+                Ok(crate::script::Val::Num(x)) if !sc.string => SK::F(x),
+                Ok(crate::script::Val::Bool(b)) if !sc.string => SK::F(b as i64 as f64),
+                Ok(crate::script::Val::Str(x)) if sc.string => SK::S(Some(Arc::from(x.as_str()))),
+                Ok(v) if sc.string => SK::S(Some(Arc::from(v.to_json().to_string().as_str()))),
+                Ok(_) => fail(EsError::new(
+                    400,
+                    "script_exception",
+                    "runtime error: a script sort of type [number] must return a number",
+                )),
+                Err(e) => fail(e),
+            }
+        }
+        _ => SK::S(None),
     }
 }
 
@@ -540,6 +1154,8 @@ fn after_for_segment(specs: &[SortSpec], after: &[SK], srcs: &[KeySrc]) -> EsRes
             SortField::Score => "_score",
             SortField::Doc => "_doc",
             SortField::ShardDoc => "_shard_doc",
+            SortField::Geo(_) => "_geo_distance",
+            SortField::Script(_) => "_script",
         };
         EsError::illegal(format!("Failed to parse search_after value for field [{field}]."))
     };
@@ -564,6 +1180,9 @@ fn after_for_segment(specs: &[SortSpec], after: &[SK], srcs: &[KeySrc]) -> EsRes
                 KeySrc::F(_, m) | KeySrc::FMax(_, _, m) => (SK::F(0.0), Some(m.clone())),
                 KeySrc::I(_, m) | KeySrc::IMax(_, _, m) => (SK::I(0), Some(m.clone())),
                 KeySrc::S(_, m) | KeySrc::SMax(_, _, m) => (SK::S(None), Some(SK::S(m.clone()))),
+                KeySrc::Agg(_, _, _, int, m) => (if *int { SK::I(0) } else { SK::F(0.0) }, Some(m.clone())),
+                KeySrc::Geo(..) => (SK::F(0.0), Some(SK::F(f64::INFINITY))),
+                KeySrc::Script(_, sc, _) => (if sc.string { SK::S(None) } else { SK::F(0.0) }, None),
                 KeySrc::Missing(m) => (m.clone(), Some(m.clone())),
             };
             Ok(match (a, &like) {
@@ -601,6 +1220,87 @@ pub struct ShardResult {
     pub cands: Vec<Cand>,
     pub aggs: Option<aggs::ShardAggs>,
     pub max_score: f32,
+    /// `terminate_after` stopped the shard before it saw every matching document
+    pub terminated: bool,
+    /// `timeout` passed before the shard finished: the result covers the segments visited so far
+    pub timed_out: bool,
+}
+
+/// Value of the collapse field as a group key (floats by their bits).
+#[derive(PartialEq, Eq, Hash)]
+enum GroupKey {
+    I(i64),
+    F(u64),
+    S(Option<Arc<str>>),
+}
+
+impl GroupKey {
+    fn of(k: &SK) -> GroupKey {
+        match k {
+            SK::I(x) => GroupKey::I(*x),
+            SK::F(x) => GroupKey::F(x.to_bits()),
+            SK::Score(x) => GroupKey::F((*x as f64).to_bits()),
+            SK::S(s) => GroupKey::S(s.clone()),
+        }
+    }
+}
+
+/// Key source of the `collapse` field on a segment: the value itself, `null` for documents without one.
+fn collapse_source(c: &Collapse, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<KeySrc> {
+    let f = ctx
+        .mapping
+        .get(&c.field)
+        .ok_or_else(|| EsError::illegal(format!("no mapping found for `{}` in order to collapse on", c.field)))?;
+    let dv = st.seg.dv(f.col)?;
+    Ok(match &f.ty {
+        FType::Keyword { .. } => KeySrc::S(dv, None),
+        t if t.is_float() => KeySrc::F(dv, SK::S(None)),
+        t if t.is_integer() => KeySrc::I(dv, SK::S(None)),
+        t => {
+            return Err(EsError::illegal(format!(
+                "collapse is not supported for the field [{}] of the type [{}]",
+                c.field,
+                t.name()
+            )))
+        }
+    })
+}
+
+/// `rescore`: the best `window` candidates of the shard get a second score from another query.
+fn apply_rescore(ctx: &ShardCtx<'_>, t: &Target, req: &SearchReq, cands: &mut [Cand]) -> EsResult<()> {
+    for r in &req.rescore {
+        let n = r.window.min(cands.len());
+        let window = &mut cands[..n];
+        let mut segs: Vec<usize> = window.iter().map(|c| c.seg).collect();
+        segs.sort_unstable();
+        segs.dedup();
+        for si in segs {
+            let res = ctx.eval(&r.query, &t.snap.segs[si], true)?;
+            for c in window.iter_mut().filter(|c| c.seg == si) {
+                let first = c.score * r.query_weight;
+                c.score = if res.docs.contains(c.row) {
+                    let second = res.scores.as_ref().map_or(0.0, |s| s[c.row as usize]) * r.rescore_weight;
+                    match r.mode {
+                        RescoreMode::Total => first + second,
+                        RescoreMode::Multiply => first * second,
+                        RescoreMode::Avg => (first + second) / 2.0,
+                        RescoreMode::Max => first.max(second),
+                        RescoreMode::Min => first.min(second),
+                    }
+                } else {
+                    first
+                };
+                c.keys[0] = SK::Score(c.score);
+            }
+        }
+        window.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(Ordering::Equal)
+                .then(a.doc.cmp(&b.doc))
+        });
+    }
+    Ok(())
 }
 
 /// Execute the query on a single shard.
@@ -622,8 +1322,14 @@ pub fn run_shard(
         Some(a) => Some(aggs::ShardAggs::new(a, &ctx)?),
         None => None,
     };
+    let boost = req.index_boost(&t.index.name);
+    let plain = req.plain(&t.index.name);
+    let (mut seen, mut terminated, mut timed_out) = (0u64, false, false);
+    // collapse: the best candidate of every group seen so far
+    let mut groups: std::collections::HashMap<GroupKey, Cand> = std::collections::HashMap::new();
     // top-N by a single term with postings block pruning by the score upper bound (no dense vectors)
     if agg.is_none()
+        && plain
         && req.post_filter.is_none()
         && after.is_none()
         && req.cursor.is_none()
@@ -697,6 +1403,8 @@ pub fn run_shard(
                 cands,
                 aggs: None,
                 max_score,
+                terminated: false,
+                timed_out: false,
             });
         }
     }
@@ -714,16 +1422,48 @@ pub fn run_shard(
                 desc,
                 missing_first,
                 missing_value: None,
+                mode: None,
             }),
             Some((sf, sdesc)),
         ) => *f == sf && *desc == sdesc && !*missing_first,
         _ => false,
     };
     for (si, st) in t.snap.segs.iter().enumerate() {
-        let res = ctx.eval(&req.query, st, true)?;
-        let mut docs = res.docs;
+        if !plain {
+            if terminated {
+                break;
+            }
+            // the deadline is looked at between segments: a segment, once started, is finished
+            if si > 0 && req.deadline.is_some_and(|d| Instant::now() >= d) {
+                timed_out = true;
+                break;
+            }
+        }
+        let mut res = ctx.eval(&req.query, st, true)?;
+        let mut docs = std::mem::take(&mut res.docs);
         if let Some(d) = &st.deletes {
             docs -= &**d;
+        }
+        if !plain {
+            if boost != 1.0 {
+                if let Some(s) = res.scores.as_mut() {
+                    s.iter_mut().for_each(|x| *x *= boost);
+                }
+            }
+            if let (Some(min), Some(s)) = (req.min_score, res.scores.as_ref()) {
+                let low: RoaringBitmap = docs.iter().filter(|r| s[*r as usize] < min).collect();
+                docs -= low;
+            }
+            if req.terminate_after > 0 {
+                let left = req.terminate_after - seen;
+                if docs.len() >= left {
+                    terminated = true;
+                    if let Some(first_out) = docs.select(left as u32) {
+                        docs.remove_range(first_out..);
+                    }
+                }
+                seen += docs.len();
+            }
         }
         if let Some(a) = agg.as_mut() {
             a.collect(&ctx, st, &docs, res.scores.as_deref())?;
@@ -732,6 +1472,51 @@ pub fn run_shard(
             docs &= ctx.eval(pf, st, false)?.docs;
         }
         total += docs.len();
+        if let (Some(col), true) = (&req.collapse, k > 0) {
+            let srcs = key_sources(specs, &ctx, st)?;
+            let group_src = collapse_source(col, &ctx, st)?;
+            let after_seg = after.map(|a| after_for_segment(specs, a, &srcs)).transpose()?;
+            for row in &docs {
+                let score = res.scores.as_ref().map_or(f32::NAN, |s| s[row as usize]);
+                if score > max_score {
+                    max_score = score;
+                }
+                let doc = doc_base + row as i64;
+                let shard_doc = ((shard_idx as i64) << 32) | doc;
+                let mut keys = make_keys(&srcs, row, score, doc, shard_doc);
+                if let Some(a) = &after_seg {
+                    if cmp_keys(specs, &keys, a) != Ordering::Greater {
+                        continue;
+                    }
+                }
+                // the group value travels as one more key after the sort keys (see `Collapse`)
+                let group = make_key(&group_src, row, score, doc, shard_doc);
+                let gk = GroupKey::of(&group);
+                keys.push(group);
+                let cand = Cand {
+                    keys,
+                    shard_idx,
+                    seg: si,
+                    row,
+                    score,
+                    doc,
+                };
+                match groups.entry(gk) {
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert(cand);
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut e) => {
+                        // rows arrive in doc order: an equal candidate does not displace the earlier one
+                        if cmp_keys(specs, &cand.keys, &e.get().keys) == Ordering::Less {
+                            e.insert(cand);
+                        }
+                    }
+                }
+            }
+            key_errors(&srcs)?;
+            doc_base += st.seg.rows as i64;
+            continue;
+        }
         if k > 0 {
             let srcs = key_sources(specs, &ctx, st)?;
             let after_seg = after.map(|a| after_for_segment(specs, a, &srcs)).transpose()?;
@@ -794,6 +1579,7 @@ pub fn run_shard(
                 if cands.len() > 4 * k + 1024 {
                     trim(&mut cands, specs, k);
                 }
+                key_errors(&srcs)?;
                 doc_base += st.seg.rows as i64;
                 continue;
             }
@@ -845,6 +1631,7 @@ pub fn run_shard(
                     worst = cands.last().map(|c| c.keys.clone());
                 }
             }
+            key_errors(&srcs)?;
         } else if need_scores {
             if let Some(s) = &res.scores {
                 for row in &docs {
@@ -854,12 +1641,21 @@ pub fn run_shard(
         }
         doc_base += st.seg.rows as i64;
     }
+    if req.collapse.is_some() {
+        cands = groups.into_values().collect();
+    }
     trim(&mut cands, specs, k);
+    if !req.rescore.is_empty() {
+        apply_rescore(&ctx, t, req, &mut cands)?;
+        max_score = cands.iter().map(|c| c.score).fold(f32::NEG_INFINITY, f32::max);
+    }
     Ok(ShardResult {
         total,
         cands,
         aggs: agg,
         max_score,
+        terminated,
+        timed_out,
     })
 }
 
@@ -944,6 +1740,10 @@ fn sort_value_json(k: &SK) -> J {
 pub fn score_json(s: f32) -> J {
     if s.is_nan() {
         return J::Null;
+    }
+    // a float prints with its fraction, as Java does: `1.0`, not `1`
+    if s.fract() == 0.0 && s.abs() < 1e15 {
+        return serde_json::Number::from_f64(s as f64).map_or(J::Null, J::Number);
     }
     let txt = format!("{s}");
     serde_json::from_str(&txt).unwrap_or(J::Null)
@@ -1071,7 +1871,11 @@ impl ShardExec for Local<'_> {
         fetch(self.0, page, req, specs)
     }
     fn describe(&self, i: usize) -> (String, u32, String) {
-        (self.0[i].index.name.clone(), self.0[i].shard, "local".into())
+        (
+            self.0[i].index.name.clone(),
+            self.0[i].shard,
+            crate::obs::node_id().to_string(),
+        )
     }
 }
 
@@ -1079,12 +1883,7 @@ impl ShardExec for Local<'_> {
 pub fn effective_specs(req: &SearchReq) -> Vec<SortSpec> {
     let mut specs = req.sort.clone();
     if specs.is_empty() {
-        specs.push(SortSpec {
-            field: SortField::Score,
-            desc: true,
-            missing_first: false,
-            missing_value: None,
-        });
+        specs.push(SortSpec::score());
     }
     specs
 }
@@ -1113,16 +1912,17 @@ pub fn search_with(
 ) -> EsResult<(J, Vec<Cand>)> {
     let mut specs = req.sort.clone();
     if specs.is_empty() {
-        specs.push(SortSpec {
-            field: SortField::Score,
-            desc: true,
-            missing_first: false,
-            missing_value: None,
-        });
+        specs.push(SortSpec::score());
     }
-    let k = req.from + req.size;
+    // a rescorer needs its whole window from every shard, however short the page is
+    let k = (req.from + req.size).max(if req.size == 0 {
+        0
+    } else {
+        req.rescore.iter().map(|r| r.window).max().unwrap_or(0)
+    });
     let after = req.search_after.as_ref().map(|a| after_keys(&specs, a)).transpose()?;
     let n = exec.shards();
+    let shard_nanos: Vec<std::sync::atomic::AtomicU64> = (0..n).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
     // shards — as tasks in arrival order (FIFO): tasks of earlier requests are not displaced by new ones
     let slots: Vec<std::sync::Mutex<Option<EsResult<ShardResult>>>> =
         (0..n).map(|_| std::sync::Mutex::new(None)).collect();
@@ -1142,6 +1942,7 @@ pub fn search_with(
             &[("stage", "query"), ("index", &index), ("shard", &sh)],
             t0.elapsed(),
         );
+        shard_nanos[i].store(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         if let Some(t) = &trace {
             t.span(
                 "shard.query",
@@ -1177,6 +1978,7 @@ pub fn search_with(
     let mut max_score = f32::NEG_INFINITY;
     let mut failures: Vec<J> = Vec::new();
     let mut first_err: Option<EsError> = None;
+    let (mut terminated, mut timed_out) = (false, false);
     for (i, r) in results.into_iter().enumerate() {
         let r = match r {
             Ok(r) => r,
@@ -1192,6 +1994,8 @@ pub fn search_with(
             }
         };
         total += r.total;
+        terminated |= r.terminated;
+        timed_out |= r.timed_out;
         max_score = max_score.max(r.max_score);
         all.extend(r.cands);
         if let Some(a) = r.aggs {
@@ -1199,6 +2003,11 @@ pub fn search_with(
         }
     }
     all.sort_by(|a, b| cand_cmp(&specs, a, b));
+    if req.collapse.is_some() {
+        // every shard sent its best candidate per group: the first one in the merged order wins
+        let mut seen = std::collections::HashSet::new();
+        all.retain(|c| c.keys.last().is_none_or(|g| seen.insert(GroupKey::of(g))));
+    }
     let page: Vec<Cand> = all.into_iter().skip(req.from).take(req.size).collect();
     if let Some(e) = first_err {
         if !allow_partial || failures.len() == n {
@@ -1216,7 +2025,16 @@ pub fn search_with(
         }
     }
     let t_fetch = Instant::now();
-    let hits = exec.fetch(&page, req, &specs)?;
+    let mut hits = exec.fetch(&page, req, &specs)?;
+    if let Some(col) = req.collapse.as_ref().filter(|c| !c.inner_hits.is_empty()) {
+        for (hit, cand) in hits.iter_mut().zip(&page) {
+            let mut inner = Map::new();
+            for (name, def) in &col.inner_hits {
+                inner.insert(name.clone(), collapse_inner_hits(exec, req, col, cand, def, pool)?);
+            }
+            hit["inner_hits"] = J::Object(inner);
+        }
+    }
     crate::obs::observe("search_stage_seconds", &[("stage", "fetch")], t_fetch.elapsed());
     if let Some(t) = &trace {
         t.span("fetch", t_fetch, json!({"hits": page.len()}));
@@ -1238,7 +2056,10 @@ pub fn search_with(
     );
     hits_obj.insert("hits".into(), J::Array(hits));
     let mut out = Map::new();
-    out.insert("timed_out".into(), J::Bool(false));
+    out.insert("timed_out".into(), J::Bool(timed_out));
+    if req.terminate_after > 0 {
+        out.insert("terminated_early".into(), J::Bool(terminated));
+    }
     out.insert(
         "_shards".into(),
         if failures.is_empty() {
@@ -1256,18 +2077,158 @@ pub fn search_with(
             t.span("aggs.reduce", t_red, json!({}));
         }
     }
+    if req.profile {
+        let shards: Vec<J> = (0..n)
+            .map(|i| {
+                let (index, shard, node) = exec.describe(i);
+                let nanos = shard_nanos[i].load(std::sync::atomic::Ordering::Relaxed);
+                json!({
+                    "id": format!("[{node}][{index}][{shard}]"),
+                    "node_id": node,
+                    "shard_id": shard,
+                    "index": index,
+                    "cluster": "(local)",
+                    "searches": [{
+                        "query": [{
+                            "type": query_type(&req.query),
+                            "description": crate::hitfields::describe(&req.query),
+                            "time_in_nanos": nanos,
+                            "breakdown": {
+                                "set_min_competitive_score_count": 0, "match_count": 0, "shallow_advance_count": 0,
+                                "set_min_competitive_score": 0, "next_doc": 0, "match": 0, "next_doc_count": 0,
+                                "score_count": 0, "compute_max_score_count": 0, "compute_max_score": 0,
+                                "advance": 0, "advance_count": 0, "count_weight_count": 0, "score": nanos,
+                                "build_scorer_count": 1, "create_weight": 0, "shallow_advance": 0,
+                                "count_weight": 0, "create_weight_count": 1, "build_scorer": 0
+                            }
+                        }],
+                        "rewrite_time": 0,
+                        "collector": [{
+                            "name": "QueryPhaseCollector",
+                            "reason": if req.size == 0 { "search_count" } else { "search_top_hits" },
+                            "time_in_nanos": nanos
+                        }]
+                    }],
+                    "aggregations": []
+                })
+            })
+            .collect();
+        out.insert("profile".into(), json!({"shards": shards}));
+    }
     Ok((J::Object(out), page))
 }
 
-/// Fetch phase: `_source`, sort values, highlighting.
+/// Lucene class a query runs as, for `profile`.
+fn query_type(q: &Q) -> &'static str {
+    match q {
+        Q::MatchAll(_) => "MatchAllDocsQuery",
+        Q::MatchNone => "MatchNoDocsQuery",
+        Q::Term { .. } => "TermQuery",
+        Q::Terms { .. } => "TermInSetQuery",
+        Q::Range { .. } => "IndexOrDocValuesQuery",
+        Q::Exists { .. } => "FieldExistsQuery",
+        Q::Bool { .. } | Q::MultiMatch { .. } | Q::QueryString { .. } | Q::BoolPrefix { .. } => "BooleanQuery",
+        Q::ConstantScore { .. } => "ConstantScoreQuery",
+        Q::DisMax { .. } => "DisjunctionMaxQuery",
+        Q::Match { .. } => "BooleanQuery",
+        Q::MatchPhrase { .. } => "PhraseQuery",
+        Q::MatchPhrasePrefix { .. } => "MultiPhraseQuery",
+        Q::MultiTerm { .. } | Q::Prefix { .. } => "MultiTermQueryConstantScoreBlendedWrapper",
+        Q::Fuzzy { .. } => "FuzzyQuery",
+        Q::Ids(_) => "TermInSetQuery",
+        Q::GeoBox { .. } | Q::GeoShape { .. } | Q::GeoDistance { .. } => "IndexOrDocValuesQuery",
+    }
+}
+
+/// `collapse.inner_hits`: the documents of one group, by a search of their own (query of the request plus the
+/// group value), with the page, sort and `_source` options of the definition.
+fn collapse_inner_hits(
+    exec: &dyn ShardExec,
+    req: &SearchReq,
+    col: &Collapse,
+    cand: &Cand,
+    def: &J,
+    pool: &rayon::ThreadPool,
+) -> EsResult<J> {
+    let mut body = Map::new();
+    for (k, v) in def.as_object().into_iter().flatten() {
+        if matches!(
+            k.as_str(),
+            "from"
+                | "size"
+                | "sort"
+                | "_source"
+                | "highlight"
+                | "version"
+                | "seq_no_primary_term"
+                | "explain"
+                | "track_scores"
+                | "fields"
+                | "docvalue_fields"
+                | "script_fields"
+                | "stored_fields"
+        ) {
+            body.insert(k.clone(), v.clone());
+        } else if !matches!(k.as_str(), "name" | "collapse") {
+            return Err(EsError::parsing(format!("[inner_hits] unknown field [{k}]")));
+        }
+    }
+    body.entry("size").or_insert(json!(3));
+    let mut inner = SearchReq::parse(&J::Object(body), &[])?;
+    let group = match cand.keys.last() {
+        Some(SK::S(None)) | None => Q::Bool {
+            must: vec![],
+            filter: vec![],
+            should: vec![],
+            must_not: vec![Q::Exists {
+                field: col.field.clone(),
+                boost: 1.0,
+            }],
+            msm: None,
+            boost: 1.0,
+        },
+        Some(k) => Q::Term {
+            field: col.field.clone(),
+            value: sort_value_json(k),
+            boost: 1.0,
+        },
+    };
+    inner.query = Q::Bool {
+        must: vec![req.query.clone()],
+        filter: vec![group],
+        should: vec![],
+        must_not: vec![],
+        msm: None,
+        boost: 1.0,
+    };
+    inner.min_score = req.min_score;
+    inner.indices_boost = req.indices_boost.clone();
+    let (out, _) = search_with(exec, &inner, pool, true)?;
+    Ok(json!({"hits": out["hits"]}))
+}
+
+/// Fetch phase: `_source`, sort values, highlighting, and the per-hit extras (`fields`, `_explanation`, ...).
 pub fn fetch(targets: &[Target], page: &[Cand], req: &SearchReq, specs: &[SortSpec]) -> EsResult<Vec<J>> {
     let mut hits = Vec::with_capacity(page.len());
+    let scored = !req.explicit_sort || req.track_scores || specs.iter().any(|s| matches!(s.field, SortField::Score));
+    let source_wanted = match req.stored {
+        Stored::Default => !matches!(req.source, SourceFilter::None),
+        Stored::Nothing => false,
+        Stored::Listed { source } => source && !matches!(req.source, SourceFilter::None),
+    };
+    let extras = !req.fields.is_empty() || !req.docvalue_fields.is_empty();
     for c in page {
         let t = &targets[c.shard_idx];
         let st = &t.snap.segs[c.seg];
         let mut h = Map::new();
+        if req.explain {
+            h.insert("_shard".into(), J::String(format!("[{}][{}]", t.index.name, t.shard)));
+            h.insert("_node".into(), J::String(crate::obs::node_id().to_string()));
+        }
         h.insert("_index".into(), J::String(t.index.name.clone()));
-        h.insert("_id".into(), J::String(st.seg.ids[c.row as usize].to_string()));
+        if req.stored != Stored::Nothing {
+            h.insert("_id".into(), J::String(st.seg.ids[c.row as usize].to_string()));
+        }
         if req.version || req.seq_no {
             let (version, seq) = st.seg.vers.get(c.row as usize).copied().unwrap_or((1, 0));
             if req.version {
@@ -1278,36 +2239,76 @@ pub fn fetch(targets: &[Target], page: &[Cand], req: &SearchReq, specs: &[SortSp
                 h.insert("_primary_term".into(), json!(crate::index::PRIMARY_TERM));
             }
         }
-        let scored =
-            !req.explicit_sort || req.track_scores || specs.iter().any(|s| matches!(s.field, SortField::Score));
         h.insert("_score".into(), if scored { score_json(c.score) } else { J::Null });
         if let Some(ig) = st.seg.ignored.get(&c.row) {
             h.insert("_ignored".into(), json!(ig));
         }
-        let need_src = !matches!(req.source, SourceFilter::None) || req.highlight.is_some();
-        if need_src {
+        // parsed `_source`, when something other than the verbatim copy needs it
+        let mut parsed: Option<J> = None;
+        if source_wanted || req.highlight.is_some() || extras {
             let raw = st.seg.source(c.row)?;
-            match &req.source {
-                SourceFilter::All => {
-                    // _source without parsing: the original bytes are inserted into the response as is (util::to_json_bytes)
-                    let mut t = String::with_capacity(raw.len() + crate::util::raw_mark().len());
-                    t.push_str(crate::util::raw_mark());
-                    t.push_str(
-                        std::str::from_utf8(&raw)
-                            .map_err(|e| EsError::new(500, "exception", e.to_string()))?
-                            .trim(),
-                    );
-                    h.insert("_source".into(), J::String(t));
-                }
-                SourceFilter::None => {}
-                f => {
-                    let src: J =
-                        serde_json::from_slice(&raw).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
-                    if let Some(x) = filter_source(&src, f) {
-                        h.insert("_source".into(), x);
+            let parse = |raw: &[u8]| -> EsResult<J> {
+                serde_json::from_slice(raw).map_err(|e| EsError::new(500, "exception", e.to_string()))
+            };
+            if extras {
+                parsed = Some(parse(&raw)?);
+            }
+            if source_wanted {
+                match &req.source {
+                    SourceFilter::All => {
+                        // _source without parsing: the original bytes are inserted into the response as is (util::to_json_bytes)
+                        let mut t = String::with_capacity(raw.len() + crate::util::raw_mark().len());
+                        t.push_str(crate::util::raw_mark());
+                        t.push_str(
+                            std::str::from_utf8(&raw)
+                                .map_err(|e| EsError::new(500, "exception", e.to_string()))?
+                                .trim(),
+                        );
+                        h.insert("_source".into(), J::String(t));
+                    }
+                    SourceFilter::None => {}
+                    f => {
+                        let src = match &parsed {
+                            Some(p) => p.clone(),
+                            None => parse(&raw)?,
+                        };
+                        if let Some(x) = filter_source(&src, f) {
+                            h.insert("_source".into(), x);
+                        }
                     }
                 }
             }
+        }
+        let mut fields = Map::new();
+        if extras || !req.script_fields.is_empty() || req.collapse.is_some() || req.explain {
+            let mapping = t.index.mapping();
+            if let Some(src) = &parsed {
+                crate::hitfields::source_fields(&mapping, src, &req.fields, false, &mut fields)?;
+                crate::hitfields::source_fields(&mapping, src, &req.docvalue_fields, true, &mut fields)?;
+            }
+            if !req.script_fields.is_empty() || req.explain {
+                let ctx = ShardCtx::new(&t.index, &t.snap, &mapping, true);
+                for (name, sc) in &req.script_fields {
+                    let bind = crate::hitfields::SegBinding::new(&sc.prog.fields(), &ctx, st)?;
+                    let v = sc.prog.eval(&sc.params, &bind.row(c.row, c.score))?;
+                    fields.insert(name.clone(), J::Array(vec![v.to_json()]));
+                }
+                if req.explain {
+                    let mut ex = crate::hitfields::Explainer::new(&ctx);
+                    h.insert("_explanation".into(), ex.explain(&req.query, c.seg, st, c.row)?);
+                }
+            }
+            if let (Some(col), Some(group)) = (&req.collapse, c.keys.get(specs.len())) {
+                let v = match (group, mapping.get(&col.field).map(|f| &f.ty)) {
+                    (SK::S(None), _) => J::Null,
+                    (SK::I(x), Some(FType::Boolean)) => J::Bool(*x != 0),
+                    (k, _) => sort_value_json(k),
+                };
+                fields.insert(col.field.clone(), J::Array(vec![v]));
+            }
+        }
+        if !fields.is_empty() {
+            h.insert("fields".into(), J::Object(fields));
         }
         if let Some(hl) = &req.highlight {
             let mapping = t.index.mapping();
@@ -1325,7 +2326,11 @@ pub fn fetch(targets: &[Target], page: &[Cand], req: &SearchReq, specs: &[SortSp
             }
         }
         if req.explicit_sort {
-            h.insert("sort".into(), J::Array(c.keys.iter().map(sort_value_json).collect()));
+            // a collapsed candidate carries its group value after the sort keys
+            h.insert(
+                "sort".into(),
+                J::Array(c.keys.iter().take(specs.len()).map(sort_value_json).collect()),
+            );
         }
         hits.push(J::Object(h));
     }
@@ -1730,6 +2735,7 @@ mod request_limit_tests {
             desc: false,
             missing_first: false,
             missing_value: None,
+            mode: None,
         }
     }
 

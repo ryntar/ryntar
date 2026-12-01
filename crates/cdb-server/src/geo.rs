@@ -166,3 +166,154 @@ pub fn shapes_intersect(shape: &[Rings], query: &[Rings], qb: (f64, f64, f64, f6
     }
     polys_intersect(shape, query)
 }
+
+/// Mean earth radius in meters, as Lucene's `SloppyMath` / Elasticsearch use for `arc` distances.
+const EARTH_MEAN_RADIUS_M: f64 = 6_371_008.771_4;
+
+/// Great-circle (`arc`) distance between two points in meters.
+pub fn haversine_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    let (p1, p2) = (lat1.to_radians(), lat2.to_radians());
+    let dp = (lat2 - lat1).to_radians();
+    let dl = (lon2 - lon1).to_radians();
+    let a = (dp / 2.0).sin().powi(2) + p1.cos() * p2.cos() * (dl / 2.0).sin().powi(2);
+    2.0 * EARTH_MEAN_RADIUS_M * a.sqrt().min(1.0).asin()
+}
+
+/// `plane` distance in meters: the fast flat approximation, accurate over short distances.
+pub fn plane_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    let x = (lon2 - lon1).to_radians() * ((lat1 + lat2) / 2.0).to_radians().cos();
+    let y = (lat2 - lat1).to_radians();
+    (x * x + y * y).sqrt() * EARTH_MEAN_RADIUS_M
+}
+
+/// Meters in one distance unit (`km`, `mi`, `nmi`, ...).
+pub fn unit_meters(unit: &str) -> Option<f64> {
+    Some(match unit {
+        "m" | "meters" => 1.0,
+        "km" | "kilometers" => 1000.0,
+        "cm" | "centimeters" => 0.01,
+        "mm" | "millimeters" => 0.001,
+        "mi" | "miles" => 1609.344,
+        "yd" | "yards" => 0.9144,
+        "ft" | "feet" => 0.3048,
+        "in" | "inch" => 0.0254,
+        "nmi" | "NM" | "nauticalmiles" => 1852.0,
+        _ => return None,
+    })
+}
+
+/// A distance such as `200km`, `1.5mi` or a bare number of meters → meters.
+pub fn parse_distance(v: &serde_json::Value) -> Option<f64> {
+    match v {
+        serde_json::Value::Number(n) => n.as_f64(),
+        serde_json::Value::String(s) => {
+            let s = s.trim();
+            let split = s
+                .char_indices()
+                .find(|(_, c)| c.is_ascii_alphabetic())
+                .map_or(s.len(), |(i, _)| i);
+            let n: f64 = s[..split].trim().parse().ok()?;
+            let unit = s[split..].trim();
+            Some(n * if unit.is_empty() { 1.0 } else { unit_meters(unit)? })
+        }
+        _ => None,
+    }
+}
+
+/// A point in any of the forms Elasticsearch accepts: `{lat, lon}`, `[lon, lat]`, `"lat,lon"`, a geohash,
+/// WKT `POINT (lon lat)` or GeoJSON → (lat, lon).
+pub fn parse_point(v: &serde_json::Value) -> Option<(f64, f64)> {
+    use serde_json::Value as J;
+    let num = |x: &J| match x {
+        J::Number(n) => n.as_f64(),
+        J::String(s) => s.trim().parse().ok(),
+        _ => None,
+    };
+    match v {
+        J::Object(o) => {
+            if let (Some(lat), Some(lon)) = (o.get("lat"), o.get("lon")) {
+                return Some((num(lat)?, num(lon)?));
+            }
+            let c = o.get("coordinates")?.as_array()?;
+            Some((num(c.get(1)?)?, num(c.first()?)?))
+        }
+        J::Array(a) if a.len() >= 2 => Some((num(&a[1])?, num(&a[0])?)),
+        J::String(s) => {
+            let s = s.trim();
+            if let Some((a, b)) = s.split_once(',') {
+                return Some((a.trim().parse().ok()?, b.trim().parse().ok()?));
+            }
+            let upper = s.to_ascii_uppercase();
+            if let Some(rest) = upper.strip_prefix("POINT") {
+                let inner = rest.trim().strip_prefix('(')?.strip_suffix(')')?;
+                let mut it = inner.split_whitespace();
+                let lon: f64 = it.next()?.parse().ok()?;
+                let lat: f64 = it.next()?.parse().ok()?;
+                return Some((lat, lon));
+            }
+            geohash_center(s)
+        }
+        _ => None,
+    }
+}
+
+const GEOHASH_ALPHABET: &[u8] = b"0123456789bcdefghjkmnpqrstuvwxyz";
+
+/// Bounds of a geohash cell: (min_lat, max_lat, min_lon, max_lon).
+pub fn geohash_bounds(hash: &str) -> Option<(f64, f64, f64, f64)> {
+    if hash.is_empty() || hash.len() > 12 {
+        return None;
+    }
+    let (mut lat, mut lon) = ((-90.0f64, 90.0f64), (-180.0f64, 180.0f64));
+    let mut even = true;
+    for c in hash.bytes() {
+        let idx = GEOHASH_ALPHABET.iter().position(|a| *a == c.to_ascii_lowercase())?;
+        for bit in (0..5).rev() {
+            let r = if even { &mut lon } else { &mut lat };
+            let mid = (r.0 + r.1) / 2.0;
+            if idx >> bit & 1 == 1 {
+                r.0 = mid;
+            } else {
+                r.1 = mid;
+            }
+            even = !even;
+        }
+    }
+    Some((lat.0, lat.1, lon.0, lon.1))
+}
+
+fn geohash_center(hash: &str) -> Option<(f64, f64)> {
+    let (a, b, c, d) = geohash_bounds(hash)?;
+    Some(((a + b) / 2.0, (c + d) / 2.0))
+}
+
+#[cfg(test)]
+mod distance_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn distances_units_points_and_geohashes() {
+        // one degree of latitude is about 111.195 km on the mean sphere
+        let d = haversine_m(40.0, -70.0, 41.0, -70.0);
+        assert!((d - 111_195.0).abs() < 5.0, "{d}");
+        assert!((plane_m(40.0, -70.0, 41.0, -70.0) - d).abs() < 1.0);
+        assert_eq!(haversine_m(10.0, 20.0, 10.0, 20.0), 0.0);
+        assert_eq!(parse_distance(&json!("200km")), Some(200_000.0));
+        assert_eq!(parse_distance(&json!("1.5 mi")), Some(1.5 * 1609.344));
+        assert_eq!(parse_distance(&json!(12)), Some(12.0));
+        assert_eq!(parse_distance(&json!("5parsecs")), None);
+        assert_eq!(parse_point(&json!({"lat": 41.5, "lon": -70})), Some((41.5, -70.0)));
+        assert_eq!(parse_point(&json!([-70, 41.5])), Some((41.5, -70.0)));
+        assert_eq!(parse_point(&json!("41.5,-70")), Some((41.5, -70.0)));
+        assert_eq!(parse_point(&json!("POINT (-70 41.5)")), Some((41.5, -70.0)));
+        assert_eq!(
+            parse_point(&json!({"type": "Point", "coordinates": [-70, 41.5]})),
+            Some((41.5, -70.0))
+        );
+        let (lat, lon) = parse_point(&json!("u4pruydqqvj")).unwrap();
+        assert!((lat - 57.64911).abs() < 1e-5 && (lon - 10.40744).abs() < 1e-5);
+        let (a, b, c, d) = geohash_bounds("u4").unwrap();
+        assert!(a < 57.6 && 57.6 < b && c < 10.4 && 10.4 < d);
+    }
+}

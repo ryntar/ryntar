@@ -83,6 +83,9 @@ pub struct CState {
     pub repos: BTreeMap<String, J>,
     #[serde(default)]
     pub templates: crate::templates::Templates,
+    /// named cluster-wide documents by section (cluster settings, stored scripts, ...)
+    #[serde(default)]
+    pub meta: crate::index::MetaDocs,
 }
 
 impl CState {
@@ -368,6 +371,16 @@ fn apply_cmd(s: &mut CState, c: &J) -> J {
         "repo_delete" => {
             s.repos.remove(&name);
             J::Bool(true)
+        }
+        "meta_put" => {
+            let section = c["section"].as_str().unwrap_or("").to_string();
+            s.meta.entry(section).or_default().insert(name, c["body"].clone());
+            J::Bool(true)
+        }
+        "meta_delete" => {
+            let section = c["section"].as_str().unwrap_or("");
+            let removed = s.meta.get_mut(section).is_some_and(|m| m.remove(&name).is_some());
+            J::Bool(removed)
         }
         "templates_set" => match serde_json::from_value(c["body"].clone()) {
             Ok(t) => {

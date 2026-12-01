@@ -72,8 +72,11 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | `_doc` (PUT/POST/GET/HEAD/DELETE), `_create`, `_update` (`doc`, `doc_as_upsert`, `upsert`, `detect_noop`, `retry_on_conflict`), `_source` | yes; `script` in update — no |
 | `_refresh`, `_forcemerge?max_num_segments` | yes |
 | `_aliases` (add / remove / remove_index, atomic), `/{index}/_alias/{name}`, `GET _alias` | yes; filtered aliases and routing — no |
-| `_cat/indices`, `_cat/aliases`, `_cat/health`, `_cat/count` (`format=json`, `h=`, `v`) | yes |
-| `_cluster/health` (`wait_for_status`, per index), `_cluster/state`, `_cat/nodes`, `_cat/shards` | yes (the last three in cluster mode) |
+| `_cat/indices`, `_cat/aliases`, `_cat/health`, `_cat/count`, `_cat/shards`, `_cat/segments`, `_cat/nodes`, `_cat/master`, `_cat/allocation`, `_cat/templates`, `_cat/component_templates`, `_cat/recovery`, `_cat/thread_pool` and the empty tables (`plugins`, `tasks`, `pending_tasks`, `nodeattrs`, `fielddata`, `repositories`, `snapshots`); `format=json`, `h=`, `v`, `s=`, `help` | yes |
+| `_mget` (`docs` / `ids`, per-document `_source`), `/{index}/_explain/{id}`, `_validate/query` (`explain`, `?q=`), `_field_caps` (`fields`, `types`, `index_filter`, `include_unmapped`), `/{index}/_terms_enum`, `/{index}/_termvectors[/{id}]` (stored or artificial document, `positions`, `offsets`, `term_statistics`, `field_statistics`) | yes |
+| `_stats` and `/{index}/_stats[/{metric}]`, `_segments`, `_recovery`, `_search_shards`, `_flush`, `_cache/clear`, `_resolve/index` | yes; `docs`, `store` and `segments` are measured, the operation counters this server does not keep are zero; `_flush` and `_cache/clear` are acknowledgements (segments are durable when published) |
+| `_cluster/settings` (persistent / transient, `flat_settings`, `include_defaults`, `null` resets), `_cluster/state[/{metrics}[/{index}]]`, `_cluster/stats`, `_cluster/pending_tasks`, `_cluster/allocation/explain`, `_nodes`, `_nodes/stats`, `_license`, `_xpack` | yes; cluster settings are stored and returned but do not change limits yet |
+| `_cluster/health` (`wait_for_status`, per index) | yes; in cluster mode `_cluster/state`, `_cat/nodes` and `_cat/shards` print the cluster's own routing state |
 | snapshots: `_snapshot/{repo}` (`fs` under `path.repo`, `gcs`), create / list / delete / `_restore` | cluster mode only |
 | `_search` GET/POST, `_count`, `_msearch` | yes |
 | PIT: `POST /{index}/_pit?keep_alive`, search with `pit`, `DELETE /_pit` | yes |
@@ -113,13 +116,24 @@ A buffer larger than 48 MB is flushed into an unpublished segment (visibility do
 all of these on `_id` too (`range` on `_id` is an error, as in ES), `constant_score`, `dis_max`, `match`
 (operator, `minimum_should_match`, `fuzziness` AUTO / AUTO:l,h / 0..2, `prefix_length`, `max_expansions`, analyzer, synonyms),
 `match_phrase` (slop), `match_phrase_prefix` (`slop`, `max_expansions`), `match_bool_prefix`, `multi_match` (`best_fields`, `most_fields`, `phrase`, `bool_prefix`,
-`tie_breaker`, `^boost`, field wildcards), `geo_bounding_box`, `geo_shape` (`intersects`, envelope/polygon).
+`tie_breaker`, `^boost`, field wildcards), `geo_bounding_box` (corners as two opposite points, four edges or WKT
+`BBOX`), `geo_distance` (`distance` with units, `distance_type` arc / plane), `geo_shape` (`intersects`,
+envelope/polygon). A point is accepted as `{lat, lon}`, `[lon, lat]`, `"lat,lon"`, a geohash, WKT `POINT` or GeoJSON.
 
-Search: `from`, `size`, `sort` (field asc/desc, `missing`, `_doc`, `_shard_doc`, `_score`, multiple keys),
+Search: `from`, `size`, `sort` (field asc/desc, `missing`, `mode` min / max / sum / avg / median, `_doc`,
+`_shard_doc`, `_score`, `_geo_distance` with `unit` / `mode` / `distance_type` / `ignore_unmapped`, `_script` of
+type number or string, multiple keys),
 `_source` (true/false/includes/excludes), `track_total_hits` (bool/number), `track_scores`, `search_after` (values of another JSON type are converted to the
 sort field's type),
 `post_filter`, `highlight` (unified: `fields`, `pre_tags`/`post_tags`, `fragment_size`, `number_of_fragments`),
-`timeout` (accepted), `terminate_after` — no.
+`min_score` (applies to hits, the total and aggregations), `terminate_after` (`terminated_early` in the response),
+`timeout` (checked between segments; `timed_out: true` with the partial result), `explain` (`_explanation` with the
+BM25 breakdown of term scores in Lucene's wording; other queries are explained by their score and description),
+`fields` and `docvalue_fields` (patterns, date `format`; values are read from `_source` and presented by the mapped
+type), `stored_fields` (`_none_`, or a list — only `_source` is stored), `script_fields`, `collapse` (keyword and
+numeric fields, `inner_hits`), `rescore` (query rescorer: `window_size`, weights, `score_mode`), `indices_boost`,
+`profile` (one entry per shard with the query-phase time; no per-clause breakdown), `stats` and `ext` (accepted).
+Not supported: `suggest`, `runtime_mappings`, `knn`, highlighter types other than `unified`.
 
 Dates in `range`: date math (`now-1d/d`, `2026-01-01||+1M/M`; units `y M w d h H m s`), `format` (named formats
 and Java-style patterns, `||`-separated), `time_zone` (UTC offsets and IANA names such as `Europe/Berlin`, with daylight saving). Incomplete dates and `/unit` round down
@@ -150,7 +164,8 @@ Limits (ES defaults): 4096 clauses per query (`indices.query.bool.max_clause_cou
 
 ## Aggregations
 
-`terms` (`size`, `shard_size`, `order` by `_count`/`_key`/sub-metric, `min_doc_count`, `missing`, by `_index`),
+`terms` (`size`, `shard_size`, `order` by `_count`/`_key`/sub-metric, `min_doc_count`, `missing`, `include` /
+`exclude` as a regular expression, a list of values or a partition, by `_index`),
 `sum`, `min`, `max`, `avg`, `value_count`, `stats`, `extended_stats` (`sigma`), `cardinality`
 (`precision_threshold`, HLL++ as in ES), `percentiles` (`percents`, `keyed`, `tdigest.compression`),
 `percentile_ranks`, `missing`, `histogram`, `date_histogram` (`fixed_interval`, `calendar_interval` minute…year,
@@ -173,9 +188,11 @@ Not supported: `significant_terms`, `nested`, `geo_*`, `scripted_metric`, `media
 
 ## Painless (subset)
 
-A single expression: numbers, strings, `true/false/null`, arithmetic `+ - * / %`, comparisons, `&& || !`, ternary operator,
-`params.x` / `params['x']`, `doc['f'].value` (in aggregations), `bucket_script` path variables, `Math.abs/min/max/round/
-floor/ceil/sqrt/pow/log`. Anything else is a "not supported" error. A script is limited to 65535 characters
+A single expression: numbers, strings, `true/false/null`, arithmetic `+ - * / %` (`+` concatenates strings),
+comparisons, `&& || !`, ternary operator, `params.x` / `params['x']`, `doc['f'].value` / `doc.f.value` (numbers,
+booleans, keywords; a date is its epoch milliseconds, also as `.value.millis`), `doc['f'].size()`, `doc['f'].empty`,
+`doc.containsKey('f')`, `_score`, `bucket_script` path variables, `Math.abs/min/max/round/floor/ceil/sqrt/pow/log`.
+Used by `script_fields`, `_script` sorting and `bucket_script`. Anything else is a "not supported" error. A script is limited to 65535 characters
 (`script.max_size_in_bytes`) and 200 levels of nesting.
 
 ## Text analysis
@@ -199,8 +216,7 @@ BM25 with Lucene arithmetic (float, SmallFloat norms, k1 + 1 in the weight) — 
 3. **Arrays** of keyword, numeric, date and boolean values and arrays of objects are supported with the
    Elasticsearch doc-values semantics (ADR-0033): any value matches a query, sorting takes the smallest value
    ascending and the largest descending, metrics see every value, a bucket counts a document once. Not
-   supported: arrays of `geo_point`, the `nested` type (arrays of objects are flattened), and a sort `mode`
-   other than the default.
+   supported: arrays of `geo_point` and the `nested` type (arrays of objects are flattened).
 4. **`reason` texts** in errors match in meaning and type, but not always verbatim (for example, the position `[1:17]`
    in a field parse error).
 5. **Cluster mode** (`--masters`) places replicas and survives the loss of a data node (ADR-0032). A single
@@ -210,5 +226,6 @@ BM25 with Lucene arithmetic (float, SmallFloat norms, k1 + 1 in the weight) — 
    after `_forcemerge?max_num_segments=1` (as in the bench) the match is exact.
 7. **Stricter than Elasticsearch by design**: HTTP framing (see the HTTP table), deadlines for slow clients, the
    limit on open points in time, and the role required for an unclassified write endpoint (`admin`).
+   A document id may contain a slash when it is sent encoded (`%2F`), as in Elasticsearch.
 8. **Durability**: data persists across restarts (catalog and shard manifests, ADR-0027); in cluster mode every
    acknowledged bulk is journaled in the object store before the response (ADR-0032).

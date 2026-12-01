@@ -45,7 +45,7 @@ pub struct Server {
     pub cluster_uuid: String,
 }
 
-fn ok(v: J) -> EsResult<Response> {
+pub(crate) fn ok(v: J) -> EsResult<Response> {
     Ok(Response::json(200, util::to_json_bytes(&v)))
 }
 
@@ -141,6 +141,12 @@ impl Server {
             node: std::sync::OnceLock::new(),
             cluster_uuid: util::uuid(),
         }
+        .started()
+    }
+
+    fn started(self) -> Self {
+        crate::admin::mark_started();
+        self
     }
 
     pub(crate) fn cat(&self) -> std::sync::RwLockReadGuard<'_, Catalog> {
@@ -310,12 +316,8 @@ impl Server {
 
     fn route(&self, req: &Request) -> EsResult<Response> {
         if let Some(n) = self.node.get() {
-            let parts: Vec<&str> = req
-                .path
-                .trim_matches('/')
-                .split('/')
-                .filter(|s| !s.is_empty())
-                .collect();
+            let segments = req.segments();
+            let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
             if let Some(r) = crate::cluster::route(n, req, &parts) {
                 return r;
             }
@@ -342,6 +344,7 @@ impl Server {
             "indices": idx,
             "aliases": serde_json::to_value(&cat.aliases).unwrap_or(J::Null),
             "templates": serde_json::to_value(&cat.templates).unwrap_or(J::Null),
+            "meta": serde_json::to_value(&cat.meta).unwrap_or(J::Null),
         })
     }
 
@@ -389,6 +392,9 @@ impl Server {
         if let Ok(t) = serde_json::from_value(v["templates"].clone()) {
             cat.templates = t;
         }
+        if let Ok(m) = serde_json::from_value(v["meta"].clone()) {
+            cat.meta = m;
+        }
         Ok(cat.indices.len())
     }
 
@@ -408,12 +414,8 @@ impl Server {
 
     /// Handling without the cluster layer (single node; in a cluster — checks against the local catalog).
     pub(crate) fn route_local(&self, req: &Request) -> EsResult<Response> {
-        let parts: Vec<&str> = req
-            .path
-            .trim_matches('/')
-            .split('/')
-            .filter(|s| !s.is_empty())
-            .collect();
+        let segments = req.segments();
+        let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
         let m = req.method.as_str();
         match (m, parts.as_slice()) {
             ("GET" | "HEAD", []) => self.info(),
@@ -423,8 +425,42 @@ impl Server {
             ("GET", ["_cat", "indices", idx]) => self.cat_indices(req, Some(idx)),
             ("GET", ["_cat", "aliases"]) => self.cat_aliases(req, None),
             ("GET", ["_cat", "aliases", name]) => self.cat_aliases(req, Some(name)),
-            ("GET", ["_cat", "health"]) => self.cat_health(req),
-            ("GET", ["_cat", "count", idx]) => self.cat_count(req, idx),
+            ("GET", ["_cat", rest @ ..]) => crate::admin::cat(self, req, rest),
+            ("GET", ["_cluster", "settings"]) => crate::admin::cluster_settings_get(self, req),
+            ("PUT", ["_cluster", "settings"]) => crate::admin::cluster_settings_put(self, req),
+            ("GET", ["_cluster", "state"]) => crate::admin::cluster_state(self, None, None),
+            ("GET", ["_cluster", "state", metrics]) => crate::admin::cluster_state(self, Some(metrics), None),
+            ("GET", ["_cluster", "state", metrics, idx]) => crate::admin::cluster_state(self, Some(metrics), Some(idx)),
+            ("GET", ["_cluster", "stats"] | ["_cluster", "stats", "nodes", _]) => crate::admin::cluster_stats(self),
+            ("GET", ["_cluster", "pending_tasks"]) => crate::admin::pending_tasks(),
+            ("GET" | "POST", ["_cluster", "allocation", "explain"]) => crate::admin::allocation_explain(self, req),
+            ("GET", ["_license"]) => crate::admin::license(self),
+            ("GET", ["_xpack"]) => crate::admin::xpack(self),
+            ("GET", ["_resolve", "index", expr]) => crate::admin::resolve_index(self, expr),
+            ("GET", ["_stats"]) => crate::admin::stats(self, None, None),
+            ("GET", ["_stats", metric]) => crate::admin::stats(self, None, Some(metric)),
+            ("GET", [idx, "_stats"]) => crate::admin::stats(self, Some(idx), None),
+            ("GET", [idx, "_stats", metric]) => crate::admin::stats(self, Some(idx), Some(metric)),
+            ("GET", ["_segments"]) => crate::admin::segments(self, None),
+            ("GET", [idx, "_segments"]) => crate::admin::segments(self, Some(idx)),
+            ("GET", ["_recovery"]) => crate::admin::recovery(self, None),
+            ("GET", [idx, "_recovery"]) => crate::admin::recovery(self, Some(idx)),
+            ("GET" | "POST", ["_search_shards"]) => crate::admin::search_shards(self, None),
+            ("GET" | "POST", [idx, "_search_shards"]) => crate::admin::search_shards(self, Some(idx)),
+            ("GET" | "POST", ["_flush"] | ["_cache", "clear"]) => crate::admin::acknowledge_shards(self, None),
+            ("GET" | "POST", [idx, "_flush"] | [idx, "_cache", "clear"]) => {
+                crate::admin::acknowledge_shards(self, Some(idx))
+            }
+            (_, ["_mget"]) => crate::docapi::mget(self, req, None),
+            (_, [idx, "_mget"]) => crate::docapi::mget(self, req, Some(idx)),
+            (_, [idx, "_explain", id]) => crate::docapi::explain(self, req, idx, id),
+            (_, ["_validate", "query"]) => crate::docapi::validate(self, req, None),
+            (_, [idx, "_validate", "query"]) => crate::docapi::validate(self, req, Some(idx)),
+            (_, ["_field_caps"]) => crate::docapi::field_caps(self, req, None),
+            (_, [idx, "_field_caps"]) => crate::docapi::field_caps(self, req, Some(idx)),
+            (_, [idx, "_terms_enum"]) => crate::docapi::terms_enum(self, req, idx),
+            (_, [idx, "_termvectors"]) => crate::docapi::termvectors(self, req, idx, None),
+            (_, [idx, "_termvectors", id]) => crate::docapi::termvectors(self, req, idx, Some(id)),
             ("GET", ["_alias"]) | ("GET", ["_aliases"]) => self.get_aliases(None, None),
             ("GET", ["_alias", name]) => self.get_aliases(None, Some(name)),
             ("GET", [idx, "_alias"]) => self.get_aliases(Some(idx), None),
@@ -465,7 +501,7 @@ impl Server {
             ("GET" | "HEAD", [idx, "_doc", id]) => self.get_doc(req, idx, id),
             ("GET", [idx, "_source", id]) => self.get_source(idx, id),
             ("DELETE", [idx, "_doc", id]) => self.delete_one(req, idx, id),
-            ("POST", [idx, "_update", id]) => self.update_one(req, idx, id),
+            ("POST", [idx, "_update", id]) | ("POST", [idx, "_doc", id, "_update"]) => self.update_one(req, idx, id),
             ("POST", [idx, "_delete_by_query"]) => crate::byquery::delete_by_query(self, req, idx),
             ("POST", [idx, "_update_by_query"]) => crate::byquery::update_by_query(self, req, idx),
             ("POST", ["_reindex"]) => crate::byquery::reindex(self, req),
@@ -476,7 +512,8 @@ impl Server {
             (_, ["_component_template", name]) => self.template_api(req, crate::templates::Kind::Component, Some(name)),
             (_, ["_template"]) => self.template_api(req, crate::templates::Kind::Legacy, None),
             (_, ["_template", name]) => self.template_api(req, crate::templates::Kind::Legacy, Some(name)),
-            ("GET", ["_nodes"] | ["_nodes", ..]) => self.nodes(),
+            ("GET", ["_nodes", "stats", ..] | ["_nodes", _, "stats", ..]) => crate::admin::nodes_stats(self),
+            ("GET", ["_nodes"] | ["_nodes", ..]) => crate::admin::nodes_info(self),
             ("GET", [idx, "_coredb", "termstats"]) => self.term_stats(req, idx),
             ("PUT", [idx]) => self.create_index(req, idx),
             ("DELETE", [idx]) => self.delete_index(idx),
@@ -519,12 +556,6 @@ impl Server {
             },
             "tagline": "You Know, for Search"
         }))
-    }
-
-    fn nodes(&self) -> EsResult<Response> {
-        ok(
-            json!({"_nodes": {"total": 1, "successful": 1, "failed": 0}, "cluster_name": self.conf.cluster_name, "nodes": {"node-0": {"name": self.conf.node_name, "version": self.conf.version, "roles": ["data", "master", "ingest"], "http": {"publish_address": "127.0.0.1:9200"}}}}),
-        )
     }
 
     fn health(&self, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
@@ -686,29 +717,6 @@ impl Server {
         )
     }
 
-    fn cat_health(&self, req: &Request) -> EsResult<Response> {
-        let now = util::now_ms() / 1000;
-        Self::cat_table(
-            req,
-            &["epoch", "timestamp", "cluster", "status"],
-            vec![vec![
-                now.to_string(),
-                String::new(),
-                self.conf.cluster_name.clone(),
-                "green".into(),
-            ]],
-        )
-    }
-
-    fn cat_count(&self, req: &Request, idx: &str) -> EsResult<Response> {
-        let n: u64 = self.cat().resolve(idx, true)?.iter().map(|i| i.doc_count()).sum();
-        Self::cat_table(
-            req,
-            &["epoch", "timestamp", "count"],
-            vec![vec![(util::now_ms() / 1000).to_string(), String::new(), n.to_string()]],
-        )
-    }
-
     fn get_aliases(&self, idx: Option<&&str>, name: Option<&&str>) -> EsResult<Response> {
         let cat = self.cat();
         let indices: Vec<String> = match idx {
@@ -754,6 +762,51 @@ impl Server {
         match self.node.get() {
             Some(n) => n.sm.get().templates.clone(),
             None => self.cat().templates.clone(),
+        }
+    }
+
+    /// Cluster-wide named documents of one section (cluster settings, stored scripts, ...).
+    pub(crate) fn meta(&self, section: &str) -> std::collections::BTreeMap<String, J> {
+        match self.node.get() {
+            Some(n) => n.sm.get().meta.get(section).cloned().unwrap_or_default(),
+            None => self.cat().meta.get(section).cloned().unwrap_or_default(),
+        }
+    }
+
+    /// Stores a cluster-wide document; in a cluster it goes through the cluster state.
+    pub(crate) fn meta_put(&self, section: &str, name: &str, body: J) -> EsResult<()> {
+        match self.node.get() {
+            Some(n) => {
+                n.propose_sync(json!({"op": "meta_put", "section": section, "name": name, "body": body}))?;
+            }
+            None => {
+                self.cat_mut()
+                    .meta
+                    .entry(section.to_string())
+                    .or_default()
+                    .insert(name.to_string(), body);
+            }
+        }
+        Ok(())
+    }
+
+    /// A request the server makes to itself, answered with the status and the parsed body whatever the
+    /// status is (see `dispatch` for the variant that turns error responses into errors).
+    pub(crate) fn call(&self, method: &str, path: &str, query: Vec<(String, String)>, body: &J) -> (u16, J) {
+        let req = Request {
+            method: method.into(),
+            path: path.into(),
+            query,
+            headers: vec![],
+            body: if body.is_null() {
+                Vec::new()
+            } else {
+                serde_json::to_vec(body).unwrap_or_default()
+            },
+        };
+        match self.route(&req) {
+            Ok(r) => (r.status, serde_json::from_slice(&r.body).unwrap_or(J::Null)),
+            Err(e) => (e.status, e.to_json()),
         }
     }
 
@@ -1704,6 +1757,12 @@ impl Server {
             None => self.targets(idx.copied().unwrap_or("_all"), req)?,
         };
         let scroll = req.param("scroll").map(parse_keep_alive).transpose()?;
+        if scroll.is_some() && sreq.collapse.is_some() {
+            return Err(EsError::illegal("cannot use `collapse` in a scroll context"));
+        }
+        if scroll.is_some() && !sreq.rescore.is_empty() {
+            return Err(EsError::illegal("cannot use `rescore` in a scroll context"));
+        }
         check_result_window(&targets, &sreq, scroll.is_some())
             .map_err(|e| window_error(e, targets.first().map_or("", |t| t.index.name.as_str())))?;
         // results cache: request_cache=true|false; by default — only size 0 (as in ES) and if enabled on the index
@@ -3975,6 +4034,581 @@ mod server_tests {
                 "{bad}"
             );
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Six documents: text `t` (fox repeated 1..3 times), keyword `k` (k0/k1), `n` (document 2 has two
+    /// values), a date, a point going north one degree per document, a boolean.
+    fn seeded_options(s: &Server) {
+        let (st, _) = call(
+            s,
+            "PUT",
+            "/q",
+            r#"{"settings":{"number_of_replicas":0},"mappings":{"properties":{"t":{"type":"text"},"k":{"type":"keyword"},"n":{"type":"long"},"d":{"type":"date"},"loc":{"type":"geo_point"},"b":{"type":"boolean"}}}}"#,
+        );
+        assert_eq!(st, 200);
+        let mut bulk = String::new();
+        for i in 1..=6 {
+            let n = if i == 2 { "[2,20]".to_string() } else { i.to_string() };
+            bulk.push_str(&format!("{{\"index\":{{\"_index\":\"q\",\"_id\":\"{i}\"}}}}\n"));
+            bulk.push_str(&format!(
+                "{{\"t\":\"quick brown fox {}\",\"k\":\"k{}\",\"n\":{n},\"d\":\"2026-01-0{i}\",\"loc\":{{\"lat\":{},\"lon\":-70}},\"b\":{}}}\n",
+                "fox ".repeat(i % 3),
+                i % 2,
+                40 + i,
+                i % 2 == 0
+            ));
+        }
+        assert_eq!(call(s, "POST", "/_bulk?refresh=true", &bulk).1["errors"], json!(false));
+    }
+
+    fn hit_ids(r: &J) -> Vec<String> {
+        r["hits"]["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["_id"].as_str().unwrap_or("-").to_string())
+            .collect()
+    }
+
+    #[test]
+    fn search_options_shape_hits_and_totals() {
+        let (s, dir) = server();
+        seeded_options(&s);
+        let search = |body: J| call(&s, "POST", "/q/_search", &body.to_string());
+        // min_score drops low scorers from hits, the total and aggregations alike
+        let (_, all) = search(json!({"query": {"match": {"t": "fox"}}}));
+        let scores: Vec<f64> = all["hits"]["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["_score"].as_f64().unwrap())
+            .collect();
+        let cut = (scores[1] + scores[2]) / 2.0;
+        let (_, r) = search(json!({"min_score": cut, "query": {"match": {"t": "fox"}},
+            "aggs": {"c": {"value_count": {"field": "k"}}}}));
+        assert_eq!(r["hits"]["total"]["value"], json!(2));
+        assert_eq!(r["aggregations"]["c"]["value"], json!(2));
+        assert!(r["hits"]["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|h| h["_score"].as_f64().unwrap() >= cut));
+        // terminate_after stops the shard and says so
+        let (_, r) = search(json!({"terminate_after": 2}));
+        assert_eq!(
+            (&r["terminated_early"], &r["hits"]["total"]["value"]),
+            (&json!(true), &json!(2))
+        );
+        let (_, r) = search(json!({"terminate_after": 100}));
+        assert_eq!(
+            (&r["terminated_early"], &r["hits"]["total"]["value"]),
+            (&json!(false), &json!(6))
+        );
+        assert!(search(json!({})).1.get("terminated_early").is_none());
+        // explain: the term weight in Lucene's wording, value equal to the score
+        let (_, r) = search(json!({"explain": true, "size": 1, "query": {"match": {"t": "fox"}}}));
+        let h = &r["hits"]["hits"][0];
+        assert_eq!(h["_explanation"]["value"], h["_score"]);
+        assert!(h["_explanation"]["description"]
+            .as_str()
+            .unwrap()
+            .starts_with("weight(t:fox in "));
+        assert_eq!(
+            h["_explanation"]["details"][0]["details"][1]["details"][0]["value"],
+            json!(6)
+        );
+        assert_eq!(h["_shard"], json!("[q][0]"));
+        // fields and docvalue_fields: typed values in arrays, formats, patterns
+        let (_, r) = search(
+            json!({"fields": ["k", "n", {"field": "d", "format": "yyyy/MM/dd"}, "loc", "b"],
+            "_source": false, "sort": ["_doc"], "size": 2}),
+        );
+        assert_eq!(
+            r["hits"]["hits"][1]["fields"],
+            json!({"k": ["k0"], "n": [2, 20], "d": ["2026/01/02"], "b": [true],
+                   "loc": [{"type": "Point", "coordinates": [-70.0, 42.0]}]})
+        );
+        assert!(r["hits"]["hits"][1].get("_source").is_none());
+        let (_, r) = search(
+            json!({"docvalue_fields": ["n", {"field": "d", "format": "epoch_millis"}], "size": 1, "sort": ["_doc"]}),
+        );
+        assert_eq!(
+            r["hits"]["hits"][0]["fields"],
+            json!({"n": [1], "d": ["1767225600000"]})
+        );
+        assert_eq!(search(json!({"docvalue_fields": ["t"]})).0, 400);
+        // stored_fields: _none_ leaves only the index and the score
+        let (_, r) = search(json!({"stored_fields": "_none_", "size": 1}));
+        assert_eq!(r["hits"]["hits"][0], json!({"_index": "q", "_score": 1.0}));
+        assert!(search(json!({"stored_fields": ["x"], "size": 1})).1["hits"]["hits"][0]
+            .get("_source")
+            .is_none());
+        // script_fields
+        let (_, r) = search(json!({"script_fields": {
+            "twice": {"script": {"source": "doc['n'].value * params.m", "params": {"m": 2}}},
+            "tag": {"script": "doc['k'].value + '!'"}}, "sort": ["_doc"], "size": 2}));
+        assert_eq!(r["hits"]["hits"][1]["fields"], json!({"twice": [4], "tag": ["k0!"]}));
+        // collapse: the best hit per group, the total still counts documents
+        let (_, r) = search(json!({"collapse": {"field": "k"}, "sort": [{"n": "desc"}]}));
+        assert_eq!(hit_ids(&r), vec!["2", "5"]);
+        assert_eq!(r["hits"]["total"]["value"], json!(6));
+        assert_eq!(r["hits"]["hits"][0]["fields"], json!({"k": ["k0"]}));
+        assert_eq!(r["hits"]["hits"][0]["sort"], json!([20]));
+        let (_, r) = search(
+            json!({"collapse": {"field": "k", "inner_hits": {"name": "rest", "size": 2,
+            "sort": [{"n": "asc"}], "_source": false}}, "sort": [{"n": "desc"}]}),
+        );
+        let inner = &r["hits"]["hits"][1]["inner_hits"]["rest"]["hits"];
+        assert_eq!(inner["total"]["value"], json!(3));
+        assert_eq!(
+            inner["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|h| h["_id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["1", "3"]
+        );
+        assert_eq!(search(json!({"collapse": {"field": "t"}})).0, 400);
+        assert_eq!(search(json!({"collapse": {"field": "zz"}})).0, 400);
+        assert_eq!(
+            call(&s, "POST", "/q/_search?scroll=1m", r#"{"collapse":{"field":"k"}}"#).0,
+            400
+        );
+        // rescore: documents matching the second query move to the top within the window
+        let (_, r) = search(json!({"query": {"match": {"t": "fox"}}, "rescore": {"window_size": 10,
+            "query": {"rescore_query": {"term": {"k": "k0"}}, "query_weight": 0.5, "rescore_query_weight": 3}}}));
+        let ids = hit_ids(&r);
+        assert_eq!(
+            ids[..3]
+                .iter()
+                .map(|i| i.parse::<u32>().unwrap() % 2)
+                .collect::<Vec<_>>(),
+            vec![0, 0, 0]
+        );
+        assert_eq!(r["hits"]["max_score"], r["hits"]["hits"][0]["_score"]);
+        assert_eq!(
+            search(json!({"sort": ["n"], "rescore": {"query": {"rescore_query": {"match_all": {}}}}})).0,
+            400
+        );
+        // indices_boost multiplies the scores of the index
+        let (_, plain) = search(json!({"query": {"match": {"t": "quick"}}, "size": 1}));
+        let (_, boosted) = search(json!({"indices_boost": [{"q*": 2}], "query": {"match": {"t": "quick"}}, "size": 1}));
+        let ratio = boosted["hits"]["max_score"].as_f64().unwrap() / plain["hits"]["max_score"].as_f64().unwrap();
+        assert!((ratio - 2.0).abs() < 1e-6, "{ratio}");
+        // profile and timeout
+        let (_, r) = search(json!({"profile": true, "size": 0, "timeout": "5s"}));
+        assert_eq!(
+            r["profile"]["shards"][0]["searches"][0]["query"][0]["type"],
+            json!("MatchAllDocsQuery")
+        );
+        assert_eq!(r["timed_out"], json!(false));
+        assert_eq!(search(json!({"timeout": "soon"})).0, 400);
+        // unknown options are still refused
+        assert_eq!(search(json!({"no_such_option": 1})).0, 400);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sort_by_distance_script_and_value_modes() {
+        let (s, dir) = server();
+        seeded_options(&s);
+        let search = |body: J| call(&s, "POST", "/q/_search", &body.to_string());
+        // distance from a point one degree south of document 1, in kilometres
+        let (_, r) =
+            search(json!({"sort": [{"_geo_distance": {"loc": [-70, 40], "order": "asc", "unit": "km"}}], "size": 2}));
+        assert_eq!(hit_ids(&r), vec!["1", "2"]);
+        let km = r["hits"]["hits"][0]["sort"][0].as_f64().unwrap();
+        assert!((km - 111.195).abs() < 0.01, "{km}");
+        let (_, r) =
+            search(json!({"sort": [{"_geo_distance": {"loc": {"lat": 40, "lon": -70}, "order": "desc"}}], "size": 1}));
+        assert_eq!(hit_ids(&r), vec!["6"]);
+        // several points: the nearest one counts ascending
+        let (_, r) =
+            search(json!({"sort": [{"_geo_distance": {"loc": [[-70, 40], [-70, 46.2]], "order": "asc"}}], "size": 1}));
+        assert_eq!(hit_ids(&r), vec!["6"]);
+        assert_eq!(search(json!({"sort": [{"_geo_distance": {"k": [0, 0]}}]})).0, 400);
+        assert_eq!(search(json!({"sort": [{"_geo_distance": {"nope": [0, 0]}}]})).0, 400);
+        assert_eq!(
+            search(json!({"sort": [{"_geo_distance": {"nope": [0, 0], "ignore_unmapped": true}}]})).0,
+            200
+        );
+        // geo_distance: documents 1 and 2 lie within 250 km of the point; the point takes any accepted form
+        for point in [
+            json!({"lat": 40, "lon": -70}),
+            json!([-70, 40]),
+            json!("40,-70"),
+            json!("POINT (-70 40)"),
+        ] {
+            let (_, r) =
+                search(json!({"query": {"geo_distance": {"distance": "250km", "loc": point}}, "sort": ["_doc"]}));
+            assert_eq!(hit_ids(&r), vec!["1", "2"]);
+        }
+        let (_, r) =
+            search(json!({"query": {"geo_distance": {"distance": 100, "loc": [-70, 41], "distance_type": "plane"}}}));
+        assert_eq!(hit_ids(&r), vec!["1"]);
+        assert_eq!(search(json!({"query": {"geo_distance": {"loc": [-70, 41]}}})).0, 400);
+        assert_eq!(
+            search(json!({"query": {"geo_distance": {"distance": "1km", "k": [0, 0]}}})).0,
+            400
+        );
+        // geo_bounding_box corners in every spelling
+        for bbox in [
+            json!({"top_left": {"lat": 42.5, "lon": -71}, "bottom_right": {"lat": 40.5, "lon": -69}}),
+            json!({"top_right": [-69, 42.5], "bottom_left": [-71, 40.5]}),
+            json!({"top": 42.5, "left": -71, "bottom": 40.5, "right": -69}),
+            json!({"wkt": "BBOX (-71, -69, 42.5, 40.5)"}),
+        ] {
+            let (st, r) = search(json!({"query": {"geo_bounding_box": {"loc": bbox}}, "sort": ["_doc"]}));
+            assert_eq!((st, hit_ids(&r)), (200, vec!["1".to_string(), "2".to_string()]));
+        }
+        // script sort, with an ordinary tie-breaker after it
+        let (_, r) = search(
+            json!({"sort": [{"_script": {"type": "number", "script": "doc['n'].value % 3", "order": "desc"}}, {"n": "asc"}]}),
+        );
+        assert_eq!(hit_ids(&r), vec!["2", "5", "1", "4", "3", "6"]);
+        assert_eq!(r["hits"]["hits"][0]["sort"], json!([2.0, 2]));
+        let (_, r) = search(
+            json!({"sort": [{"_script": {"type": "string", "script": "doc['k'].value + doc['n'].value", "order": "desc"}}], "size": 1}),
+        );
+        assert_eq!(r["hits"]["hits"][0]["sort"], json!(["k15"]));
+        let (st, e) = search(json!({"sort": [{"_script": {"type": "number", "script": "doc['zz'].value"}}]}));
+        assert_eq!(
+            (st, &e["error"]["root_cause"][0]["type"]),
+            (400, &json!("script_exception"))
+        );
+        // modes over the two values of document 2: [2, 20]
+        let first = |mode: &str, order: &str| {
+            let (_, r) = search(json!({"sort": [{"n": {"order": order, "mode": mode}}], "size": 6}));
+            let pos = hit_ids(&r).iter().position(|i| i == "2").unwrap();
+            (pos, r["hits"]["hits"][pos]["sort"][0].clone())
+        };
+        assert_eq!(first("min", "asc"), (1, json!(2)));
+        assert_eq!(first("max", "asc"), (5, json!(20)));
+        assert_eq!(first("min", "desc"), (4, json!(2)));
+        assert_eq!(first("sum", "desc"), (0, json!(22)));
+        assert_eq!(first("avg", "asc"), (5, json!(11)));
+        assert_eq!(first("median", "asc"), (5, json!(11)));
+        assert_eq!(search(json!({"sort": [{"k": {"mode": "sum"}}]})).0, 400);
+        assert_eq!(search(json!({"sort": [{"n": {"mode": "bogus"}}]})).0, 400);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn document_utility_apis() {
+        let (s, dir) = server();
+        seeded_options(&s);
+        // _mget: per-document source filtering, missing documents and indices reported in place
+        let (st, r) = call(
+            &s,
+            "POST",
+            "/_mget",
+            r#"{"docs":[{"_index":"q","_id":"1","_source":["k"]},{"_index":"q","_id":"99"},{"_index":"nope","_id":"1"}]}"#,
+        );
+        assert_eq!(st, 200);
+        assert_eq!(r["docs"][0]["_source"], json!({"k": "k1"}));
+        assert_eq!(r["docs"][1], json!({"_index": "q", "_id": "99", "found": false}));
+        assert_eq!(r["docs"][2]["error"]["type"], json!("index_not_found_exception"));
+        let (_, r) = call(&s, "GET", "/q/_mget?_source=false", r#"{"ids":["2","3"]}"#);
+        assert_eq!(r["docs"].as_array().unwrap().len(), 2);
+        assert!(r["docs"][0].get("_source").is_none() && r["docs"][0]["found"] == json!(true));
+        assert_eq!(call(&s, "POST", "/_mget", r#"{"docs":[{"_id":"1"}]}"#).0, 400);
+        assert_eq!(call(&s, "POST", "/_mget", "{}").0, 400);
+        // an id with a slash travels through every path-based API
+        assert_eq!(
+            call(&s, "PUT", "/q/_doc/a%2Fb?refresh=true", r#"{"k":"slash"}"#).1["_id"],
+            json!("a/b")
+        );
+        assert_eq!(call(&s, "GET", "/q/_doc/a%2Fb", "").1["found"], json!(true));
+        assert_eq!(
+            call(&s, "POST", "/q/_mget", r#"{"ids":["a/b"]}"#).1["docs"][0]["found"],
+            json!(true)
+        );
+        assert_eq!(
+            call(&s, "DELETE", "/q/_doc/a%2Fb?refresh=true", "").1["result"],
+            json!("deleted")
+        );
+        // _explain
+        let (st, r) = call(&s, "GET", "/q/_explain/1", r#"{"query":{"match":{"t":"fox"}}}"#);
+        assert_eq!((st, &r["matched"]), (200, &json!(true)));
+        assert!(r["explanation"]["value"].as_f64().unwrap() > 0.0);
+        let (st, r) = call(&s, "POST", "/q/_explain/1", r#"{"query":{"term":{"k":"zz"}}}"#);
+        assert_eq!((st, &r["matched"]), (200, &json!(false)));
+        let (st, r) = call(&s, "GET", "/q/_explain/77", r#"{"query":{"match_all":{}}}"#);
+        assert_eq!((st, &r["matched"]), (404, &json!(false)));
+        assert_eq!(call(&s, "GET", "/q/_explain/1", "{}").0, 400);
+        // _validate/query: syntax and values are checked, the answer is always 200
+        let (st, r) = call(
+            &s,
+            "GET",
+            "/q/_validate/query?explain=true",
+            r#"{"query":{"match":{"t":"fox"}}}"#,
+        );
+        assert_eq!((st, &r["valid"]), (200, &json!(true)));
+        assert_eq!(
+            r["explanations"][0],
+            json!({"index": "q", "valid": true, "explanation": "t:fox"})
+        );
+        let (st, r) = call(
+            &s,
+            "POST",
+            "/q/_validate/query",
+            r#"{"query":{"range":{"n":{"gte":"abc"}}}}"#,
+        );
+        assert_eq!((st, &r["valid"]), (200, &json!(false)));
+        let (_, r) = call(&s, "GET", "/_validate/query?explain=true", r#"{"query":{"foo":{}}}"#);
+        assert_eq!(r["valid"], json!(false));
+        assert!(r["explanations"][0]["error"].as_str().unwrap().contains("foo"));
+        assert_eq!(call(&s, "GET", "/q/_validate/query?q=k:k1", "").1["valid"], json!(true));
+        assert_eq!(call(&s, "GET", "/nope/_validate/query", "").0, 404);
+        // _field_caps: types by family, conflicts list their indices
+        call(
+            &s,
+            "PUT",
+            "/q2",
+            r#"{"mappings":{"properties":{"k":{"type":"long"},"only":{"type":"keyword"}}}}"#,
+        );
+        let (_, r) = call(&s, "GET", "/q*/_field_caps?fields=k,t,o*,_id", "");
+        assert_eq!(r["indices"], json!(["q", "q2"]));
+        assert_eq!(r["fields"]["k"]["keyword"]["indices"], json!(["q"]));
+        assert_eq!(r["fields"]["k"]["long"]["indices"], json!(["q2"]));
+        assert_eq!(
+            r["fields"]["t"],
+            json!({"text": {"type": "text", "metadata_field": false, "searchable": true, "aggregatable": false}})
+        );
+        assert_eq!(r["fields"]["_id"]["_id"]["metadata_field"], json!(true));
+        assert!(r["fields"]["only"]["keyword"].get("indices").is_none());
+        let (_, r) = call(
+            &s,
+            "POST",
+            "/q*/_field_caps?fields=*",
+            r#"{"index_filter":{"term":{"k":"k1"}}}"#,
+        );
+        assert_eq!(r["indices"], json!(["q"]));
+        assert_eq!(call(&s, "GET", "/q/_field_caps", "").0, 400);
+        // _terms_enum
+        let (_, r) = call(
+            &s,
+            "POST",
+            "/q/_terms_enum",
+            r#"{"field":"k","string":"K","case_insensitive":true}"#,
+        );
+        assert_eq!((&r["terms"], &r["complete"]), (&json!(["k0", "k1"]), &json!(true)));
+        let (_, r) = call(&s, "POST", "/q/_terms_enum", r#"{"field":"k","string":"k","size":1}"#);
+        assert_eq!((&r["terms"], &r["complete"]), (&json!(["k0"]), &json!(false)));
+        let (_, r) = call(&s, "POST", "/q/_terms_enum", r#"{"field":"k","search_after":"k0"}"#);
+        assert_eq!(r["terms"], json!(["k1"]));
+        assert_eq!(
+            call(&s, "POST", "/q/_terms_enum", r#"{"field":"k","string":"x"}"#).1["terms"],
+            json!([])
+        );
+        // _termvectors: positions and offsets of the analyzed text, statistics on request
+        let (_, r) = call(&s, "GET", "/q/_termvectors/1?term_statistics=true", "");
+        let fox = &r["term_vectors"]["t"]["terms"]["fox"];
+        assert_eq!(fox["term_freq"], json!(2));
+        assert_eq!(
+            fox["tokens"][0],
+            json!({"position": 2, "start_offset": 12, "end_offset": 15})
+        );
+        assert_eq!((&fox["doc_freq"], &fox["ttf"]), (&json!(6), &json!(12)));
+        assert_eq!(r["term_vectors"]["t"]["field_statistics"]["doc_count"], json!(6));
+        let (_, r) = call(
+            &s,
+            "POST",
+            "/q/_termvectors",
+            r#"{"doc":{"t":"Fox fox"},"offsets":false}"#,
+        );
+        assert_eq!(
+            r["term_vectors"]["t"]["terms"]["fox"]["tokens"],
+            json!([{"position": 0}, {"position": 1}])
+        );
+        assert_eq!(call(&s, "GET", "/q/_termvectors/404", "").1["found"], json!(false));
+        // the pre-7 update path
+        assert_eq!(
+            call(&s, "POST", "/q/_doc/1/_update", r#"{"doc":{"n":100}}"#).1["result"],
+            json!("updated")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn administration_apis_have_elasticsearch_shapes() {
+        let (s, dir) = server();
+        seeded_options(&s);
+        call(
+            &s,
+            "PUT",
+            "/r",
+            r#"{"settings":{"index":{"number_of_replicas":1,"refresh_interval":"5s","sort.field":"x"},"analysis":{"analyzer":{"a":{"type":"standard"}}}},"mappings":{"properties":{"x":{"type":"long"}}}}"#,
+        );
+        // index settings print nested, without stray keys
+        let (_, r) = call(&s, "GET", "/r/_settings", "");
+        let idx = &r["r"]["settings"]["index"];
+        assert_eq!(
+            (&idx["refresh_interval"], &idx["sort"]["field"]),
+            (&json!("5s"), &json!("x"))
+        );
+        assert!(idx.get("").is_none() && idx.get("sort.field").is_none());
+        assert!(call(&s, "GET", "/q/_settings", "").1["q"]["settings"]["index"]
+            .get("")
+            .is_none());
+        // _stats: totals, per index, metric selection
+        let (_, r) = call(&s, "GET", "/_stats", "");
+        assert_eq!(r["_all"]["primaries"]["docs"]["count"], json!(6));
+        assert_eq!(r["indices"]["q"]["primaries"]["segments"]["count"], json!(1));
+        assert_eq!(r["indices"]["r"]["health"], json!("yellow"));
+        assert_eq!(r["_shards"], json!({"total": 3, "successful": 2, "failed": 0}));
+        assert!(r["_all"]["total"]["store"]["size_in_bytes"].as_u64().unwrap() > 0);
+        let (_, r) = call(&s, "GET", "/q/_stats/docs,store", "");
+        assert_eq!(
+            r["indices"]["q"]["total"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
+            vec!["docs", "store"]
+        );
+        assert_eq!(call(&s, "GET", "/q/_stats/bogus", "").0, 400);
+        assert_eq!(call(&s, "GET", "/nope/_stats", "").0, 404);
+        // segments, flush, cache clear, shards
+        let (_, r) = call(&s, "GET", "/q/_segments", "");
+        assert_eq!(
+            r["indices"]["q"]["shards"]["0"][0]["segments"]["_0"]["num_docs"],
+            json!(6)
+        );
+        assert_eq!(call(&s, "POST", "/q/_flush", "").1["_shards"]["failed"], json!(0));
+        assert_eq!(call(&s, "POST", "/_cache/clear", "").0, 200);
+        assert_eq!(
+            call(&s, "GET", "/q/_search_shards", "").1["shards"][0][0]["state"],
+            json!("STARTED")
+        );
+        assert_eq!(
+            call(&s, "GET", "/q/_recovery", "").1["q"]["shards"][0]["stage"],
+            json!("DONE")
+        );
+        // cluster settings: stored flat, printed nested, null resets
+        let (_, r) = call(
+            &s,
+            "PUT",
+            "/_cluster/settings",
+            r#"{"persistent":{"search.max_buckets":20000,"cluster":{"routing":{"allocation":{"enable":"all"}}}}}"#,
+        );
+        assert_eq!(r["persistent"]["search"]["max_buckets"], json!("20000"));
+        let (_, r) = call(&s, "GET", "/_cluster/settings?flat_settings=true", "");
+        assert_eq!(
+            r["persistent"],
+            json!({"cluster.routing.allocation.enable": "all", "search.max_buckets": "20000"})
+        );
+        call(
+            &s,
+            "PUT",
+            "/_cluster/settings",
+            r#"{"persistent":{"search.max_buckets":null}}"#,
+        );
+        let (_, r) = call(&s, "GET", "/_cluster/settings?include_defaults=true", "");
+        assert_eq!(
+            r["persistent"],
+            json!({"cluster": {"routing": {"allocation": {"enable": "all"}}}})
+        );
+        assert_eq!(r["transient"], json!({}));
+        assert!(r["defaults"]["search"]["max_buckets"].is_string());
+        assert_eq!(call(&s, "PUT", "/_cluster/settings", r#"{"bogus":{}}"#).0, 400);
+        assert_eq!(call(&s, "PUT", "/_cluster/settings", "{}").0, 400);
+        // the settings survive in the catalog
+        assert_eq!(
+            s.catalog_json()["meta"]["cluster_settings"]["persistent"],
+            json!({"cluster.routing.allocation.enable": "all"})
+        );
+        // cluster state, stats, nodes
+        let (_, r) = call(&s, "GET", "/_cluster/state", "");
+        assert_eq!(r["metadata"]["indices"]["q"]["state"], json!("open"));
+        assert_eq!(
+            r["routing_table"]["indices"]["q"]["shards"]["0"][0]["state"],
+            json!("STARTED")
+        );
+        assert_eq!(r["routing_nodes"]["unassigned"].as_array().unwrap().len(), 1);
+        let (_, r) = call(&s, "GET", "/_cluster/state/metadata/q", "");
+        assert!(r.get("routing_table").is_none() && r["metadata"]["indices"].get("r").is_none());
+        let (_, r) = call(&s, "GET", "/_cluster/stats", "");
+        assert_eq!(
+            (&r["indices"]["count"], &r["indices"]["docs"]["count"], &r["status"]),
+            (&json!(2), &json!(6), &json!("yellow"))
+        );
+        let (_, r) = call(&s, "GET", "/_nodes/stats", "");
+        let node = r["nodes"].as_object().unwrap().values().next().unwrap();
+        assert_eq!(node["indices"]["docs"]["count"], json!(6));
+        let (_, r) = call(&s, "GET", "/_nodes", "");
+        assert_eq!(r["_nodes"]["total"], json!(1));
+        assert_eq!(call(&s, "GET", "/_cluster/pending_tasks", "").1, json!({"tasks": []}));
+        assert_eq!(
+            call(&s, "GET", "/_cluster/allocation/explain", "").1["current_state"],
+            json!("unassigned")
+        );
+        assert_eq!(call(&s, "GET", "/_license", "").1["license"]["status"], json!("active"));
+        assert_eq!(call(&s, "GET", "/_xpack", "").0, 200);
+        // _resolve/index
+        call(
+            &s,
+            "POST",
+            "/_aliases",
+            r#"{"actions":[{"add":{"index":"q","alias":"qa"}}]}"#,
+        );
+        let (_, r) = call(&s, "GET", "/_resolve/index/q*", "");
+        assert_eq!(
+            r["indices"],
+            json!([{"name": "q", "attributes": ["open"], "aliases": ["qa"]}])
+        );
+        assert_eq!(r["aliases"], json!([{"name": "qa", "indices": ["q"]}]));
+        assert_eq!(call(&s, "GET", "/_resolve/index/nope", "").0, 404);
+        // _cat tables
+        let text = |path: &str| -> String {
+            let req = Request {
+                method: "GET".into(),
+                path: path.split('?').next().unwrap().into(),
+                query: path
+                    .split_once('?')
+                    .map(|(_, q)| {
+                        q.split('&')
+                            .map(|kv| match kv.split_once('=') {
+                                Some((k, v)) => (k.to_string(), v.to_string()),
+                                None => (kv.to_string(), String::new()),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                headers: vec![],
+                body: vec![],
+            };
+            String::from_utf8(s.handle(&req).body).unwrap()
+        };
+        let shards = text("/_cat/shards?v");
+        let mut lines = shards.lines();
+        assert_eq!(
+            lines.next().unwrap().split_whitespace().collect::<Vec<_>>(),
+            vec!["index", "shard", "prirep", "state", "docs", "store", "dataset", "ip", "node"]
+        );
+        assert!(shards
+            .lines()
+            .any(|l| l.starts_with("q ") && l.contains(" p ") && l.contains("STARTED")));
+        assert!(shards
+            .lines()
+            .any(|l| l.starts_with("r ") && l.contains(" r ") && l.contains("UNASSIGNED")));
+        assert_eq!(text("/_cat/shards/q?h=index,docs").trim(), "q 6");
+        assert!(text("/_cat/health?v").lines().nth(1).unwrap().contains(" yellow "));
+        assert!(text("/_cat/count/q").trim().ends_with(" 6"));
+        assert!(text("/_cat/nodes?h=name,master").contains('*'));
+        assert!(text("/_cat/segments/q").starts_with("q 0 p "));
+        assert!(text("/_cat").starts_with("=^.^="));
+        assert!(text("/_cat/master?format=json").starts_with("[{\"id\""));
+        call(
+            &s,
+            "PUT",
+            "/_index_template/tpl",
+            r#"{"index_patterns":["x-*"],"priority":5}"#,
+        );
+        assert!(text("/_cat/templates").starts_with("tpl [x-*] 5"));
+        assert_eq!(call(&s, "GET", "/_cat/bogus", "").0, 400);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
