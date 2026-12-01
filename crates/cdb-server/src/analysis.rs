@@ -170,8 +170,12 @@ fn char_class_ok(c: char, classes: &[String]) -> bool {
         return true;
     }
     classes.iter().any(|k| match k.as_str() {
-        "letter" => c.is_alphabetic(),
-        "digit" => c.is_numeric(),
+        // как Character.isLetter / Character.isDigit в Java: по общей категории Unicode
+        "letter" => {
+            use unicode_general_category::{get_general_category as gc, GeneralCategory as G};
+            matches!(gc(c), G::UppercaseLetter | G::LowercaseLetter | G::TitlecaseLetter | G::ModifierLetter | G::OtherLetter)
+        }
+        "digit" => unicode_general_category::get_general_category(c) == unicode_general_category::GeneralCategory::DecimalNumber,
         "whitespace" => c.is_whitespace(),
         "punctuation" => c.is_ascii_punctuation() || (!c.is_alphanumeric() && !c.is_whitespace() && !is_emoji(c)),
         "symbol" => is_emoji(c) || "$+<=>^`|~".contains(c),
@@ -230,6 +234,42 @@ impl Tokenizer {
     }
 }
 
+/// ICU folding (UTR #30, как `icu_folding` в ES): NFKC + регистр + снятие диакритики и буквенные замены.
+/// Набор правил сверен с ES 9.5.7 через _analyze на латинице, кириллице, кане, арабском, иврите, тайском и индийских письменностях.
+fn icu_fold(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.nfkd() {
+        let u = c as u32;
+        let drop = matches!(u,
+            0x0300..=0x036F            // комбинируемая латинская диакритика
+            | 0x3099 | 0x309A | 0x30FC // звонкость каны, знак долготы
+            | 0x064B..=0x0655 | 0x0670 // арабские огласовки, хамза и мадда
+            | 0x0640                   // татвиль
+            | 0x0591..=0x05BD | 0x05BF | 0x05C1 | 0x05C2 | 0x05C4 | 0x05C5 | 0x05C7 // огласовки иврита
+            | 0x0E47..=0x0E4C          // тайские тоновые знаки и тантакхат
+        ) || ((0x0900..=0x0DFF).contains(&u) && matches!(u & 0x7F, 0x3C | 0x4D)); // нукта и вирама индийских письменностей
+        if drop {
+            continue;
+        }
+        match c {
+            'ı' => out.push('i'),
+            'ø' | 'Ø' => out.push('o'),
+            'ł' | 'Ł' => out.push('l'),
+            'đ' | 'Đ' | 'ð' | 'Ð' => out.push('d'),
+            'ħ' | 'Ħ' => out.push('h'),
+            'ŋ' | 'Ŋ' => out.push('n'),
+            'þ' | 'Þ' => out.push_str("th"),
+            'æ' | 'Æ' => out.push_str("ae"),
+            'œ' | 'Œ' => out.push_str("oe"),
+            'ß' | 'ẞ' => out.push_str("ss"),
+            'ة' => out.push('ه'),
+            'ى' => out.push('ي'),
+            c => out.extend(c.to_lowercase()),
+        }
+    }
+    out.nfkc().collect()
+}
+
 fn fold_diacritics(s: &str) -> String {
     s.nfkd().filter(|c| !matches!(*c as u32, 0x0300..=0x036F)).collect::<String>()
 }
@@ -253,10 +293,7 @@ impl Filter {
                 }).collect()
             }),
             Filter::IcuNormalizer => map(toks, &|s| s.nfkc().flat_map(|c| c.to_lowercase()).collect::<String>().replace('ß', "ss").nfkc().collect()),
-            Filter::IcuFolding => map(toks, &|s| {
-                let f: String = fold_diacritics(s).chars().flat_map(|c| c.to_lowercase()).collect();
-                f.replace('ß', "ss").nfkc().collect()
-            }),
+            Filter::IcuFolding => map(toks, &icu_fold),
             Filter::AsciiFolding => map(toks, &|s| fold_diacritics(s).nfc().collect()),
             Filter::Stop(words) => toks.into_iter().filter(|t| !words.contains(&t.term)).collect(),
             Filter::Porter => map(toks, &crate::stem::porter),

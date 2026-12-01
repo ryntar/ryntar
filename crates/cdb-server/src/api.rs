@@ -173,6 +173,7 @@ impl Server {
             ("DELETE", [idx, "_doc", id]) => self.delete_one(req, idx, id),
             ("POST", [idx, "_update", id]) => self.update_one(req, idx, id),
             ("GET", ["_nodes"] | ["_nodes", ..]) => self.nodes(),
+            ("GET", [idx, "_coredb", "termstats"]) => self.term_stats(req, idx),
             ("PUT", [idx]) => self.create_index(req, idx),
             ("DELETE", [idx]) => self.delete_index(idx),
             ("HEAD", [idx]) => self.exists_index(idx),
@@ -1054,6 +1055,27 @@ impl Server {
         ok(json!({"took": t0.elapsed().as_millis() as u64, "responses": responses}))
     }
 
+    /// Отладка: статистика текстового поля по шардам (doc_count, sum_ttf, df терма).
+    fn term_stats(&self, req: &Request, idx: &str) -> EsResult<Response> {
+        let field = req.param("field").unwrap_or("");
+        let term = req.param("term").unwrap_or("");
+        let mut out = Vec::new();
+        for i in self.cat().resolve(idx, false)? {
+            let fd = i.mapping().get(field).cloned().ok_or_else(|| EsError::illegal(format!("no field [{field}]")))?;
+            for sh in &i.shards {
+                let (mut dc, mut ttf, mut df) = (0u64, 0u64, 0u64);
+                for st in &sh.snapshot().segs {
+                    let tf = st.seg.text_field(&fd, &i.analyzers)?;
+                    dc += tf.doc_count;
+                    ttf += tf.sum_ttf;
+                    df += tf.term(term).map_or(0, |p| p.docs.len() as u64);
+                }
+                out.push(json!({"index": i.name, "shard": sh.id, "doc_count": dc, "sum_ttf": ttf, "df": df}));
+            }
+        }
+        ok(J::Array(out))
+    }
+
     fn analyze(&self, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
         let body = body_json(req)?;
         let texts: Vec<String> = match body.get("text") {
@@ -1061,7 +1083,15 @@ impl Server {
             Some(J::Array(a)) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
             _ => return Err(EsError::new(400, "action_request_validation_exception", "Validation Failed: 1: text is missing;")),
         };
+        let adhoc = match body.get("tokenizer") {
+            Some(tok) => {
+                let def = json!({"analyzer": {"_adhoc": {"type": "custom", "tokenizer": tok, "filter": body.get("filter").cloned().unwrap_or(json!([]))}}});
+                Some(crate::analysis::Registry::from_settings(&def)?.get("_adhoc")?)
+            }
+            None => None,
+        };
         let an = match (idx, body.get("analyzer").and_then(|x| x.as_str()), body.get("field").and_then(|x| x.as_str())) {
+            _ if adhoc.is_some() => (adhoc.clone().ok_or_else(|| EsError::illegal("analyzer"))?, 0),
             (Some(i), _, Some(f)) => {
                 let index = self.cat().resolve(i, false)?.into_iter().next().ok_or_else(|| EsError::index_not_found(i))?;
                 let fd = index.mapping().get(f).cloned().ok_or_else(|| EsError::illegal(format!("field [{f}] not found")))?;
