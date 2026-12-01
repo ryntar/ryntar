@@ -1,2 +1,0 @@
-statefulset.apps/coredb-gcs scaled
-statefulset.apps/coredb-gcs scaled

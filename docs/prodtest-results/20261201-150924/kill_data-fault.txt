@@ -1,2 +1,0 @@
-Warning: Immediate deletion does not wait for confirmation that the running resource has been terminated. The resource may continue to run on the cluster indefinitely.
-pod "coredb-data-1" force deleted

@@ -1,2 +1,0 @@
-statefulset.apps/coredb-data scaled
-statefulset.apps/coredb-data scaled
