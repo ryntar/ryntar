@@ -125,3 +125,8 @@ ClickHouse и DuckDB на 10 млн строк, Elasticsearch на 2 млн; п�
 83.3 (ICU folding, token_chars) → 86.9 (bool_prefix SAYT) → 88.6 (подсветка) → 89.6 (fuzzy + синонимы) →
 90.2 (sloppy phrase) → 92.8 (порядок редукции terms/histogram).
 Оставшиеся 36 расхождений — только `ml_*`: словарная сегментация (ICU CJK/Thai, smartcn, kuromoji, nori, thai), см. `docs/compatibility.md`.
+
+| 5. Бенчмарки ES против coredb-server | готово: `docs/server-report.md`, `docs/server-bench*.json` | 92,8% |
+| 6. Пример на Go-клиенте | готово: `examples/go-client`, вывод одинаков с ES | 92,8% |
+| Проверка API вне стенда | `scripts/server/api_conformance.py`: 37/37 | — |
+| Документы | `compatibility.md`, `server-report.md`, ADR 0020–0022, допущения 20–27, README | — |
