@@ -1029,9 +1029,18 @@ impl<'a> ShardCtx<'a> {
         let prefix_field = self.mapping.get(&format!("{}._index_prefix", f.source_path)).filter(|_| matches!(f.ty, FType::SearchAsYouType { .. }));
         let last_res = match prefix_field {
             Some(pf) => {
+                // ES: ConstantScore(<поле>._index_prefix:<префикс>) — счёт равен boost
                 let ptf = st.seg.text_field(pf, &self.index.analyzers)?;
-                let (pdc, pttf) = if need { self.field_stats(pf)? } else { (0, 0) };
-                self.term_res(st, &ptf, pf, &last, boost, pdc, pttf, need)?
+                let mut docs = RoaringBitmap::new();
+                if let Some(p) = ptf.term(&last) {
+                    for d in &p.docs {
+                        if st.live(*d) {
+                            docs.insert(*d);
+                        }
+                    }
+                }
+                let scores = need.then(|| const_scores(&docs, rows, boost));
+                Res { docs, scores }
             }
             None => {
                 let mut docs = RoaringBitmap::new();
@@ -1239,7 +1248,10 @@ pub fn highlight_terms(q: &Q, field: &str, ctx: &ShardCtx<'_>, out: &mut Vec<Str
                 let mut ts = ctx.search_analyzer(fd, None)?.terms(query);
                 if let Some(last) = ts.pop() {
                     out.extend(ts);
-                    out.push(format!("{last}*"));
+                    // на search_as_you_type префикс ищется в поле ._index_prefix и в подсветку поля не попадает
+                    if !matches!(fd.ty, FType::SearchAsYouType { .. }) {
+                        out.push(format!("{last}*"));
+                    }
                 }
             }
         }
