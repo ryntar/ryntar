@@ -1,0 +1,21 @@
+# grafana/grafana: анонимный просмотр, источник Prometheus, дашборды из ConfigMap coredb-dashboards
+adminPassword: admin-local-only
+service: {type: NodePort, nodePort: 30300}
+resources:
+  requests: {cpu: 50m, memory: 128Mi}
+  limits: {memory: 256Mi}
+grafana.ini:
+  auth.anonymous: {enabled: true, org_role: Viewer}
+datasources:
+  datasources.yaml:
+    apiVersion: 1
+    datasources:
+      - {name: Prometheus, uid: prometheus, type: prometheus, url: "http://prometheus-server.monitoring", isDefault: true}
+      - {name: Jaeger, uid: jaeger, type: jaeger, url: "http://jaeger.monitoring:16686"}
+dashboardProviders:
+  dashboardproviders.yaml:
+    apiVersion: 1
+    providers:
+      - {name: coredb, folder: coredb, type: file, options: {path: /var/lib/grafana/dashboards/coredb}}
+dashboardsConfigMaps:
+  coredb: coredb-dashboards

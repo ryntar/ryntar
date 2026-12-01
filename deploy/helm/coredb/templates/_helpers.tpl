@@ -29,6 +29,8 @@
   value: {{ .Values.http.queue | quote }}
 - name: COREDB_HTTP_MAX_BODY
   value: {{ .Values.http.maxBody | quote }}
+- name: COREDB_SLOWLOG_MS
+  value: {{ .Values.slowlogMs | quote }}
 {{- if .Values.otel.endpoint }}
 - name: OTEL_EXPORTER_OTLP_ENDPOINT
   value: {{ .Values.otel.endpoint | quote }}

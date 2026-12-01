@@ -1,0 +1,392 @@
+//! Наблюдаемость сервера: метрики Prometheus с метками, slow log, трассировка OpenTelemetry (OTLP/HTTP JSON).
+//!
+//! Метрики ядра без меток (`cdb_common::metrics::METRICS`) выводятся рядом; здесь — то, что требует меток:
+//! запросы по виду/статусу, ошибки по типу, задержки стадий по индексу и шарду, операции хранилища и т. п.
+//! Число серий ограничено: виды запросов — фиксированный список, индексы — имена из каталога, шарды — номера.
+
+use cdb_common::metrics::Histogram;
+use serde_json::{json, Value as J};
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+type Key = (&'static str, Vec<(&'static str, String)>);
+
+#[derive(Default)]
+struct Reg {
+    counters: RwLock<BTreeMap<Key, Arc<AtomicU64>>>,
+    hists: RwLock<BTreeMap<Key, Arc<Histogram>>>,
+}
+
+fn reg() -> &'static Reg {
+    static R: OnceLock<Reg> = OnceLock::new();
+    R.get_or_init(Reg::default)
+}
+
+fn key(name: &'static str, labels: &[(&'static str, &str)]) -> Key {
+    (name, labels.iter().map(|(k, v)| (*k, v.to_string())).collect())
+}
+
+/// Увеличить счётчик `name{labels}` на `n`.
+pub fn count(name: &'static str, labels: &[(&'static str, &str)], n: u64) {
+    let k = key(name, labels);
+    if let Some(c) = reg().counters.read().ok().and_then(|m| m.get(&k).cloned()) {
+        c.fetch_add(n, Ordering::Relaxed);
+        return;
+    }
+    if let Ok(mut m) = reg().counters.write() {
+        m.entry(k).or_default().fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+/// Наблюдение задержки `name{labels}` (гистограмма, секунды).
+pub fn observe(name: &'static str, labels: &[(&'static str, &str)], d: Duration) {
+    let k = key(name, labels);
+    if let Some(h) = reg().hists.read().ok().and_then(|m| m.get(&k).cloned()) {
+        h.observe(d);
+        return;
+    }
+    if let Ok(mut m) = reg().hists.write() {
+        m.entry(k).or_insert_with(|| Arc::new(Histogram::new())).observe(d);
+    }
+}
+
+fn esc(v: &str) -> String {
+    v.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
+}
+
+fn labels_str(l: &[(&'static str, String)], extra: Option<(&str, &str)>) -> String {
+    let mut parts: Vec<String> = l.iter().map(|(k, v)| format!("{k}=\"{}\"", esc(v))).collect();
+    if let Some((k, v)) = extra {
+        parts.push(format!("{k}=\"{v}\""));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("{{{}}}", parts.join(","))
+    }
+}
+
+/// Текст Prometheus для счётчиков и гистограмм с метками; `gauges` — мгновенные значения (имя, метки, число).
+pub fn render(out: &mut String, gauges: &[(&'static str, Vec<(&'static str, String)>, f64)]) {
+    let mut last = "";
+    if let Ok(m) = reg().counters.read() {
+        for ((name, l), c) in m.iter() {
+            if *name != last {
+                let _ = writeln!(out, "# TYPE coredb_{name} counter");
+                last = name;
+            }
+            let _ = writeln!(out, "coredb_{name}{} {}", labels_str(l, None), c.load(Ordering::Relaxed));
+        }
+    }
+    last = "";
+    if let Ok(m) = reg().hists.read() {
+        for ((name, l), h) in m.iter() {
+            if *name != last {
+                let _ = writeln!(out, "# TYPE coredb_{name} histogram");
+                last = name;
+            }
+            let (buckets, sum, cnt) = h.snapshot();
+            let mut acc = 0;
+            for (i, b) in buckets.iter().enumerate() {
+                acc += b;
+                // корзины реже: каждая вторая степень двойки (1 мкс … 134 с) — меньше серий
+                if i % 2 == 0 || i + 1 == buckets.len() {
+                    let le = format!("{}", (1u64 << i) as f64 / 1e6);
+                    let _ = writeln!(out, "coredb_{name}_bucket{} {acc}", labels_str(l, Some(("le", &le))));
+                }
+            }
+            let _ = writeln!(out, "coredb_{name}_bucket{} {cnt}", labels_str(l, Some(("le", "+Inf"))));
+            let _ = writeln!(out, "coredb_{name}_sum{} {sum}", labels_str(l, None));
+            let _ = writeln!(out, "coredb_{name}_count{} {cnt}", labels_str(l, None));
+        }
+    }
+    last = "";
+    let mut g: Vec<&(&'static str, Vec<(&'static str, String)>, f64)> = gauges.iter().collect();
+    g.sort_by(|a, b| a.0.cmp(b.0));
+    for (name, l, v) in g {
+        if *name != last {
+            let _ = writeln!(out, "# TYPE coredb_{name} gauge");
+            last = name;
+        }
+        let _ = writeln!(out, "coredb_{name}{} {v}", labels_str(l, None));
+    }
+}
+
+/// Вид запроса по пути (ограниченный набор значений метки `endpoint`).
+pub fn endpoint(method: &str, path: &str) -> &'static str {
+    let p: Vec<&str> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+    match p.as_slice() {
+        ["_internal", rest @ ..] => match rest.first().copied() {
+            Some("search" | "shard_search" | "query" | "fetch") => "internal_search",
+            Some("raft") => "internal_raft",
+            Some("shard") => "internal_shard",
+            _ => "internal_other",
+        },
+        [] => "root",
+        [.., "_search"] | [.., "_search", "template"] | [.., "_msearch"] => "search",
+        ["_search", "scroll", ..] => "scroll",
+        [.., "_count"] => "count",
+        [.., "_bulk"] => "bulk",
+        [.., "_doc", _] | [.., "_create", _] if method != "GET" && method != "HEAD" => "index_doc",
+        [.., "_doc", _] | [.., "_source", _] => "get",
+        [.., "_update", _] => "update",
+        [.., "_mget"] => "mget",
+        [.., "_refresh"] => "refresh",
+        [.., "_reindex"] | [.., "_update_by_query"] | [.., "_delete_by_query"] => "by_query",
+        [.., "_pit"] => "pit",
+        ["_cat", ..] => "cat",
+        ["_cluster", ..] | ["_nodes", ..] => "cluster",
+        ["_snapshot", ..] => "snapshot",
+        ["_aliases"] | [.., "_alias"] | [.., "_alias", _] | [.., "_aliases"] => "aliases",
+        [.., "_mapping"] | [.., "_settings"] | [.., "_mapping", _] => "mapping_settings",
+        ["_prometheus", ..] => "metrics",
+        [i] if !i.starts_with('_') => "index_admin",
+        _ => "other",
+    }
+}
+
+// ------------------------------------------------------------------ процесс
+
+static DATA_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+pub fn set_data_dir(p: std::path::PathBuf) {
+    let _ = DATA_DIR.set(p);
+}
+
+/// Байты в каталоге данных (обход раз в 30 с, между обходами — запомненное значение).
+pub fn disk_used() -> Option<u64> {
+    static LAST: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
+    let dir = DATA_DIR.get()?;
+    let mut l = LAST.lock().ok()?;
+    if let Some((t, v)) = *l {
+        if t.elapsed() < Duration::from_secs(30) {
+            return Some(v);
+        }
+    }
+    fn walk(p: &std::path::Path) -> u64 {
+        let Ok(rd) = std::fs::read_dir(p) else { return 0 };
+        rd.flatten()
+            .map(|e| match e.metadata() {
+                Ok(m) if m.is_dir() => walk(&e.path()),
+                Ok(m) => m.len(),
+                Err(_) => 0,
+            })
+            .sum()
+    }
+    let v = walk(dir);
+    *l = Some((Instant::now(), v));
+    Some(v)
+}
+
+/// Резидентная память процесса (Linux: /proc/self/statm).
+pub fn process_rss() -> Option<u64> {
+    let s = std::fs::read_to_string("/proc/self/statm").ok()?;
+    let pages: u64 = s.split_whitespace().nth(1)?.parse().ok()?;
+    Some(pages * 4096)
+}
+
+/// Открытые файловые дескрипторы (Linux: /proc/self/fd).
+pub fn open_fds() -> Option<usize> {
+    std::fs::read_dir("/proc/self/fd").ok().map(|d| d.count())
+}
+
+// ------------------------------------------------------------------ slow log
+
+static SLOW_MS: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Порог slow log (мс); u64::MAX — выключен. Задаётся `--slowlog-ms` / `COREDB_SLOWLOG_MS`.
+pub fn set_slowlog_ms(ms: u64) {
+    SLOW_MS.store(ms, Ordering::Relaxed);
+}
+
+/// Запись в slow log, если запрос медленнее порога: JSON-строка в stderr с разбивкой по стадиям.
+pub fn slowlog(endpoint: &str, path: &str, body: &[u8], took: Duration, status: u16, trace: Option<&Trace>) {
+    let thr = SLOW_MS.load(Ordering::Relaxed);
+    if thr == u64::MAX || (took.as_millis() as u64) < thr {
+        return;
+    }
+    cdb_common::metrics::METRICS.slow_queries_total.inc();
+    count("slow_requests_total", &[("endpoint", endpoint)], 1);
+    let src = String::from_utf8_lossy(&body[..body.len().min(4096)]).to_string();
+    let stages: Vec<J> = trace
+        .map(|t| t.spans.lock().map(|s| s.iter().map(|x| json!({"name": x.name, "ms": (x.end_ns.saturating_sub(x.start_ns)) as f64 / 1e6, "attrs": x.attrs})).collect()).unwrap_or_default())
+        .unwrap_or_default();
+    let line = json!({
+        "type": "slowlog", "ts": now_ns() / 1_000_000, "endpoint": endpoint, "path": path, "status": status,
+        "took_ms": took.as_secs_f64() * 1e3, "trace_id": trace.map(|t| t.trace_id.clone()), "source": src, "stages": stages,
+    });
+    eprintln!("{line}");
+}
+
+// ------------------------------------------------------------------ трассировка
+
+pub struct Span {
+    pub name: String,
+    pub span_id: String,
+    pub parent: Option<String>,
+    pub start_ns: u64,
+    pub end_ns: u64,
+    pub attrs: J,
+}
+
+/// Трасса одного запроса: спаны стадий (координатор, шарды, выборка, слияние).
+pub struct Trace {
+    pub trace_id: String,
+    pub root: String,
+    pub parent: Option<String>,
+    pub sampled: bool,
+    pub spans: Mutex<Vec<Span>>,
+}
+
+fn now_ns() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0)
+}
+
+fn rand_hex(bytes: usize) -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let mut s = String::new();
+    while s.len() < bytes * 2 {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u64(now_ns());
+        let _ = write!(s, "{:016x}", h.finish());
+    }
+    s.truncate(bytes * 2);
+    s
+}
+
+static SAMPLE_PPM: AtomicU64 = AtomicU64::new(0);
+static EXPORTER: OnceLock<Mutex<Vec<J>>> = OnceLock::new();
+
+/// Включить экспорт: `endpoint` — OTLP/HTTP (`http://collector:4318/v1/traces`), `ratio` — доля трасс 0..1.
+pub fn init_tracing(endpoint: Option<String>, ratio: f64, service: String) {
+    SAMPLE_PPM.store((ratio.clamp(0.0, 1.0) * 1e6) as u64, Ordering::Relaxed);
+    let Some(ep) = endpoint.filter(|e| !e.is_empty()) else { return };
+    let q = EXPORTER.get_or_init(|| Mutex::new(Vec::new()));
+    let _ = q;
+    std::thread::Builder::new()
+        .name("otlp-export".into())
+        .spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(2));
+            let batch: Vec<J> = EXPORTER.get().and_then(|q| q.lock().ok().map(|mut v| std::mem::take(&mut *v))).unwrap_or_default();
+            if batch.is_empty() {
+                continue;
+            }
+            let body = json!({"resourceSpans": [{
+                "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": service}}]},
+                "scopeSpans": [{"scope": {"name": "coredb"}, "spans": batch}]
+            }]});
+            let r = ureq::post(&ep).timeout(Duration::from_secs(5)).set("content-type", "application/json").send_string(&body.to_string());
+            count("otlp_exports_total", &[("result", if r.is_ok() { "ok" } else { "error" })], 1);
+        })
+        .ok();
+}
+
+impl Trace {
+    /// Начать трассу запроса: продолжает входящий `traceparent` (W3C) или начинает новую с вероятностью выборки.
+    pub fn start(traceparent: Option<&str>) -> Option<Arc<Trace>> {
+        let ppm = SAMPLE_PPM.load(Ordering::Relaxed);
+        let (trace_id, parent, sampled) = match traceparent.map(|t| t.split('-').collect::<Vec<_>>()) {
+            Some(p) if p.len() == 4 && p[1].len() == 32 && p[2].len() == 16 => (p[1].to_string(), Some(p[2].to_string()), p[3].ends_with('1')),
+            _ => {
+                let r = if ppm == 0 { u64::MAX } else { u64::from_str_radix(&rand_hex(4), 16).unwrap_or(0) % 1_000_000 };
+                (rand_hex(16), None, r < ppm)
+            }
+        };
+        if !sampled && SLOW_MS.load(Ordering::Relaxed) == u64::MAX {
+            return None;
+        }
+        Some(Arc::new(Trace { trace_id, root: rand_hex(8), parent, sampled, spans: Mutex::new(Vec::new()) }))
+    }
+
+    /// Записать завершившийся спан (дочерний к корневому).
+    pub fn span(&self, name: &str, start: Instant, attrs: J) {
+        let dur = start.elapsed().as_nanos() as u64;
+        let end = now_ns();
+        if let Ok(mut s) = self.spans.lock() {
+            s.push(Span { name: name.to_string(), span_id: rand_hex(8), parent: Some(self.root.clone()), start_ns: end.saturating_sub(dur), end_ns: end, attrs });
+        }
+    }
+
+    /// Заголовок для исходящих внутренних запросов (продолжение трассы на других узлах).
+    pub fn traceparent(&self) -> String {
+        format!("00-{}-{}-{}", self.trace_id, self.root, if self.sampled { "01" } else { "00" })
+    }
+
+    /// Завершить: корневой спан + дочерние в очередь экспорта (если трасса выбрана).
+    pub fn finish(&self, name: &str, start: Instant, attrs: J) {
+        if !self.sampled {
+            return;
+        }
+        let Some(q) = EXPORTER.get() else { return };
+        let dur = start.elapsed().as_nanos() as u64;
+        let end = now_ns();
+        let kv = |a: &J| -> Vec<J> { a.as_object().into_iter().flatten().map(|(k, v)| json!({"key": k, "value": {"stringValue": v.as_str().map(String::from).unwrap_or_else(|| v.to_string())}})).collect() };
+        let mut out = vec![json!({
+            "traceId": self.trace_id, "spanId": self.root, "parentSpanId": self.parent.clone().unwrap_or_default(), "name": name, "kind": 2,
+            "startTimeUnixNano": end.saturating_sub(dur).to_string(), "endTimeUnixNano": end.to_string(), "attributes": kv(&attrs),
+        })];
+        if let Ok(s) = self.spans.lock() {
+            for x in s.iter() {
+                out.push(json!({
+                    "traceId": self.trace_id, "spanId": x.span_id, "parentSpanId": x.parent.clone().unwrap_or_default(), "name": x.name, "kind": 1,
+                    "startTimeUnixNano": x.start_ns.to_string(), "endTimeUnixNano": x.end_ns.to_string(), "attributes": kv(&x.attrs),
+                }));
+            }
+        }
+        if let Ok(mut v) = q.lock() {
+            if v.len() < 20_000 {
+                v.extend(out);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static CURRENT: std::cell::RefCell<Option<Arc<Trace>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Трасса текущего запроса (поток HTTP-обработчика).
+pub fn current() -> Option<Arc<Trace>> {
+    CURRENT.with(|c| c.borrow().clone())
+}
+
+pub fn set_current(t: Option<Arc<Trace>>) {
+    CURRENT.with(|c| *c.borrow_mut() = t);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn labeled_metrics_render() {
+        count("t_requests_total", &[("endpoint", "search"), ("status", "200")], 2);
+        observe("t_stage_seconds", &[("stage", "query"), ("index", "a\"b")], Duration::from_millis(3));
+        let mut s = String::new();
+        render(&mut s, &[("t_gauge", vec![("x", "1".into())], 5.0)]);
+        assert!(s.contains("coredb_t_requests_total{endpoint=\"search\",status=\"200\"} 2"));
+        assert!(s.contains("coredb_t_stage_seconds_count{stage=\"query\",index=\"a\\\"b\"} 1"));
+        assert!(s.contains("le=\"+Inf\""));
+        assert!(s.contains("coredb_t_gauge{x=\"1\"} 5"));
+        for line in s.lines().filter(|l| !l.starts_with('#')) {
+            assert!(line.rsplit_once(' ').unwrap().1.parse::<f64>().is_ok(), "{line}");
+        }
+    }
+    #[test]
+    fn endpoints() {
+        assert_eq!(endpoint("POST", "/idx/_search"), "search");
+        assert_eq!(endpoint("POST", "/_bulk"), "bulk");
+        assert_eq!(endpoint("PUT", "/idx/_doc/1"), "index_doc");
+        assert_eq!(endpoint("GET", "/idx/_doc/1"), "get");
+        assert_eq!(endpoint("GET", "/_cluster/health"), "cluster");
+        assert_eq!(endpoint("POST", "/_search/scroll"), "scroll");
+    }
+    #[test]
+    fn traceparent_continues() {
+        let t = Trace::start(Some("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01")).unwrap();
+        assert_eq!(t.trace_id, "0af7651916cd43dd8448eb211c80319c");
+        assert!(t.traceparent().starts_with("00-0af7651916cd43dd8448eb211c80319c-"));
+    }
+}

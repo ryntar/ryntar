@@ -11,6 +11,8 @@ nodes:
         hostPort: 30300
       - containerPort: 30900
         hostPort: 30900
+      - containerPort: 30686
+        hostPort: 30686
   - role: worker
     labels: {topology.kubernetes.io/zone: zone-a}
   - role: worker

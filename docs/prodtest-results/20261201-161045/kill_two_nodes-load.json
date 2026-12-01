@@ -1,0 +1,65 @@
+{
+ "all": {
+  "error_rate": 0,
+  "errors": 0,
+  "p50": 2.072,
+  "p99": 220.001,
+  "p999": 450.162,
+  "qps": 909.4111111111112,
+  "requests": 81847
+ },
+ "classes": {
+  "aggs_filtered": {
+   "error_rate": 0,
+   "errors": 0,
+   "p50": 1.538,
+   "p99": 225.77,
+   "p999": 403.419,
+   "qps": 137.45555555555555,
+   "requests": 12371
+  },
+  "aggs_heavy": {
+   "error_rate": 0,
+   "errors": 0,
+   "p50": 4.599,
+   "p99": 249.887,
+   "p999": 449.011,
+   "qps": 91.31111111111112,
+   "requests": 8218
+  },
+  "fulltext": {
+   "error_rate": 0,
+   "errors": 0,
+   "p50": 1.524,
+   "p99": 253.589,
+   "p999": 404.492,
+   "qps": 44.75555555555555,
+   "requests": 4028
+  },
+  "list50": {
+   "error_rate": 0,
+   "errors": 0,
+   "p50": 1.639,
+   "p99": 214.403,
+   "p999": 450.162,
+   "qps": 543.9555555555555,
+   "requests": 48956
+  },
+  "list50_owner": {
+   "error_rate": 0,
+   "errors": 0,
+   "p50": 3.319,
+   "p99": 224.317,
+   "p999": 451.976,
+   "qps": 91.93333333333334,
+   "requests": 8274
+  }
+ },
+ "duration_s": 90,
+ "error_kinds": {},
+ "profile": "main",
+ "request_cache": false,
+ "retried": 3,
+ "threads": 8,
+ "url": "http://localhost:30920"
+}

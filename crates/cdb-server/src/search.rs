@@ -6,6 +6,7 @@ use crate::index::{Dv, Index, SegState, ShardSnapshot};
 use crate::mapping::{FType, FieldDef};
 use crate::query::{self, ShardCtx, Q};
 use rayon::prelude::*;
+use std::time::Instant;
 use serde_json::{json, Map, Value as J};
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -911,14 +912,31 @@ pub fn search_with(exec: &dyn ShardExec, req: &SearchReq, pool: &rayon::ThreadPo
     let n = exec.shards();
     // шарды — задачами в порядке поступления (FIFO): задачи более ранних запросов не вытесняются новыми
     let slots: Vec<std::sync::Mutex<Option<EsResult<ShardResult>>>> = (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+    let trace = crate::obs::current();
+    // стадия query по шарду: метрика по индексу/шарду и спан трассы
+    let timed = |i: usize, specs: &[SortSpec], after: Option<&Vec<SK>>| -> EsResult<ShardResult> {
+        let t0 = Instant::now();
+        // трасса видна в потоке пула (удалённый исполнитель передаёт traceparent узлу шарда)
+        let prev = crate::obs::current();
+        crate::obs::set_current(trace.clone());
+        let r = exec.query(i, req, specs, k, after);
+        crate::obs::set_current(prev);
+        let (index, shard, node) = exec.describe(i);
+        let sh = shard.to_string();
+        crate::obs::observe("search_shard_seconds", &[("stage", "query"), ("index", &index), ("shard", &sh)], t0.elapsed());
+        if let Some(t) = &trace {
+            t.span("shard.query", t0, json!({"index": index, "shard": shard, "node": node, "ok": r.is_ok()}));
+        }
+        r
+    };
     if n == 1 {
-        *slots[0].lock().unwrap_or_else(|p| p.into_inner()) = Some(exec.query(0, req, &specs, k, after.as_ref()));
+        *slots[0].lock().unwrap_or_else(|p| p.into_inner()) = Some(timed(0, &specs, after.as_ref()));
     } else {
         pool.scope_fifo(|sc| {
             for (i, slot) in slots.iter().enumerate() {
-                let (specs, after) = (&specs, after.as_ref());
+                let (specs, after, timed) = (&specs, after.as_ref(), &timed);
                 sc.spawn_fifo(move |_| {
-                    *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(exec.query(i, req, specs, k, after));
+                    *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(timed(i, specs, after));
                 });
             }
         });
@@ -965,7 +983,12 @@ pub fn search_with(exec: &dyn ShardExec, req: &SearchReq, pool: &rayon::ThreadPo
             return Err(err);
         }
     }
+    let t_fetch = Instant::now();
     let hits = exec.fetch(&page, req, &specs)?;
+    crate::obs::observe("search_stage_seconds", &[("stage", "fetch")], t_fetch.elapsed());
+    if let Some(t) = &trace {
+        t.span("fetch", t_fetch, json!({"hits": page.len()}));
+    }
     let mut hits_obj = Map::new();
     if let Some(cap) = req.track_total {
         let (v, rel) = if total > cap { (cap, "gte") } else { (total, "eq") };
@@ -994,7 +1017,12 @@ pub fn search_with(exec: &dyn ShardExec, req: &SearchReq, pool: &rayon::ThreadPo
     );
     out.insert("hits".into(), J::Object(hits_obj));
     if let Some(a) = &req.aggs {
+        let t_red = Instant::now();
         out.insert("aggregations".into(), aggs::reduce(a, shard_aggs)?);
+        crate::obs::observe("search_stage_seconds", &[("stage", "reduce")], t_red.elapsed());
+        if let Some(t) = &trace {
+            t.span("aggs.reduce", t_red, json!({}));
+        }
     }
     Ok((J::Object(out), page))
 }

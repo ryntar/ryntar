@@ -122,7 +122,10 @@ impl Server {
         let r = self.route(req);
         let mut resp = match r {
             Ok(r) => r,
-            Err(e) => Response::json(e.status, serde_json::to_vec(&e.to_json()).unwrap_or_default()),
+            Err(e) => {
+                crate::obs::count("errors_total", &[("type", e.typ.as_str()), ("status", &e.status.to_string())], 1);
+                Response::json(e.status, serde_json::to_vec(&e.to_json()).unwrap_or_default())
+            }
         };
         if let Some(fp) = req.param("filter_path").filter(|f| !f.is_empty()) {
             if let Ok(v) = serde_json::from_slice::<J>(&resp.body) {
@@ -132,6 +135,57 @@ impl Server {
         cdb_common::metrics::METRICS.queries_total.inc();
         cdb_common::metrics::METRICS.query_seconds.observe(t.elapsed());
         resp
+    }
+
+    /// Мгновенные значения для /_prometheus/metrics: память, кэши, давление записи, индексы, кластер.
+    pub fn metric_gauges(&self) -> Vec<(&'static str, Vec<(&'static str, String)>, f64)> {
+        let mut g: Vec<(&'static str, Vec<(&'static str, String)>, f64)> = Vec::new();
+        g.push(("memory_tracked_bytes", vec![], self.budget.used() as f64));
+        if let Some(rss) = crate::obs::process_rss() {
+            g.push(("process_resident_bytes", vec![], rss as f64));
+        }
+        if let Some(fds) = crate::obs::open_fds() {
+            g.push(("process_open_fds", vec![], fds as f64));
+        }
+        let (n, b, h, m, e) = crate::index::STRUCTS.stats();
+        for (k, v) in [("entries", n as f64), ("bytes", b as f64), ("hits", h as f64), ("misses", m as f64), ("evictions", e as f64)] {
+            g.push(("cache_stat", vec![("cache", "struct".into()), ("stat", k.into())], v));
+        }
+        if let Ok(c) = crate::search::REQ_CACHE.lock() {
+            let (n, b, h, m, e) = c.stats();
+            for (k, v) in [("entries", n as f64), ("bytes", b as f64), ("hits", h as f64), ("misses", m as f64), ("evictions", e as f64)] {
+                g.push(("cache_stat", vec![("cache", "request".into()), ("stat", k.into())], v));
+            }
+        }
+        g.push(("storage_healthy", vec![], if crate::objstore::STATS.healthy.load(std::sync::atomic::Ordering::Relaxed) { 1.0 } else { 0.0 }));
+        let p = &*crate::util::PRESSURE;
+        g.push(("indexing_pressure_bytes", vec![], p.used() as f64));
+        g.push(("indexing_pressure_limit_bytes", vec![], p.limit.load(std::sync::atomic::Ordering::Relaxed) as f64));
+        g.push(("indexing_pressure_rejections", vec![], p.rejected.load(std::sync::atomic::Ordering::Relaxed) as f64));
+        let cat = self.cat();
+        for (name, i) in &cat.indices {
+            if name.starts_with('.') {
+                continue;
+            }
+            let (mut segs, mut docs, mut pending) = (0usize, 0u64, 0u64);
+            for sh in 0..i.shards.len() {
+                let snap = i.shards[sh].snapshot();
+                segs += snap.segs.len();
+                docs += snap.segs.iter().map(|s| s.seg.ids.len() as u64 - s.deletes.as_ref().map_or(0, |d| d.len())).sum::<u64>();
+                pending += i.pending_docs(sh as u32) as u64;
+            }
+            g.push(("index_segments", vec![("index", name.clone())], segs as f64));
+            g.push(("index_docs", vec![("index", name.clone())], docs as f64));
+            g.push(("index_pending_docs", vec![("index", name.clone())], pending as f64));
+        }
+        drop(cat);
+        if let Some(b) = crate::obs::disk_used() {
+            g.push(("disk_used_bytes", vec![], b as f64));
+        }
+        if let Some(n) = self.node.get() {
+            g.extend(n.metric_gauges());
+        }
+        g
     }
 
     fn route(&self, req: &Request) -> EsResult<Response> {

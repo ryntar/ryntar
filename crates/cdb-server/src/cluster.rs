@@ -294,7 +294,10 @@ fn apply_cmd(s: &mut CState, c: &J) -> J {
             let node = c["node"].as_str().unwrap_or("").to_string();
             if let (Some(im), Some(sh)) = (s.indices.get_mut(&name), c["shard"].as_u64()) {
                 if let Some(r) = im.routing.get_mut(sh as usize) {
-                    remove_copy(r, &node);
+                    // сообщение о сбое от первичной копии устаревшего срока не снимает копии
+                    if c["term"].as_u64().is_none_or(|t| t == r.term) {
+                        remove_copy(r, &node);
+                    }
                 }
             }
             J::Bool(true)
@@ -535,6 +538,45 @@ fn err500(e: impl std::fmt::Display) -> EsError {
 }
 
 impl Node {
+    /// Мгновенные значения кластера для /_prometheus/metrics.
+    pub fn metric_gauges(&self) -> Vec<(&'static str, Vec<(&'static str, String)>, f64)> {
+        let mut g: Vec<(&'static str, Vec<(&'static str, String)>, f64)> = Vec::new();
+        let s = self.sm.get();
+        let (status, active_p, active, init, unassigned) = s.health(None);
+        g.push(("cluster_status", vec![], match status { "green" => 0.0, "yellow" => 1.0, _ => 2.0 }));
+        for (k, v) in [("active_primary", active_p), ("active", active), ("initializing", init), ("unassigned", unassigned)] {
+            g.push(("cluster_shards", vec![("state", k.into())], v as f64));
+        }
+        g.push(("cluster_nodes", vec![("state", "alive".into())], s.nodes.values().filter(|n| n.alive).count() as f64));
+        g.push(("cluster_nodes", vec![("state", "dead".into())], s.nodes.values().filter(|n| !n.alive).count() as f64));
+        g.push(("cluster_indices", vec![], s.indices.len() as f64));
+        g.push(("cluster_state_version", vec![], s.version as f64));
+        g.push(("cluster_state_applied_version", vec![], self.applied.load(Ordering::SeqCst) as f64));
+        if let Some(r) = &self.raft {
+            let st = r.status();
+            g.push(("raft_term", vec![], st["term"].as_u64().unwrap_or(0) as f64));
+            g.push(("raft_commit_index", vec![], st["commit"].as_u64().unwrap_or(0) as f64));
+            g.push(("raft_is_leader", vec![], if r.is_leader() { 1.0 } else { 0.0 }));
+            g.push(("raft_has_leader", vec![], if st["leader"].is_null() { 0.0 } else { 1.0 }));
+        }
+        if let Ok(c) = self.copies.lock() {
+            let (mut p, mut r, mut rec) = (0, 0, 0);
+            for x in c.values() {
+                if x.recovering || !x.started {
+                    rec += 1;
+                } else if x.primary {
+                    p += 1;
+                } else {
+                    r += 1;
+                }
+            }
+            g.push(("node_shard_copies", vec![("role", "primary".into())], p as f64));
+            g.push(("node_shard_copies", vec![("role", "replica".into())], r as f64));
+            g.push(("node_shard_copies", vec![("role", "recovering".into())], rec as f64));
+        }
+        g
+    }
+
     pub fn start(conf: NodeConf, server: Arc<Server>, data_dir: std::path::PathBuf, stop: Arc<AtomicBool>) -> EsResult<Arc<Node>> {
         let sm = Sm::new();
         let store = objstore::open(&conf.store_url)?;
@@ -564,8 +606,17 @@ impl Node {
         Ok(node)
     }
 
+    /// Внутренний запрос; продолжает трассу текущего запроса (W3C traceparent).
+    fn req(&self, addr: &str, path: &str) -> ureq::Request {
+        let r = self.agent.post(&format!("http://{addr}{path}")).set("content-type", "application/json");
+        match crate::obs::current() {
+            Some(t) => r.set("traceparent", &t.traceparent()),
+            None => r,
+        }
+    }
+
     fn post(&self, addr: &str, path: &str, body: &J) -> EsResult<J> {
-        let r = self.agent.post(&format!("http://{addr}{path}")).set("content-type", "application/json").send_string(&body.to_string());
+        let r = self.req(addr, path).send_string(&body.to_string());
         match r {
             Ok(resp) => serde_json::from_str(&resp.into_string().map_err(err500)?).map_err(err500),
             Err(ureq::Error::Status(code, resp)) => {
@@ -581,7 +632,7 @@ impl Node {
     }
 
     fn post_bin(&self, addr: &str, path: &str, body: &J) -> EsResult<Vec<u8>> {
-        match self.agent.post(&format!("http://{addr}{path}")).set("content-type", "application/json").send_string(&body.to_string()) {
+        match self.req(addr, path).send_string(&body.to_string()) {
             Ok(r) => {
                 let mut b = Vec::new();
                 std::io::Read::read_to_end(&mut r.into_reader(), &mut b).map_err(err500)?;
@@ -847,6 +898,7 @@ impl Node {
             let n = self.clone();
             std::thread::spawn(move || {
                 let mut delay = 200;
+                let t_rec = Instant::now();
                 cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Info, "shard recovery started"; index = name.as_str(), shard = shard as u64, primary = primary);
                 let done = |n: &Node| {
                     if let Ok(mut c) = n.copies.lock() {
@@ -858,11 +910,14 @@ impl Node {
                 loop {
                     match n.recover(&name, &uuid, shard, primary) {
                         Ok(()) => {
+                            crate::obs::count("shard_recoveries_total", &[("result", "ok")], 1);
+                            crate::obs::observe("shard_recovery_seconds", &[], t_rec.elapsed());
                             cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Info, "shard recovery done"; index = name.as_str(), shard = shard as u64);
                             done(&n);
                             break;
                         }
                         Err(e) => {
+                            crate::obs::count("shard_recoveries_total", &[("result", "retry")], 1);
                             cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "shard recovery failed, retrying"; index = name.as_str(), shard = shard as u64, error = e.reason.as_str());
                             if !n.copies.lock().map(|c| c.contains_key(&(uuid.clone(), shard))).unwrap_or(false) || n.stop.load(Ordering::Relaxed) {
                                 done(&n);
@@ -953,14 +1008,26 @@ impl Node {
                 if st.size(&path).ok() == Some(*size) {
                     continue;
                 }
-                let data = self.store.get(&format!("idx/{path}"))?.ok_or_else(|| EsError::new(503, "storage_exception", format!("missing object idx/{path}")))?;
-                if objstore::crc(&data) != *crc || data.len() as u64 != *size {
+                // потоком в локальный файл с проверкой crc по ходу (память не зависит от размера сегмента)
+                let (_, r) = self.store.open(&format!("idx/{path}"))?.ok_or_else(|| EsError::new(503, "storage_exception", format!("missing object idx/{path}")))?;
+                let mut cr = objstore::CrcReader { inner: r, hasher: crc32fast::Hasher::new(), len: 0 };
+                let tmp = format!("{path}.dl");
+                let mut w = st.create(&tmp).map_err(EsError::from)?;
+                let mut buf = vec![0u8; 1 << 20];
+                loop {
+                    let k = std::io::Read::read(&mut cr, &mut buf).map_err(|e| EsError::new(503, "storage_exception", format!("download idx/{path}: {e}")))?;
+                    if k == 0 {
+                        break;
+                    }
+                    w.write_all(&buf[..k]).map_err(EsError::from)?;
+                }
+                w.finish().map_err(EsError::from)?;
+                if cr.hasher.finalize() != *crc || cr.len != *size {
+                    let _ = st.delete(&tmp);
                     cdb_common::metrics::METRICS.checksum_failures_total.inc();
                     return Err(EsError::new(500, "corrupt_index_exception", format!("checksum mismatch for [{path}]")));
                 }
-                let mut w = st.create(&path).map_err(EsError::from)?;
-                w.write_all(&data).map_err(EsError::from)?;
-                w.finish().map_err(EsError::from)?;
+                st.rename(&tmp, &path).map_err(EsError::from)?;
             }
             let del = match &f.deletes {
                 Some(b) => Some(roaring::RoaringBitmap::deserialize_from(&b[..]).map_err(err500)?),
@@ -988,6 +1055,7 @@ impl Node {
         if !self.is_local_primary(&index.uuid, shard) {
             return Err(EsError::new(503, "shard_not_in_primary_mode_exception", format!("[{}][{shard}] not a started primary on [{}]", index.name, self.conf.id)));
         }
+        let t_pub = Instant::now();
         let seq = index.refresh_shard_id(shard)?;
         let ver = index.shards[shard as usize].snapshot().version;
         let (term, published) = self.copies.lock().ok().and_then(|c| c.get(&(index.uuid.clone(), shard)).map(|c| (c.term, c.published))).unwrap_or((0, 0));
@@ -1024,7 +1092,9 @@ impl Node {
         let base = self.copies.lock().ok().and_then(|c| c.get(&(index.uuid.clone(), shard)).and_then(|c| c.base.clone()));
         if let Some((lname, last)) = self.latest_manifest_named(&index.uuid, shard)? {
             let lt = last["term"].as_u64().unwrap_or(0);
-            if lt > term || base.as_deref() != Some(lname.as_str()) {
+            // манифест более старого срока (бывшая первичная успела опубликовать после передачи роли) не ограждает:
+            // новая первичная была синхронной репликой и содержит все подтверждённые им операции
+            if lt > term || (lt == term && base.as_deref() != Some(lname.as_str())) {
                 if let Ok(mut c) = self.copies.lock() {
                     if let Some(x) = c.get_mut(&(index.uuid.clone(), shard)) {
                         x.started = false;
@@ -1035,6 +1105,7 @@ impl Node {
             }
         }
         let gen = util::now_ms() as u64;
+        crate::obs::count("publishes_total", &[("index", &index.name)], 1);
         let manifest = json!({"term": term, "gen": gen, "seq": seq, "segs": files});
         let name = format!("idx/{}/{shard}/manifest-{term:010}-{gen:016}.json", index.uuid);
         self.store.put(&name, manifest.to_string().as_bytes())?;
@@ -1069,12 +1140,14 @@ impl Node {
                     let name = index.name.clone();
                     sc.spawn(move || {
                         if self.post(&addr, "/_internal/shard/apply_manifest", &body).is_err() {
-                            let _ = self.propose(json!({"op": "shard_failed", "name": name, "shard": shard, "node": rep}));
+                            crate::obs::count("replication_failures_total", &[("index", &name), ("kind", "manifest")], 1);
+                            let _ = self.propose(json!({"op": "shard_failed", "name": name, "shard": shard, "node": rep, "term": term}));
                         }
                     });
                 }
             });
         }
+        crate::obs::observe("publish_seconds", &[("index", &index.name)], t_pub.elapsed());
         Ok(seq)
     }
 
@@ -1387,8 +1460,21 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         ("POST", ["_internal", "shard", "apply_manifest"]) => {
             let b = body(req);
             let sh = b["shard"].as_u64().unwrap_or(0) as u32;
+            let local_term = n.copies.lock().ok().and_then(|c| c.get(&(b["uuid"].as_str().unwrap_or("").to_string(), sh)).map(|c| c.term)).unwrap_or(0);
+            if b["manifest"]["term"].as_u64().unwrap_or(0) < local_term {
+                return Some(Err(EsError::new(409, "stale_primary_term_exception", "manifest from a stale primary term")));
+            }
             n.index_by_uuid(b["uuid"].as_str().unwrap_or(""))
-                .and_then(|i| n.install_manifest(&i, sh, &b["manifest"]))
+                .and_then(|i| {
+                    let t0 = Instant::now();
+                    let r = n.install_manifest(&i, sh, &b["manifest"]);
+                    crate::obs::observe("replica_apply_seconds", &[("index", &i.name)], t0.elapsed());
+                    if let Some(gen) = b["manifest"]["gen"].as_u64() {
+                        let lag = (util::now_ms() as u64).saturating_sub(gen);
+                        crate::obs::observe("replication_lag_seconds", &[("index", &i.name)], Duration::from_millis(lag));
+                    }
+                    r
+                })
                 .and_then(|_| {
                     n.set_base(b["uuid"].as_str().unwrap_or(""), sh, b["name"].as_str().map(String::from));
                     ok(json!({"ok": true}))
@@ -1755,7 +1841,7 @@ fn shard_bulk(n: &Node, b: &J) -> EsResult<J> {
         if let Some(im) = s.indices.get(&index.name) {
             let r = &im.routing[sh as usize];
             let payload = json!({"uuid": uuid, "shard": sh, "term": r.term, "ops": hex(&bincode::serialize(&rops).map_err(err500)?)});
-            let failed: Vec<String> = std::thread::scope(|sc| {
+            let failed: Vec<(String, bool)> = std::thread::scope(|sc| {
                 let hs: Vec<_> = r
                     .replicas
                     .iter()
@@ -1763,8 +1849,12 @@ fn shard_bulk(n: &Node, b: &J) -> EsResult<J> {
                         let addr = s.nodes.get(rep).map(|x| x.addr.clone());
                         let payload = &payload;
                         sc.spawn(move || match addr {
-                            Some(a) if n.post(&a, "/_internal/shard/replicate", payload).is_ok() => None,
-                            _ => Some(rep.clone()),
+                            Some(a) => match n.post(&a, "/_internal/shard/replicate", payload) {
+                                Ok(_) => None,
+                                Err(e) if e.typ == "stale_primary_term_exception" => Some((rep.clone(), true)),
+                                Err(_) => Some((rep.clone(), false)),
+                            },
+                            None => Some((rep.clone(), false)),
                         })
                     })
                     .collect();
@@ -1772,8 +1862,13 @@ fn shard_bulk(n: &Node, b: &J) -> EsResult<J> {
             });
             // реплика не приняла журнал — до подтверждения клиенту она должна быть снята через мастер
             // (иначе её могли бы промоутировать без этих операций); не удалось — клиент получает ошибку (ADR-0032)
-            for rep in failed {
-                n.propose(json!({"op": "shard_failed", "name": index.name, "shard": sh, "node": rep}))
+            if failed.iter().any(|f| f.1) {
+                // эта копия больше не первичная: операции не подтверждаются, клиент повторит на новой первичной
+                return Err(EsError::new(503, "shard_not_in_primary_mode_exception", format!("[{}][{sh}] primary term {} is stale on [{}]", index.name, r.term, n.conf.id)));
+            }
+            for (rep, _) in failed {
+                crate::obs::count("replication_failures_total", &[("index", &index.name), ("kind", "ops")], 1);
+                n.propose(json!({"op": "shard_failed", "name": index.name, "shard": sh, "node": rep, "term": r.term}))
                     .map_err(|e| EsError::new(503, "replication_failed_exception", format!("[{}][{sh}] replica [{rep}] failed and could not be removed: {}", index.name, e.reason)))?;
             }
         }
@@ -1788,8 +1883,13 @@ fn shard_bulk(n: &Node, b: &J) -> EsResult<J> {
 fn replica_ops(n: &Node, b: &J) -> EsResult<J> {
     let uuid = b["uuid"].as_str().unwrap_or("");
     let sh = b["shard"].as_u64().unwrap_or(0) as u32;
-    if !n.copies.lock().map(|c| c.contains_key(&(uuid.to_string(), sh))).unwrap_or(false) {
+    let local_term = n.copies.lock().ok().and_then(|c| c.get(&(uuid.to_string(), sh)).map(|c| c.term));
+    let Some(local_term) = local_term else {
         return Err(EsError::new(503, "shard_not_found_exception", "no such copy"));
+    };
+    // журнал от первичной копии устаревшего срока не принимается (роль первичной уже передана)
+    if b["term"].as_u64().unwrap_or(0) < local_term {
+        return Err(EsError::new(409, "stale_primary_term_exception", format!("operation term {} is older than copy term {local_term}", b["term"])));
     }
     let index = n.index_by_uuid(uuid)?;
     let ops: Vec<ReplicaOp> = bincode::deserialize(&unhex(b["ops"].as_str().unwrap_or(""))).map_err(err500)?;

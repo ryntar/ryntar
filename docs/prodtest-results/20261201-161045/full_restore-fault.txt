@@ -1,0 +1,21 @@
+{"acknowledged":true}{"snapshot":{"snapshot":"full","uuid":"AaIxKKKiAAACGZAo99Uy","repository":"prod","version_id":9050799,"version":"9.5.7","indices":["entities_search_20250301000000","hedis_scorecard_2024_20240115083000","hedis_scorecard_2025_20250115083000","medical_expense_2024_20240115083000","medical_expense_2025_20250115083000","provider_polygon_shape_2024_20240115083000","provider_polygon_shape_2025_20250115083000","quality_operational_extended_2024_20240115083000","quality_operational_extended_2025_20250115083000","report_metrics_index_20250301000000"],"data_streams":[],"include_global_state":true,"state":"SUCCESS","start_time_in_millis":1796121069734,"end_time_in_millis":1796121076386,"duration_in_millis":6652,"failures":[],"shards":{"total":20,"failed":0,"successful":20}}}release "coredb" uninstalled
+No resources found
+persistentvolumeclaim "data-coredb-data-0" deleted
+persistentvolumeclaim "data-coredb-data-1" deleted
+persistentvolumeclaim "data-coredb-data-2" deleted
+persistentvolumeclaim "data-coredb-data-3" deleted
+persistentvolumeclaim "data-coredb-master-0" deleted
+persistentvolumeclaim "data-coredb-master-1" deleted
+persistentvolumeclaim "data-coredb-master-2" deleted
+NAME: coredb
+LAST DEPLOYED: Tue Dec  1 16:34:19 2026
+NAMESPACE: coredb
+STATUS: deployed
+REVISION: 1
+DESCRIPTION: Install complete
+TEST SUITE: None
+Waiting for 3 pods to be ready...
+Waiting for 2 pods to be ready...
+Waiting for 1 pods to be ready...
+statefulset rolling update complete 3 pods at revision coredb-data-56d8c96956...
+{"acknowledged":true}

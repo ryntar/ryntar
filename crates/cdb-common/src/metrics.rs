@@ -98,6 +98,14 @@ impl Histogram {
     pub fn count(&self) -> u64 {
         self.count.load(Ordering::Relaxed)
     }
+    /// Корзины (не накопленные), сумма в секундах, число наблюдений.
+    pub fn snapshot(&self) -> ([u64; NB], f64, u64) {
+        let mut b = [0u64; NB];
+        for (i, x) in self.buckets.iter().enumerate() {
+            b[i] = x.load(Ordering::Relaxed);
+        }
+        (b, self.sum_ns.load(Ordering::Relaxed) as f64 / 1e9, self.count())
+    }
     /// Оценка квантиля по верхней границе корзины, секунды.
     pub fn quantile(&self, q: f64) -> f64 {
         let total = self.count();

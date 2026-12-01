@@ -51,6 +51,8 @@ http:
   maxBody: 100MB
 
 logLevel: info
+# slow log: запросы дольше порога (мс) пишутся JSON-строкой в stderr с разбивкой по стадиям/шардам
+slowlogMs: 1000
 logFormat: json
 
 gcsEmulator:
@@ -61,7 +63,7 @@ gcsEmulator:
 otel:
   # OTLP/HTTP (JSON) — например jaeger: http://jaeger:4318
   endpoint: ""
-  sampleRatio: "1.0"
+  sampleRatio: "0.01"
 
 metrics:
   serviceMonitor: false

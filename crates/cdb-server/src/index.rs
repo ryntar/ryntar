@@ -1911,6 +1911,11 @@ impl Index {
 
     /// Заменить содержимое шарда опубликованным набором сегментов (реплика, восстановление).
     /// Буфер сохраняет операции с seq_no больше `upto` (они ещё не вошли в сегменты).
+    /// Документов в буфере шарда (ещё не в сегментах).
+    pub fn pending_docs(&self, shard: u32) -> usize {
+        self.shards[shard as usize].write.lock().map(|w| w.pending.len()).unwrap_or(0)
+    }
+
     pub fn install_segments(&self, shard: u32, segs: Vec<(Seg, Vec<(u64, u64)>, Option<RoaringBitmap>)>, upto: u64) -> EsResult<()> {
         self.install_shared_segments(shard, segs.into_iter().map(|(s, _, d)| (Arc::new(s), d)).collect(), upto)
     }

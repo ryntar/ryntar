@@ -142,13 +142,15 @@ fn create(n: &Node, repo: &str, snap: &str, b: &J) -> EsResult<Response> {
                         reused += 1;
                         continue;
                     }
-                    let data = n.store.get(&format!("idx/{}.{ext}", f.base))?.ok_or_else(|| EsError::new(500, "snapshot_exception", format!("segment blob missing: {}", f.base)))?;
-                    if objstore::crc(&data) != *crc || data.len() as u64 != *size {
+                    // потоком: память координатора не зависит от размера сегмента; crc проверяется по ходу копирования
+                    let (len, c) = objstore::copy_object(&*n.store, &format!("idx/{}.{ext}", f.base), &*st, &bn)?
+                        .ok_or_else(|| EsError::new(500, "snapshot_exception", format!("segment blob missing: {}", f.base)))?;
+                    if c != *crc || len != *size {
+                        let _ = st.delete(&bn);
                         return Err(EsError::new(500, "snapshot_exception", format!("checksum mismatch: {}", f.base)));
                     }
-                    st.put(&bn, &data)?;
                     copied += 1;
-                    bytes += data.len() as u64;
+                    bytes += len;
                 }
             }
             shards.push(json!({"seq": man["seq"], "segs": segs}));
@@ -285,13 +287,17 @@ fn restore(n: &Node, repo: &str, snap: &str, b: &J) -> EsResult<Response> {
         for (sh, man) in v["shards"].as_array().into_iter().flatten().enumerate() {
             let segs: Vec<SegFile> = serde_json::from_value(man["segs"].clone()).unwrap_or_default();
             for f in &segs {
-                for (ext, _, _) in &f.files {
+                for (ext, size, crc) in &f.files {
                     let dst = format!("idx/{}.{ext}", f.base);
                     if n.store.list(&dst)?.iter().any(|x| *x == dst) {
                         continue;
                     }
-                    let data = st.get(&blob_name(&f.base, ext))?.ok_or_else(|| EsError::new(500, "snapshot_restore_exception", format!("missing blob for {}", f.base)))?;
-                    n.store.put(&dst, &data)?;
+                    let (len, c) = objstore::copy_object(&*st, &blob_name(&f.base, ext), &*n.store, &dst)?
+                        .ok_or_else(|| EsError::new(500, "snapshot_restore_exception", format!("missing blob for {}", f.base)))?;
+                    if c != *crc || len != *size {
+                        let _ = n.store.delete(&dst);
+                        return Err(EsError::new(500, "snapshot_restore_exception", format!("checksum mismatch for blob {}", f.base)));
+                    }
                 }
             }
             let manifest = json!({"term": 0, "gen": 0, "seq": man["seq"], "segs": segs});

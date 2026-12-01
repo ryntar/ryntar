@@ -1,0 +1,16 @@
+# prometheus-community/prometheus: только сервер (без alertmanager/pushgateway), сбор по аннотациям prometheus.io/*
+alertmanager: {enabled: false}
+prometheus-pushgateway: {enabled: false}
+kube-state-metrics: {enabled: false}
+prometheus-node-exporter: {enabled: false}
+server:
+  retention: 2d
+  persistentVolume: {enabled: false}
+  resources:
+    requests: {cpu: 100m, memory: 256Mi}
+    limits: {memory: 768Mi}
+  global: {scrape_interval: 10s, evaluation_interval: 15s}
+  service: {type: NodePort, nodePort: 30900}
+serverFiles:
+  # правила алертов — копия deploy/alerts/coredb-rules.yaml (вставляется скриптом установки)
+  alerting_rules.yml: {}

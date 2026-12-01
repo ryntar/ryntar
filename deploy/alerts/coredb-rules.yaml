@@ -1,0 +1,122 @@
+# Правила алертов Prometheus для coredb (формат rule_files; для prometheus-operator — завернуть в PrometheusRule).
+# Метрики отдаёт каждый под на /_prometheus/metrics (аннотации prometheus.io/* в Helm-чарте).
+groups:
+  - name: coredb.cluster
+    rules:
+      - alert: CoredbClusterRed
+        expr: max(coredb_cluster_status) >= 2
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "coredb: кластер red — есть шард без активной первичной копии"
+          description: "Часть данных недоступна для поиска и записи. Проверьте _cluster/health, _cat/shards, логи 'shard recovery failed'."
+      - alert: CoredbClusterYellow
+        expr: max(coredb_cluster_status) == 1
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "coredb: кластер yellow дольше 10 минут — не хватает реплик"
+          description: "Реплики не назначены или не запущены (мало узлов данных, ограничения разноса, хранилище)."
+      - alert: CoredbNoRaftLeader
+        expr: max(coredb_raft_has_leader) == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "coredb: у мастеров нет лидера Raft (нет кворума)"
+      - alert: CoredbDataNodeDown
+        expr: max(coredb_cluster_nodes{state="dead"}) > 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "coredb: {{ $value }} узлов считаются мёртвыми дольше 5 минут"
+      - alert: CoredbShardsInitializingLong
+        expr: max(coredb_cluster_shards{state="initializing"}) > 0
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "coredb: шарды восстанавливаются дольше 15 минут"
+
+  - name: coredb.resources
+    rules:
+      - alert: CoredbMemoryHigh
+        expr: max by (pod) (coredb_process_resident_bytes / on(pod) group_left coredb_memory_limit_bytes) > 0.9
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "coredb {{ $labels.pod }}: резидентная память > 90% лимита сервера"
+      - alert: CoredbContainerMemoryNearLimit
+        expr: max by (pod) (container_memory_working_set_bytes{container="coredb"} / container_spec_memory_limit_bytes{container="coredb"}) > 0.9
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "coredb {{ $labels.pod }}: память контейнера > 90% лимита (риск OOMKill)"
+      - alert: CoredbDiskLow
+        expr: max by (persistentvolumeclaim) (kubelet_volume_stats_available_bytes{persistentvolumeclaim=~"data-coredb-.*"} / kubelet_volume_stats_capacity_bytes) < 0.15
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "coredb {{ $labels.persistentvolumeclaim }}: свободно < 15% диска"
+      - alert: CoredbIndexingRejections
+        expr: increase(coredb_indexing_pressure_rejections[5m]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "coredb {{ $labels.pod }}: запись отклоняется по давлению индексации (429)"
+      - alert: CoredbStorageUnavailable
+        expr: min(coredb_storage_healthy) == 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "coredb: объектное хранилище недоступно — публикация сегментов и восстановление копий остановлены"
+
+  - name: coredb.requests
+    rules:
+      - alert: CoredbErrorRateHigh
+        expr: |
+          sum(rate(coredb_http_requests_total{endpoint!~"internal.*",status=~"5.."}[5m]))
+            / clamp_min(sum(rate(coredb_http_requests_total{endpoint!~"internal.*"}[5m])), 1e-9) > 0.01
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "coredb: доля ответов 5xx > 1% за 5 минут"
+      - alert: CoredbErrorRateGrowing
+        expr: |
+          sum(rate(coredb_errors_total{status=~"5.."}[10m])) > 2 * sum(rate(coredb_errors_total{status=~"5.."}[1h] offset 10m)) + 0.1
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "coredb: рост ошибок 5xx относительно прошлого часа"
+      - alert: CoredbSearchLatencyHigh
+        expr: |
+          histogram_quantile(0.99, sum by (le) (rate(coredb_http_request_seconds_bucket{endpoint="search"}[5m]))) > 1
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "coredb: p99 поиска > 1 с"
+      - alert: CoredbSearchLatencyGrowing
+        expr: |
+          histogram_quantile(0.95, sum by (le) (rate(coredb_http_request_seconds_bucket{endpoint="search"}[10m])))
+            > 2 * histogram_quantile(0.95, sum by (le) (rate(coredb_http_request_seconds_bucket{endpoint="search"}[1h] offset 1h)))
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "coredb: p95 поиска вырос более чем вдвое относительно прошлого часа"
+
+  - name: coredb.replication
+    rules:
+      - alert: CoredbReplicaLag
+        expr: |
+          histogram_quantile(0.95, sum by (le, index) (rate(coredb_replication_lag_seconds_bucket[5m]))) > 30
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "coredb {{ $labels.index }}: реплики применяют манифесты с задержкой > 30 с (p95)"
+      - alert: CoredbReplicationFailures
+        expr: sum by (index) (increase(coredb_replication_failures_total[10m])) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "coredb {{ $labels.index }}: реплики снимались из-за ошибок репликации"
+      - alert: CoredbChecksumFailures
+        expr: sum(increase(coredb_checksum_failures_total[1h])) > 0
+        labels: {severity: critical}
+        annotations:
+          summary: "coredb: несовпадение контрольных сумм при загрузке сегментов"

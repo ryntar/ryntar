@@ -13,6 +13,49 @@ pub trait ObjectStore: Send + Sync {
     fn list(&self, prefix: &str) -> EsResult<Vec<String>>;
     fn delete(&self, name: &str) -> EsResult<()>;
     fn describe(&self) -> String;
+    /// Потоковое чтение объекта (размер, поток); None — нет объекта. По умолчанию — через `get`.
+    fn open(&self, name: &str) -> EsResult<Option<(u64, Box<dyn Read + Send>)>> {
+        Ok(self.get(name)?.map(|b| (b.len() as u64, Box::new(std::io::Cursor::new(b)) as Box<dyn Read + Send>)))
+    }
+    /// Потоковая запись `len` байт из `r` (одна попытка: поток не перематывается; повторяет `copy_object`).
+    fn put_stream(&self, name: &str, r: &mut dyn Read, len: u64) -> EsResult<()> {
+        let mut b = Vec::with_capacity(len as usize);
+        r.read_to_end(&mut b).map_err(|e| unavailable(e.to_string()))?;
+        self.put(name, &b)
+    }
+}
+
+/// Поток с подсчётом crc32 и длины прочитанного.
+pub struct CrcReader<R> {
+    pub inner: R,
+    pub hasher: crc32fast::Hasher,
+    pub len: u64,
+}
+
+impl<R: Read> Read for CrcReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.hasher.update(&buf[..n]);
+        self.len += n as u64;
+        Ok(n)
+    }
+}
+
+/// Копирование объекта между хранилищами потоком (память — буфер, а не весь файл); повторы с паузой.
+/// Возвращает (длина, crc32) скопированных данных; None — исходного объекта нет.
+pub fn copy_object(src: &dyn ObjectStore, sname: &str, dst: &dyn ObjectStore, dname: &str) -> EsResult<Option<(u64, u32)>> {
+    let mut last = None;
+    for n in 0..5u32 {
+        let Some((len, r)) = src.open(sname)? else { return Ok(None) };
+        let mut cr = CrcReader { inner: r, hasher: crc32fast::Hasher::new(), len: 0 };
+        match dst.put_stream(dname, &mut cr, len) {
+            Ok(()) if cr.len == len => return Ok(Some((len, cr.hasher.finalize()))),
+            Ok(()) => last = Some(unavailable(format!("short copy of {sname}: {} of {len} bytes", cr.len))),
+            Err(e) => last = Some(e),
+        }
+        std::thread::sleep(Duration::from_millis(200 << n));
+    }
+    Err(last.unwrap_or_else(|| unavailable("copy failed")))
 }
 
 /// Статистика для метрик.
@@ -106,6 +149,30 @@ impl ObjectStore for FsStore {
     }
     fn describe(&self) -> String {
         format!("fs:{}", self.root.display())
+    }
+    fn open(&self, name: &str) -> EsResult<Option<(u64, Box<dyn Read + Send>)>> {
+        match std::fs::File::open(self.root.join(name)) {
+            Ok(f) => {
+                let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+                STATS.gets.fetch_add(1, Ordering::Relaxed);
+                Ok(Some((len, Box::new(std::io::BufReader::with_capacity(1 << 20, f)))))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(unavailable(e.to_string())),
+        }
+    }
+    fn put_stream(&self, name: &str, r: &mut dyn Read, _len: u64) -> EsResult<()> {
+        let p = self.root.join(name);
+        if let Some(d) = p.parent() {
+            std::fs::create_dir_all(d).map_err(|e| unavailable(e.to_string()))?;
+        }
+        let tmp = p.with_extension(format!("tmp{}", crate::util::new_id()));
+        let mut f = std::fs::File::create(&tmp).map_err(|e| unavailable(e.to_string()))?;
+        let n = std::io::copy(r, &mut f).map_err(|e| unavailable(e.to_string()))?;
+        std::fs::rename(&tmp, &p).map_err(|e| unavailable(e.to_string()))?;
+        STATS.puts.fetch_add(1, Ordering::Relaxed);
+        STATS.bytes_up.fetch_add(n, Ordering::Relaxed);
+        Ok(())
     }
 }
 
@@ -222,28 +289,34 @@ impl GcsStore {
     }
 
     /// Повторы: сетевые ошибки, 429 и 5xx; пауза 100 мс × 2^n (до 3,2 с).
-    fn retry<T>(&self, what: &str, mut f: impl FnMut() -> Result<T, Fail>) -> EsResult<T> {
+    fn retry<T>(&self, what: &'static str, mut f: impl FnMut() -> Result<T, Fail>) -> EsResult<T> {
         let mut last = String::new();
+        let t0 = std::time::Instant::now();
         for n in 0..self.attempts {
             self.ensure_bucket();
             match f() {
                 Ok(v) => {
                     STATS.healthy.store(true, Ordering::Relaxed);
+                    crate::obs::count("storage_ops_total", &[("op", what), ("result", "ok")], 1);
+                    crate::obs::observe("storage_op_seconds", &[("op", what)], t0.elapsed());
                     return Ok(v);
                 }
                 Err(Fail::Fatal(m)) => {
                     STATS.errors.fetch_add(1, Ordering::Relaxed);
+                    crate::obs::count("storage_ops_total", &[("op", what), ("result", "error")], 1);
                     return Err(unavailable(format!("{what}: {m}")));
                 }
                 Err(Fail::Retry(e)) => {
                     last = e;
                     STATS.retries.fetch_add(1, Ordering::Relaxed);
+                    crate::obs::count("storage_retries_total", &[("op", what)], 1);
                     std::thread::sleep(Duration::from_millis(100 << n.min(5)));
                 }
             }
         }
         STATS.errors.fetch_add(1, Ordering::Relaxed);
         STATS.healthy.store(false, Ordering::Relaxed);
+        crate::obs::count("storage_ops_total", &[("op", what), ("result", "unavailable")], 1);
         Err(unavailable(format!("{what}: object storage unavailable after {} attempts: {last}", self.attempts)))
     }
 }
@@ -255,6 +328,40 @@ impl ObjectStore for GcsStore {
         STATS.puts.fetch_add(1, Ordering::Relaxed);
         STATS.bytes_up.fetch_add(data.len() as u64, Ordering::Relaxed);
         Ok(())
+    }
+    fn open(&self, name: &str) -> EsResult<Option<(u64, Box<dyn Read + Send>)>> {
+        let url = format!("{}/storage/v1/b/{}/o/{}?alt=media", self.base, self.bucket, enc(&self.full(name)));
+        let r = self.retry("get", || match self.auth(self.agent.get(&url)).call() {
+            Err(ureq::Error::Status(404, _)) => Ok(None),
+            Ok(resp) => {
+                let len = resp.header("content-length").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+                Ok(Some((len, Box::new(resp.into_reader()) as Box<dyn Read + Send>)))
+            }
+            Err(e) => Err(Fail::from(e)),
+        })?;
+        if r.is_some() {
+            STATS.gets.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(r)
+    }
+    fn put_stream(&self, name: &str, r: &mut dyn Read, len: u64) -> EsResult<()> {
+        let url = format!("{}/upload/storage/v1/b/{}/o?uploadType=media&name={}", self.base, self.bucket, enc(&self.full(name)));
+        self.ensure_bucket();
+        let t0 = Instant::now();
+        let res = self.auth(self.agent.post(&url)).set("Content-Type", "application/octet-stream").set("Content-Length", &len.to_string()).send(r);
+        match res {
+            Ok(_) => {
+                crate::obs::count("storage_ops_total", &[("op", "put"), ("result", "ok")], 1);
+                crate::obs::observe("storage_op_seconds", &[("op", "put")], t0.elapsed());
+                STATS.puts.fetch_add(1, Ordering::Relaxed);
+                STATS.bytes_up.fetch_add(len, Ordering::Relaxed);
+                Ok(())
+            }
+            Err(e) => {
+                crate::obs::count("storage_ops_total", &[("op", "put"), ("result", "error")], 1);
+                Err(unavailable(format!("put {name}: {e}")))
+            }
+        }
     }
     fn get(&self, name: &str) -> EsResult<Option<Vec<u8>>> {
         let url = format!("{}/storage/v1/b/{}/o/{}?alt=media", self.base, self.bucket, enc(&self.full(name)));

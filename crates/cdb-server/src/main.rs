@@ -15,6 +15,7 @@ mod hll;
 mod http;
 mod index;
 mod objstore;
+mod obs;
 mod raft;
 mod mapping;
 mod query;
@@ -108,6 +109,19 @@ fn main() {
         .memory_limit_bytes
         .set(cfg.memory_limit as i64);
     let data = cfg.data_dir.join("server");
+    obs::set_data_dir(cfg.data_dir.clone());
+    // slow log: порог в мс (COREDB_SLOWLOG_MS / --slowlog-ms); трассы: OTLP/HTTP (COREDB_OTLP_ENDPOINT), доля COREDB_TRACE_SAMPLE
+    if let Ok(ms) = flag(&rest, "slowlog-ms", "COREDB_SLOWLOG_MS", "").parse::<u64>() {
+        obs::set_slowlog_ms(ms);
+    }
+    // стандартные переменные OpenTelemetry тоже принимаются (OTEL_EXPORTER_OTLP_ENDPOINT — база, + /v1/traces)
+    let otel_base = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").ok().filter(|s| !s.is_empty()).map(|b| format!("{}/v1/traces", b.trim_end_matches('/')));
+    let otel_ratio = std::env::var("OTEL_TRACES_SAMPLER_ARG").unwrap_or_else(|_| "0".into());
+    obs::init_tracing(
+        Some(flag(&rest, "otlp-endpoint", "COREDB_OTLP_ENDPOINT", &otel_base.unwrap_or_default())),
+        flag(&rest, "trace-sample", "COREDB_TRACE_SAMPLE", &otel_ratio).parse().unwrap_or(0.0),
+        flag(&rest, "service-name", "COREDB_SERVICE_NAME", "coredb"),
+    );
     // данные сохраняются между перезапусками: каталог + манифесты шардов (ADR-0027)
     let storage: Arc<dyn cdb_format::storage::Storage> = match cdb_format::storage::LocalFs::new(&data) {
         Ok(s) => Arc::new(s),
@@ -263,9 +277,27 @@ fn main() {
                 .memory_used_bytes
                 .set(s2.budget.used() as i64);
             cdb_common::metrics::METRICS.render_prometheus(&mut out);
+            obs::render(&mut out, &s2.metric_gauges());
             return http::Response::text(200, out);
         }
-        s2.handle(req)
+        // метрики запроса по виду и статусу, трасса (OpenTelemetry), slow log
+        let t0 = std::time::Instant::now();
+        let ep = obs::endpoint(&req.method, &req.path);
+        let trace = obs::Trace::start(req.header("traceparent"));
+        obs::set_current(trace.clone());
+        let resp = s2.handle(req);
+        obs::set_current(None);
+        let took = t0.elapsed();
+        obs::count("http_requests_total", &[("endpoint", ep), ("status", &resp.status.to_string())], 1);
+        obs::observe("http_request_seconds", &[("endpoint", ep)], took);
+        if !ep.starts_with("internal") {
+            obs::slowlog(ep, &req.path, &req.body, took, resp.status, trace.as_deref());
+        }
+        if let Some(t) = &trace {
+            let name = if ep.starts_with("internal") { format!("internal {}", req.path) } else { format!("{} {ep}", req.method) };
+            t.finish(&name, t0, serde_json::json!({"http.method": req.method, "http.target": req.path, "http.status_code": resp.status, "coredb.endpoint": ep}));
+        }
+        resp
     });
     cdb_common::log!(Module::Core, Level::Info, "coredb-server listening"; addr = addr.as_str(), version = ES_VERSION);
     if let Err(e) = http::serve(&addr, handler, limits, stop) {
