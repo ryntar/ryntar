@@ -131,7 +131,11 @@ impl Dv {
 
 pub struct Seg {
     pub id: u64,
+    /// путь файлов сегмента без расширения: `{uuid}/{shard}/seg-{id}` (.seg, .src, .meta)
+    pub base: String,
     pub rows: u32,
+    /// (версия, seq_no) по строкам — для восстановления карты _id на репликах
+    pub vers: Vec<(u64, u64)>,
     pub reader: Arc<SegmentReader>,
     pub ids: Vec<Box<str>>,
     pub id_map: HashMap<Box<str>, u32>,
@@ -149,6 +153,7 @@ pub struct Seg {
 
 impl Drop for Seg {
     fn drop(&mut self) {
+        let _ = self.storage.delete(&format!("{}.meta", self.base));
         let _ = self.storage.delete(&self.src_path);
         let _ = self.storage.delete(self.reader.path());
         self.cache.purge_file(self.reader.file_id());
@@ -351,6 +356,8 @@ impl ShardSnapshot {
 const FLUSH_BYTES: usize = 48 << 20;
 
 pub struct ShardWrite {
+    /// seq_no, до которого включительно операции опубликованы последним refresh
+    published_seq: u64,
     pending: Vec<PendingDoc>,
     /// оценка памяти буфера
     pending_bytes: usize,
@@ -555,6 +562,7 @@ impl Index {
             .map(|id| Shard {
                 id,
                 write: Mutex::new(ShardWrite {
+                    published_seq: 0,
                     pending: Vec::new(),
                     pending_bytes: 0,
                     flushed: Vec::new(),
@@ -573,7 +581,8 @@ impl Index {
             mapping: RwLock::new(mapping),
             analyzers,
             shards,
-            next_seg: AtomicU64::new(1),
+            // уникально между узлами и перезапусками: сегменты шарда после смены первичной копии не пересекаются
+            next_seg: AtomicU64::new((util::now_ms() as u64) << 10),
             storage,
             cache,
             last_refresh: Mutex::new(std::time::Instant::now()),
@@ -1015,6 +1024,13 @@ impl Index {
         Ok(())
     }
 
+    /// Refresh одного шарда; возвращает seq_no, до которого включительно операции вошли в сегменты.
+    pub fn refresh_shard_id(&self, id: u32) -> EsResult<u64> {
+        let sh = &self.shards[id as usize];
+        self.refresh_shard(sh)?;
+        Ok(sh.write.lock().map(|w| w.published_seq).unwrap_or(0))
+    }
+
     fn refresh_shard(&self, shard: &Shard) -> EsResult<()> {
         let mut w = shard
             .write
@@ -1024,6 +1040,7 @@ impl Index {
             return Ok(());
         }
         self.flush_locked(&mut w, shard.id)?;
+        w.published_seq = w.next_seq.saturating_sub(1);
         let deletes = std::mem::take(&mut w.pending_deletes);
         let cur = shard.snapshot();
         let mut segs = cur.segs.clone();
@@ -1242,8 +1259,16 @@ impl Index {
         let reader = SegmentReader::open(self.storage.clone(), &format!("{base}.seg"), self.cache.clone())?;
         let ids_vec: Vec<Box<str>> = order.iter().map(|&i| docs[i].id.clone().into_boxed_str()).collect();
         let id_map = ids_vec.iter().enumerate().map(|(r, s)| (s.clone(), r as u32)).collect();
+        let vers: Vec<(u64, u64)> = order.iter().map(|&i| (docs[i].version, docs[i].seq_no)).collect();
+        let meta = SegMeta { rows: n as u32, ids: ids_vec.clone(), vers: vers.clone(), src_blocks: src_blocks.clone(), ignored: ignored.clone(), shapes: shapes.clone() };
+        let mb = bincode::serialize(&meta).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
+        let mut mw = self.storage.create(&format!("{base}.meta"))?;
+        mw.write_all(&mb)?;
+        mw.finish()?;
         let seg = Seg {
             id: seg_id,
+            base: base.clone(),
+            vers,
             rows: n as u32,
             reader,
             ids: ids_vec,
@@ -1262,8 +1287,20 @@ impl Index {
 
     /// Слить сегменты каждого шарда не больше чем в `max` (документы пересобираются из `_source`).
     pub fn force_merge(&self, max: usize) -> EsResult<()> {
-        self.refresh()?;
+        self.force_merge_shards(max, &|_| true)
+    }
+
+    /// Слияние только выбранных шардов (в кластере — первичных копий этого узла).
+    pub fn force_merge_shards(&self, max: usize, only: &dyn Fn(u32) -> bool) -> EsResult<()> {
         for shard in &self.shards {
+            if only(shard.id) {
+                self.refresh_shard(shard)?;
+            }
+        }
+        for shard in &self.shards {
+            if !only(shard.id) {
+                continue;
+            }
             let mut w = shard
                 .write
                 .lock()
@@ -1332,7 +1369,7 @@ pub struct Catalog {
     pub aliases: BTreeMap<String, BTreeMap<String, AliasMeta>>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
 pub struct AliasMeta {
     pub is_write: Option<bool>,
     pub filter: Option<J>,
@@ -1461,4 +1498,156 @@ mod tests {
         assert_eq!(parse_date_str("2024-03-15T10:20:30+02:00"), Some(1710490830000));
         assert_eq!(parse_date_str("1710460800000"), Some(1710460800000));
     }
+}
+
+
+/// Сведения сегмента, которых нет в колоночном файле: индекс блоков `_source`, `_id`, версии, `_ignored`, фигуры.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct SegMeta {
+    pub rows: u32,
+    pub ids: Vec<Box<str>>,
+    /// (версия, seq_no) по строкам
+    pub vers: Vec<(u64, u64)>,
+    pub src_blocks: Vec<(u64, u32, u32)>,
+    pub ignored: HashMap<u32, Vec<String>>,
+    pub shapes: HashMap<String, Arc<Vec<Option<Arc<Vec<Rings>>>>>>,
+}
+
+/// Описание сегмента в манифесте шарда.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+pub struct SegFile {
+    pub id: u64,
+    pub base: String,
+    /// (суффикс файла, размер, crc32)
+    pub files: Vec<(String, u64, u32)>,
+    /// удалённые строки (сериализованная RoaringBitmap)
+    pub deletes: Option<Vec<u8>>,
+}
+
+impl Index {
+    pub fn storage(&self) -> &Arc<dyn Storage> {
+        &self.storage
+    }
+
+    /// Открыть сегмент из файлов в локальном хранилище (после скачивания).
+    pub fn open_segment(&self, id: u64, base: &str) -> EsResult<(Seg, Vec<(u64, u64)>)> {
+        let raw = self.storage.read_at(&format!("{base}.meta"), 0, self.storage.size(&format!("{base}.meta"))? as usize)?;
+        let m: SegMeta = bincode::deserialize(&raw).map_err(|e| EsError::new(500, "corrupt_index_exception", format!("segment meta [{base}]: {e}")))?;
+        let reader = SegmentReader::open(self.storage.clone(), &format!("{base}.seg"), self.cache.clone())?;
+        let id_map = m.ids.iter().enumerate().map(|(r, s)| (s.clone(), r as u32)).collect();
+        let vers = m.vers.clone();
+        let seg = Seg {
+            id,
+            base: base.to_string(),
+            vers: m.vers,
+            rows: m.rows,
+            reader,
+            ids: m.ids,
+            id_map,
+            src_blocks: m.src_blocks,
+            src_path: format!("{base}.src"),
+            ignored: m.ignored,
+            shapes: m.shapes,
+            dv: Mutex::new(HashMap::new()),
+            text: Mutex::new(HashMap::new()),
+            storage: self.storage.clone(),
+            cache: self.cache.clone(),
+        };
+        Ok((seg, vers))
+    }
+
+    /// Опубликованные сегменты шарда (для выгрузки в хранилище и манифеста).
+    pub fn shard_segments(&self, shard: u32) -> Vec<(Arc<Seg>, Option<Arc<RoaringBitmap>>)> {
+        self.shards[shard as usize].snapshot().segs.iter().map(|s| (s.seg.clone(), s.deletes.clone())).collect()
+    }
+
+    /// Последний выданный seq_no шарда.
+    pub fn shard_seq(&self, shard: u32) -> u64 {
+        self.shards[shard as usize].write.lock().map(|w| w.next_seq).unwrap_or(0)
+    }
+
+    /// Заменить содержимое шарда опубликованным набором сегментов (реплика, восстановление).
+    /// Буфер сохраняет операции с seq_no больше `upto` (они ещё не вошли в сегменты).
+    pub fn install_segments(&self, shard: u32, segs: Vec<(Seg, Vec<(u64, u64)>, Option<RoaringBitmap>)>, upto: u64) -> EsResult<()> {
+        self.install_shared_segments(shard, segs.into_iter().map(|(s, _, d)| (Arc::new(s), d)).collect(), upto)
+    }
+
+    /// То же для уже открытых сегментов (повторно используются при применении нового манифеста).
+    pub fn install_shared_segments(&self, shard: u32, segs: Vec<(Arc<Seg>, Option<RoaringBitmap>)>, upto: u64) -> EsResult<()> {
+        let sh = &self.shards[shard as usize];
+        let mut w = sh.write.lock().map_err(|_| EsError::new(500, "exception", "shard lock"))?;
+        let mut states = Vec::new();
+        let mut ids: HashMap<Box<str>, IdEntry> = HashMap::new();
+        let mut max_id = 0u64;
+        for (seg, del) in segs {
+            max_id = max_id.max(seg.id);
+            for (r, id) in seg.ids.iter().enumerate() {
+                if del.as_ref().is_some_and(|d| d.contains(r as u32)) {
+                    continue;
+                }
+                let (version, seq_no) = seg.vers.get(r).copied().unwrap_or((1, 0));
+                ids.insert(id.clone(), IdEntry { version, seq_no, loc: Some(Loc::Seg(seg.id, r as u32)) });
+            }
+            states.push(SegState { seg, deletes: del.map(Arc::new) });
+        }
+        // операции буфера новее манифеста остаются (их повторит промоутированная копия)
+        let keep: Vec<PendingDoc> = std::mem::take(&mut w.pending).into_iter().filter(|p| p.seq_no > upto).collect();
+        w.pending = Vec::new();
+        w.pending_bytes = 0;
+        w.flushed.clear();
+        w.pending_deletes.clear();
+        w.ids = ids;
+        w.next_seq = w.next_seq.max(upto + 1);
+        for p in keep {
+            let i = w.pending.len() as u32;
+            w.ids.insert(p.id.clone().into_boxed_str(), IdEntry { version: p.version, seq_no: p.seq_no, loc: Some(Loc::Pending(i)) });
+            w.pending.push(p);
+        }
+        w.dirty = !w.pending.is_empty();
+        self.next_seg.fetch_max(max_id + 1, Ordering::SeqCst);
+        let ver = sh.snapshot().version + 1;
+        *sh.snap.write().map_err(|_| EsError::new(500, "exception", "snapshot lock"))? = Arc::new(ShardSnapshot { segs: states, version: ver });
+        Ok(())
+    }
+
+    /// Применить операцию с заданными seq_no/версией (реплика и повтор журнала после промоушена).
+    pub fn apply_replica_op(&self, shard: u32, op: &ReplicaOp) -> EsResult<()> {
+        let sh = &self.shards[shard as usize];
+        match op {
+            ReplicaOp::Index { id, source, seq_no, version } => {
+                let v: J = serde_json::from_slice(source).map_err(|e| EsError::document_parsing(e.to_string()))?;
+                let doc = self.parse_doc(&v)?;
+                let mut w = sh.write.lock().map_err(|_| EsError::new(500, "exception", "shard lock"))?;
+                if let Some(IdEntry { loc: Some(Loc::Seg(s, r)), .. }) = w.ids.get(id.as_str()).copied() {
+                    w.pending_deletes.push((s, r));
+                }
+                let pi = w.pending.len() as u32;
+                w.pending_bytes += source.len() + 96 + doc.vals.len() * 48;
+                w.pending.push(PendingDoc { id: id.clone(), source: Arc::from(&source[..]), doc, seq_no: *seq_no, version: *version });
+                w.ids.insert(id.clone().into_boxed_str(), IdEntry { version: *version, seq_no: *seq_no, loc: Some(Loc::Pending(pi)) });
+                w.next_seq = w.next_seq.max(seq_no + 1);
+                w.dirty = true;
+                if w.pending_bytes >= FLUSH_BYTES {
+                    self.flush_locked(&mut w, shard)?;
+                }
+            }
+            ReplicaOp::Delete { id, seq_no, version } => {
+                let mut w = sh.write.lock().map_err(|_| EsError::new(500, "exception", "shard lock"))?;
+                if let Some(IdEntry { loc: Some(Loc::Seg(s, r)), .. }) = w.ids.get(id.as_str()).copied() {
+                    w.pending_deletes.push((s, r));
+                }
+                w.ids.insert(id.clone().into_boxed_str(), IdEntry { version: *version, seq_no: *seq_no, loc: None });
+                w.next_seq = w.next_seq.max(seq_no + 1);
+                w.dirty = true;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Операция журнала для реплик.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+pub enum ReplicaOp {
+    Index { id: String, source: Vec<u8>, seq_no: u64, version: u64 },
+    Delete { id: String, seq_no: u64, version: u64 },
 }

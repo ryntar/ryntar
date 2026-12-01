@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 /// Компенсированная сумма как `CompensatedSum` в ES.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default)]
 pub struct Kahan {
     pub value: f64,
     pub delta: f64,
@@ -438,7 +438,7 @@ fn parse_interval(s: &str) -> EsResult<f64> {
 
 // ------------------------------------------------------------------ состояние на шарде
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct Met {
     pub sum: Kahan,
     pub count: u64,
@@ -456,20 +456,20 @@ impl Default for Met {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum TKey {
     S(Arc<str>),
     I(i64),
     F(u64),
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
 pub struct Bucket {
     pub count: u64,
     pub subs: Vec<St>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub enum St {
     Met(Met),
     Card(rustc_hash::FxHashSet<TKey>),
@@ -484,7 +484,7 @@ pub enum St {
     One(Box<Bucket>),
     Many(Vec<Bucket>),
     Hist(BTreeMap<i64, Bucket>, Vec<Vec<(i64, Bucket)>>),
-    Top(Vec<(Vec<crate::search::SK>, J, f32, String, String)>),
+    Top(#[serde(with = "top_wire")] Vec<(Vec<crate::search::SK>, J, f32, String, String)>),
     None,
 }
 
@@ -539,7 +539,9 @@ struct Prep {
     subs: Vec<Prep>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize, )]
 pub struct ShardAggs {
+    #[serde(skip)]
     defs: Vec<AggDef>,
     states: Vec<St>,
     single_shard: bool,
@@ -1617,5 +1619,28 @@ impl ShardAggs {
             }
         }
         walk(&self.defs, ctx, &mut self.types);
+    }
+}
+
+/// top_hits на проводе: `_source` как строка JSON (bincode не умеет serde_json::Value).
+mod top_wire {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde_json::Value as J;
+    type Row = (Vec<crate::search::SK>, J, f32, String, String);
+    pub fn serialize<S: Serializer>(v: &[Row], s: S) -> Result<S::Ok, S::Error> {
+        let w: Vec<(&Vec<crate::search::SK>, String, f32, &String, &String)> = v.iter().map(|r| (&r.0, r.1.to_string(), r.2, &r.3, &r.4)).collect();
+        w.serialize(s)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Row>, D::Error> {
+        let w: Vec<(Vec<crate::search::SK>, String, f32, String, String)> = Vec::deserialize(d)?;
+        Ok(w.into_iter().map(|r| (r.0, serde_json::from_str(&r.1).unwrap_or(J::Null), r.2, r.3, r.4)).collect())
+    }
+}
+
+impl ShardAggs {
+    /// Восстановить определения после передачи по сети (они не сериализуются).
+    pub fn attach_defs(&mut self, spec: &J) -> EsResult<()> {
+        self.defs = parse(spec)?;
+        Ok(())
     }
 }

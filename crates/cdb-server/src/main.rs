@@ -10,9 +10,12 @@ mod analysis;
 mod api;
 mod error;
 mod geo;
+mod cluster;
 mod hll;
 mod http;
 mod index;
+mod objstore;
+mod raft;
 mod mapping;
 mod query;
 mod script;
@@ -104,7 +107,8 @@ fn main() {
         .memory_limit_bytes
         .set(cfg.memory_limit as i64);
     let data = cfg.data_dir.join("server");
-    let _ = std::fs::remove_dir_all(&data); // данные не переживают перезапуск (см. assumptions)
+    // локальные файлы — кэш: в одиночном режиме данные не переживают перезапуск, в кластере берутся из хранилища
+    let _ = std::fs::remove_dir_all(&data);
     let storage: Arc<dyn cdb_format::storage::Storage> = match cdb_format::storage::LocalFs::new(&data) {
         Ok(s) => Arc::new(s),
         Err(e) => {
@@ -132,13 +136,62 @@ fn main() {
     };
     let server = Arc::new(api::Server::new(conf, storage, cache, pool, budget));
 
+    // SIGTERM/SIGINT поднимают `term`; сервер останавливается (`stop`) только после вывода узла из кластера
     let stop = Arc::new(AtomicBool::new(false));
+    let term = Arc::new(AtomicBool::new(false));
     for sig in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
-        let _ = signal_hook::flag::register(sig, stop.clone());
+        let _ = signal_hook::flag::register(sig, term.clone());
+    }
+    let masters = flag(&rest, "masters", "COREDB_MASTERS", "");
+    let cluster_node = if masters.is_empty() {
+        None
+    } else {
+        // кластерный режим: --masters id=host:port,...; узел — --node-id, --advertise, --zone, --roles, --store
+        let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "node-0".into());
+        let id = flag(&rest, "node-id", "COREDB_NODE_ID", &host);
+        let port = addr.rsplit(':').next().unwrap_or("9200").to_string();
+        let advertise = flag(&rest, "advertise", "COREDB_ADVERTISE", &format!("{host}:{port}"));
+        let roles = flag(&rest, "roles", "COREDB_ROLES", "master,data,coordinator");
+        let conf = cluster::NodeConf {
+            id: id.clone(),
+            addr: advertise,
+            zone: flag(&rest, "zone", "COREDB_ZONE", "default"),
+            master: roles.contains("master"),
+            data: roles.contains("data"),
+            masters: masters.split(',').filter_map(|m| m.split_once('=')).map(|(a, b)| (a.trim().to_string(), b.trim().to_string())).collect(),
+            store_url: flag(&rest, "store", "COREDB_STORE", &format!("file://{}/objects", cfg.data_dir.display())),
+        };
+        match cluster::Node::start(conf, server.clone(), cfg.data_dir.join("cluster"), stop.clone()) {
+            Ok(n) => {
+                let _ = server.node.set(n.clone());
+                cdb_common::log!(Module::Core, Level::Info, "cluster node started"; id = id.as_str(), roles = roles.as_str());
+                Some(n)
+            }
+            Err(e) => {
+                eprintln!("error: cluster: {}", e.reason);
+                std::process::exit(2);
+            }
+        }
+    };
+    {
+        let stop = stop.clone();
+        let term = term.clone();
+        let node = cluster_node.clone();
+        let grace = Duration::from_secs(flag(&rest, "drain-timeout-s", "COREDB_DRAIN_TIMEOUT_S", "120").parse().unwrap_or(120));
+        std::thread::spawn(move || {
+            while !term.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if let Some(n) = node {
+                cdb_common::log!(Module::Core, Level::Info, "SIGTERM: draining node before exit");
+                n.drain(grace);
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
     }
 
-    // фоновый refresh по index.refresh_interval
-    {
+    // фоновый refresh по index.refresh_interval (в кластере — у узла свой цикл с публикацией)
+    if cluster_node.is_none() {
         let server = server.clone();
         let stop = stop.clone();
         std::thread::Builder::new()

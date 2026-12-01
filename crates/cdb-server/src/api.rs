@@ -39,6 +39,8 @@ pub struct Server {
     pub budget: Arc<cdb_common::mem::MemoryBudget>,
     pits: Mutex<HashMap<String, Pit>>,
     scrolls: Mutex<HashMap<String, Scroll>>,
+    /// узел кластера (кластерный режим)
+    pub node: std::sync::OnceLock<Arc<crate::cluster::Node>>,
     pub cluster_uuid: String,
 }
 
@@ -67,7 +69,7 @@ fn parse_keep_alive(s: &str) -> Duration {
     })
 }
 
-fn valid_index_name(n: &str) -> EsResult<()> {
+pub fn valid_index_name(n: &str) -> EsResult<()> {
     let bad = n.is_empty()
         || n.starts_with(['-', '_', '+'])
         || n == "."
@@ -97,17 +99,18 @@ impl Server {
             budget,
             pits: Mutex::new(HashMap::new()),
             scrolls: Mutex::new(HashMap::new()),
+            node: std::sync::OnceLock::new(),
             cluster_uuid: util::uuid(),
         }
     }
 
-    fn cat(&self) -> std::sync::RwLockReadGuard<'_, Catalog> {
+    pub(crate) fn cat(&self) -> std::sync::RwLockReadGuard<'_, Catalog> {
         match self.catalog.read() {
             Ok(c) => c,
             Err(p) => p.into_inner(),
         }
     }
-    fn cat_mut(&self) -> std::sync::RwLockWriteGuard<'_, Catalog> {
+    pub(crate) fn cat_mut(&self) -> std::sync::RwLockWriteGuard<'_, Catalog> {
         match self.catalog.write() {
             Ok(c) => c,
             Err(p) => p.into_inner(),
@@ -132,6 +135,17 @@ impl Server {
     }
 
     fn route(&self, req: &Request) -> EsResult<Response> {
+        if let Some(n) = self.node.get() {
+            let parts: Vec<&str> = req.path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+            if let Some(r) = crate::cluster::route(n, req, &parts) {
+                return r;
+            }
+        }
+        self.route_local(req)
+    }
+
+    /// Обработка без кластерного слоя (один узел; в кластере — проверки на локальном каталоге).
+    pub(crate) fn route_local(&self, req: &Request) -> EsResult<Response> {
         let parts: Vec<&str> = req
             .path
             .trim_matches('/')
@@ -771,7 +785,7 @@ impl Server {
         }
     }
 
-    fn item_ok(index: &Index, id: &str, o: &crate::index::OpOutcome, status: u16, forced_refresh: bool) -> J {
+    pub(crate) fn item_ok(index: &Index, id: &str, o: &crate::index::OpOutcome, status: u16, forced_refresh: bool) -> J {
         let reps = index.settings.read().map(|s| s.replicas).unwrap_or(0);
         let mut v = json!({
             "_index": index.name, "_id": id, "_version": o.version, "result": o.result.name()
@@ -790,7 +804,7 @@ impl Server {
         matches!(req.param("refresh"), Some("" | "true"))
     }
 
-    fn item_err(index: &str, id: &str, e: &EsError) -> J {
+    pub(crate) fn item_err(index: &str, id: &str, e: &EsError) -> J {
         let mut err = e.to_json()["error"].clone();
         if let Some(o) = err.as_object_mut() {
             o.remove("root_cause");
@@ -798,7 +812,7 @@ impl Server {
         json!({"_index": index, "_id": id, "status": e.status, "error": err})
     }
 
-    fn do_index(
+    pub(crate) fn do_index(
         &self,
         index: &Index,
         id: Option<String>,
@@ -824,7 +838,7 @@ impl Server {
         Ok((id, o))
     }
 
-    fn do_update(&self, index: &Index, id: &str, body: &J) -> EsResult<crate::index::OpOutcome> {
+    pub(crate) fn do_update(&self, index: &Index, id: &str, body: &J) -> EsResult<crate::index::OpOutcome> {
         if body.get("script").is_some() {
             return Err(EsError::unsupported("scripted updates"));
         }
@@ -1181,7 +1195,7 @@ impl Server {
         Ok(out)
     }
 
-    fn search_body(&self, req: &Request) -> EsResult<J> {
+    pub(crate) fn search_body(&self, req: &Request) -> EsResult<J> {
         let mut body = body_json(req)?;
         // параметры URL, дублирующие тело
         for (k, v) in &req.query {
@@ -1627,7 +1641,7 @@ impl HasExpiry for Scroll {
 }
 
 /// Порядок полей ответа поиска как у ES: `_scroll_id`/`pit_id`, затем `took`, затем остальное.
-fn with_took_first(out: J, t0: Instant) -> J {
+pub fn with_took_first(out: J, t0: Instant) -> J {
     let mut m = Map::new();
     let J::Object(o) = out else { return out };
     let (ids, rest): (Vec<_>, Vec<_>) = o

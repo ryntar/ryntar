@@ -4,7 +4,7 @@ use crate::error::{EsError, EsResult};
 use serde_json::{json, Map, Value as J};
 use std::collections::BTreeMap;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub enum FType {
     Keyword {
         ignore_above: Option<usize>,
@@ -68,7 +68,7 @@ impl FType {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct FieldDef {
     pub path: String,
     pub ty: FType,
@@ -84,7 +84,7 @@ pub struct FieldDef {
     pub index: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
 pub struct Mapping {
     /// Плоский список полей по пути.
     pub fields: BTreeMap<String, FieldDef>,
@@ -95,7 +95,7 @@ pub struct Mapping {
     next_col: u32,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq)]
 pub enum Dynamic {
     #[default]
     True,
@@ -116,6 +116,23 @@ impl Mapping {
             next_col: 1,
             ..Default::default()
         } // колонка 0 — _id
+    }
+
+    /// Добавить поля, которых нет (порядок — по колонкам `other`), выделив колонки здесь. Детерминировано:
+    /// так мастер сливает динамические поля из разных первичных копий в единый маппинг кластера.
+    pub fn merge_new_fields(&mut self, other: &Mapping) -> bool {
+        let mut add: Vec<&FieldDef> = other.fields.values().filter(|f| !self.fields.contains_key(&f.path)).collect();
+        add.sort_by_key(|f| f.col);
+        let changed = !add.is_empty() || other.objects.iter().any(|o| !self.objects.contains(o));
+        for f in add {
+            let mut d = f.clone();
+            d.col = self.alloc(Self::cols_for(&d.ty));
+            self.fields.insert(d.path.clone(), d);
+        }
+        for o in &other.objects {
+            self.objects.insert(o.clone());
+        }
+        changed
     }
 
     fn alloc(&mut self, n: u32) -> u32 {

@@ -1,0 +1,2009 @@
+//! Кластерный режим (ADR-0023..0025): метаданные через Raft, размещение копий шардов, репликация сегментов
+//! через объектное хранилище, журнал операций на репликах, распределённый поиск с повтором на другой копии.
+use crate::api::Server;
+use crate::error::{EsError, EsResult};
+use crate::http::{Request, Response};
+use crate::index::{AliasMeta, Index, ReplicaOp, SegFile};
+use crate::mapping::{Mapping, Settings};
+use crate::objstore::{self, ObjectStore};
+use crate::raft::{Raft, StateMachine};
+use crate::search::{self, Cand, SearchReq, ShardExec, ShardResult, SortSpec, Target, SK};
+use crate::util;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value as J};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+// ------------------------------------------------------------------ состояние кластера
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct NodeInfo {
+    pub addr: String,
+    pub zone: String,
+    pub master: bool,
+    pub data: bool,
+    pub alive: bool,
+    pub draining: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Routing {
+    pub primary: Option<String>,
+    pub replicas: Vec<String>,
+    /// копии, завершившие восстановление
+    pub started: Vec<String>,
+    /// срок первичной копии: растёт при каждой смене первичной
+    pub term: u64,
+}
+
+impl Routing {
+    pub fn copies(&self) -> Vec<String> {
+        self.primary.iter().cloned().chain(self.replicas.iter().cloned()).collect()
+    }
+    fn is_started(&self, n: &str) -> bool {
+        self.started.iter().any(|x| x == n)
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct IndexMeta {
+    pub uuid: String,
+    pub created: u64,
+    /// тело создания (settings, aliases) без маппинга
+    pub body: J,
+    pub settings_updates: Vec<J>,
+    pub mapping: Mapping,
+    pub shards: u32,
+    pub replicas: u32,
+    pub routing: Vec<Routing>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct CState {
+    pub version: u64,
+    pub nodes: BTreeMap<String, NodeInfo>,
+    pub indices: BTreeMap<String, IndexMeta>,
+    pub aliases: BTreeMap<String, BTreeMap<String, AliasMeta>>,
+    pub repos: BTreeMap<String, J>,
+}
+
+impl CState {
+    pub fn health(&self, only: Option<&[String]>) -> (&'static str, u64, u64, u64, u64) {
+        let (mut active_p, mut active, mut unassigned, mut initializing) = (0u64, 0u64, 0u64, 0u64);
+        let mut red = false;
+        let mut yellow = false;
+        for (name, im) in &self.indices {
+            if only.is_some_and(|o| !o.contains(name)) {
+                continue;
+            }
+            for r in &im.routing {
+                let p_ok = r.primary.as_ref().is_some_and(|p| r.is_started(p) && self.nodes.get(p).is_some_and(|n| n.alive));
+                if p_ok {
+                    active_p += 1;
+                    active += 1;
+                } else {
+                    red = true;
+                    if r.primary.is_some() {
+                        initializing += 1;
+                    } else {
+                        unassigned += 1;
+                    }
+                }
+                let started_reps = r.replicas.iter().filter(|x| r.is_started(x) && self.nodes.get(*x).is_some_and(|n| n.alive)).count() as u64;
+                active += started_reps;
+                let init = r.replicas.len() as u64 - started_reps;
+                initializing += init;
+                let missing = (im.replicas as u64).saturating_sub(r.replicas.len() as u64);
+                unassigned += missing;
+                if started_reps < im.replicas as u64 {
+                    yellow = true;
+                }
+            }
+        }
+        let status = if red {
+            "red"
+        } else if yellow {
+            "yellow"
+        } else {
+            "green"
+        };
+        (status, active_p, active, initializing, unassigned)
+    }
+}
+
+/// Машина состояний Raft над `CState`.
+pub struct Sm {
+    pub state: RwLock<CState>,
+    changed: (Mutex<u64>, std::sync::Condvar),
+}
+
+impl Sm {
+    fn new() -> Arc<Sm> {
+        Arc::new(Sm { state: RwLock::new(CState::default()), changed: (Mutex::new(0), std::sync::Condvar::new()) })
+    }
+    pub fn get(&self) -> CState {
+        self.state.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+    pub fn version(&self) -> u64 {
+        self.state.read().map(|s| s.version).unwrap_or(0)
+    }
+    fn bump(&self, v: u64) {
+        let mut g = self.changed.0.lock().unwrap_or_else(|p| p.into_inner());
+        *g = v;
+        self.changed.1.notify_all();
+    }
+    /// Дождаться версии состояния не меньше `v`.
+    pub fn wait(&self, v: u64, timeout: Duration) -> bool {
+        let end = Instant::now() + timeout;
+        let mut g = self.changed.0.lock().unwrap_or_else(|p| p.into_inner());
+        while self.version() < v {
+            let now = Instant::now();
+            if now >= end {
+                return false;
+            }
+            g = self.changed.1.wait_timeout(g, end - now).map(|r| r.0).unwrap_or_else(|p| p.into_inner().0);
+        }
+        true
+    }
+    fn set(&self, s: CState) {
+        let v = s.version;
+        *self.state.write().unwrap_or_else(|p| p.into_inner()) = s;
+        self.bump(v);
+    }
+}
+
+fn apply_cmd(s: &mut CState, c: &J) -> J {
+    let op = c["op"].as_str().unwrap_or("");
+    let name = c["name"].as_str().unwrap_or("").to_string();
+    let res = match op {
+        "node_join" => {
+            if let Ok(mut info) = serde_json::from_value::<NodeInfo>(c["info"].clone()) {
+                info.alive = true;
+                info.draining = false;
+                s.nodes.insert(name, info);
+            }
+            J::Bool(true)
+        }
+        "node_alive" => {
+            if let Some(n) = s.nodes.get_mut(&name) {
+                n.alive = c["alive"].as_bool().unwrap_or(false);
+                if !n.alive {
+                    drop_node_copies(s, &name);
+                }
+            }
+            J::Bool(true)
+        }
+        "node_drain" => {
+            if let Some(n) = s.nodes.get_mut(&name) {
+                n.draining = true;
+            }
+            J::Bool(true)
+        }
+        "node_remove" => {
+            drop_node_copies(s, &name);
+            s.nodes.remove(&name);
+            J::Bool(true)
+        }
+        "create_index" => {
+            if s.indices.contains_key(&name) {
+                json!({"error": "exists", "uuid": s.indices[&name].uuid})
+            } else {
+                match serde_json::from_value::<IndexMeta>(c["meta"].clone()) {
+                    Ok(mut m) => {
+                        m.routing = vec![Routing::default(); m.shards as usize];
+                        if let Some(a) = m.body.get("aliases").and_then(|x| x.as_object()) {
+                            for (an, ad) in a {
+                                s.aliases.entry(an.clone()).or_default().insert(name.clone(), AliasMeta { is_write: ad.get("is_write_index").and_then(|x| x.as_bool()), filter: None });
+                            }
+                        }
+                        s.indices.insert(name, m);
+                        J::Bool(true)
+                    }
+                    Err(e) => json!({"error": e.to_string()}),
+                }
+            }
+        }
+        "delete_index" => {
+            s.indices.remove(&name);
+            for m in s.aliases.values_mut() {
+                m.remove(&name);
+            }
+            s.aliases.retain(|_, m| !m.is_empty());
+            J::Bool(true)
+        }
+        "mapping_merge" => match (s.indices.get_mut(&name), serde_json::from_value::<Mapping>(c["mapping"].clone())) {
+            (Some(im), Ok(m)) => {
+                im.mapping.merge_new_fields(&m);
+                if let Some(dt) = c.get("replace") {
+                    if let Ok(full) = serde_json::from_value::<Mapping>(dt.clone()) {
+                        // явное обновление маппинга (PUT _mapping): параметры полей; колонки уже совпадают
+                        let mut merged = full;
+                        merged.merge_new_fields(&im.mapping);
+                        im.mapping = merged;
+                    }
+                }
+                J::Bool(true)
+            }
+            _ => json!({"error": "no index"}),
+        },
+        "settings_update" => {
+            if let Some(im) = s.indices.get_mut(&name) {
+                let u = c["update"].clone();
+                let flat = flatten(&u);
+                if let Some(r) = flat.get("index.number_of_replicas").and_then(|x| x.as_u64().or_else(|| x.as_str().and_then(|v| v.parse().ok()))) {
+                    im.replicas = r as u32;
+                }
+                im.settings_updates.push(u);
+            }
+            J::Bool(true)
+        }
+        "set_aliases" => {
+            if let Ok(a) = serde_json::from_value(c["aliases"].clone()) {
+                s.aliases = a;
+            }
+            J::Bool(true)
+        }
+        "set_routing" => {
+            if let (Some(im), Some(sh)) = (s.indices.get_mut(&name), c["shard"].as_u64()) {
+                if c["uuid"].as_str() == Some(im.uuid.as_str()) {
+                    if let (Some(r), Ok(new)) = (im.routing.get_mut(sh as usize), serde_json::from_value::<Routing>(c["routing"].clone())) {
+                        *r = new;
+                    }
+                }
+            }
+            J::Bool(true)
+        }
+        "shard_started" => {
+            let node = c["node"].as_str().unwrap_or("");
+            if let (Some(im), Some(sh)) = (s.indices.get_mut(&name), c["shard"].as_u64()) {
+                if c["uuid"].as_str() == Some(im.uuid.as_str()) {
+                    if let Some(r) = im.routing.get_mut(sh as usize) {
+                        if r.copies().iter().any(|x| x == node) && !r.is_started(node) {
+                            r.started.push(node.to_string());
+                        }
+                    }
+                }
+            }
+            J::Bool(true)
+        }
+        "shard_failed" => {
+            let node = c["node"].as_str().unwrap_or("").to_string();
+            if let (Some(im), Some(sh)) = (s.indices.get_mut(&name), c["shard"].as_u64()) {
+                if let Some(r) = im.routing.get_mut(sh as usize) {
+                    remove_copy(r, &node);
+                }
+            }
+            J::Bool(true)
+        }
+        "repo_put" => {
+            s.repos.insert(name, c["body"].clone());
+            J::Bool(true)
+        }
+        "repo_delete" => {
+            s.repos.remove(&name);
+            J::Bool(true)
+        }
+        _ => json!({"error": format!("unknown op {op}")}),
+    };
+    s.version += 1;
+    res
+}
+
+fn remove_copy(r: &mut Routing, node: &str) {
+    r.started.retain(|x| x != node);
+    r.replicas.retain(|x| x != node);
+    if r.primary.as_deref() == Some(node) {
+        // промоушен запущенной реплики; иначе первичная пуста (восстановится из хранилища)
+        let pos = r.replicas.iter().position(|x| r.started.iter().any(|s| s == x));
+        r.primary = pos.map(|p| r.replicas.remove(p));
+        r.term += 1;
+    }
+}
+
+fn drop_node_copies(s: &mut CState, node: &str) {
+    for im in s.indices.values_mut() {
+        for r in im.routing.iter_mut() {
+            remove_copy(r, node);
+        }
+    }
+}
+
+fn flatten(v: &J) -> Map<String, J> {
+    fn walk(p: &str, v: &J, out: &mut Map<String, J>) {
+        match v {
+            J::Object(o) => {
+                for (k, x) in o {
+                    walk(&if p.is_empty() { k.clone() } else { format!("{p}.{k}") }, x, out);
+                }
+            }
+            x => {
+                out.insert(if p.starts_with("index.") || p.is_empty() { p.to_string() } else { format!("index.{p}") }, x.clone());
+            }
+        }
+    }
+    let mut out = Map::new();
+    walk("", v.get("settings").unwrap_or(v), &mut out);
+    out
+}
+
+impl StateMachine for Sm {
+    fn apply(&self, cmd: &J) -> J {
+        let mut s = self.state.write().unwrap_or_else(|p| p.into_inner());
+        let r = apply_cmd(&mut s, cmd);
+        let v = s.version;
+        drop(s);
+        self.bump(v);
+        r
+    }
+    fn snapshot(&self) -> J {
+        serde_json::to_value(self.get()).unwrap_or(J::Null)
+    }
+    fn restore(&self, snap: &J) {
+        if let Ok(s) = serde_json::from_value::<CState>(snap.clone()) {
+            self.set(s);
+        }
+    }
+}
+
+// ------------------------------------------------------------------ размещение (только на лидере)
+
+/// Желаемое размещение: живые копии, недостающие реплики (разные узлы, по возможности разные зоны),
+/// уход с выводимых узлов, выравнивание числа копий по узлам.
+pub fn allocate(s: &CState) -> Vec<(String, String, u32, Routing)> {
+    let data_nodes: Vec<(&String, &NodeInfo)> = s.nodes.iter().filter(|(_, n)| n.data && n.alive && !n.draining).collect();
+    let mut load: HashMap<String, usize> = data_nodes.iter().map(|(id, _)| ((*id).clone(), 0)).collect();
+    for im in s.indices.values() {
+        for r in &im.routing {
+            for c in r.copies() {
+                if let Some(l) = load.get_mut(&c) {
+                    *l += 1;
+                }
+            }
+        }
+    }
+    let alive = |n: &str| s.nodes.get(n).is_some_and(|x| x.alive);
+    let draining = |n: &str| s.nodes.get(n).is_some_and(|x| x.draining);
+    let zone = |n: &str| s.nodes.get(n).map(|x| x.zone.clone()).unwrap_or_default();
+    let mut out = Vec::new();
+    for (name, im) in &s.indices {
+        for (sh, r0) in im.routing.iter().enumerate() {
+            let mut r = r0.clone();
+            for c in r0.copies() {
+                if !alive(&c) {
+                    remove_copy(&mut r, &c);
+                }
+            }
+            let pick = |r: &Routing, load: &HashMap<String, usize>| -> Option<String> {
+                let used: HashSet<String> = r.copies().into_iter().collect();
+                let zones: HashSet<String> = r.copies().iter().map(|c| zone(c)).collect();
+                data_nodes
+                    .iter()
+                    .filter(|(id, _)| !used.contains(*id))
+                    .min_by_key(|(id, n)| (zones.contains(&n.zone) as u8, load.get(*id).copied().unwrap_or(0), (*id).clone()))
+                    .map(|(id, _)| (*id).clone())
+            };
+            if r.primary.is_none() {
+                // шард без копий: новая первичная восстановится из хранилища
+                if let Some(n) = pick(&r, &load) {
+                    *load.entry(n.clone()).or_default() += 1;
+                    r.primary = Some(n);
+                    r.term += 1;
+                }
+            }
+            // уход с выводимых узлов: сначала новая копия, потом удаление старой
+            let leaving: Vec<String> = r.copies().into_iter().filter(|c| draining(c)).collect();
+            let healthy_started = |r: &Routing| r.copies().iter().filter(|c| r.is_started(c) && !draining(c)).count();
+            let want = im.replicas as usize + 1;
+            let target = want + leaving.len();
+            while r.copies().len() < target.min(data_nodes.len() + leaving.len()) {
+                match pick(&r, &load) {
+                    Some(n) => {
+                        *load.entry(n.clone()).or_default() += 1;
+                        r.replicas.push(n);
+                    }
+                    None => break,
+                }
+            }
+            for l in &leaving {
+                if healthy_started(&r) >= want.min(data_nodes.len()).max(1) {
+                    if r.primary.as_deref() == Some(l.as_str()) {
+                        // передать роль первичной запущенной копии на другом узле
+                        if let Some(p) = r.replicas.iter().position(|x| r.is_started(x) && !draining(x)) {
+                            let np = r.replicas.remove(p);
+                            r.replicas.push(l.clone());
+                            r.primary = Some(np);
+                            r.term += 1;
+                        }
+                    }
+                    if r.primary.as_deref() != Some(l.as_str()) {
+                        r.replicas.retain(|x| x != l);
+                        r.started.retain(|x| x != l);
+                    }
+                }
+            }
+            // лишние реплики (уменьшили number_of_replicas)
+            while r.replicas.len() > im.replicas as usize && leaving.is_empty() {
+                let drop = r.replicas.iter().rposition(|x| !r.is_started(x)).unwrap_or(r.replicas.len() - 1);
+                let x = r.replicas.remove(drop);
+                r.started.retain(|s| *s != x);
+            }
+            // перебалансировка: копия с самого загруженного узла на самый свободный (через добавление копии)
+            if leaving.is_empty() && r.copies().len() == want && r.copies().iter().all(|c| r.is_started(c)) {
+                let (maxn, maxl) = load.iter().max_by_key(|(k, v)| (**v, (*k).clone())).map(|(k, v)| (k.clone(), *v)).unwrap_or_default();
+                let (minn, minl) = load.iter().min_by_key(|(k, v)| (**v, (*k).clone())).map(|(k, v)| (k.clone(), *v)).unwrap_or_default();
+                if maxl > minl + 1 && r.copies().contains(&maxn) && !r.copies().contains(&minn) {
+                    let zones_ok = !r.copies().iter().filter(|c| **c != maxn).any(|c| zone(c) == zone(&minn)) || data_nodes.len() <= want;
+                    if zones_ok {
+                        r.replicas.push(minn.clone());
+                        *load.entry(minn).or_default() += 1;
+                        *load.entry(maxn.clone()).or_default() -= 1;
+                        // источник снимется, когда новая копия запустится: помечаем узел как временно лишний
+                        r.started.retain(|_| true);
+                    }
+                }
+            }
+            // после запуска перенесённой копии убрать лишнюю с самого загруженного узла
+            if r.copies().len() > want && leaving.is_empty() && r.copies().iter().all(|c| r.is_started(c)) {
+                let victim = r.copies().into_iter().filter(|c| r.primary.as_deref() != Some(c.as_str())).max_by_key(|c| (load.get(c).copied().unwrap_or(0), c.clone()));
+                if let Some(v) = victim {
+                    r.replicas.retain(|x| *x != v);
+                    r.started.retain(|x| *x != v);
+                    if let Some(l) = load.get_mut(&v) {
+                        *l = l.saturating_sub(1);
+                    }
+                }
+            }
+            if r != *r0 {
+                out.push((name.clone(), im.uuid.clone(), sh as u32, r));
+            }
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------------ узел
+
+#[derive(Clone)]
+pub struct NodeConf {
+    pub id: String,
+    pub addr: String,
+    pub zone: String,
+    pub master: bool,
+    pub data: bool,
+    pub masters: Vec<(String, String)>,
+    pub store_url: String,
+}
+
+#[derive(Clone, Debug)]
+struct Copy {
+    primary: bool,
+    started: bool,
+    term: u64,
+    /// версия снимка шарда при последней публикации
+    published: u64,
+}
+
+pub struct Node {
+    pub conf: NodeConf,
+    pub server: Arc<Server>,
+    pub raft: Option<Arc<Raft>>,
+    pub sm: Arc<Sm>,
+    pub store: Arc<dyn ObjectStore>,
+    agent: ureq::Agent,
+    copies: Mutex<HashMap<(String, u32), Copy>>,
+    uploaded: Mutex<HashSet<String>>,
+    shard_locks: Mutex<HashMap<(String, u32), Arc<Mutex<()>>>>,
+    /// закреплённые снимки шардов: PIT/scroll и фаза fetch
+    ctxs: Mutex<HashMap<String, (Arc<Index>, u32, Arc<crate::index::ShardSnapshot>, Instant)>>,
+    pub stop: Arc<AtomicBool>,
+    pub draining: AtomicBool,
+    applied: AtomicU64,
+    rr: AtomicU64,
+}
+
+fn err500(e: impl std::fmt::Display) -> EsError {
+    EsError::new(500, "exception", e.to_string())
+}
+
+impl Node {
+    pub fn start(conf: NodeConf, server: Arc<Server>, data_dir: std::path::PathBuf, stop: Arc<AtomicBool>) -> EsResult<Arc<Node>> {
+        let sm = Sm::new();
+        let store = objstore::open(&conf.store_url)?;
+        let raft = if conf.master { Some(Raft::new(conf.id.clone(), conf.masters.clone(), data_dir.join("raft"), sm.clone(), stop.clone())?) } else { None };
+        let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(1)).timeout(Duration::from_secs(60)).max_idle_connections_per_host(32).build();
+        let node = Arc::new(Node {
+            conf,
+            server,
+            raft,
+            sm,
+            store,
+            agent,
+            copies: Mutex::new(HashMap::new()),
+            uploaded: Mutex::new(HashSet::new()),
+            shard_locks: Mutex::new(HashMap::new()),
+            ctxs: Mutex::new(HashMap::new()),
+            stop,
+            draining: AtomicBool::new(false),
+            applied: AtomicU64::new(0),
+            rr: AtomicU64::new(0),
+        });
+        for (name, f) in [("state-sync", Node::sync_loop as fn(Arc<Node>)), ("join", Node::join_loop), ("leader", Node::leader_loop), ("refresher", Node::refresh_loop)] {
+            let n = node.clone();
+            std::thread::Builder::new().name(name.into()).spawn(move || f(n)).map_err(err500)?;
+        }
+        Ok(node)
+    }
+
+    fn post(&self, addr: &str, path: &str, body: &J) -> EsResult<J> {
+        let r = self.agent.post(&format!("http://{addr}{path}")).set("content-type", "application/json").send_string(&body.to_string());
+        match r {
+            Ok(resp) => serde_json::from_str(&resp.into_string().map_err(err500)?).map_err(err500),
+            Err(ureq::Error::Status(code, resp)) => {
+                let v: J = serde_json::from_str(&resp.into_string().unwrap_or_default()).unwrap_or(J::Null);
+                let mut e = EsError::new(code, v["error"]["type"].as_str().unwrap_or("node_exception"), v["error"]["reason"].as_str().unwrap_or("remote error").to_string());
+                if code >= 500 {
+                    e.typ = v["error"]["type"].as_str().unwrap_or("node_not_connected_exception").into();
+                }
+                Err(e)
+            }
+            Err(e) => Err(EsError::new(503, "node_not_connected_exception", format!("[{addr}] {e}"))),
+        }
+    }
+
+    fn post_bin(&self, addr: &str, path: &str, body: &J) -> EsResult<Vec<u8>> {
+        match self.agent.post(&format!("http://{addr}{path}")).set("content-type", "application/json").send_string(&body.to_string()) {
+            Ok(r) => {
+                let mut b = Vec::new();
+                std::io::Read::read_to_end(&mut r.into_reader(), &mut b).map_err(err500)?;
+                Ok(b)
+            }
+            Err(ureq::Error::Status(code, resp)) => {
+                let v: J = serde_json::from_str(&resp.into_string().unwrap_or_default()).unwrap_or(J::Null);
+                Err(EsError::new(code, v["error"]["type"].as_str().unwrap_or("node_exception"), v["error"]["reason"].as_str().unwrap_or("remote error").to_string()))
+            }
+            Err(e) => Err(EsError::new(503, "node_not_connected_exception", format!("[{addr}] {e}"))),
+        }
+    }
+
+    pub fn propose(&self, cmd: J) -> EsResult<J> {
+        let r = match &self.raft {
+            Some(r) => r.propose(cmd)?,
+            None => {
+                let mut last = None;
+                let mut out = None;
+                for _ in 0..50 {
+                    for (_, addr) in &self.conf.masters {
+                        match self.post(addr, "/_internal/raft/propose", &cmd) {
+                            Ok(v) => {
+                                out = Some(v["result"].clone());
+                                break;
+                            }
+                            Err(e) => last = Some(e),
+                        }
+                    }
+                    if out.is_some() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                match out {
+                    Some(v) => v,
+                    None => return Err(last.unwrap_or_else(|| EsError::new(503, "master_not_discovered_exception", "no master"))),
+                }
+            }
+        };
+        Ok(r)
+    }
+
+    /// Предложить и дождаться, пока локальный каталог применит результат.
+    pub fn propose_sync(&self, cmd: J) -> EsResult<J> {
+        let r = self.propose(cmd)?;
+        self.catch_up();
+        Ok(r)
+    }
+
+    fn catch_up(&self) {
+        let target = self.remote_version();
+        let end = Instant::now() + Duration::from_secs(10);
+        while self.applied.load(Ordering::SeqCst) < target && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn remote_version(&self) -> u64 {
+        if let Some(r) = &self.raft {
+            if r.is_leader() {
+                return self.sm.version();
+            }
+        }
+        for (_, addr) in &self.conf.masters {
+            if let Ok(v) = self.agent.get(&format!("http://{addr}/_internal/state/version")).timeout(Duration::from_secs(2)).call() {
+                if let Ok(n) = v.into_string().unwrap_or_default().trim().parse::<u64>() {
+                    return n;
+                }
+            }
+        }
+        self.sm.version()
+    }
+
+    // ------------------------------------------------------------ фоновые циклы
+
+    fn join_loop(self: Arc<Self>) {
+        let info = NodeInfo { addr: self.conf.addr.clone(), zone: self.conf.zone.clone(), master: self.conf.master, data: self.conf.data, alive: true, draining: false };
+        while !self.stop.load(Ordering::Relaxed) {
+            let s = self.sm.get();
+            let ok = s.nodes.get(&self.conf.id).is_some_and(|n| n.alive && n.addr == self.conf.addr && (!n.draining || self.draining.load(Ordering::Relaxed)));
+            if !ok {
+                let _ = self.propose(json!({"op": "node_join", "name": self.conf.id, "info": info}));
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+
+    fn sync_loop(self: Arc<Self>) {
+        let mut seen = 0u64;
+        while !self.stop.load(Ordering::Relaxed) {
+            if self.raft.is_none() {
+                // не-мастер: состояние с любого мастера (длинный опрос)
+                for (_, addr) in &self.conf.masters {
+                    let url = format!("http://{addr}/_internal/state?since={}", self.sm.version());
+                    if let Ok(r) = self.agent.get(&url).timeout(Duration::from_secs(5)).call() {
+                        if let Ok(s) = serde_json::from_str::<CState>(&r.into_string().unwrap_or_default()) {
+                            if s.version > self.sm.version() {
+                                self.sm.set(s);
+                            }
+                            break;
+                        }
+                    }
+                }
+            } else {
+                self.sm.wait(seen + 1, Duration::from_millis(500));
+            }
+            let s = self.sm.get();
+            if s.version != seen {
+                seen = s.version;
+                if let Err(e) = self.apply_local(&s) {
+                    cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "apply state failed"; error = e.reason.as_str());
+                }
+                self.applied.store(s.version, Ordering::SeqCst);
+            }
+            if self.raft.is_none() {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+
+    fn leader_loop(self: Arc<Self>) {
+        let mut misses: HashMap<String, u32> = HashMap::new();
+        while !self.stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(500));
+            let Some(r) = &self.raft else { return };
+            if !r.is_leader() {
+                misses.clear();
+                continue;
+            }
+            let s = self.sm.get();
+            // живость: 3 пропуска подряд (~3 с) — узел недоступен
+            for (id, n) in &s.nodes {
+                let ok = id == &self.conf.id || self.agent.get(&format!("http://{}/_internal/ping", n.addr)).timeout(Duration::from_millis(800)).call().is_ok();
+                let m = misses.entry(id.clone()).or_default();
+                if ok {
+                    *m = 0;
+                    if !n.alive {
+                        let _ = self.propose(json!({"op": "node_alive", "name": id, "alive": true}));
+                    }
+                } else {
+                    *m += 1;
+                    if *m >= 3 && n.alive {
+                        let _ = self.propose(json!({"op": "node_alive", "name": id, "alive": false}));
+                    }
+                }
+            }
+            let s = self.sm.get();
+            for (name, uuid, shard, routing) in allocate(&s) {
+                let _ = self.propose(json!({"op": "set_routing", "name": name, "uuid": uuid, "shard": shard, "routing": routing}));
+            }
+        }
+    }
+
+    fn refresh_loop(self: Arc<Self>) {
+        let mut last: HashMap<String, Instant> = HashMap::new();
+        while !self.stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(200));
+            let list: Vec<Arc<Index>> = self.server.cat().indices.values().cloned().collect();
+            for i in list {
+                let iv = i.settings.read().ok().map(|s| s.refresh_interval.clone().unwrap_or_else(|| "1s".into())).and_then(|x| util::parse_duration(&x));
+                let Some(iv) = iv else { continue };
+                let t = last.entry(i.uuid.clone()).or_insert_with(Instant::now);
+                if t.elapsed() < iv {
+                    continue;
+                }
+                *t = Instant::now();
+                for sh in self.local_primaries(&i.uuid) {
+                    let _ = self.publish(&i, sh);
+                }
+            }
+        }
+    }
+
+    fn local_primaries(&self, uuid: &str) -> Vec<u32> {
+        self.copies.lock().map(|c| c.iter().filter(|((u, _), c)| u == uuid && c.primary && c.started).map(|((_, s), _)| *s).collect()).unwrap_or_default()
+    }
+
+    // ------------------------------------------------------------ применение состояния
+
+    fn apply_local(self: &Arc<Self>, s: &CState) -> EsResult<()> {
+        {
+            let mut cat = self.server.cat_mut();
+            cat.indices.retain(|n, i| s.indices.get(n).is_some_and(|m| m.uuid == i.uuid));
+            for (name, im) in &s.indices {
+                match cat.indices.get(name) {
+                    Some(i) => {
+                        let cur = i.mapping().fields.len();
+                        if im.mapping.fields.len() != cur || i.mapping().to_json() != im.mapping.to_json() {
+                            if let Ok(mut m) = i.mapping.write() {
+                                *m = im.mapping.clone();
+                            }
+                        }
+                        let want = settings_for(im)?;
+                        if let Ok(mut st) = i.settings.write() {
+                            if st.replicas != want.replicas || st.refresh_interval != want.refresh_interval || st.max_result_window != want.max_result_window {
+                                *st = want;
+                            }
+                        }
+                    }
+                    None => {
+                        let idx = Arc::new(Index::new(name, settings_for(im)?, im.mapping.clone(), self.server.storage.clone(), self.server.cache.clone())?);
+                        cat.indices.insert(name.clone(), idx);
+                    }
+                }
+            }
+            cat.aliases = s.aliases.clone();
+        }
+        // копии шардов этого узла
+        let me = self.conf.id.clone();
+        let mut want: HashMap<(String, u32), (bool, u64, String)> = HashMap::new();
+        for (name, im) in &s.indices {
+            for (sh, r) in im.routing.iter().enumerate() {
+                if r.primary.as_deref() == Some(me.as_str()) {
+                    want.insert((im.uuid.clone(), sh as u32), (true, r.term, name.clone()));
+                } else if r.replicas.contains(&me) {
+                    want.insert((im.uuid.clone(), sh as u32), (false, r.term, name.clone()));
+                }
+            }
+        }
+        let mut start_recovery = Vec::new();
+        {
+            let mut copies = self.copies.lock().map_err(err500)?;
+            let gone: Vec<(String, u32)> = copies.keys().filter(|k| !want.contains_key(*k)).cloned().collect();
+            for k in gone {
+                copies.remove(&k);
+                if let Some(i) = self.server.cat().indices.values().find(|i| i.uuid == k.0).cloned() {
+                    let _ = i.install_segments(k.1, vec![], u64::MAX);
+                }
+            }
+            for (k, (primary, term, name)) in want {
+                match copies.get_mut(&k) {
+                    Some(c) => {
+                        c.primary = primary;
+                        c.term = term;
+                        // копия могла быть снята и назначена заново: состояние говорит, что не запущена
+                        let started_in_state = s.indices.get(&name).and_then(|im| im.routing.get(k.1 as usize)).is_some_and(|r| r.is_started(&me));
+                        if c.started && !started_in_state {
+                            let _ = self.propose(json!({"op": "shard_started", "name": name, "uuid": k.0, "shard": k.1, "node": me}));
+                        }
+                    }
+                    None => {
+                        copies.insert(k.clone(), Copy { primary, started: false, term, published: 0 });
+                        start_recovery.push((name, k.0.clone(), k.1, primary));
+                    }
+                }
+            }
+        }
+        for (name, uuid, shard, primary) in start_recovery {
+            let n = self.clone();
+            std::thread::spawn(move || {
+                let mut delay = 200;
+                loop {
+                    match n.recover(&name, &uuid, shard, primary) {
+                        Ok(()) => break,
+                        Err(e) => {
+                            cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "shard recovery failed, retrying"; index = name.as_str(), shard = shard as u64, error = e.reason.as_str());
+                            if !n.copies.lock().map(|c| c.contains_key(&(uuid.clone(), shard))).unwrap_or(false) || n.stop.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(delay));
+                            delay = (delay * 2).min(5000);
+                        }
+                    }
+                }
+            });
+        }
+        Ok(())
+    }
+
+    fn index_by_uuid(&self, uuid: &str) -> EsResult<Arc<Index>> {
+        self.server.cat().indices.values().find(|i| i.uuid == uuid).cloned().ok_or_else(|| EsError::new(404, "index_not_found_exception", format!("no such index uuid [{uuid}]")))
+    }
+
+    fn node_addr(&self, id: &str) -> Option<String> {
+        self.sm.get().nodes.get(id).map(|n| n.addr.clone())
+    }
+
+    /// Восстановление копии: (реплика) просим первичную опубликовать свежий манифест, скачиваем сегменты.
+    fn recover(&self, name: &str, uuid: &str, shard: u32, primary: bool) -> EsResult<()> {
+        let index = self.index_by_uuid(uuid)?;
+        if !primary {
+            let s = self.sm.get();
+            if let Some(p) = s.indices.get(name).and_then(|im| im.routing.get(shard as usize)).and_then(|r| r.primary.clone()) {
+                if let Some(addr) = s.nodes.get(&p).map(|n| n.addr.clone()) {
+                    self.post(&addr, "/_internal/shard/publish", &json!({"uuid": uuid, "shard": shard}))?;
+                }
+            }
+        }
+        if let Some(m) = self.latest_manifest(uuid, shard)? {
+            self.install_manifest(&index, shard, &m)?;
+        }
+        if let Ok(mut c) = self.copies.lock() {
+            match c.get_mut(&(uuid.to_string(), shard)) {
+                Some(x) => x.started = true,
+                None => return Ok(()),
+            }
+        }
+        self.propose(json!({"op": "shard_started", "name": name, "uuid": uuid, "shard": shard, "node": self.conf.id}))?;
+        Ok(())
+    }
+
+    fn latest_manifest(&self, uuid: &str, shard: u32) -> EsResult<Option<J>> {
+        let names = self.store.list(&format!("idx/{uuid}/{shard}/manifest-"))?;
+        let Some(last) = names.last() else { return Ok(None) };
+        let b = self.store.get(last)?.ok_or_else(|| EsError::new(503, "storage_exception", format!("manifest vanished: {last}")))?;
+        Ok(Some(serde_json::from_slice(&b).map_err(err500)?))
+    }
+
+    /// Скачать недостающие файлы (с проверкой crc32), открыть сегменты и подменить снимок шарда.
+    fn install_manifest(&self, index: &Index, shard: u32, m: &J) -> EsResult<()> {
+        let segs: Vec<SegFile> = serde_json::from_value(m["segs"].clone()).map_err(err500)?;
+        let upto = m["seq"].as_u64().unwrap_or(0);
+        let st = index.storage().clone();
+        let current: HashMap<u64, Arc<crate::index::Seg>> = index.shard_segments(shard).into_iter().map(|(s, _)| (s.id, s)).collect();
+        let mut out = Vec::new();
+        for f in segs {
+            for (ext, size, crc) in &f.files {
+                let path = format!("{}.{ext}", f.base);
+                if st.size(&path).ok() == Some(*size) {
+                    continue;
+                }
+                let data = self.store.get(&format!("idx/{path}"))?.ok_or_else(|| EsError::new(503, "storage_exception", format!("missing object idx/{path}")))?;
+                if objstore::crc(&data) != *crc || data.len() as u64 != *size {
+                    cdb_common::metrics::METRICS.checksum_failures_total.inc();
+                    return Err(EsError::new(500, "corrupt_index_exception", format!("checksum mismatch for [{path}]")));
+                }
+                let mut w = st.create(&path).map_err(EsError::from)?;
+                w.write_all(&data).map_err(EsError::from)?;
+                w.finish().map_err(EsError::from)?;
+            }
+            let del = match &f.deletes {
+                Some(b) => Some(roaring::RoaringBitmap::deserialize_from(&b[..]).map_err(err500)?),
+                None => None,
+            };
+            let seg = match current.get(&f.id) {
+                Some(s) => s.clone(),
+                None => Arc::new(index.open_segment(f.id, &f.base)?.0),
+            };
+            out.push((seg, del));
+        }
+        index.install_shared_segments(shard, out, upto)?;
+        let mut up = self.uploaded.lock().map_err(err500)?;
+        for b in m["segs"].as_array().into_iter().flatten().filter_map(|x| x["base"].as_str()) {
+            up.insert(b.to_string());
+        }
+        Ok(())
+    }
+
+    /// Публикация шарда первичной копией: refresh, выгрузка новых сегментов, манифест, рассылка репликам.
+    pub fn publish(&self, index: &Arc<Index>, shard: u32) -> EsResult<u64> {
+        let lock = self.shard_lock(&index.uuid, shard);
+        let _g = lock.lock().map_err(err500)?;
+        let seq = index.refresh_shard_id(shard)?;
+        let ver = index.shards[shard as usize].snapshot().version;
+        let (term, published) = self.copies.lock().ok().and_then(|c| c.get(&(index.uuid.clone(), shard)).map(|c| (c.term, c.published))).unwrap_or((0, 0));
+        if published == ver && ver > 0 {
+            return Ok(seq);
+        }
+        let mut files = Vec::new();
+        for (seg, del) in index.shard_segments(shard) {
+            let mut fl = Vec::new();
+            for ext in ["seg", "src", "meta"] {
+                let path = format!("{}.{ext}", seg.base);
+                let size = index.storage().size(&path).map_err(EsError::from)?;
+                let known = self.uploaded.lock().map(|u| u.contains(&seg.base)).unwrap_or(false);
+                let data = index.storage().read_at(&path, 0, size as usize).map_err(EsError::from)?;
+                let crc = objstore::crc(&data);
+                if !known {
+                    self.store.put(&format!("idx/{path}"), &data)?;
+                }
+                fl.push((ext.to_string(), size, crc));
+            }
+            self.uploaded.lock().map_err(err500)?.insert(seg.base.clone());
+            let deletes = match &del {
+                Some(d) => {
+                    let mut b = Vec::new();
+                    d.serialize_into(&mut b).map_err(err500)?;
+                    Some(b)
+                }
+                None => None,
+            };
+            files.push(SegFile { id: seg.id, base: seg.base.clone(), files: fl, deletes });
+        }
+        let gen = util::now_ms() as u64;
+        let manifest = json!({"term": term, "gen": gen, "seq": seq, "segs": files});
+        let name = format!("idx/{}/{shard}/manifest-{term:010}-{gen:016}.json", index.uuid);
+        self.store.put(&name, manifest.to_string().as_bytes())?;
+        // старые манифесты: оставить 3 последних (снимки ссылаются на свои копии манифестов)
+        if let Ok(all) = self.store.list(&format!("idx/{}/{shard}/manifest-", index.uuid)) {
+            for old in all.iter().take(all.len().saturating_sub(3)) {
+                let _ = self.store.delete(old);
+            }
+        }
+        if let Ok(mut c) = self.copies.lock() {
+            if let Some(x) = c.get_mut(&(index.uuid.clone(), shard)) {
+                x.published = ver;
+            }
+        }
+        // реплики применяют манифест синхронно: после ответа refresh данные видны на всех копиях
+        let s = self.sm.get();
+        if let Some(im) = s.indices.values().find(|m| m.uuid == index.uuid) {
+            let r = &im.routing[shard as usize];
+            let body = json!({"uuid": index.uuid, "shard": shard, "manifest": manifest});
+            let reps: Vec<String> = r.replicas.clone();
+            std::thread::scope(|sc| {
+                for rep in &reps {
+                    let Some(addr) = s.nodes.get(rep).map(|n| n.addr.clone()) else { continue };
+                    let body = body.clone();
+                    let name = index.name.clone();
+                    sc.spawn(move || {
+                        if self.post(&addr, "/_internal/shard/apply_manifest", &body).is_err() {
+                            let _ = self.propose(json!({"op": "shard_failed", "name": name, "shard": shard, "node": rep}));
+                        }
+                    });
+                }
+            });
+        }
+        Ok(seq)
+    }
+
+    fn shard_lock(&self, uuid: &str, shard: u32) -> Arc<Mutex<()>> {
+        self.shard_locks.lock().map(|mut m| m.entry((uuid.to_string(), shard)).or_default().clone()).unwrap_or_default()
+    }
+
+    fn is_local_primary(&self, uuid: &str, shard: u32) -> bool {
+        self.copies.lock().map(|c| c.get(&(uuid.to_string(), shard)).is_some_and(|c| c.primary && c.started)).unwrap_or(false)
+    }
+
+    pub fn ready(&self) -> bool {
+        if self.sm.version() == 0 || self.applied.load(Ordering::SeqCst) < self.sm.version() {
+            return false;
+        }
+        self.copies.lock().map(|c| c.values().all(|c| c.started)).unwrap_or(false)
+    }
+
+    pub fn holds_copies(&self) -> usize {
+        self.copies.lock().map(|c| c.len()).unwrap_or(0)
+    }
+
+    /// Плавная остановка: вывести узел, дождаться переноса копий (или таймаута), затем выйти.
+    pub fn drain(&self, timeout: Duration) {
+        self.draining.store(true, Ordering::Relaxed);
+        let _ = self.propose(json!({"op": "node_drain", "name": self.conf.id}));
+        let end = Instant::now() + timeout;
+        while Instant::now() < end {
+            let s = self.sm.get();
+            let holds = s.indices.values().flat_map(|im| im.routing.iter()).any(|r| r.copies().contains(&self.conf.id));
+            if !holds {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        let _ = self.propose(json!({"op": "node_remove", "name": self.conf.id}));
+    }
+}
+
+fn settings_for(im: &IndexMeta) -> EsResult<Settings> {
+    let mut s = Settings::parse(im.body.get("settings").unwrap_or(&J::Null), im.uuid.clone(), im.created as u128)?;
+    for u in &im.settings_updates {
+        s.update(u.get("settings").unwrap_or(u))?;
+    }
+    s.replicas = im.replicas;
+    Ok(s)
+}
+
+// ------------------------------------------------------------------ распределённый поиск
+
+struct RShard {
+    index: String,
+    uuid: String,
+    shard: u32,
+    copies: Vec<String>,
+    /// закреплённый контекст (PIT/scroll): (узел, id)
+    ctx: Option<(String, String)>,
+}
+
+struct Remote<'a> {
+    node: &'a Node,
+    shards: Vec<RShard>,
+    body: J,
+    params: Vec<(String, String)>,
+    /// где выполнялась фаза запроса: (узел, токен снимка)
+    used: Mutex<HashMap<usize, (String, String)>>,
+}
+
+impl Remote<'_> {
+    fn order(&self, i: usize) -> Vec<String> {
+        let rs = &self.shards[i];
+        if let Some((n, _)) = &rs.ctx {
+            return vec![n.clone()];
+        }
+        let mut c = rs.copies.clone();
+        // своя копия первой, остальные — по кругу (распределение нагрузки)
+        let k = self.node.rr.fetch_add(1, Ordering::Relaxed) as usize;
+        let len = c.len();
+        if len > 0 {
+            c.rotate_left(k % len);
+        }
+        if let Some(p) = c.iter().position(|x| *x == self.node.conf.id) {
+            let me = c.remove(p);
+            c.insert(0, me);
+        }
+        c
+    }
+}
+
+impl ShardExec for Remote<'_> {
+    fn shards(&self) -> usize {
+        self.shards.len()
+    }
+    fn query(&self, i: usize, req: &SearchReq, _specs: &[SortSpec], k: usize, _after: Option<&Vec<SK>>) -> EsResult<ShardResult> {
+        let rs = &self.shards[i];
+        let mut last = EsError::new(503, "no_shard_available_action_exception", format!("[{}][{}] no started copies", rs.index, rs.shard));
+        for n in self.order(i) {
+            let body = json!({"uuid": rs.uuid, "shard": rs.shard, "idx": i, "body": self.body, "params": self.params, "k": k, "ctx": rs.ctx.as_ref().map(|c| c.1.clone())});
+            let res = if n == self.node.conf.id {
+                self.node.shard_query(&body).map(|(r, tok)| (r, tok))
+            } else {
+                match self.node.node_addr(&n) {
+                    Some(addr) => self.node.post_bin(&addr, "/_internal/shard/query", &body).and_then(|b| bincode::deserialize::<(ShardResult, String)>(&b).map_err(err500)),
+                    None => Err(EsError::new(503, "node_not_connected_exception", format!("node [{n}] left"))),
+                }
+            };
+            match res {
+                Ok((mut r, tok)) => {
+                    if let (Some(a), Some(spec)) = (r.aggs.as_mut(), req.aggs.as_ref()) {
+                        a.attach_defs(spec)?;
+                    }
+                    self.used.lock().map_err(err500)?.insert(i, (n, tok));
+                    return Ok(r);
+                }
+                Err(e) if e.status == 400 => return Err(e),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+    fn fetch(&self, page: &[Cand], req: &SearchReq, _specs: &[SortSpec]) -> EsResult<Vec<J>> {
+        let _ = req;
+        let used = self.used.lock().map_err(err500)?.clone();
+        let mut by_shard: BTreeMap<usize, Vec<(usize, &Cand)>> = BTreeMap::new();
+        for (pos, c) in page.iter().enumerate() {
+            by_shard.entry(c.shard_idx).or_default().push((pos, c));
+        }
+        let mut out = vec![J::Null; page.len()];
+        for (i, cs) in by_shard {
+            let (n, tok) = used.get(&i).cloned().ok_or_else(|| err500("fetch without query"))?;
+            let cands: Vec<Cand> = cs.iter().map(|(_, c)| (*c).clone()).collect();
+            let body = json!({"token": tok, "body": self.body, "params": self.params, "cands": hex(&bincode::serialize(&cands).map_err(err500)?)});
+            let hits: Vec<J> = if n == self.node.conf.id {
+                self.node.shard_fetch(&body)?
+            } else {
+                let addr = self.node.node_addr(&n).ok_or_else(|| EsError::new(503, "node_not_connected_exception", "node left"))?;
+                serde_json::from_value(self.node.post(&addr, "/_internal/shard/fetch", &body)?).map_err(err500)?
+            };
+            for ((pos, _), h) in cs.iter().zip(hits) {
+                out[*pos] = h;
+            }
+        }
+        Ok(out)
+    }
+    fn describe(&self, i: usize) -> (String, u32, String) {
+        let rs = &self.shards[i];
+        (rs.index.clone(), rs.shard, rs.copies.first().cloned().unwrap_or_default())
+    }
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+fn unhex(s: &str) -> Vec<u8> {
+    (0..s.len() / 2).filter_map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()).collect()
+}
+
+impl Node {
+    /// Фаза запроса на шарде этого узла: снимок (текущий или закреплённый) → результат шарда + токен снимка.
+    pub fn shard_query(&self, b: &J) -> EsResult<(ShardResult, String)> {
+        let (index, shard, snap) = match b["ctx"].as_str() {
+            Some(c) => {
+                let m = self.ctxs.lock().map_err(err500)?;
+                let (i, s, sn, _) = m.get(c).ok_or_else(|| EsError::new(404, "search_context_missing_exception", format!("No search context found for id [{c}]")))?;
+                (i.clone(), *s, sn.clone())
+            }
+            None => {
+                let i = self.index_by_uuid(b["uuid"].as_str().unwrap_or(""))?;
+                let sh = b["shard"].as_u64().unwrap_or(0) as u32;
+                let started = self.copies.lock().map(|c| c.get(&(i.uuid.clone(), sh)).is_some_and(|c| c.started)).unwrap_or(false);
+                if !started {
+                    return Err(EsError::new(503, "shard_not_available_exception", format!("[{}][{sh}] copy not started on [{}]", i.name, self.conf.id)));
+                }
+                let sn = i.shards[sh as usize].snapshot();
+                (i, sh, sn)
+            }
+        };
+        let params: Vec<(String, String)> = serde_json::from_value(b["params"].clone()).unwrap_or_default();
+        let req = SearchReq::parse(&b["body"], &params)?;
+        let specs = search::effective_specs(&req);
+        let after = req.search_after.as_ref().map(|a| search::after_keys(&specs, a)).transpose()?;
+        let t = Target { index: index.clone(), shard, snap: snap.clone() };
+        let r = search::run_shard(&t, b["idx"].as_u64().unwrap_or(0) as usize, &req, &specs, b["k"].as_u64().unwrap_or(10) as usize, after.as_ref())?;
+        let tok = util::new_id();
+        let mut m = self.ctxs.lock().map_err(err500)?;
+        let now = Instant::now();
+        m.retain(|_, v| v.3 > now);
+        m.insert(tok.clone(), (index, shard, snap, now + Duration::from_secs(60)));
+        Ok((r, tok))
+    }
+
+    pub fn shard_fetch(&self, b: &J) -> EsResult<Vec<J>> {
+        let tok = b["token"].as_str().unwrap_or("");
+        let (index, shard, snap) = {
+            let m = self.ctxs.lock().map_err(err500)?;
+            let (i, s, sn, _) = m.get(tok).ok_or_else(|| EsError::new(404, "search_context_missing_exception", "fetch context expired"))?;
+            (i.clone(), *s, sn.clone())
+        };
+        let params: Vec<(String, String)> = serde_json::from_value(b["params"].clone()).unwrap_or_default();
+        let req = SearchReq::parse(&b["body"], &params)?;
+        let specs = search::effective_specs(&req);
+        let mut cands: Vec<Cand> = bincode::deserialize(&unhex(b["cands"].as_str().unwrap_or(""))).map_err(err500)?;
+        for c in cands.iter_mut() {
+            c.shard_idx = 0;
+        }
+        search::fetch(&[Target { index, shard, snap }], &cands, &req, &specs)
+    }
+
+    fn open_ctx(&self, b: &J) -> EsResult<String> {
+        let i = self.index_by_uuid(b["uuid"].as_str().unwrap_or(""))?;
+        let sh = b["shard"].as_u64().unwrap_or(0) as u32;
+        let ka = b["keep_alive_ms"].as_u64().unwrap_or(60_000);
+        let id = util::new_id();
+        let sn = i.shards[sh as usize].snapshot();
+        self.ctxs.lock().map_err(err500)?.insert(id.clone(), (i, sh, sn, Instant::now() + Duration::from_millis(ka)));
+        Ok(id)
+    }
+
+    /// Шарды выражения в порядке ES (имя индекса, номер шарда) с запущенными копиями на живых узлах.
+    fn rshards(&self, expr: &str, req: &Request) -> EsResult<Vec<RShard>> {
+        let allow_none = req.param("allow_no_indices") != Some("false");
+        let list = match self.server.cat().resolve(expr, allow_none) {
+            Ok(l) => l,
+            Err(_) if req.param("ignore_unavailable") == Some("true") => vec![],
+            Err(e) => return Err(e),
+        };
+        let only: Option<Vec<u32>> = req.param("preference").and_then(|p| p.strip_prefix("_shards:")).map(|x| x.split('|').next().unwrap_or("").split(',').filter_map(|n| n.trim().parse().ok()).collect());
+        let s = self.sm.get();
+        let mut out = Vec::new();
+        for i in list {
+            let Some(im) = s.indices.get(&i.name) else { continue };
+            for (sh, r) in im.routing.iter().enumerate() {
+                if only.as_ref().is_some_and(|o| !o.contains(&(sh as u32))) {
+                    continue;
+                }
+                let copies = r.copies().into_iter().filter(|c| r.is_started(c) && s.nodes.get(c).is_some_and(|n| n.alive)).collect();
+                out.push(RShard { index: i.name.clone(), uuid: im.uuid.clone(), shard: sh as u32, copies, ctx: None });
+            }
+        }
+        Ok(out)
+    }
+}
+
+// ------------------------------------------------------------------ HTTP: внутренние и клиентские маршруты
+
+fn ok(v: J) -> EsResult<Response> {
+    Ok(Response::json(200, serde_json::to_vec(&v).unwrap_or_default()))
+}
+
+fn body(req: &Request) -> J {
+    serde_json::from_slice(&req.body).unwrap_or(J::Null)
+}
+
+/// Маршруты кластерного режима. `None` — обработать как на одном узле.
+pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Response>> {
+    let m = req.method.as_str();
+    let r = match (m, parts) {
+        ("POST", ["_internal", "raft", what]) => {
+            let raft = n.raft.as_ref()?;
+            let b = body(req);
+            match *what {
+                "vote" => ok(raft.on_vote(&b)),
+                "append" => ok(raft.on_append(&b)),
+                "propose" => raft.propose(b).map(|r| json!({"result": r})).and_then(ok),
+                _ => return None,
+            }
+        }
+        ("GET", ["_internal", "raft", "status"]) => ok(n.raft.as_ref().map(|r| r.status()).unwrap_or(J::Null)),
+        ("GET", ["_internal", "state", "version"]) => Ok(Response::text(200, n.sm.version().to_string())),
+        ("GET", ["_internal", "state"]) => {
+            let since: u64 = req.param("since").and_then(|x| x.parse().ok()).unwrap_or(0);
+            n.sm.wait(since + 1, Duration::from_secs(2));
+            ok(serde_json::to_value(n.sm.get()).unwrap_or(J::Null))
+        }
+        ("GET", ["_internal", "ping"]) => ok(json!({"id": n.conf.id, "ready": n.ready()})),
+        ("GET", ["_internal", "ready"]) => {
+            let r = n.ready() && !n.draining.load(Ordering::Relaxed);
+            Ok(Response::json(if r { 200 } else { 503 }, serde_json::to_vec(&json!({"ready": r})).unwrap_or_default()))
+        }
+        ("POST", ["_internal", "shard", "query"]) => match n.shard_query(&body(req)) {
+            Ok(r) => Ok(Response { status: 200, body: bincode::serialize(&r).unwrap_or_default(), content_type: "application/octet-stream".into(), headers: vec![] }),
+            Err(e) => Err(e),
+        },
+        ("POST", ["_internal", "shard", "fetch"]) => n.shard_fetch(&body(req)).and_then(|h| ok(J::Array(h))),
+        ("POST", ["_internal", "shard", "bulk"]) => shard_bulk(n, &body(req)).and_then(ok),
+        ("POST", ["_internal", "shard", "replicate"]) => replica_ops(n, &body(req)).and_then(ok),
+        ("POST", ["_internal", "shard", "publish"]) => {
+            let b = body(req);
+            n.index_by_uuid(b["uuid"].as_str().unwrap_or("")).and_then(|i| n.publish(&i, b["shard"].as_u64().unwrap_or(0) as u32)).and_then(|s| ok(json!({"seq": s})))
+        }
+        ("POST", ["_internal", "shard", "apply_manifest"]) => {
+            let b = body(req);
+            let sh = b["shard"].as_u64().unwrap_or(0) as u32;
+            n.index_by_uuid(b["uuid"].as_str().unwrap_or("")).and_then(|i| n.install_manifest(&i, sh, &b["manifest"])).and_then(|_| ok(json!({"ok": true})))
+        }
+        ("POST", ["_internal", "shard", "forcemerge"]) => {
+            let b = body(req);
+            let sh = b["shard"].as_u64().unwrap_or(0) as u32;
+            n.index_by_uuid(b["uuid"].as_str().unwrap_or(""))
+                .and_then(|i| {
+                    i.force_merge_shards(b["max"].as_u64().unwrap_or(1) as usize, &|x| x == sh)?;
+                    n.publish(&i, sh)
+                })
+                .and_then(|_| ok(json!({"ok": true})))
+        }
+        ("POST", ["_internal", "shard", "get"]) => {
+            let b = body(req);
+            n.index_by_uuid(b["uuid"].as_str().unwrap_or("")).and_then(|i| match i.get_doc(b["id"].as_str().unwrap_or(""), true)? {
+                Some((src, seq, ver)) => ok(json!({"found": true, "source": String::from_utf8_lossy(&src), "seq": seq, "version": ver})),
+                None => ok(json!({"found": false})),
+            })
+        }
+        ("POST", ["_internal", "ctx", "open"]) => n.open_ctx(&body(req)).and_then(|id| ok(json!({"id": id}))),
+        ("POST", ["_internal", "ctx", "close"]) => {
+            let b = body(req);
+            let removed = n.ctxs.lock().map(|mut m| m.remove(b["id"].as_str().unwrap_or("")).is_some()).unwrap_or(false);
+            ok(json!({"freed": removed}))
+        }
+        // ---- клиентские API, которые в кластере работают иначе
+        ("PUT", [idx]) if !idx.starts_with('_') => create_index(n, idx, req),
+        ("DELETE", [idx]) if !idx.starts_with('_') => delete_index(n, idx),
+        ("PUT" | "POST", [idx, "_mapping"]) => put_mapping(n, idx, req),
+        ("PUT", [idx, "_settings"]) => put_settings(n, idx, req),
+        ("POST", ["_aliases"]) | ("PUT" | "POST" | "DELETE", [_, "_alias" | "_aliases", _]) => aliases(n, req),
+        ("POST" | "PUT", ["_bulk"]) => bulk(n, req, None),
+        ("POST" | "PUT", [idx, "_bulk"]) => bulk(n, req, Some(idx)),
+        ("PUT" | "POST", [idx, "_doc" | "_create", id]) => single_write(n, req, idx, Some(id), parts[1] == "_create"),
+        ("POST", [idx, "_doc"]) => single_write(n, req, idx, None, false),
+        ("DELETE", [idx, "_doc", id]) => single_delete(n, req, idx, id),
+        ("POST", [idx, "_update", id]) => single_update(n, req, idx, id),
+        ("GET" | "HEAD", [idx, "_doc", id]) => get_doc(n, idx, id),
+        ("POST" | "GET", ["_refresh"]) => refresh(n, "_all"),
+        ("POST" | "GET", [idx, "_refresh"]) => refresh(n, idx),
+        ("POST", ["_forcemerge"]) => forcemerge(n, "_all", req),
+        ("POST", [idx, "_forcemerge"]) => forcemerge(n, idx, req),
+        (_, ["_cluster", "health"]) => health(n, req, None),
+        (_, ["_cluster", "health", idx]) => health(n, req, Some(idx)),
+        ("GET", ["_cluster", "state"]) => ok(serde_json::to_value(n.sm.get()).unwrap_or(J::Null)),
+        ("GET", ["_cat", "nodes"]) => cat_nodes(n),
+        ("GET", ["_cat", "shards"]) => cat_shards(n),
+        ("POST" | "GET", ["_search"]) => search(n, req, None),
+        ("POST" | "GET", [idx, "_search"]) if !idx.starts_with('_') => search(n, req, Some(idx)),
+        ("POST" | "GET", ["_count"]) => count(n, req, "_all"),
+        ("POST" | "GET", [idx, "_count"]) => count(n, req, idx),
+        ("POST", [idx, "_pit"]) => open_pit(n, req, idx),
+        ("DELETE", ["_pit"]) => close_pit(n, req),
+        ("POST" | "GET", ["_search", "scroll"]) | ("POST" | "GET", ["_search", "scroll", _]) => scroll(n, req, parts.get(2).copied()),
+        ("DELETE", ["_search", "scroll"]) | ("DELETE", ["_search", "scroll", _]) => clear_scroll(n, req, parts.get(2).copied()),
+        _ => return None,
+    };
+    Some(r)
+}
+
+// ---- индексы и метаданные
+
+fn wait_primaries(n: &Node, name: &str, timeout: Duration) {
+    let end = Instant::now() + timeout;
+    while Instant::now() < end {
+        let s = n.sm.get();
+        if s.indices.get(name).is_some_and(|im| im.routing.iter().all(|r| r.primary.as_ref().is_some_and(|p| r.is_started(p)))) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn create_index_cmd(n: &Node, name: &str, b: &J) -> EsResult<J> {
+    // проверка и разбор как на одном узле
+    let settings = Settings::parse(b.get("settings").unwrap_or(&J::Null), util::uuid(), util::now_ms())?;
+    let mapping = match b.get("mappings") {
+        Some(m) => Mapping::from_json(m)?,
+        None => Mapping::new(),
+    };
+    let mut body = b.clone();
+    if let Some(o) = body.as_object_mut() {
+        o.remove("mappings");
+    }
+    let meta = IndexMeta {
+        uuid: settings.uuid.clone(),
+        created: settings.creation.parse().unwrap_or(0),
+        body,
+        settings_updates: vec![],
+        mapping,
+        shards: settings.shards,
+        replicas: settings.replicas,
+        routing: vec![],
+    };
+    n.propose_sync(json!({"op": "create_index", "name": name, "meta": meta}))
+}
+
+fn create_index(n: &Node, name: &str, req: &Request) -> EsResult<Response> {
+    let b: J = if req.body.iter().all(|c| c.is_ascii_whitespace()) {
+        J::Null
+    } else {
+        serde_json::from_slice(&req.body).map_err(|e| EsError::x_content(format!("[1:{}] Failed to parse request body: {e}", e.column())))?
+    };
+    crate::api::valid_index_name(name)?;
+    if n.server.cat().aliases.contains_key(name) {
+        return Err(EsError::new(400, "invalid_index_name_exception", format!("Invalid index name [{name}], already exists as alias")));
+    }
+    let r = create_index_cmd(n, name, &b)?;
+    if r.get("error").is_some() {
+        return Err(EsError::exists(name, r["uuid"].as_str().unwrap_or("")));
+    }
+    wait_primaries(n, name, Duration::from_secs(30));
+    ok(json!({"acknowledged": true, "shards_acknowledged": true, "index": name}))
+}
+
+fn delete_index(n: &Node, expr: &str) -> EsResult<Response> {
+    let list = n.server.cat().resolve(expr, true)?;
+    if list.is_empty() && !expr.contains('*') {
+        return Err(EsError::index_not_found(expr));
+    }
+    for i in list {
+        n.propose_sync(json!({"op": "delete_index", "name": i.name}))?;
+    }
+    ok(json!({"acknowledged": true}))
+}
+
+fn put_mapping(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
+    let b = body(req);
+    for i in n.server.cat().resolve(expr, false)? {
+        let mut copy = i.mapping().clone();
+        copy.update(&b)?;
+        n.propose_sync(json!({"op": "mapping_merge", "name": i.name, "mapping": copy, "replace": copy}))?;
+    }
+    ok(json!({"acknowledged": true}))
+}
+
+fn put_settings(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
+    let b = body(req);
+    for i in n.server.cat().resolve(expr, false)? {
+        // проверка на локальной копии
+        let mut s = i.settings.read().map_err(err500)?.clone();
+        s.update(b.get("settings").unwrap_or(&b))?;
+        n.propose_sync(json!({"op": "settings_update", "name": i.name, "update": b}))?;
+    }
+    ok(json!({"acknowledged": true}))
+}
+
+fn aliases(n: &Node, req: &Request) -> EsResult<Response> {
+    // проверка и применение на локальном каталоге, затем — итог в Raft
+    let resp = n.server.route_local(req)?;
+    if resp.status < 300 {
+        let a = n.server.cat().aliases.clone();
+        n.propose_sync(json!({"op": "set_aliases", "aliases": a}))?;
+    }
+    Ok(resp)
+}
+
+fn health(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
+    let wait = req.param("wait_for_status");
+    let timeout = req.param("timeout").and_then(util::parse_duration).unwrap_or(Duration::from_secs(30));
+    let rank = |s: &str| match s {
+        "green" => 0,
+        "yellow" => 1,
+        _ => 2,
+    };
+    let only: Option<Vec<String>> = match idx {
+        Some(i) => Some(n.server.cat().resolve(i, false)?.iter().map(|x| x.name.clone()).collect()),
+        None => None,
+    };
+    let end = Instant::now() + timeout;
+    loop {
+        let s = n.sm.get();
+        let (status, ap, a, init, un) = s.health(only.as_deref());
+        let timed_out = wait.is_some_and(|w| rank(w) < rank(status));
+        if !timed_out || Instant::now() >= end {
+            let nodes = s.nodes.values().filter(|x| x.alive).count();
+            let data = s.nodes.values().filter(|x| x.alive && x.data).count();
+            let total = a + init + un;
+            let b = json!({
+                "cluster_name": n.server.conf.cluster_name, "status": status, "timed_out": timed_out,
+                "number_of_nodes": nodes, "number_of_data_nodes": data,
+                "active_primary_shards": ap, "active_shards": a,
+                "relocating_shards": 0, "initializing_shards": init, "unassigned_shards": un, "unassigned_primary_shards": s.indices.values().flat_map(|im| im.routing.iter()).filter(|r| r.primary.is_none()).count(),
+                "delayed_unassigned_shards": 0, "number_of_pending_tasks": 0, "number_of_in_flight_fetch": 0,
+                "task_max_waiting_in_queue_millis": 0,
+                "active_shards_percent_as_number": if total == 0 { 100.0 } else { a as f64 * 100.0 / total as f64 }
+            });
+            return Ok(Response::json(if timed_out { 408 } else { 200 }, serde_json::to_vec(&b).unwrap_or_default()));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn cat_nodes(n: &Node) -> EsResult<Response> {
+    let s = n.sm.get();
+    let leader = n.raft.as_ref().and_then(|r| r.leader()).map(|l| l.0).or_else(|| {
+        n.conf.masters.iter().find_map(|(_, a)| n.agent.get(&format!("http://{a}/_internal/raft/status")).call().ok().and_then(|r| serde_json::from_str::<J>(&r.into_string().ok()?).ok()).and_then(|v| v["leader"].as_str().map(String::from)))
+    });
+    let mut out = String::new();
+    for (id, x) in &s.nodes {
+        let roles = format!("{}{}c", if x.master { "m" } else { "" }, if x.data { "d" } else { "" });
+        let star = if leader.as_deref() == Some(id.as_str()) { "*" } else { "-" };
+        out.push_str(&format!("{} {} {} {} {}{}\n", x.addr, roles, star, id, x.zone, if x.alive { "" } else { " DOWN" }));
+    }
+    Ok(Response::text(200, out))
+}
+
+fn cat_shards(n: &Node) -> EsResult<Response> {
+    let s = n.sm.get();
+    let mut out = String::new();
+    for (name, im) in &s.indices {
+        for (sh, r) in im.routing.iter().enumerate() {
+            for c in r.copies() {
+                let p = if r.primary.as_deref() == Some(c.as_str()) { "p" } else { "r" };
+                let st = if r.is_started(&c) { "STARTED" } else { "INITIALIZING" };
+                out.push_str(&format!("{name} {sh} {p} {st} {c}\n"));
+            }
+            for _ in r.replicas.len()..im.replicas as usize {
+                out.push_str(&format!("{name} {sh} r UNASSIGNED\n"));
+            }
+        }
+    }
+    Ok(Response::text(200, out))
+}
+
+// ---- запись
+
+struct WOp {
+    pos: usize,
+    action: String,
+    index: Arc<Index>,
+    id: String,
+    src: Vec<u8>,
+}
+
+fn write_index(n: &Node, name: &str) -> EsResult<Arc<Index>> {
+    if let Some(i) = n.server.cat().write_index(name)? {
+        return Ok(i);
+    }
+    // автосоздание, как action.auto_create_index
+    crate::api::valid_index_name(name)?;
+    let _ = create_index_cmd(n, name, &J::Null)?;
+    wait_primaries(n, name, Duration::from_secs(30));
+    n.server.cat().write_index(name)?.ok_or_else(|| EsError::index_not_found(name))
+}
+
+/// Отправить операции первичным копиям (параллельно по шардам), повторяя при смене первичной.
+fn send_ops(n: &Node, ops: Vec<WOp>, refresh: bool) -> EsResult<Vec<(usize, String, J)>> {
+    let mut groups: BTreeMap<(String, u32), Vec<WOp>> = BTreeMap::new();
+    for op in ops {
+        let sh = util::shard_for_id(&op.id, op.index.shard_count());
+        groups.entry((op.index.name.clone(), sh)).or_default().push(op);
+    }
+    let results: Vec<EsResult<Vec<(usize, String, J)>>> = std::thread::scope(|sc| {
+        let hs: Vec<_> = groups
+            .into_iter()
+            .map(|((name, sh), ops)| {
+                sc.spawn(move || {
+                    let uuid = ops[0].index.uuid.clone();
+                    let payload: Vec<J> = ops.iter().map(|o| json!({"action": o.action, "id": o.id, "src": String::from_utf8_lossy(&o.src)})).collect();
+                    let body = json!({"uuid": uuid, "name": name, "shard": sh, "ops": payload, "refresh": refresh});
+                    let mut last = EsError::new(503, "unavailable_shards_exception", format!("[{name}][{sh}] primary shard is not active"));
+                    for attempt in 0..40 {
+                        let s = n.sm.get();
+                        let prim = s.indices.get(&name).and_then(|im| im.routing.get(sh as usize)).filter(|r| r.primary.as_ref().is_some_and(|p| r.is_started(p))).and_then(|r| r.primary.clone());
+                        if let Some(p) = prim {
+                            let res = if p == n.conf.id { shard_bulk(n, &body) } else { n.node_addr(&p).map_or(Err(last.clone()), |a| n.post(&a, "/_internal/shard/bulk", &body)) };
+                            match res {
+                                Ok(v) => {
+                                    let items: Vec<J> = v["items"].as_array().cloned().unwrap_or_default();
+                                    return Ok(ops.iter().zip(items).map(|(o, it)| (o.pos, o.action.clone(), it)).collect());
+                                }
+                                Err(e) if e.status == 400 => return Err(e),
+                                Err(e) => last = e,
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(250.min(50 * (attempt + 1))));
+                    }
+                    Err(last)
+                })
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(err500("bulk worker panicked")))).collect()
+    });
+    let mut out = Vec::new();
+    for r in results {
+        out.extend(r?);
+    }
+    out.sort_by_key(|x| x.0);
+    Ok(out)
+}
+
+/// Первичная копия: применить операции, разослать журнал репликам, при новых полях — согласовать маппинг.
+fn shard_bulk(n: &Node, b: &J) -> EsResult<J> {
+    let uuid = b["uuid"].as_str().unwrap_or("").to_string();
+    let sh = b["shard"].as_u64().unwrap_or(0) as u32;
+    if !n.is_local_primary(&uuid, sh) {
+        return Err(EsError::new(503, "shard_not_in_primary_mode_exception", format!("[{uuid}][{sh}] not a started primary on [{}]", n.conf.id)));
+    }
+    let index = n.index_by_uuid(&uuid)?;
+    let ops = b["ops"].as_array().cloned().unwrap_or_default();
+    // динамические поля: пробный разбор на копии маппинга, слияние через мастер до индексации
+    let probe = Index::new(&index.name, index.settings.read().map_err(err500)?.clone(), index.mapping().clone(), index.storage().clone(), n.server.cache.clone())?;
+    let before = probe.mapping().fields.len();
+    for o in &ops {
+        if matches!(o["action"].as_str(), Some("index" | "create")) {
+            if let Ok(v) = serde_json::from_str::<J>(o["src"].as_str().unwrap_or("")) {
+                let _ = probe.parse_doc(&v);
+            }
+        }
+    }
+    if probe.mapping().fields.len() != before || probe.mapping().objects.len() != index.mapping().objects.len() {
+        let m = probe.mapping().clone();
+        n.propose_sync(json!({"op": "mapping_merge", "name": index.name, "mapping": m}))?;
+    }
+    let lock = n.shard_lock(&uuid, sh);
+    let _g = lock.lock().map_err(err500)?;
+    let mut items = Vec::new();
+    let mut rops = Vec::new();
+    let srv = &n.server;
+    for o in &ops {
+        let action = o["action"].as_str().unwrap_or("index");
+        let id = o["id"].as_str().unwrap_or("").to_string();
+        let src = o["src"].as_str().unwrap_or("").as_bytes().to_vec();
+        let res: EsResult<(crate::index::OpOutcome, u16)> = (|| match action {
+            "index" | "create" => {
+                let (_, out) = srv.do_index(&index, Some(id.clone()), &src, action == "create")?;
+                let st = if matches!(out.result, crate::index::OpResult::Created) { 201 } else { 200 };
+                Ok((out, st))
+            }
+            "delete" => {
+                let out = index.delete_doc(&id)?;
+                let st = if matches!(out.result, crate::index::OpResult::NotFound) { 404 } else { 200 };
+                Ok((out, st))
+            }
+            _ => {
+                let body: J = serde_json::from_slice(&src).map_err(|e| EsError::x_content(e.to_string()))?;
+                let out = srv.do_update(&index, &id, &body)?;
+                let st = if matches!(out.result, crate::index::OpResult::Created) { 201 } else { 200 };
+                Ok((out, st))
+            }
+        })();
+        match res {
+            Ok((out, st)) => {
+                match out.result {
+                    crate::index::OpResult::Deleted => rops.push(ReplicaOp::Delete { id: id.clone(), seq_no: out.seq_no, version: out.version }),
+                    crate::index::OpResult::NotFound | crate::index::OpResult::Noop => {}
+                    _ => {
+                        let source = index.get_doc(&id, true)?.map(|x| x.0.to_vec()).unwrap_or_default();
+                        rops.push(ReplicaOp::Index { id: id.clone(), source, seq_no: out.seq_no, version: out.version });
+                    }
+                }
+                items.push(crate::api::Server::item_ok(&index, &id, &out, st, b["refresh"].as_bool() == Some(true)));
+            }
+            Err(e) => items.push(crate::api::Server::item_err(&index.name, &id, &e)),
+        }
+    }
+    // журнал репликам (синхронно, под блокировкой шарда — порядок сохраняется)
+    if !rops.is_empty() {
+        let s = n.sm.get();
+        if let Some(im) = s.indices.get(&index.name) {
+            let r = &im.routing[sh as usize];
+            let payload = json!({"uuid": uuid, "shard": sh, "term": r.term, "ops": hex(&bincode::serialize(&rops).map_err(err500)?)});
+            std::thread::scope(|sc| {
+                for rep in &r.replicas {
+                    let Some(addr) = s.nodes.get(rep).map(|x| x.addr.clone()) else { continue };
+                    let payload = &payload;
+                    let name = index.name.clone();
+                    sc.spawn(move || {
+                        if n.post(&addr, "/_internal/shard/replicate", payload).is_err() {
+                            // реплика не приняла журнал — снимаем её (вернётся через восстановление)
+                            let _ = n.propose(json!({"op": "shard_failed", "name": name, "shard": sh, "node": rep}));
+                        }
+                    });
+                }
+            });
+        }
+    }
+    drop(_g);
+    if b["refresh"].as_bool() == Some(true) {
+        n.publish(&index, sh)?;
+    }
+    Ok(json!({"items": items}))
+}
+
+fn replica_ops(n: &Node, b: &J) -> EsResult<J> {
+    let uuid = b["uuid"].as_str().unwrap_or("");
+    let sh = b["shard"].as_u64().unwrap_or(0) as u32;
+    if !n.copies.lock().map(|c| c.contains_key(&(uuid.to_string(), sh))).unwrap_or(false) {
+        return Err(EsError::new(503, "shard_not_found_exception", "no such copy"));
+    }
+    let index = n.index_by_uuid(uuid)?;
+    let ops: Vec<ReplicaOp> = bincode::deserialize(&unhex(b["ops"].as_str().unwrap_or(""))).map_err(err500)?;
+    for op in &ops {
+        index.apply_replica_op(sh, op)?;
+    }
+    Ok(json!({"ok": true}))
+}
+
+fn parse_bulk(n: &Node, req: &Request, default_index: Option<&&str>) -> EsResult<(Vec<WOp>, Vec<(usize, String, J)>)> {
+    let mut lines = req.body.split(|b| *b == b'\n').filter(|l| !l.iter().all(|b| b.is_ascii_whitespace()));
+    let mut ops = Vec::new();
+    let mut errs = Vec::new();
+    let mut pos = 0;
+    while let Some(line) = lines.next() {
+        let meta: J = serde_json::from_slice(line).map_err(|e| EsError::illegal(format!("Malformed action/metadata line [{}]: {e}", pos + 1)))?;
+        let (action, m) = meta.as_object().and_then(|o| o.iter().next()).ok_or_else(|| EsError::illegal("Malformed action/metadata line"))?;
+        let idx = m.get("_index").and_then(|x| x.as_str()).map(String::from).or(default_index.map(|s| s.to_string())).ok_or_else(|| EsError::new(400, "action_request_validation_exception", "Validation Failed: 1: index is missing;"))?;
+        let id = m.get("_id").map(|x| x.as_str().map(String::from).unwrap_or_else(|| x.to_string()));
+        let src = match action.as_str() {
+            "index" | "create" | "update" => lines.next().ok_or_else(|| EsError::illegal("The bulk request must be terminated by a newline [\\n]"))?.to_vec(),
+            "delete" => vec![],
+            other => return Err(EsError::illegal(format!("Malformed action/metadata line [{}], expected one of [create, delete, index, update] but found [{other}]", pos + 1))),
+        };
+        match write_index(n, &idx) {
+            Ok(index) => {
+                let id = match (id, action.as_str()) {
+                    (Some(i), _) => i,
+                    (None, "index" | "create") => util::new_id(),
+                    (None, _) => {
+                        errs.push((pos, action.clone(), crate::api::Server::item_err(&idx, "", &EsError::new(400, "action_request_validation_exception", "Validation Failed: 1: id is missing;"))));
+                        pos += 1;
+                        continue;
+                    }
+                };
+                ops.push(WOp { pos, action: action.clone(), index, id, src });
+            }
+            Err(e) => errs.push((pos, action.clone(), crate::api::Server::item_err(&idx, id.as_deref().unwrap_or(""), &e))),
+        }
+        pos += 1;
+    }
+    Ok((ops, errs))
+}
+
+fn bulk(n: &Node, req: &Request, default_index: Option<&&str>) -> EsResult<Response> {
+    let t0 = Instant::now();
+    let refresh = matches!(req.param("refresh"), Some("" | "true" | "wait_for"));
+    let (ops, errs) = parse_bulk(n, req, default_index)?;
+    let mut all = send_ops(n, ops, refresh)?;
+    all.extend(errs);
+    all.sort_by_key(|x| x.0);
+    let errors = all.iter().any(|(_, _, it)| it.get("error").is_some());
+    let items: Vec<J> = all.into_iter().map(|(_, a, it)| json!({ a: it })).collect();
+    ok(json!({"errors": errors, "took": t0.elapsed().as_millis() as u64, "items": items}))
+}
+
+fn single_write(n: &Node, req: &Request, idx: &str, id: Option<&&str>, create: bool) -> EsResult<Response> {
+    let index = write_index(n, idx)?;
+    let create = create || req.param("op_type") == Some("create");
+    let id = id.map(|s| s.to_string()).unwrap_or_else(util::new_id);
+    let op = WOp { pos: 0, action: if create { "create" } else { "index" }.into(), index, id, src: req.body.clone() };
+    single_result(send_ops(n, vec![op], matches!(req.param("refresh"), Some("" | "true" | "wait_for")))?)
+}
+
+fn single_delete(n: &Node, req: &Request, idx: &str, id: &str) -> EsResult<Response> {
+    let index = n.server.cat().write_index(idx)?.ok_or_else(|| EsError::index_not_found(idx))?;
+    let op = WOp { pos: 0, action: "delete".into(), index, id: id.to_string(), src: vec![] };
+    single_result(send_ops(n, vec![op], matches!(req.param("refresh"), Some("" | "true" | "wait_for")))?)
+}
+
+fn single_update(n: &Node, req: &Request, idx: &str, id: &str) -> EsResult<Response> {
+    let index = write_index(n, idx)?;
+    let op = WOp { pos: 0, action: "update".into(), index, id: id.to_string(), src: req.body.clone() };
+    single_result(send_ops(n, vec![op], matches!(req.param("refresh"), Some("" | "true" | "wait_for")))?)
+}
+
+fn single_result(r: Vec<(usize, String, J)>) -> EsResult<Response> {
+    let (_, _, mut it) = r.into_iter().next().ok_or_else(|| err500("no result"))?;
+    if let Some(e) = it.get("error") {
+        let mut err = EsError::new(it["status"].as_u64().unwrap_or(500) as u16, e["type"].as_str().unwrap_or("exception"), e["reason"].as_str().unwrap_or("").to_string());
+        if let Some(o) = e.as_object() {
+            err.extra = o.iter().filter(|(k, _)| *k != "type" && *k != "reason").map(|(k, v)| (k.clone(), v.clone())).collect();
+        }
+        return Err(err);
+    }
+    let st = it["status"].as_u64().unwrap_or(200) as u16;
+    if let Some(o) = it.as_object_mut() {
+        o.remove("status");
+    }
+    Ok(Response::json(st, serde_json::to_vec(&it).unwrap_or_default()))
+}
+
+fn get_doc(n: &Node, idx: &str, id: &str) -> EsResult<Response> {
+    let list = n.server.cat().resolve(idx, false)?;
+    let s = n.sm.get();
+    for index in &list {
+        let sh = util::shard_for_id(id, index.shard_count());
+        let r = s.indices.get(&index.name).map(|im| im.routing[sh as usize].clone()).unwrap_or_default();
+        let mut copies: Vec<String> = r.primary.iter().cloned().chain(r.replicas.iter().filter(|x| r.is_started(x)).cloned()).collect();
+        copies.dedup();
+        for c in copies {
+            let Some(addr) = s.nodes.get(&c).map(|x| x.addr.clone()) else { continue };
+            if let Ok(v) = n.post(&addr, "/_internal/shard/get", &json!({"uuid": index.uuid, "id": id})) {
+                if v["found"].as_bool() == Some(true) {
+                    let src: J = serde_json::from_str(v["source"].as_str().unwrap_or("null")).unwrap_or(J::Null);
+                    return ok(json!({"_index": index.name, "_id": id, "_version": v["version"], "_seq_no": v["seq"], "_primary_term": 1, "found": true, "_source": src}));
+                }
+                break;
+            }
+        }
+    }
+    let name = list.first().map(|i| i.name.clone()).unwrap_or_else(|| idx.to_string());
+    Ok(Response::json(404, serde_json::to_vec(&json!({"_index": name, "_id": id, "found": false})).unwrap_or_default()))
+}
+
+fn each_primary(n: &Node, expr: &str, path: &str, extra: J) -> EsResult<usize> {
+    let list = n.server.cat().resolve(expr, true)?;
+    let s = n.sm.get();
+    let mut jobs = Vec::new();
+    for i in &list {
+        if let Some(im) = s.indices.get(&i.name) {
+            for (sh, r) in im.routing.iter().enumerate() {
+                if let Some(p) = &r.primary {
+                    if let Some(addr) = s.nodes.get(p).map(|x| x.addr.clone()) {
+                        let mut b = extra.clone();
+                        b["uuid"] = J::String(im.uuid.clone());
+                        b["shard"] = json!(sh);
+                        jobs.push((addr, b));
+                    }
+                }
+            }
+        }
+    }
+    let n_jobs = jobs.len();
+    let errs: Vec<EsError> = std::thread::scope(|sc| {
+        let hs: Vec<_> = jobs.into_iter().map(|(a, b)| sc.spawn(move || n.post(&a, path, &b))).collect();
+        hs.into_iter().filter_map(|h| h.join().ok().and_then(|r| r.err())).collect()
+    });
+    if let Some(e) = errs.into_iter().next() {
+        return Err(e);
+    }
+    Ok(n_jobs)
+}
+
+fn refresh(n: &Node, expr: &str) -> EsResult<Response> {
+    let k = each_primary(n, expr, "/_internal/shard/publish", json!({}))?;
+    ok(json!({"_shards": {"total": k * 2, "successful": k, "failed": 0}}))
+}
+
+fn forcemerge(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
+    let max: u64 = req.param("max_num_segments").and_then(|x| x.parse().ok()).unwrap_or(1);
+    let k = each_primary(n, expr, "/_internal/shard/forcemerge", json!({"max": max}))?;
+    ok(json!({"_shards": {"total": k * 2, "successful": k, "failed": 0}}))
+}
+
+// ---- поиск
+
+fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
+    let t0 = Instant::now();
+    let mut b = n.server.search_body(req)?;
+    let pit = b.get("pit").cloned();
+    if let Some(o) = b.as_object_mut() {
+        o.remove("pit");
+    }
+    let params: Vec<(String, String)> = req.query.iter().filter(|(k, _)| k != "scroll").cloned().collect();
+    let sreq = SearchReq::parse(&b, &params)?;
+    let shards = match &pit {
+        Some(p) => {
+            if idx.is_some() {
+                return Err(EsError::new(400, "action_request_validation_exception", "Validation Failed: 1: [indices] cannot be used with point in time;"));
+            }
+            decode_ctx_id(p["id"].as_str().unwrap_or(""))?
+        }
+        None => n.rshards(idx.copied().unwrap_or("_all"), req)?,
+    };
+    if sreq.from + sreq.size > 10_000 && sreq.search_after.is_none() && req.param("scroll").is_none() {
+        return Err(EsError::new(400, "search_phase_execution_exception", format!("Result window is too large, from + size must be less than or equal to: [10000] but was [{}]. See the scroll api for a more efficient way to request large data sets.", sreq.from + sreq.size)));
+    }
+    let allow_partial = req.param("allow_partial_search_results") != Some("false") && b.get("allow_partial_search_results") != Some(&J::Bool(false));
+    let mut out = if let Some(ka) = req.param("scroll") {
+        // scroll: закрепить снимки шардов и вернуть первую страницу
+        let ms = util::parse_duration(ka).unwrap_or(Duration::from_secs(60)).as_millis() as u64;
+        let pinned = pin(n, shards, ms)?;
+        let exec = Remote { node: n, shards: pinned.iter().map(|x| x.clone_rs()).collect(), body: b.clone(), params: params.clone(), used: Mutex::new(HashMap::new()) };
+        let (mut o, _) = search::search_with(&exec, &sreq, &n.server.pool, allow_partial)?;
+        let st = json!({"ctx": encode_rs(&pinned), "body": b, "params": params, "offset": sreq.from + sreq.size, "ms": ms});
+        o["_scroll_id"] = J::String(format!("cdbS{}", hex(st.to_string().as_bytes())));
+        o
+    } else {
+        let exec = Remote { node: n, shards, body: b.clone(), params: params.clone(), used: Mutex::new(HashMap::new()) };
+        search::search_with(&exec, &sreq, &n.server.pool, allow_partial)?.0
+    };
+    if let Some(p) = pit {
+        out["pit_id"] = p["id"].clone();
+    }
+    ok(crate::api::with_took_first(out, t0))
+}
+
+impl RShard {
+    fn clone_rs(&self) -> RShard {
+        RShard { index: self.index.clone(), uuid: self.uuid.clone(), shard: self.shard, copies: self.copies.clone(), ctx: self.ctx.clone() }
+    }
+}
+
+fn encode_rs(s: &[RShard]) -> J {
+    J::Array(s.iter().map(|r| json!([r.index, r.uuid, r.shard, r.ctx.as_ref().map(|c| c.0.clone()), r.ctx.as_ref().map(|c| c.1.clone())])).collect())
+}
+
+fn decode_rs(v: &J) -> Vec<RShard> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .map(|x| RShard {
+            index: x[0].as_str().unwrap_or("").into(),
+            uuid: x[1].as_str().unwrap_or("").into(),
+            shard: x[2].as_u64().unwrap_or(0) as u32,
+            copies: x[3].as_str().map(|s| vec![s.to_string()]).unwrap_or_default(),
+            ctx: match (x[3].as_str(), x[4].as_str()) {
+                (Some(a), Some(b)) => Some((a.into(), b.into())),
+                _ => None,
+            },
+        })
+        .collect()
+}
+
+fn decode_ctx_id(id: &str) -> EsResult<Vec<RShard>> {
+    let raw = id.strip_prefix("cdbP").ok_or_else(|| EsError::new(404, "search_context_missing_exception", format!("No search context found for id [{id}]")))?;
+    let v: J = serde_json::from_slice(&unhex(raw)).map_err(|_| EsError::new(400, "illegal_argument_exception", "invalid point in time id"))?;
+    Ok(decode_rs(&v))
+}
+
+/// Открыть контекст на одной копии каждого шарда.
+fn pin(n: &Node, shards: Vec<RShard>, ms: u64) -> EsResult<Vec<RShard>> {
+    let mut out = Vec::new();
+    for mut rs in shards {
+        let mut done = false;
+        for c in rs.copies.clone() {
+            let Some(addr) = n.node_addr(&c) else { continue };
+            if let Ok(v) = n.post(&addr, "/_internal/ctx/open", &json!({"uuid": rs.uuid, "shard": rs.shard, "keep_alive_ms": ms})) {
+                rs.ctx = Some((c.clone(), v["id"].as_str().unwrap_or("").into()));
+                done = true;
+                break;
+            }
+        }
+        if !done {
+            return Err(EsError::new(503, "no_shard_available_action_exception", format!("[{}][{}] no copy to open a context", rs.index, rs.shard)));
+        }
+        out.push(rs);
+    }
+    Ok(out)
+}
+
+fn count(n: &Node, req: &Request, idx: &str) -> EsResult<Response> {
+    let b = body(req);
+    if let Some(o) = b.as_object() {
+        if let Some(k) = o.keys().find(|k| *k != "query") {
+            return Err(EsError::parsing(format!("request does not support [{k}]")));
+        }
+    }
+    let q = b.get("query").cloned().unwrap_or(json!({"match_all": {}}));
+    let body = json!({"query": q, "size": 0, "track_total_hits": true, "sort": ["_doc"]});
+    let sreq = SearchReq::parse(&body, &[])?;
+    let shards = n.rshards(idx, req)?;
+    let k = shards.len();
+    let exec = Remote { node: n, shards, body, params: vec![], used: Mutex::new(HashMap::new()) };
+    let (out, _) = search::search_with(&exec, &sreq, &n.server.pool, true)?;
+    let mut sh = out["_shards"].clone();
+    sh["total"] = json!(k);
+    ok(json!({"count": out["hits"]["total"]["value"], "_shards": sh}))
+}
+
+fn open_pit(n: &Node, req: &Request, idx: &str) -> EsResult<Response> {
+    let ka = req.param("keep_alive").ok_or_else(|| EsError::new(400, "action_request_validation_exception", "Validation Failed: 1: [keep_alive] is not specified;"))?;
+    let ms = util::parse_duration(ka).unwrap_or(Duration::from_secs(60)).as_millis() as u64;
+    let shards = pin(n, n.rshards(idx, req)?, ms)?;
+    let k = shards.len();
+    let id = format!("cdbP{}", hex(encode_rs(&shards).to_string().as_bytes()));
+    ok(json!({"id": id, "_shards": {"total": k, "successful": k, "skipped": 0, "failed": 0}}))
+}
+
+fn close_ctxs(n: &Node, shards: &[RShard]) -> usize {
+    let mut freed = 0;
+    for rs in shards {
+        if let Some((node, id)) = &rs.ctx {
+            if let Some(addr) = n.node_addr(node) {
+                if n.post(&addr, "/_internal/ctx/close", &json!({"id": id})).ok().and_then(|v| v["freed"].as_bool()) == Some(true) {
+                    freed += 1;
+                }
+            }
+        }
+    }
+    freed
+}
+
+fn close_pit(n: &Node, req: &Request) -> EsResult<Response> {
+    let b = body(req);
+    let id = b["id"].as_str().ok_or_else(|| EsError::new(400, "action_request_validation_exception", "Validation Failed: 1: no pit ids specified;"))?;
+    let shards = decode_ctx_id(id)?;
+    let freed = close_ctxs(n, &shards);
+    let ok_ = freed > 0;
+    Ok(Response::json(if ok_ { 200 } else { 404 }, serde_json::to_vec(&json!({"succeeded": ok_, "num_freed": if ok_ { 1 } else { 0 }})).unwrap_or_default()))
+}
+
+fn decode_scroll(id: &str) -> EsResult<J> {
+    let raw = id.strip_prefix("cdbS").ok_or_else(|| EsError::new(404, "search_context_missing_exception", format!("No search context found for id [{id}]")))?;
+    serde_json::from_slice(&unhex(raw)).map_err(|_| EsError::new(400, "illegal_argument_exception", "invalid scroll id"))
+}
+
+fn scroll(n: &Node, req: &Request, path_id: Option<&str>) -> EsResult<Response> {
+    let t0 = Instant::now();
+    let b = body(req);
+    let raw = b.get("scroll_id").and_then(|x| x.as_str()).map(String::from).or(path_id.map(String::from)).or(req.param("scroll_id").map(String::from)).ok_or_else(|| EsError::new(400, "action_request_validation_exception", "Validation Failed: 1: scrollId is missing;"))?;
+    let st = decode_scroll(&raw)?;
+    let shards = decode_rs(&st["ctx"]);
+    let mut body = st["body"].clone();
+    let params: Vec<(String, String)> = serde_json::from_value(st["params"].clone()).unwrap_or_default();
+    let offset = st["offset"].as_u64().unwrap_or(0);
+    if let Some(o) = body.as_object_mut() {
+        o.remove("aggs");
+        o.remove("aggregations");
+        o.insert("from".into(), json!(offset));
+        if !o.contains_key("track_total_hits") {
+            o.insert("track_total_hits".into(), json!(10000));
+        }
+    }
+    let sreq = SearchReq::parse(&body, &params)?;
+    let exec = Remote { node: n, shards, body: body.clone(), params: params.clone(), used: Mutex::new(HashMap::new()) };
+    let (mut out, _) = search::search_with(&exec, &sreq, &n.server.pool, true)?;
+    let mut next = st.clone();
+    next["offset"] = json!(offset + sreq.size as u64);
+    out["_scroll_id"] = J::String(format!("cdbS{}", hex(next.to_string().as_bytes())));
+    ok(crate::api::with_took_first(out, t0))
+}
+
+fn clear_scroll(n: &Node, req: &Request, path_id: Option<&str>) -> EsResult<Response> {
+    let b = body(req);
+    let ids: Vec<String> = match b.get("scroll_id") {
+        Some(J::String(s)) => vec![s.clone()],
+        Some(J::Array(a)) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
+        _ => path_id.map(|s| s.split(',').map(String::from).collect()).unwrap_or_default(),
+    };
+    let mut freed = 0;
+    for id in &ids {
+        if let Ok(st) = decode_scroll(id) {
+            if close_ctxs(n, &decode_rs(&st["ctx"])) > 0 {
+                freed += 1;
+            }
+        }
+    }
+    let code = if freed == 0 && !ids.is_empty() { 404 } else { 200 };
+    Ok(Response::json(code, serde_json::to_vec(&json!({"succeeded": true, "num_freed": freed})).unwrap_or_default()))
+}

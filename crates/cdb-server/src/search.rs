@@ -36,7 +36,7 @@ pub struct SortSpec {
     pub missing_value: Option<J>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub enum SK {
     F(f64),
     I(i64),
@@ -44,7 +44,7 @@ pub enum SK {
     Score(f32),
 }
 
-#[derive(Clone)]
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
 pub struct Cand {
     pub keys: Vec<SK>,
     pub shard_idx: usize,
@@ -431,7 +431,7 @@ fn make_keys(srcs: &[KeySrc], row: u32, score: f32, doc: i64, shard_doc: i64) ->
 }
 
 /// Значения search_after → ключи (по типам спецификации).
-fn after_keys(specs: &[SortSpec], vals: &[J]) -> EsResult<Vec<SK>> {
+pub fn after_keys(specs: &[SortSpec], vals: &[J]) -> EsResult<Vec<SK>> {
     if vals.len() != specs.len() {
         return Err(EsError::illegal(format!(
             "search_after has {} value(s) but sort has {}.",
@@ -467,6 +467,7 @@ fn normalize_after(a: &SK, k: &SK) -> SK {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize, )]
 pub struct ShardResult {
     pub total: u64,
     pub cands: Vec<Cand>,
@@ -675,7 +676,49 @@ pub fn score_json(s: f32) -> J {
 }
 
 /// Полный поиск по целям. Возвращает тело ответа (без took).
+/// Исполнитель запросов к шардам: локальные снимки или удалённые копии (кластер).
+pub trait ShardExec: Sync {
+    fn shards(&self) -> usize;
+    fn query(&self, i: usize, req: &SearchReq, specs: &[SortSpec], k: usize, after: Option<&Vec<SK>>) -> EsResult<ShardResult>;
+    /// Выборка документов страницы (кандидаты в итоговом порядке).
+    fn fetch(&self, page: &[Cand], req: &SearchReq, specs: &[SortSpec]) -> EsResult<Vec<J>>;
+    /// (индекс, номер шарда, узел) — для описания сбоев
+    fn describe(&self, i: usize) -> (String, u32, String);
+}
+
+pub struct Local<'a>(pub &'a [Target]);
+
+impl ShardExec for Local<'_> {
+    fn shards(&self) -> usize {
+        self.0.len()
+    }
+    fn query(&self, i: usize, req: &SearchReq, specs: &[SortSpec], k: usize, after: Option<&Vec<SK>>) -> EsResult<ShardResult> {
+        run_shard(&self.0[i], i, req, specs, k, after)
+    }
+    fn fetch(&self, page: &[Cand], req: &SearchReq, specs: &[SortSpec]) -> EsResult<Vec<J>> {
+        fetch(self.0, page, req, specs)
+    }
+    fn describe(&self, i: usize) -> (String, u32, String) {
+        (self.0[i].index.name.clone(), self.0[i].shard, "local".into())
+    }
+}
+
+/// Порядок сортировки запроса (по умолчанию — _score desc).
+pub fn effective_specs(req: &SearchReq) -> Vec<SortSpec> {
+    let mut specs = req.sort.clone();
+    if specs.is_empty() {
+        specs.push(SortSpec { field: SortField::Score, desc: true, missing_first: false, missing_value: None });
+    }
+    specs
+}
+
 pub fn search(targets: &[Target], req: &SearchReq, pool: &rayon::ThreadPool) -> EsResult<(J, Vec<Cand>)> {
+    search_with(&Local(targets), req, pool, true)
+}
+
+/// Поиск через исполнитель. `allow_partial` — как allow_partial_search_results в ES: при сбое части шардов
+/// ответ с `_shards.failed` и `failures`, иначе ошибка.
+pub fn search_with(exec: &dyn ShardExec, req: &SearchReq, pool: &rayon::ThreadPool, allow_partial: bool) -> EsResult<(J, Vec<Cand>)> {
     let mut specs = req.sort.clone();
     if specs.is_empty() {
         specs.push(SortSpec {
@@ -687,19 +730,29 @@ pub fn search(targets: &[Target], req: &SearchReq, pool: &rayon::ThreadPool) -> 
     }
     let k = req.from + req.size;
     let after = req.search_after.as_ref().map(|a| after_keys(&specs, a)).transpose()?;
-    let results: Vec<EsResult<ShardResult>> = pool.install(|| {
-        targets
-            .par_iter()
-            .enumerate()
-            .map(|(i, t)| run_shard(t, i, req, &specs, k, after.as_ref()))
-            .collect()
-    });
+    let n = exec.shards();
+    let results: Vec<EsResult<ShardResult>> =
+        pool.install(|| (0..n).into_par_iter().map(|i| exec.query(i, req, &specs, k, after.as_ref())).collect());
     let mut total = 0u64;
     let mut all: Vec<Cand> = Vec::new();
     let mut shard_aggs = Vec::new();
     let mut max_score = f32::NEG_INFINITY;
-    for r in results {
-        let r = r?;
+    let mut failures: Vec<J> = Vec::new();
+    let mut first_err: Option<EsError> = None;
+    for (i, r) in results.into_iter().enumerate() {
+        let r = match r {
+            Ok(r) => r,
+            Err(e) => {
+                let (index, shard, node) = exec.describe(i);
+                failures.push(json!({"shard": shard, "index": index, "node": node, "reason": {"type": e.typ, "reason": e.reason}}));
+                // ошибки запроса (неверный запрос) одинаковы на всех шардах — отдаются сразу
+                if e.status == 400 {
+                    return Err(e);
+                }
+                first_err.get_or_insert(e);
+                continue;
+            }
+        };
         total += r.total;
         max_score = max_score.max(r.max_score);
         all.extend(r.cands);
@@ -709,7 +762,18 @@ pub fn search(targets: &[Target], req: &SearchReq, pool: &rayon::ThreadPool) -> 
     }
     all.sort_by(|a, b| cand_cmp(&specs, a, b));
     let page: Vec<Cand> = all.into_iter().skip(req.from).take(req.size).collect();
-    let hits = fetch(targets, &page, req, &specs)?;
+    if let Some(e) = first_err {
+        if !allow_partial || failures.len() == n {
+            let mut err = EsError::new(503, "search_phase_execution_exception", "all shards failed");
+            if failures.len() < n {
+                err.reason = "Search rejected due to missing shards".into();
+            }
+            err.extra = vec![("phase".into(), J::String("query".into())), ("grouped".into(), J::Bool(true)), ("failed_shards".into(), J::Array(failures))];
+            err.inner = Some(Box::new(e));
+            return Err(err);
+        }
+    }
+    let hits = exec.fetch(&page, req, &specs)?;
     let mut hits_obj = Map::new();
     if let Some(cap) = req.track_total {
         let (v, rel) = if total > cap { (cap, "gte") } else { (total, "eq") };
@@ -730,7 +794,11 @@ pub fn search(targets: &[Target], req: &SearchReq, pool: &rayon::ThreadPool) -> 
     out.insert("timed_out".into(), J::Bool(false));
     out.insert(
         "_shards".into(),
-        json!({"total": targets.len(), "successful": targets.len(), "skipped": 0, "failed": 0}),
+        if failures.is_empty() {
+            json!({"total": n, "successful": n, "skipped": 0, "failed": 0})
+        } else {
+            json!({"total": n, "successful": n - failures.len(), "skipped": 0, "failed": failures.len(), "failures": failures})
+        },
     );
     out.insert("hits".into(), J::Object(hits_obj));
     if let Some(a) = &req.aggs {
