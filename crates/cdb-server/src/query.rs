@@ -1245,12 +1245,11 @@ impl<'a> ShardCtx<'a> {
             } else {
                 None
             };
-            for (i, &d) in p.docs.iter().enumerate() {
-                if st.live(d) {
-                    docs.insert(d);
-                    if let (Some(s), Some(sim)) = (scores.as_mut(), sim.as_ref()) {
-                        s[d as usize] = sim.score(p.freqs[i] as f32, tf.norms[d as usize]);
-                    }
+            // постинги отсортированы: карта строится одним проходом
+            docs = RoaringBitmap::from_sorted_iter(p.docs.iter().copied().filter(|d| st.live(*d))).unwrap_or_default();
+            if let (Some(s), Some(sim)) = (scores.as_mut(), sim.as_ref()) {
+                for (i, &d) in p.docs.iter().enumerate() {
+                    s[d as usize] = sim.score(p.freqs[i] as f32, tf.norms[d as usize]);
                 }
             }
         }
@@ -1699,23 +1698,36 @@ fn parse_msm(v: &J, n: i64) -> EsResult<i64> {
 /// Объединить части (OR с minimum_should_match или AND), оценки складываются.
 fn combine(parts: Vec<Res>, and: bool, msm: Option<&J>, rows: u32, need: bool, st: &SegState) -> EsResult<Res> {
     let n = parts.len() as i64;
-    let min = if and {
-        n
+    let min = if and { n } else { msm.map(|v| parse_msm(v, n)).transpose()?.unwrap_or(1).max(1) };
+    let _ = st;
+    if n == 1 && min <= 1 {
+        // одна часть: результат без пересчёта
+        return Ok(parts.into_iter().next().unwrap_or(Res { docs: RoaringBitmap::new(), scores: None }));
+    }
+    // документы: операции над битовыми картами (части уже без удалённых строк)
+    let docs = if min <= 1 {
+        let mut u = RoaringBitmap::new();
+        for p in &parts {
+            u |= &p.docs;
+        }
+        u
+    } else if min >= n {
+        let mut it = parts.iter();
+        let mut x = it.next().map(|p| p.docs.clone()).unwrap_or_default();
+        for p in it {
+            x &= &p.docs;
+        }
+        x
     } else {
-        msm.map(|v| parse_msm(v, n)).transpose()?.unwrap_or(1).max(1)
+        let mut counts = vec![0u16; rows as usize];
+        for p in &parts {
+            for d in &p.docs {
+                counts[d as usize] += 1;
+            }
+        }
+        RoaringBitmap::from_sorted_iter(counts.iter().enumerate().filter(|(_, c)| **c as i64 >= min).map(|(d, _)| d as u32)).unwrap_or_default()
     };
-    let mut counts: HashMap<u32, i64> = HashMap::new();
-    for p in &parts {
-        for d in &p.docs {
-            *counts.entry(d).or_default() += 1;
-        }
-    }
-    let mut docs = RoaringBitmap::new();
-    for (d, c) in &counts {
-        if *c >= min && st.live(*d) {
-            docs.insert(*d);
-        }
-    }
+    // счёт: сумма частей в их порядке (f64), как раньше
     let scores = need.then(|| {
         let mut s = vec![0f64; rows as usize];
         for p in &parts {
