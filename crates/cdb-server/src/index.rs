@@ -1121,6 +1121,179 @@ impl Index {
         order
     }
 
+    /// Слить живые строки сегментов в один: порядок — конкатенация сегментов, затем стабильная сортировка по
+    /// index.sort (как при сборке из документов). Колонки переносятся из doc values по одной, `_source` — блоками.
+    fn merge_streaming(&self, shard: u32, seg_id: u64, segs: &[SegState]) -> EsResult<Option<Seg>> {
+        let mut rows: Vec<(u32, u32)> = Vec::new();
+        for (si, st) in segs.iter().enumerate() {
+            for r in 0..st.seg.rows {
+                if st.live(r) {
+                    rows.push((si as u32, r));
+                }
+            }
+        }
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let mapping = self.mapping().clone();
+        let sort = self.settings.read().map(|s| s.sort.clone()).unwrap_or_default();
+        if !sort.is_empty() {
+            let keys: Vec<(FieldDef, bool)> = sort.iter().filter_map(|(f, desc)| mapping.get(f).map(|d| (d.clone(), *desc))).collect();
+            let mut dvs: Vec<Vec<Arc<Dv>>> = Vec::new();
+            for (d, _) in &keys {
+                dvs.push(segs.iter().map(|st| st.seg.dv(d.col)).collect::<EsResult<_>>()?);
+            }
+            rows.sort_by(|a, b| {
+                for (k, (d, desc)) in keys.iter().enumerate() {
+                    let (da, db) = (&dvs[k][a.0 as usize], &dvs[k][b.0 as usize]);
+                    let (ra, rb) = (a.1 as usize, b.1 as usize);
+                    let (ha, hb) = (da.has(ra), db.has(rb));
+                    let o = match (ha, hb) {
+                        (false, false) => std::cmp::Ordering::Equal,
+                        (false, true) => std::cmp::Ordering::Greater,
+                        (true, false) => std::cmp::Ordering::Less,
+                        (true, true) => {
+                            let o = match &d.ty {
+                                FType::Keyword { .. } => da.str(ra).unwrap_or("").as_bytes().cmp(db.str(rb).unwrap_or("").as_bytes()),
+                                t if t.is_float() => da.f64(ra).unwrap_or(0.0).total_cmp(&db.f64(rb).unwrap_or(0.0)),
+                                _ => da.i64(ra).unwrap_or(0).cmp(&db.i64(rb).unwrap_or(0)),
+                            };
+                            if *desc {
+                                o.reverse()
+                            } else {
+                                o
+                            }
+                        }
+                    };
+                    if o != std::cmp::Ordering::Equal {
+                        return o;
+                    }
+                }
+                std::cmp::Ordering::Equal
+            });
+        }
+        let n = rows.len();
+        let base = format!("{}/{shard}/seg-{seg_id:08}", self.uuid);
+        let mut w = SegmentWriter::create(&*self.storage, &format!("{base}.seg"), WriteOpts { block_rows: 8192, compression: Compression::Lz4 })?;
+        let mut ids = StrVec::with_capacity(n, n * 16);
+        for &(si, r) in &rows {
+            ids.push(segs[si as usize].seg.ids[r as usize].as_bytes());
+        }
+        w.write_keyword(0, &ids, None, KeywordOpts { inverted: Some(false), bloom: false })?;
+        drop(ids);
+        let mut shapes = HashMap::new();
+        for d in mapping.fields.values().filter(|f| !f.ty.is_text()) {
+            let ncols = match d.ty {
+                FType::GeoPoint => 2,
+                FType::GeoShape => 4,
+                _ => 1,
+            };
+            for k in 0..ncols {
+                let col = d.col + k;
+                let dvs: Vec<Arc<Dv>> = segs.iter().map(|st| st.seg.dv(col)).collect::<EsResult<_>>()?;
+                let valid = Bitmap::from_fn(n, |i| dvs[rows[i].0 as usize].has(rows[i].1 as usize));
+                if valid.count_ones() == 0 {
+                    continue;
+                }
+                let vref = (!valid.all()).then_some(&valid);
+                match &d.ty {
+                    FType::Keyword { .. } => {
+                        let mut sv = StrVec::with_capacity(n, 0);
+                        for &(si, r) in &rows {
+                            sv.push(dvs[si as usize].str(r as usize).unwrap_or("").as_bytes());
+                        }
+                        w.write_keyword(col, &sv, vref, KeywordOpts::default())?;
+                    }
+                    t if t.is_float() || matches!(t, FType::GeoPoint | FType::GeoShape) => {
+                        let x: Vec<f64> = rows.iter().map(|&(si, r)| dvs[si as usize].f64(r as usize).unwrap_or(0.0)).collect();
+                        w.write_f64(col, &x, vref)?;
+                    }
+                    _ => {
+                        let x: Vec<i64> = rows.iter().map(|&(si, r)| dvs[si as usize].i64(r as usize).unwrap_or(0)).collect();
+                        w.write_i64(col, &x, vref)?;
+                    }
+                }
+            }
+            if matches!(d.ty, FType::GeoShape) {
+                let rings: Vec<Option<Arc<Vec<Rings>>>> = rows
+                    .iter()
+                    .map(|&(si, r)| segs[si as usize].seg.shapes.get(&d.path).and_then(|v| v.get(r as usize).cloned().flatten()))
+                    .collect();
+                if rings.iter().any(|x| x.is_some()) {
+                    shapes.insert(d.path.clone(), Arc::new(rings));
+                }
+            }
+        }
+        w.finish()?;
+        // _source: блоки по 32 документа / 32 КБ, как при сборке
+        let src_path = format!("{base}.src");
+        let mut sw = self.storage.create(&src_path)?;
+        let mut src_blocks = Vec::new();
+        let mut pos = 0u64;
+        let mut i = 0usize;
+        while i < n {
+            let first = i;
+            let mut raw_docs: Vec<Arc<[u8]>> = Vec::new();
+            let mut bytes = 0;
+            while i < n && raw_docs.len() < 32 && (bytes < 32 * 1024 || raw_docs.is_empty()) {
+                let (si, r) = rows[i];
+                let s = segs[si as usize].seg.source(r)?;
+                bytes += s.len();
+                raw_docs.push(s);
+                i += 1;
+            }
+            let mut raw = Vec::with_capacity(bytes + raw_docs.len() * 4 + 8);
+            raw.extend_from_slice(&(raw_docs.len() as u32).to_le_bytes());
+            let mut off = 0u32;
+            raw.extend_from_slice(&off.to_le_bytes());
+            for d in &raw_docs {
+                off += d.len() as u32;
+                raw.extend_from_slice(&off.to_le_bytes());
+            }
+            for d in &raw_docs {
+                raw.extend_from_slice(d);
+            }
+            let mut stored = Vec::new();
+            compress::wrap(Compression::Lz4, &raw, &mut stored);
+            sw.write_all(&stored)?;
+            src_blocks.push((pos, stored.len() as u32, first as u32));
+            pos += stored.len() as u64;
+        }
+        sw.finish()?;
+        let mut ignored = HashMap::new();
+        for (row, &(si, r)) in rows.iter().enumerate() {
+            if let Some(v) = segs[si as usize].seg.ignored.get(&r) {
+                ignored.insert(row as u32, v.clone());
+            }
+        }
+        let ids_vec: Vec<Box<str>> = rows.iter().map(|&(si, r)| segs[si as usize].seg.ids[r as usize].clone()).collect();
+        let vers: Vec<(u64, u64)> = rows.iter().map(|&(si, r)| segs[si as usize].seg.vers.get(r as usize).copied().unwrap_or((1, 0))).collect();
+        let meta = SegMeta { rows: n as u32, ids: ids_vec.clone(), vers: vers.clone(), src_blocks: src_blocks.clone(), ignored: ignored.clone(), shapes: shapes.clone() };
+        let mb = bincode::serialize(&meta).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
+        let mut mw = self.storage.create(&format!("{base}.meta"))?;
+        mw.write_all(&mb)?;
+        mw.finish()?;
+        let reader = SegmentReader::open(self.storage.clone(), &format!("{base}.seg"), self.cache.clone())?;
+        let id_map = ids_vec.iter().enumerate().map(|(r, s)| (s.clone(), r as u32)).collect();
+        Ok(Some(Seg {
+            id: seg_id,
+            base: base.clone(),
+            vers,
+            rows: n as u32,
+            reader,
+            ids: ids_vec,
+            id_map,
+            src_blocks,
+            src_path,
+            ignored,
+            shapes,
+            dv: Mutex::new(HashMap::new()),
+            text: Mutex::new(HashMap::new()),
+            storage: self.storage.clone(),
+            cache: self.cache.clone(),
+        }))
+    }
+
     /// Построить сегмент из документов. Возвращает сегмент и порядок строк (номер документа во входе).
     fn build_segment(&self, shard: u32, seg_id: u64, docs: Vec<&PendingDoc>) -> EsResult<(Seg, Vec<usize>)> {
         let order = self.sort_order(&docs);
@@ -1317,44 +1490,21 @@ impl Index {
             if !need || cur.segs.is_empty() {
                 continue;
             }
-            // все живые документы по порядку сегментов
-            let mut docs = Vec::new();
-            for st in &cur.segs {
-                for r in 0..st.seg.rows {
-                    if st.live(r) {
-                        let src = st.seg.source(r)?;
-                        let parsed: J =
-                            serde_json::from_slice(&src).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
-                        let doc = self.parse_doc(&parsed)?;
-                        let id = st.seg.ids[r as usize].to_string();
-                        let e = w.ids.get(id.as_str()).copied();
-                        docs.push(PendingDoc {
-                            id,
-                            source: src,
-                            doc,
-                            seq_no: e.map_or(0, |e| e.seq_no),
-                            version: e.map_or(1, |e| e.version),
-                        });
-                    }
-                }
-            }
+            // потоковое слияние по колонкам: память — одна колонка, а не весь шард (ADR-0029)
             let seg_id = self.next_seg.fetch_add(1, Ordering::SeqCst);
-            let (seg, order) = self.build_segment(shard.id, seg_id, docs.iter().collect())?;
-            for (row, i) in order.iter().enumerate() {
-                let p = &docs[*i];
-                if let Some(e) = w.ids.get_mut(p.id.as_str()) {
-                    if matches!(e.loc, Some(Loc::Seg(..))) {
-                        e.loc = Some(Loc::Seg(seg_id, row as u32));
+            let merged = self.merge_streaming(shard.id, seg_id, &cur.segs)?;
+            let segs = match merged {
+                None => vec![],
+                Some(seg) => {
+                    for (row, id) in seg.ids.iter().enumerate() {
+                        if let Some(e) = w.ids.get_mut(id) {
+                            if matches!(e.loc, Some(Loc::Seg(..))) {
+                                e.loc = Some(Loc::Seg(seg_id, row as u32));
+                            }
+                        }
                     }
+                    vec![SegState { seg: Arc::new(seg), deletes: None }]
                 }
-            }
-            let segs = if docs.is_empty() {
-                vec![]
-            } else {
-                vec![SegState {
-                    seg: Arc::new(seg),
-                    deletes: None,
-                }]
             };
             self.write_local_manifest(shard.id, &segs, w.published_seq)?;
             *shard
