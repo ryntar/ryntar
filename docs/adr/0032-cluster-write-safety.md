@@ -30,6 +30,16 @@ the cluster recovered. The causes found:
 12. Objects of replaced segments and of deleted indices were never removed from the object store (7.1 GB for a
     1.5 GB data set); together with build-context bloat this filled the host disk and the Docker VM died.
 
+13. With no local translog, an operation acknowledged while no started replica held it (replica failed and removed,
+    or not started yet) lived only in the primary's memory until the next publish; killing that primary lost it
+    (kill_data: 200). Losing both copies of a shard at once (kill_two_nodes) lost up to a refresh interval of
+    acknowledged writes on every such shard (3588).
+14. Data pods were OOM-killed under write load at a 2 GiB limit: per-shard indexing buffers (48 MiB each) and the
+    structure cache (45% of the server limit) were not bounded together, and every publish re-read all segment files
+    of the shard into memory to compute checksums.
+15. With `podManagementPolicy: Parallel`, a rolling update replaced not-ready data pods without waiting; while copies
+    were recovering (or the cluster red) all data pods were deleted at once.
+
 ## Decision
 
 1. Node incarnation (process uuid): joining with a new incarnation removes all of the node's copies.
@@ -56,7 +66,21 @@ the cluster recovered. The causes found:
 12. Object-store GC (at most once a minute per shard, from the primary after a publish): delete segment objects not
     referenced by the retained manifests or the primary's snapshot; delete all objects of a deleted index.
 
+13. Write-ahead journal in the object store (`COREDB_WAL=store`, default): before acknowledging, the primary writes
+    the shard bulk's operations as one object `idx/<uuid>/<shard>/wal/<term>-<lo>-<hi>-<id>.bin`. An empty primary
+    recovering from storage installs the latest manifest and replays the journals with operations newer than it, in
+    (term, seq) order. GC deletes journals covered by the oldest retained manifest. With `COREDB_WAL=off`, a primary
+    without a started replica holding the operations publishes synchronously before acknowledging (survives losing
+    the primary, not losing every copy at once).
+14. Node-wide indexing-buffer budget (10% of the server limit; a shard over the budget flushes at ≥ 4 MiB); structure
+    cache 30% of the limit in cluster mode (45% single-node); segment upload as a stream with the checksum computed
+    on the way and cached per segment.
+15. Data pods use `podManagementPolicy: OrderedReady` (one pod at a time, next only after Ready = copies recovered).
+
 ## Consequences
 
-An acknowledged write means: the operation is on the primary copy and on every replica in routing, or the
-replica was removed by a Raft commit before the reply. The cost is a request to the master when a replica fails (rare).
+An acknowledged write means: the operation is on the primary copy and on every replica in routing (or the replica
+was removed by a Raft commit before the reply) and, with the default journal, in the object store — so it survives the
+loss of every copy of the shard, like Elasticsearch's translog survives a node restart. Costs: one object PUT per
+shard bulk (latency of the store is added to bulk latency: ~ms locally, tens of ms on GCS), a request to the master
+when a replica fails (rare), slower start of a data StatefulSet (pods start one after another).

@@ -22,6 +22,20 @@ wait_green() {
   for i in $(seq 600); do [[ $(health) == green ]] && { echo $(( $(date +%s) - t0 )); return; }; sleep 1; done
   echo timeout
 }
+# rollout finished: every StatefulSet/Deployment of the release at its update revision and all pods Ready
+wait_stable() {
+  for i in $(seq 300); do
+    local ok=1
+    for sts in coredb-data coredb-master; do
+      local st=$(kubectl -n $NS get sts $sts -o jsonpath='{.status.currentRevision} {.status.updateRevision} {.status.readyReplicas} {.spec.replicas}' 2>/dev/null)
+      local a=(${=st}); [[ ${#a} -eq 4 && ${a[1]} == ${a[2]} && ${a[3]} == ${a[4]} ]] || ok=0
+    done
+    [[ $(kubectl -n $NS get pods -l app=coredb --no-headers 2>/dev/null | grep -cv " 1/1 *Running") -eq 0 ]] || ok=0
+    (( ok )) && return 0
+    sleep 2
+  done
+  return 1
+}
 leader() { curl -s "$URL/_cat/nodes" | awk '$3=="*"{print $4}'; }
 compare() {
   local c=$(cd $STAND && ES_URL=$URL ./bin/difftest compare 2>&1 | grep -o "matched [0-9]* of [0-9]*" | awk '{print $2}')
@@ -58,6 +72,7 @@ scenario() {
   local fault="$1"; shift
   local recover="${1:-}"
   echo "== $name"
+  wait_stable
   [[ $(wait_green) == timeout ]] && { echo "| $name | — | — | — | cluster not green before start | — | — | — | FAIL |" >> $SUM; return; }
   curl -s -XDELETE "$URL/prodtest_writes" >/dev/null
   logs_start $name

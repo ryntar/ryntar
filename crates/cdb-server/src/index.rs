@@ -2068,6 +2068,27 @@ impl Index {
             .unwrap_or(0)
     }
 
+    /// Forget everything about a shard (the node no longer holds this copy): segments, buffer, ids, sequence numbers.
+    /// Unlike installing an empty manifest, the sequence counters restart from zero, so a copy assigned to this node
+    /// again starts from what it installs (installing with `upto = u64::MAX` used to leave `next_seq` at u64::MAX).
+    pub fn reset_shard(&self, shard: u32) -> EsResult<()> {
+        let sh = &self.shards[shard as usize];
+        let mut w = sh.write.lock().map_err(|_| EsError::new(500, "exception", "shard lock"))?;
+        w.pending = Vec::new();
+        w.pending_bytes = 0;
+        w.sync_pending();
+        w.flushed.clear();
+        w.pending_deletes.clear();
+        w.ids = HashMap::new();
+        w.next_seq = 0;
+        w.published_seq = 0;
+        w.dirty = false;
+        let ver = sh.snapshot().version + 1;
+        self.write_local_manifest(shard, &[], 0)?;
+        *sh.snap.write().map_err(|_| EsError::new(500, "exception", "snapshot lock"))? = Arc::new(ShardSnapshot { segs: vec![], version: ver });
+        Ok(())
+    }
+
     pub fn install_segments(
         &self,
         shard: u32,

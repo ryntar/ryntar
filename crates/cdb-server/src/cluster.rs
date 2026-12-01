@@ -1156,7 +1156,7 @@ impl Node {
             for k in gone {
                 copies.remove(&k);
                 if let Some(i) = self.server.cat().indices.values().find(|i| i.uuid == k.0).cloned() {
-                    let _ = i.install_segments(k.1, vec![], u64::MAX);
+                    let _ = i.reset_shard(k.1);
                 }
             }
             for (k, (primary, term, name, aid)) in want {

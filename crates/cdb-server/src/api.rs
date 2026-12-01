@@ -2194,6 +2194,20 @@ mod server_tests {
     }
 
     #[test]
+    fn reset_shard_restarts_sequence_numbers() {
+        let (s, _dir) = server();
+        call(&s, "PUT", "/rs", r#"{"settings":{"number_of_shards":1}}"#);
+        call(&s, "POST", "/_bulk?refresh=true", &bulk_body("rs", 5));
+        let idx = s.cat().indices["rs"].clone();
+        idx.reset_shard(0).unwrap();
+        assert_eq!(idx.doc_count(), 0);
+        let (st, r) = call(&s, "PUT", "/rs/_doc/x", r#"{"v":1}"#);
+        assert!(st == 201 || st == 200, "{r}");
+        // a removed copy restarts numbering from zero (it used to continue at u64::MAX and wrap)
+        assert_eq!(r["_seq_no"], json!(0), "{r}");
+    }
+
+    #[test]
     fn request_cache_never_serves_stale_results() {
         let (s, dir) = server();
         call(&s, "POST", "/_bulk?refresh=true", &bulk_body("rc", 30));
