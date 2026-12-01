@@ -580,6 +580,54 @@ pub fn run_shard(
         if k > 0 {
             let srcs = key_sources(specs, &ctx, st)?;
             let mut taken = 0usize;
+            if after.is_none() && !presorted {
+                // отбор top-k по строкам: сравнение напрямую по колонкам (ключ за ключом, без вектора ключей
+                // на каждую строку); ключи создаются только для отобранных k строк сегмента
+                let sd = |row: u32| ((shard_idx as i64) << 32) | (doc_base + row as i64);
+                let cmp_rows = |a: &(u32, f32), b: &(u32, f32)| -> Ordering {
+                    for i in 0..specs.len() {
+                        let ka = make_key(&srcs[i], a.0, a.1, doc_base + a.0 as i64, sd(a.0));
+                        let kb = make_key(&srcs[i], b.0, b.1, doc_base + b.0 as i64, sd(b.0));
+                        let o = cmp_keys(&specs[i..i + 1], std::slice::from_ref(&ka), std::slice::from_ref(&kb));
+                        if o != Ordering::Equal {
+                            return o;
+                        }
+                    }
+                    a.0.cmp(&b.0)
+                };
+                let mut sel: Vec<(u32, f32)> = Vec::new();
+                let mut thr: Option<(u32, f32)> = None;
+                for row in &docs {
+                    let score = res.scores.as_ref().map_or(f32::NAN, |s| s[row as usize]);
+                    if score > max_score {
+                        max_score = score;
+                    }
+                    if let Some(t) = &thr {
+                        if cmp_rows(&(row, score), t) != Ordering::Less {
+                            continue;
+                        }
+                    }
+                    sel.push((row, score));
+                    if sel.len() > 4 * k + 1024 {
+                        sel.select_nth_unstable_by(k - 1, cmp_rows);
+                        sel.truncate(k);
+                        thr = Some(sel[k - 1]);
+                    }
+                }
+                if sel.len() > k {
+                    sel.select_nth_unstable_by(k - 1, cmp_rows);
+                    sel.truncate(k);
+                }
+                for (row, score) in sel {
+                    let doc = doc_base + row as i64;
+                    cands.push(Cand { keys: make_keys(&srcs, row, score, doc, sd(row)), shard_idx, seg: si, row, score, doc });
+                }
+                if cands.len() > 4 * k + 1024 {
+                    trim(&mut cands, specs, k);
+                }
+                doc_base += st.seg.rows as i64;
+                continue;
+            }
             for row in &docs {
                 if presorted && taken >= k {
                     break;
