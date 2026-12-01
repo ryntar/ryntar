@@ -1,10 +1,14 @@
 # coredb-server image on Alpine (static musl binary).
 #   docker buildx build --platform linux/amd64,linux/arm64 -f deploy/docker/Dockerfile.alpine -t ryntar/ryntar:latest .
-# Each platform is compiled natively (on a matching runner, or under QEMU emulation).
+# The binary is cross-compiled on the build machine with cargo-zigbuild (no QEMU emulation),
+# so a multi-arch build costs about the same as a native one.
 ARG ALPINE_VERSION=3.24
 
-FROM rust:1-alpine${ALPINE_VERSION} AS build
-RUN apk add --no-cache musl-dev gcc g++ make
+FROM --platform=$BUILDPLATFORM rust:1-alpine${ALPINE_VERSION} AS build
+RUN apk add --no-cache musl-dev zig && \
+    rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    cargo install cargo-zigbuild --locked
 ENV CARGO_PROFILE_RELEASE_DEBUG=false \
     CARGO_PROFILE_RELEASE_STRIP=symbols \
     CARGO_BUILD_JOBS=4
@@ -12,9 +16,10 @@ WORKDIR /src
 COPY . .
 ARG TARGETARCH
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target,id=coredb-target-alpine-${TARGETARCH} \
-    cargo build --release --locked -p cdb-server && \
-    cp target/release/coredb-server /coredb-server
+    --mount=type=cache,target=/src/target,id=coredb-target-alpine \
+    T=$([ "$TARGETARCH" = "amd64" ] && echo x86_64-unknown-linux-musl || echo aarch64-unknown-linux-musl) && \
+    cargo zigbuild --release --locked -p cdb-server --target $T && \
+    cp target/$T/release/coredb-server /coredb-server
 
 FROM alpine:${ALPINE_VERSION}
 RUN apk add --no-cache ca-certificates tini && \
