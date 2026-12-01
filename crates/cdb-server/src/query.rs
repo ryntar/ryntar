@@ -767,7 +767,7 @@ impl<'a> ShardCtx<'a> {
                 if f.ty.is_text() {
                     let tf = st.seg.text_field(f, &self.index.analyzers)?;
                     for (ti, _) in tf.prefix(value) {
-                        for d in &tf.postings[ti].docs {
+                        for d in &tf.posting(ti).docs {
                             if st.live(*d) {
                                 docs.insert(*d);
                             }
@@ -1691,7 +1691,7 @@ impl<'a> ShardCtx<'a> {
             None => {
                 let mut docs = RoaringBitmap::new();
                 for (ti, _) in tf.prefix(&last) {
-                    for d in &tf.postings[ti].docs {
+                    for d in &tf.posting(ti).docs {
                         if st.live(*d) {
                             docs.insert(*d);
                         }

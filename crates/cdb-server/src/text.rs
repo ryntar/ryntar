@@ -21,7 +21,7 @@ impl TextVals {
     }
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize, Default)]
 pub struct Postings {
     pub docs: Vec<u32>,
     pub freqs: Vec<u32>,
@@ -41,10 +41,20 @@ impl Postings {
     }
 }
 
+/// Источник ленивой загрузки постингов: файл индекса и (смещение, длина) постингов каждого терма.
+struct Lazy {
+    storage: std::sync::Arc<dyn cdb_format::storage::Storage>,
+    path: String,
+    base: u64,
+    offs: Vec<(u64, u32)>,
+}
+
 pub struct TextField {
     /// отсортированные термы
     pub terms: Vec<String>,
-    pub postings: Vec<Postings>,
+    /// постинги по термам: в памяти сразу (после сборки) или лениво с диска при первом обращении к терму
+    postings: Vec<std::sync::OnceLock<Postings>>,
+    lazy: Option<Lazy>,
     lookup: HashMap<String, u32>,
     /// закодированная норма длины по строке (0 — поля нет)
     pub norms: Vec<u8>,
@@ -130,12 +140,13 @@ impl TextField {
                 let mn = chunk.iter().map(|d| norms[*d as usize]).min().unwrap_or(0);
                 p.bmax.push((mf, mn));
             }
-            postings.push(p);
+            postings.push(std::sync::OnceLock::from(p));
             lookup.insert(t.clone(), ti as u32);
         }
         Ok(TextField {
             terms,
             postings,
+            lazy: None,
             lookup,
             norms,
             doc_count,
@@ -145,32 +156,66 @@ impl TextField {
         })
     }
 
-    /// Оценка памяти индекса (вес в кэше).
+    /// Оценка памяти индекса (вес в кэше): загруженные постинги либо размер файла для ленивого индекса.
     pub fn bytes(&self) -> usize {
-        let p: usize = self.postings.iter().map(|p| (p.docs.len() + p.freqs.len() + p.pos_start.len() + p.positions.len()) * 4 + 96).sum();
         let t: usize = self.terms.iter().map(|s| s.len() * 2 + 64).sum();
+        let p: usize = match &self.lazy {
+            Some(l) => l.offs.iter().map(|o| o.1 as usize).sum(),
+            None => self.postings.iter().filter_map(|p| p.get()).map(|p| (p.docs.len() + p.freqs.len() + p.pos_start.len() + p.positions.len()) * 4 + 96).sum(),
+        };
         p + t + self.norms.len() + self.present.serialized_size()
     }
 
-    /// Сохранение на диск (bincode): термы, постинги, нормы, статистика, `present`; словарь поиска строится при чтении.
+    /// Файл индекса: [длина заголовка u64][заголовок: термы, смещения постингов, нормы, статистика, present]
+    /// [постинги термов подряд]. Читается по частям: заголовок сразу, постинги терма — при обращении.
     pub fn to_bytes(&self) -> EsResult<Vec<u8>> {
+        let e = |x: Box<bincode::ErrorKind>| crate::error::EsError::new(500, "exception", x.to_string());
         let mut present = Vec::new();
-        self.present.serialize_into(&mut present).map_err(|e| crate::error::EsError::new(500, "exception", e.to_string()))?;
-        bincode::serialize(&(&self.terms, &self.postings, &self.norms, self.doc_count, self.sum_ttf, self.approximate, present))
-            .map_err(|e| crate::error::EsError::new(500, "exception", e.to_string()))
+        self.present.serialize_into(&mut present).map_err(|x| crate::error::EsError::new(500, "exception", x.to_string()))?;
+        let mut data = Vec::new();
+        let mut offs: Vec<(u64, u32)> = Vec::with_capacity(self.terms.len());
+        for i in 0..self.terms.len() {
+            let b = bincode::serialize(self.posting(i)).map_err(e)?;
+            offs.push((data.len() as u64, b.len() as u32));
+            data.extend_from_slice(&b);
+        }
+        let head = bincode::serialize(&(&self.terms, &offs, &self.norms, self.doc_count, self.sum_ttf, self.approximate, present)).map_err(e)?;
+        let mut out = Vec::with_capacity(8 + head.len() + data.len());
+        out.extend_from_slice(&(head.len() as u64).to_le_bytes());
+        out.extend_from_slice(&head);
+        out.extend_from_slice(&data);
+        Ok(out)
     }
 
-    pub fn from_bytes(b: &[u8]) -> EsResult<TextField> {
-        type Wire = (Vec<String>, Vec<Postings>, Vec<u8>, u64, u64, bool, Vec<u8>);
-        let (terms, postings, norms, doc_count, sum_ttf, approximate, present): Wire =
-            bincode::deserialize(b).map_err(|e| crate::error::EsError::new(500, "corrupt_index_exception", e.to_string()))?;
+    /// Открыть индекс с диска: читается только заголовок.
+    pub fn open(storage: std::sync::Arc<dyn cdb_format::storage::Storage>, path: &str) -> EsResult<TextField> {
+        let bad = |m: String| crate::error::EsError::new(500, "corrupt_index_exception", m);
+        let h = storage.read_at(path, 0, 8)?;
+        let hl = u64::from_le_bytes(h[..8].try_into().map_err(|_| bad("text index header".into()))?);
+        let head = storage.read_at(path, 8, hl as usize)?;
+        type Wire = (Vec<String>, Vec<(u64, u32)>, Vec<u8>, u64, u64, bool, Vec<u8>);
+        let (terms, offs, norms, doc_count, sum_ttf, approximate, present): Wire = bincode::deserialize(&head).map_err(|x| bad(x.to_string()))?;
         let lookup = terms.iter().enumerate().map(|(i, s)| (s.clone(), i as u32)).collect();
-        let present = roaring::RoaringBitmap::deserialize_from(&present[..]).map_err(|e| crate::error::EsError::new(500, "corrupt_index_exception", e.to_string()))?;
-        Ok(TextField { terms, postings, lookup, norms, doc_count, sum_ttf, approximate, present })
+        let present = roaring::RoaringBitmap::deserialize_from(&present[..]).map_err(|x| bad(x.to_string()))?;
+        let postings = (0..terms.len()).map(|_| std::sync::OnceLock::new()).collect();
+        Ok(TextField { terms, postings, lazy: Some(Lazy { storage, path: path.to_string(), base: 8 + hl, offs }), lookup, norms, doc_count, sum_ttf, approximate, present })
+    }
+
+    /// Постинги терма по номеру (ленивая загрузка с диска).
+    pub fn posting(&self, i: usize) -> &Postings {
+        self.postings[i].get_or_init(|| match &self.lazy {
+            Some(l) => l
+                .offs
+                .get(i)
+                .and_then(|(o, n)| l.storage.read_at(&l.path, l.base + o, *n as usize).ok())
+                .and_then(|b| bincode::deserialize(&b).ok())
+                .unwrap_or_default(),
+            None => Postings::default(),
+        })
     }
 
     pub fn term(&self, t: &str) -> Option<&Postings> {
-        self.lookup.get(t).map(|i| &self.postings[*i as usize])
+        self.lookup.get(t).map(|i| self.posting(*i as usize))
     }
     /// Термы с префиксом (в порядке словаря).
     pub fn prefix<'a>(&'a self, p: &'a str) -> impl Iterator<Item = (usize, &'a str)> + 'a {

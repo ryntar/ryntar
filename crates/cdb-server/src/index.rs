@@ -349,16 +349,17 @@ impl Seg {
     }
 
     fn text_path(&self, col: u32) -> String {
-        format!("{}.tx{col}", self.base) + "b"
+        format!("{}.tx{col}c", self.base)
     }
 
     /// Текстовый индекс с диска (построенный при слиянии или при первом запросе).
     fn load_text(&self, col: u32) -> EsResult<Option<TextField>> {
         let p = self.text_path(col);
-        let Ok(size) = self.storage.size(&p) else { return Ok(None) };
-        let raw = self.storage.read_at(&p, 0, size as usize)?;
+        if self.storage.size(&p).is_err() {
+            return Ok(None);
+        }
         // нечитаемый файл (другая версия формата) — индекс будет построен заново
-        Ok(TextField::from_bytes(&raw).ok())
+        Ok(TextField::open(self.storage.clone(), &p).ok())
     }
 
     fn save_text(&self, col: u32, t: &TextField) -> EsResult<()> {
