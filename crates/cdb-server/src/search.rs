@@ -411,18 +411,20 @@ fn key_sources(specs: &[SortSpec], ctx: &ShardCtx<'_>, st: &SegState) -> EsResul
     Ok(out)
 }
 
+fn make_key(k: &KeySrc, row: u32, score: f32, doc: i64, shard_doc: i64) -> SK {
+    match k {
+        KeySrc::Score => SK::Score(score),
+        KeySrc::Doc => SK::I(doc),
+        KeySrc::ShardDoc => SK::I(shard_doc),
+        KeySrc::F(dv, m) => dv.f64(row as usize).map(SK::F).unwrap_or_else(|| m.clone()),
+        KeySrc::I(dv, m) => dv.i64(row as usize).map(SK::I).unwrap_or_else(|| m.clone()),
+        KeySrc::S(dv, m) => SK::S(dv.str_arc(row as usize).or_else(|| m.clone())),
+        KeySrc::Missing(m) => m.clone(),
+    }
+}
+
 fn make_keys(srcs: &[KeySrc], row: u32, score: f32, doc: i64, shard_doc: i64) -> Vec<SK> {
-    srcs.iter()
-        .map(|k| match k {
-            KeySrc::Score => SK::Score(score),
-            KeySrc::Doc => SK::I(doc),
-            KeySrc::ShardDoc => SK::I(shard_doc),
-            KeySrc::F(dv, m) => dv.f64(row as usize).map(SK::F).unwrap_or_else(|| m.clone()),
-            KeySrc::I(dv, m) => dv.i64(row as usize).map(SK::I).unwrap_or_else(|| m.clone()),
-            KeySrc::S(dv, m) => SK::S(dv.str_arc(row as usize).or_else(|| m.clone())),
-            KeySrc::Missing(m) => m.clone(),
-        })
-        .collect()
+    srcs.iter().map(|k| make_key(k, row, score, doc, shard_doc)).collect()
 }
 
 /// Значения search_after → ключи (по типам спецификации).
@@ -538,6 +540,13 @@ pub fn run_shard(
                     max_score = score;
                 }
                 let doc = doc_base + row as i64;
+                // дешёвый отсев: первый ключ строго хуже худшего из лучших k — строка не нужна, ключи не строим
+                if let (Some(w), None) = (&worst, after) {
+                    let k0 = make_key(&srcs[0], row, score, doc, ((shard_idx as i64) << 32) | doc);
+                    if cmp_keys(&specs[..1], std::slice::from_ref(&k0), &w[..1]) == Ordering::Greater {
+                        continue;
+                    }
+                }
                 let keys = make_keys(&srcs, row, score, doc, ((shard_idx as i64) << 32) | doc);
                 if let Some(a) = after {
                     let a2: Vec<SK> = a.iter().zip(&keys).map(|(x, k)| normalize_after(x, k)).collect();
