@@ -134,6 +134,49 @@ pub fn parse_duration(s: &str) -> Option<std::time::Duration> {
     Some(std::time::Duration::from_millis(ms))
 }
 
+/// Метка «сырой JSON»: строка под ключом `_source` с этим префиксом пишется в ответ без кавычек и разбора.
+pub const RAW_MARK: &str = "\u{1}\u{2}RAW\u{3}";
+
+/// Сериализация ответа: как serde_json, но `_source` с меткой RAW_MARK вставляется исходными байтами.
+pub fn to_json_bytes(v: &serde_json::Value) -> Vec<u8> {
+    fn walk(v: &serde_json::Value, out: &mut Vec<u8>) {
+        use serde_json::Value as J;
+        match v {
+            J::Object(m) => {
+                out.push(b'{');
+                for (i, (k, x)) in m.iter().enumerate() {
+                    if i > 0 {
+                        out.push(b',');
+                    }
+                    let _ = serde_json::to_writer(&mut *out, k);
+                    out.push(b':');
+                    match x {
+                        J::String(s) if k == "_source" && s.starts_with(RAW_MARK) => out.extend_from_slice(&s.as_bytes()[RAW_MARK.len()..]),
+                        other => walk(other, out),
+                    }
+                }
+                out.push(b'}');
+            }
+            J::Array(a) => {
+                out.push(b'[');
+                for (i, x) in a.iter().enumerate() {
+                    if i > 0 {
+                        out.push(b',');
+                    }
+                    walk(x, out);
+                }
+                out.push(b']');
+            }
+            other => {
+                let _ = serde_json::to_writer(&mut *out, other);
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(1024);
+    walk(v, &mut out);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

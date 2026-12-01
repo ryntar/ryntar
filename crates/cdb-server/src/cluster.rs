@@ -1227,7 +1227,7 @@ impl Node {
 // ------------------------------------------------------------------ HTTP: внутренние и клиентские маршруты
 
 fn ok(v: J) -> EsResult<Response> {
-    Ok(Response::json(200, serde_json::to_vec(&v).unwrap_or_default()))
+    Ok(Response::json(200, util::to_json_bytes(&v)))
 }
 
 fn body(req: &Request) -> J {

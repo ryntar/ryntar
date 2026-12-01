@@ -922,10 +922,11 @@ pub fn fetch(targets: &[Target], page: &[Cand], req: &SearchReq, specs: &[SortSp
             let raw = st.seg.source(c.row)?;
             match &req.source {
                 SourceFilter::All => {
-                    let rv: Box<serde_json::value::RawValue> =
-                        serde_json::from_slice::<Box<serde_json::value::RawValue>>(&raw)
-                            .map_err(|e| EsError::new(500, "exception", e.to_string()))?;
-                    h.insert("_source".into(), serde_json::to_value(rv).unwrap_or(J::Null));
+                    // _source без разбора: исходные байты вставляются в ответ как есть (util::to_json_bytes)
+                    let mut t = String::with_capacity(raw.len() + crate::util::RAW_MARK.len());
+                    t.push_str(crate::util::RAW_MARK);
+                    t.push_str(std::str::from_utf8(&raw).map_err(|e| EsError::new(500, "exception", e.to_string()))?.trim());
+                    h.insert("_source".into(), J::String(t));
                 }
                 SourceFilter::None => {}
                 f => {
