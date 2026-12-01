@@ -524,7 +524,9 @@ pub fn allocate(s: &CState) -> Vec<(String, String, u32, Routing, Routing)> {
                 }
             }
             // extra replicas (number_of_replicas was reduced)
-            while r.replicas.len() > im.replicas as usize && leaving.is_empty() {
+            // one extra copy may be in flight (rebalancing): it is trimmed by the victim rule once it has started,
+            // removing it here before it starts made the allocator re-add it forever
+            while r.replicas.len() > im.replicas as usize + 1 && leaving.is_empty() {
                 let drop = r
                     .replicas
                     .iter()
@@ -535,17 +537,20 @@ pub fn allocate(s: &CState) -> Vec<(String, String, u32, Routing, Routing)> {
             }
             // rebalancing: a copy from the most loaded node to the least loaded one (by adding a copy)
             if leaving.is_empty() && r.copies().len() == want && r.copies().iter().all(|c| r.is_started(c)) {
-                let (maxn, maxl) = load
+                // source: the most loaded node holding a replica of this shard (never the primary: the victim rule
+                // does not remove primaries, so moving a primary-held shard would remove another replica and loop)
+                let (maxn, maxl) = r
+                    .replicas
                     .iter()
-                    .max_by_key(|(k, v)| (**v, (*k).clone()))
-                    .map(|(k, v)| (k.clone(), *v))
+                    .map(|n| (n.clone(), load.get(n).copied().unwrap_or(0)))
+                    .max_by_key(|(k, v)| (*v, k.clone()))
                     .unwrap_or_default();
                 let (minn, minl) = load
                     .iter()
                     .min_by_key(|(k, v)| (**v, (*k).clone()))
                     .map(|(k, v)| (k.clone(), *v))
                     .unwrap_or_default();
-                if maxl > minl + 1 && r.copies().contains(&maxn) && !r.copies().contains(&minn) {
+                if !maxn.is_empty() && maxl > minl + 1 && !r.copies().contains(&minn) {
                     let zones_ok = !r
                         .copies()
                         .iter()
@@ -3274,5 +3279,85 @@ mod tests {
         let aid = r2.alloc[&new_rep];
         apply_cmd(&mut s, &json!({"op": "shard_started", "name": "x", "uuid": "u", "shard": 0, "node": new_rep, "alloc": aid}));
         assert!(s.indices["x"].routing[0].is_started(&new_rep));
+    }
+
+    fn run_to_fixed_point(s: &mut CState, rounds: usize) -> usize {
+        let mut changes = 0;
+        for _ in 0..rounds {
+            let out = allocate(s);
+            if out.is_empty() {
+                return changes;
+            }
+            for (name, uuid, sh, old, r) in out {
+                changes += 1;
+                apply_cmd(s, &json!({"op": "set_routing", "name": name, "uuid": uuid, "shard": sh, "routing": r, "expect": old}));
+            }
+            s.version += 1;
+            for (name, im) in s.indices.clone() {
+                let r = &im.routing[0];
+                for n in r.copies() {
+                    let aid = r.alloc.get(&n).copied().unwrap_or(0);
+                    apply_cmd(s, &json!({"op": "shard_started", "name": name, "uuid": im.uuid, "shard": 0, "node": n, "alloc": aid}));
+                }
+            }
+        }
+        usize::MAX
+    }
+
+    #[test]
+    fn rebalancing_to_returned_node_converges() {
+        let mut s = state_with_shard();
+        for k in 0..5 {
+            let mut im = s.indices["x"].clone();
+            im.uuid = format!("u{k}");
+            s.indices.insert(format!("x{k}"), im);
+        }
+        s.nodes.get_mut("c").unwrap().alive = false;
+        assert_ne!(run_to_fixed_point(&mut s, 50), usize::MAX);
+        // node c returns empty: some replicas move to it, then the allocator must settle
+        s.nodes.get_mut("c").unwrap().alive = true;
+        let n = run_to_fixed_point(&mut s, 100);
+        assert_ne!(n, usize::MAX, "allocator did not settle after the node returned");
+        let on_c = s.indices.values().filter(|im| im.routing[0].copies().contains(&"c".to_string())).count();
+        assert!(on_c >= 3, "rebalancing moved only {on_c} copies to the returned node");
+        for im in s.indices.values() {
+            assert_eq!(im.routing[0].copies().len(), 2);
+        }
+    }
+
+    #[test]
+    fn allocator_converges_without_churn() {
+        // 3 data nodes, 6 single-shard indices with 1 replica; run the allocator to a fixed point,
+        // starting copies as they get assigned: it must stop changing the routing
+        let mut s = state_with_shard();
+        for k in 0..5 {
+            let mut im = s.indices["x"].clone();
+            im.uuid = format!("u{k}");
+            s.indices.insert(format!("x{k}"), im);
+        }
+        let mut changes = 0;
+        for round in 0..50 {
+            let out = allocate(&s);
+            if out.is_empty() {
+                assert!(round > 0);
+                break;
+            }
+            for (name, uuid, sh, old, r) in out {
+                changes += 1;
+                apply_cmd(&mut s, &json!({"op": "set_routing", "name": name, "uuid": uuid, "shard": sh, "routing": r, "expect": old}));
+            }
+            s.version += 1;
+            for (name, im) in s.indices.clone() {
+                let r = &im.routing[0];
+                for n in r.copies() {
+                    let aid = r.alloc.get(&n).copied().unwrap_or(0);
+                    apply_cmd(&mut s, &json!({"op": "shard_started", "name": name, "uuid": im.uuid, "shard": 0, "node": n, "alloc": aid}));
+                }
+            }
+        }
+        assert!(allocate(&s).is_empty(), "allocator still changing after 50 rounds ({changes} changes)");
+        for im in s.indices.values() {
+            assert_eq!(im.routing[0].copies().len(), 2);
+        }
     }
 }
