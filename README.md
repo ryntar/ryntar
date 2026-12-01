@@ -2,7 +2,8 @@
 
 Библиотека (внутренний Rust-API) и бинарник `coredb` для запуска и замеров. Без HTTP API и парсера запросов.
 
-* [docs/report.md](docs/report.md) — итоговый отчёт: что сделано, цифры против целей, что не сделано;
+* [docs/hardening-report.md](docs/hardening-report.md) — отчёт этапа «ужесточение»: было → стало, пределы, сравнение с ClickHouse / DuckDB / Elasticsearch, ошибки, риски;
+* [docs/report.md](docs/report.md) — отчёт первого этапа;
 * [docs/bench.md](docs/bench.md) — все бенчмарки; [docs/adr/](docs/adr/) — решения; [docs/assumptions.md](docs/assumptions.md) — допущения;
 * [docs/plan.md](docs/plan.md), [docs/progress.md](docs/progress.md) — план и ход работы.
 

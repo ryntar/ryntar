@@ -60,7 +60,7 @@ fn random_expressions_with_special_values_match_scalar() {
         for rows in [1usize, 64, 70, 200] {
             let col = |c: u32, r: usize| -> Option<f64> {
                 let x = hash_u64(it ^ ((c as u64) << 20) ^ ((r as u64) << 32));
-                (x % 5 != 0).then(|| special[(x >> 8) as usize % special.len()])
+                (!x.is_multiple_of(5)).then(|| special[(x >> 8) as usize % special.len()])
             };
             let ce = CompiledExpr::compile(&e).unwrap();
             let mut ev = ce.evaluator();
