@@ -185,8 +185,18 @@ impl Server {
                 0.0
             },
         ));
-        g.push(("indexing_buffer_bytes", vec![], crate::index::PENDING_TOTAL.load(std::sync::atomic::Ordering::Relaxed) as f64));
-        g.push(("indexing_buffer_budget_bytes", vec![], crate::index::PENDING_BUDGET.load(std::sync::atomic::Ordering::Relaxed).min(1 << 50) as f64));
+        g.push((
+            "indexing_buffer_bytes",
+            vec![],
+            crate::index::PENDING_TOTAL.load(std::sync::atomic::Ordering::Relaxed) as f64,
+        ));
+        g.push((
+            "indexing_buffer_budget_bytes",
+            vec![],
+            crate::index::PENDING_BUDGET
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .min(1 << 50) as f64,
+        ));
         let p = &*crate::util::PRESSURE;
         g.push(("indexing_pressure_bytes", vec![], p.used() as f64));
         g.push((

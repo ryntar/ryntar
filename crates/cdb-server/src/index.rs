@@ -477,7 +477,8 @@ pub static PENDING_BUDGET: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 fn over_pending_budget(w: &ShardWrite) -> bool {
     w.pending_bytes >= FLUSH_BYTES
-        || (w.pending_bytes >= 4 << 20 && PENDING_TOTAL.load(Ordering::Relaxed) > PENDING_BUDGET.load(Ordering::Relaxed))
+        || (w.pending_bytes >= 4 << 20
+            && PENDING_TOTAL.load(Ordering::Relaxed) > PENDING_BUDGET.load(Ordering::Relaxed))
 }
 
 impl ShardWrite {
@@ -2073,7 +2074,10 @@ impl Index {
     /// again starts from what it installs (installing with `upto = u64::MAX` used to leave `next_seq` at u64::MAX).
     pub fn reset_shard(&self, shard: u32) -> EsResult<()> {
         let sh = &self.shards[shard as usize];
-        let mut w = sh.write.lock().map_err(|_| EsError::new(500, "exception", "shard lock"))?;
+        let mut w = sh
+            .write
+            .lock()
+            .map_err(|_| EsError::new(500, "exception", "shard lock"))?;
         w.pending = Vec::new();
         w.pending_bytes = 0;
         w.sync_pending();
@@ -2085,10 +2089,16 @@ impl Index {
         w.dirty = false;
         let ver = sh.snapshot().version + 1;
         self.write_local_manifest(shard, &[], 0)?;
-        *sh.snap.write().map_err(|_| EsError::new(500, "exception", "snapshot lock"))? = Arc::new(ShardSnapshot { segs: vec![], version: ver });
+        *sh.snap
+            .write()
+            .map_err(|_| EsError::new(500, "exception", "snapshot lock"))? = Arc::new(ShardSnapshot {
+            segs: vec![],
+            version: ver,
+        });
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn install_segments(
         &self,
         shard: u32,
@@ -2278,7 +2288,7 @@ impl Index {
                 w.next_seq = w.next_seq.max(seq_no + 1);
                 w.dirty = true;
                 w.sync_pending();
-        if over_pending_budget(&w) {
+                if over_pending_budget(&w) {
                     self.flush_locked(&mut w, shard)?;
                 }
             }

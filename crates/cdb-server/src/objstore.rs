@@ -511,6 +511,7 @@ pub fn open(url: &str) -> EsResult<Arc<dyn ObjectStore>> {
     Err(EsError::illegal(format!("unsupported object store url [{url}]")))
 }
 
+#[allow(dead_code)]
 pub fn crc(data: &[u8]) -> u32 {
     crc32fast::hash(data)
 }

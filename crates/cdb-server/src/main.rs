@@ -210,7 +210,9 @@ fn main() {
         None
     } else {
         // cluster mode: replication buffers and recoveries need headroom — the structure cache gets 30% of the limit
-        index::STRUCTS.cap.store(cfg.memory_limit * 30 / 100, std::sync::atomic::Ordering::Relaxed);
+        index::STRUCTS
+            .cap
+            .store(cfg.memory_limit * 30 / 100, std::sync::atomic::Ordering::Relaxed);
         // cluster mode: --masters id=host:port,...; the node — --node-id, --advertise, --zone, --roles, --store
         let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "node-0".into());
         let id = flag(&rest, "node-id", "COREDB_NODE_ID", &host);
