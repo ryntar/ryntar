@@ -1358,6 +1358,23 @@ impl Server {
             params.sort();
             format!("{}?{:?}", body, params)
         });
+        // кэш готового ответа: ключ — версии снимков всех шардов запроса + запрос; попадание отдаётся без сведения
+        let resp_key = cache_key.as_ref().map(|k| {
+            let mut s = String::with_capacity(k.len() + targets.len() * 40 + 2);
+            s.push_str("R/");
+            for t in &targets {
+                s.push_str(&format!("{}:{}:{}/", t.index.uuid, t.shard, t.snap.version));
+            }
+            s.push_str(k);
+            s
+        });
+        if let Some(rk) = &resp_key {
+            if let Some(b) = search::REQ_CACHE.lock().ok().and_then(|mut c| c.get(rk)) {
+                let mut body = format!("{{\"took\":{},", t0.elapsed().as_millis()).into_bytes();
+                body.extend_from_slice(&b[1..]);
+                return Ok(Response::json(200, body));
+            }
+        }
         let (mut out, _page) = search::search_cached(&targets, &sreq, &self.pool, cache_key).map_err(|e| {
             // ошибки исполнения на шардах ES оборачивает в search_phase_execution_exception
             if matches!(
@@ -1388,6 +1405,13 @@ impl Server {
         }
         if let Some(p) = pit {
             out["pit_id"] = p.get("id").cloned().unwrap_or(J::Null);
+        }
+        if let Some(rk) = resp_key {
+            if out.get("_shards").and_then(|s| s.get("failed")).and_then(|x| x.as_u64()) == Some(0) {
+                if let Ok(mut c) = search::REQ_CACHE.lock() {
+                    c.put(rk, util::to_json_bytes(&out));
+                }
+            }
         }
         ok(with_took_first(out, t0))
     }

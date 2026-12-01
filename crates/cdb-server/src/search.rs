@@ -758,7 +758,7 @@ pub static REQ_CACHE: std::sync::LazyLock<std::sync::Mutex<ReqCache>> = std::syn
 });
 
 impl ReqCache {
-    fn get(&mut self, k: &str) -> Option<Arc<Vec<u8>>> {
+    pub fn get(&mut self, k: &str) -> Option<Arc<Vec<u8>>> {
         self.tick += 1;
         let t = self.tick;
         match self.map.get_mut(k) {
@@ -773,7 +773,7 @@ impl ReqCache {
             }
         }
     }
-    fn put(&mut self, k: String, v: Vec<u8>) {
+    pub fn put(&mut self, k: String, v: Vec<u8>) {
         if v.len() > self.cap / 8 {
             return;
         }
