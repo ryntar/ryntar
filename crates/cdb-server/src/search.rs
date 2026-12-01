@@ -373,7 +373,7 @@ enum KeySrc {
     ShardDoc,
     F(Arc<Dv>, SK),
     I(Arc<Dv>, SK),
-    S(Arc<Dv>, Option<Arc<str>>, Vec<Option<Arc<str>>>),
+    S(Arc<Dv>, Option<Arc<str>>),
     Missing(SK),
 }
 
@@ -396,11 +396,8 @@ fn key_sources(specs: &[SortSpec], ctx: &ShardCtx<'_>, st: &SegState) -> EsResul
                     match &f.ty {
                         FType::Keyword { .. } => {
                             let m = s.missing_value.as_ref().map(|v| Arc::from(v.as_str().map(String::from).unwrap_or_else(|| v.to_string())));
-                            let dict = match &*dv {
-                                Dv::K { dict, .. } => dict.iter().map(|x| Some(Arc::from(&**x))).collect(),
-                                _ => vec![],
-                            };
-                            KeySrc::S(dv, m, dict)
+                            // словарь сегмента уже хранит Arc<str>: ключ — это клон указателя, без копий на запрос
+                            KeySrc::S(dv, m)
                         }
                         t if t.is_float() => KeySrc::F(dv, missing_num(s, false)?),
                         _ => KeySrc::I(dv, missing_num(s, true)?),
@@ -420,11 +417,7 @@ fn make_keys(srcs: &[KeySrc], row: u32, score: f32, doc: i64, shard_doc: i64) ->
             KeySrc::ShardDoc => SK::I(shard_doc),
             KeySrc::F(dv, m) => dv.f64(row as usize).map(SK::F).unwrap_or_else(|| m.clone()),
             KeySrc::I(dv, m) => dv.i64(row as usize).map(SK::I).unwrap_or_else(|| m.clone()),
-            KeySrc::S(dv, m, dict) => SK::S(
-                dv.code(row as usize)
-                    .and_then(|c| dict.get(c as usize).cloned().flatten())
-                    .or_else(|| m.clone()),
-            ),
+            KeySrc::S(dv, m) => SK::S(dv.str_arc(row as usize).or_else(|| m.clone())),
             KeySrc::Missing(m) => m.clone(),
         })
         .collect()

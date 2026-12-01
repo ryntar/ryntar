@@ -83,7 +83,7 @@ pub enum Dv {
     K {
         codes: Vec<u32>,
         valid: Option<Bitmap>,
-        dict: Arc<Vec<Box<str>>>,
+        dict: Arc<Vec<Arc<str>>>,
     },
     Missing,
 }
@@ -114,6 +114,14 @@ impl Dv {
         }
     }
     #[inline]
+    /// Значение keyword как общий указатель (без копирования строки).
+    #[inline]
+    pub fn str_arc(&self, row: usize) -> Option<Arc<str>> {
+        match self {
+            Dv::K { codes, dict, .. } if self.has(row) => dict.get(codes[row] as usize).cloned(),
+            _ => None,
+        }
+    }
     pub fn str(&self, row: usize) -> Option<&str> {
         match self {
             Dv::K { codes, dict, .. } if self.has(row) => dict.get(codes[row] as usize).map(|s| &**s),
@@ -240,10 +248,7 @@ impl Seg {
                     mark(b, blk.validity());
                 }
                 let all = self.reader.dict_all(&meta)?;
-                let dict: Vec<Box<str>> = all
-                    .iter()
-                    .map(|s| String::from_utf8_lossy(s).into_owned().into_boxed_str())
-                    .collect();
+                let dict: Vec<Arc<str>> = all.iter().map(|s| Arc::from(String::from_utf8_lossy(s).as_ref())).collect();
                 Dv::K {
                     codes,
                     valid: any_null.then_some(valid),
