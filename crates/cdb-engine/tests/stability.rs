@@ -673,10 +673,24 @@ fn edge_shapes_match_naive() {
         rows: rows.clone(),
     };
     // выражение над всеми 5000 колонками: сумма отношений соседних колонок (деление на ноль → null → 0)
-    let mut e = Expr::col(1).div(Expr::col(2)).coalesce(Expr::lit(0.0));
-    for p in 1..(ncols / 2) {
-        e = e.add(Expr::col(2 * p + 1).div(Expr::col(2 * p + 2)).coalesce(Expr::lit(0.0)));
+    // Дерево суммы сбалансированное (глубина ~12): эталонная реализация `eval_scalar` рекурсивна и на цепочке
+    // из 2500 слагаемых переполняет стек под AddressSanitizer. Глубокие цепочки в самом движке проверяет
+    // тест `very_deep_expression_does_not_overflow_the_stack`.
+    let mut terms: Vec<Expr> = (0..ncols / 2)
+        .map(|p| Expr::col(2 * p + 1).div(Expr::col(2 * p + 2)).coalesce(Expr::lit(0.0)))
+        .collect();
+    while terms.len() > 1 {
+        let mut next = Vec::with_capacity(terms.len() / 2 + 1);
+        let mut it = terms.into_iter();
+        while let Some(a) = it.next() {
+            next.push(match it.next() {
+                Some(b) => a.add(b),
+                None => a,
+            });
+        }
+        terms = next;
     }
+    let e = terms.pop().unwrap();
     let q = AggQuery {
         filter: Pred::All,
         group_by: vec![],

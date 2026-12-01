@@ -772,7 +772,8 @@ mod tests {
         #![proptest_config(ProptestConfig::with_cases(200))]
         #[test]
         fn f64_roundtrip(rows in proptest::collection::vec((any::<u64>(), -5000i64..5000, 0u8..4), 0..700), density in 0u32..101, comp in 0u8..3) {
-            let comp = [Compression::None, Compression::Lz4, Compression::Zstd][comp as usize];
+            // zstd — внешняя C-библиотека, miri её вызвать не может
+            let comp = [Compression::None, Compression::Lz4, if cfg!(miri) { Compression::Lz4 } else { Compression::Zstd }][comp as usize];
             let values: Vec<f64> = rows.iter().map(|(b, d, k)| if *k == 0 { f64::from_bits(*b) } else { *d as f64 / 100.0 }).collect();
             let valid: Vec<bool> = rows.iter().map(|(b, _, _)| (cdb_common::hash::hash_u64(*b) % 100) < density as u64).collect();
             check_f64(&values, &valid, comp);

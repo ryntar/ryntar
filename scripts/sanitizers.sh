@@ -25,8 +25,8 @@ if [ "$WHAT" = miri ] || [ "$WHAT" = all ]; then
   MIRIFLAGS="-Zmiri-disable-isolation" PROPTEST_CASES=2 run miri-format cargo +nightly miri test -p cdb-format --lib -- --skip all_backends --skip concurrent
 fi
 if [ "$WHAT" = asan ] || [ "$WHAT" = all ]; then
-  RUSTFLAGS="-Zsanitizer=address" CARGO_TARGET_DIR=target/asan run asan cargo +nightly test -Zbuild-std --target "$HOST" -p cdb-codec -p cdb-format -p cdb-engine
+  RUSTFLAGS="-Zsanitizer=address" CARGO_TARGET_DIR=target/asan run asan cargo +nightly test -Zbuild-std --target "$HOST" -p cdb-codec -p cdb-format -p cdb-engine --lib --tests
 fi
 if [ "$WHAT" = tsan ] || [ "$WHAT" = all ]; then
-  RUSTFLAGS="-Zsanitizer=thread" CARGO_TARGET_DIR=target/tsan run tsan cargo +nightly test -Zbuild-std --target "$HOST" -p cdb-common -p cdb-format -p cdb-engine
+  RUSTFLAGS="-Zsanitizer=thread" CARGO_TARGET_DIR=target/tsan run tsan cargo +nightly test -Zbuild-std --target "$HOST" -p cdb-common -p cdb-format -p cdb-engine --lib --tests
 fi
