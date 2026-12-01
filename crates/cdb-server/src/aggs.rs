@@ -53,7 +53,7 @@ pub enum OrderKey {
 pub enum Kind {
     Terms { field: String, size: usize, shard_size: Option<usize>, min_doc_count: u64, order: Vec<(OrderKey, bool)>, missing: Option<J> },
     Metric { kind: MetricKind, field: String, missing: Option<J> },
-    Cardinality { field: String },
+    Cardinality { field: String, precision: u32 },
     Missing { field: String },
     Filter(Q),
     Filters { named: Vec<(String, Q)>, keyed: bool },
@@ -152,7 +152,10 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                     field: field_of(v, k)?,
                     missing: v.get("missing").cloned(),
                 },
-                "cardinality" => Kind::Cardinality { field: field_of(v, k)? },
+                "cardinality" => Kind::Cardinality {
+                    field: field_of(v, k)?,
+                    precision: crate::hll::precision_from_threshold(v.get("precision_threshold").and_then(|x| x.as_u64()).unwrap_or(3000).min(40_000)),
+                },
                 "missing" => Kind::Missing { field: field_of(v, k)? },
                 "filter" => Kind::Filter(query::parse(v)?),
                 "filters" => {
@@ -252,10 +255,12 @@ pub struct Met {
     pub count: u64,
     pub min: f64,
     pub max: f64,
+    /// суммы шардов для метрики внутри многокорзинной агрегации (сводятся в finalize)
+    pub parts: Vec<f64>,
 }
 impl Default for Met {
     fn default() -> Self {
-        Met { sum: Kahan::default(), count: 0, min: f64::INFINITY, max: f64::NEG_INFINITY }
+        Met { sum: Kahan::default(), count: 0, min: f64::INFINITY, max: f64::NEG_INFINITY, parts: Vec::new() }
     }
 }
 
@@ -318,7 +323,7 @@ pub struct ShardAggs {
 
 fn prep(d: &AggDef, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Prep> {
     let field_name = match &d.kind {
-        Kind::Terms { field, .. } | Kind::Metric { field, .. } | Kind::Cardinality { field } | Kind::Missing { field } | Kind::Histogram { field, .. } | Kind::Range { field, .. } => Some(field.as_str()),
+        Kind::Terms { field, .. } | Kind::Metric { field, .. } | Kind::Cardinality { field, .. } | Kind::Missing { field } | Kind::Histogram { field, .. } | Kind::Range { field, .. } => Some(field.as_str()),
         _ => None,
     };
     let field = field_name.and_then(|f| ctx.mapping.get(f)).cloned();
@@ -531,7 +536,8 @@ impl ShardAggs {
                         *other = total - kept;
                         let key_order = matches!(order.first(), Some((OrderKey::Key, _)));
                         let count_desc = matches!(order.first(), Some((OrderKey::Count, true)));
-                        *error = if list.is_empty() || list.len() < ssz || key_order {
+                        // запрос к единственному шарду: ES сообщает ошибку 0 (счётчики точные)
+                        *error = if single || list.is_empty() || list.len() < ssz || key_order {
                             0
                         } else if count_desc {
                             list.iter().map(|(_, b)| b.count).min().unwrap_or(0)
@@ -580,7 +586,7 @@ fn metric_value(d: &AggDef, s: &St, sub: Option<&str>) -> Option<f64> {
                 MetricKind::Avg | MetricKind::Stats => (m.count > 0).then(|| m.sum.value / m.count as f64),
             }
         }
-        (Kind::Cardinality { .. }, St::Card(c)) => Some(c.len() as f64),
+        (Kind::Cardinality { precision, .. }, St::Card(c)) => Some(card_estimate(c, *precision) as f64),
         _ => None,
     }
 }
@@ -632,11 +638,21 @@ fn sort_buckets(list: &mut [(TKey, Bucket)], order: &[(OrderKey, bool)], subs: &
 
 // ------------------------------------------------------------------ сведение шардов
 
-fn merge_state(d: &AggDef, into: &mut St, from: St) {
+/// `plain`: метрика внутри многокорзинной агрегации. По эталону ES 9.5.7 (сверка с суммами отдельных шардов
+/// через preference=_shards:N) такие метрики сводятся компенсированной суммой в обратном порядке шардов,
+/// а метрики верхнего уровня и одиночных корзин — в прямом. Суммы шардов копятся в `parts` и сводятся в `finalize`.
+fn merge_state(d: &AggDef, into: &mut St, from: St, plain: bool) {
     match (into, from) {
         (St::Met(a), St::Met(b)) => {
             a.count += b.count;
-            a.sum.add(b.sum.value);
+            if plain {
+                if a.parts.is_empty() {
+                    a.parts.push(a.sum.value);
+                }
+                a.parts.push(b.sum.value);
+            } else {
+                a.sum.add(b.sum.value);
+            }
             a.min = a.min.min(b.min);
             a.max = a.max.max(b.max);
         }
@@ -651,7 +667,7 @@ fn merge_state(d: &AggDef, into: &mut St, from: St) {
             for k in keys {
                 if let Some(b) = b2.remove(&k) {
                     match buckets.get_mut(&k) {
-                        Some(x) => merge_bucket(&d.subs, x, b),
+                        Some(x) => merge_bucket(&d.subs, x, b, true),
                         None => {
                             buckets.insert(k, b);
                         }
@@ -659,16 +675,16 @@ fn merge_state(d: &AggDef, into: &mut St, from: St) {
                 }
             }
         }
-        (St::One(a), St::One(b)) => merge_bucket(&d.subs, a, *b),
+        (St::One(a), St::One(b)) => merge_bucket(&d.subs, a, *b, plain),
         (St::Many(a), St::Many(b)) => {
             for (x, y) in a.iter_mut().zip(b) {
-                merge_bucket(&d.subs, x, y);
+                merge_bucket(&d.subs, x, y, true);
             }
         }
         (St::Hist(a), St::Hist(b)) => {
             for (k, v) in b {
                 match a.get_mut(&k) {
-                    Some(x) => merge_bucket(&d.subs, x, v),
+                    Some(x) => merge_bucket(&d.subs, x, v, true),
                     None => {
                         a.insert(k, v);
                     }
@@ -680,10 +696,41 @@ fn merge_state(d: &AggDef, into: &mut St, from: St) {
     }
 }
 
-fn merge_bucket(subs: &[AggDef], into: &mut Bucket, from: Bucket) {
+/// Значение cardinality, как его оценивает ES (HyperLogLog++), по точному множеству ключей.
+fn card_estimate(set: &HashSet<TKey>, precision: u32) -> u64 {
+    let hashes: Vec<u64> = set
+        .iter()
+        .map(|k| match k {
+            TKey::S(s) => crate::hll::murmur3_128_h1(s.as_bytes()),
+            TKey::I(i) => crate::hll::mix64(*i as u64),
+            TKey::F(bits) => crate::hll::mix64(*bits),
+        })
+        .collect();
+    crate::hll::estimate(&hashes, precision)
+}
+
+fn finalize(s: &mut St) {
+    match s {
+        St::Met(m) if !m.parts.is_empty() => {
+            let mut k = Kahan::default();
+            for v in m.parts.iter().rev() {
+                k.add(*v);
+            }
+            m.sum = k;
+            m.parts.clear();
+        }
+        St::Terms { buckets, .. } => buckets.values_mut().for_each(|b| b.subs.iter_mut().for_each(finalize)),
+        St::Hist(h) => h.values_mut().for_each(|b| b.subs.iter_mut().for_each(finalize)),
+        St::One(b) => b.subs.iter_mut().for_each(finalize),
+        St::Many(bs) => bs.iter_mut().for_each(|b| b.subs.iter_mut().for_each(finalize)),
+        _ => {}
+    }
+}
+
+fn merge_bucket(subs: &[AggDef], into: &mut Bucket, from: Bucket, plain: bool) {
     into.count += from.count;
     for ((d, a), b) in subs.iter().zip(into.subs.iter_mut()).zip(from.subs) {
-        merge_state(d, a, b);
+        merge_state(d, a, b, plain);
     }
 }
 
@@ -733,7 +780,7 @@ fn render(d: &AggDef, s: St, types: &HashMap<String, FType>) -> EsResult<J> {
                 }
             }
         }
-        (Kind::Cardinality { .. }, St::Card(c)) => json!({"value": c.len()}),
+        (Kind::Cardinality { precision, .. }, St::Card(c)) => json!({"value": card_estimate(&c, *precision)}),
         (Kind::Terms { field, size, order, min_doc_count, .. }, St::Terms { buckets, other, error, .. }) => {
             let mut list: Vec<(TKey, Bucket)> = buckets.into_iter().collect();
             list.retain(|(_, b)| b.count >= *min_doc_count);
@@ -990,11 +1037,14 @@ pub fn reduce(spec: &J, mut shards: Vec<ShardAggs>) -> EsResult<J> {
     for (si, s) in shards.into_iter().enumerate() {
         let _ = si;
         for (i, st) in s.states.into_iter().enumerate() {
-            merge_state(&defs[i], &mut states[i], st);
+            merge_state(&defs[i], &mut states[i], st, false);
         }
         for (k, v) in s.types {
             types.insert(k, v);
         }
+    }
+    for s in states.iter_mut() {
+        finalize(s);
     }
     let mut out = Map::new();
     for (d, s) in defs.iter().zip(states) {

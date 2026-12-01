@@ -7,6 +7,7 @@ mod analysis;
 mod api;
 mod error;
 mod geo;
+mod hll;
 mod http;
 mod index;
 mod mapping;

@@ -835,9 +835,14 @@ impl Server {
             }
             Err(e) => return Err(e),
         };
+        // preference=_shards:0,2 — только указанные шарды
+        let only: Option<Vec<u32>> = req.param("preference").and_then(|p| p.strip_prefix("_shards:")).map(|x| x.split('|').next().unwrap_or("").split(',').filter_map(|n| n.trim().parse().ok()).collect());
         let mut out = Vec::new();
         for i in list {
             for s in &i.shards {
+                if only.as_ref().is_some_and(|o| !o.contains(&s.id)) {
+                    continue;
+                }
                 out.push(Target { index: i.clone(), shard: s.id, snap: s.snapshot() });
             }
         }
