@@ -637,72 +637,314 @@ fn highlight_field(ctx: &ShardCtx<'_>, st: &SegState, row: u32, f: &FieldDef, re
     };
     let frag_size = opts.get("fragment_size").and_then(|x| x.as_u64()).map(|x| x as usize).unwrap_or(hl.fragment_size);
     let nfrags = opts.get("number_of_fragments").and_then(|x| x.as_u64()).map(|x| x as usize).unwrap_or(hl.fragments);
-    let mut out = Vec::new();
-    for v in &vals {
-        let toks = crate::text::shingle_for(f.shingle, an.analyze(v));
-        let mut spans: Vec<(usize, usize)> = toks
-            .iter()
-            .filter(|t| terms.iter().any(|q| match q.strip_suffix('*') {
-                Some(p) => t.term.starts_with(p),
-                None => *q == t.term,
-            }))
-            .map(|t| (t.start, t.end))
-            .collect();
-        if spans.is_empty() {
-            continue;
+    // содержимое: значения через U+2029 (как MULTIVAL_SEP_CHAR в ES), совпадения в байтовых смещениях
+    let mut content = String::new();
+    let mut matches: Vec<(usize, usize, String)> = Vec::new();
+    let mut value_bounds: Vec<(usize, usize)> = Vec::new();
+    for (vi, v) in vals.iter().enumerate() {
+        if vi > 0 {
+            content.push(MULTIVAL_SEP);
         }
-        spans.sort();
-        // фрагмент: весь текст, если короче fragment_size (или number_of_fragments = 0); иначе окно вокруг совпадений
-        let (fs, fe) = if nfrags == 0 || v.chars().count() <= frag_size { (0, v.len()) } else { fragment_window(v, &spans, frag_size) };
-        let mut s = String::new();
-        let mut pos = fs;
-        let mut i = 0;
-        while i < spans.len() {
-            let (start, mut end) = spans[i];
-            if start < fs || start >= fe {
-                i += 1;
+        let base = content.len();
+        content.push_str(v);
+        value_bounds.push((base, content.len()));
+        let toks = crate::text::shingle_for(f.shingle, an.analyze(v));
+        for q in &terms {
+            if let Some((first, rest)) = q.split_once(query::PHRASE_SEP) {
+                let words: Vec<&str> = std::iter::once(first).chain(rest.split(query::PHRASE_SEP)).collect();
+                for (i, t) in toks.iter().enumerate() {
+                    if t.term != words[0] {
+                        continue;
+                    }
+                    let mut last = t;
+                    let mut ok = true;
+                    for (k, w) in words.iter().enumerate().skip(1) {
+                        match toks[i..].iter().find(|x| x.pos == t.pos + k as u32 && x.term == *w) {
+                            Some(x) => last = x,
+                            None => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok {
+                        matches.push((base + t.start, base + last.end, q.clone()));
+                    }
+                }
+            } else {
+                for t in &toks {
+                    let hit = match q.strip_suffix('*') {
+                        Some(p) => t.term.starts_with(p),
+                        None => *q == t.term,
+                    };
+                    if hit {
+                        matches.push((base + t.start, base + t.end, q.clone()));
+                    }
+                }
+            }
+        }
+    }
+    if matches.is_empty() {
+        return Ok(None);
+    }
+    // перекрывающиеся совпадения сливаются в одно (weight matches)
+    matches.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+    let mut merged: Vec<(usize, usize, String)> = Vec::new();
+    for m in matches {
+        match merged.last_mut() {
+            Some(l) if m.0 < l.1 => l.1 = l.1.max(m.1),
+            _ => merged.push(m),
+        }
+    }
+    let passages: Vec<(usize, usize, Vec<(usize, usize)>)> = if nfrags == 0 {
+        // без фрагментации: каждое значение целиком
+        value_bounds
+            .iter()
+            .filter_map(|&(s0, e0)| {
+                let ms: Vec<(usize, usize)> = merged.iter().filter(|m| m.0 >= s0 && m.1 <= e0).map(|m| (m.0, m.1)).collect();
+                (!ms.is_empty()).then_some((s0, e0, ms))
+            })
+            .collect()
+    } else {
+        unified_passages(&content, &merged, frag_size, nfrags)
+    };
+    let mut out = Vec::new();
+    for (ps, pe, ms) in passages {
+        let mut sn = String::new();
+        let mut pos = ps;
+        for (a, b) in ms {
+            let (a, b) = (a.max(pos), b.min(pe));
+            if a >= b {
                 continue;
             }
-            while i + 1 < spans.len() && spans[i + 1].0 < end {
-                i += 1;
-                end = end.max(spans[i].1);
-            }
-            let end = end.min(fe);
-            if start > pos {
-                s.push_str(&v[pos..start]);
-            }
-            if end > pos.max(start) {
-                s.push_str(&hl.pre);
-                s.push_str(&v[pos.max(start)..end]);
-                s.push_str(&hl.post);
-                pos = end;
-            }
-            i += 1;
+            sn.push_str(&content[pos..a]);
+            sn.push_str(&hl.pre);
+            sn.push_str(&content[a..b]);
+            sn.push_str(&hl.post);
+            pos = b;
         }
-        if pos < fe {
-            s.push_str(&v[pos..fe]);
+        if pos < pe {
+            sn.push_str(&content[pos..pe]);
         }
-        out.push(s);
-        if nfrags > 0 && out.len() >= nfrags {
-            break;
+        // String.trim() в Java: снимаются символы <= U+0020
+        let t = sn.trim_matches(|c: char| c <= ' ' || c == MULTIVAL_SEP);
+        if !t.is_empty() {
+            out.push(t.to_string());
         }
     }
     Ok((!out.is_empty()).then_some(out))
 }
 
-/// Окно фрагмента вокруг первого совпадения, по границам слов (приближение BoundedBreakIterator).
-fn fragment_window(v: &str, spans: &[(usize, usize)], size: usize) -> (usize, usize) {
-    let start = 0usize.max(spans[0].0.saturating_sub(0));
-    let start = v[..start].rfind(char::is_whitespace).map(|i| i + 1).unwrap_or(0);
-    let mut end = start;
-    let mut n = 0;
-    for (i, c) in v[start..].char_indices() {
-        if n >= size && c.is_whitespace() {
-            end = start + i;
-            break;
+const MULTIVAL_SEP: char = '\u{2029}';
+
+/// Границы для BreakIterator: позиции в единицах UTF-16 (как в Java), с переводом обратно в байты.
+struct Units {
+    /// байтовое смещение каждого символа и его класс
+    chars: Vec<(usize, char)>,
+    /// utf16-позиция начала каждого символа (+ конец)
+    u16pos: Vec<usize>,
+    len_bytes: usize,
+}
+
+impl Units {
+    fn new(s: &str) -> Units {
+        let chars: Vec<(usize, char)> = s.char_indices().collect();
+        let mut u16pos = Vec::with_capacity(chars.len() + 1);
+        let mut p = 0;
+        for (_, c) in &chars {
+            u16pos.push(p);
+            p += c.len_utf16();
         }
-        n += 1;
-        end = start + i + c.len_utf8();
+        u16pos.push(p);
+        Units { chars, u16pos, len_bytes: s.len() }
     }
-    (start, end)
+    fn len(&self) -> usize {
+        *self.u16pos.last().unwrap_or(&0)
+    }
+    fn to_u16(&self, byte: usize) -> usize {
+        let i = self.chars.partition_point(|(b, _)| *b < byte);
+        self.u16pos[i]
+    }
+    fn to_byte(&self, u: usize) -> usize {
+        let i = self.u16pos.partition_point(|p| *p < u);
+        self.chars.get(i).map_or(self.len_bytes, |c| c.0)
+    }
+}
+
+/// Границы предложений (приближение java.text.BreakIterator.getSentenceInstance для ROOT):
+/// после [.!?。！？] и следующих пробелов, а также вокруг разделителя значений.
+fn sentence_bounds(u: &Units) -> Vec<usize> {
+    let mut b = vec![0];
+    let n = u.chars.len();
+    let mut i = 0;
+    while i < n {
+        let c = u.chars[i].1;
+        if c == MULTIVAL_SEP {
+            b.push(u.u16pos[i]);
+            b.push(u.u16pos[i + 1]);
+        } else if matches!(c, '.' | '!' | '?' | '。' | '！' | '？') {
+            let mut j = i + 1;
+            while j < n && matches!(u.chars[j].1, '"' | '\'' | ')' | ']' | '”' | '’') {
+                j += 1;
+            }
+            if j == n || u.chars[j].1.is_whitespace() {
+                while j < n && u.chars[j].1.is_whitespace() && u.chars[j].1 != MULTIVAL_SEP {
+                    j += 1;
+                }
+                b.push(u.u16pos[j]);
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    b.push(u.len());
+    b.sort_unstable();
+    b.dedup();
+    b
+}
+
+/// Границы слов (приближение getWordInstance): смена класса «буквы/цифры», «пробелы», прочие символы — по одному.
+fn word_bounds(u: &Units) -> Vec<usize> {
+    let class = |c: char| -> u8 {
+        use unicode_general_category::{get_general_category as gc, GeneralCategory as G};
+        if c.is_alphanumeric() || matches!(gc(c), G::NonspacingMark | G::SpacingMark | G::EnclosingMark) {
+            0
+        } else if c.is_whitespace() && c != MULTIVAL_SEP {
+            1
+        } else {
+            2
+        }
+    };
+    let mut b = vec![0];
+    for i in 1..u.chars.len() {
+        let (a, c) = (class(u.chars[i - 1].1), class(u.chars[i].1));
+        if a != c || a == 2 {
+            b.push(u.u16pos[i]);
+        }
+    }
+    b.push(u.len());
+    b.dedup();
+    b
+}
+
+fn preceding(b: &[usize], off: usize) -> usize {
+    let i = b.partition_point(|x| *x < off);
+    if i == 0 { 0 } else { b[i - 1] }
+}
+fn following(b: &[usize], off: usize, len: usize) -> usize {
+    let i = b.partition_point(|x| *x <= off);
+    b.get(i).copied().unwrap_or(len)
+}
+
+/// ES BoundedBreakIteratorScanner (boundary_scanner = sentence): окно предложения, урезанное по словам до fragment_size.
+struct Bounded<'a> {
+    sent: &'a [usize],
+    word: &'a [usize],
+    len: usize,
+    max: usize,
+    win_start: usize,
+    win_end: usize,
+    inner_start: usize,
+    inner_end: usize,
+    started: bool,
+}
+
+impl Bounded<'_> {
+    fn preceding(&mut self, offset: usize) -> usize {
+        if self.started && offset > self.win_start && offset < self.win_end {
+            self.inner_start = self.inner_end;
+            self.inner_end = self.win_end;
+        } else {
+            self.win_start = preceding(self.sent, offset);
+            self.inner_start = self.win_start;
+            self.win_end = following(self.sent, offset.saturating_sub(1), self.len);
+            self.inner_end = self.win_end;
+            self.started = true;
+        }
+        if self.inner_end - self.inner_start > self.max {
+            if offset > self.inner_start + self.max {
+                self.inner_start = self.inner_start.max(preceding(self.word, offset - self.max));
+            }
+            let remaining = self.max.saturating_sub(offset - self.inner_start);
+            if offset + remaining < self.win_end {
+                self.inner_end = following(self.word, offset + remaining, self.len);
+            }
+        }
+        self.inner_start
+    }
+    fn following(&self) -> usize {
+        self.inner_end
+    }
+}
+
+/// Пассажи UnifiedHighlighter (Lucene FieldHighlighter + PassageScorer, k1 = 1.2, b = 0.75, pivot = 87):
+/// лучшие `n` по счёту, затем по порядку в тексте. Возвращает (начало, конец, совпадения) в байтах.
+fn unified_passages(content: &str, matches: &[(usize, usize, String)], max_len: usize, n: usize) -> Vec<(usize, usize, Vec<(usize, usize)>)> {
+    let u = Units::new(content);
+    let len = u.len();
+    let sent = sentence_bounds(&u);
+    let word = word_bounds(&u);
+    let mut sc = Bounded { sent: &sent, word: &word, len, max: max_len, win_start: 0, win_end: 0, inner_start: 0, inner_end: 0, started: false };
+    let (k1, b, pivot) = (1.2f32, 0.75f32, 87f32);
+    let score = |ps: usize, pe: usize, ms: &[(usize, usize, &str)]| -> f32 {
+        let mut freq: Vec<(&str, u32)> = Vec::new();
+        for m in ms {
+            match freq.iter_mut().find(|x| x.0 == m.2) {
+                Some(x) => x.1 += 1,
+                None => freq.push((m.2, 1)),
+            }
+        }
+        let plen = (pe - ps) as f32;
+        let num_docs = 1.0 + len as f32 / pivot;
+        let mut s = 0f32;
+        for (_, f) in &freq {
+            let norm = k1 * ((1.0 - b) + b * (plen / pivot));
+            let tf = *f as f32 / (*f as f32 + norm);
+            // freq в документе = 1 (OffsetsEnum.OfMatchesIterator)
+            let w = (k1 + 1.0) * ((1.0 + (num_docs as f64 + 0.5) / 1.5).ln() as f32);
+            s += tf * w;
+        }
+        s * (1.0 + 1.0 / ((pivot + ps as f32) as f64).ln() as f32)
+    };
+    // (score, start, end, matches)
+    let mut done: Vec<(f32, usize, usize, Vec<(usize, usize, &str)>)> = Vec::new();
+    let mut cur: Option<(usize, usize, Vec<(usize, usize, &str)>)> = None;
+    let mut last_end = 0usize;
+    macro_rules! finish {
+        () => {
+            if let Some((ps, pe, ms)) = cur.take() {
+                let s = score(ps, pe, &ms);
+                done.push((s, ps, pe, ms));
+            }
+        };
+    }
+    for (bs, be, term) in matches {
+        let (start, end) = (u.to_u16(*bs), u.to_u16(*be));
+        if start < len && end > len {
+            continue;
+        }
+        let need_new = cur.as_ref().is_none_or(|c| start >= c.1);
+        if need_new {
+            finish!();
+            if start >= len {
+                break;
+            }
+            let center = start + (end - start) / 2;
+            let ps = start.min(sc.preceding((start + 1).max(center)).max(last_end));
+            last_end = end.max(sc.following().min(len));
+            cur = Some((ps, last_end, Vec::new()));
+        }
+        if let Some(c) = cur.as_mut() {
+            c.2.push((start, end, term.as_str()));
+        }
+    }
+    finish!();
+    // очередь Lucene: при равном счёте вытесняется более ранний пассаж
+    done.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then(b.1.cmp(&a.1)));
+    done.truncate(n);
+    done.sort_by_key(|p| p.1);
+    done.into_iter()
+        .map(|(_, ps, pe, ms)| (u.to_byte(ps), u.to_byte(pe), ms.into_iter().map(|(a, b, _)| (u.to_byte(a), u.to_byte(b))).collect()))
+        .collect()
 }

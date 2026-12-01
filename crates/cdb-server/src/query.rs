@@ -1188,6 +1188,9 @@ pub fn osa_distance(a: &[char], b: &[char], max: u32) -> u32 {
 }
 
 /// Для подсветки: все термы запроса по полю (с расширением нечётких и префиксных).
+/// Разделитель термов фразы в списке термов подсветки.
+pub const PHRASE_SEP: &str = "\u{1}";
+
 pub fn highlight_terms(q: &Q, field: &str, ctx: &ShardCtx<'_>, out: &mut Vec<String>) -> EsResult<()> {
     match q {
         Q::Bool { must, should, filter, .. } => {
@@ -1208,7 +1211,8 @@ pub fn highlight_terms(q: &Q, field: &str, ctx: &ShardCtx<'_>, out: &mut Vec<Str
                 if matches!(fuzz, Fuzz::None | Fuzz::Fixed(0)) {
                     for seg in ctx.query_graph(&an, query) {
                         for alt in seg {
-                            out.extend(alt);
+                            // многословный синоним — фразовый запрос, подсвечивается целиком
+                            out.push(alt.join(PHRASE_SEP));
                         }
                     }
                 } else {
@@ -1228,7 +1232,11 @@ pub fn highlight_terms(q: &Q, field: &str, ctx: &ShardCtx<'_>, out: &mut Vec<Str
         }
         Q::MatchPhrase { field: f, query, analyzer, .. } if f == field => {
             if let Some(fd) = ctx.mapping.get(f) {
-                out.extend(ctx.search_analyzer(fd, analyzer.as_deref())?.terms(query));
+                // фраза подсвечивается одним фрагментом (режим weight matches в ES); термы фразы разделены \u{1}
+                let ts = ctx.search_analyzer(fd, analyzer.as_deref())?.terms(query);
+                if !ts.is_empty() {
+                    out.push(ts.join(PHRASE_SEP));
+                }
             }
         }
         Q::MultiMatch { fields, query, typ, fuzz, prefix_length, .. } => {
