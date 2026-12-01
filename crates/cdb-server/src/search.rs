@@ -118,6 +118,10 @@ pub struct SearchReq {
     pub post_filter: Option<Q>,
     /// Scroll continuation (never set from a request body): only hits after this position are returned.
     pub cursor: Option<Cursor>,
+    /// `version: true` — `_version` in every hit
+    pub version: bool,
+    /// `seq_no_primary_term: true` — `_seq_no` and `_primary_term` in every hit
+    pub seq_no: bool,
 }
 
 fn parse_sort_item(v: &J) -> EsResult<SortSpec> {
@@ -319,6 +323,8 @@ impl SearchReq {
             track_scores: o.get("track_scores").and_then(|x| x.as_bool()).unwrap_or(false),
             post_filter: o.get("post_filter").map(query::parse).transpose()?,
             cursor: None,
+            version: o.get("version").and_then(|x| x.as_bool()).unwrap_or(false),
+            seq_no: o.get("seq_no_primary_term").and_then(|x| x.as_bool()).unwrap_or(false),
         })
     }
 
@@ -1262,6 +1268,16 @@ pub fn fetch(targets: &[Target], page: &[Cand], req: &SearchReq, specs: &[SortSp
         let mut h = Map::new();
         h.insert("_index".into(), J::String(t.index.name.clone()));
         h.insert("_id".into(), J::String(st.seg.ids[c.row as usize].to_string()));
+        if req.version || req.seq_no {
+            let (version, seq) = st.seg.vers.get(c.row as usize).copied().unwrap_or((1, 0));
+            if req.version {
+                h.insert("_version".into(), json!(version));
+            }
+            if req.seq_no {
+                h.insert("_seq_no".into(), json!(seq));
+                h.insert("_primary_term".into(), json!(crate::index::PRIMARY_TERM));
+            }
+        }
         let scored =
             !req.explicit_sort || req.track_scores || specs.iter().any(|s| matches!(s.field, SortField::Score));
         h.insert("_score".into(), if scored { score_json(c.score) } else { J::Null });

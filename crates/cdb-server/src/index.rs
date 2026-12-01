@@ -353,6 +353,49 @@ pub struct IdEntry {
     pub loc: Option<Loc>,
 }
 
+/// The primary term reported for every operation of a single node (cluster mode reports the routing term).
+pub const PRIMARY_TERM: u64 = 1;
+
+/// Optimistic concurrency control (`if_seq_no` + `if_primary_term`): the write goes through only if the
+/// document is still the version the client read.
+fn check_cas(id: &str, current: Option<&IdEntry>, want: Option<(u64, u64)>) -> EsResult<()> {
+    let Some((seq, term)) = want else { return Ok(()) };
+    match current.filter(|c| c.loc.is_some()) {
+        Some(c) if c.seq_no == seq && term == PRIMARY_TERM => Ok(()),
+        Some(c) => Err(EsError::new(
+            409,
+            "version_conflict_engine_exception",
+            format!(
+                "[{id}]: version conflict, required seqNo [{seq}], primary term [{term}]. current document has seqNo [{}] and primary term [{PRIMARY_TERM}]",
+                c.seq_no
+            ),
+        )),
+        None => Err(EsError::new(
+            409,
+            "version_conflict_engine_exception",
+            format!("[{id}]: version conflict, required seqNo [{seq}], primary term [{term}]. but no document was found"),
+        )),
+    }
+}
+
+/// `if_seq_no` / `if_primary_term` of a request: both or neither.
+pub fn cas_of(seq: Option<u64>, term: Option<u64>) -> EsResult<Option<(u64, u64)>> {
+    match (seq, term) {
+        (None, None) => Ok(None),
+        (Some(s), Some(t)) => Ok(Some((s, t))),
+        (Some(_), None) => Err(EsError::new(
+            400,
+            "action_request_validation_exception",
+            "Validation Failed: 1: ifSeqNo is set, but primary term is [0];",
+        )),
+        (None, Some(t)) => Err(EsError::new(
+            400,
+            "action_request_validation_exception",
+            format!("Validation Failed: 1: ifSeqNo is unassigned, but primary term is [{t}];"),
+        )),
+    }
+}
+
 /// `_source` block: several consecutive documents.
 pub struct SrcBlock {
     offs: Vec<u32>,
@@ -1295,15 +1338,7 @@ impl Index {
             .lock()
             .map_err(|_| EsError::new(500, "exception", "shard lock"))?;
         let prev = w.ids.get(id.as_str()).copied();
-        if let Some((seq, _term)) = if_seq {
-            if prev.is_none_or(|p| p.seq_no != seq || p.loc.is_none()) {
-                return Err(EsError::new(
-                    409,
-                    "version_conflict_engine_exception",
-                    format!("[{id}]: version conflict, required seqNo [{seq}]"),
-                ));
-            }
-        }
+        check_cas(&id, prev.as_ref(), if_seq)?;
         let exists = prev.is_some_and(|p| p.loc.is_some());
         if create && exists {
             let p = prev.map(|p| p.version).unwrap_or(0);
@@ -1375,7 +1410,8 @@ impl Index {
         })
     }
 
-    pub fn delete_doc(&self, id: &str) -> EsResult<OpOutcome> {
+    /// Delete a document; with `if_seq` — only if it is still the version with that sequence number.
+    pub fn delete_doc_cas(&self, id: &str, if_seq: Option<(u64, u64)>) -> EsResult<OpOutcome> {
         let sh = util::shard_for_id(id, self.shard_count());
         let shard = &self.shards[sh as usize];
         let mut w = shard
@@ -1383,6 +1419,7 @@ impl Index {
             .lock()
             .map_err(|_| EsError::new(500, "exception", "shard lock"))?;
         let prev = w.ids.get(id).copied();
+        check_cas(id, prev.as_ref(), if_seq)?;
         let seq_no = w.next_seq;
         w.next_seq += 1;
         match prev {
@@ -2195,6 +2232,8 @@ pub struct Catalog {
     pub indices: BTreeMap<String, Arc<Index>>,
     /// alias → indices (and the is_write_index flag)
     pub aliases: BTreeMap<String, BTreeMap<String, AliasMeta>>,
+    /// index templates (single node; in a cluster they live in the cluster state)
+    pub templates: crate::templates::Templates,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]

@@ -1,0 +1,581 @@
+//! Index templates: composable (`_index_template`), component (`_component_template`) and legacy
+//! (`_template`).
+//!
+//! A template supplies settings, mappings and aliases to an index created with a matching name — explicitly
+//! or by a write to a missing index. Resolution follows Elasticsearch:
+//!
+//! * among the composable templates whose patterns match, the one with the highest `priority` wins; its
+//!   component templates are merged in `composed_of` order, then its own `template`, then the body of the
+//!   create request on top;
+//! * legacy templates apply only when no composable template matches: all matching ones, merged by
+//!   ascending `order`.
+use crate::error::{EsError, EsResult};
+use serde_json::{json, Map, Value as J};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    Index,
+    Component,
+    Legacy,
+}
+
+/// All templates of the cluster. Stored in the catalog (single node) or in the cluster state.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Templates {
+    #[serde(default)]
+    pub index: BTreeMap<String, J>,
+    #[serde(default)]
+    pub component: BTreeMap<String, J>,
+    #[serde(default)]
+    pub legacy: BTreeMap<String, J>,
+}
+
+fn patterns(body: &J) -> Vec<String> {
+    match body.get("index_patterns") {
+        Some(J::String(s)) => vec![s.clone()],
+        Some(J::Array(a)) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
+        _ => vec![],
+    }
+}
+
+fn priority(body: &J) -> u64 {
+    body.get("priority").and_then(|x| x.as_u64()).unwrap_or(0)
+}
+
+/// Whether some string matches both wildcard patterns (only `*` is special in index patterns).
+fn globs_intersect(a: &str, b: &str) -> bool {
+    fn go(a: &[u8], b: &[u8]) -> bool {
+        match (a.first(), b.first()) {
+            (None, None) => true,
+            (Some(b'*'), _) => go(&a[1..], b) || (!b.is_empty() && go(a, &b[1..])),
+            (_, Some(b'*')) => go(a, &b[1..]) || (!a.is_empty() && go(&a[1..], b)),
+            (Some(x), Some(y)) if x == y => go(&a[1..], &b[1..]),
+            _ => false,
+        }
+    }
+    go(a.as_bytes(), b.as_bytes())
+}
+
+/// Settings in the one shape they are merged in: flat keys with the `index.` prefix.
+fn flat_settings(v: &J) -> Map<String, J> {
+    fn walk(prefix: &str, v: &J, out: &mut Map<String, J>) {
+        match v {
+            J::Object(o) if !o.is_empty() => {
+                for (k, x) in o {
+                    let key = if prefix.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{prefix}.{k}")
+                    };
+                    walk(&key, x, out);
+                }
+            }
+            x => {
+                let key = if prefix.starts_with("index.") {
+                    prefix.to_string()
+                } else {
+                    format!("index.{prefix}")
+                };
+                out.insert(key, x.clone());
+            }
+        }
+    }
+    let mut out = Map::new();
+    if v.is_object() {
+        walk("", v, &mut out);
+    }
+    out
+}
+
+/// Deep merge of JSON objects: `over` wins on conflicts, objects are merged key by key.
+fn merge(base: &mut J, over: &J) {
+    match (base, over) {
+        (J::Object(b), J::Object(o)) => {
+            for (k, v) in o {
+                match b.get_mut(k) {
+                    Some(slot) if slot.is_object() && v.is_object() => merge(slot, v),
+                    _ => {
+                        b.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        (b, o) => *b = o.clone(),
+    }
+}
+
+/// Adds one layer (`settings` / `mappings` / `aliases`) to what is accumulated so far.
+fn layer(settings: &mut Map<String, J>, mappings: &mut J, aliases: &mut J, part: &J) {
+    if let Some(s) = part.get("settings") {
+        for (k, v) in flat_settings(s) {
+            settings.insert(k, v);
+        }
+    }
+    if let Some(m) = part.get("mappings").filter(|m| m.is_object()) {
+        merge(mappings, m);
+    }
+    if let Some(a) = part.get("aliases").filter(|a| a.is_object()) {
+        merge(aliases, a);
+    }
+}
+
+impl Templates {
+    fn map(&self, kind: Kind) -> &BTreeMap<String, J> {
+        match kind {
+            Kind::Index => &self.index,
+            Kind::Component => &self.component,
+            Kind::Legacy => &self.legacy,
+        }
+    }
+
+    fn map_mut(&mut self, kind: Kind) -> &mut BTreeMap<String, J> {
+        match kind {
+            Kind::Index => &mut self.index,
+            Kind::Component => &mut self.component,
+            Kind::Legacy => &mut self.legacy,
+        }
+    }
+
+    /// Names matching a comma-separated expression with wildcards.
+    fn matching(&self, kind: Kind, expr: &str) -> Vec<String> {
+        self.map(kind)
+            .keys()
+            .filter(|n| expr.split(',').any(|p| crate::util::wildcard(p, n)))
+            .cloned()
+            .collect()
+    }
+
+    pub fn put(&mut self, kind: Kind, name: &str, body: J, create: bool) -> EsResult<()> {
+        let invalid = |what: String| EsError::new(400, "invalid_index_template_exception", what);
+        if name.is_empty() || name.contains([' ', ',', '#', '*']) || name.starts_with('_') {
+            return Err(invalid(format!("index_template [{name}] invalid, cause [name must not contain a space, a comma, '#', '*' or start with '_']")));
+        }
+        if !body.is_object() {
+            return Err(EsError::parsing("template body must be an object"));
+        }
+        if create && self.map(kind).contains_key(name) {
+            return Err(EsError::illegal(format!(
+                "{} [{name}] already exists",
+                if kind == Kind::Component {
+                    "component template"
+                } else {
+                    "index template"
+                }
+            )));
+        }
+        match kind {
+            Kind::Component => {
+                if !body.get("template").is_some_and(|t| t.is_object()) {
+                    return Err(EsError::parsing("[component_template] requires a [template] object"));
+                }
+            }
+            Kind::Index | Kind::Legacy => {
+                let pats = patterns(&body);
+                if pats.is_empty() {
+                    return Err(invalid(format!(
+                        "index_template [{name}] invalid, cause [index patterns are missing]"
+                    )));
+                }
+                if let Some(bad) = pats
+                    .iter()
+                    .find(|p| p.is_empty() || p.contains([' ', ',', '#', '"', ':']) || p.starts_with('_'))
+                {
+                    return Err(invalid(format!(
+                        "index_template [{name}] invalid, cause [index_pattern [{bad}] must not contain a space, a comma, '\"', ':' or '#' or start with '_']"
+                    )));
+                }
+            }
+        }
+        if kind == Kind::Index {
+            if body.get("data_stream").is_some() {
+                return Err(EsError::unsupported("data streams"));
+            }
+            let missing: Vec<&str> = body
+                .get("composed_of")
+                .and_then(|c| c.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|c| c.as_str())
+                .filter(|c| !self.component.contains_key(*c))
+                .collect();
+            if !missing.is_empty() {
+                return Err(invalid(format!(
+                    "index template [{name}] specifies component templates [{}] that do not exist",
+                    missing.join(", ")
+                )));
+            }
+            // two templates of equal priority must not be able to match the same index name
+            let mine = patterns(&body);
+            for (other, ob) in &self.index {
+                if other != name
+                    && priority(ob) == priority(&body)
+                    && patterns(ob).iter().any(|p| mine.iter().any(|m| globs_intersect(p, m)))
+                {
+                    return Err(EsError::illegal(format!(
+                        "index template [{name}] has index patterns [{}] matching patterns from existing templates [{other}] with patterns ({other} => [{}]) that have the same priority [{}], multiple index templates may not match during index creation, please use a different priority",
+                        mine.join(", "),
+                        patterns(ob).join(", "),
+                        priority(&body)
+                    )));
+                }
+            }
+        }
+        self.map_mut(kind).insert(name.to_string(), body);
+        Ok(())
+    }
+
+    pub fn delete(&mut self, kind: Kind, expr: &str) -> EsResult<()> {
+        let names = self.matching(kind, expr);
+        if names.is_empty() {
+            return Err(match kind {
+                Kind::Component => EsError::new(404, "resource_not_found_exception", expr.to_string()),
+                _ => EsError::new(
+                    404,
+                    "index_template_missing_exception",
+                    format!("index_template [{expr}] missing"),
+                ),
+            });
+        }
+        if kind == Kind::Component {
+            for n in &names {
+                let users: Vec<&str> = self
+                    .index
+                    .iter()
+                    .filter(|(_, b)| {
+                        b.get("composed_of")
+                            .and_then(|c| c.as_array())
+                            .is_some_and(|c| c.iter().any(|x| x.as_str() == Some(n)))
+                    })
+                    .map(|(k, _)| k.as_str())
+                    .collect();
+                if !users.is_empty() {
+                    return Err(EsError::illegal(format!(
+                        "component templates [{n}] cannot be removed as they are still in use by index templates [{}]",
+                        users.join(", ")
+                    )));
+                }
+            }
+        }
+        for n in names {
+            self.map_mut(kind).remove(&n);
+        }
+        Ok(())
+    }
+
+    pub fn exists(&self, kind: Kind, expr: &str) -> bool {
+        !self.matching(kind, expr).is_empty()
+    }
+
+    /// The body of `GET`: all templates of the kind, or those matching the expression.
+    pub fn get(&self, kind: Kind, expr: Option<&str>) -> EsResult<J> {
+        let names = match expr {
+            Some(e) => self.matching(kind, e),
+            None => self.map(kind).keys().cloned().collect(),
+        };
+        // a name without wildcards that matches nothing is an error; a pattern is an empty list
+        if let Some(e) = expr.filter(|e| names.is_empty() && !e.contains('*')) {
+            return Err(match kind {
+                Kind::Index => EsError::new(
+                    404,
+                    "resource_not_found_exception",
+                    format!("index template matching [{e}] not found"),
+                ),
+                Kind::Component => EsError::new(
+                    404,
+                    "resource_not_found_exception",
+                    format!("component template matching [{e}] not found"),
+                ),
+                Kind::Legacy => EsError::new(
+                    404,
+                    "index_template_missing_exception",
+                    format!("index_template [{e}] missing"),
+                ),
+            });
+        }
+        let get = |n: &String| self.map(kind).get(n).cloned().unwrap_or(J::Null);
+        Ok(match kind {
+            Kind::Index => json!({
+                "index_templates": names.iter().map(|n| json!({"name": n, "index_template": get(n)})).collect::<Vec<_>>()
+            }),
+            Kind::Component => json!({
+                "component_templates": names.iter().map(|n| json!({"name": n, "component_template": get(n)})).collect::<Vec<_>>()
+            }),
+            Kind::Legacy => J::Object(names.iter().map(|n| (n.clone(), get(n))).collect()),
+        })
+    }
+
+    /// The composable template that applies to an index name: the matching one of the highest priority.
+    fn winner(&self, index: &str) -> Option<(&String, &J)> {
+        self.index
+            .iter()
+            .filter(|(_, b)| patterns(b).iter().any(|p| crate::util::wildcard(p, index)))
+            .max_by_key(|(n, b)| (priority(b), std::cmp::Reverse((*n).clone())))
+    }
+
+    /// What the templates contribute to an index of this name: (settings, mappings, aliases), and the name
+    /// of the composable template used.
+    fn resolve(&self, index: &str) -> (Map<String, J>, J, J, Option<String>) {
+        let (mut settings, mut mappings, mut aliases) = (Map::new(), json!({}), json!({}));
+        if let Some((name, t)) = self.winner(index) {
+            for c in t.get("composed_of").and_then(|c| c.as_array()).into_iter().flatten() {
+                if let Some(part) = c
+                    .as_str()
+                    .and_then(|c| self.component.get(c))
+                    .and_then(|c| c.get("template"))
+                {
+                    layer(&mut settings, &mut mappings, &mut aliases, part);
+                }
+            }
+            if let Some(part) = t.get("template") {
+                layer(&mut settings, &mut mappings, &mut aliases, part);
+            }
+            return (settings, mappings, aliases, Some(name.clone()));
+        }
+        let mut legacy: Vec<(&String, &J)> = self
+            .legacy
+            .iter()
+            .filter(|(_, b)| patterns(b).iter().any(|p| crate::util::wildcard(p, index)))
+            .collect();
+        legacy.sort_by_key(|(n, b)| (b.get("order").and_then(|x| x.as_i64()).unwrap_or(0), (*n).clone()));
+        for (_, t) in legacy {
+            layer(&mut settings, &mut mappings, &mut aliases, t);
+        }
+        (settings, mappings, aliases, None)
+    }
+
+    /// The body an index of this name is created with: the templates, then the request on top.
+    /// A request to an index no template matches is returned unchanged.
+    pub fn apply(&self, index: &str, request: &J) -> J {
+        if self.index.is_empty() && self.legacy.is_empty() {
+            return request.clone();
+        }
+        let (mut settings, mut mappings, mut aliases, _) = self.resolve(index);
+        if settings.is_empty() && mappings == json!({}) && aliases == json!({}) {
+            return request.clone();
+        }
+        layer(&mut settings, &mut mappings, &mut aliases, request);
+        let mut out = match request {
+            J::Object(o) => o.clone(),
+            _ => Map::new(),
+        };
+        if !settings.is_empty() {
+            out.insert("settings".into(), J::Object(settings));
+        }
+        if mappings != json!({}) {
+            out.insert("mappings".into(), mappings);
+        }
+        if aliases != json!({}) {
+            out.insert("aliases".into(), aliases);
+        }
+        J::Object(out)
+    }
+
+    /// `POST /_index_template/_simulate_index/{name}`: what an index of this name would get.
+    pub fn simulate(&self, index: &str) -> J {
+        let (settings, mappings, aliases, used) = self.resolve(index);
+        let overlapping: Vec<J> = self
+            .index
+            .iter()
+            .filter(|(n, b)| Some(*n) != used.as_ref() && patterns(b).iter().any(|p| crate::util::wildcard(p, index)))
+            .map(|(n, b)| json!({"name": n, "index_patterns": patterns(b)}))
+            .collect();
+        json!({
+            "template": {"settings": J::Object(settings), "mappings": mappings, "aliases": aliases},
+            "overlapping": overlapping,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> Templates {
+        let mut t = Templates::default();
+        t.put(Kind::Component, "base", json!({"template": {"settings": {"number_of_shards": 2}, "mappings": {"properties": {"ts": {"type": "date"}}}}}), false).unwrap();
+        t.put(
+            Kind::Component,
+            "extra",
+            json!({"template": {"settings": {"index": {"number_of_shards": 3, "refresh_interval": "5s"}}}}),
+            false,
+        )
+        .unwrap();
+        t.put(
+            Kind::Index,
+            "logs",
+            json!({"index_patterns": ["logs-*"], "priority": 10, "composed_of": ["base", "extra"],
+                   "template": {"mappings": {"properties": {"msg": {"type": "text"}}}, "aliases": {"all-logs": {}}}}),
+            false,
+        )
+        .unwrap();
+        t.put(Kind::Index, "logs-app", json!({"index_patterns": "logs-app-*", "priority": 20, "template": {"settings": {"index.number_of_shards": 1}}}), false).unwrap();
+        t
+    }
+
+    #[test]
+    fn components_template_and_request_are_layered() {
+        let t = sample();
+        let body = t.apply(
+            "logs-2026",
+            &json!({"settings": {"number_of_replicas": 0}, "mappings": {"properties": {"msg": {"type": "keyword"}}}}),
+        );
+        // the later component overrides the earlier one; the request overrides the template
+        assert_eq!(body["settings"]["index.number_of_shards"], json!(3));
+        assert_eq!(body["settings"]["index.refresh_interval"], json!("5s"));
+        assert_eq!(body["settings"]["index.number_of_replicas"], json!(0));
+        assert_eq!(body["mappings"]["properties"]["ts"]["type"], json!("date"));
+        assert_eq!(body["mappings"]["properties"]["msg"]["type"], json!("keyword"));
+        assert!(body["aliases"]["all-logs"].is_object());
+        // the highest priority wins alone: its components are its own
+        let app = t.apply("logs-app-1", &J::Null);
+        assert_eq!(app["settings"]["index.number_of_shards"], json!(1));
+        assert!(app.get("mappings").is_none() && app.get("aliases").is_none());
+        // nothing matches: the request is untouched
+        let req = json!({"settings": {"number_of_shards": 5}});
+        assert_eq!(t.apply("metrics", &req), req);
+        assert_eq!(Templates::default().apply("logs-1", &J::Null), J::Null);
+    }
+
+    #[test]
+    fn legacy_templates_apply_by_order_unless_a_composable_one_matches() {
+        let mut t = Templates::default();
+        t.put(
+            Kind::Legacy,
+            "b",
+            json!({"index_patterns": ["m-*"], "order": 1, "settings": {"number_of_shards": 4}}),
+            false,
+        )
+        .unwrap();
+        t.put(Kind::Legacy, "a", json!({"index_patterns": ["m-*"], "order": 5, "settings": {"number_of_shards": 6}, "mappings": {"properties": {"x": {"type": "long"}}}}), false).unwrap();
+        let body = t.apply("m-1", &J::Null);
+        assert_eq!(body["settings"]["index.number_of_shards"], json!(6));
+        assert_eq!(body["mappings"]["properties"]["x"]["type"], json!("long"));
+        t.put(
+            Kind::Index,
+            "new",
+            json!({"index_patterns": ["m-*"], "template": {"settings": {"number_of_shards": 2}}}),
+            false,
+        )
+        .unwrap();
+        let body = t.apply("m-1", &J::Null);
+        assert_eq!(body["settings"]["index.number_of_shards"], json!(2));
+        assert!(body.get("mappings").is_none());
+    }
+
+    #[test]
+    fn validation() {
+        let mut t = sample();
+        assert_eq!(
+            t.put(Kind::Index, "x", json!({"template": {}}), false)
+                .unwrap_err()
+                .status,
+            400
+        );
+        assert_eq!(
+            t.put(
+                Kind::Index,
+                "x",
+                json!({"index_patterns": ["a*"], "composed_of": ["nope"]}),
+                false
+            )
+            .unwrap_err()
+            .status,
+            400
+        );
+        // the same priority and overlapping patterns
+        let e = t
+            .put(
+                Kind::Index,
+                "clash",
+                json!({"index_patterns": ["logs-2*"], "priority": 10}),
+                false,
+            )
+            .unwrap_err();
+        assert!(e.reason.contains("same priority"), "{}", e.reason);
+        assert!(t
+            .put(
+                Kind::Index,
+                "ok",
+                json!({"index_patterns": ["logs-2*"], "priority": 11}),
+                false
+            )
+            .is_ok());
+        // replacing a template does not clash with itself
+        assert!(t
+            .put(
+                Kind::Index,
+                "logs",
+                json!({"index_patterns": ["logs-*"], "priority": 10}),
+                false
+            )
+            .is_ok());
+        assert_eq!(
+            t.put(Kind::Index, "logs", json!({"index_patterns": ["z*"]}), true)
+                .unwrap_err()
+                .status,
+            400
+        );
+        assert_eq!(
+            t.put(Kind::Index, "bad name", json!({"index_patterns": ["z*"]}), false)
+                .unwrap_err()
+                .status,
+            400
+        );
+        assert_eq!(
+            t.put(
+                Kind::Index,
+                "ds",
+                json!({"index_patterns": ["z*"], "data_stream": {}}),
+                false
+            )
+            .unwrap_err()
+            .status,
+            400
+        );
+        assert_eq!(t.put(Kind::Component, "c", json!({}), false).unwrap_err().status, 400);
+    }
+
+    #[test]
+    fn get_delete_and_simulate() {
+        let mut t = sample();
+        assert_eq!(
+            t.get(Kind::Index, None).unwrap()["index_templates"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            t.get(Kind::Index, Some("logs-a*")).unwrap()["index_templates"][0]["name"],
+            json!("logs-app")
+        );
+        assert_eq!(t.get(Kind::Index, Some("zz*")).unwrap()["index_templates"], json!([]));
+        assert_eq!(t.get(Kind::Index, Some("zz")).unwrap_err().status, 404);
+        assert_eq!(
+            t.get(Kind::Component, Some("base")).unwrap()["component_templates"][0]["name"],
+            json!("base")
+        );
+        assert!(t.exists(Kind::Index, "logs") && !t.exists(Kind::Legacy, "logs"));
+        // a component in use cannot be removed
+        assert_eq!(t.delete(Kind::Component, "base").unwrap_err().status, 400);
+        assert_eq!(t.delete(Kind::Index, "nope").unwrap_err().status, 404);
+        let sim = t.simulate("logs-app-7");
+        assert_eq!(sim["template"]["settings"]["index.number_of_shards"], json!(1));
+        assert_eq!(sim["overlapping"][0]["name"], json!("logs"));
+        t.delete(Kind::Index, "logs*").unwrap();
+        assert!(t.index.is_empty());
+        t.delete(Kind::Component, "base,extra").unwrap();
+        assert!(t.component.is_empty());
+    }
+
+    #[test]
+    fn pattern_intersection() {
+        assert!(globs_intersect("logs-*", "logs-2*"));
+        assert!(globs_intersect("*-prod", "logs-*"));
+        assert!(globs_intersect("a*c", "ab*"));
+        assert!(!globs_intersect("logs-*", "metrics-*"));
+        assert!(!globs_intersect("a", "b"));
+        assert!(globs_intersect("*", "anything"));
+    }
+}

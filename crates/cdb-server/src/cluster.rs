@@ -81,6 +81,8 @@ pub struct CState {
     pub indices: BTreeMap<String, IndexMeta>,
     pub aliases: BTreeMap<String, BTreeMap<String, AliasMeta>>,
     pub repos: BTreeMap<String, J>,
+    #[serde(default)]
+    pub templates: crate::templates::Templates,
 }
 
 impl CState {
@@ -367,6 +369,13 @@ fn apply_cmd(s: &mut CState, c: &J) -> J {
             s.repos.remove(&name);
             J::Bool(true)
         }
+        "templates_set" => match serde_json::from_value(c["body"].clone()) {
+            Ok(t) => {
+                s.templates = t;
+                J::Bool(true)
+            }
+            Err(e) => json!({"error": e.to_string()}),
+        },
         _ => json!({"error": format!("unknown op {op}")}),
     };
     s.version += 1;
@@ -2525,6 +2534,8 @@ fn created(name: &str, r: &J) -> EsResult<bool> {
 }
 
 fn create_index_cmd(n: &Node, name: &str, b: &J) -> EsResult<J> {
+    // index templates contribute settings, mappings and aliases; the request goes on top
+    let b = &n.sm.get().templates.apply(name, b);
     // validation and parsing as on a single node
     let settings = Settings::parse(b.get("settings").unwrap_or(&J::Null), util::uuid(), util::now_ms())?;
     let mapping = match b.get("mappings") {
@@ -2736,6 +2747,8 @@ struct WOp {
     src: Vec<u8>,
     /// `retry_on_conflict` of an update
     retry: u32,
+    /// `if_seq_no` + `if_primary_term`
+    cas: Option<(u64, u64)>,
 }
 
 fn write_index(n: &Node, name: &str) -> EsResult<Arc<Index>> {
@@ -2768,7 +2781,7 @@ fn send_ops(n: &Node, ops: Vec<WOp>, refresh: bool) -> EsResult<Vec<(usize, Stri
                     let uuid = ops[0].index.uuid.clone();
                     let payload: Vec<J> = ops
                         .iter()
-                        .map(|o| json!({"action": o.action, "id": o.id, "src": String::from_utf8_lossy(&o.src), "retry": o.retry}))
+                        .map(|o| json!({"action": o.action, "id": o.id, "src": String::from_utf8_lossy(&o.src), "retry": o.retry, "cas": o.cas}))
                         .collect();
                     // `req` identifies this shard bulk across the retries below: the primary applies it once
                     let body = json!({"uuid": uuid, "name": name, "shard": sh, "ops": payload, "refresh": refresh, "req": util::new_id()});
@@ -2878,9 +2891,10 @@ fn shard_bulk(n: &Node, b: &J) -> EsResult<J> {
         let action = o["action"].as_str().unwrap_or("index");
         let id = o["id"].as_str().unwrap_or("").to_string();
         let src = o["src"].as_str().unwrap_or("").as_bytes().to_vec();
+        let cas: Option<(u64, u64)> = serde_json::from_value(o["cas"].clone()).unwrap_or(None);
         let res: EsResult<(crate::index::OpOutcome, u16)> = (|| match action {
             "index" | "create" => {
-                let (_, out) = srv.do_index(&index, Some(id.clone()), &src, action == "create")?;
+                let (_, out) = srv.do_index(&index, Some(id.clone()), &src, action == "create", cas)?;
                 let st = if matches!(out.result, crate::index::OpResult::Created) {
                     201
                 } else {
@@ -2889,7 +2903,7 @@ fn shard_bulk(n: &Node, b: &J) -> EsResult<J> {
                 Ok((out, st))
             }
             "delete" => {
-                let out = index.delete_doc(&id)?;
+                let out = index.delete_doc_cas(&id, cas)?;
                 let st = if matches!(out.result, crate::index::OpResult::NotFound) {
                     404
                 } else {
@@ -3154,6 +3168,7 @@ fn parse_bulk(n: &Node, req: &Request, default_index: Option<&&str>) -> EsResult
                     id,
                     src,
                     retry: m.get("retry_on_conflict").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+                    cas: crate::api::Server::cas_meta(m)?,
                 });
             }
             Err(e) => errs.push((
@@ -3192,6 +3207,7 @@ fn single_write(n: &Node, req: &Request, idx: &str, id: Option<&&str>, create: b
         id,
         src: req.body.clone(),
         retry: 0,
+        cas: crate::api::Server::cas_param(req)?,
     };
     single_result(send_ops(
         n,
@@ -3213,6 +3229,7 @@ fn single_delete(n: &Node, req: &Request, idx: &str, id: &str) -> EsResult<Respo
         id: id.to_string(),
         src: vec![],
         retry: 0,
+        cas: crate::api::Server::cas_param(req)?,
     };
     single_result(send_ops(
         n,
@@ -3230,6 +3247,7 @@ fn single_update(n: &Node, req: &Request, idx: &str, id: &str) -> EsResult<Respo
         id: id.to_string(),
         src: req.body.clone(),
         retry: req.param("retry_on_conflict").and_then(|x| x.parse().ok()).unwrap_or(0),
+        cas: None,
     };
     single_result(send_ops(
         n,

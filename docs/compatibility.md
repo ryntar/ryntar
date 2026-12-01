@@ -81,7 +81,10 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | `_analyze` (analyzer, field, tokenizer + filter) | yes |
 | `preference=_shards:N` | yes |
 | `?q=` with `df`, `default_operator`, `analyzer`, `lenient` on `_search` and `_count` (replaces the query of the body) | yes |
-| `_reindex`, `_update_by_query`, `_delete_by_query`, index templates, ILM, `_sql`, `_eql` | no |
+| `_delete_by_query`, `_update_by_query`, `_reindex` (`max_docs`, `conflicts`, `scroll_size` / `source.size`, `refresh`, `?q=`, `source._source`, `dest.op_type`) | yes; scripts, `wait_for_completion=false`, remote sources and pipelines — no |
+| index templates: `_index_template`, `_component_template`, `_template` (PUT / GET / HEAD / DELETE, `?create`, `_simulate_index`), applied to explicit and automatic index creation | yes; data streams — no |
+| optimistic concurrency: `if_seq_no` + `if_primary_term` on `_doc`, `_create`, `DELETE` and bulk actions; `seq_no_primary_term` and `version` in search | yes |
+| ILM, `_sql`, `_eql`, ingest pipelines, the tasks API | no |
 
 ## Indexes and mappings
 

@@ -1,0 +1,367 @@
+//! `_delete_by_query`, `_update_by_query`, `_reindex`.
+//!
+//! All three are the same loop, as in Elasticsearch: scroll over a snapshot of the matching documents, send
+//! each batch as a bulk request, count the outcomes. The loop is built from the server's own search and bulk
+//! handlers, so it behaves identically on a single node and in a cluster (where the bulk goes to the primaries
+//! and is replicated like any other write).
+//!
+//! The scroll reads the index as it was when the request started. A document changed after that is detected
+//! by its sequence number (`if_seq_no` on the bulk action): it counts as a version conflict, which aborts the
+//! request unless `conflicts=proceed`.
+use crate::api::Server;
+use crate::error::{EsError, EsResult};
+use crate::http::{Request, Response};
+use serde_json::{json, Value as J};
+use std::time::Instant;
+
+/// Documents per scroll page and bulk request (`scroll_size`, `source.size`).
+const DEFAULT_BATCH: usize = 1000;
+/// How long the scroll context lives between batches; every batch renews it.
+const SCROLL_KEEP_ALIVE: &str = "5m";
+
+#[derive(Default)]
+struct Stats {
+    total: u64,
+    created: u64,
+    updated: u64,
+    deleted: u64,
+    noops: u64,
+    batches: u64,
+    version_conflicts: u64,
+    failures: Vec<J>,
+}
+
+struct Options {
+    batch: usize,
+    max_docs: Option<u64>,
+    /// `conflicts=proceed`: count version conflicts and go on
+    proceed: bool,
+    refresh: bool,
+}
+
+impl Options {
+    fn parse(req: &Request, body: &J, batch: Option<u64>) -> EsResult<Options> {
+        if req.param("wait_for_completion") == Some("false") {
+            return Err(EsError::unsupported("wait_for_completion=false (the tasks API)"));
+        }
+        let conflicts = req
+            .param("conflicts")
+            .or_else(|| body.get("conflicts").and_then(|x| x.as_str()))
+            .unwrap_or("abort");
+        let proceed = match conflicts {
+            "proceed" => true,
+            "abort" => false,
+            other => {
+                return Err(EsError::illegal(format!(
+                    "conflicts may only be \"proceed\" or \"abort\" but was [{other}]"
+                )))
+            }
+        };
+        let max_docs = req
+            .param("max_docs")
+            .and_then(|x| x.parse::<u64>().ok())
+            .or_else(|| body.get("max_docs").and_then(|x| x.as_u64()));
+        if max_docs == Some(0) {
+            return Err(EsError::illegal("[max_docs] parameter cannot be negative or zero"));
+        }
+        let batch = req
+            .param("scroll_size")
+            .and_then(|x| x.parse::<u64>().ok())
+            .or(batch)
+            .unwrap_or(DEFAULT_BATCH as u64);
+        if batch == 0 {
+            return Err(EsError::illegal("[scroll_size] must be positive"));
+        }
+        Ok(Options {
+            batch: batch as usize,
+            max_docs,
+            proceed,
+            refresh: matches!(req.param("refresh"), Some("" | "true")),
+        })
+    }
+}
+
+fn response(t0: Instant, s: Stats) -> EsResult<Response> {
+    let failed = !s.failures.is_empty();
+    let body = json!({
+        "took": t0.elapsed().as_millis() as u64,
+        "timed_out": false,
+        "total": s.total,
+        "updated": s.updated,
+        "created": s.created,
+        "deleted": s.deleted,
+        "batches": s.batches,
+        "version_conflicts": s.version_conflicts,
+        "noops": s.noops,
+        "retries": {"bulk": 0, "search": 0},
+        "throttled_millis": 0,
+        "requests_per_second": -1.0,
+        "throttled_until_millis": 0,
+        "failures": s.failures,
+    });
+    // Elasticsearch answers 409 when the request stopped on a conflict, with the counts so far
+    let status = if failed { 409 } else { 200 };
+    Ok(Response::json(status, serde_json::to_vec(&body).unwrap_or_default()))
+}
+
+/// Scrolls over the documents matching `search` in `index` and hands every page of hits to `batch`, which
+/// returns `false` to stop early. The scroll context is released on every exit path.
+fn scan(
+    srv: &Server,
+    index: &str,
+    mut search: J,
+    size: usize,
+    mut batch: impl FnMut(&[J]) -> EsResult<bool>,
+) -> EsResult<()> {
+    search["size"] = json!(size);
+    search["sort"] = json!(["_doc"]);
+    search["seq_no_primary_term"] = json!(true);
+    search["track_total_hits"] = json!(true);
+    let first = srv.dispatch(
+        "POST",
+        &format!("/{index}/_search"),
+        vec![("scroll".into(), SCROLL_KEEP_ALIVE.into())],
+        &search,
+    )?;
+    let mut scroll_id = first["_scroll_id"].as_str().map(String::from);
+    let mut page = first;
+    let result = (|| loop {
+        let hits = page["hits"]["hits"].as_array().cloned().unwrap_or_default();
+        if hits.is_empty() || !batch(&hits)? || hits.len() < size {
+            return Ok(());
+        }
+        let Some(id) = &scroll_id else { return Ok(()) };
+        page = srv.dispatch(
+            "POST",
+            "/_search/scroll",
+            vec![],
+            &json!({"scroll": SCROLL_KEEP_ALIVE, "scroll_id": id}),
+        )?;
+        if let Some(next) = page["_scroll_id"].as_str() {
+            scroll_id = Some(next.to_string());
+        }
+    })();
+    if let Some(id) = scroll_id {
+        let _ = srv.dispatch("DELETE", "/_search/scroll", vec![], &json!({"scroll_id": id}));
+    }
+    result
+}
+
+/// Sends one bulk request and folds its items into the statistics. Returns `false` when the request must
+/// stop: a failure, or a version conflict without `conflicts=proceed`.
+fn bulk(srv: &Server, lines: &str, s: &mut Stats, o: &Options) -> EsResult<bool> {
+    let req = Request {
+        method: "POST".into(),
+        path: "/_bulk".into(),
+        query: vec![],
+        headers: vec![],
+        body: lines.as_bytes().to_vec(),
+    };
+    let v = srv.dispatch_raw(&req)?;
+    s.batches += 1;
+    let mut go_on = true;
+    for item in v["items"].as_array().into_iter().flatten() {
+        let Some((_, it)) = item.as_object().and_then(|o| o.iter().next()) else {
+            continue;
+        };
+        match (it["status"].as_u64().unwrap_or(500), it["result"].as_str()) {
+            (_, Some("created")) => s.created += 1,
+            (_, Some("updated")) => s.updated += 1,
+            (_, Some("deleted")) => s.deleted += 1,
+            (_, Some("noop")) => s.noops += 1,
+            (409, _) | (404, _) => {
+                // changed or removed since the snapshot was taken
+                s.version_conflicts += 1;
+                if !o.proceed {
+                    s.failures.push(failure(it, 409));
+                    go_on = false;
+                }
+            }
+            (status, _) => {
+                s.failures.push(failure(it, status));
+                go_on = false;
+            }
+        }
+    }
+    Ok(go_on)
+}
+
+fn failure(item: &J, status: u64) -> J {
+    json!({
+        "index": item["_index"],
+        "id": item["_id"],
+        "cause": item.get("error").cloned().unwrap_or_else(|| json!({
+            "type": "version_conflict_engine_exception",
+            "reason": format!("[{}]: version conflict, the document was changed or deleted", item["_id"].as_str().unwrap_or("")),
+        })),
+        "status": status,
+    })
+}
+
+/// The `if_seq_no` condition of a bulk action for a hit of the snapshot.
+fn condition(hit: &J) -> String {
+    format!(
+        "\"if_seq_no\":{},\"if_primary_term\":{}",
+        hit["_seq_no"].as_u64().unwrap_or(0),
+        hit["_primary_term"].as_u64().unwrap_or(crate::index::PRIMARY_TERM)
+    )
+}
+
+fn meta(action: &str, index: &J, id: &J, extra: &str) -> String {
+    let sep = if extra.is_empty() { "" } else { "," };
+    format!("{{\"{action}\":{{\"_index\":{index},\"_id\":{id}{sep}{extra}}}}}\n")
+}
+
+/// How many of the hits fit under `max_docs`.
+fn take(hits: &[J], o: &Options, seen: u64) -> usize {
+    match o.max_docs {
+        Some(max) => hits.len().min(max.saturating_sub(seen) as usize),
+        None => hits.len(),
+    }
+}
+
+fn no_script(body: &J) -> EsResult<()> {
+    if body.get("script").is_some() {
+        return Err(EsError::unsupported("scripts that modify documents (ctx._source)"));
+    }
+    Ok(())
+}
+
+fn refresh(srv: &Server, index: &str, o: &Options) {
+    if o.refresh {
+        let _ = srv.dispatch("POST", &format!("/{index}/_refresh"), vec![], &J::Null);
+    }
+}
+
+pub fn delete_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Response> {
+    let t0 = Instant::now();
+    let body = crate::api::body_json(req)?;
+    let query = crate::querystring::from_url(&req.query)
+        .or_else(|| body.get("query").cloned())
+        .ok_or_else(|| {
+            EsError::new(
+                400,
+                "action_request_validation_exception",
+                "Validation Failed: 1: query is missing;",
+            )
+        })?;
+    let o = Options::parse(req, &body, None)?;
+    let mut s = Stats::default();
+    let mut seen = 0u64;
+    scan(srv, index, json!({"query": query, "_source": false}), o.batch, |hits| {
+        let n = take(hits, &o, seen);
+        seen += n as u64;
+        s.total += n as u64;
+        let mut lines = String::with_capacity(n * 96);
+        for h in &hits[..n] {
+            lines.push_str(&meta("delete", &h["_index"], &h["_id"], &condition(h)));
+        }
+        let go_on = n == 0 || bulk(srv, &lines, &mut s, &o)?;
+        Ok(go_on && o.max_docs.is_none_or(|m| seen < m))
+    })?;
+    refresh(srv, index, &o);
+    response(t0, s)
+}
+
+pub fn update_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Response> {
+    let t0 = Instant::now();
+    let body = crate::api::body_json(req)?;
+    no_script(&body)?;
+    let query = crate::querystring::from_url(&req.query)
+        .or_else(|| body.get("query").cloned())
+        .unwrap_or_else(|| json!({"match_all": {}}));
+    let o = Options::parse(req, &body, None)?;
+    let mut s = Stats::default();
+    let mut seen = 0u64;
+    // without a script every document is indexed again as it is: it picks up mapping changes
+    scan(srv, index, json!({ "query": query }), o.batch, |hits| {
+        let n = take(hits, &o, seen);
+        seen += n as u64;
+        s.total += n as u64;
+        let mut lines = String::new();
+        for h in &hits[..n] {
+            lines.push_str(&meta("index", &h["_index"], &h["_id"], &condition(h)));
+            lines.push_str(&h["_source"].to_string());
+            lines.push('\n');
+        }
+        let go_on = n == 0 || bulk(srv, &lines, &mut s, &o)?;
+        Ok(go_on && o.max_docs.is_none_or(|m| seen < m))
+    })?;
+    refresh(srv, index, &o);
+    response(t0, s)
+}
+
+pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
+    let t0 = Instant::now();
+    let body = crate::api::body_json(req)?;
+    no_script(&body)?;
+    let missing = |what: &str| {
+        EsError::new(
+            400,
+            "action_request_validation_exception",
+            format!("Validation Failed: 1: {what} is missing;"),
+        )
+    };
+    let source = body.get("source").ok_or_else(|| missing("source"))?;
+    let dest = body.get("dest").ok_or_else(|| missing("dest"))?;
+    if source.get("remote").is_some() {
+        return Err(EsError::unsupported("reindex from a remote cluster"));
+    }
+    if dest.get("pipeline").is_some() {
+        return Err(EsError::unsupported("ingest pipelines"));
+    }
+    let from = match source.get("index") {
+        Some(J::String(s)) => s.clone(),
+        Some(J::Array(a)) => a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(","),
+        _ => return Err(missing("index")),
+    };
+    let to = dest
+        .get("index")
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| missing("index"))?;
+    if from.split(',').any(|i| i == to) {
+        return Err(EsError::new(
+            400,
+            "action_request_validation_exception",
+            format!("Validation Failed: 1: reindex cannot write into an index its reading from [{to}];"),
+        ));
+    }
+    let action = match dest.get("op_type").and_then(|x| x.as_str()).unwrap_or("index") {
+        "index" => "index",
+        "create" => "create",
+        other => {
+            return Err(EsError::illegal(format!(
+                "opType must be 'create' or 'index', found: [{other}]"
+            )))
+        }
+    };
+    if !matches!(
+        dest.get("version_type").and_then(|x| x.as_str()),
+        None | Some("internal")
+    ) {
+        return Err(EsError::unsupported("reindex with an external version_type"));
+    }
+    let o = Options::parse(req, &body, source.get("size").and_then(|x| x.as_u64()))?;
+    let mut search = json!({"query": source.get("query").cloned().unwrap_or_else(|| json!({"match_all": {}}))});
+    if let Some(filter) = source.get("_source") {
+        search["_source"] = filter.clone();
+    }
+    let to_json = json!(to);
+    let mut s = Stats::default();
+    let mut seen = 0u64;
+    scan(srv, &from, search, o.batch, |hits| {
+        let n = take(hits, &o, seen);
+        seen += n as u64;
+        s.total += n as u64;
+        let mut lines = String::new();
+        for h in &hits[..n] {
+            lines.push_str(&meta(action, &to_json, &h["_id"], ""));
+            lines.push_str(&h["_source"].to_string());
+            lines.push('\n');
+        }
+        let go_on = n == 0 || bulk(srv, &lines, &mut s, &o)?;
+        Ok(go_on && o.max_docs.is_none_or(|m| seen < m))
+    })?;
+    refresh(srv, to, &o);
+    response(t0, s)
+}

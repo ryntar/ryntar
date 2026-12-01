@@ -49,7 +49,7 @@ fn ok(v: J) -> EsResult<Response> {
     Ok(Response::json(200, util::to_json_bytes(&v)))
 }
 
-fn body_json(req: &Request) -> EsResult<J> {
+pub(crate) fn body_json(req: &Request) -> EsResult<J> {
     if req.body.iter().all(|b| b.is_ascii_whitespace()) {
         return Ok(J::Null);
     }
@@ -278,6 +278,36 @@ impl Server {
         g
     }
 
+    /// A request the server makes to itself (the by-query APIs are built from search and bulk). It goes
+    /// through the same routing as a client request, so in a cluster it reaches the right nodes.
+    pub(crate) fn dispatch(&self, method: &str, path: &str, query: Vec<(String, String)>, body: &J) -> EsResult<J> {
+        self.dispatch_raw(&Request {
+            method: method.into(),
+            path: path.into(),
+            query,
+            headers: vec![],
+            body: if body.is_null() {
+                Vec::new()
+            } else {
+                serde_json::to_vec(body).unwrap_or_default()
+            },
+        })
+    }
+
+    pub(crate) fn dispatch_raw(&self, req: &Request) -> EsResult<J> {
+        let resp = self.route(req)?;
+        let v: J = serde_json::from_slice(&resp.body).unwrap_or(J::Null);
+        if resp.status >= 400 {
+            let e = &v["error"];
+            return Err(EsError::new(
+                resp.status,
+                e["type"].as_str().unwrap_or("exception"),
+                e["reason"].as_str().unwrap_or("internal request failed").to_string(),
+            ));
+        }
+        Ok(v)
+    }
+
     fn route(&self, req: &Request) -> EsResult<Response> {
         if let Some(n) = self.node.get() {
             let parts: Vec<&str> = req
@@ -308,7 +338,11 @@ impl Server {
                 json!({"settings": st, "mapping": serde_json::to_value(&*i.mapping()).unwrap_or(J::Null)}),
             );
         }
-        json!({"indices": idx, "aliases": serde_json::to_value(&cat.aliases).unwrap_or(J::Null)})
+        json!({
+            "indices": idx,
+            "aliases": serde_json::to_value(&cat.aliases).unwrap_or(J::Null),
+            "templates": serde_json::to_value(&cat.templates).unwrap_or(J::Null),
+        })
     }
 
     /// Write the catalog (atomically: temp file + rename) if it changed since the last write.
@@ -351,6 +385,9 @@ impl Server {
         }
         if let Ok(a) = serde_json::from_value(v["aliases"].clone()) {
             cat.aliases = a;
+        }
+        if let Ok(t) = serde_json::from_value(v["templates"].clone()) {
+            cat.templates = t;
         }
         Ok(cat.indices.len())
     }
@@ -429,6 +466,16 @@ impl Server {
             ("GET", [idx, "_source", id]) => self.get_source(idx, id),
             ("DELETE", [idx, "_doc", id]) => self.delete_one(req, idx, id),
             ("POST", [idx, "_update", id]) => self.update_one(req, idx, id),
+            ("POST", [idx, "_delete_by_query"]) => crate::byquery::delete_by_query(self, req, idx),
+            ("POST", [idx, "_update_by_query"]) => crate::byquery::update_by_query(self, req, idx),
+            ("POST", ["_reindex"]) => crate::byquery::reindex(self, req),
+            ("POST", ["_index_template", "_simulate_index", name]) => ok(self.templates().simulate(name)),
+            (_, ["_index_template"]) => self.template_api(req, crate::templates::Kind::Index, None),
+            (_, ["_index_template", name]) => self.template_api(req, crate::templates::Kind::Index, Some(name)),
+            (_, ["_component_template"]) => self.template_api(req, crate::templates::Kind::Component, None),
+            (_, ["_component_template", name]) => self.template_api(req, crate::templates::Kind::Component, Some(name)),
+            (_, ["_template"]) => self.template_api(req, crate::templates::Kind::Legacy, None),
+            (_, ["_template", name]) => self.template_api(req, crate::templates::Kind::Legacy, Some(name)),
             ("GET", ["_nodes"] | ["_nodes", ..]) => self.nodes(),
             ("GET", [idx, "_coredb", "termstats"]) => self.term_stats(req, idx),
             ("PUT", [idx]) => self.create_index(req, idx),
@@ -702,6 +749,64 @@ impl Server {
         ok(J::Object(out))
     }
 
+    /// The index templates in force: from the cluster state in a cluster, from the catalog on a single node.
+    pub(crate) fn templates(&self) -> crate::templates::Templates {
+        match self.node.get() {
+            Some(n) => n.sm.get().templates.clone(),
+            None => self.cat().templates.clone(),
+        }
+    }
+
+    /// Changes the templates; in a cluster the new set goes through the cluster state.
+    fn templates_update(
+        &self,
+        change: impl FnOnce(&mut crate::templates::Templates) -> EsResult<()>,
+    ) -> EsResult<Response> {
+        match self.node.get() {
+            Some(n) => {
+                let mut t = n.sm.get().templates.clone();
+                change(&mut t)?;
+                n.propose_sync(json!({"op": "templates_set", "name": "", "body": t}))?;
+            }
+            None => change(&mut self.cat_mut().templates)?,
+        }
+        ok(json!({"acknowledged": true}))
+    }
+
+    /// `_index_template`, `_component_template`, `_template`.
+    fn template_api(&self, req: &Request, kind: crate::templates::Kind, name: Option<&str>) -> EsResult<Response> {
+        let missing_name = || EsError::illegal("a template name is required");
+        match req.method.as_str() {
+            "GET" => match self.templates().get(kind, name) {
+                Ok(v) => ok(v),
+                // the legacy API answers a missing template with 404 and an empty object
+                Err(e) if kind == crate::templates::Kind::Legacy && e.status == 404 => {
+                    Ok(Response::json(404, b"{}".to_vec()))
+                }
+                Err(e) => Err(e),
+            },
+            "HEAD" => {
+                let found = self.templates().exists(kind, name.ok_or_else(missing_name)?);
+                Ok(Response::json(if found { 200 } else { 404 }, Vec::new()))
+            }
+            "PUT" | "POST" => {
+                let name = name.ok_or_else(missing_name)?;
+                let body = body_json(req)?;
+                let create = req.flag("create");
+                self.templates_update(|t| t.put(kind, name, body, create))
+            }
+            "DELETE" => {
+                let name = name.ok_or_else(missing_name)?;
+                self.templates_update(|t| t.delete(kind, name))
+            }
+            m => Err(EsError::new(
+                405,
+                "illegal_argument_exception",
+                format!("Incorrect HTTP method for uri [{}] and method [{m}]", req.path),
+            )),
+        }
+    }
+
     fn head_alias(&self, name: &str) -> EsResult<Response> {
         let exists = self.cat().aliases.keys().any(|a| util::wildcard(name, a));
         Ok(Response::json(if exists { 200 } else { 404 }, b"{}".to_vec()))
@@ -838,6 +943,8 @@ impl Server {
 
     pub fn create_index_inner(&self, name: &str, body: &J) -> EsResult<Arc<Index>> {
         valid_index_name(name)?;
+        // index templates contribute settings, mappings and aliases; the request goes on top
+        let body = &self.templates().apply(name, body);
         let mut cat = self.cat_mut();
         if let Some(i) = cat.indices.get(name) {
             return Err(EsError::exists(name, &i.uuid));
@@ -1044,9 +1151,30 @@ impl Server {
         }
         v["_shards"] = json!({"total": 1 + reps, "successful": 1, "failed": 0});
         v["_seq_no"] = json!(o.seq_no);
-        v["_primary_term"] = json!(1);
+        v["_primary_term"] = json!(crate::index::PRIMARY_TERM);
         v["status"] = json!(status);
         v
+    }
+
+    /// `?if_seq_no=&if_primary_term=` of a single-document write.
+    pub(crate) fn cas_param(req: &Request) -> EsResult<Option<(u64, u64)>> {
+        let num = |k: &str| -> EsResult<Option<u64>> {
+            req.param(k)
+                .map(|v| {
+                    v.parse::<u64>()
+                        .map_err(|_| EsError::illegal(format!("Failed to parse long parameter [{k}] with value [{v}]")))
+                })
+                .transpose()
+        };
+        crate::index::cas_of(num("if_seq_no")?, num("if_primary_term")?)
+    }
+
+    /// `if_seq_no` / `if_primary_term` of a bulk action line.
+    pub(crate) fn cas_meta(m: &J) -> EsResult<Option<(u64, u64)>> {
+        crate::index::cas_of(
+            m.get("if_seq_no").and_then(|x| x.as_u64()),
+            m.get("if_primary_term").and_then(|x| x.as_u64()),
+        )
     }
 
     fn forced(req: &Request) -> bool {
@@ -1067,6 +1195,7 @@ impl Server {
         id: Option<String>,
         src: &[u8],
         create: bool,
+        if_seq: Option<(u64, u64)>,
     ) -> EsResult<(String, crate::index::OpOutcome)> {
         let parsed: J = serde_json::from_slice(src)
             .map_err(|e| EsError::document_parsing(format!("[1:{}] failed to parse: {e}", e.column())))?;
@@ -1083,7 +1212,7 @@ impl Server {
                 id.len()
             )));
         }
-        let o = index.index_doc(id.clone(), Arc::from(src), doc, create, None)?;
+        let o = index.index_doc(id.clone(), Arc::from(src), doc, create, if_seq)?;
         Ok((id, o))
     }
 
@@ -1115,7 +1244,7 @@ impl Server {
         let doc_as_upsert = body.get("doc_as_upsert").and_then(|x| x.as_bool()).unwrap_or(false);
         let current = index.get_doc(id, true)?;
         // what the write must still find in the index: the version that was merged, or no document at all
-        let based_on = current.as_ref().map(|(_, seq, _)| (*seq, 0));
+        let based_on = current.as_ref().map(|(_, seq, _)| (*seq, crate::index::PRIMARY_TERM));
         let merged = match (current, doc) {
             (Some((src, seq, ver)), Some(d)) => {
                 let mut cur: J =
@@ -1181,8 +1310,16 @@ impl Server {
         let mut errors = false;
         let mut touched: Vec<Arc<Index>> = Vec::new();
         // parse lines: (action, index, id, source)
-        // (action, index, id, source, retry_on_conflict)
-        let mut ops: Vec<(String, String, Option<String>, Option<&[u8]>, u32)> = Vec::new();
+        // (action, index, id, source, retry_on_conflict, if_seq_no + if_primary_term)
+        type Op<'b> = (
+            String,
+            String,
+            Option<String>,
+            Option<&'b [u8]>,
+            u32,
+            Option<(u64, u64)>,
+        );
+        let mut ops: Vec<Op> = Vec::new();
         while let Some(line) = lines.next() {
             let meta: J = serde_json::from_slice(line).map_err(|e| {
                 EsError::illegal(format!(
@@ -1215,14 +1352,14 @@ impl Server {
                 other => return Err(EsError::illegal(format!("Malformed action/metadata line [{}], expected one of [create, delete, index, update] but found [{other}]", ops.len() + 1))),
             };
             let retry = m.get("retry_on_conflict").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-            ops.push((action.clone(), idx, id, src, retry));
+            ops.push((action.clone(), idx, id, src, retry, Self::cas_meta(m)?));
         }
         // parse documents in parallel; apply in order
         type Prepared = EsResult<(Arc<Index>, Option<crate::index::ParsedDoc>)>;
         let prepared: Vec<Prepared> = self.pool.install(|| {
             use rayon::prelude::*;
             ops.par_iter()
-                .map(|(action, idx, _, src, _)| {
+                .map(|(action, idx, _, src, _, _)| {
                     let index = self.write_target(idx)?;
                     let parsed = match (action.as_str(), src) {
                         ("index" | "create", Some(s)) => {
@@ -1242,7 +1379,7 @@ impl Server {
                 })
                 .collect()
         });
-        for ((action, idx, id, src, retry), prep) in ops.iter().zip(prepared) {
+        for ((action, idx, id, src, retry, cas), prep) in ops.iter().zip(prepared) {
             let res: EsResult<(Arc<Index>, String, crate::index::OpOutcome, u16)> = (|| {
                 let (index, parsed) = prep?;
                 match action.as_str() {
@@ -1254,7 +1391,7 @@ impl Server {
                             Arc::from(src),
                             parsed.unwrap_or_default(),
                             action == "create",
-                            None,
+                            *cas,
                         )?;
                         let st = if matches!(o.result, OpResult::Created) {
                             201
@@ -1271,7 +1408,7 @@ impl Server {
                                 "Validation Failed: 1: id is missing;",
                             )
                         })?;
-                        let o = index.delete_doc(&id)?;
+                        let o = index.delete_doc_cas(&id, *cas)?;
                         let st = if matches!(o.result, OpResult::NotFound) {
                             404
                         } else {
@@ -1319,7 +1456,13 @@ impl Server {
     fn index_one(&self, req: &Request, idx: &str, id: Option<&&str>, create: bool) -> EsResult<Response> {
         let index = self.write_target(idx)?;
         let create = create || req.param("op_type") == Some("create");
-        let (id, o) = self.do_index(&index, id.map(|s| s.to_string()), &req.body, create)?;
+        let (id, o) = self.do_index(
+            &index,
+            id.map(|s| s.to_string()),
+            &req.body,
+            create,
+            Self::cas_param(req)?,
+        )?;
         self.after_write(req, std::slice::from_ref(&index))?;
         let mut b = Self::item_ok(&index, &id, &o, 0, Self::forced(req));
         if let Some(x) = b.as_object_mut() {
@@ -1338,7 +1481,7 @@ impl Server {
             .cat()
             .write_index(idx)?
             .ok_or_else(|| EsError::index_not_found(idx))?;
-        let o = index.delete_doc(id)?;
+        let o = index.delete_doc_cas(id, Self::cas_param(req)?)?;
         self.after_write(req, std::slice::from_ref(&index))?;
         let mut b = Self::item_ok(&index, id, &o, 0, Self::forced(req));
         if let Some(x) = b.as_object_mut() {
@@ -2434,7 +2577,7 @@ mod server_tests {
             Arc::from(&b"{\"a\":3}"[..]),
             index.parse_doc(&json!({"a": 3})).unwrap(),
             false,
-            Some((seq, 0)),
+            Some((seq, crate::index::PRIMARY_TERM)),
         );
         assert_eq!(stale.err().map(|e| e.status), Some(409));
         // an upsert racing with a creation is a conflict too, not a silent overwrite
@@ -3245,6 +3388,290 @@ mod server_tests {
         assert_eq!(sq("quick", json!({})), "1,2,3");
         assert_eq!(sq("\"open (", title.clone()), "");
         assert_eq!(sq("fox (", title), "1,2");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn optimistic_concurrency_and_versions_in_hits() {
+        let (s, dir) = server();
+        let (_, v) = call(&s, "PUT", "/occ/_doc/1?refresh=true", r#"{"a":1}"#);
+        let (seq, term) = (v["_seq_no"].as_u64().unwrap(), v["_primary_term"].as_u64().unwrap());
+        // the hit carries what a conditional write needs
+        let (_, h) = call(
+            &s,
+            "POST",
+            "/occ/_search",
+            r#"{"seq_no_primary_term":true,"version":true}"#,
+        );
+        let hit = &h["hits"]["hits"][0];
+        assert_eq!(
+            (&hit["_seq_no"], &hit["_primary_term"], &hit["_version"]),
+            (&json!(seq), &json!(term), &json!(1))
+        );
+        assert!(call(&s, "POST", "/occ/_search", "").1["hits"]["hits"][0]
+            .get("_seq_no")
+            .is_none());
+        // a write conditioned on the current sequence number goes through once
+        let cond = format!("if_seq_no={seq}&if_primary_term={term}");
+        assert_eq!(call(&s, "PUT", &format!("/occ/_doc/1?{cond}"), r#"{"a":2}"#).0, 200);
+        let (st, e) = call(&s, "PUT", &format!("/occ/_doc/1?{cond}"), r#"{"a":3}"#);
+        assert_eq!(
+            (st, &e["error"]["type"]),
+            (409, &json!("version_conflict_engine_exception"))
+        );
+        assert_eq!(call(&s, "DELETE", &format!("/occ/_doc/1?{cond}"), "").0, 409);
+        assert_eq!(call(&s, "GET", "/occ/_doc/1", "").1["_source"], json!({"a": 2}));
+        // both parameters or neither
+        assert_eq!(call(&s, "PUT", "/occ/_doc/1?if_seq_no=1", r#"{"a":3}"#).0, 400);
+        // the same in bulk, per item
+        let cur = call(&s, "GET", "/occ/_doc/1", "").1["_seq_no"].as_u64().unwrap();
+        let bulk = format!(
+            "{{\"index\":{{\"_index\":\"occ\",\"_id\":\"1\",\"if_seq_no\":{seq},\"if_primary_term\":1}}}}\n{{\"a\":9}}\n{{\"delete\":{{\"_index\":\"occ\",\"_id\":\"1\",\"if_seq_no\":{cur},\"if_primary_term\":1}}}}\n"
+        );
+        let (_, v) = call(&s, "POST", "/_bulk", &bulk);
+        assert_eq!(
+            (&v["items"][0]["index"]["status"], &v["items"][1]["delete"]["status"]),
+            (&json!(409), &json!(200))
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn by_query_operations() {
+        let (s, dir) = server();
+        call(&s, "POST", "/_bulk?refresh=true", &bulk_body("src", 50));
+        let count = |index: &str, q: &str| call(&s, "GET", &format!("/{index}/_count?q={q}"), "").1["count"].clone();
+        // bulk_body: k = g{i % 7}, v = i + 0.25, t = "word{i % 3} common"
+        assert_eq!(count("src", "k:g1"), json!(7));
+
+        // delete by query, in small batches
+        let (st, v) = call(
+            &s,
+            "POST",
+            "/src/_delete_by_query?refresh=true&scroll_size=3",
+            r#"{"query":{"term":{"k.keyword":"g1"}}}"#,
+        );
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(
+            (&v["total"], &v["deleted"], &v["batches"], &v["version_conflicts"]),
+            (&json!(7), &json!(7), &json!(3), &json!(0))
+        );
+        assert_eq!(v["failures"], json!([]));
+        assert_eq!((count("src", "k:g1"), count("src", "*")), (json!(0), json!(43)));
+        // max_docs, and the URL query form
+        let (_, v) = call(&s, "POST", "/src/_delete_by_query?refresh=true&max_docs=2&q=k:g2", "");
+        assert_eq!((&v["total"], &v["deleted"]), (&json!(2), &json!(2)));
+        assert_eq!(count("src", "k:g2"), json!(5));
+        assert_eq!(call(&s, "POST", "/src/_delete_by_query", "{}").0, 400);
+        assert_eq!(
+            call(
+                &s,
+                "POST",
+                "/src/_delete_by_query?conflicts=maybe",
+                r#"{"query":{"match_all":{}}}"#
+            )
+            .0,
+            400
+        );
+        assert_eq!(
+            call(&s, "POST", "/nope/_delete_by_query", r#"{"query":{"match_all":{}}}"#).0,
+            404
+        );
+
+        // reindex: a filtered copy with a subset of fields
+        let body = r#"{"source":{"index":"src","query":{"term":{"k.keyword":"g3"}},"_source":["k","v"],"size":4},"dest":{"index":"dst"}}"#;
+        let (st, v) = call(&s, "POST", "/_reindex?refresh=true", body);
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(
+            (&v["total"], &v["created"], &v["updated"], &v["batches"]),
+            (&json!(7), &json!(7), &json!(0), &json!(2))
+        );
+        assert_eq!(count("dst", "*"), json!(7));
+        let (_, d) = call(&s, "GET", "/dst/_doc/d3", "");
+        assert_eq!(d["_source"], json!({"k": "g3", "v": 3.25}));
+        // again: the documents exist — updated by default, conflicts with op_type create
+        let (_, v) = call(&s, "POST", "/_reindex?refresh=true", body);
+        assert_eq!((&v["created"], &v["updated"]), (&json!(0), &json!(7)));
+        let create = r#"{"source":{"index":"src","query":{"term":{"k.keyword":"g3"}}},"dest":{"index":"dst","op_type":"create"}}"#;
+        let (st, v) = call(&s, "POST", "/_reindex", create);
+        assert_eq!(st, 409, "{v}");
+        assert!(v["version_conflicts"].as_u64().unwrap() >= 1 && !v["failures"].as_array().unwrap().is_empty());
+        let proceed = r#"{"conflicts":"proceed","source":{"index":"src","query":{"terms":{"k.keyword":["g3","g4"]}}},"dest":{"index":"dst","op_type":"create"}}"#;
+        let (st, v) = call(&s, "POST", "/_reindex?refresh=true", proceed);
+        assert_eq!(
+            (st, &v["version_conflicts"], &v["created"]),
+            (200, &json!(7), &json!(7))
+        );
+        assert_eq!(count("dst", "*"), json!(14));
+        for bad in [
+            r#"{"source":{"index":"src"},"dest":{"index":"src"}}"#,
+            r#"{"source":{"index":"src"}}"#,
+            r#"{"source":{"index":"src","remote":{"host":"http://x"}},"dest":{"index":"y"}}"#,
+            r#"{"source":{"index":"src"},"dest":{"index":"y"},"script":{"source":"ctx._source.a = 1"}}"#,
+        ] {
+            assert_eq!(call(&s, "POST", "/_reindex", bad).0, 400, "{bad}");
+        }
+
+        // update by query re-indexes documents in place: a field added to the mapping becomes searchable
+        call(
+            &s,
+            "PUT",
+            "/dst/_mapping",
+            r#"{"properties":{"k":{"type":"text","fields":{"raw":{"type":"keyword"}}}}}"#,
+        );
+        let (st, v) = call(
+            &s,
+            "POST",
+            "/dst/_update_by_query?refresh=true",
+            r#"{"query":{"match":{"k":"g3"}}}"#,
+        );
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(
+            (&v["total"], &v["updated"], &v["version_conflicts"]),
+            (&json!(7), &json!(7), &json!(0))
+        );
+        assert_eq!(call(&s, "GET", "/dst/_doc/d3", "").1["_version"], json!(3));
+        assert_eq!(
+            call(
+                &s,
+                "POST",
+                "/dst/_update_by_query",
+                r#"{"script":{"source":"ctx._source.a++"}}"#
+            )
+            .0,
+            400
+        );
+
+        // a document changed after the snapshot was taken is a version conflict
+        let index = s.cat().indices.get("dst").cloned().unwrap();
+        let before = index.get_doc("d4", true).unwrap().unwrap().1;
+        call(&s, "PUT", "/dst/_doc/d4", r#"{"k":"g4","v":0}"#);
+        let stale = format!(
+            "{{\"delete\":{{\"_index\":\"dst\",\"_id\":\"d4\",\"if_seq_no\":{before},\"if_primary_term\":1}}}}\n"
+        );
+        assert_eq!(
+            call(&s, "POST", "/_bulk", &stale).1["items"][0]["delete"]["status"],
+            json!(409)
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn index_templates_shape_new_indices() {
+        let (s, dir) = server();
+        let put = |path: &str, body: J| call(&s, "PUT", path, &body.to_string());
+        assert_eq!(put("/_component_template/base", json!({"template": {"settings": {"number_of_shards": 2}, "mappings": {"properties": {"ts": {"type": "date"}}}}})).0, 200);
+        let tpl = json!({"index_patterns": ["logs-*"], "priority": 5, "composed_of": ["base"],
+                         "template": {"mappings": {"properties": {"level": {"type": "keyword"}}}, "aliases": {"logs": {}}}});
+        assert_eq!(put("/_index_template/logs", tpl).0, 200);
+        assert_eq!(call(&s, "HEAD", "/_index_template/logs", "").0, 200);
+        assert_eq!(call(&s, "HEAD", "/_index_template/nope", "").0, 404);
+        assert_eq!(
+            call(&s, "GET", "/_index_template/logs", "").1["index_templates"][0]["index_template"]["priority"],
+            json!(5)
+        );
+        assert_eq!(
+            call(&s, "GET", "/_component_template", "").1["component_templates"][0]["name"],
+            json!("base")
+        );
+        assert_eq!(call(&s, "GET", "/_index_template/nope", "").0, 404);
+        // an explicit create: the request overrides and extends the template
+        assert_eq!(
+            put(
+                "/logs-2026",
+                json!({"settings": {"number_of_shards": 1}, "mappings": {"properties": {"msg": {"type": "text"}}}})
+            )
+            .0,
+            200
+        );
+        let (_, m) = call(&s, "GET", "/logs-2026/_mapping", "");
+        let props = &m["logs-2026"]["mappings"]["properties"];
+        assert_eq!(
+            (&props["ts"]["type"], &props["level"]["type"], &props["msg"]["type"]),
+            (&json!("date"), &json!("keyword"), &json!("text"))
+        );
+        let (_, st) = call(&s, "GET", "/logs-2026/_settings", "");
+        assert_eq!(st["logs-2026"]["settings"]["index"]["number_of_shards"], json!("1"));
+        // a write to a missing index creates it from the template
+        assert_eq!(
+            call(
+                &s,
+                "PUT",
+                "/logs-auto/_doc/1?refresh=true",
+                r#"{"level":"warn","ts":"2026-01-01"}"#
+            )
+            .0,
+            201
+        );
+        let (_, st) = call(&s, "GET", "/logs-auto/_settings", "");
+        assert_eq!(st["logs-auto"]["settings"]["index"]["number_of_shards"], json!("2"));
+        // `level` is a keyword by the template, not text + keyword by dynamic mapping
+        assert_eq!(
+            call(&s, "GET", "/logs-auto/_count?q=level:warn", "").1["count"],
+            json!(1)
+        );
+        let (_, m) = call(&s, "GET", "/logs-auto/_mapping", "");
+        assert_eq!(
+            m["logs-auto"]["mappings"]["properties"]["level"]["type"],
+            json!("keyword")
+        );
+        // the alias of the template covers both indices
+        assert_eq!(call(&s, "GET", "/logs/_count", "").1["count"], json!(1));
+        assert!(call(&s, "GET", "/_alias/logs", "").1.get("logs-2026").is_some());
+        // an index no template matches is untouched
+        assert_eq!(put("/other", json!({})).0, 200);
+        assert_eq!(
+            call(&s, "GET", "/other/_settings", "").1["other"]["settings"]["index"]["number_of_shards"],
+            json!("1")
+        );
+        // simulate, conflicts, removal
+        let (_, sim) = call(&s, "POST", "/_index_template/_simulate_index/logs-x", "");
+        assert_eq!(sim["template"]["settings"]["index.number_of_shards"], json!(2));
+        assert_eq!(
+            put(
+                "/_index_template/clash",
+                json!({"index_patterns": ["logs-2*"], "priority": 5})
+            )
+            .0,
+            400
+        );
+        assert_eq!(call(&s, "DELETE", "/_component_template/base", "").0, 400);
+        assert_eq!(
+            call(
+                &s,
+                "PUT",
+                "/_index_template/logs?create",
+                r#"{"index_patterns":["z*"]}"#
+            )
+            .0,
+            400
+        );
+        assert_eq!(call(&s, "DELETE", "/_index_template/logs", "").0, 200);
+        assert_eq!(call(&s, "DELETE", "/_index_template/logs", "").0, 404);
+        assert_eq!(call(&s, "DELETE", "/_component_template/base", "").0, 200);
+        // legacy templates
+        assert_eq!(
+            put(
+                "/_template/old",
+                json!({"index_patterns": ["m-*"], "settings": {"number_of_shards": 3}})
+            )
+            .0,
+            200
+        );
+        assert_eq!(
+            call(&s, "GET", "/_template/old", "").1["old"]["index_patterns"],
+            json!(["m-*"])
+        );
+        assert_eq!(call(&s, "GET", "/_template/none", "").0, 404);
+        put("/m-1", json!({}));
+        assert_eq!(
+            call(&s, "GET", "/m-1/_settings", "").1["m-1"]["settings"]["index"]["number_of_shards"],
+            json!("3")
+        );
+        // templates survive a restart
+        let mut last = String::new();
+        s.save_catalog(&mut last).unwrap();
+        assert!(last.contains("\"old\""));
         let _ = std::fs::remove_dir_all(dir);
     }
 }
