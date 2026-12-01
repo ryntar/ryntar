@@ -803,8 +803,22 @@ pub fn search_with(exec: &dyn ShardExec, req: &SearchReq, pool: &rayon::ThreadPo
     let k = req.from + req.size;
     let after = req.search_after.as_ref().map(|a| after_keys(&specs, a)).transpose()?;
     let n = exec.shards();
+    // шарды — задачами в порядке поступления (FIFO): задачи более ранних запросов не вытесняются новыми
+    let slots: Vec<std::sync::Mutex<Option<EsResult<ShardResult>>>> = (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+    if n == 1 {
+        *slots[0].lock().unwrap_or_else(|p| p.into_inner()) = Some(exec.query(0, req, &specs, k, after.as_ref()));
+    } else {
+        pool.scope_fifo(|sc| {
+            for (i, slot) in slots.iter().enumerate() {
+                let (specs, after) = (&specs, after.as_ref());
+                sc.spawn_fifo(move |_| {
+                    *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(exec.query(i, req, specs, k, after));
+                });
+            }
+        });
+    }
     let results: Vec<EsResult<ShardResult>> =
-        pool.install(|| (0..n).into_par_iter().map(|i| exec.query(i, req, &specs, k, after.as_ref())).collect());
+        slots.into_iter().map(|m| m.into_inner().unwrap_or_else(|p| p.into_inner()).unwrap_or_else(|| Err(EsError::new(500, "exception", "shard task lost")))).collect();
     let mut total = 0u64;
     let mut all: Vec<Cand> = Vec::new();
     let mut shard_aggs = Vec::new();
