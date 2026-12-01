@@ -656,14 +656,26 @@ fn met_add(m: &mut Met, kind: MetricKind, v: Option<f64>) {
 }
 
 /// Плотный цикл для корневой агрегации, если её форма поддержана; иначе false (общий построчный путь).
-fn fast_collect(d: &AggDef, p: &mut Prep, s: &mut St, docs: &RoaringBitmap) -> bool {
+fn fast_collect(d: &AggDef, p: &mut Prep, s: &mut St, docs: &RoaringBitmap, rows: u32) -> bool {
+    // запрос покрывает весь сегмент: идём по диапазону строк, без итератора битовой карты
+    // (две статически скомпилированные версии цикла, без виртуального вызова на строку)
+    if docs.len() == rows as u64 {
+        fast_inner(d, p, s, 0..rows)
+    } else {
+        fast_inner(d, p, s, docs.iter())
+    }
+}
+
+fn fast_inner<I: Iterator<Item = u32>>(d: &AggDef, p: &mut Prep, s: &mut St, it: I) -> bool {
+    let mut it = Some(it);
+    let mut rows_of = || it.take().into_iter().flatten();
     match (&d.kind, s) {
         (Kind::Metric { kind, missing: None, .. }, St::Met(m)) if d.subs.is_empty() => {
             let col = NumCol::of(p.dv.as_deref());
             if matches!(col, NumCol::None) {
                 return false;
             }
-            for row in docs {
+            for row in rows_of() {
                 met_add(m, *kind, col.get(row as usize));
             }
             true
@@ -673,7 +685,7 @@ fn fast_collect(d: &AggDef, p: &mut Prep, s: &mut St, docs: &RoaringBitmap) -> b
             if p.seen.is_empty() {
                 p.seen = vec![0u64; dict.len().div_ceil(64)];
             }
-            for row in docs {
+            for row in rows_of() {
                 let r = row as usize;
                 if r < codes.len() && valid.as_ref().is_none_or(|b| b.get(r)) {
                     let c = codes[r] as usize;
@@ -699,7 +711,7 @@ fn fast_collect(d: &AggDef, p: &mut Prep, s: &mut St, docs: &RoaringBitmap) -> b
                 }
             }
             let mut slots = vec![u32::MAX; dict.len()];
-            for row in docs {
+            for row in rows_of() {
                 let r = row as usize;
                 if r >= codes.len() || !valid.as_ref().is_none_or(|b| b.get(r)) {
                     continue;
@@ -985,7 +997,7 @@ impl ShardAggs {
         // один плотный цикл по строкам на агрегацию, без разбора вариантов на каждой строке
         let mut generic: Vec<usize> = Vec::new();
         for (i, d) in self.defs.iter().enumerate() {
-            if !fast_collect(d, &mut preps[i], &mut self.states[i], docs) {
+            if !fast_collect(d, &mut preps[i], &mut self.states[i], docs, st.seg.rows) {
                 generic.push(i);
             }
         }
