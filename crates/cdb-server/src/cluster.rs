@@ -624,6 +624,8 @@ pub struct NodeConf {
     pub data: bool,
     pub masters: Vec<(String, String)>,
     pub store_url: String,
+    /// write-ahead journal of acknowledged operations in the object store (survives the loss of every copy)
+    pub wal: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1280,7 +1282,11 @@ impl Node {
             Some((mname, m)) => {
                 self.install_manifest(&index, shard, &m)?;
                 self.set_base(uuid, shard, Some(mname));
+                if primary {
+                    self.replay_wal(&index, shard, m["seq"].as_u64().unwrap_or(0))?;
+                }
             }
+            None if primary && self.replay_wal(&index, shard, 0)? > 0 => {}
             None => {
                 let published = self
                     .sm
@@ -1403,6 +1409,43 @@ impl Node {
         Ok(())
     }
 
+    /// Replay journal objects with operations newer than `upto` (the installed manifest) into the shard buffer.
+    /// Returns the number of operations applied. Journals of all terms are applied in (term, seq) order.
+    fn replay_wal(&self, index: &Arc<Index>, shard: u32, upto: u64) -> EsResult<usize> {
+        let names = self.store.list(&format!("idx/{}/{shard}/wal/", index.uuid))?;
+        let mut parsed: Vec<(u64, u64, u64, String)> = names
+            .into_iter()
+            .filter_map(|n| {
+                let f = n.rsplit('/').next()?.strip_suffix(".bin")?.to_string();
+                let mut it = f.split('-');
+                let (t, lo, hi) = (it.next()?.parse().ok()?, it.next()?.parse().ok()?, it.next()?.parse().ok()?);
+                Some((t, lo, hi, n))
+            })
+            .filter(|x| x.2 > upto)
+            .collect();
+        parsed.sort();
+        let mut applied = 0;
+        for (_, _, _, name) in parsed {
+            let b = self.store.get(&name)?.ok_or_else(|| EsError::new(503, "storage_exception", format!("journal vanished: {name}")))?;
+            let ops: Vec<ReplicaOp> = bincode::deserialize(&b).map_err(err500)?;
+            for op in &ops {
+                let q = match op {
+                    ReplicaOp::Index { seq_no, .. } | ReplicaOp::Delete { seq_no, .. } => *seq_no,
+                };
+                if q > upto {
+                    index.apply_replica_op(shard, op)?;
+                    applied += 1;
+                }
+            }
+        }
+        if applied > 0 {
+            cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Info, "journal replayed";
+                index = index.name.as_str(), shard = shard as u64, ops = applied as u64);
+            crate::obs::count("wal_replayed_ops_total", &[("index", &index.name)], applied as u64);
+        }
+        Ok(applied)
+    }
+
     /// Object-store garbage collection (at most once a minute per shard): delete segment objects that are not
     /// referenced by any retained manifest and are not in the primary's current snapshot. Snapshots keep own copies.
     fn gc_segments(&self, index: &Arc<Index>, shard: u32) {
@@ -1428,6 +1471,22 @@ impl Node {
             }
         }
         let mut deleted = 0u64;
+        // journals fully covered by every retained manifest (seq ≤ the oldest retained manifest's seq)
+        let min_seq = names
+            .iter()
+            .filter(|n| n.contains("/manifest-"))
+            .filter_map(|m| self.store.get(m).ok().flatten())
+            .filter_map(|b| serde_json::from_slice::<J>(&b).ok())
+            .filter_map(|v| v["seq"].as_u64())
+            .min();
+        if let Some(ms) = min_seq {
+            for n in names.iter().filter(|n| n.contains("/wal/")) {
+                let hi = n.rsplit('/').next().and_then(|f| f.split('-').nth(2)).and_then(|x| x.parse::<u64>().ok());
+                if hi.is_some_and(|h| h <= ms) && self.store.delete(n).is_ok() {
+                    deleted += 1;
+                }
+            }
+        }
         for n in names.iter().filter(|n| n.contains("/seg-")) {
             let rel = n.strip_prefix("idx/").unwrap_or(n);
             let base = rel.rsplit_once('.').map(|x| x.0).unwrap_or(rel);
@@ -2605,7 +2664,23 @@ fn shard_bulk(n: &Node, b: &J) -> EsResult<J> {
                         )
                     })?;
             }
-            if need_durable {
+            if n.conf.wal {
+                // journal object before the acknowledgement: an empty primary recovering from storage replays the
+                // journals newer than the manifest (ADR-0032); removed by GC once a manifest covers them
+                let (lo, hi) = rops.iter().fold((u64::MAX, 0u64), |(lo, hi), op| {
+                    let q = match op {
+                        ReplicaOp::Index { seq_no, .. } | ReplicaOp::Delete { seq_no, .. } => *seq_no,
+                    };
+                    (lo.min(q), hi.max(q))
+                });
+                let name = format!("idx/{uuid}/{sh}/wal/{:010}-{lo:016}-{hi:016}-{}.bin", r.term, util::new_id());
+                let bytes = bincode::serialize(&rops).map_err(err500)?;
+                n.store.put(&name, &bytes).map_err(|e| {
+                    EsError::new(503, "translog_exception", format!("[{}][{sh}] journal not persisted: {}", index.name, e.reason))
+                })?;
+                crate::obs::count("wal_writes_total", &[("index", &index.name)], 1);
+            }
+            if need_durable && !n.conf.wal {
                 drop(_g);
                 crate::obs::count("degraded_sync_publishes_total", &[("index", &index.name)], 1);
                 n.publish(&index, sh)?;

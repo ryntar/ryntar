@@ -234,6 +234,8 @@ fn main() {
                 "COREDB_STORE",
                 &format!("file://{}/objects", cfg.data_dir.display()),
             ),
+            // store (default): every acknowledged shard bulk is journaled in the object store; off: replicas only
+            wal: flag(&rest, "wal", "COREDB_WAL", "store") != "off",
         };
         match cluster::Node::start(conf, server.clone(), cfg.data_dir.join("cluster"), stop.clone()) {
             Ok(n) => {
