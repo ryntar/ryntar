@@ -1,5 +1,5 @@
 # coredb-server image on Alpine (static musl binary).
-#   docker buildx build --platform linux/amd64,linux/arm64 -f deploy/docker/Dockerfile.alpine -t danijar2000/ryntar:latest .
+#   docker buildx build --platform linux/amd64,linux/arm64 -f deploy/docker/Dockerfile.alpine -t ryntar/ryntar:latest .
 # Each platform is compiled natively (on a matching runner, or under QEMU emulation).
 ARG ALPINE_VERSION=3.24
 
