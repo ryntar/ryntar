@@ -617,6 +617,118 @@ fn key_of(p: &mut Prep, row: usize) -> Option<TKey> {
     }
 }
 
+/// Числовая колонка как срезы (без разбора варианта на каждой строке).
+enum NumCol<'a> {
+    F(&'a [f64], Option<&'a cdb_codec::Bitmap>),
+    I(&'a [i64], Option<&'a cdb_codec::Bitmap>),
+    None,
+}
+
+impl NumCol<'_> {
+    fn of(dv: Option<&Dv>) -> NumCol<'_> {
+        match dv {
+            Some(Dv::F { vals, valid }) => NumCol::F(vals, valid.as_ref()),
+            Some(Dv::I { vals, valid }) => NumCol::I(vals, valid.as_ref()),
+            _ => NumCol::None,
+        }
+    }
+    #[inline(always)]
+    fn get(&self, r: usize) -> Option<f64> {
+        match self {
+            NumCol::F(v, b) => (r < v.len() && b.is_none_or(|b| b.get(r))).then(|| v[r]),
+            NumCol::I(v, b) => (r < v.len() && b.is_none_or(|b| b.get(r))).then(|| v[r] as f64),
+            NumCol::None => None,
+        }
+    }
+}
+
+#[inline(always)]
+fn met_add(m: &mut Met, kind: MetricKind, v: Option<f64>) {
+    // то же, что ветка Metric в collect_one (без параметра missing)
+    if let Some(v) = v {
+        m.count += 1;
+        if kind != MetricKind::ValueCount {
+            m.sum.add(v);
+            m.min = m.min.min(v);
+            m.max = m.max.max(v);
+        }
+    }
+}
+
+/// Плотный цикл для корневой агрегации, если её форма поддержана; иначе false (общий построчный путь).
+fn fast_collect(d: &AggDef, p: &mut Prep, s: &mut St, docs: &RoaringBitmap) -> bool {
+    match (&d.kind, s) {
+        (Kind::Metric { kind, missing: None, .. }, St::Met(m)) if d.subs.is_empty() => {
+            let col = NumCol::of(p.dv.as_deref());
+            if matches!(col, NumCol::None) {
+                return false;
+            }
+            for row in docs {
+                met_add(m, *kind, col.get(row as usize));
+            }
+            true
+        }
+        (Kind::Cardinality { .. }, St::Card(_)) => {
+            let Some(Dv::K { codes, valid, dict }) = p.dv.as_deref() else { return false };
+            if p.seen.is_empty() {
+                p.seen = vec![0u64; dict.len().div_ceil(64)];
+            }
+            for row in docs {
+                let r = row as usize;
+                if r < codes.len() && valid.as_ref().is_none_or(|b| b.get(r)) {
+                    let c = codes[r] as usize;
+                    p.seen[c >> 6] |= 1u64 << (c & 63);
+                }
+            }
+            true
+        }
+        (Kind::Terms { missing: None, .. }, St::Terms { buckets, .. }) if p.const_key.is_none() => {
+            let Some(Dv::K { codes, valid, dict }) = p.dv.as_deref() else { return false };
+            // подагрегации: только простые метрики по числовым колонкам без missing
+            let mut subs: Vec<(MetricKind, NumCol<'_>)> = Vec::with_capacity(d.subs.len());
+            for (sd, sp) in d.subs.iter().zip(p.subs.iter()) {
+                match &sd.kind {
+                    Kind::Metric { kind, missing: None, .. } if sd.subs.is_empty() => {
+                        let col = NumCol::of(sp.dv.as_deref());
+                        if matches!(col, NumCol::None) {
+                            return false;
+                        }
+                        subs.push((*kind, col));
+                    }
+                    _ => return false,
+                }
+            }
+            let mut slots = vec![u32::MAX; dict.len()];
+            for row in docs {
+                let r = row as usize;
+                if r >= codes.len() || !valid.as_ref().is_none_or(|b| b.get(r)) {
+                    continue;
+                }
+                let c = codes[r] as usize;
+                let idx = match slots[c] {
+                    u32::MAX => {
+                        let e = buckets.entry(TKey::S(dict[c].clone()));
+                        let i = e.index();
+                        e.or_insert_with(|| Bucket { count: 0, subs: d.subs.iter().map(new_state).collect() });
+                        slots[c] = i as u32;
+                        i
+                    }
+                    i => i as usize,
+                };
+                let Some((_, b)) = buckets.get_index_mut(idx) else { continue };
+                b.count += 1;
+                for (j, (kind, col)) in subs.iter().enumerate() {
+                    if let St::Met(m) = &mut b.subs[j] {
+                        met_add(m, *kind, col.get(r));
+                    }
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 fn collect_one(
     d: &AggDef,
     p: &mut Prep,
@@ -869,11 +981,20 @@ impl ShardAggs {
         for p in preps.iter_mut() {
             p.root = true;
         }
-        // быстрый путь: метрики верхнего уровня без подагрегаций — по колонке целиком
-        for row in docs {
-            let score = scores.map_or(0.0, |s| s[row as usize]);
-            for (i, d) in self.defs.iter().enumerate() {
-                collect_one(d, &mut preps[i], &mut self.states[i], row, score, ctx, st)?;
+        // колоночные сборщики для частых корневых форм (terms по keyword с метриками, метрики, cardinality):
+        // один плотный цикл по строкам на агрегацию, без разбора вариантов на каждой строке
+        let mut generic: Vec<usize> = Vec::new();
+        for (i, d) in self.defs.iter().enumerate() {
+            if !fast_collect(d, &mut preps[i], &mut self.states[i], docs) {
+                generic.push(i);
+            }
+        }
+        if !generic.is_empty() {
+            for row in docs {
+                let score = scores.map_or(0.0, |s| s[row as usize]);
+                for &i in &generic {
+                    collect_one(&self.defs[i], &mut preps[i], &mut self.states[i], row, score, ctx, st)?;
+                }
             }
         }
         // встреченные коды корневых cardinality → значения
