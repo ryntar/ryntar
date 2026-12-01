@@ -16,7 +16,7 @@ roaring.workspace = true
 rayon.workspace = true
 signal-hook.workspace = true
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value", "preserve_order"] }
-flate2 = "1"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 unicode-segmentation = "1"
 unicode-general-category = "1"
 unicode-normalization.workspace = true
