@@ -291,7 +291,9 @@ impl SearchReq {
     }
 
     fn needs_scores(&self) -> bool {
-        !self.explicit_sort || self.track_scores || self.sort.iter().any(|s| matches!(s.field, SortField::Score))
+        // без выдачи (size 0) счёт нужен только агрегациям, которые его читают (top_hits)
+        let hits = self.size > 0 || self.aggs.as_ref().is_some_and(|a| a.to_string().contains("\"top_hits\""));
+        hits && (!self.explicit_sort || self.track_scores || self.sort.iter().any(|s| matches!(s.field, SortField::Score)))
     }
 }
 
