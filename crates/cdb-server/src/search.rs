@@ -6,10 +6,10 @@ use crate::index::{Dv, Index, SegState, ShardSnapshot};
 use crate::mapping::{FType, FieldDef};
 use crate::query::{self, ShardCtx, Q};
 use rayon::prelude::*;
-use std::time::Instant;
 use serde_json::{json, Map, Value as J};
 use std::cmp::Ordering;
 use std::sync::Arc;
+use std::time::Instant;
 
 /// Цель поиска: шард конкретного индекса в зафиксированном снимке.
 #[derive(Clone)]
@@ -293,8 +293,14 @@ impl SearchReq {
 
     fn needs_scores(&self) -> bool {
         // без выдачи (size 0) счёт нужен только агрегациям, которые его читают (top_hits)
-        let hits = self.size > 0 || self.aggs.as_ref().is_some_and(|a| a.to_string().contains("\"top_hits\""));
-        hits && (!self.explicit_sort || self.track_scores || self.sort.iter().any(|s| matches!(s.field, SortField::Score)))
+        let hits = self.size > 0
+            || self
+                .aggs
+                .as_ref()
+                .is_some_and(|a| a.to_string().contains("\"top_hits\""));
+        hits && (!self.explicit_sort
+            || self.track_scores
+            || self.sort.iter().any(|s| matches!(s.field, SortField::Score)))
     }
 }
 
@@ -465,7 +471,7 @@ fn normalize_after(a: &SK, k: &SK) -> SK {
     }
 }
 
-#[derive(serde::Serialize, serde::Deserialize, )]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct ShardResult {
     pub total: u64,
     pub cands: Vec<Cand>,
@@ -498,17 +504,30 @@ pub fn run_shard(
         None => None,
     };
     // top-N по одному терму с отсечением блоков постингов по верхней границе счёта (без плотных векторов)
-    if agg.is_none() && req.post_filter.is_none() && after.is_none() && k > 0 && need_scores && specs.len() == 1 && matches!(specs[0].field, SortField::Score) && specs[0].desc {
+    if agg.is_none()
+        && req.post_filter.is_none()
+        && after.is_none()
+        && k > 0
+        && need_scores
+        && specs.len() == 1
+        && matches!(specs[0].field, SortField::Score)
+        && specs[0].desc
+    {
         if let Some((f, term, boost)) = ctx.single_term(&req.query)? {
             let sim = ctx.term_sim(f, &term, boost)?;
-            let mut heap: std::collections::BinaryHeap<(std::cmp::Reverse<u32>, i64, usize, u32)> = std::collections::BinaryHeap::new(); // (счёт↑ первым худший, doc↓)
+            let mut heap: std::collections::BinaryHeap<(std::cmp::Reverse<u32>, i64, usize, u32)> =
+                std::collections::BinaryHeap::new(); // (счёт↑ первым худший, doc↓)
             let mut doc_base = 0i64;
             for (si, st) in t.snap.segs.iter().enumerate() {
                 let tf = st.seg.text_field(f, &t.index.analyzers)?;
                 if let Some(p) = tf.term(&term) {
                     let no_del = st.deletes.is_none();
                     for (b, chunk) in p.docs.chunks(crate::text::BLOCK).enumerate() {
-                        let thr = if heap.len() >= k { heap.peek().map(|x| f32::from_bits(x.0 .0)) } else { None };
+                        let thr = if heap.len() >= k {
+                            heap.peek().map(|x| f32::from_bits(x.0 .0))
+                        } else {
+                            None
+                        };
                         if let (Some(th), Some(&(mf, mn)), true) = (thr, p.bmax.get(b), no_del) {
                             // позже идущие документы с равным счётом проигрывают: блок с границей <= порога пропускаем
                             if sim.score(mf as f32, mn) <= th {
@@ -541,9 +560,24 @@ pub fn run_shard(
                 }
                 doc_base += st.seg.rows as i64;
             }
-            let mut cands: Vec<Cand> = heap.into_iter().map(|(s, doc, si, row)| Cand { keys: vec![SK::Score(f32::from_bits(s.0))], shard_idx, seg: si, row, score: f32::from_bits(s.0), doc }).collect();
+            let mut cands: Vec<Cand> = heap
+                .into_iter()
+                .map(|(s, doc, si, row)| Cand {
+                    keys: vec![SK::Score(f32::from_bits(s.0))],
+                    shard_idx,
+                    seg: si,
+                    row,
+                    score: f32::from_bits(s.0),
+                    doc,
+                })
+                .collect();
             trim(&mut cands, specs, k);
-            return Ok(ShardResult { total, cands, aggs: None, max_score });
+            return Ok(ShardResult {
+                total,
+                cands,
+                aggs: None,
+                max_score,
+            });
         }
     }
     let mut doc_base = 0i64;
@@ -621,7 +655,14 @@ pub fn run_shard(
                 }
                 for (row, score) in sel {
                     let doc = doc_base + row as i64;
-                    cands.push(Cand { keys: make_keys(&srcs, row, score, doc, sd(row)), shard_idx, seg: si, row, score, doc });
+                    cands.push(Cand {
+                        keys: make_keys(&srcs, row, score, doc, sd(row)),
+                        shard_idx,
+                        seg: si,
+                        row,
+                        score,
+                        doc,
+                    });
                 }
                 if cands.len() > 4 * k + 1024 {
                     trim(&mut cands, specs, k);
@@ -781,7 +822,14 @@ pub fn score_json(s: f32) -> J {
 /// Исполнитель запросов к шардам: локальные снимки или удалённые копии (кластер).
 pub trait ShardExec: Sync {
     fn shards(&self) -> usize;
-    fn query(&self, i: usize, req: &SearchReq, specs: &[SortSpec], k: usize, after: Option<&Vec<SK>>) -> EsResult<ShardResult>;
+    fn query(
+        &self,
+        i: usize,
+        req: &SearchReq,
+        specs: &[SortSpec],
+        k: usize,
+        after: Option<&Vec<SK>>,
+    ) -> EsResult<ShardResult>;
     /// Выборка документов страницы (кандидаты в итоговом порядке).
     fn fetch(&self, page: &[Cand], req: &SearchReq, specs: &[SortSpec]) -> EsResult<Vec<J>>;
     /// (индекс, номер шарда, узел) — для описания сбоев
@@ -803,7 +851,15 @@ pub struct ReqCache {
 }
 
 pub static REQ_CACHE: std::sync::LazyLock<std::sync::Mutex<ReqCache>> = std::sync::LazyLock::new(|| {
-    std::sync::Mutex::new(ReqCache { map: Default::default(), bytes: 0, cap: 64 << 20, tick: 0, hits: 0, misses: 0, evictions: 0 })
+    std::sync::Mutex::new(ReqCache {
+        map: Default::default(),
+        bytes: 0,
+        cap: 64 << 20,
+        tick: 0,
+        hits: 0,
+        misses: 0,
+        evictions: 0,
+    })
 });
 
 impl ReqCache {
@@ -832,7 +888,9 @@ impl ReqCache {
             self.bytes -= old.0.len();
         }
         while self.bytes > self.cap {
-            let Some(victim) = self.map.iter().min_by_key(|e| e.1 .1).map(|e| e.0.clone()) else { break };
+            let Some(victim) = self.map.iter().min_by_key(|e| e.1 .1).map(|e| e.0.clone()) else {
+                break;
+            };
             if let Some((v, _)) = self.map.remove(&victim) {
                 self.bytes -= v.len() + victim.len();
                 self.evictions += 1;
@@ -848,9 +906,18 @@ impl ShardExec for Local<'_> {
     fn shards(&self) -> usize {
         self.0.len()
     }
-    fn query(&self, i: usize, req: &SearchReq, specs: &[SortSpec], k: usize, after: Option<&Vec<SK>>) -> EsResult<ShardResult> {
+    fn query(
+        &self,
+        i: usize,
+        req: &SearchReq,
+        specs: &[SortSpec],
+        k: usize,
+        after: Option<&Vec<SK>>,
+    ) -> EsResult<ShardResult> {
         let t = &self.0[i];
-        let Some(base) = &self.1 else { return run_shard(t, i, req, specs, k, after) };
+        let Some(base) = &self.1 else {
+            return run_shard(t, i, req, specs, k, after);
+        };
         let key = format!("{}/{}/{}/{i}/{k}/{base}", t.index.uuid, t.shard, t.snap.version);
         let hit = REQ_CACHE.lock().ok().and_then(|mut c| c.get(&key));
         if let Some(b) = hit {
@@ -881,7 +948,12 @@ impl ShardExec for Local<'_> {
 pub fn effective_specs(req: &SearchReq) -> Vec<SortSpec> {
     let mut specs = req.sort.clone();
     if specs.is_empty() {
-        specs.push(SortSpec { field: SortField::Score, desc: true, missing_first: false, missing_value: None });
+        specs.push(SortSpec {
+            field: SortField::Score,
+            desc: true,
+            missing_first: false,
+            missing_value: None,
+        });
     }
     specs
 }
@@ -891,13 +963,23 @@ pub fn search(targets: &[Target], req: &SearchReq, pool: &rayon::ThreadPool) -> 
 }
 
 /// Поиск с кэшем результатов шардов (`cache_key` — нормализованный запрос; None — без кэша).
-pub fn search_cached(targets: &[Target], req: &SearchReq, pool: &rayon::ThreadPool, cache_key: Option<String>) -> EsResult<(J, Vec<Cand>)> {
+pub fn search_cached(
+    targets: &[Target],
+    req: &SearchReq,
+    pool: &rayon::ThreadPool,
+    cache_key: Option<String>,
+) -> EsResult<(J, Vec<Cand>)> {
     search_with(&Local(targets, cache_key), req, pool, true)
 }
 
 /// Поиск через исполнитель. `allow_partial` — как allow_partial_search_results в ES: при сбое части шардов
 /// ответ с `_shards.failed` и `failures`, иначе ошибка.
-pub fn search_with(exec: &dyn ShardExec, req: &SearchReq, pool: &rayon::ThreadPool, allow_partial: bool) -> EsResult<(J, Vec<Cand>)> {
+pub fn search_with(
+    exec: &dyn ShardExec,
+    req: &SearchReq,
+    pool: &rayon::ThreadPool,
+    allow_partial: bool,
+) -> EsResult<(J, Vec<Cand>)> {
     let mut specs = req.sort.clone();
     if specs.is_empty() {
         specs.push(SortSpec {
@@ -911,7 +993,8 @@ pub fn search_with(exec: &dyn ShardExec, req: &SearchReq, pool: &rayon::ThreadPo
     let after = req.search_after.as_ref().map(|a| after_keys(&specs, a)).transpose()?;
     let n = exec.shards();
     // шарды — задачами в порядке поступления (FIFO): задачи более ранних запросов не вытесняются новыми
-    let slots: Vec<std::sync::Mutex<Option<EsResult<ShardResult>>>> = (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+    let slots: Vec<std::sync::Mutex<Option<EsResult<ShardResult>>>> =
+        (0..n).map(|_| std::sync::Mutex::new(None)).collect();
     let trace = crate::obs::current();
     // стадия query по шарду: метрика по индексу/шарду и спан трассы
     let timed = |i: usize, specs: &[SortSpec], after: Option<&Vec<SK>>| -> EsResult<ShardResult> {
@@ -923,9 +1006,17 @@ pub fn search_with(exec: &dyn ShardExec, req: &SearchReq, pool: &rayon::ThreadPo
         crate::obs::set_current(prev);
         let (index, shard, node) = exec.describe(i);
         let sh = shard.to_string();
-        crate::obs::observe("search_shard_seconds", &[("stage", "query"), ("index", &index), ("shard", &sh)], t0.elapsed());
+        crate::obs::observe(
+            "search_shard_seconds",
+            &[("stage", "query"), ("index", &index), ("shard", &sh)],
+            t0.elapsed(),
+        );
         if let Some(t) = &trace {
-            t.span("shard.query", t0, json!({"index": index, "shard": shard, "node": node, "ok": r.is_ok()}));
+            t.span(
+                "shard.query",
+                t0,
+                json!({"index": index, "shard": shard, "node": node, "ok": r.is_ok()}),
+            );
         }
         r
     };
@@ -941,8 +1032,14 @@ pub fn search_with(exec: &dyn ShardExec, req: &SearchReq, pool: &rayon::ThreadPo
             }
         });
     }
-    let results: Vec<EsResult<ShardResult>> =
-        slots.into_iter().map(|m| m.into_inner().unwrap_or_else(|p| p.into_inner()).unwrap_or_else(|| Err(EsError::new(500, "exception", "shard task lost")))).collect();
+    let results: Vec<EsResult<ShardResult>> = slots
+        .into_iter()
+        .map(|m| {
+            m.into_inner()
+                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or_else(|| Err(EsError::new(500, "exception", "shard task lost")))
+        })
+        .collect();
     let mut total = 0u64;
     let mut all: Vec<Cand> = Vec::new();
     let mut shard_aggs = Vec::new();
@@ -978,7 +1075,11 @@ pub fn search_with(exec: &dyn ShardExec, req: &SearchReq, pool: &rayon::ThreadPo
             if failures.len() < n {
                 err.reason = "Search rejected due to missing shards".into();
             }
-            err.extra = vec![("phase".into(), J::String("query".into())), ("grouped".into(), J::Bool(true)), ("failed_shards".into(), J::Array(failures))];
+            err.extra = vec![
+                ("phase".into(), J::String("query".into())),
+                ("grouped".into(), J::Bool(true)),
+                ("failed_shards".into(), J::Array(failures)),
+            ];
             err.inner = Some(Box::new(e));
             return Err(err);
         }
@@ -1050,7 +1151,11 @@ pub fn fetch(targets: &[Target], page: &[Cand], req: &SearchReq, specs: &[SortSp
                     // _source без разбора: исходные байты вставляются в ответ как есть (util::to_json_bytes)
                     let mut t = String::with_capacity(raw.len() + crate::util::RAW_MARK.len());
                     t.push_str(crate::util::RAW_MARK);
-                    t.push_str(std::str::from_utf8(&raw).map_err(|e| EsError::new(500, "exception", e.to_string()))?.trim());
+                    t.push_str(
+                        std::str::from_utf8(&raw)
+                            .map_err(|e| EsError::new(500, "exception", e.to_string()))?
+                            .trim(),
+                    );
                     h.insert("_source".into(), J::String(t));
                 }
                 SourceFilter::None => {}

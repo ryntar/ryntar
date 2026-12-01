@@ -547,7 +547,7 @@ struct Prep {
     subs: Vec<Prep>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize, )]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct ShardAggs {
     #[serde(skip)]
     defs: Vec<AggDef>,
@@ -670,7 +670,12 @@ fn fast_inner<I: Iterator<Item = u32>>(d: &AggDef, p: &mut Prep, s: &mut St, it:
     let mut it = Some(it);
     let mut rows_of = || it.take().into_iter().flatten();
     match (&d.kind, s) {
-        (Kind::Metric { kind, missing: None, .. }, St::Met(m)) if d.subs.is_empty() => {
+        (
+            Kind::Metric {
+                kind, missing: None, ..
+            },
+            St::Met(m),
+        ) if d.subs.is_empty() => {
             let col = NumCol::of(p.dv.as_deref());
             if matches!(col, NumCol::None) {
                 return false;
@@ -681,7 +686,9 @@ fn fast_inner<I: Iterator<Item = u32>>(d: &AggDef, p: &mut Prep, s: &mut St, it:
             true
         }
         (Kind::Cardinality { .. }, St::Card(_)) => {
-            let Some(Dv::K { codes, valid, dict }) = p.dv.as_deref() else { return false };
+            let Some(Dv::K { codes, valid, dict }) = p.dv.as_deref() else {
+                return false;
+            };
             if p.seen.is_empty() {
                 p.seen = vec![0u64; dict.len().div_ceil(64)];
             }
@@ -695,12 +702,16 @@ fn fast_inner<I: Iterator<Item = u32>>(d: &AggDef, p: &mut Prep, s: &mut St, it:
             true
         }
         (Kind::Terms { missing: None, .. }, St::Terms { buckets, .. }) if p.const_key.is_none() => {
-            let Some(Dv::K { codes, valid, dict }) = p.dv.as_deref() else { return false };
+            let Some(Dv::K { codes, valid, dict }) = p.dv.as_deref() else {
+                return false;
+            };
             // подагрегации: только простые метрики по числовым колонкам без missing
             let mut subs: Vec<(MetricKind, NumCol<'_>)> = Vec::with_capacity(d.subs.len());
             for (sd, sp) in d.subs.iter().zip(p.subs.iter()) {
                 match &sd.kind {
-                    Kind::Metric { kind, missing: None, .. } if sd.subs.is_empty() => {
+                    Kind::Metric {
+                        kind, missing: None, ..
+                    } if sd.subs.is_empty() => {
                         let col = NumCol::of(sp.dv.as_deref());
                         if matches!(col, NumCol::None) {
                             return false;
@@ -721,13 +732,18 @@ fn fast_inner<I: Iterator<Item = u32>>(d: &AggDef, p: &mut Prep, s: &mut St, it:
                     u32::MAX => {
                         let e = buckets.entry(TKey::S(dict[c].clone()));
                         let i = e.index();
-                        e.or_insert_with(|| Bucket { count: 0, subs: d.subs.iter().map(new_state).collect() });
+                        e.or_insert_with(|| Bucket {
+                            count: 0,
+                            subs: d.subs.iter().map(new_state).collect(),
+                        });
                         slots[c] = i as u32;
                         i
                     }
                     i => i as usize,
                 };
-                let Some((_, b)) = buckets.get_index_mut(idx) else { continue };
+                let Some((_, b)) = buckets.get_index_mut(idx) else {
+                    continue;
+                };
                 b.count += 1;
                 for (j, (kind, col)) in subs.iter().enumerate() {
                     if let St::Met(m) = &mut b.subs[j] {
@@ -798,7 +814,9 @@ fn collect_one(
             // быстрый путь: keyword по ординалу словаря сегмента. Для корневой агрегации — массив слотов
             // «код → индекс корзины» (без хеширования строки на каждой строке), иначе — поиск по ключу.
             if p.const_key.is_none() {
-                let Prep { dv, root, slots, subs, .. } = &mut *p;
+                let Prep {
+                    dv, root, slots, subs, ..
+                } = &mut *p;
                 if let Some(dv) = dv.as_deref() {
                     if let (Dv::K { dict, .. }, Some(c)) = (dv, dv.code(r)) {
                         let c = c as usize;
@@ -811,7 +829,10 @@ fn collect_one(
                                     let key = TKey::S(dict[c].clone());
                                     let e = buckets.entry(key);
                                     let i = e.index();
-                                    e.or_insert_with(|| Bucket { count: 0, subs: d.subs.iter().map(new_state).collect() });
+                                    e.or_insert_with(|| Bucket {
+                                        count: 0,
+                                        subs: d.subs.iter().map(new_state).collect(),
+                                    });
                                     slots[c] = i as u32;
                                     i
                                 }
@@ -821,7 +842,10 @@ fn collect_one(
                             let key = TKey::S(dict[c].clone());
                             let e = buckets.entry(key);
                             let i = e.index();
-                            e.or_insert_with(|| Bucket { count: 0, subs: d.subs.iter().map(new_state).collect() });
+                            e.or_insert_with(|| Bucket {
+                                count: 0,
+                                subs: d.subs.iter().map(new_state).collect(),
+                            });
                             i
                         };
                         if let Some((_, b)) = buckets.get_index_mut(idx) {
@@ -1799,12 +1823,15 @@ mod top_wire {
     use serde_json::Value as J;
     type Row = (Vec<crate::search::SK>, J, f32, String, String);
     pub fn serialize<S: Serializer>(v: &[Row], s: S) -> Result<S::Ok, S::Error> {
-        let w: Vec<(&Vec<crate::search::SK>, String, f32, &String, &String)> = v.iter().map(|r| (&r.0, r.1.to_string(), r.2, &r.3, &r.4)).collect();
+        let w: Vec<(&Vec<crate::search::SK>, String, f32, &String, &String)> =
+            v.iter().map(|r| (&r.0, r.1.to_string(), r.2, &r.3, &r.4)).collect();
         w.serialize(s)
     }
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Row>, D::Error> {
         let w: Vec<(Vec<crate::search::SK>, String, f32, String, String)> = Vec::deserialize(d)?;
-        Ok(w.into_iter().map(|r| (r.0, serde_json::from_str(&r.1).unwrap_or(J::Null), r.2, r.3, r.4)).collect())
+        Ok(w.into_iter()
+            .map(|r| (r.0, serde_json::from_str(&r.1).unwrap_or(J::Null), r.2, r.3, r.4))
+            .collect())
     }
 }
 

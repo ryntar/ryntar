@@ -151,7 +151,9 @@ pub fn to_json_bytes(v: &serde_json::Value) -> Vec<u8> {
                     let _ = serde_json::to_writer(&mut *out, k);
                     out.push(b':');
                     match x {
-                        J::String(s) if k == "_source" && s.starts_with(RAW_MARK) => out.extend_from_slice(&s.as_bytes()[RAW_MARK.len()..]),
+                        J::String(s) if k == "_source" && s.starts_with(RAW_MARK) => {
+                            out.extend_from_slice(&s.as_bytes()[RAW_MARK.len()..])
+                        }
                         other => walk(other, out),
                     }
                 }
@@ -219,7 +221,11 @@ impl Pressure {
                     format!("rejected execution of coordinating operation [coordinating_and_primary_bytes={}, max_coordinating_and_primary_bytes={limit}]", *u + bytes),
                 ));
             }
-            u = self.cv.wait_timeout(u, end - now).map(|r| r.0).unwrap_or_else(|p| p.into_inner().0);
+            u = self
+                .cv
+                .wait_timeout(u, end - now)
+                .map(|r| r.0)
+                .unwrap_or_else(|p| p.into_inner().0);
         }
         *u += bytes;
         Ok(PressureGuard(bytes))

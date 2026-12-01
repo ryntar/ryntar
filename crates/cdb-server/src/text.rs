@@ -136,7 +136,11 @@ impl TextField {
                 p.pos_start.push(p.positions.len() as u32);
             }
             for (b, chunk) in p.docs.chunks(BLOCK).enumerate() {
-                let mf = p.freqs[b * BLOCK..b * BLOCK + chunk.len()].iter().copied().max().unwrap_or(0);
+                let mf = p.freqs[b * BLOCK..b * BLOCK + chunk.len()]
+                    .iter()
+                    .copied()
+                    .max()
+                    .unwrap_or(0);
                 let mn = chunk.iter().map(|d| norms[*d as usize]).min().unwrap_or(0);
                 p.bmax.push((mf, mn));
             }
@@ -161,7 +165,12 @@ impl TextField {
         let t: usize = self.terms.iter().map(|s| s.len() * 2 + 64).sum();
         let p: usize = match &self.lazy {
             Some(l) => l.offs.iter().map(|o| o.1 as usize).sum(),
-            None => self.postings.iter().filter_map(|p| p.get()).map(|p| (p.docs.len() + p.freqs.len() + p.pos_start.len() + p.positions.len()) * 4 + 96).sum(),
+            None => self
+                .postings
+                .iter()
+                .filter_map(|p| p.get())
+                .map(|p| (p.docs.len() + p.freqs.len() + p.pos_start.len() + p.positions.len()) * 4 + 96)
+                .sum(),
         };
         p + t + self.norms.len() + self.present.serialized_size()
     }
@@ -171,7 +180,9 @@ impl TextField {
     pub fn to_bytes(&self) -> EsResult<Vec<u8>> {
         let e = |x: Box<bincode::ErrorKind>| crate::error::EsError::new(500, "exception", x.to_string());
         let mut present = Vec::new();
-        self.present.serialize_into(&mut present).map_err(|x| crate::error::EsError::new(500, "exception", x.to_string()))?;
+        self.present
+            .serialize_into(&mut present)
+            .map_err(|x| crate::error::EsError::new(500, "exception", x.to_string()))?;
         let mut data = Vec::new();
         let mut offs: Vec<(u64, u32)> = Vec::with_capacity(self.terms.len());
         for i in 0..self.terms.len() {
@@ -179,7 +190,16 @@ impl TextField {
             offs.push((data.len() as u64, b.len() as u32));
             data.extend_from_slice(&b);
         }
-        let head = bincode::serialize(&(&self.terms, &offs, &self.norms, self.doc_count, self.sum_ttf, self.approximate, present)).map_err(e)?;
+        let head = bincode::serialize(&(
+            &self.terms,
+            &offs,
+            &self.norms,
+            self.doc_count,
+            self.sum_ttf,
+            self.approximate,
+            present,
+        ))
+        .map_err(e)?;
         let mut out = Vec::with_capacity(8 + head.len() + data.len());
         out.extend_from_slice(&(head.len() as u64).to_le_bytes());
         out.extend_from_slice(&head);
@@ -194,11 +214,27 @@ impl TextField {
         let hl = u64::from_le_bytes(h[..8].try_into().map_err(|_| bad("text index header".into()))?);
         let head = storage.read_at(path, 8, hl as usize)?;
         type Wire = (Vec<String>, Vec<(u64, u32)>, Vec<u8>, u64, u64, bool, Vec<u8>);
-        let (terms, offs, norms, doc_count, sum_ttf, approximate, present): Wire = bincode::deserialize(&head).map_err(|x| bad(x.to_string()))?;
+        let (terms, offs, norms, doc_count, sum_ttf, approximate, present): Wire =
+            bincode::deserialize(&head).map_err(|x| bad(x.to_string()))?;
         let lookup = terms.iter().enumerate().map(|(i, s)| (s.clone(), i as u32)).collect();
         let present = roaring::RoaringBitmap::deserialize_from(&present[..]).map_err(|x| bad(x.to_string()))?;
         let postings = (0..terms.len()).map(|_| std::sync::OnceLock::new()).collect();
-        Ok(TextField { terms, postings, lazy: Some(Lazy { storage, path: path.to_string(), base: 8 + hl, offs }), lookup, norms, doc_count, sum_ttf, approximate, present })
+        Ok(TextField {
+            terms,
+            postings,
+            lazy: Some(Lazy {
+                storage,
+                path: path.to_string(),
+                base: 8 + hl,
+                offs,
+            }),
+            lookup,
+            norms,
+            doc_count,
+            sum_ttf,
+            approximate,
+            present,
+        })
     }
 
     /// Постинги терма по номеру (ленивая загрузка с диска).

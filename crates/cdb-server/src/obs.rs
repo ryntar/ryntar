@@ -78,7 +78,12 @@ pub fn render(out: &mut String, gauges: &[(&'static str, Vec<(&'static str, Stri
                 let _ = writeln!(out, "# TYPE coredb_{name} counter");
                 last = name;
             }
-            let _ = writeln!(out, "coredb_{name}{} {}", labels_str(l, None), c.load(Ordering::Relaxed));
+            let _ = writeln!(
+                out,
+                "coredb_{name}{} {}",
+                labels_str(l, None),
+                c.load(Ordering::Relaxed)
+            );
         }
     }
     last = "";
@@ -242,7 +247,10 @@ pub struct Trace {
 }
 
 fn now_ns() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
 }
 
 fn rand_hex(bytes: usize) -> String {
@@ -263,14 +271,19 @@ static EXPORTER: OnceLock<Mutex<Vec<J>>> = OnceLock::new();
 /// Включить экспорт: `endpoint` — OTLP/HTTP (`http://collector:4318/v1/traces`), `ratio` — доля трасс 0..1.
 pub fn init_tracing(endpoint: Option<String>, ratio: f64, service: String) {
     SAMPLE_PPM.store((ratio.clamp(0.0, 1.0) * 1e6) as u64, Ordering::Relaxed);
-    let Some(ep) = endpoint.filter(|e| !e.is_empty()) else { return };
+    let Some(ep) = endpoint.filter(|e| !e.is_empty()) else {
+        return;
+    };
     let q = EXPORTER.get_or_init(|| Mutex::new(Vec::new()));
     let _ = q;
     std::thread::Builder::new()
         .name("otlp-export".into())
         .spawn(move || loop {
             std::thread::sleep(Duration::from_secs(2));
-            let batch: Vec<J> = EXPORTER.get().and_then(|q| q.lock().ok().map(|mut v| std::mem::take(&mut *v))).unwrap_or_default();
+            let batch: Vec<J> = EXPORTER
+                .get()
+                .and_then(|q| q.lock().ok().map(|mut v| std::mem::take(&mut *v)))
+                .unwrap_or_default();
             if batch.is_empty() {
                 continue;
             }
@@ -278,8 +291,15 @@ pub fn init_tracing(endpoint: Option<String>, ratio: f64, service: String) {
                 "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": service}}]},
                 "scopeSpans": [{"scope": {"name": "coredb"}, "spans": batch}]
             }]});
-            let r = ureq::post(&ep).timeout(Duration::from_secs(5)).set("content-type", "application/json").send_string(&body.to_string());
-            count("otlp_exports_total", &[("result", if r.is_ok() { "ok" } else { "error" })], 1);
+            let r = ureq::post(&ep)
+                .timeout(Duration::from_secs(5))
+                .set("content-type", "application/json")
+                .send_string(&body.to_string());
+            count(
+                "otlp_exports_total",
+                &[("result", if r.is_ok() { "ok" } else { "error" })],
+                1,
+            );
         })
         .ok();
 }
@@ -289,16 +309,28 @@ impl Trace {
     pub fn start(traceparent: Option<&str>) -> Option<Arc<Trace>> {
         let ppm = SAMPLE_PPM.load(Ordering::Relaxed);
         let (trace_id, parent, sampled) = match traceparent.map(|t| t.split('-').collect::<Vec<_>>()) {
-            Some(p) if p.len() == 4 && p[1].len() == 32 && p[2].len() == 16 => (p[1].to_string(), Some(p[2].to_string()), p[3].ends_with('1')),
+            Some(p) if p.len() == 4 && p[1].len() == 32 && p[2].len() == 16 => {
+                (p[1].to_string(), Some(p[2].to_string()), p[3].ends_with('1'))
+            }
             _ => {
-                let r = if ppm == 0 { u64::MAX } else { u64::from_str_radix(&rand_hex(4), 16).unwrap_or(0) % 1_000_000 };
+                let r = if ppm == 0 {
+                    u64::MAX
+                } else {
+                    u64::from_str_radix(&rand_hex(4), 16).unwrap_or(0) % 1_000_000
+                };
                 (rand_hex(16), None, r < ppm)
             }
         };
         if !sampled && SLOW_MS.load(Ordering::Relaxed) == u64::MAX {
             return None;
         }
-        Some(Arc::new(Trace { trace_id, root: rand_hex(8), parent, sampled, spans: Mutex::new(Vec::new()) }))
+        Some(Arc::new(Trace {
+            trace_id,
+            root: rand_hex(8),
+            parent,
+            sampled,
+            spans: Mutex::new(Vec::new()),
+        }))
     }
 
     /// Записать завершившийся спан (дочерний к корневому).
@@ -306,13 +338,25 @@ impl Trace {
         let dur = start.elapsed().as_nanos() as u64;
         let end = now_ns();
         if let Ok(mut s) = self.spans.lock() {
-            s.push(Span { name: name.to_string(), span_id: rand_hex(8), parent: Some(self.root.clone()), start_ns: end.saturating_sub(dur), end_ns: end, attrs });
+            s.push(Span {
+                name: name.to_string(),
+                span_id: rand_hex(8),
+                parent: Some(self.root.clone()),
+                start_ns: end.saturating_sub(dur),
+                end_ns: end,
+                attrs,
+            });
         }
     }
 
     /// Заголовок для исходящих внутренних запросов (продолжение трассы на других узлах).
     pub fn traceparent(&self) -> String {
-        format!("00-{}-{}-{}", self.trace_id, self.root, if self.sampled { "01" } else { "00" })
+        format!(
+            "00-{}-{}-{}",
+            self.trace_id,
+            self.root,
+            if self.sampled { "01" } else { "00" }
+        )
     }
 
     /// Завершить: корневой спан + дочерние в очередь экспорта (если трасса выбрана).
@@ -323,7 +367,9 @@ impl Trace {
         let Some(q) = EXPORTER.get() else { return };
         let dur = start.elapsed().as_nanos() as u64;
         let end = now_ns();
-        let kv = |a: &J| -> Vec<J> { a.as_object().into_iter().flatten().map(|(k, v)| json!({"key": k, "value": {"stringValue": v.as_str().map(String::from).unwrap_or_else(|| v.to_string())}})).collect() };
+        let kv = |a: &J| -> Vec<J> {
+            a.as_object().into_iter().flatten().map(|(k, v)| json!({"key": k, "value": {"stringValue": v.as_str().map(String::from).unwrap_or_else(|| v.to_string())}})).collect()
+        };
         let mut out = vec![json!({
             "traceId": self.trace_id, "spanId": self.root, "parentSpanId": self.parent.clone().unwrap_or_default(), "name": name, "kind": 2,
             "startTimeUnixNano": end.saturating_sub(dur).to_string(), "endTimeUnixNano": end.to_string(), "attributes": kv(&attrs),
@@ -363,7 +409,11 @@ mod tests {
     #[test]
     fn labeled_metrics_render() {
         count("t_requests_total", &[("endpoint", "search"), ("status", "200")], 2);
-        observe("t_stage_seconds", &[("stage", "query"), ("index", "a\"b")], Duration::from_millis(3));
+        observe(
+            "t_stage_seconds",
+            &[("stage", "query"), ("index", "a\"b")],
+            Duration::from_millis(3),
+        );
         let mut s = String::new();
         render(&mut s, &[("t_gauge", vec![("x", "1".into())], 5.0)]);
         assert!(s.contains("coredb_t_requests_total{endpoint=\"search\",status=\"200\"} 2"));

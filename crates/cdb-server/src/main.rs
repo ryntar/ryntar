@@ -8,17 +8,17 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 mod aggs;
 mod analysis;
 mod api;
+mod cluster;
 mod error;
 mod geo;
-mod cluster;
 mod hll;
 mod http;
 mod index;
+mod mapping;
 mod objstore;
 mod obs;
-mod raft;
-mod mapping;
 mod query;
+mod raft;
 mod script;
 mod search;
 mod snapshot;
@@ -115,11 +115,21 @@ fn main() {
         obs::set_slowlog_ms(ms);
     }
     // стандартные переменные OpenTelemetry тоже принимаются (OTEL_EXPORTER_OTLP_ENDPOINT — база, + /v1/traces)
-    let otel_base = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").ok().filter(|s| !s.is_empty()).map(|b| format!("{}/v1/traces", b.trim_end_matches('/')));
+    let otel_base = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(|b| format!("{}/v1/traces", b.trim_end_matches('/')));
     let otel_ratio = std::env::var("OTEL_TRACES_SAMPLER_ARG").unwrap_or_else(|_| "0".into());
     obs::init_tracing(
-        Some(flag(&rest, "otlp-endpoint", "COREDB_OTLP_ENDPOINT", &otel_base.unwrap_or_default())),
-        flag(&rest, "trace-sample", "COREDB_TRACE_SAMPLE", &otel_ratio).parse().unwrap_or(0.0),
+        Some(flag(
+            &rest,
+            "otlp-endpoint",
+            "COREDB_OTLP_ENDPOINT",
+            &otel_base.unwrap_or_default(),
+        )),
+        flag(&rest, "trace-sample", "COREDB_TRACE_SAMPLE", &otel_ratio)
+            .parse()
+            .unwrap_or(0.0),
         flag(&rest, "service-name", "COREDB_SERVICE_NAME", "coredb"),
     );
     // данные сохраняются между перезапусками: каталог + манифесты шардов (ADR-0027)
@@ -132,7 +142,9 @@ fn main() {
     };
     // квоты памяти сервера (ADR-0030): кэш структур (колонки, текстовые индексы) 45% лимита,
     // кэш сырых блоков не больше 15% (он нужен в основном для _source и разового декодирования)
-    index::STRUCTS.cap.store(cfg.memory_limit * 45 / 100, std::sync::atomic::Ordering::Relaxed);
+    index::STRUCTS
+        .cap
+        .store(cfg.memory_limit * 45 / 100, std::sync::atomic::Ordering::Relaxed);
     let cache = cdb_format::BlockCache::new(cfg.block_cache_size.min(cfg.memory_limit * 15 / 100), budget.clone());
     let threads = if cfg.threads == 0 {
         std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
@@ -151,7 +163,9 @@ fn main() {
         cluster_name: flag(&rest, "cluster-name", "COREDB_CLUSTER_NAME", "coredb"),
         node_name: flag(&rest, "node-name", "COREDB_NODE_NAME", "coredb-0"),
     };
-    util::PRESSURE.limit.store(cfg.memory_limit * 15 / 100, std::sync::atomic::Ordering::Relaxed);
+    util::PRESSURE
+        .limit
+        .store(cfg.memory_limit * 15 / 100, std::sync::atomic::Ordering::Relaxed);
     if let Ok(mut c) = search::REQ_CACHE.lock() {
         // кэш результатов: 2% лимита памяти, не меньше 16 МБ
         c.cap = (cfg.memory_limit / 50).max(16 << 20);
@@ -160,7 +174,9 @@ fn main() {
     if flag(&rest, "masters", "COREDB_MASTERS", "").is_empty() {
         let t0 = Instant::now();
         match server.load_catalog() {
-            Ok(n) => cdb_common::log!(Module::Core, Level::Info, "catalog loaded"; indices = n as u64, ms = t0.elapsed().as_millis() as u64),
+            Ok(n) => {
+                cdb_common::log!(Module::Core, Level::Info, "catalog loaded"; indices = n as u64, ms = t0.elapsed().as_millis() as u64)
+            }
             Err(e) => {
                 eprintln!("error: load catalog: {}", e.reason);
                 std::process::exit(2);
@@ -203,8 +219,17 @@ fn main() {
             zone: flag(&rest, "zone", "COREDB_ZONE", "default"),
             master: roles.contains("master"),
             data: roles.contains("data"),
-            masters: masters.split(',').filter_map(|m| m.split_once('=')).map(|(a, b)| (a.trim().to_string(), b.trim().to_string())).collect(),
-            store_url: flag(&rest, "store", "COREDB_STORE", &format!("file://{}/objects", cfg.data_dir.display())),
+            masters: masters
+                .split(',')
+                .filter_map(|m| m.split_once('='))
+                .map(|(a, b)| (a.trim().to_string(), b.trim().to_string()))
+                .collect(),
+            store_url: flag(
+                &rest,
+                "store",
+                "COREDB_STORE",
+                &format!("file://{}/objects", cfg.data_dir.display()),
+            ),
         };
         match cluster::Node::start(conf, server.clone(), cfg.data_dir.join("cluster"), stop.clone()) {
             Ok(n) => {
@@ -223,7 +248,11 @@ fn main() {
         let term = term.clone();
         let node = cluster_node.clone();
         let srv = server.clone();
-        let grace = Duration::from_secs(flag(&rest, "drain-timeout-s", "COREDB_DRAIN_TIMEOUT_S", "120").parse().unwrap_or(120));
+        let grace = Duration::from_secs(
+            flag(&rest, "drain-timeout-s", "COREDB_DRAIN_TIMEOUT_S", "120")
+                .parse()
+                .unwrap_or(120),
+        );
         std::thread::spawn(move || {
             while !term.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(100));
@@ -233,7 +262,11 @@ fn main() {
                 n.drain(grace);
             } else {
                 // одиночный режим: сбросить буферы в сегменты и сохранить каталог
-                let list: Vec<_> = srv.catalog.read().map(|c| c.indices.values().cloned().collect()).unwrap_or_default();
+                let list: Vec<_> = srv
+                    .catalog
+                    .read()
+                    .map(|c| c.indices.values().cloned().collect())
+                    .unwrap_or_default();
                 for i in list {
                     let _ = i.refresh();
                 }
@@ -288,13 +321,21 @@ fn main() {
         let resp = s2.handle(req);
         obs::set_current(None);
         let took = t0.elapsed();
-        obs::count("http_requests_total", &[("endpoint", ep), ("status", &resp.status.to_string())], 1);
+        obs::count(
+            "http_requests_total",
+            &[("endpoint", ep), ("status", &resp.status.to_string())],
+            1,
+        );
         obs::observe("http_request_seconds", &[("endpoint", ep)], took);
         if !ep.starts_with("internal") {
             obs::slowlog(ep, &req.path, &req.body, took, resp.status, trace.as_deref());
         }
         if let Some(t) = &trace {
-            let name = if ep.starts_with("internal") { format!("internal {}", req.path) } else { format!("{} {ep}", req.method) };
+            let name = if ep.starts_with("internal") {
+                format!("internal {}", req.path)
+            } else {
+                format!("{} {ep}", req.method)
+            };
             t.finish(&name, t0, serde_json::json!({"http.method": req.method, "http.target": req.path, "http.status_code": resp.status, "coredb.endpoint": ep}));
         }
         resp

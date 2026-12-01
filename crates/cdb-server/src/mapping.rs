@@ -121,7 +121,11 @@ impl Mapping {
     /// Добавить поля, которых нет (порядок — по колонкам `other`), выделив колонки здесь. Детерминировано:
     /// так мастер сливает динамические поля из разных первичных копий в единый маппинг кластера.
     pub fn merge_new_fields(&mut self, other: &Mapping) -> bool {
-        let mut add: Vec<&FieldDef> = other.fields.values().filter(|f| !self.fields.contains_key(&f.path)).collect();
+        let mut add: Vec<&FieldDef> = other
+            .fields
+            .values()
+            .filter(|f| !self.fields.contains_key(&f.path))
+            .collect();
         add.sort_by_key(|f| f.col);
         let changed = !add.is_empty() || other.objects.iter().any(|o| !self.objects.contains(o));
         for f in add {
@@ -600,7 +604,8 @@ impl Settings {
             analysis: flat.get("index.analysis").cloned().unwrap_or(J::Null),
             creation: now_ms.to_string(),
             uuid,
-            request_cache: !matches!(flat.get("index.requests.cache.enable"), Some(J::Bool(false))) && flat.get("index.requests.cache.enable").and_then(|x| x.as_str()) != Some("false"),
+            request_cache: !matches!(flat.get("index.requests.cache.enable"), Some(J::Bool(false)))
+                && flat.get("index.requests.cache.enable").and_then(|x| x.as_str()) != Some("false"),
             raw: J::Object(flat.into_iter().collect()),
         })
     }
@@ -617,7 +622,9 @@ impl Settings {
                     ))
                 }
                 "index.refresh_interval" => self.refresh_interval = x.as_str().map(String::from),
-                "index.requests.cache.enable" => self.request_cache = !(x == &J::Bool(false) || x.as_str() == Some("false")),
+                "index.requests.cache.enable" => {
+                    self.request_cache = !(x == &J::Bool(false) || x.as_str() == Some("false"))
+                }
                 "index.number_of_replicas" => self.replicas = num(Some(x)).unwrap_or(self.replicas as u64) as u32,
                 "index.max_result_window" => self.max_result_window = num(Some(x)).unwrap_or(10_000) as usize,
                 "index.mapping.total_fields.limit" => self.total_fields_limit = num(Some(x)).unwrap_or(1000) as usize,

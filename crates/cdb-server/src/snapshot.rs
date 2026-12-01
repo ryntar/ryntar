@@ -35,13 +35,23 @@ fn repo_store(n: &Node, repo: &str) -> EsResult<(Arc<dyn ObjectStore>, J)> {
     let url = match r["type"].as_str() {
         Some("fs") => format!("file://{}", st["location"].as_str().unwrap_or("/tmp/coredb-snapshots")),
         Some("gcs") => {
-            let mut u = format!("gcs://{}/{}", st["bucket"].as_str().unwrap_or("snapshots"), st["base_path"].as_str().unwrap_or(""));
+            let mut u = format!(
+                "gcs://{}/{}",
+                st["bucket"].as_str().unwrap_or("snapshots"),
+                st["base_path"].as_str().unwrap_or("")
+            );
             if let Some(e) = st["endpoint"].as_str() {
                 u.push_str(&format!("?endpoint={e}"));
             }
             u
         }
-        other => return Err(EsError::new(400, "repository_exception", format!("[{repo}] repository type [{}] does not exist", other.unwrap_or("")))),
+        other => {
+            return Err(EsError::new(
+                400,
+                "repository_exception",
+                format!("[{repo}] repository type [{}] does not exist", other.unwrap_or("")),
+            ))
+        }
     };
     Ok((objstore::open(&url)?, r))
 }
@@ -53,7 +63,9 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         ("PUT" | "POST", ["_snapshot", repo]) => put_repo(n, repo, &b),
         ("GET", ["_snapshot"]) | ("GET", ["_snapshot", "_all"]) => get_repos(n, None),
         ("GET", ["_snapshot", repo]) => get_repos(n, Some(repo)),
-        ("DELETE", ["_snapshot", repo]) => n.propose_sync(json!({"op": "repo_delete", "name": repo})).and_then(|_| ok(json!({"acknowledged": true}))),
+        ("DELETE", ["_snapshot", repo]) => n
+            .propose_sync(json!({"op": "repo_delete", "name": repo}))
+            .and_then(|_| ok(json!({"acknowledged": true}))),
         ("PUT" | "POST", ["_snapshot", repo, snap]) => create(n, repo, snap, &b),
         ("GET", ["_snapshot", repo, snap]) => list(n, repo, snap),
         ("DELETE", ["_snapshot", repo, snap]) => delete(n, repo, snap),
@@ -65,12 +77,22 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
 fn put_repo(n: &Node, repo: &str, b: &J) -> EsResult<Response> {
     let t = b["type"].as_str().unwrap_or("");
     if !matches!(t, "fs" | "gcs") {
-        return Err(EsError::new(500, "repository_exception", format!("[{repo}] repository type [{t}] does not exist")));
+        return Err(EsError::new(
+            500,
+            "repository_exception",
+            format!("[{repo}] repository type [{t}] does not exist"),
+        ));
     }
     n.propose_sync(json!({"op": "repo_put", "name": repo, "body": b}))?;
     // проверка доступности, как verify в ES
     let (st, _) = repo_store(n, repo)?;
-    st.put("tests-verify", b"ok").map_err(|e| EsError::new(500, "repository_verification_exception", format!("[{repo}] {}", e.reason)))?;
+    st.put("tests-verify", b"ok").map_err(|e| {
+        EsError::new(
+            500,
+            "repository_verification_exception",
+            format!("[{repo}] {}", e.reason),
+        )
+    })?;
     ok(json!({"acknowledged": true}))
 }
 
@@ -111,7 +133,11 @@ fn read_snaps(st: &dyn ObjectStore) -> EsResult<Vec<J>> {
 fn create(n: &Node, repo: &str, snap: &str, b: &J) -> EsResult<Response> {
     let (st, r) = repo_store(n, repo)?;
     if st.get(&format!("snap-{snap}.json"))?.is_some() {
-        return Err(EsError::new(400, "invalid_snapshot_name_exception", format!("[{repo}:{snap}] Invalid snapshot name [{snap}], snapshot with the same name already exists")));
+        return Err(EsError::new(
+            400,
+            "invalid_snapshot_name_exception",
+            format!("[{repo}:{snap}] Invalid snapshot name [{snap}], snapshot with the same name already exists"),
+        ));
     }
     let start = util::now_ms() as u64;
     let expr = match &b["indices"] {
@@ -123,7 +149,13 @@ fn create(n: &Node, repo: &str, snap: &str, b: &J) -> EsResult<Response> {
     // сначала опубликовать текущее состояние всех первичных копий
     let names: Vec<String> = list.iter().map(|i| i.name.clone()).collect();
     if !names.is_empty() {
-        let fake = Request { method: "POST".into(), path: format!("/{}/_refresh", names.join(",")), query: vec![], headers: vec![], body: vec![] };
+        let fake = Request {
+            method: "POST".into(),
+            path: format!("/{}/_refresh", names.join(",")),
+            query: vec![],
+            headers: vec![],
+            body: vec![],
+        };
         n.server.handle_checked(&fake)?;
     }
     let s = n.sm.get();
@@ -144,10 +176,16 @@ fn create(n: &Node, repo: &str, snap: &str, b: &J) -> EsResult<Response> {
                     }
                     // потоком: память координатора не зависит от размера сегмента; crc проверяется по ходу копирования
                     let (len, c) = objstore::copy_object(&*n.store, &format!("idx/{}.{ext}", f.base), &*st, &bn)?
-                        .ok_or_else(|| EsError::new(500, "snapshot_exception", format!("segment blob missing: {}", f.base)))?;
+                        .ok_or_else(|| {
+                            EsError::new(500, "snapshot_exception", format!("segment blob missing: {}", f.base))
+                        })?;
                     if c != *crc || len != *size {
                         let _ = st.delete(&bn);
-                        return Err(EsError::new(500, "snapshot_exception", format!("checksum mismatch: {}", f.base)));
+                        return Err(EsError::new(
+                            500,
+                            "snapshot_exception",
+                            format!("checksum mismatch: {}", f.base),
+                        ));
                     }
                     copied += 1;
                     bytes += len;
@@ -155,12 +193,22 @@ fn create(n: &Node, repo: &str, snap: &str, b: &J) -> EsResult<Response> {
             }
             shards.push(json!({"seq": man["seq"], "segs": segs}));
         }
-        let aliases: BTreeMap<String, J> = s.aliases.iter().filter_map(|(a, m)| m.get(name).map(|meta| (a.clone(), serde_json::to_value(meta).unwrap_or(J::Null)))).collect();
+        let aliases: BTreeMap<String, J> = s
+            .aliases
+            .iter()
+            .filter_map(|(a, m)| {
+                m.get(name)
+                    .map(|meta| (a.clone(), serde_json::to_value(meta).unwrap_or(J::Null)))
+            })
+            .collect();
         indices.insert(name.clone(), json!({"meta": im, "shards": shards, "aliases": aliases}));
     }
     let end = util::now_ms() as u64;
     let uuid = util::uuid();
-    let total_shards: usize = indices.values().map(|v| v["shards"].as_array().map_or(0, |a| a.len())).sum();
+    let total_shards: usize = indices
+        .values()
+        .map(|v| v["shards"].as_array().map_or(0, |a| a.len()))
+        .sum();
     let info = json!({
         "snapshot": snap, "uuid": uuid, "repository": repo, "version_id": 9_050_799, "version": "9.5.7",
         "indices": names, "data_streams": [], "include_global_state": b["include_global_state"].as_bool().unwrap_or(true),
@@ -172,7 +220,10 @@ fn create(n: &Node, repo: &str, snap: &str, b: &J) -> EsResult<Response> {
     st.put(&format!("snap-{snap}.json"), info.to_string().as_bytes())?;
     cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Info, "snapshot created"; snapshot = snap, files_copied = copied, files_reused = reused);
     // хранение N последних
-    if let Some(max) = r["settings"]["max_snapshots"].as_u64().or_else(|| r["settings"]["max_snapshots"].as_str().and_then(|x| x.parse().ok())) {
+    if let Some(max) = r["settings"]["max_snapshots"]
+        .as_u64()
+        .or_else(|| r["settings"]["max_snapshots"].as_str().and_then(|x| x.parse().ok()))
+    {
         let all = read_snaps(&*st)?;
         for old in all.iter().take(all.len().saturating_sub(max as usize)) {
             if let Some(name) = old["snapshot"].as_str() {
@@ -208,7 +259,14 @@ fn public(v: &J) -> J {
 fn list(n: &Node, repo: &str, snap: &str) -> EsResult<Response> {
     let (st, _) = repo_store(n, repo)?;
     let all = read_snaps(&*st)?;
-    let pick: Vec<J> = all.iter().filter(|v| snap.split(',').any(|p| p == "_all" || util::wildcard(p, v["snapshot"].as_str().unwrap_or("")))).map(public).collect();
+    let pick: Vec<J> = all
+        .iter()
+        .filter(|v| {
+            snap.split(',')
+                .any(|p| p == "_all" || util::wildcard(p, v["snapshot"].as_str().unwrap_or("")))
+        })
+        .map(public)
+        .collect();
     if pick.is_empty() && !snap.contains('*') && snap != "_all" {
         return Err(snap_missing(repo, snap));
     }
@@ -250,20 +308,34 @@ fn delete(n: &Node, repo: &str, snap: &str) -> EsResult<Response> {
 
 fn restore(n: &Node, repo: &str, snap: &str, b: &J) -> EsResult<Response> {
     let (st, _) = repo_store(n, repo)?;
-    let raw = st.get(&format!("snap-{snap}.json"))?.ok_or_else(|| snap_missing(repo, snap))?;
+    let raw = st
+        .get(&format!("snap-{snap}.json"))?
+        .ok_or_else(|| snap_missing(repo, snap))?;
     let info: J = serde_json::from_slice(&raw).map_err(|e| EsError::new(500, "snapshot_exception", e.to_string()))?;
     let pats: Vec<String> = match &b["indices"] {
         J::String(s) => s.split(',').map(String::from).collect(),
         J::Array(a) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
         _ => vec!["*".into()],
     };
-    let rename = b["rename_pattern"].as_str().map(|p| (p.to_string(), b["rename_replacement"].as_str().unwrap_or("").to_string()));
+    let rename = b["rename_pattern"].as_str().map(|p| {
+        (
+            p.to_string(),
+            b["rename_replacement"].as_str().unwrap_or("").to_string(),
+        )
+    });
     let include_aliases = b["include_aliases"].as_bool().unwrap_or(true);
     let payload = info["payload"].as_object().cloned().unwrap_or_default();
     let mut restored = Vec::new();
     let mut plan = Vec::new();
     for (name, v) in &payload {
-        let inc = pats.iter().filter(|p| !p.starts_with('-')).any(|p| util::wildcard(p, name)) && !pats.iter().filter_map(|p| p.strip_prefix('-')).any(|p| util::wildcard(p, name));
+        let inc = pats
+            .iter()
+            .filter(|p| !p.starts_with('-'))
+            .any(|p| util::wildcard(p, name))
+            && !pats
+                .iter()
+                .filter_map(|p| p.strip_prefix('-'))
+                .any(|p| util::wildcard(p, name));
         if !inc {
             continue;
         }
@@ -277,7 +349,8 @@ fn restore(n: &Node, repo: &str, snap: &str, b: &J) -> EsResult<Response> {
         plan.push((name.clone(), target, v.clone()));
     }
     for (_, target, v) in &plan {
-        let mut meta: IndexMeta = serde_json::from_value(v["meta"].clone()).map_err(|e| EsError::new(500, "snapshot_exception", e.to_string()))?;
+        let mut meta: IndexMeta = serde_json::from_value(v["meta"].clone())
+            .map_err(|e| EsError::new(500, "snapshot_exception", e.to_string()))?;
         meta.uuid = util::uuid();
         meta.routing = vec![Routing::default(); meta.shards as usize];
         if let Some(o) = meta.body.as_object_mut() {
@@ -292,16 +365,29 @@ fn restore(n: &Node, repo: &str, snap: &str, b: &J) -> EsResult<Response> {
                     if n.store.list(&dst)?.iter().any(|x| *x == dst) {
                         continue;
                     }
-                    let (len, c) = objstore::copy_object(&*st, &blob_name(&f.base, ext), &*n.store, &dst)?
-                        .ok_or_else(|| EsError::new(500, "snapshot_restore_exception", format!("missing blob for {}", f.base)))?;
+                    let (len, c) =
+                        objstore::copy_object(&*st, &blob_name(&f.base, ext), &*n.store, &dst)?.ok_or_else(|| {
+                            EsError::new(
+                                500,
+                                "snapshot_restore_exception",
+                                format!("missing blob for {}", f.base),
+                            )
+                        })?;
                     if c != *crc || len != *size {
                         let _ = n.store.delete(&dst);
-                        return Err(EsError::new(500, "snapshot_restore_exception", format!("checksum mismatch for blob {}", f.base)));
+                        return Err(EsError::new(
+                            500,
+                            "snapshot_restore_exception",
+                            format!("checksum mismatch for blob {}", f.base),
+                        ));
                     }
                 }
             }
             let manifest = json!({"term": 0, "gen": 0, "seq": man["seq"], "segs": segs});
-            n.store.put(&format!("idx/{}/{sh}/manifest-{:010}-{:016}.json", meta.uuid, 0, 0), manifest.to_string().as_bytes())?;
+            n.store.put(
+                &format!("idx/{}/{sh}/manifest-{:010}-{:016}.json", meta.uuid, 0, 0),
+                manifest.to_string().as_bytes(),
+            )?;
         }
         n.propose_sync(json!({"op": "create_index", "name": target, "meta": meta}))?;
         restored.push(target.clone());
@@ -322,14 +408,25 @@ fn restore(n: &Node, repo: &str, snap: &str, b: &J) -> EsResult<Response> {
         let end = std::time::Instant::now() + Duration::from_secs(600);
         while std::time::Instant::now() < end {
             let s = n.sm.get();
-            if restored.iter().all(|t| s.indices.get(t).is_some_and(|im| im.routing.iter().all(|r| r.primary.as_ref().is_some_and(|p| r.started.contains(p))))) {
+            if restored.iter().all(|t| {
+                s.indices.get(t).is_some_and(|im| {
+                    im.routing
+                        .iter()
+                        .all(|r| r.primary.as_ref().is_some_and(|p| r.started.contains(p)))
+                })
+            }) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(100));
         }
     }
-    let shards: usize = plan.iter().map(|p| p.2["shards"].as_array().map_or(0, |a| a.len())).sum();
-    ok(json!({"snapshot": {"snapshot": snap, "indices": restored, "shards": {"total": shards, "failed": 0, "successful": shards}}}))
+    let shards: usize = plan
+        .iter()
+        .map(|p| p.2["shards"].as_array().map_or(0, |a| a.len()))
+        .sum();
+    ok(
+        json!({"snapshot": {"snapshot": snap, "indices": restored, "shards": {"total": shards, "failed": 0, "successful": shards}}}),
+    )
 }
 
 /// rename_pattern — регулярное выражение Java; поддерживаются `(.+)` и `$1`, иначе — замена подстроки.

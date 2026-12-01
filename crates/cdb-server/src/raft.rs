@@ -84,23 +84,37 @@ const COMPACT_EVERY: usize = 64;
 
 fn election_timeout() -> Duration {
     // 1,0–2,0 с: с запасом к задержкам планировщика в контейнерах
-    let r = (crate::util::now_ms() as u64).wrapping_mul(6364136223846793005).rotate_left(17) % 1000;
+    let r = (crate::util::now_ms() as u64)
+        .wrapping_mul(6364136223846793005)
+        .rotate_left(17)
+        % 1000;
     Duration::from_millis(1000 + r)
 }
 
 impl Raft {
-    pub fn new(id: String, peers: Vec<(String, String)>, dir: PathBuf, sm: Arc<dyn StateMachine>, stop: Arc<AtomicBool>) -> EsResult<Arc<Raft>> {
+    pub fn new(
+        id: String,
+        peers: Vec<(String, String)>,
+        dir: PathBuf,
+        sm: Arc<dyn StateMachine>,
+        stop: Arc<AtomicBool>,
+    ) -> EsResult<Arc<Raft>> {
         std::fs::create_dir_all(&dir).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
         let path = dir.join("raft.json");
         let p: Persist = match std::fs::read(&path) {
-            Ok(b) => serde_json::from_slice(&b).map_err(|e| EsError::new(500, "exception", format!("raft state: {e}")))?,
+            Ok(b) => {
+                serde_json::from_slice(&b).map_err(|e| EsError::new(500, "exception", format!("raft state: {e}")))?
+            }
             Err(_) => Persist::default(),
         };
         if p.snap_index > 0 {
             sm.restore(&p.snap);
         }
         let applied = p.snap_index;
-        let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_millis(500)).timeout(Duration::from_secs(3)).build();
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_millis(500))
+            .timeout(Duration::from_secs(3))
+            .build();
         let r = Arc::new(Raft {
             id,
             peers,
@@ -122,7 +136,10 @@ impl Raft {
             stop,
         });
         let rr = r.clone();
-        std::thread::Builder::new().name("raft".into()).spawn(move || rr.run()).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
+        std::thread::Builder::new()
+            .name("raft".into())
+            .spawn(move || rr.run())
+            .map_err(|e| EsError::new(500, "exception", e.to_string()))?;
         Ok(r)
     }
 
@@ -228,7 +245,10 @@ impl Raft {
             i.matched.insert(self.id.clone(), li);
             // пустая запись текущего срока: фиксирует записи прошлых сроков
             let t = i.p.term;
-            i.p.log.push(Entry { term: t, cmd: json!({"noop": true}) });
+            i.p.log.push(Entry {
+                term: t,
+                cmd: json!({"noop": true}),
+            });
             let li = i.last_index();
             i.matched.insert(self.id.clone(), li);
             self.save(&i);
@@ -265,7 +285,9 @@ impl Raft {
                 json!({"term": i.p.term, "leader": self.id, "prev_index": prev, "prev_term": i.term_at(prev).unwrap_or(0), "entries": entries, "commit": i.commit})
             }
         };
-        let Some(r) = self.rpc(addr, "append", &req) else { return };
+        let Some(r) = self.rpc(addr, "append", &req) else {
+            return;
+        };
         let mut i = self.lock();
         let rt = r["term"].as_u64().unwrap_or(0);
         if rt > i.p.term {
@@ -306,8 +328,14 @@ impl Raft {
         let mut i = self.lock();
         while i.applied < i.commit {
             let idx = i.applied + 1;
-            let Some(e) = i.p.log.get((idx - i.p.snap_index - 1) as usize).cloned() else { break };
-            let res = if e.cmd.get("noop").is_some() { J::Null } else { self.sm.apply(&e.cmd) };
+            let Some(e) = i.p.log.get((idx - i.p.snap_index - 1) as usize).cloned() else {
+                break;
+            };
+            let res = if e.cmd.get("noop").is_some() {
+                J::Null
+            } else {
+                self.sm.apply(&e.cmd)
+            };
             i.applied = idx;
             if i.role == Role::Leader {
                 i.results.insert(idx, res);
@@ -328,7 +356,12 @@ impl Raft {
     }
 
     fn rpc(&self, addr: &str, what: &str, body: &J) -> Option<J> {
-        let r = self.agent.post(&format!("http://{addr}/_internal/raft/{what}")).set("content-type", "application/json").send_string(&body.to_string()).ok()?;
+        let r = self
+            .agent
+            .post(&format!("http://{addr}/_internal/raft/{what}"))
+            .set("content-type", "application/json")
+            .send_string(&body.to_string())
+            .ok()?;
         serde_json::from_str(&r.into_string().ok()?).ok()
     }
 
@@ -346,7 +379,10 @@ impl Raft {
         }
         let li = i.last_index();
         let lt = i.term_at(li).unwrap_or(0);
-        let up_to_date = (req["last_term"].as_u64().unwrap_or(0), req["last_index"].as_u64().unwrap_or(0)) >= (lt, li);
+        let up_to_date = (
+            req["last_term"].as_u64().unwrap_or(0),
+            req["last_index"].as_u64().unwrap_or(0),
+        ) >= (lt, li);
         let granted = term == i.p.term && up_to_date && i.p.voted_for.as_ref().is_none_or(|v| *v == cand);
         if granted {
             i.p.voted_for = Some(cand);
@@ -426,7 +462,10 @@ impl Raft {
                 let idx = {
                     let mut i = self.lock();
                     let t = i.p.term;
-                    i.p.log.push(Entry { term: t, cmd: cmd.clone() });
+                    i.p.log.push(Entry {
+                        term: t,
+                        cmd: cmd.clone(),
+                    });
                     let li = i.last_index();
                     i.matched.insert(self.id.clone(), li);
                     self.save(&i);
@@ -435,20 +474,37 @@ impl Raft {
                 let mut i = self.lock();
                 while i.applied < idx {
                     if Instant::now() > deadline || i.role != Role::Leader {
-                        return Err(EsError::new(503, "process_cluster_event_timeout_exception", "failed to commit cluster state update"));
+                        return Err(EsError::new(
+                            503,
+                            "process_cluster_event_timeout_exception",
+                            "failed to commit cluster state update",
+                        ));
                     }
-                    i = self.cv.wait_timeout(i, Duration::from_millis(100)).map(|r| r.0).unwrap_or_else(|p| p.into_inner().0);
+                    i = self
+                        .cv
+                        .wait_timeout(i, Duration::from_millis(100))
+                        .map(|r| r.0)
+                        .unwrap_or_else(|p| p.into_inner().0);
                 }
                 return Ok(i.results.remove(&idx).unwrap_or(J::Null));
             }
             if let Some(addr) = leader.and_then(|l| self.peers.iter().find(|p| p.0 == l).map(|p| p.1.clone())) {
-                if let Ok(r) = self.agent.post(&format!("http://{addr}/_internal/raft/propose")).timeout(Duration::from_secs(20)).send_string(&cmd.to_string()) {
+                if let Ok(r) = self
+                    .agent
+                    .post(&format!("http://{addr}/_internal/raft/propose"))
+                    .timeout(Duration::from_secs(20))
+                    .send_string(&cmd.to_string())
+                {
                     let v: J = serde_json::from_str(&r.into_string().unwrap_or_default()).unwrap_or(J::Null);
                     return Ok(v["result"].clone());
                 }
             }
             if Instant::now() > deadline {
-                return Err(EsError::new(503, "master_not_discovered_exception", "no elected master"));
+                return Err(EsError::new(
+                    503,
+                    "master_not_discovered_exception",
+                    "no elected master",
+                ));
             }
             std::thread::sleep(Duration::from_millis(100));
         }

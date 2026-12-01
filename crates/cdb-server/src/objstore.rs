@@ -15,7 +15,12 @@ pub trait ObjectStore: Send + Sync {
     fn describe(&self) -> String;
     /// Потоковое чтение объекта (размер, поток); None — нет объекта. По умолчанию — через `get`.
     fn open(&self, name: &str) -> EsResult<Option<(u64, Box<dyn Read + Send>)>> {
-        Ok(self.get(name)?.map(|b| (b.len() as u64, Box::new(std::io::Cursor::new(b)) as Box<dyn Read + Send>)))
+        Ok(self.get(name)?.map(|b| {
+            (
+                b.len() as u64,
+                Box::new(std::io::Cursor::new(b)) as Box<dyn Read + Send>,
+            )
+        }))
     }
     /// Потоковая запись `len` байт из `r` (одна попытка: поток не перематывается; повторяет `copy_object`).
     fn put_stream(&self, name: &str, r: &mut dyn Read, len: u64) -> EsResult<()> {
@@ -43,11 +48,22 @@ impl<R: Read> Read for CrcReader<R> {
 
 /// Копирование объекта между хранилищами потоком (память — буфер, а не весь файл); повторы с паузой.
 /// Возвращает (длина, crc32) скопированных данных; None — исходного объекта нет.
-pub fn copy_object(src: &dyn ObjectStore, sname: &str, dst: &dyn ObjectStore, dname: &str) -> EsResult<Option<(u64, u32)>> {
+pub fn copy_object(
+    src: &dyn ObjectStore,
+    sname: &str,
+    dst: &dyn ObjectStore,
+    dname: &str,
+) -> EsResult<Option<(u64, u32)>> {
     let mut last = None;
     for n in 0..5u32 {
-        let Some((len, r)) = src.open(sname)? else { return Ok(None) };
-        let mut cr = CrcReader { inner: r, hasher: crc32fast::Hasher::new(), len: 0 };
+        let Some((len, r)) = src.open(sname)? else {
+            return Ok(None);
+        };
+        let mut cr = CrcReader {
+            inner: r,
+            hasher: crc32fast::Hasher::new(),
+            len: 0,
+        };
         match dst.put_stream(dname, &mut cr, len) {
             Ok(()) if cr.len == len => return Ok(Some((len, cr.hasher.finalize()))),
             Ok(()) => last = Some(unavailable(format!("short copy of {sname}: {} of {len} bytes", cr.len))),
@@ -187,7 +203,9 @@ enum Fail {
 impl From<ureq::Error> for Fail {
     fn from(e: ureq::Error) -> Self {
         match e {
-            ureq::Error::Status(code, resp) if code != 429 && code < 500 => Fail::Fatal(format!("HTTP {code}: {}", resp.into_string().unwrap_or_default())),
+            ureq::Error::Status(code, resp) if code != 429 && code < 500 => {
+                Fail::Fatal(format!("HTTP {code}: {}", resp.into_string().unwrap_or_default()))
+            }
             other => Fail::Retry(other.to_string()),
         }
     }
@@ -249,7 +267,11 @@ impl GcsStore {
         if self.bucket_ok.load(Ordering::Relaxed) {
             return;
         }
-        match self.agent.post(&format!("{}/storage/v1/b?project=local", self.base)).send_string(&format!("{{\"name\":\"{}\"}}", self.bucket)) {
+        match self
+            .agent
+            .post(&format!("{}/storage/v1/b?project=local", self.base))
+            .send_string(&format!("{{\"name\":\"{}\"}}", self.bucket))
+        {
             Ok(_) | Err(ureq::Error::Status(409, _)) => self.bucket_ok.store(true, Ordering::Relaxed),
             Err(_) => {}
         }
@@ -317,24 +339,45 @@ impl GcsStore {
         STATS.errors.fetch_add(1, Ordering::Relaxed);
         STATS.healthy.store(false, Ordering::Relaxed);
         crate::obs::count("storage_ops_total", &[("op", what), ("result", "unavailable")], 1);
-        Err(unavailable(format!("{what}: object storage unavailable after {} attempts: {last}", self.attempts)))
+        Err(unavailable(format!(
+            "{what}: object storage unavailable after {} attempts: {last}",
+            self.attempts
+        )))
     }
 }
 
 impl ObjectStore for GcsStore {
     fn put(&self, name: &str, data: &[u8]) -> EsResult<()> {
-        let url = format!("{}/upload/storage/v1/b/{}/o?uploadType=media&name={}", self.base, self.bucket, enc(&self.full(name)));
-        self.retry("put", || self.auth(self.agent.post(&url)).set("Content-Type", "application/octet-stream").send_bytes(data).map_err(Fail::from))?;
+        let url = format!(
+            "{}/upload/storage/v1/b/{}/o?uploadType=media&name={}",
+            self.base,
+            self.bucket,
+            enc(&self.full(name))
+        );
+        self.retry("put", || {
+            self.auth(self.agent.post(&url))
+                .set("Content-Type", "application/octet-stream")
+                .send_bytes(data)
+                .map_err(Fail::from)
+        })?;
         STATS.puts.fetch_add(1, Ordering::Relaxed);
         STATS.bytes_up.fetch_add(data.len() as u64, Ordering::Relaxed);
         Ok(())
     }
     fn open(&self, name: &str) -> EsResult<Option<(u64, Box<dyn Read + Send>)>> {
-        let url = format!("{}/storage/v1/b/{}/o/{}?alt=media", self.base, self.bucket, enc(&self.full(name)));
+        let url = format!(
+            "{}/storage/v1/b/{}/o/{}?alt=media",
+            self.base,
+            self.bucket,
+            enc(&self.full(name))
+        );
         let r = self.retry("get", || match self.auth(self.agent.get(&url)).call() {
             Err(ureq::Error::Status(404, _)) => Ok(None),
             Ok(resp) => {
-                let len = resp.header("content-length").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+                let len = resp
+                    .header("content-length")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0);
                 Ok(Some((len, Box::new(resp.into_reader()) as Box<dyn Read + Send>)))
             }
             Err(e) => Err(Fail::from(e)),
@@ -345,10 +388,19 @@ impl ObjectStore for GcsStore {
         Ok(r)
     }
     fn put_stream(&self, name: &str, r: &mut dyn Read, len: u64) -> EsResult<()> {
-        let url = format!("{}/upload/storage/v1/b/{}/o?uploadType=media&name={}", self.base, self.bucket, enc(&self.full(name)));
+        let url = format!(
+            "{}/upload/storage/v1/b/{}/o?uploadType=media&name={}",
+            self.base,
+            self.bucket,
+            enc(&self.full(name))
+        );
         self.ensure_bucket();
         let t0 = Instant::now();
-        let res = self.auth(self.agent.post(&url)).set("Content-Type", "application/octet-stream").set("Content-Length", &len.to_string()).send(r);
+        let res = self
+            .auth(self.agent.post(&url))
+            .set("Content-Type", "application/octet-stream")
+            .set("Content-Length", &len.to_string())
+            .send(r);
         match res {
             Ok(_) => {
                 crate::obs::count("storage_ops_total", &[("op", "put"), ("result", "ok")], 1);
@@ -364,12 +416,19 @@ impl ObjectStore for GcsStore {
         }
     }
     fn get(&self, name: &str) -> EsResult<Option<Vec<u8>>> {
-        let url = format!("{}/storage/v1/b/{}/o/{}?alt=media", self.base, self.bucket, enc(&self.full(name)));
+        let url = format!(
+            "{}/storage/v1/b/{}/o/{}?alt=media",
+            self.base,
+            self.bucket,
+            enc(&self.full(name))
+        );
         let r = self.retry("get", || match self.auth(self.agent.get(&url)).call() {
             Err(ureq::Error::Status(404, _)) => Ok(None),
             Ok(resp) => {
                 let mut b = Vec::new();
-                resp.into_reader().read_to_end(&mut b).map_err(|e| Fail::Retry(e.to_string()))?;
+                resp.into_reader()
+                    .read_to_end(&mut b)
+                    .map_err(|e| Fail::Retry(e.to_string()))?;
                 Ok(Some(b))
             }
             Err(e) => Err(Fail::from(e)),
@@ -384,14 +443,23 @@ impl ObjectStore for GcsStore {
         let mut out = Vec::new();
         let mut token: Option<String> = None;
         loop {
-            let mut url = format!("{}/storage/v1/b/{}/o?prefix={}&maxResults=1000", self.base, self.bucket, enc(&self.full(prefix)));
+            let mut url = format!(
+                "{}/storage/v1/b/{}/o?prefix={}&maxResults=1000",
+                self.base,
+                self.bucket,
+                enc(&self.full(prefix))
+            );
             if let Some(t) = &token {
                 url.push_str(&format!("&pageToken={}", enc(t)));
             }
             let v: serde_json::Value = self.retry("list", || json_body(self.auth(self.agent.get(&url)).call()?))?;
             for it in v["items"].as_array().into_iter().flatten() {
                 if let Some(n) = it["name"].as_str() {
-                    let n = if self.prefix.is_empty() { n } else { n.strip_prefix(&format!("{}/", self.prefix)).unwrap_or(n) };
+                    let n = if self.prefix.is_empty() {
+                        n
+                    } else {
+                        n.strip_prefix(&format!("{}/", self.prefix)).unwrap_or(n)
+                    };
                     out.push(n.to_string());
                 }
             }
@@ -427,7 +495,15 @@ pub fn open(url: &str) -> EsResult<Arc<dyn ObjectStore>> {
             .split('&')
             .find_map(|kv| kv.strip_prefix("endpoint="))
             .map(String::from)
-            .or_else(|| std::env::var("STORAGE_EMULATOR_HOST").ok().map(|h| if h.starts_with("http") { h } else { format!("http://{h}") }))
+            .or_else(|| {
+                std::env::var("STORAGE_EMULATOR_HOST").ok().map(|h| {
+                    if h.starts_with("http") {
+                        h
+                    } else {
+                        format!("http://{h}")
+                    }
+                })
+            })
             .unwrap_or_else(|| "https://storage.googleapis.com".into());
         return Ok(Arc::new(GcsStore::new(&endpoint, bucket, prefix)?));
     }
@@ -449,7 +525,10 @@ mod tests {
         s.put("a/x.bin", b"x").unwrap();
         assert_eq!(s.get("a/b/c.bin").unwrap().unwrap(), b"hello");
         assert_eq!(s.get("nope").unwrap(), None);
-        assert_eq!(s.list("a/").unwrap(), vec!["a/b/c.bin".to_string(), "a/x.bin".to_string()]);
+        assert_eq!(
+            s.list("a/").unwrap(),
+            vec!["a/b/c.bin".to_string(), "a/x.bin".to_string()]
+        );
         s.delete("a/x.bin").unwrap();
         assert_eq!(s.list("a/").unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(d);

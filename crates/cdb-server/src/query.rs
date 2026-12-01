@@ -1039,20 +1039,37 @@ impl<'a> ShardCtx<'a> {
         };
         // сначала селективные фильтры, затем range по дробным полям — только по уже отобранным строкам
         // (из закэшированной колонки, без распаковки всех блоков)
-        let is_frange = |q: &Q| matches!(q, Q::Range { field, .. } if self.field(field).is_some_and(|f| f.ty.is_float()));
+        let is_frange =
+            |q: &Q| matches!(q, Q::Range { field, .. } if self.field(field).is_some_and(|f| f.ty.is_float()));
         for q in filter.iter().filter(|q| !is_frange(q)) {
             let r = self.eval(q, st, false)?;
             and(&mut docs, &r.docs);
         }
         for q in filter.iter().filter(|q| is_frange(q)) {
-            if let (Some(d), Q::Range { field, gt, gte, lt, lte, .. }) = (docs.as_ref(), q) {
+            if let (
+                Some(d),
+                Q::Range {
+                    field,
+                    gt,
+                    gte,
+                    lt,
+                    lte,
+                    ..
+                },
+            ) = (docs.as_ref(), q)
+            {
                 if (d.len() as u64) * 4 < rows as u64 {
                     if let Some(f) = self.field(field) {
                         let b = |v: &Option<J>| v.as_ref().and_then(num_value);
                         let (gt, gte, lt, lte) = (b(gt), b(gte), b(lt), b(lte));
                         let dv = st.seg.dv(f.col)?;
                         let keep = RoaringBitmap::from_sorted_iter(d.iter().filter(|&r| match dv.f64(r as usize) {
-                            Some(x) => gt.is_none_or(|g| x > g) && gte.is_none_or(|g| x >= g) && lt.is_none_or(|l| x < l) && lte.is_none_or(|l| x <= l),
+                            Some(x) => {
+                                gt.is_none_or(|g| x > g)
+                                    && gte.is_none_or(|g| x >= g)
+                                    && lt.is_none_or(|l| x < l)
+                                    && lte.is_none_or(|l| x <= l)
+                            }
                             None => false,
                         }))
                         .unwrap_or_default();
@@ -1137,7 +1154,11 @@ impl<'a> ShardCtx<'a> {
     }
 
     /// Анализатор поиска для поля.
-    pub(crate) fn search_analyzer(&self, f: &FieldDef, explicit: Option<&str>) -> EsResult<Arc<crate::analysis::Analyzer>> {
+    pub(crate) fn search_analyzer(
+        &self,
+        f: &FieldDef,
+        explicit: Option<&str>,
+    ) -> EsResult<Arc<crate::analysis::Analyzer>> {
         if let Some(a) = explicit {
             return self.index.analyzers.get(a);
         }
@@ -1154,11 +1175,23 @@ impl<'a> ShardCtx<'a> {
     /// Статистика поля по шарду: (doc_count, sum_ttf).
     /// Запрос из одного терма по текстовому полю (без fuzziness): (поле, терм, boost) — для top-N с отсечением.
     pub(crate) fn single_term(&self, q: &Q) -> EsResult<Option<(&'a FieldDef, String, f32)>> {
-        let Q::Match { field, query, fuzz, boost, analyzer, .. } = q else { return Ok(None) };
+        let Q::Match {
+            field,
+            query,
+            fuzz,
+            boost,
+            analyzer,
+            ..
+        } = q
+        else {
+            return Ok(None);
+        };
         if !matches!(fuzz, Fuzz::None | Fuzz::Fixed(0)) {
             return Ok(None);
         }
-        let Some(f) = self.field(field).filter(|f| f.ty.is_text()) else { return Ok(None) };
+        let Some(f) = self.field(field).filter(|f| f.ty.is_text()) else {
+            return Ok(None);
+        };
         let an = self.search_analyzer(f, analyzer.as_deref())?;
         let mut g = self.query_graph(&an, query);
         if g.len() == 1 && g[0].len() == 1 && g[0][0].len() == 1 {
@@ -1743,11 +1776,18 @@ fn parse_msm(v: &J, n: i64) -> EsResult<i64> {
 /// Объединить части (OR с minimum_should_match или AND), оценки складываются.
 fn combine(parts: Vec<Res>, and: bool, msm: Option<&J>, rows: u32, need: bool, st: &SegState) -> EsResult<Res> {
     let n = parts.len() as i64;
-    let min = if and { n } else { msm.map(|v| parse_msm(v, n)).transpose()?.unwrap_or(1).max(1) };
+    let min = if and {
+        n
+    } else {
+        msm.map(|v| parse_msm(v, n)).transpose()?.unwrap_or(1).max(1)
+    };
     let _ = st;
     if n == 1 && min <= 1 {
         // одна часть: результат без пересчёта
-        return Ok(parts.into_iter().next().unwrap_or(Res { docs: RoaringBitmap::new(), scores: None }));
+        return Ok(parts.into_iter().next().unwrap_or(Res {
+            docs: RoaringBitmap::new(),
+            scores: None,
+        }));
     }
     // документы: операции над битовыми картами (части уже без удалённых строк)
     let docs = if min <= 1 {
@@ -1770,7 +1810,14 @@ fn combine(parts: Vec<Res>, and: bool, msm: Option<&J>, rows: u32, need: bool, s
                 counts[d as usize] += 1;
             }
         }
-        RoaringBitmap::from_sorted_iter(counts.iter().enumerate().filter(|(_, c)| **c as i64 >= min).map(|(d, _)| d as u32)).unwrap_or_default()
+        RoaringBitmap::from_sorted_iter(
+            counts
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| **c as i64 >= min)
+                .map(|(d, _)| d as u32),
+        )
+        .unwrap_or_default()
     };
     // счёт: сумма частей в их порядке (f64), как раньше
     let scores = need.then(|| {

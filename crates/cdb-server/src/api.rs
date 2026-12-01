@@ -123,7 +123,11 @@ impl Server {
         let mut resp = match r {
             Ok(r) => r,
             Err(e) => {
-                crate::obs::count("errors_total", &[("type", e.typ.as_str()), ("status", &e.status.to_string())], 1);
+                crate::obs::count(
+                    "errors_total",
+                    &[("type", e.typ.as_str()), ("status", &e.status.to_string())],
+                    1,
+                );
                 Response::json(e.status, serde_json::to_vec(&e.to_json()).unwrap_or_default())
             }
         };
@@ -148,20 +152,51 @@ impl Server {
             g.push(("process_open_fds", vec![], fds as f64));
         }
         let (n, b, h, m, e) = crate::index::STRUCTS.stats();
-        for (k, v) in [("entries", n as f64), ("bytes", b as f64), ("hits", h as f64), ("misses", m as f64), ("evictions", e as f64)] {
+        for (k, v) in [
+            ("entries", n as f64),
+            ("bytes", b as f64),
+            ("hits", h as f64),
+            ("misses", m as f64),
+            ("evictions", e as f64),
+        ] {
             g.push(("cache_stat", vec![("cache", "struct".into()), ("stat", k.into())], v));
         }
         if let Ok(c) = crate::search::REQ_CACHE.lock() {
             let (n, b, h, m, e) = c.stats();
-            for (k, v) in [("entries", n as f64), ("bytes", b as f64), ("hits", h as f64), ("misses", m as f64), ("evictions", e as f64)] {
+            for (k, v) in [
+                ("entries", n as f64),
+                ("bytes", b as f64),
+                ("hits", h as f64),
+                ("misses", m as f64),
+                ("evictions", e as f64),
+            ] {
                 g.push(("cache_stat", vec![("cache", "request".into()), ("stat", k.into())], v));
             }
         }
-        g.push(("storage_healthy", vec![], if crate::objstore::STATS.healthy.load(std::sync::atomic::Ordering::Relaxed) { 1.0 } else { 0.0 }));
+        g.push((
+            "storage_healthy",
+            vec![],
+            if crate::objstore::STATS
+                .healthy
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                1.0
+            } else {
+                0.0
+            },
+        ));
         let p = &*crate::util::PRESSURE;
         g.push(("indexing_pressure_bytes", vec![], p.used() as f64));
-        g.push(("indexing_pressure_limit_bytes", vec![], p.limit.load(std::sync::atomic::Ordering::Relaxed) as f64));
-        g.push(("indexing_pressure_rejections", vec![], p.rejected.load(std::sync::atomic::Ordering::Relaxed) as f64));
+        g.push((
+            "indexing_pressure_limit_bytes",
+            vec![],
+            p.limit.load(std::sync::atomic::Ordering::Relaxed) as f64,
+        ));
+        g.push((
+            "indexing_pressure_rejections",
+            vec![],
+            p.rejected.load(std::sync::atomic::Ordering::Relaxed) as f64,
+        ));
         let cat = self.cat();
         for (name, i) in &cat.indices {
             if name.starts_with('.') {
@@ -171,7 +206,11 @@ impl Server {
             for sh in 0..i.shards.len() {
                 let snap = i.shards[sh].snapshot();
                 segs += snap.segs.len();
-                docs += snap.segs.iter().map(|s| s.seg.ids.len() as u64 - s.deletes.as_ref().map_or(0, |d| d.len())).sum::<u64>();
+                docs += snap
+                    .segs
+                    .iter()
+                    .map(|s| s.seg.ids.len() as u64 - s.deletes.as_ref().map_or(0, |d| d.len()))
+                    .sum::<u64>();
                 pending += i.pending_docs(sh as u32) as u64;
             }
             g.push(("index_segments", vec![("index", name.clone())], segs as f64));
@@ -190,7 +229,12 @@ impl Server {
 
     fn route(&self, req: &Request) -> EsResult<Response> {
         if let Some(n) = self.node.get() {
-            let parts: Vec<&str> = req.path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+            let parts: Vec<&str> = req
+                .path
+                .trim_matches('/')
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .collect();
             if let Some(r) = crate::cluster::route(n, req, &parts) {
                 return r;
             }
@@ -203,8 +247,15 @@ impl Server {
         let cat = self.cat();
         let mut idx = Map::new();
         for (n, i) in &cat.indices {
-            let st = i.settings.read().map(|s| serde_json::to_value(&*s).unwrap_or(J::Null)).unwrap_or(J::Null);
-            idx.insert(n.clone(), json!({"settings": st, "mapping": serde_json::to_value(&*i.mapping()).unwrap_or(J::Null)}));
+            let st = i
+                .settings
+                .read()
+                .map(|s| serde_json::to_value(&*s).unwrap_or(J::Null))
+                .unwrap_or(J::Null);
+            idx.insert(
+                n.clone(),
+                json!({"settings": st, "mapping": serde_json::to_value(&*i.mapping()).unwrap_or(J::Null)}),
+            );
         }
         json!({"indices": idx, "aliases": serde_json::to_value(&cat.aliases).unwrap_or(J::Null)})
     }
@@ -225,14 +276,25 @@ impl Server {
 
     /// Открыть индексы и их сегменты после перезапуска (одиночный режим).
     pub fn load_catalog(&self) -> EsResult<usize> {
-        let Ok(size) = self.storage.size("catalog.json") else { return Ok(0) };
+        let Ok(size) = self.storage.size("catalog.json") else {
+            return Ok(0);
+        };
         let raw = self.storage.read_at("catalog.json", 0, size as usize)?;
-        let v: J = serde_json::from_slice(&raw).map_err(|e| EsError::new(500, "corrupt_state_exception", e.to_string()))?;
+        let v: J =
+            serde_json::from_slice(&raw).map_err(|e| EsError::new(500, "corrupt_state_exception", e.to_string()))?;
         let mut cat = self.cat_mut();
         for (n, d) in v["indices"].as_object().into_iter().flatten() {
-            let settings: Settings = serde_json::from_value(d["settings"].clone()).map_err(|e| EsError::new(500, "corrupt_state_exception", e.to_string()))?;
-            let mapping: Mapping = serde_json::from_value(d["mapping"].clone()).map_err(|e| EsError::new(500, "corrupt_state_exception", e.to_string()))?;
-            let idx = Arc::new(Index::new(n, settings, mapping, self.storage.clone(), self.cache.clone())?);
+            let settings: Settings = serde_json::from_value(d["settings"].clone())
+                .map_err(|e| EsError::new(500, "corrupt_state_exception", e.to_string()))?;
+            let mapping: Mapping = serde_json::from_value(d["mapping"].clone())
+                .map_err(|e| EsError::new(500, "corrupt_state_exception", e.to_string()))?;
+            let idx = Arc::new(Index::new(
+                n,
+                settings,
+                mapping,
+                self.storage.clone(),
+                self.cache.clone(),
+            )?);
             idx.load_local()?;
             cat.indices.insert(n.clone(), idx);
         }
@@ -247,7 +309,11 @@ impl Server {
         let r = self.route(req)?;
         if r.status >= 400 {
             let v: J = serde_json::from_slice(&r.body).unwrap_or(J::Null);
-            return Err(EsError::new(r.status, v["error"]["type"].as_str().unwrap_or("exception"), v["error"]["reason"].as_str().unwrap_or("").to_string()));
+            return Err(EsError::new(
+                r.status,
+                v["error"]["type"].as_str().unwrap_or("exception"),
+                v["error"]["reason"].as_str().unwrap_or("").to_string(),
+            ));
         }
         Ok(r)
     }
@@ -893,7 +959,13 @@ impl Server {
         }
     }
 
-    pub(crate) fn item_ok(index: &Index, id: &str, o: &crate::index::OpOutcome, status: u16, forced_refresh: bool) -> J {
+    pub(crate) fn item_ok(
+        index: &Index,
+        id: &str,
+        o: &crate::index::OpOutcome,
+        status: u16,
+        forced_refresh: bool,
+    ) -> J {
         let reps = index.settings.read().map(|s| s.replicas).unwrap_or(0);
         let mut v = json!({
             "_index": index.name, "_id": id, "_version": o.version, "result": o.result.name()
@@ -1405,7 +1477,12 @@ impl Server {
         let cache_on = match req.param("request_cache") {
             Some("true") => true,
             Some("false") => false,
-            _ => sreq.size == 0 && targets.iter().all(|t| t.index.settings.read().map(|s| s.request_cache).unwrap_or(true)),
+            _ => {
+                sreq.size == 0
+                    && targets
+                        .iter()
+                        .all(|t| t.index.settings.read().map(|s| s.request_cache).unwrap_or(true))
+            }
         } && scroll.is_none()
             && pit.is_none();
         let cache_key = cache_on.then(|| {
@@ -1462,7 +1539,12 @@ impl Server {
             out["pit_id"] = p.get("id").cloned().unwrap_or(J::Null);
         }
         if let Some(rk) = resp_key {
-            if out.get("_shards").and_then(|s| s.get("failed")).and_then(|x| x.as_u64()) == Some(0) {
+            if out
+                .get("_shards")
+                .and_then(|s| s.get("failed"))
+                .and_then(|x| x.as_u64())
+                == Some(0)
+            {
                 if let Ok(mut c) = search::REQ_CACHE.lock() {
                     c.put(rk, util::to_json_bytes(&out));
                 }
@@ -2129,10 +2211,18 @@ mod server_tests {
         let d = call(&s, "POST", "/rc/_search?request_cache=false", q).1;
         assert_eq!(c["aggregations"], d["aggregations"]);
         // выключение в настройках индекса
-        call(&s, "PUT", "/rc/_settings", r#"{"index":{"requests.cache.enable":false}}"#);
+        call(
+            &s,
+            "PUT",
+            "/rc/_settings",
+            r#"{"index":{"requests.cache.enable":false}}"#,
+        );
         call(&s, "POST", "/_bulk?refresh=true", &bulk_body("rc", 61));
         // d0..d60: удалённый d0 возвращается — 61 документ
-        assert_eq!(call(&s, "POST", "/rc/_search", q).1["hits"]["total"]["value"], json!(61));
+        assert_eq!(
+            call(&s, "POST", "/rc/_search", q).1["hits"]["total"]["value"],
+            json!(61)
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
