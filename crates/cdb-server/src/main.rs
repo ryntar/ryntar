@@ -1,0 +1,147 @@
+//! coredb-server: HTTP-сервер, совместимый с REST API Elasticsearch (подмножество), поверх ядра coredb.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+mod aggs;
+mod analysis;
+mod api;
+mod error;
+mod geo;
+mod http;
+mod index;
+mod mapping;
+mod query;
+mod script;
+mod search;
+mod stem;
+mod text;
+mod util;
+mod util_fmt;
+
+use cdb_common::config::{parse_cli, Config};
+use cdb_common::log::{Level, Module};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Версия Elasticsearch, которой притворяется сервер (эталон стенда).
+pub const ES_VERSION: &str = "9.5.7";
+/// Внутренний идентификатор версии индекса (index.version.created).
+pub const VERSION_ID: &str = "9039000";
+
+fn flag(rest: &[String], name: &str, env: &str, default: &str) -> String {
+    let mut i = 0;
+    while i < rest.len() {
+        if let Some(v) = rest[i].strip_prefix(&format!("--{name}=")) {
+            return v.to_string();
+        }
+        if rest[i] == format!("--{name}") {
+            if let Some(v) = rest.get(i + 1) {
+                return v.clone();
+            }
+        }
+        i += 1;
+    }
+    std::env::var(env).unwrap_or_else(|_| default.to_string())
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let env: Vec<(String, String)> = std::env::vars().collect();
+    let cli = match parse_cli(&args) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(2);
+        }
+    };
+    let cfg = match Config::load(&cli, &env) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(2);
+        }
+    };
+    cfg.apply_logging();
+    // собственные флаги сервера читаем из исходных аргументов (parse_cli не знает о них)
+    let rest = args.clone();
+    let addr = flag(&rest, "http-addr", "COREDB_HTTP_ADDR", "0.0.0.0:9200");
+    let num = |n: &str, e: &str, d: &str| flag(&rest, n, e, d);
+    let limits = http::Limits {
+        max_body: cdb_common::config::parse_size(&num("http-max-body", "COREDB_HTTP_MAX_BODY", "100MB")).unwrap_or(100 << 20) as usize,
+        max_inflight: num("http-max-inflight", "COREDB_HTTP_MAX_INFLIGHT", "64").parse().unwrap_or(64),
+        max_queue: num("http-queue", "COREDB_HTTP_QUEUE", "1000").parse().unwrap_or(1000),
+        queue_timeout: Duration::from_millis(num("http-queue-timeout-ms", "COREDB_HTTP_QUEUE_TIMEOUT_MS", "30000").parse().unwrap_or(30000)),
+        idle_timeout: Duration::from_secs(num("http-idle-timeout-s", "COREDB_HTTP_IDLE_TIMEOUT_S", "300").parse().unwrap_or(300)),
+        max_connections: num("http-max-connections", "COREDB_HTTP_MAX_CONNECTIONS", "4096").parse().unwrap_or(4096),
+    };
+
+    let budget = cdb_common::mem::MemoryBudget::new(cfg.memory_limit, cfg.block_cache_size, cfg.query_memory, cfg.ingest_memory);
+    cdb_common::metrics::METRICS.memory_limit_bytes.set(cfg.memory_limit as i64);
+    let data = cfg.data_dir.join("server");
+    let _ = std::fs::remove_dir_all(&data); // данные не переживают перезапуск (см. assumptions)
+    let storage: Arc<dyn cdb_format::storage::Storage> = match cdb_format::storage::LocalFs::new(&data) {
+        Ok(s) => Arc::new(s),
+        Err(e) => {
+            eprintln!("error: data dir: {e}");
+            std::process::exit(2);
+        }
+    };
+    let cache = cdb_format::BlockCache::new(cfg.block_cache_size, budget.clone());
+    let threads = if cfg.threads == 0 { std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) } else { cfg.threads };
+    let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(threads).thread_name(|i| format!("search-{i}")).build().expect("thread pool"));
+    let conf = api::ServerConf {
+        version: ES_VERSION.into(),
+        cluster_name: flag(&rest, "cluster-name", "COREDB_CLUSTER_NAME", "coredb"),
+        node_name: flag(&rest, "node-name", "COREDB_NODE_NAME", "coredb-0"),
+    };
+    let server = Arc::new(api::Server::new(conf, storage, cache, pool, budget));
+
+    let stop = Arc::new(AtomicBool::new(false));
+    for sig in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
+        let _ = signal_hook::flag::register(sig, stop.clone());
+    }
+
+    // фоновый refresh по index.refresh_interval
+    {
+        let server = server.clone();
+        let stop = stop.clone();
+        std::thread::Builder::new()
+            .name("refresher".into())
+            .spawn(move || {
+                let mut last: HashMap<String, Instant> = HashMap::new();
+                while !stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(100));
+                    let list: Vec<_> = server.catalog.read().map(|c| c.indices.values().cloned().collect()).unwrap_or_default();
+                    for i in list {
+                        let Some(iv) = i.settings.read().ok().map(|s| s.refresh_interval.clone().unwrap_or_else(|| "1s".into())).and_then(|x| util::parse_duration(&x)) else { continue };
+                        let t = last.entry(i.name.clone()).or_insert_with(Instant::now);
+                        if t.elapsed() >= iv {
+                            *t = Instant::now();
+                            if let Err(e) = i.refresh() {
+                                cdb_common::log!(Module::Ingest, Level::Warn, "background refresh failed"; index = i.name.as_str(), error = e.reason.as_str());
+                            }
+                        }
+                    }
+                }
+            })
+            .expect("refresher");
+    }
+
+    let s2 = server.clone();
+    let handler: http::Handler = Arc::new(move |req: &http::Request| {
+        if req.path == "/_prometheus/metrics" {
+            let mut out = String::new();
+            cdb_common::metrics::METRICS.memory_used_bytes.set(s2.budget.used() as i64);
+            cdb_common::metrics::METRICS.render_prometheus(&mut out);
+            return http::Response::text(200, out);
+        }
+        s2.handle(req)
+    });
+    cdb_common::log!(Module::Core, Level::Info, "coredb-server listening"; addr = addr.as_str(), version = ES_VERSION);
+    if let Err(e) = http::serve(&addr, handler, limits, stop) {
+        eprintln!("error: listen {addr}: {e}");
+        std::process::exit(1);
+    }
+}

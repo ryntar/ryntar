@@ -1,0 +1,78 @@
+//! Ошибки в формате Elasticsearch: `{"error": {"root_cause": [...], "type", "reason"}, "status"}`.
+use serde_json::{json, Value as J};
+
+#[derive(Debug, Clone)]
+pub struct EsError {
+    pub status: u16,
+    pub typ: String,
+    pub reason: String,
+    pub extra: Vec<(String, J)>,
+}
+
+pub type EsResult<T> = Result<T, EsError>;
+
+impl EsError {
+    pub fn new(status: u16, typ: &str, reason: impl Into<String>) -> Self {
+        EsError { status, typ: typ.into(), reason: reason.into(), extra: vec![] }
+    }
+    pub fn illegal(reason: impl Into<String>) -> Self {
+        Self::new(400, "illegal_argument_exception", reason)
+    }
+    pub fn parsing(reason: impl Into<String>) -> Self {
+        Self::new(400, "parsing_exception", reason)
+    }
+    pub fn x_content(reason: impl Into<String>) -> Self {
+        Self::new(400, "x_content_parse_exception", reason)
+    }
+    pub fn mapper_parsing(reason: impl Into<String>) -> Self {
+        Self::new(400, "mapper_parsing_exception", reason)
+    }
+    pub fn document_parsing(reason: impl Into<String>) -> Self {
+        Self::new(400, "document_parsing_exception", reason)
+    }
+    pub fn unsupported(what: impl Into<String>) -> Self {
+        Self::new(400, "illegal_argument_exception", format!("not supported by this server: {}", what.into()))
+    }
+    pub fn index_not_found(index: &str) -> Self {
+        let mut e = Self::new(404, "index_not_found_exception", format!("no such index [{index}]"));
+        e.extra = vec![
+            ("resource.type".into(), json!("index_or_alias")),
+            ("resource.id".into(), json!(index)),
+            ("index_uuid".into(), json!("_na_")),
+            ("index".into(), json!(index)),
+        ];
+        e
+    }
+    pub fn exists(index: &str, uuid: &str) -> Self {
+        let mut e = Self::new(400, "resource_already_exists_exception", format!("index [{index}/{uuid}] already exists"));
+        e.extra = vec![("index_uuid".into(), json!(uuid)), ("index".into(), json!(index))];
+        e
+    }
+    pub fn rejected(reason: impl Into<String>) -> Self {
+        Self::new(429, "es_rejected_execution_exception", reason)
+    }
+    pub fn to_json(&self) -> J {
+        let mut cause = serde_json::Map::new();
+        cause.insert("type".into(), J::String(self.typ.clone()));
+        cause.insert("reason".into(), J::String(self.reason.clone()));
+        for (k, v) in &self.extra {
+            cause.insert(k.clone(), v.clone());
+        }
+        let mut top = cause.clone();
+        top.insert("root_cause".into(), J::Array(vec![J::Object(cause)]));
+        json!({"error": J::Object(top), "status": self.status})
+    }
+}
+
+impl From<cdb_common::Error> for EsError {
+    fn from(e: cdb_common::Error) -> Self {
+        use cdb_common::Error as E;
+        match e {
+            E::MemoryExceeded { .. } => EsError::new(429, "circuit_breaking_exception", format!("[parent] Data too large: {e}")),
+            E::InvalidArgument(m) => EsError::illegal(m),
+            E::Unsupported(m) => EsError::unsupported(m),
+            E::NotFound(m) => EsError::new(404, "resource_not_found_exception", m),
+            other => EsError::new(500, "exception", other.to_string()),
+        }
+    }
+}

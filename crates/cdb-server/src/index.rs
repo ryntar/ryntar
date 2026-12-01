@@ -1,0 +1,1129 @@
+//! Индексы, шарды и сегменты сервера.
+//!
+//! Индекс ES = N шардов (маршрутизация по `_id` как в ES: murmur3). Шард = буфер записей + опубликованный
+//! снимок (список неизменяемых сегментов с картами удалённых строк). `_refresh` строит из буфера новый
+//! сегмент ядра (колонки doc values) и атомарно подменяет снимок — читатели видят либо старую версию целиком,
+//! либо новую. `_source` хранится рядом с сегментом блоками lz4; текстовые индексы строятся лениво.
+use crate::analysis::Registry;
+use crate::error::{EsError, EsResult};
+use crate::mapping::{FType, FieldDef, Mapping, Settings};
+use crate::text::{TextField, TextVals};
+use crate::util;
+use cdb_codec::compress::{self, Compression};
+use cdb_codec::Bitmap;
+use cdb_engine::scan::SegmentView;
+use cdb_format::cache::CacheKey;
+use cdb_format::segment::{KeywordOpts, SegmentWriter, WriteOpts};
+use cdb_format::storage::Storage;
+use cdb_format::{BlockCache, ColType, SegmentReader, StrVec};
+use roaring::RoaringBitmap;
+use serde_json::Value as J;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+/// Значение поля документа (после приведения к типу маппинга).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Val {
+    I(i64),
+    F(f64),
+    S(String),
+    /// geo_point (lat, lon)
+    Geo(f64, f64),
+    /// geo_shape: ограничивающий прямоугольник (min_lat, max_lat, min_lon, max_lon) и сами кольца (lon, lat)
+    Shape([f64; 4], Arc<Vec<Vec<Vec<(f64, f64)>>>>),
+}
+
+/// Разобранный документ: значения doc-values по колонкам, текстовые значения по путям, проигнорированные поля.
+#[derive(Clone, Debug, Default)]
+pub struct ParsedDoc {
+    pub vals: Vec<(u32, Val)>,
+    pub text: Vec<(String, Vec<String>)>,
+    pub ignored: Vec<String>,
+}
+
+pub struct PendingDoc {
+    pub id: String,
+    pub source: Arc<[u8]>,
+    pub doc: ParsedDoc,
+    pub seq_no: u64,
+    pub version: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Loc {
+    Pending(u32),
+    Seg(u64, u32),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct IdEntry {
+    pub version: u64,
+    pub seq_no: u64,
+    /// None — удалён (запись хранится ради версии).
+    pub loc: Option<Loc>,
+}
+
+/// Блок `_source`: несколько документов подряд.
+pub struct SrcBlock {
+    offs: Vec<u32>,
+    data: Vec<u8>,
+}
+
+/// Декодированная колонка doc values (лениво, по запросу).
+pub enum Dv {
+    F { vals: Vec<f64>, valid: Option<Bitmap> },
+    I { vals: Vec<i64>, valid: Option<Bitmap> },
+    K { codes: Vec<u32>, valid: Option<Bitmap>, dict: Arc<Vec<Box<str>>> },
+    Missing,
+}
+
+impl Dv {
+    #[inline]
+    pub fn has(&self, row: usize) -> bool {
+        match self {
+            Dv::F { valid, .. } | Dv::I { valid, .. } | Dv::K { valid, .. } => valid.as_ref().is_none_or(|v| v.get(row)),
+            Dv::Missing => false,
+        }
+    }
+    #[inline]
+    pub fn f64(&self, row: usize) -> Option<f64> {
+        match self {
+            Dv::F { vals, .. } if self.has(row) => Some(vals[row]),
+            Dv::I { vals, .. } if self.has(row) => Some(vals[row] as f64),
+            _ => None,
+        }
+    }
+    #[inline]
+    pub fn i64(&self, row: usize) -> Option<i64> {
+        match self {
+            Dv::I { vals, .. } if self.has(row) => Some(vals[row]),
+            _ => None,
+        }
+    }
+    #[inline]
+    pub fn str(&self, row: usize) -> Option<&str> {
+        match self {
+            Dv::K { codes, dict, .. } if self.has(row) => dict.get(codes[row] as usize).map(|s| &**s),
+            _ => None,
+        }
+    }
+    #[inline]
+    pub fn code(&self, row: usize) -> Option<u32> {
+        match self {
+            Dv::K { codes, .. } if self.has(row) => Some(codes[row]),
+            _ => None,
+        }
+    }
+}
+
+pub struct Seg {
+    pub id: u64,
+    pub rows: u32,
+    pub reader: Arc<SegmentReader>,
+    pub ids: Vec<Box<str>>,
+    pub id_map: HashMap<Box<str>, u32>,
+    /// (смещение, длина, первая строка) блоков `_source` в файле `src_path`
+    src_blocks: Vec<(u64, u32, u32)>,
+    src_path: String,
+    pub ignored: HashMap<u32, Vec<String>>,
+    /// Текстовые значения по пути поля-источника.
+    pub text_vals: HashMap<String, Arc<TextVals>>,
+    /// geo_shape: кольца по строке, по пути поля.
+    pub shapes: HashMap<String, Arc<Vec<Option<Arc<Vec<Vec<Vec<(f64, f64)>>>>>>>>,
+    dv: Mutex<HashMap<u32, Arc<Dv>>>,
+    text: Mutex<HashMap<String, Arc<TextField>>>,
+    storage: Arc<dyn Storage>,
+    cache: Arc<BlockCache>,
+}
+
+impl Drop for Seg {
+    fn drop(&mut self) {
+        let _ = self.storage.delete(&self.src_path);
+        let _ = self.storage.delete(self.reader.path());
+        self.cache.purge_file(self.reader.file_id());
+        self.cache.purge_file(self.reader.file_id() ^ 0x5352_4300);
+    }
+}
+
+impl Seg {
+    pub fn view(&self, deletes: &Option<Arc<RoaringBitmap>>) -> SegmentView {
+        SegmentView { reader: self.reader.clone(), deletes: deletes.clone(), profile: None, par: false }
+    }
+
+    /// Колонка doc values (кэшируется в сегменте).
+    pub fn dv(&self, col: u32) -> EsResult<Arc<Dv>> {
+        if let Some(d) = self.dv.lock().ok().and_then(|m| m.get(&col).cloned()) {
+            return Ok(d);
+        }
+        let d = Arc::new(self.decode_col(col)?);
+        if let Ok(mut m) = self.dv.lock() {
+            m.insert(col, d.clone());
+        }
+        Ok(d)
+    }
+
+    fn decode_col(&self, col: u32) -> EsResult<Dv> {
+        let Some(meta) = self.reader.column(col)? else { return Ok(Dv::Missing) };
+        let n = self.rows as usize;
+        let br = self.reader.block_rows();
+        let mut valid = Bitmap::new(n, true);
+        let mut any_null = false;
+        let mut mark = |b: usize, v: Option<Bitmap>| {
+            if let Some(v) = v {
+                any_null = true;
+                for i in 0..v.len() {
+                    if !v.get(i) {
+                        valid.clear(b * br + i);
+                    }
+                }
+            }
+        };
+        let out = match meta.ty {
+            ColType::F64 => {
+                let mut vals = Vec::with_capacity(n);
+                let mut tmp = Vec::new();
+                for b in 0..self.reader.num_blocks() {
+                    let blk = self.reader.block(&meta, b)?;
+                    blk.decode_f64(&mut tmp)?;
+                    vals.extend_from_slice(&tmp);
+                    mark(b, blk.validity());
+                }
+                Dv::F { vals, valid: any_null.then_some(valid) }
+            }
+            ColType::I64 => {
+                let mut vals = Vec::with_capacity(n);
+                let mut tmp = Vec::new();
+                for b in 0..self.reader.num_blocks() {
+                    let blk = self.reader.block(&meta, b)?;
+                    blk.decode_i64(&mut tmp)?;
+                    vals.extend_from_slice(&tmp);
+                    mark(b, blk.validity());
+                }
+                Dv::I { vals, valid: any_null.then_some(valid) }
+            }
+            ColType::Keyword => {
+                let mut codes = Vec::with_capacity(n);
+                let mut tmp = Vec::new();
+                for b in 0..self.reader.num_blocks() {
+                    let blk = self.reader.block(&meta, b)?;
+                    blk.decode_u32(&mut tmp)?;
+                    codes.extend_from_slice(&tmp);
+                    mark(b, blk.validity());
+                }
+                let all = self.reader.dict_all(&meta)?;
+                let dict: Vec<Box<str>> = all.iter().map(|s| String::from_utf8_lossy(s).into_owned().into_boxed_str()).collect();
+                Dv::K { codes, valid: any_null.then_some(valid), dict: Arc::new(dict) }
+            }
+        };
+        Ok(out)
+    }
+
+    /// `_source` строки (сырые байты JSON).
+    pub fn source(&self, row: u32) -> EsResult<Arc<[u8]>> {
+        let bi = self.src_blocks.partition_point(|b| b.2 <= row).saturating_sub(1);
+        let (off, len, first) = *self.src_blocks.get(bi).ok_or_else(|| EsError::new(500, "exception", "source block missing"))?;
+        let key = CacheKey { file: self.reader.file_id() ^ 0x5352_4300, kind: 9, a: bi as u32, b: 0 };
+        let blk = match self.cache.get_as::<SrcBlock>(&key) {
+            Some(b) => b,
+            None => {
+                let stored = self.storage.read_at(&self.src_path, off, len as usize)?;
+                let raw = compress::unwrap(&stored)?.into_owned();
+                let mut r = cdb_codec::Rd::new(&raw);
+                let cnt = r.u32()? as usize;
+                let mut offs = Vec::with_capacity(cnt + 1);
+                for _ in 0..=cnt {
+                    offs.push(r.u32()?);
+                }
+                let data = r.rest().to_vec();
+                let w = data.len() + offs.len() * 4 + 64;
+                let b = Arc::new(SrcBlock { offs, data });
+                self.cache.insert(key, b.clone(), w);
+                b
+            }
+        };
+        let i = (row - first) as usize;
+        let (s, e) = (*blk.offs.get(i).unwrap_or(&0) as usize, *blk.offs.get(i + 1).unwrap_or(&0) as usize);
+        Ok(Arc::from(blk.data.get(s..e).unwrap_or(&[])))
+    }
+
+    /// Текстовый индекс поля (строится при первом обращении).
+    pub fn text_field(&self, f: &FieldDef, reg: &Registry) -> EsResult<Arc<TextField>> {
+        if let Some(t) = self.text.lock().ok().and_then(|m| m.get(&f.path).cloned()) {
+            return Ok(t);
+        }
+        let vals = self.text_vals.get(&f.source_path).cloned();
+        let t = Arc::new(TextField::build(f, reg, vals.as_deref(), self.rows)?);
+        if let Ok(mut m) = self.text.lock() {
+            m.insert(f.path.clone(), t.clone());
+        }
+        Ok(t)
+    }
+}
+
+#[derive(Clone)]
+pub struct SegState {
+    pub seg: Arc<Seg>,
+    pub deletes: Option<Arc<RoaringBitmap>>,
+}
+
+impl SegState {
+    pub fn live(&self, row: u32) -> bool {
+        self.deletes.as_ref().is_none_or(|d| !d.contains(row))
+    }
+    pub fn live_count(&self) -> u64 {
+        self.seg.rows as u64 - self.deletes.as_ref().map_or(0, |d| d.len())
+    }
+    pub fn view(&self) -> SegmentView {
+        self.seg.view(&self.deletes)
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct ShardSnapshot {
+    pub segs: Vec<SegState>,
+    pub version: u64,
+}
+
+impl ShardSnapshot {
+    pub fn docs(&self) -> u64 {
+        self.segs.iter().map(|s| s.live_count()).sum()
+    }
+}
+
+pub struct ShardWrite {
+    pending: Vec<PendingDoc>,
+    pending_deletes: Vec<(u64, u32)>,
+    ids: HashMap<Box<str>, IdEntry>,
+    next_seq: u64,
+    dirty: bool,
+}
+
+pub struct Shard {
+    pub id: u32,
+    write: Mutex<ShardWrite>,
+    snap: RwLock<Arc<ShardSnapshot>>,
+}
+
+impl Shard {
+    pub fn snapshot(&self) -> Arc<ShardSnapshot> {
+        match self.snap.read() {
+            Ok(s) => s.clone(),
+            Err(p) => p.into_inner().clone(),
+        }
+    }
+}
+
+pub struct Index {
+    pub name: String,
+    pub uuid: String,
+    pub settings: RwLock<Settings>,
+    pub mapping: RwLock<Mapping>,
+    pub analyzers: Registry,
+    pub shards: Vec<Shard>,
+    pub created: u128,
+    next_seg: AtomicU64,
+    storage: Arc<dyn Storage>,
+    cache: Arc<BlockCache>,
+    /// Время последнего refresh (для refresh_interval).
+    pub last_refresh: Mutex<std::time::Instant>,
+}
+
+pub enum OpResult {
+    Created,
+    Updated,
+    Deleted,
+    NotFound,
+    Noop,
+}
+
+impl OpResult {
+    pub fn name(&self) -> &'static str {
+        match self {
+            OpResult::Created => "created",
+            OpResult::Updated => "updated",
+            OpResult::Deleted => "deleted",
+            OpResult::NotFound => "not_found",
+            OpResult::Noop => "noop",
+        }
+    }
+}
+
+pub struct OpOutcome {
+    pub result: OpResult,
+    pub version: u64,
+    pub seq_no: u64,
+    pub shard: u32,
+}
+
+fn json_f64(v: &J) -> Option<f64> {
+    match v {
+        J::Number(n) => n.as_f64(),
+        J::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// Дата → миллисекунды эпохи. Поддерживаются ISO-8601 (дата, дата-время, зона) и epoch_millis.
+pub fn parse_date(v: &J) -> Option<i64> {
+    match v {
+        J::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
+        J::String(s) => parse_date_str(s),
+        _ => None,
+    }
+}
+
+pub fn parse_date_str(s: &str) -> Option<i64> {
+    let s = s.trim();
+    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit() || b == b'-') && !s[1..].contains('-') {
+        return s.parse().ok();
+    }
+    let b = s.as_bytes();
+    let num = |a: usize, l: usize| -> Option<i64> { std::str::from_utf8(b.get(a..a + l)?).ok()?.parse().ok() };
+    let year = num(0, 4)?;
+    let (month, day) = if b.len() >= 7 { (num(5, 2)?, if b.len() >= 10 { num(8, 2)? } else { 1 }) } else { (1, 1) };
+    let (mut h, mut mi, mut sec, mut ms, mut off) = (0i64, 0i64, 0i64, 0i64, 0i64);
+    if b.len() > 10 {
+        let t = &s[11..];
+        let tb = t.as_bytes();
+        h = std::str::from_utf8(tb.get(0..2)?).ok()?.parse().ok()?;
+        if tb.len() >= 5 {
+            mi = std::str::from_utf8(&tb[3..5]).ok()?.parse().ok()?;
+        }
+        if tb.len() >= 8 && tb[5] == b':' {
+            sec = std::str::from_utf8(&tb[6..8]).ok()?.parse().ok()?;
+        }
+        let mut rest = if tb.len() > 8 { &t[8..] } else { "" };
+        if let Some(fr) = rest.strip_prefix('.') {
+            let digits: String = fr.chars().take_while(|c| c.is_ascii_digit()).collect();
+            let d3 = format!("{:0<3}", &digits[..digits.len().min(3)]);
+            ms = d3.parse().ok()?;
+            rest = &fr[digits.len()..];
+        }
+        if rest.starts_with(['+', '-']) && rest.len() >= 6 {
+            let sign = if rest.starts_with('-') { -1 } else { 1 };
+            let oh: i64 = rest[1..3].parse().ok()?;
+            let om: i64 = rest[4..6].parse().ok()?;
+            off = sign * (oh * 60 + om);
+        }
+    }
+    // дни от эпохи (алгоритм days_from_civil)
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some(((days * 24 + h) * 60 + mi - off) * 60_000 + sec * 1000 + ms)
+}
+
+fn parse_point(v: &J) -> Option<(f64, f64)> {
+    match v {
+        J::Object(o) => Some((json_f64(o.get("lat")?)?, json_f64(o.get("lon")?)?)),
+        J::Array(a) if a.len() >= 2 => Some((json_f64(&a[1])?, json_f64(&a[0])?)),
+        J::String(s) => {
+            let (a, b) = s.split_once(',')?;
+            Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+        }
+        _ => None,
+    }
+}
+
+type Rings = Vec<Vec<(f64, f64)>>;
+
+pub fn parse_shape(v: &J) -> Option<Vec<Rings>> {
+    let t = v.get("type")?.as_str()?.to_ascii_lowercase();
+    let pt = |p: &J| -> Option<(f64, f64)> {
+        let a = p.as_array()?;
+        Some((json_f64(a.first()?)?, json_f64(a.get(1)?)?))
+    };
+    let ring = |r: &J| -> Option<Vec<(f64, f64)>> { r.as_array()?.iter().map(pt).collect() };
+    let poly = |p: &J| -> Option<Rings> { p.as_array()?.iter().map(ring).collect() };
+    let c = v.get("coordinates");
+    Some(match t.as_str() {
+        "polygon" => vec![poly(c?)?],
+        "multipolygon" => c?.as_array()?.iter().map(poly).collect::<Option<Vec<_>>>()?,
+        "point" => vec![vec![vec![pt(c?)?]]],
+        "envelope" => {
+            let a = c?.as_array()?;
+            let (p1, p2) = (pt(a.first()?)?, pt(a.get(1)?)?);
+            vec![vec![vec![(p1.0, p1.1), (p2.0, p1.1), (p2.0, p2.1), (p1.0, p2.1), (p1.0, p1.1)]]]
+        }
+        "linestring" | "multipoint" => vec![vec![ring(c?)?]],
+        _ => return None,
+    })
+}
+
+impl Index {
+    pub fn new(name: &str, settings: Settings, mapping: Mapping, storage: Arc<dyn Storage>, cache: Arc<BlockCache>) -> EsResult<Index> {
+        let analyzers = Registry::from_settings(&settings.analysis)?;
+        // все анализаторы маппинга должны существовать
+        for f in mapping.fields.values() {
+            if let FType::Text { analyzer, search_analyzer } = &f.ty {
+                analyzers.get(analyzer)?;
+                if let Some(s) = search_analyzer {
+                    analyzers.get(s)?;
+                }
+            }
+        }
+        let shards = (0..settings.shards)
+            .map(|id| Shard {
+                id,
+                write: Mutex::new(ShardWrite { pending: Vec::new(), pending_deletes: Vec::new(), ids: HashMap::new(), next_seq: 0, dirty: false }),
+                snap: RwLock::new(Arc::new(ShardSnapshot::default())),
+            })
+            .collect();
+        Ok(Index {
+            name: name.to_string(),
+            uuid: settings.uuid.clone(),
+            created: util::now_ms(),
+            settings: RwLock::new(settings),
+            mapping: RwLock::new(mapping),
+            analyzers,
+            shards,
+            next_seg: AtomicU64::new(1),
+            storage,
+            cache,
+            last_refresh: Mutex::new(std::time::Instant::now()),
+        })
+    }
+
+    pub fn shard_count(&self) -> u32 {
+        self.shards.len() as u32
+    }
+
+    pub fn mapping(&self) -> std::sync::RwLockReadGuard<'_, Mapping> {
+        match self.mapping.read() {
+            Ok(m) => m,
+            Err(p) => p.into_inner(),
+        }
+    }
+
+    pub fn doc_count(&self) -> u64 {
+        self.shards.iter().map(|s| s.snapshot().docs()).sum()
+    }
+
+    /// Разобрать `_source` по маппингу (при необходимости расширяя его динамически).
+    pub fn parse_doc(&self, src: &J) -> EsResult<ParsedDoc> {
+        let J::Object(root) = src else { return Err(EsError::document_parsing("[1:1] failed to parse: root must be an object")) };
+        let mut out = ParsedDoc::default();
+        let mut stack: Vec<(String, &serde_json::Map<String, J>)> = vec![(String::new(), root)];
+        while let Some((prefix, obj)) = stack.pop() {
+            for (k, v) in obj {
+                let path = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
+                let known = self.mapping().get(&path).is_some();
+                if !known {
+                    if let J::Object(o) = v {
+                        if self.mapping().objects.contains(&path) || !self.mapping().fields.keys().any(|f| f.starts_with(&format!("{path}."))) {
+                            let mut m = self.mapping.write().map_err(|_| EsError::new(500, "exception", "mapping lock"))?;
+                            if !m.objects.contains(&path) {
+                                m.dynamic_field(&path, v)?;
+                            }
+                        }
+                        stack.push((path, o));
+                        continue;
+                    }
+                    if v.is_null() {
+                        continue;
+                    }
+                    let probe = match v {
+                        J::Array(a) => a.iter().find(|x| !x.is_null()),
+                        x => Some(x),
+                    };
+                    let Some(probe) = probe else { continue };
+                    if let J::Object(o) = probe {
+                        if matches!(v, J::Array(_)) {
+                            return Err(EsError::unsupported(format!("arrays of objects (field [{path}])")));
+                        }
+                        stack.push((path, o));
+                        continue;
+                    }
+                    let mut m = self.mapping.write().map_err(|_| EsError::new(500, "exception", "mapping lock"))?;
+                    if m.get(&path).is_none() && m.dynamic_field(&path, probe)?.is_none() {
+                        continue; // dynamic: false
+                    }
+                    let limit = self.settings.read().map(|s| s.total_fields_limit).unwrap_or(1000);
+                    if m.fields.len() > limit {
+                        return Err(EsError::illegal(format!("Limit of total fields [{limit}] has been exceeded while adding new fields [1]")));
+                    }
+                }
+                if let J::Object(o) = v {
+                    // объект на месте объявленного поля (geo_point/geo_shape разбираются ниже)
+                    let ty = self.mapping().get(&path).map(|f| f.ty.clone());
+                    if !matches!(ty, Some(FType::GeoPoint | FType::GeoShape)) {
+                        stack.push((path, o));
+                        continue;
+                    }
+                }
+                self.index_value(&path, v, &mut out)?;
+            }
+        }
+        Ok(out)
+    }
+
+    fn index_value(&self, path: &str, v: &J, out: &mut ParsedDoc) -> EsResult<()> {
+        let mapping = self.mapping();
+        let Some(f) = mapping.get(path) else { return Ok(()) };
+        let subs: Vec<FieldDef> = mapping.fields.values().filter(|s| s.source_path == path && s.path != path).cloned().collect();
+        let f = f.clone();
+        drop(mapping);
+        let values: Vec<&J> = match v {
+            J::Array(a) if !matches!(f.ty, FType::GeoPoint) || a.first().is_some_and(|x| !x.is_number()) => a.iter().filter(|x| !x.is_null()).collect(),
+            J::Null => vec![],
+            x => vec![x],
+        };
+        if values.is_empty() {
+            return Ok(());
+        }
+        for def in std::iter::once(&f).chain(subs.iter()) {
+            if def.ty.is_text() {
+                if def.path == f.path || !out.text.iter().any(|(p, _)| p == &f.path) {
+                    let strs: Vec<String> = values.iter().map(|x| match x {
+                        J::String(s) => s.clone(),
+                        other => other.to_string(),
+                    }).collect();
+                    if !out.text.iter().any(|(p, _)| p == &f.path) {
+                        out.text.push((f.path.clone(), strs));
+                    }
+                }
+                continue;
+            }
+            let doc_valued = !matches!(def.ty, FType::GeoShape);
+            if doc_valued && values.len() > 1 {
+                return Err(EsError::document_parsing(format!(
+                    "[1:1] failed to parse field [{}]: arrays with more than one value are not supported by this server",
+                    def.path
+                )));
+            }
+            let x = values[0];
+            let bad = |t: &str| EsError::document_parsing(format!("[1:1] failed to parse field [{}] of type [{t}] in document", def.path));
+            let val = match &def.ty {
+                FType::Keyword { ignore_above } => {
+                    let s = match x {
+                        J::String(s) => s.clone(),
+                        J::Bool(b) => b.to_string(),
+                        J::Number(n) => n.to_string(),
+                        _ => return Err(bad("keyword")),
+                    };
+                    if ignore_above.is_some_and(|n| s.chars().count() > n) {
+                        out.ignored.push(def.path.clone());
+                        continue;
+                    }
+                    Val::S(s)
+                }
+                t if t.is_integer() && !matches!(t, FType::Date { .. } | FType::Boolean) => {
+                    let n = match x {
+                        J::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f.trunc() as i64)),
+                        J::String(s) => s.trim().parse::<i64>().ok().or_else(|| s.trim().parse::<f64>().ok().map(|f| f.trunc() as i64)),
+                        _ => None,
+                    };
+                    Val::I(n.ok_or_else(|| bad(t.name()))?)
+                }
+                FType::Date { .. } => Val::I(parse_date(x).ok_or_else(|| bad("date"))?),
+                FType::Boolean => Val::I(match x {
+                    J::Bool(b) => *b as i64,
+                    J::String(s) if s == "true" => 1,
+                    J::String(s) if s == "false" || s.is_empty() => 0,
+                    _ => return Err(bad("boolean")),
+                }),
+                t if t.is_float() => {
+                    let f = json_f64(x).ok_or_else(|| bad(t.name()))?;
+                    Val::F(match t {
+                        FType::Float => f as f32 as f64,
+                        FType::HalfFloat => f as f32 as f64,
+                        _ => f,
+                    })
+                }
+                FType::GeoPoint => {
+                    let (lat, lon) = parse_point(x).ok_or_else(|| bad("geo_point"))?;
+                    Val::Geo(lat, lon)
+                }
+                FType::GeoShape => {
+                    let polys = parse_shape(x).ok_or_else(|| bad("geo_shape"))?;
+                    let (mut a, mut b, mut c, mut d) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+                    for p in &polys {
+                        for r in p {
+                            for (lon, lat) in r {
+                                a = a.min(*lat);
+                                b = b.max(*lat);
+                                c = c.min(*lon);
+                                d = d.max(*lon);
+                            }
+                        }
+                    }
+                    Val::Shape([a, b, c, d], Arc::new(polys))
+                }
+                _ => continue,
+            };
+            out.vals.push((def.col, val));
+        }
+        Ok(())
+    }
+
+    /// Индексировать (создать или заменить) документ. `create` — ошибка 409, если документ уже есть.
+    pub fn index_doc(&self, id: String, source: Arc<[u8]>, doc: ParsedDoc, create: bool, if_seq: Option<(u64, u64)>) -> EsResult<OpOutcome> {
+        let sh = util::shard_for_id(&id, self.shard_count());
+        let shard = &self.shards[sh as usize];
+        let mut w = shard.write.lock().map_err(|_| EsError::new(500, "exception", "shard lock"))?;
+        let prev = w.ids.get(id.as_str()).copied();
+        if let Some((seq, _term)) = if_seq {
+            if prev.is_none_or(|p| p.seq_no != seq || p.loc.is_none()) {
+                return Err(EsError::new(409, "version_conflict_engine_exception", format!("[{id}]: version conflict, required seqNo [{seq}]")));
+            }
+        }
+        let exists = prev.is_some_and(|p| p.loc.is_some());
+        if create && exists {
+            let p = prev.map(|p| p.version).unwrap_or(0);
+            let mut e = EsError::new(409, "version_conflict_engine_exception", format!("[{id}]: version conflict, document already exists (current version [{p}])"));
+            e.extra = vec![("index_uuid".into(), J::String(self.uuid.clone())), ("shard".into(), J::String(sh.to_string())), ("index".into(), J::String(self.name.clone()))];
+            return Err(e);
+        }
+        let version = prev.map_or(1, |p| p.version + 1);
+        let seq_no = w.next_seq;
+        w.next_seq += 1;
+        if let Some(IdEntry { loc: Some(Loc::Seg(s, r)), .. }) = prev {
+            w.pending_deletes.push((s, r));
+        }
+        let pi = w.pending.len() as u32;
+        if let Some(IdEntry { loc: Some(Loc::Pending(old)), .. }) = prev {
+            // предыдущая версия ещё в буфере: она будет пропущена при refresh (проверка по ids)
+            let _ = old;
+        }
+        w.pending.push(PendingDoc { id: id.clone(), source, doc, seq_no, version });
+        w.ids.insert(id.into_boxed_str(), IdEntry { version, seq_no, loc: Some(Loc::Pending(pi)) });
+        w.dirty = true;
+        Ok(OpOutcome { result: if exists { OpResult::Updated } else { OpResult::Created }, version, seq_no, shard: sh })
+    }
+
+    pub fn delete_doc(&self, id: &str) -> EsResult<OpOutcome> {
+        let sh = util::shard_for_id(id, self.shard_count());
+        let shard = &self.shards[sh as usize];
+        let mut w = shard.write.lock().map_err(|_| EsError::new(500, "exception", "shard lock"))?;
+        let prev = w.ids.get(id).copied();
+        let seq_no = w.next_seq;
+        w.next_seq += 1;
+        match prev {
+            Some(IdEntry { version, loc: Some(loc), .. }) => {
+                if let Loc::Seg(s, r) = loc {
+                    w.pending_deletes.push((s, r));
+                }
+                w.ids.insert(id.into(), IdEntry { version: version + 1, seq_no, loc: None });
+                w.dirty = true;
+                Ok(OpOutcome { result: OpResult::Deleted, version: version + 1, seq_no, shard: sh })
+            }
+            other => {
+                let version = other.map_or(1, |p| p.version + 1);
+                Ok(OpOutcome { result: OpResult::NotFound, version, seq_no, shard: sh })
+            }
+        }
+    }
+
+    /// Текущая (в т.ч. ещё не опубликованная) версия документа: (source, seq_no, version) — для update и GET.
+    pub fn get_doc(&self, id: &str, realtime: bool) -> EsResult<Option<(Arc<[u8]>, u64, u64)>> {
+        let sh = util::shard_for_id(id, self.shard_count());
+        let shard = &self.shards[sh as usize];
+        if realtime {
+            let w = shard.write.lock().map_err(|_| EsError::new(500, "exception", "shard lock"))?;
+            match w.ids.get(id).copied() {
+                None | Some(IdEntry { loc: None, .. }) => return Ok(None),
+                Some(IdEntry { loc: Some(Loc::Pending(i)), seq_no, version }) => {
+                    return Ok(w.pending.get(i as usize).map(|p| (p.source.clone(), seq_no, version)));
+                }
+                Some(IdEntry { loc: Some(Loc::Seg(s, r)), seq_no, version }) => {
+                    drop(w);
+                    let snap = shard.snapshot();
+                    if let Some(st) = snap.segs.iter().find(|x| x.seg.id == s) {
+                        return Ok(Some((st.seg.source(r)?, seq_no, version)));
+                    }
+                    return Ok(None);
+                }
+            }
+        }
+        let snap = shard.snapshot();
+        for st in &snap.segs {
+            if let Some(&r) = st.seg.id_map.get(id) {
+                if st.live(r) {
+                    return Ok(Some((st.seg.source(r)?, 0, 1)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Опубликовать буферизованные изменения всех шардов (refresh).
+    pub fn refresh(&self) -> EsResult<()> {
+        let results: Vec<EsResult<()>> = self.shards.iter().map(|s| self.refresh_shard(s)).collect();
+        if let Ok(mut t) = self.last_refresh.lock() {
+            *t = std::time::Instant::now();
+        }
+        results.into_iter().collect()
+    }
+
+    pub fn has_pending(&self) -> bool {
+        self.shards.iter().any(|s| s.write.lock().map(|w| w.dirty).unwrap_or(false))
+    }
+
+    fn refresh_shard(&self, shard: &Shard) -> EsResult<()> {
+        let mut w = shard.write.lock().map_err(|_| EsError::new(500, "exception", "shard lock"))?;
+        if !w.dirty {
+            return Ok(());
+        }
+        let pending = std::mem::take(&mut w.pending);
+        let deletes = std::mem::take(&mut w.pending_deletes);
+        // живые версии из буфера (последняя запись по _id)
+        let mut keep: Vec<PendingDoc> = Vec::with_capacity(pending.len());
+        for (i, p) in pending.into_iter().enumerate() {
+            if matches!(w.ids.get(p.id.as_str()), Some(IdEntry { loc: Some(Loc::Pending(j)), .. }) if *j as usize == i) {
+                keep.push(p);
+            }
+        }
+        let cur = shard.snapshot();
+        let mut segs = cur.segs.clone();
+        // удаления в опубликованных сегментах
+        let mut by_seg: HashMap<u64, Vec<u32>> = HashMap::new();
+        for (s, r) in deletes {
+            by_seg.entry(s).or_default().push(r);
+        }
+        for st in &mut segs {
+            if let Some(rows) = by_seg.get(&st.seg.id) {
+                let mut bm = st.deletes.as_deref().cloned().unwrap_or_default();
+                bm.extend(rows.iter().copied());
+                st.deletes = Some(Arc::new(bm));
+            }
+        }
+        segs.retain(|s| s.live_count() > 0);
+        if !keep.is_empty() {
+            let seg_id = self.next_seg.fetch_add(1, Ordering::SeqCst);
+            let (seg, order) = self.build_segment(shard.id, seg_id, keep.iter().collect())?;
+            for (row, pi) in order.iter().enumerate() {
+                let p = &keep[*pi];
+                w.ids.insert(p.id.clone().into_boxed_str(), IdEntry { version: p.version, seq_no: p.seq_no, loc: Some(Loc::Seg(seg_id, row as u32)) });
+            }
+            segs.push(SegState { seg: Arc::new(seg), deletes: None });
+        }
+        w.dirty = false;
+        let snap = Arc::new(ShardSnapshot { segs, version: cur.version + 1 });
+        *shard.snap.write().map_err(|_| EsError::new(500, "exception", "snapshot lock"))? = snap;
+        Ok(())
+    }
+
+    /// Порядок строк сегмента: индексная сортировка (index.sort.*) или порядок индексации.
+    fn sort_order(&self, docs: &[&PendingDoc]) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..docs.len()).collect();
+        let sort = self.settings.read().map(|s| s.sort.clone()).unwrap_or_default();
+        if sort.is_empty() {
+            return order;
+        }
+        let mapping = self.mapping();
+        let keys: Vec<(u32, bool)> = sort.iter().filter_map(|(f, desc)| mapping.get(f).map(|d| (d.col, *desc))).collect();
+        drop(mapping);
+        let get = |d: &PendingDoc, col: u32| d.doc.vals.iter().find(|(c, _)| *c == col).map(|(_, v)| v.clone());
+        order.sort_by(|&a, &b| {
+            for (col, desc) in &keys {
+                let (x, y) = (get(docs[a], *col), get(docs[b], *col));
+                let o = match (x, y) {
+                    (None, None) => std::cmp::Ordering::Equal,
+                    (None, Some(_)) => std::cmp::Ordering::Greater, // отсутствующие — в конце
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (Some(x), Some(y)) => {
+                        let o = match (&x, &y) {
+                            (Val::S(a), Val::S(b)) => a.as_bytes().cmp(b.as_bytes()),
+                            (Val::I(a), Val::I(b)) => a.cmp(b),
+                            (Val::F(a), Val::F(b)) => a.total_cmp(b),
+                            _ => std::cmp::Ordering::Equal,
+                        };
+                        if *desc {
+                            o.reverse()
+                        } else {
+                            o
+                        }
+                    }
+                };
+                if o != std::cmp::Ordering::Equal {
+                    return o;
+                }
+            }
+            std::cmp::Ordering::Equal
+        });
+        order
+    }
+
+    /// Построить сегмент из документов. Возвращает сегмент и порядок строк (номер документа во входе).
+    fn build_segment(&self, shard: u32, seg_id: u64, docs: Vec<&PendingDoc>) -> EsResult<(Seg, Vec<usize>)> {
+        let order = self.sort_order(&docs);
+        let n = docs.len();
+        let base = format!("{}/{shard}/seg-{seg_id:08}", self.uuid);
+        let opts = WriteOpts { block_rows: 8192, compression: Compression::Lz4 };
+        let mut w = SegmentWriter::create(&*self.storage, &format!("{base}.seg"), opts)?;
+        // _id
+        let mut ids = StrVec::with_capacity(n, n * 16);
+        for &i in &order {
+            ids.push(docs[i].id.as_bytes());
+        }
+        w.write_keyword(0, &ids, None, KeywordOpts { inverted: Some(false), bloom: false })?;
+        // колонки по полям маппинга
+        let mapping = self.mapping();
+        let defs: Vec<FieldDef> = mapping.fields.values().filter(|f| !f.ty.is_text()).cloned().collect();
+        drop(mapping);
+        let mut col_rows: HashMap<u32, Vec<Option<&Val>>> = HashMap::new();
+        for (row, &i) in order.iter().enumerate() {
+            for (c, v) in &docs[i].doc.vals {
+                col_rows.entry(*c).or_insert_with(|| vec![None; n])[row] = Some(v);
+            }
+        }
+        let mut shapes = HashMap::new();
+        for d in &defs {
+            let Some(vals) = col_rows.get(&d.col) else { continue };
+            let valid = Bitmap::from_fn(n, |i| vals[i].is_some());
+            let vref = (!valid.all()).then_some(&valid);
+            match &d.ty {
+                FType::Keyword { .. } => {
+                    let mut s = StrVec::with_capacity(n, 0);
+                    for v in vals {
+                        s.push(match v {
+                            Some(Val::S(x)) => x.as_bytes(),
+                            _ => b"",
+                        });
+                    }
+                    w.write_keyword(d.col, &s, vref, KeywordOpts::default())?;
+                }
+                FType::GeoPoint => {
+                    let lat: Vec<f64> = vals.iter().map(|v| if let Some(Val::Geo(a, _)) = v { *a } else { 0.0 }).collect();
+                    let lon: Vec<f64> = vals.iter().map(|v| if let Some(Val::Geo(_, b)) = v { *b } else { 0.0 }).collect();
+                    w.write_f64(d.col, &lat, vref)?;
+                    w.write_f64(d.col + 1, &lon, vref)?;
+                }
+                FType::GeoShape => {
+                    for k in 0..4 {
+                        let x: Vec<f64> = vals.iter().map(|v| if let Some(Val::Shape(b, _)) = v { b[k] } else { 0.0 }).collect();
+                        w.write_f64(d.col + k as u32, &x, vref)?;
+                    }
+                    let rings: Vec<Option<Arc<Vec<Rings>>>> = vals.iter().map(|v| if let Some(Val::Shape(_, r)) = v { Some(r.clone()) } else { None }).collect();
+                    shapes.insert(d.path.clone(), Arc::new(rings));
+                }
+                t if t.is_float() => {
+                    let x: Vec<f64> = vals.iter().map(|v| if let Some(Val::F(f)) = v { *f } else { 0.0 }).collect();
+                    w.write_f64(d.col, &x, vref)?;
+                }
+                _ => {
+                    let x: Vec<i64> = vals.iter().map(|v| if let Some(Val::I(f)) = v { *f } else { 0 }).collect();
+                    w.write_i64(d.col, &x, vref)?;
+                }
+            }
+        }
+        w.finish()?;
+        // _source блоками
+        let src_path = format!("{base}.src");
+        let mut sw = self.storage.create(&src_path)?;
+        let mut src_blocks = Vec::new();
+        let mut pos = 0u64;
+        let mut row = 0usize;
+        while row < n {
+            let mut raw_docs = Vec::new();
+            let mut bytes = 0;
+            let first = row;
+            while row < n && (raw_docs.len() < 32 && (bytes < 32 * 1024 || raw_docs.is_empty())) {
+                let s = &docs[order[row]].source;
+                bytes += s.len();
+                raw_docs.push(s.clone());
+                row += 1;
+            }
+            let mut raw = Vec::with_capacity(bytes + raw_docs.len() * 4 + 8);
+            raw.extend_from_slice(&(raw_docs.len() as u32).to_le_bytes());
+            let mut off = 0u32;
+            raw.extend_from_slice(&off.to_le_bytes());
+            for d in &raw_docs {
+                off += d.len() as u32;
+                raw.extend_from_slice(&off.to_le_bytes());
+            }
+            for d in &raw_docs {
+                raw.extend_from_slice(d);
+            }
+            let mut stored = Vec::new();
+            compress::wrap(Compression::Lz4, &raw, &mut stored);
+            sw.write_all(&stored)?;
+            src_blocks.push((pos, stored.len() as u32, first as u32));
+            pos += stored.len() as u64;
+        }
+        sw.finish()?;
+        // текстовые значения
+        let mut text_vals: HashMap<String, Vec<Option<Vec<String>>>> = HashMap::new();
+        for (row, &i) in order.iter().enumerate() {
+            for (p, v) in &docs[i].doc.text {
+                text_vals.entry(p.clone()).or_insert_with(|| vec![None; n])[row] = Some(v.clone());
+            }
+        }
+        let mut ignored = HashMap::new();
+        for (row, &i) in order.iter().enumerate() {
+            if !docs[i].doc.ignored.is_empty() {
+                let mut v = docs[i].doc.ignored.clone();
+                v.sort();
+                v.dedup();
+                ignored.insert(row as u32, v);
+            }
+        }
+        let reader = SegmentReader::open(self.storage.clone(), &format!("{base}.seg"), self.cache.clone())?;
+        let ids_vec: Vec<Box<str>> = order.iter().map(|&i| docs[i].id.clone().into_boxed_str()).collect();
+        let id_map = ids_vec.iter().enumerate().map(|(r, s)| (s.clone(), r as u32)).collect();
+        let seg = Seg {
+            id: seg_id,
+            rows: n as u32,
+            reader,
+            ids: ids_vec,
+            id_map,
+            src_blocks,
+            src_path,
+            ignored,
+            text_vals: text_vals.into_iter().map(|(k, v)| (k, Arc::new(TextVals::from_rows(v)))).collect(),
+            shapes,
+            dv: Mutex::new(HashMap::new()),
+            text: Mutex::new(HashMap::new()),
+            storage: self.storage.clone(),
+            cache: self.cache.clone(),
+        };
+        Ok((seg, order))
+    }
+
+    /// Слить сегменты каждого шарда не больше чем в `max` (документы пересобираются из `_source`).
+    pub fn force_merge(&self, max: usize) -> EsResult<()> {
+        self.refresh()?;
+        for shard in &self.shards {
+            let mut w = shard.write.lock().map_err(|_| EsError::new(500, "exception", "shard lock"))?;
+            let cur = shard.snapshot();
+            let need = cur.segs.len() > max.max(1) || cur.segs.iter().any(|s| s.deletes.is_some()) && max == 1;
+            if !need || cur.segs.is_empty() {
+                continue;
+            }
+            // все живые документы по порядку сегментов
+            let mut docs = Vec::new();
+            for st in &cur.segs {
+                for r in 0..st.seg.rows {
+                    if st.live(r) {
+                        let src = st.seg.source(r)?;
+                        let parsed: J = serde_json::from_slice(&src).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
+                        let doc = self.parse_doc(&parsed)?;
+                        let id = st.seg.ids[r as usize].to_string();
+                        let e = w.ids.get(id.as_str()).copied();
+                        docs.push(PendingDoc { id, source: src, doc, seq_no: e.map_or(0, |e| e.seq_no), version: e.map_or(1, |e| e.version) });
+                    }
+                }
+            }
+            let seg_id = self.next_seg.fetch_add(1, Ordering::SeqCst);
+            let (seg, order) = self.build_segment(shard.id, seg_id, docs.iter().collect())?;
+            for (row, i) in order.iter().enumerate() {
+                let p = &docs[*i];
+                if let Some(e) = w.ids.get_mut(p.id.as_str()) {
+                    if matches!(e.loc, Some(Loc::Seg(..))) {
+                        e.loc = Some(Loc::Seg(seg_id, row as u32));
+                    }
+                }
+            }
+            let segs = if docs.is_empty() { vec![] } else { vec![SegState { seg: Arc::new(seg), deletes: None }] };
+            *shard.snap.write().map_err(|_| EsError::new(500, "exception", "snapshot lock"))? = Arc::new(ShardSnapshot { segs, version: cur.version + 1 });
+        }
+        Ok(())
+    }
+}
+
+/// Реестр индексов и алиасов.
+#[derive(Default)]
+pub struct Catalog {
+    pub indices: BTreeMap<String, Arc<Index>>,
+    /// алиас → индексы (и признак is_write_index)
+    pub aliases: BTreeMap<String, BTreeMap<String, AliasMeta>>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AliasMeta {
+    pub is_write: Option<bool>,
+    pub filter: Option<J>,
+}
+
+impl Catalog {
+    /// Разрешить выражение имён (`a,b`, маски, алиасы) в список индексов. `allow_missing` — как ignore_unavailable.
+    pub fn resolve(&self, expr: &str, allow_no_indices: bool) -> EsResult<Vec<Arc<Index>>> {
+        let mut out: Vec<Arc<Index>> = Vec::new();
+        let mut push = |i: &Arc<Index>, out: &mut Vec<Arc<Index>>| {
+            if !out.iter().any(|x| x.name == i.name) {
+                out.push(i.clone());
+            }
+        };
+        let expr = if expr.is_empty() || expr == "_all" { "*" } else { expr };
+        let mut excluded: Vec<String> = Vec::new();
+        for part in expr.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            if let Some(ex) = part.strip_prefix('-') {
+                excluded.push(ex.to_string());
+                continue;
+            }
+            if part.contains('*') || part.contains('?') {
+                for (n, i) in &self.indices {
+                    if !n.starts_with('.') && util::wildcard(part, n) {
+                        push(i, &mut out);
+                    }
+                }
+                for (a, members) in &self.aliases {
+                    if util::wildcard(part, a) {
+                        for m in members.keys() {
+                            if let Some(i) = self.indices.get(m) {
+                                push(i, &mut out);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if let Some(i) = self.indices.get(part) {
+                push(i, &mut out);
+            } else if let Some(members) = self.aliases.get(part) {
+                for m in members.keys() {
+                    if let Some(i) = self.indices.get(m) {
+                        push(i, &mut out);
+                    }
+                }
+            } else {
+                return Err(EsError::index_not_found(part));
+            }
+        }
+        out.retain(|i| !excluded.iter().any(|e| util::wildcard(e, &i.name)));
+        if out.is_empty() && !allow_no_indices && !expr.contains('*') {
+            return Err(EsError::index_not_found(expr));
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    }
+
+    /// Индекс для записи по имени или алиасу.
+    pub fn write_index(&self, name: &str) -> EsResult<Option<Arc<Index>>> {
+        if let Some(i) = self.indices.get(name) {
+            return Ok(Some(i.clone()));
+        }
+        if let Some(m) = self.aliases.get(name) {
+            let w: Vec<&String> = m.iter().filter(|(_, a)| a.is_write == Some(true)).map(|(k, _)| k).collect();
+            let target = match (w.first(), m.len()) {
+                (Some(x), _) => (*x).clone(),
+                (None, 1) => m.keys().next().cloned().unwrap_or_default(),
+                _ => {
+                    return Err(EsError::illegal(format!(
+                        "no write index is defined for alias [{name}]. The write index may be explicitly disabled using is_write_index=false or the alias points to multiple indices without one being designated as a write index"
+                    )))
+                }
+            };
+            return Ok(self.indices.get(&target).cloned());
+        }
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn dates() {
+        assert_eq!(parse_date_str("1970-01-01"), Some(0));
+        assert_eq!(parse_date_str("2024-03-15"), Some(1710460800000));
+        assert_eq!(parse_date_str("2024-03-15T10:20:30.5Z"), Some(1710498030500));
+        assert_eq!(parse_date_str("2024-03-15T10:20:30+02:00"), Some(1710490830000));
+        assert_eq!(parse_date_str("1710460800000"), Some(1710460800000));
+    }
+}

@@ -1,0 +1,1140 @@
+//! REST API в стиле Elasticsearch: маршрутизация и обработчики.
+use crate::error::{EsError, EsResult};
+use crate::http::{Request, Response};
+use crate::index::{AliasMeta, Catalog, Index, OpResult};
+use crate::mapping::{Mapping, Settings};
+use crate::search::{self, SearchReq, Target};
+use crate::util;
+use cdb_format::storage::Storage;
+use cdb_format::BlockCache;
+use serde_json::{json, Map, Value as J};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+pub struct ServerConf {
+    pub version: String,
+    pub cluster_name: String,
+    pub node_name: String,
+}
+
+struct Pit {
+    targets: Vec<Target>,
+    expires: Instant,
+}
+
+struct Scroll {
+    targets: Vec<Target>,
+    req: SearchReq,
+    offset: usize,
+    expires: Instant,
+}
+
+pub struct Server {
+    pub conf: ServerConf,
+    pub catalog: RwLock<Catalog>,
+    pub storage: Arc<dyn Storage>,
+    pub cache: Arc<BlockCache>,
+    pub pool: Arc<rayon::ThreadPool>,
+    pub budget: Arc<cdb_common::mem::MemoryBudget>,
+    pits: Mutex<HashMap<String, Pit>>,
+    scrolls: Mutex<HashMap<String, Scroll>>,
+    pub cluster_uuid: String,
+    pub started: Instant,
+}
+
+fn ok(v: J) -> EsResult<Response> {
+    Ok(Response::json(200, serde_json::to_vec(&v).unwrap_or_default()))
+}
+
+fn body_json(req: &Request) -> EsResult<J> {
+    if req.body.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(J::Null);
+    }
+    serde_json::from_slice(&req.body).map_err(|e| EsError::x_content(format!("[1:{}] Failed to parse request body: {e}", e.column())))
+}
+
+fn parse_keep_alive(s: &str) -> Duration {
+    let (n, u) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
+    let n: u64 = n.parse().unwrap_or(1);
+    Duration::from_millis(match u {
+        "ms" => n,
+        "s" | "" => n * 1000,
+        "m" => n * 60_000,
+        "h" => n * 3_600_000,
+        "d" => n * 86_400_000,
+        _ => n * 60_000,
+    })
+}
+
+fn valid_index_name(n: &str) -> EsResult<()> {
+    let bad = n.is_empty()
+        || n.starts_with(['-', '_', '+'])
+        || n == "."
+        || n == ".."
+        || n.chars().any(|c| c.is_uppercase() || "\\/*?\"<>| ,#:".contains(c))
+        || n.len() > 255;
+    if bad {
+        return Err(EsError::new(400, "invalid_index_name_exception", format!("Invalid index name [{n}], must be lowercase and must not contain the following characters [ , \", *, \\, <, |, ,, >, /, ?]")));
+    }
+    Ok(())
+}
+
+impl Server {
+    pub fn new(conf: ServerConf, storage: Arc<dyn Storage>, cache: Arc<BlockCache>, pool: Arc<rayon::ThreadPool>, budget: Arc<cdb_common::mem::MemoryBudget>) -> Self {
+        Server {
+            conf,
+            catalog: RwLock::new(Catalog::default()),
+            storage,
+            cache,
+            pool,
+            budget,
+            pits: Mutex::new(HashMap::new()),
+            scrolls: Mutex::new(HashMap::new()),
+            cluster_uuid: util::uuid(),
+            started: Instant::now(),
+        }
+    }
+
+    fn cat(&self) -> std::sync::RwLockReadGuard<'_, Catalog> {
+        match self.catalog.read() {
+            Ok(c) => c,
+            Err(p) => p.into_inner(),
+        }
+    }
+    fn cat_mut(&self) -> std::sync::RwLockWriteGuard<'_, Catalog> {
+        match self.catalog.write() {
+            Ok(c) => c,
+            Err(p) => p.into_inner(),
+        }
+    }
+
+    pub fn handle(&self, req: &Request) -> Response {
+        let t = Instant::now();
+        let r = self.route(req);
+        let resp = match r {
+            Ok(r) => r,
+            Err(e) => Response::json(e.status, serde_json::to_vec(&e.to_json()).unwrap_or_default()),
+        };
+        cdb_common::metrics::METRICS.queries_total.inc();
+        cdb_common::metrics::METRICS.query_seconds.observe(t.elapsed());
+        resp
+    }
+
+    fn route(&self, req: &Request) -> EsResult<Response> {
+        let parts: Vec<&str> = req.path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+        let m = req.method.as_str();
+        match (m, parts.as_slice()) {
+            ("GET" | "HEAD", []) => self.info(),
+            (_, ["_cluster", "health"]) => self.health(req, None),
+            (_, ["_cluster", "health", idx]) => self.health(req, Some(idx)),
+            ("GET", ["_cat", "indices"]) => self.cat_indices(req, None),
+            ("GET", ["_cat", "indices", idx]) => self.cat_indices(req, Some(idx)),
+            ("GET", ["_cat", "aliases"]) => self.cat_aliases(req),
+            ("GET", ["_cat", "health"]) => self.cat_health(req),
+            ("GET", ["_cat", "count", idx]) => self.cat_count(req, idx),
+            ("GET", ["_alias"]) | ("GET", ["_aliases"]) => self.get_aliases(None, None),
+            ("GET", ["_alias", name]) => self.get_aliases(None, Some(name)),
+            ("GET", [idx, "_alias"]) => self.get_aliases(Some(idx), None),
+            ("GET", [idx, "_alias", name]) => self.get_aliases(Some(idx), Some(name)),
+            ("HEAD", ["_alias", name]) => self.head_alias(name),
+            ("POST", ["_aliases"]) => self.update_aliases(req),
+            ("PUT" | "POST", [idx, "_alias" | "_aliases", name]) => self.put_alias(idx, name, req),
+            ("DELETE", [idx, "_alias" | "_aliases", name]) => self.delete_alias(idx, name),
+            ("POST" | "PUT", ["_bulk"]) => self.bulk(req, None),
+            ("POST" | "PUT", [idx, "_bulk"]) => self.bulk(req, Some(idx)),
+            ("POST" | "GET", ["_refresh"]) => self.refresh(None),
+            ("POST" | "GET", [idx, "_refresh"]) => self.refresh(Some(idx)),
+            ("POST", ["_forcemerge"]) => self.forcemerge(None, req),
+            ("POST", [idx, "_forcemerge"]) => self.forcemerge(Some(idx), req),
+            ("POST" | "GET", ["_search"]) => self.search(req, None),
+            ("POST" | "GET", [idx, "_search"]) => self.search(req, Some(idx)),
+            ("POST" | "GET", ["_count"]) => self.count(req, None),
+            ("POST" | "GET", [idx, "_count"]) => self.count(req, Some(idx)),
+            ("POST" | "GET", ["_msearch"]) => self.msearch(req, None),
+            ("POST" | "GET", [idx, "_msearch"]) => self.msearch(req, Some(idx)),
+            ("POST" | "GET", ["_search", "scroll"]) => self.scroll(req, None),
+            ("POST" | "GET", ["_search", "scroll", id]) => self.scroll(req, Some(id)),
+            ("DELETE", ["_search", "scroll"]) => self.clear_scroll(req, None),
+            ("DELETE", ["_search", "scroll", id]) => self.clear_scroll(req, Some(id)),
+            ("POST", [idx, "_pit"]) => self.open_pit(req, idx),
+            ("DELETE", ["_pit"]) => self.close_pit(req),
+            ("GET" | "POST", ["_analyze"]) => self.analyze(req, None),
+            ("GET" | "POST", [idx, "_analyze"]) => self.analyze(req, Some(idx)),
+            ("GET", [idx, "_mapping"]) => self.get_mapping(idx),
+            ("GET", ["_mapping"]) => self.get_mapping("_all"),
+            ("PUT" | "POST", [idx, "_mapping"]) => self.put_mapping(idx, req),
+            ("GET", [idx, "_settings"]) => self.get_settings(idx),
+            ("GET", ["_settings"]) => self.get_settings("_all"),
+            ("PUT", [idx, "_settings"]) => self.put_settings(idx, req),
+            ("PUT" | "POST", [idx, "_doc", id]) => self.index_one(req, idx, Some(id), false),
+            ("POST", [idx, "_doc"]) => self.index_one(req, idx, None, false),
+            ("PUT" | "POST", [idx, "_create", id]) => self.index_one(req, idx, Some(id), true),
+            ("GET" | "HEAD", [idx, "_doc", id]) => self.get_doc(req, idx, id),
+            ("GET", [idx, "_source", id]) => self.get_source(idx, id),
+            ("DELETE", [idx, "_doc", id]) => self.delete_one(req, idx, id),
+            ("POST", [idx, "_update", id]) => self.update_one(req, idx, id),
+            ("PUT", [idx]) => self.create_index(req, idx),
+            ("DELETE", [idx]) => self.delete_index(idx),
+            ("HEAD", [idx]) => self.exists_index(idx),
+            ("GET", [idx]) => self.get_index(idx),
+            ("GET", ["_nodes"] | ["_nodes", ..]) => self.nodes(),
+            (_, [p, ..]) if p.starts_with('_') => Err(EsError::new(400, "illegal_argument_exception", format!("request [{}] contains unrecognized parameter or endpoint: not supported by this server", req.path))),
+            _ => Err(EsError::new(405, "illegal_argument_exception", format!("Incorrect HTTP method for uri [{}] and method [{m}], allowed: [GET, POST]", req.path))),
+        }
+    }
+
+    fn info(&self) -> EsResult<Response> {
+        ok(json!({
+            "name": self.conf.node_name,
+            "cluster_name": self.conf.cluster_name,
+            "cluster_uuid": self.cluster_uuid,
+            "version": {
+                "number": self.conf.version,
+                "build_flavor": "default",
+                "build_type": "coredb",
+                "build_hash": "coredb",
+                "build_date": "2026-12-01T00:00:00.000Z",
+                "build_snapshot": false,
+                "lucene_version": "10.5.2",
+                "minimum_wire_compatibility_version": "8.19.0",
+                "minimum_index_compatibility_version": "8.0.0"
+            },
+            "tagline": "You Know, for Search"
+        }))
+    }
+
+    fn nodes(&self) -> EsResult<Response> {
+        ok(json!({"_nodes": {"total": 1, "successful": 1, "failed": 0}, "cluster_name": self.conf.cluster_name, "nodes": {"node-0": {"name": self.conf.node_name, "version": self.conf.version, "roles": ["data", "master", "ingest"], "http": {"publish_address": "127.0.0.1:9200"}}}}))
+    }
+
+    fn health(&self, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
+        let cat = self.cat();
+        let list = match idx {
+            Some(i) => cat.resolve(i, false)?,
+            None => cat.indices.values().cloned().collect(),
+        };
+        let primaries: u64 = list.iter().map(|i| i.shard_count() as u64).sum();
+        let unassigned: u64 = list.iter().map(|i| i.shard_count() as u64 * i.settings.read().map(|s| s.replicas as u64).unwrap_or(0)).sum();
+        let status = if unassigned > 0 { "yellow" } else { "green" };
+        let rank = |s: &str| match s {
+            "green" => 0,
+            "yellow" => 1,
+            _ => 2,
+        };
+        let timed_out = req.param("wait_for_status").is_some_and(|w| rank(w) < rank(status));
+        let body = json!({
+            "cluster_name": self.conf.cluster_name, "status": status, "timed_out": timed_out,
+            "number_of_nodes": 1, "number_of_data_nodes": 1,
+            "active_primary_shards": primaries, "active_shards": primaries,
+            "relocating_shards": 0, "initializing_shards": 0, "unassigned_shards": unassigned, "unassigned_primary_shards": 0,
+            "delayed_unassigned_shards": 0, "number_of_pending_tasks": 0, "number_of_in_flight_fetch": 0,
+            "task_max_waiting_in_queue_millis": 0,
+            "active_shards_percent_as_number": if primaries + unassigned == 0 { 100.0 } else { primaries as f64 * 100.0 / (primaries + unassigned) as f64 }
+        });
+        Ok(Response::json(if timed_out { 408 } else { 200 }, serde_json::to_vec(&body).unwrap_or_default()))
+    }
+
+    fn cat_table(req: &Request, cols: &[&str], rows: Vec<Vec<String>>) -> EsResult<Response> {
+        let wanted: Vec<&str> = match req.param("h") {
+            Some(h) => h.split(',').collect(),
+            None => cols.to_vec(),
+        };
+        let idx: Vec<usize> = wanted.iter().filter_map(|w| cols.iter().position(|c| c == w)).collect();
+        if req.param("format") == Some("json") {
+            let arr: Vec<J> = rows.iter().map(|r| J::Object(idx.iter().map(|&i| (cols[i].to_string(), J::String(r[i].clone()))).collect())).collect();
+            return ok(J::Array(arr));
+        }
+        let mut s = String::new();
+        let verbose = req.flag("v");
+        let widths: Vec<usize> = idx.iter().map(|&i| rows.iter().map(|r| r[i].len()).max().unwrap_or(0).max(if verbose { cols[i].len() } else { 0 })).collect();
+        let mut line = |cells: Vec<&str>| {
+            let l: Vec<String> = cells.iter().zip(&widths).map(|(c, w)| format!("{c:<w$}")).collect();
+            s.push_str(l.join(" ").trim_end());
+            s.push('\n');
+        };
+        if verbose {
+            line(idx.iter().map(|&i| cols[i]).collect());
+        }
+        for r in &rows {
+            line(idx.iter().map(|&i| r[i].as_str()).collect());
+        }
+        Ok(Response::text(200, s))
+    }
+
+    fn cat_indices(&self, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
+        let cat = self.cat();
+        let list = match idx {
+            Some(i) => cat.resolve(i, true)?,
+            None => cat.indices.values().cloned().collect(),
+        };
+        let mut rows = Vec::new();
+        for i in list {
+            let reps = i.settings.read().map(|s| s.replicas).unwrap_or(0);
+            let bytes: u64 = i.shards.iter().flat_map(|s| s.snapshot().segs.clone()).map(|s| self.storage.size(s.seg.reader.path()).unwrap_or(0)).sum();
+            rows.push(vec![
+                if reps > 0 { "yellow".into() } else { "green".into() },
+                "open".into(),
+                i.name.clone(),
+                i.uuid.clone(),
+                i.shard_count().to_string(),
+                reps.to_string(),
+                i.doc_count().to_string(),
+                "0".into(),
+                format_bytes(bytes),
+                format_bytes(bytes),
+                format_bytes(bytes),
+            ]);
+        }
+        rows.sort_by(|a, b| a[2].cmp(&b[2]));
+        Self::cat_table(req, &["health", "status", "index", "uuid", "pri", "rep", "docs.count", "docs.deleted", "store.size", "pri.store.size", "dataset.size"], rows)
+    }
+
+    fn cat_aliases(&self, req: &Request) -> EsResult<Response> {
+        let cat = self.cat();
+        let mut rows = Vec::new();
+        for (a, m) in &cat.aliases {
+            for (i, meta) in m {
+                rows.push(vec![a.clone(), i.clone(), if meta.filter.is_some() { "*".into() } else { "-".into() }, "-".into(), "-".into(), meta.is_write.map_or("-".into(), |w| w.to_string())]);
+            }
+        }
+        Self::cat_table(req, &["alias", "index", "filter", "routing.index", "routing.search", "is_write_index"], rows)
+    }
+
+    fn cat_health(&self, req: &Request) -> EsResult<Response> {
+        let now = util::now_ms() / 1000;
+        Self::cat_table(req, &["epoch", "timestamp", "cluster", "status"], vec![vec![now.to_string(), String::new(), self.conf.cluster_name.clone(), "green".into()]])
+    }
+
+    fn cat_count(&self, req: &Request, idx: &str) -> EsResult<Response> {
+        let n: u64 = self.cat().resolve(idx, true)?.iter().map(|i| i.doc_count()).sum();
+        Self::cat_table(req, &["epoch", "timestamp", "count"], vec![vec![(util::now_ms() / 1000).to_string(), String::new(), n.to_string()]])
+    }
+
+    fn get_aliases(&self, idx: Option<&&str>, name: Option<&&str>) -> EsResult<Response> {
+        let cat = self.cat();
+        let indices: Vec<String> = match idx {
+            Some(i) => cat.resolve(i, true)?.iter().map(|x| x.name.clone()).collect(),
+            None => cat.indices.keys().cloned().collect(),
+        };
+        let mut out = Map::new();
+        let mut found = false;
+        for i in &indices {
+            let mut am = Map::new();
+            for (a, members) in &cat.aliases {
+                if name.is_some_and(|n| !n.split(',').any(|p| util::wildcard(p, a))) {
+                    continue;
+                }
+                if let Some(meta) = members.get(i) {
+                    let mut o = Map::new();
+                    if let Some(w) = meta.is_write {
+                        o.insert("is_write_index".into(), J::Bool(w));
+                    }
+                    if let Some(f) = &meta.filter {
+                        o.insert("filter".into(), f.clone());
+                    }
+                    am.insert(a.clone(), J::Object(o));
+                    found = true;
+                }
+            }
+            if name.is_none() || !am.is_empty() {
+                out.insert(i.clone(), json!({ "aliases": J::Object(am) }));
+            }
+        }
+        if let (Some(n), false) = (name, found) {
+            return Err(EsError::new(404, "aliases_not_found_exception", format!("aliases [{n}] missing")));
+        }
+        ok(J::Object(out))
+    }
+
+    fn head_alias(&self, name: &str) -> EsResult<Response> {
+        let exists = self.cat().aliases.keys().any(|a| util::wildcard(name, a));
+        Ok(Response::json(if exists { 200 } else { 404 }, b"{}".to_vec()))
+    }
+
+    fn update_aliases(&self, req: &Request) -> EsResult<Response> {
+        let body = body_json(req)?;
+        let actions = body.get("actions").and_then(|a| a.as_array()).ok_or_else(|| EsError::new(400, "action_request_validation_exception", "Validation Failed: 1: no actions specified;"))?;
+        // атомарно: проверяем и применяем к копии, затем подменяем
+        let mut cat = self.cat_mut();
+        let mut aliases = cat.aliases.clone();
+        let mut removed_indices: Vec<String> = Vec::new();
+        for a in actions {
+            let o = a.as_object().ok_or_else(|| EsError::parsing("[aliases] action malformed"))?;
+            let (kind, p) = o.iter().next().ok_or_else(|| EsError::parsing("[aliases] empty action"))?;
+            let list = |k1: &str, k2: &str| -> Vec<String> {
+                match p.get(k1).or(p.get(k2)) {
+                    Some(J::String(s)) => vec![s.clone()],
+                    Some(J::Array(x)) => x.iter().filter_map(|v| v.as_str().map(String::from)).collect(),
+                    _ => vec![],
+                }
+            };
+            let idx_exprs = list("index", "indices");
+            let mut targets = Vec::new();
+            for e in &idx_exprs {
+                for i in cat.resolve(e, false)? {
+                    targets.push(i.name.clone());
+                }
+            }
+            let names = list("alias", "aliases");
+            match kind.as_str() {
+                "add" => {
+                    for n in &names {
+                        if cat.indices.contains_key(n) {
+                            return Err(EsError::new(400, "invalid_alias_name_exception", format!("Invalid alias name [{n}]: an index or data stream exists with the same name as the alias")));
+                        }
+                        for t in &targets {
+                            aliases.entry(n.clone()).or_default().insert(t.clone(), AliasMeta { is_write: p.get("is_write_index").and_then(|x| x.as_bool()), filter: p.get("filter").cloned() });
+                        }
+                    }
+                }
+                "remove" => {
+                    for n in &names {
+                        let mut any = false;
+                        for (a, m) in aliases.iter_mut() {
+                            if util::wildcard(n, a) {
+                                for t in &targets {
+                                    any |= m.remove(t).is_some();
+                                }
+                            }
+                        }
+                        if !any && !p.get("must_exist").is_some_and(|x| x == &J::Bool(false)) {
+                            return Err(EsError::new(404, "aliases_not_found_exception", format!("aliases [{n}] missing")));
+                        }
+                    }
+                    aliases.retain(|_, m| !m.is_empty());
+                }
+                "remove_index" => removed_indices.extend(targets),
+                other => return Err(EsError::parsing(format!("[aliases] unknown action [{other}]"))),
+            }
+        }
+        if aliases.values().flat_map(|m| m.values()).any(|m| m.filter.is_some()) {
+            return Err(EsError::unsupported("filtered aliases"));
+        }
+        for i in &removed_indices {
+            cat.indices.remove(i);
+            for m in aliases.values_mut() {
+                m.remove(i);
+            }
+        }
+        aliases.retain(|_, m| !m.is_empty());
+        cat.aliases = aliases;
+        ok(json!({"acknowledged": true, "errors": false}))
+    }
+
+    fn put_alias(&self, idx: &str, name: &str, req: &Request) -> EsResult<Response> {
+        let body = body_json(req)?;
+        let mut cat = self.cat_mut();
+        let targets: Vec<String> = cat.resolve(idx, false)?.iter().map(|i| i.name.clone()).collect();
+        for t in targets {
+            cat.aliases.entry(name.to_string()).or_default().insert(t, AliasMeta { is_write: body.get("is_write_index").and_then(|x| x.as_bool()), filter: None });
+        }
+        ok(json!({"acknowledged": true}))
+    }
+
+    fn delete_alias(&self, idx: &str, name: &str) -> EsResult<Response> {
+        let mut cat = self.cat_mut();
+        let targets: Vec<String> = cat.resolve(idx, false)?.iter().map(|i| i.name.clone()).collect();
+        let mut any = false;
+        for (a, m) in cat.aliases.iter_mut() {
+            if name.split(',').any(|n| util::wildcard(n, a)) {
+                for t in &targets {
+                    any |= m.remove(t).is_some();
+                }
+            }
+        }
+        cat.aliases.retain(|_, m| !m.is_empty());
+        if !any {
+            return Err(EsError::new(404, "aliases_not_found_exception", format!("aliases [{name}] missing")));
+        }
+        ok(json!({"acknowledged": true}))
+    }
+
+    pub fn create_index_inner(&self, name: &str, body: &J) -> EsResult<Arc<Index>> {
+        valid_index_name(name)?;
+        let mut cat = self.cat_mut();
+        if let Some(i) = cat.indices.get(name) {
+            return Err(EsError::exists(name, &i.uuid));
+        }
+        if cat.aliases.contains_key(name) {
+            return Err(EsError::new(400, "invalid_index_name_exception", format!("Invalid index name [{name}], already exists as alias")));
+        }
+        let settings = Settings::parse(body.get("settings").unwrap_or(&J::Null), util::uuid(), util::now_ms())?;
+        let mapping = match body.get("mappings") {
+            Some(m) => Mapping::from_json(m)?,
+            None => Mapping::new(),
+        };
+        if mapping.fields.len() > settings.total_fields_limit {
+            return Err(EsError::illegal(format!("Limit of total fields [{}] has been exceeded", settings.total_fields_limit)));
+        }
+        let idx = Arc::new(Index::new(name, settings, mapping, self.storage.clone(), self.cache.clone())?);
+        if let Some(a) = body.get("aliases").and_then(|x| x.as_object()) {
+            for (an, ad) in a {
+                cat.aliases.entry(an.clone()).or_default().insert(name.to_string(), AliasMeta { is_write: ad.get("is_write_index").and_then(|x| x.as_bool()), filter: None });
+            }
+        }
+        cat.indices.insert(name.to_string(), idx.clone());
+        Ok(idx)
+    }
+
+    fn create_index(&self, req: &Request, name: &str) -> EsResult<Response> {
+        let body = body_json(req)?;
+        self.create_index_inner(name, &body)?;
+        ok(json!({"acknowledged": true, "shards_acknowledged": true, "index": name}))
+    }
+
+    fn delete_index(&self, expr: &str) -> EsResult<Response> {
+        let mut cat = self.cat_mut();
+        let list = cat.resolve(expr, true)?;
+        if list.is_empty() && !expr.contains('*') {
+            return Err(EsError::index_not_found(expr));
+        }
+        for i in list {
+            cat.indices.remove(&i.name);
+            for m in cat.aliases.values_mut() {
+                m.remove(&i.name);
+            }
+        }
+        cat.aliases.retain(|_, m| !m.is_empty());
+        ok(json!({"acknowledged": true}))
+    }
+
+    fn exists_index(&self, expr: &str) -> EsResult<Response> {
+        let found = self.cat().resolve(expr, false).map(|l| !l.is_empty()).unwrap_or(false);
+        Ok(Response::json(if found { 200 } else { 404 }, Vec::new()))
+    }
+
+    fn get_index(&self, expr: &str) -> EsResult<Response> {
+        let cat = self.cat();
+        let mut out = Map::new();
+        for i in cat.resolve(expr, false)? {
+            let mut am = Map::new();
+            for (a, m) in &cat.aliases {
+                if m.contains_key(&i.name) {
+                    am.insert(a.clone(), json!({}));
+                }
+            }
+            let settings = i.settings.read().map(|s| s.to_json(&i.name)).unwrap_or(J::Null);
+            out.insert(i.name.clone(), json!({"aliases": am, "mappings": i.mapping().to_json(), "settings": settings}));
+        }
+        ok(J::Object(out))
+    }
+
+    fn get_mapping(&self, expr: &str) -> EsResult<Response> {
+        let mut out = Map::new();
+        for i in self.cat().resolve(expr, true)? {
+            out.insert(i.name.clone(), json!({"mappings": i.mapping().to_json()}));
+        }
+        ok(J::Object(out))
+    }
+
+    fn put_mapping(&self, expr: &str, req: &Request) -> EsResult<Response> {
+        let body = body_json(req)?;
+        for i in self.cat().resolve(expr, false)? {
+            let mut m = i.mapping.write().map_err(|_| EsError::new(500, "exception", "mapping lock"))?;
+            let mut copy = m.clone();
+            copy.update(&body)?;
+            *m = copy;
+        }
+        ok(json!({"acknowledged": true}))
+    }
+
+    fn get_settings(&self, expr: &str) -> EsResult<Response> {
+        let mut out = Map::new();
+        for i in self.cat().resolve(expr, true)? {
+            let s = i.settings.read().map(|s| s.to_json(&i.name)).unwrap_or(J::Null);
+            out.insert(i.name.clone(), json!({ "settings": s }));
+        }
+        ok(J::Object(out))
+    }
+
+    fn put_settings(&self, expr: &str, req: &Request) -> EsResult<Response> {
+        let body = body_json(req)?;
+        let s = body.get("settings").unwrap_or(&body);
+        for i in self.cat().resolve(expr, false)? {
+            i.settings.write().map_err(|_| EsError::new(500, "exception", "settings lock"))?.update(s)?;
+        }
+        ok(json!({"acknowledged": true}))
+    }
+
+    fn refresh(&self, expr: Option<&&str>) -> EsResult<Response> {
+        let list = self.cat().resolve(expr.copied().unwrap_or("_all"), true)?;
+        let n: usize = list.iter().map(|i| i.shard_count() as usize).sum();
+        let results: Vec<EsResult<()>> = self.pool.install(|| {
+            use rayon::prelude::*;
+            list.par_iter().map(|i| i.refresh()).collect()
+        });
+        for r in results {
+            r?;
+        }
+        ok(json!({"_shards": {"total": n * 2, "successful": n, "failed": 0}}))
+    }
+
+    fn forcemerge(&self, expr: Option<&&str>, req: &Request) -> EsResult<Response> {
+        let max: usize = req.param("max_num_segments").and_then(|x| x.parse().ok()).unwrap_or(1);
+        let list = self.cat().resolve(expr.copied().unwrap_or("_all"), true)?;
+        let n: usize = list.iter().map(|i| i.shard_count() as usize).sum();
+        let results: Vec<EsResult<()>> = self.pool.install(|| {
+            use rayon::prelude::*;
+            list.par_iter().map(|i| i.force_merge(max)).collect()
+        });
+        for r in results {
+            r?;
+        }
+        ok(json!({"_shards": {"total": n * 2, "successful": n, "failed": 0}}))
+    }
+
+    /// Индекс для записи (создаётся автоматически, как при action.auto_create_index = true).
+    fn write_target(&self, name: &str) -> EsResult<Arc<Index>> {
+        if let Some(i) = self.cat().write_index(name)? {
+            return Ok(i);
+        }
+        match self.create_index_inner(name, &J::Null) {
+            Ok(i) => Ok(i),
+            Err(e) if e.typ == "resource_already_exists_exception" => self.cat().write_index(name)?.ok_or_else(|| EsError::index_not_found(name)),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn item_ok(index: &Index, id: &str, o: &crate::index::OpOutcome, status: u16) -> J {
+        let reps = index.settings.read().map(|s| s.replicas).unwrap_or(0);
+        json!({
+            "_index": index.name, "_id": id, "_version": o.version, "result": o.result.name(),
+            "_shards": {"total": 1 + reps, "successful": 1, "failed": 0},
+            "_seq_no": o.seq_no, "_primary_term": 1, "status": status
+        })
+    }
+
+    fn item_err(index: &str, id: &str, e: &EsError) -> J {
+        let mut err = e.to_json()["error"].clone();
+        if let Some(o) = err.as_object_mut() {
+            o.remove("root_cause");
+        }
+        json!({"_index": index, "_id": id, "status": e.status, "error": err})
+    }
+
+    fn do_index(&self, index: &Index, id: Option<String>, src: &[u8], create: bool) -> EsResult<(String, crate::index::OpOutcome)> {
+        let parsed: J = serde_json::from_slice(src).map_err(|e| EsError::document_parsing(format!("[1:{}] failed to parse: {e}", e.column())))?;
+        if !parsed.is_object() {
+            return Err(EsError::document_parsing("[1:1] failed to parse: root must be an object"));
+        }
+        let doc = index.parse_doc(&parsed)?;
+        let id = id.unwrap_or_else(util::new_id);
+        if id.len() > 512 {
+            return Err(EsError::illegal(format!("id [{id}] is too long, must be no longer than 512 bytes but was: {}", id.len())));
+        }
+        let o = index.index_doc(id.clone(), Arc::from(src), doc, create, None)?;
+        Ok((id, o))
+    }
+
+    fn do_update(&self, index: &Index, id: &str, body: &J) -> EsResult<crate::index::OpOutcome> {
+        if body.get("script").is_some() {
+            return Err(EsError::unsupported("scripted updates"));
+        }
+        let doc = body.get("doc");
+        let upsert = body.get("upsert");
+        let doc_as_upsert = body.get("doc_as_upsert").and_then(|x| x.as_bool()).unwrap_or(false);
+        let current = index.get_doc(id, true)?;
+        let merged = match (current, doc) {
+            (Some((src, _, _)), Some(d)) => {
+                let mut cur: J = serde_json::from_slice(&src).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
+                let before = cur.clone();
+                merge_json(&mut cur, d);
+                if cur == before && body.get("detect_noop").and_then(|x| x.as_bool()).unwrap_or(true) {
+                    let sh = util::shard_for_id(id, index.shard_count());
+                    let (_, seq, ver) = index.get_doc(id, true)?.unwrap_or((Arc::from(&b""[..]), 0, 1));
+                    return Ok(crate::index::OpOutcome { result: OpResult::Noop, version: ver, seq_no: seq, shard: sh });
+                }
+                cur
+            }
+            (None, Some(d)) if doc_as_upsert => d.clone(),
+            (None, _) if upsert.is_some() => upsert.cloned().unwrap_or(J::Null),
+            (None, _) => {
+                let mut e = EsError::new(404, "document_missing_exception", format!("[{id}]: document missing"));
+                e.extra = vec![("index_uuid".into(), J::String(index.uuid.clone())), ("shard".into(), J::String("0".into())), ("index".into(), J::String(index.name.clone()))];
+                return Err(e);
+            }
+            (Some(_), None) => return Err(EsError::new(400, "action_request_validation_exception", "Validation Failed: 1: script or doc is missing;")),
+        };
+        let bytes = serde_json::to_vec(&merged).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
+        let parsed = index.parse_doc(&merged)?;
+        let mut o = index.index_doc(id.to_string(), Arc::from(bytes), parsed, false, None)?;
+        if o.version > 1 {
+            o.result = OpResult::Updated;
+        }
+        Ok(o)
+    }
+
+    fn after_write(&self, req: &Request, touched: &[Arc<Index>]) -> EsResult<()> {
+        if matches!(req.param("refresh"), Some("" | "true" | "wait_for")) {
+            for i in touched {
+                i.refresh()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn bulk(&self, req: &Request, default_index: Option<&&str>) -> EsResult<Response> {
+        let t0 = Instant::now();
+        let body = &req.body;
+        let mut lines = body.split(|b| *b == b'\n').filter(|l| !l.iter().all(|b| b.is_ascii_whitespace()));
+        let mut items = Vec::new();
+        let mut errors = false;
+        let mut touched: Vec<Arc<Index>> = Vec::new();
+        // разбор строк: (действие, индекс, id, источник)
+        let mut ops: Vec<(String, String, Option<String>, Option<&[u8]>)> = Vec::new();
+        while let Some(line) = lines.next() {
+            let meta: J = serde_json::from_slice(line).map_err(|e| EsError::illegal(format!("Malformed action/metadata line [{}], expected a simple value for field [_index] but found [{e}]", ops.len() + 1)))?;
+            let (action, m) = meta.as_object().and_then(|o| o.iter().next()).ok_or_else(|| EsError::illegal("Malformed action/metadata line"))?;
+            let idx = m.get("_index").and_then(|x| x.as_str()).map(String::from).or(default_index.map(|s| s.to_string())).ok_or_else(|| EsError::new(400, "action_request_validation_exception", "Validation Failed: 1: index is missing;"))?;
+            let id = m.get("_id").map(|x| x.as_str().map(String::from).unwrap_or_else(|| x.to_string()));
+            let src = match action.as_str() {
+                "index" | "create" | "update" => Some(lines.next().ok_or_else(|| EsError::illegal("The bulk request must be terminated by a newline [\\n]"))?),
+                "delete" => None,
+                other => return Err(EsError::illegal(format!("Malformed action/metadata line [{}], expected one of [create, delete, index, update] but found [{other}]", ops.len() + 1))),
+            };
+            ops.push((action.clone(), idx, id, src));
+        }
+        // разбор документов параллельно; применение — по порядку
+        type Prepared = EsResult<(Arc<Index>, Option<crate::index::ParsedDoc>)>;
+        let prepared: Vec<Prepared> = self.pool.install(|| {
+            use rayon::prelude::*;
+            ops.par_iter()
+                .map(|(action, idx, _, src)| {
+                    let index = self.write_target(idx)?;
+                    let parsed = match (action.as_str(), src) {
+                        ("index" | "create", Some(s)) => {
+                            let v: J = serde_json::from_slice(s).map_err(|e| EsError::document_parsing(format!("[1:{}] failed to parse: {e}", e.column())))?;
+                            if !v.is_object() {
+                                return Err(EsError::document_parsing("[1:1] failed to parse: root must be an object"));
+                            }
+                            Some(index.parse_doc(&v)?)
+                        }
+                        _ => None,
+                    };
+                    Ok((index, parsed))
+                })
+                .collect()
+        });
+        for ((action, idx, id, src), prep) in ops.iter().zip(prepared) {
+            let res: EsResult<(Arc<Index>, String, crate::index::OpOutcome, u16)> = (|| {
+                let (index, parsed) = prep?;
+                match action.as_str() {
+                    "index" | "create" => {
+                        let id = id.clone().unwrap_or_else(util::new_id);
+                        let src = src.unwrap_or(&[]);
+                        let o = index.index_doc(id.clone(), Arc::from(src), parsed.unwrap_or_default(), action == "create", None)?;
+                        let st = if matches!(o.result, OpResult::Created) { 201 } else { 200 };
+                        Ok((index, id, o, st))
+                    }
+                    "delete" => {
+                        let id = id.clone().ok_or_else(|| EsError::new(400, "action_request_validation_exception", "Validation Failed: 1: id is missing;"))?;
+                        let o = index.delete_doc(&id)?;
+                        let st = if matches!(o.result, OpResult::NotFound) { 404 } else { 200 };
+                        Ok((index, id, o, st))
+                    }
+                    _ => {
+                        let id = id.clone().ok_or_else(|| EsError::new(400, "action_request_validation_exception", "Validation Failed: 1: id is missing;"))?;
+                        let body: J = serde_json::from_slice(src.unwrap_or(b"{}")).map_err(|e| EsError::x_content(e.to_string()))?;
+                        let o = self.do_update(&index, &id, &body)?;
+                        let st = if matches!(o.result, OpResult::Created) { 201 } else { 200 };
+                        Ok((index, id, o, st))
+                    }
+                }
+            })();
+            match res {
+                Ok((index, id, o, st)) => {
+                    items.push(json!({ action.as_str(): Self::item_ok(&index, &id, &o, st) }));
+                    if !touched.iter().any(|t| t.name == index.name) {
+                        touched.push(index);
+                    }
+                }
+                Err(e) => {
+                    errors = true;
+                    items.push(json!({ action.as_str(): Self::item_err(idx, id.as_deref().unwrap_or(""), &e) }));
+                }
+            }
+        }
+        self.after_write(req, &touched)?;
+        ok(json!({"errors": errors, "took": t0.elapsed().as_millis() as u64, "items": items}))
+    }
+
+    fn index_one(&self, req: &Request, idx: &str, id: Option<&&str>, create: bool) -> EsResult<Response> {
+        let index = self.write_target(idx)?;
+        let create = create || req.param("op_type") == Some("create");
+        let (id, o) = self.do_index(&index, id.map(|s| s.to_string()), &req.body, create)?;
+        self.after_write(req, &[index.clone()])?;
+        let mut b = Self::item_ok(&index, &id, &o, 0);
+        if let Some(x) = b.as_object_mut() {
+            x.remove("status");
+        }
+        let st = if matches!(o.result, OpResult::Created) { 201 } else { 200 };
+        Ok(Response::json(st, serde_json::to_vec(&b).unwrap_or_default()))
+    }
+
+    fn delete_one(&self, req: &Request, idx: &str, id: &str) -> EsResult<Response> {
+        let index = self.cat().write_index(idx)?.ok_or_else(|| EsError::index_not_found(idx))?;
+        let o = index.delete_doc(id)?;
+        self.after_write(req, &[index.clone()])?;
+        let mut b = Self::item_ok(&index, id, &o, 0);
+        if let Some(x) = b.as_object_mut() {
+            x.remove("status");
+        }
+        Ok(Response::json(if matches!(o.result, OpResult::NotFound) { 404 } else { 200 }, serde_json::to_vec(&b).unwrap_or_default()))
+    }
+
+    fn update_one(&self, req: &Request, idx: &str, id: &str) -> EsResult<Response> {
+        let index = self.write_target(idx)?;
+        let body = body_json(req)?;
+        let o = self.do_update(&index, id, &body)?;
+        self.after_write(req, &[index.clone()])?;
+        let mut b = Self::item_ok(&index, id, &o, 0);
+        if let Some(x) = b.as_object_mut() {
+            x.remove("status");
+        }
+        Ok(Response::json(if matches!(o.result, OpResult::Created) { 201 } else { 200 }, serde_json::to_vec(&b).unwrap_or_default()))
+    }
+
+    fn get_doc(&self, req: &Request, idx: &str, id: &str) -> EsResult<Response> {
+        let list = self.cat().resolve(idx, false)?;
+        let realtime = req.param("realtime") != Some("false");
+        for index in &list {
+            if let Some((src, seq, ver)) = index.get_doc(id, realtime)? {
+                let source: J = serde_json::from_slice(&src).unwrap_or(J::Null);
+                let filter = match (req.param("_source"), req.param("_source_includes"), req.param("_source_excludes")) {
+                    (Some("false"), _, _) => search::SourceFilter::None,
+                    (Some(s), _, _) if s != "true" => search::SourceFilter::Filter { includes: s.split(',').map(String::from).collect(), excludes: vec![] },
+                    (_, Some(i), e) => search::SourceFilter::Filter { includes: i.split(',').map(String::from).collect(), excludes: e.map(|e| e.split(',').map(String::from).collect()).unwrap_or_default() },
+                    (_, None, Some(e)) => search::SourceFilter::Filter { includes: vec![], excludes: e.split(',').map(String::from).collect() },
+                    _ => search::SourceFilter::All,
+                };
+                let mut b = json!({"_index": index.name, "_id": id, "_version": ver, "_seq_no": seq, "_primary_term": 1, "found": true});
+                if let Some(s) = search::filter_source(&source, &filter) {
+                    b["_source"] = s;
+                }
+                return ok(b);
+            }
+        }
+        let name = list.first().map(|i| i.name.clone()).unwrap_or_else(|| idx.to_string());
+        Ok(Response::json(404, serde_json::to_vec(&json!({"_index": name, "_id": id, "found": false})).unwrap_or_default()))
+    }
+
+    fn get_source(&self, idx: &str, id: &str) -> EsResult<Response> {
+        for index in self.cat().resolve(idx, false)? {
+            if let Some((src, _, _)) = index.get_doc(id, true)? {
+                return Ok(Response::json(200, src.to_vec()));
+            }
+        }
+        Err(EsError::new(404, "resource_not_found_exception", format!("Document not found [{idx}]/[{id}]")))
+    }
+
+    /// Цели поиска: все шарды индексов (в порядке имени индекса и номера шарда, как у ES).
+    fn targets(&self, expr: &str, req: &Request) -> EsResult<Vec<Target>> {
+        let allow_none = req.param("allow_no_indices") != Some("false");
+        let ignore = req.param("ignore_unavailable") == Some("true");
+        let list = match self.cat().resolve(expr, allow_none) {
+            Ok(l) => l,
+            Err(e) if ignore => {
+                let _ = e;
+                vec![]
+            }
+            Err(e) => return Err(e),
+        };
+        let mut out = Vec::new();
+        for i in list {
+            for s in &i.shards {
+                out.push(Target { index: i.clone(), shard: s.id, snap: s.snapshot() });
+            }
+        }
+        Ok(out)
+    }
+
+    fn search_body(&self, req: &Request) -> EsResult<J> {
+        let mut body = body_json(req)?;
+        // параметры URL, дублирующие тело
+        for (k, v) in &req.query {
+            match k.as_str() {
+                "q" => return Err(EsError::unsupported("query string search (?q=)")),
+                "track_total_hits" => {
+                    let val = match v.as_str() {
+                        "true" | "" => J::Bool(true),
+                        "false" => J::Bool(false),
+                        n => json!(n.parse::<u64>().unwrap_or(10_000)),
+                    };
+                    if body.is_null() {
+                        body = json!({});
+                    }
+                    body["track_total_hits"] = val;
+                }
+                "_source" => {
+                    if body.is_null() {
+                        body = json!({});
+                    }
+                    body["_source"] = match v.as_str() {
+                        "false" => J::Bool(false),
+                        "true" => J::Bool(true),
+                        s => J::Array(s.split(',').map(|x| J::String(x.into())).collect()),
+                    };
+                }
+                "sort" => {
+                    if body.is_null() {
+                        body = json!({});
+                    }
+                    body["sort"] = J::Array(v.split(',').map(|s| match s.split_once(':') {
+                        Some((f, o)) => json!({ f: o }),
+                        None => J::String(s.into()),
+                    }).collect());
+                }
+                _ => {}
+            }
+        }
+        Ok(body)
+    }
+
+    fn search(&self, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
+        let t0 = Instant::now();
+        let body = self.search_body(req)?;
+        let pit = body.get("pit").cloned();
+        let mut body = body;
+        if let Some(o) = body.as_object_mut() {
+            o.remove("pit");
+        }
+        let sreq = SearchReq::parse(&body, &req.query)?;
+        let targets = match &pit {
+            Some(p) => {
+                if idx.is_some() {
+                    return Err(EsError::new(400, "action_request_validation_exception", "Validation Failed: 1: [indices] cannot be used with point in time;"));
+                }
+                let id = p.get("id").and_then(|x| x.as_str()).ok_or_else(|| EsError::parsing("[pit] requires id"))?;
+                let mut pits = self.pits.lock().map_err(|_| EsError::new(500, "exception", "pit lock"))?;
+                self.expire(&mut pits);
+                let entry = pits.get_mut(id).ok_or_else(|| EsError::new(404, "search_context_missing_exception", format!("No search context found for id [{id}]")))?;
+                if let Some(ka) = p.get("keep_alive").and_then(|x| x.as_str()) {
+                    entry.expires = Instant::now() + parse_keep_alive(ka);
+                }
+                entry.targets.clone()
+            }
+            None => self.targets(idx.copied().unwrap_or("_all"), req)?,
+        };
+        if sreq.from + sreq.size > 10_000 && sreq.search_after.is_none() && req.param("scroll").is_none() {
+            let max = targets.first().and_then(|t| t.index.settings.read().ok().map(|s| s.max_result_window)).unwrap_or(10_000);
+            if sreq.from + sreq.size > max {
+                return Err(EsError::new(400, "search_phase_execution_exception", format!("Result window is too large, from + size must be less than or equal to: [{max}] but was [{}]. See the scroll api for a more efficient way to request large data sets.", sreq.from + sreq.size)));
+            }
+        }
+        let scroll = req.param("scroll").map(parse_keep_alive);
+        let (mut out, _page) = search::search(&targets, &sreq, &self.pool)?;
+        if let Some(ka) = scroll {
+            let id = util::new_id();
+            let next = sreq.from + sreq.size;
+            self.scrolls.lock().map_err(|_| EsError::new(500, "exception", "scroll lock"))?.insert(id.clone(), Scroll { targets: targets.clone(), req: sreq, offset: next, expires: Instant::now() + ka });
+            out["_scroll_id"] = J::String(scroll_id_encode(&id));
+        }
+        if let Some(p) = pit {
+            out["pit_id"] = p.get("id").cloned().unwrap_or(J::Null);
+        }
+        out["took"] = json!(t0.elapsed().as_millis() as u64);
+        ok(out)
+    }
+
+    fn expire<T>(&self, m: &mut HashMap<String, T>)
+    where
+        T: HasExpiry,
+    {
+        let now = Instant::now();
+        m.retain(|_, v| v.expires() > now);
+    }
+
+    fn scroll(&self, req: &Request, path_id: Option<&&str>) -> EsResult<Response> {
+        let t0 = Instant::now();
+        let body = body_json(req)?;
+        let raw_id = body.get("scroll_id").and_then(|x| x.as_str()).map(String::from).or(path_id.map(|s| s.to_string())).or(req.param("scroll_id").map(String::from)).ok_or_else(|| EsError::new(400, "action_request_validation_exception", "Validation Failed: 1: scrollId is missing;"))?;
+        let id = scroll_id_decode(&raw_id);
+        let ka = body.get("scroll").and_then(|x| x.as_str()).map(String::from).or(req.param("scroll").map(String::from));
+        let (targets, mut sreq) = {
+            let mut sc = self.scrolls.lock().map_err(|_| EsError::new(500, "exception", "scroll lock"))?;
+            self.expire(&mut sc);
+            let s = sc.get_mut(&id).ok_or_else(|| EsError::new(404, "search_context_missing_exception", format!("No search context found for id [{id}]")))?;
+            if let Some(k) = &ka {
+                s.expires = Instant::now() + parse_keep_alive(k);
+            }
+            let mut r = s.req.clone();
+            r.from = s.offset;
+            s.offset += r.size;
+            r.aggs = None;
+            (s.targets.clone(), r)
+        };
+        sreq.track_total = sreq.track_total.or(Some(10_000));
+        let (mut out, _) = search::search(&targets, &sreq, &self.pool)?;
+        out["_scroll_id"] = J::String(raw_id);
+        out["took"] = json!(t0.elapsed().as_millis() as u64);
+        ok(out)
+    }
+
+    fn clear_scroll(&self, req: &Request, path_id: Option<&&str>) -> EsResult<Response> {
+        let body = body_json(req)?;
+        let ids: Vec<String> = match body.get("scroll_id") {
+            Some(J::String(s)) => vec![s.clone()],
+            Some(J::Array(a)) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
+            _ => path_id.map(|s| s.split(',').map(String::from).collect()).unwrap_or_default(),
+        };
+        let mut sc = self.scrolls.lock().map_err(|_| EsError::new(500, "exception", "scroll lock"))?;
+        let mut n = 0;
+        if ids.iter().any(|i| i == "_all") {
+            n = sc.len();
+            sc.clear();
+        } else {
+            for i in &ids {
+                n += sc.remove(&scroll_id_decode(i)).is_some() as usize;
+            }
+        }
+        let st = if n == 0 && !ids.is_empty() { 404 } else { 200 };
+        Ok(Response::json(st, serde_json::to_vec(&json!({"succeeded": true, "num_freed": n})).unwrap_or_default()))
+    }
+
+    fn open_pit(&self, req: &Request, idx: &str) -> EsResult<Response> {
+        let ka = req.param("keep_alive").ok_or_else(|| EsError::new(400, "action_request_validation_exception", "Validation Failed: 1: [keep_alive] is not specified;"))?;
+        let targets = self.targets(idx, req)?;
+        let id = util::new_id();
+        let pit_id = scroll_id_encode(&id);
+        let n = targets.len();
+        self.pits.lock().map_err(|_| EsError::new(500, "exception", "pit lock"))?.insert(pit_id.clone(), Pit { targets, expires: Instant::now() + parse_keep_alive(ka) });
+        ok(json!({"id": pit_id, "_shards": {"total": n, "successful": n, "skipped": 0, "failed": 0}}))
+    }
+
+    fn close_pit(&self, req: &Request) -> EsResult<Response> {
+        let body = body_json(req)?;
+        let id = body.get("id").and_then(|x| x.as_str()).ok_or_else(|| EsError::new(400, "action_request_validation_exception", "Validation Failed: 1: no pit ids specified;"))?;
+        let removed = self.pits.lock().map_err(|_| EsError::new(500, "exception", "pit lock"))?.remove(id).is_some();
+        Ok(Response::json(if removed { 200 } else { 404 }, serde_json::to_vec(&json!({"succeeded": removed, "num_freed": removed as u32})).unwrap_or_default()))
+    }
+
+    fn count(&self, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
+        let body = body_json(req)?;
+        if let Some(o) = body.as_object() {
+            if o.keys().any(|k| k != "query") {
+                return Err(EsError::parsing(format!("request does not support [{}]", o.keys().find(|k| *k != "query").cloned().unwrap_or_default())));
+            }
+        }
+        let q = body.get("query").cloned().unwrap_or(json!({"match_all": {}}));
+        let sreq = SearchReq::parse(&json!({"query": q, "size": 0, "track_total_hits": true, "sort": ["_doc"]}), &[])?;
+        let targets = self.targets(idx.copied().unwrap_or("_all"), req)?;
+        let (out, _) = search::search(&targets, &sreq, &self.pool)?;
+        let n = out["hits"]["total"]["value"].as_u64().unwrap_or(0);
+        ok(json!({"count": n, "_shards": {"total": targets.len(), "successful": targets.len(), "skipped": 0, "failed": 0}}))
+    }
+
+    fn msearch(&self, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
+        let t0 = Instant::now();
+        let mut lines = req.body.split(|b| *b == b'\n').filter(|l| !l.iter().all(|b| b.is_ascii_whitespace()));
+        let mut responses = Vec::new();
+        while let Some(h) = lines.next() {
+            let header: J = serde_json::from_slice(h).map_err(|e| EsError::x_content(e.to_string()))?;
+            let body = lines.next().ok_or_else(|| EsError::illegal("msearch: missing body line"))?;
+            let index = header.get("index").map(|x| match x {
+                J::Array(a) => a.iter().filter_map(|s| s.as_str()).collect::<Vec<_>>().join(","),
+                other => other.as_str().unwrap_or("").to_string(),
+            });
+            let sub = Request { method: "POST".into(), path: String::new(), query: vec![], headers: vec![], body: body.to_vec() };
+            let target = index.or(idx.map(|s| s.to_string()));
+            let r = self.search(&sub, target.as_deref().map(|s| s as &str).as_ref());
+            match r {
+                Ok(resp) => {
+                    let mut v: J = serde_json::from_slice(&resp.body).unwrap_or(J::Null);
+                    v["status"] = json!(200);
+                    responses.push(v);
+                }
+                Err(e) => {
+                    let mut v = e.to_json();
+                    v["status"] = json!(e.status);
+                    responses.push(v);
+                }
+            }
+        }
+        ok(json!({"took": t0.elapsed().as_millis() as u64, "responses": responses}))
+    }
+
+    fn analyze(&self, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
+        let body = body_json(req)?;
+        let texts: Vec<String> = match body.get("text") {
+            Some(J::String(s)) => vec![s.clone()],
+            Some(J::Array(a)) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
+            _ => return Err(EsError::new(400, "action_request_validation_exception", "Validation Failed: 1: text is missing;")),
+        };
+        let an = match (idx, body.get("analyzer").and_then(|x| x.as_str()), body.get("field").and_then(|x| x.as_str())) {
+            (Some(i), _, Some(f)) => {
+                let index = self.cat().resolve(i, false)?.into_iter().next().ok_or_else(|| EsError::index_not_found(i))?;
+                let fd = index.mapping().get(f).cloned().ok_or_else(|| EsError::illegal(format!("field [{f}] not found")))?;
+                let name = match &fd.ty {
+                    crate::mapping::FType::Text { analyzer, .. } | crate::mapping::FType::SearchAsYouType { analyzer } => analyzer.clone(),
+                    _ => "keyword".into(),
+                };
+                let a = index.analyzers.get(&name)?;
+                (a, fd.shingle)
+            }
+            (Some(i), Some(a), _) => {
+                let index = self.cat().resolve(i, false)?.into_iter().next().ok_or_else(|| EsError::index_not_found(i))?;
+                (index.analyzers.get(a)?, 0)
+            }
+            (None, a, _) => (crate::analysis::builtin(a.unwrap_or("standard")).map(Arc::new).ok_or_else(|| EsError::illegal("failed to find analyzer"))?, 0),
+            _ => (crate::analysis::builtin("standard").map(Arc::new).ok_or_else(|| EsError::illegal("failed to find analyzer"))?, 0),
+        };
+        let mut tokens = Vec::new();
+        for t in &texts {
+            for tok in crate::text::shingle_for(an.1, an.0.analyze(t)) {
+                tokens.push(json!({"token": tok.term, "start_offset": t[..tok.start].chars().map(|c| c.len_utf16()).sum::<usize>(), "end_offset": t[..tok.end].chars().map(|c| c.len_utf16()).sum::<usize>(), "type": "<ALPHANUM>", "position": tok.pos}));
+            }
+        }
+        ok(json!({ "tokens": tokens }))
+    }
+}
+
+trait HasExpiry {
+    fn expires(&self) -> Instant;
+}
+impl HasExpiry for Pit {
+    fn expires(&self) -> Instant {
+        self.expires
+    }
+}
+impl HasExpiry for Scroll {
+    fn expires(&self) -> Instant {
+        self.expires
+    }
+}
+
+fn scroll_id_encode(id: &str) -> String {
+    format!("FGluY2x1ZGVfY29udGV4dF91dWlk{id}")
+}
+fn scroll_id_decode(s: &str) -> String {
+    s.strip_prefix("FGluY2x1ZGVfY29udGV4dF91dWlk").unwrap_or(s).to_string()
+}
+
+fn merge_json(a: &mut J, b: &J) {
+    match (a, b) {
+        (J::Object(x), J::Object(y)) => {
+            for (k, v) in y {
+                match x.get_mut(k) {
+                    Some(cur) if cur.is_object() && v.is_object() => merge_json(cur, v),
+                    _ => {
+                        x.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        (a, b) => *a = b.clone(),
+    }
+}
+
+fn format_bytes(b: u64) -> String {
+    let f = b as f64;
+    if f >= 1e9 {
+        format!("{:.1}gb", f / (1u64 << 30) as f64)
+    } else if f >= 1e6 {
+        format!("{:.1}mb", f / (1u64 << 20) as f64)
+    } else if f >= 1e3 {
+        format!("{:.1}kb", f / 1024.0)
+    } else {
+        format!("{b}b")
+    }
+}

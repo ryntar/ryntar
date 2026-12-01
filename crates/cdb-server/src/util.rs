@@ -1,0 +1,156 @@
+//! Мелкие помощники: маски имён, murmur3 (маршрутизация как в ES), время, идентификаторы.
+
+/// Маска с `*` (и `?`), как в именах индексов и полей ES.
+pub fn wildcard(pattern: &str, s: &str) -> bool {
+    let (p, t) = (pattern.as_bytes(), s.as_bytes());
+    let (mut pi, mut ti, mut star, mut mark) = (0usize, 0usize, usize::MAX, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star = pi;
+            mark = ti;
+            pi += 1;
+        } else if star != usize::MAX {
+            pi = star + 1;
+            mark += 1;
+            ti = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// MurmurHash3 x86 32-bit (seed 0), как `StringHelper.murmurhash3_x86_32` в Lucene.
+pub fn murmur3_x86_32(data: &[u8], seed: u32) -> i32 {
+    let (c1, c2) = (0xcc9e2d51u32, 0x1b873593u32);
+    let mut h = seed;
+    let n = data.len() / 4;
+    for i in 0..n {
+        let mut k = u32::from_le_bytes([data[4 * i], data[4 * i + 1], data[4 * i + 2], data[4 * i + 3]]);
+        k = k.wrapping_mul(c1).rotate_left(15).wrapping_mul(c2);
+        h ^= k;
+        h = h.rotate_left(13).wrapping_mul(5).wrapping_add(0xe6546b64);
+    }
+    let tail = &data[n * 4..];
+    let mut k = 0u32;
+    if tail.len() >= 3 {
+        k ^= (tail[2] as u32) << 16;
+    }
+    if tail.len() >= 2 {
+        k ^= (tail[1] as u32) << 8;
+    }
+    if !tail.is_empty() {
+        k ^= tail[0] as u32;
+        k = k.wrapping_mul(c1).rotate_left(15).wrapping_mul(c2);
+        h ^= k;
+    }
+    h ^= data.len() as u32;
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x85ebca6b);
+    h ^= h >> 13;
+    h = h.wrapping_mul(0xc2b2ae35);
+    h ^= h >> 16;
+    h as i32
+}
+
+/// Число «шардов маршрутизации» по умолчанию (как `MetadataCreateIndexService.calculateNumRoutingShards`).
+pub fn routing_num_shards(shards: u32) -> u32 {
+    let log2_max = 10u32; // 1024
+    let log2_n = 32 - (shards.max(1) - 1).leading_zeros();
+    let splits = log2_max.saturating_sub(log2_n);
+    if splits == 0 {
+        shards
+    } else {
+        shards << splits
+    }
+}
+
+/// Шард документа по `_id`: murmur3 от UTF-16 строки (младший байт первым), как в ES.
+pub fn shard_for_id(id: &str, shards: u32) -> u32 {
+    if shards <= 1 {
+        return 0;
+    }
+    let mut bytes = Vec::with_capacity(id.len() * 2);
+    for u in id.encode_utf16() {
+        bytes.push(u as u8);
+        bytes.push((u >> 8) as u8);
+    }
+    let h = murmur3_x86_32(&bytes, 0);
+    let rns = routing_num_shards(shards) as i32;
+    let factor = rns / shards as i32;
+    (h.rem_euclid(rns) / factor) as u32
+}
+
+pub fn now_ms() -> u128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
+}
+
+/// Идентификатор в стиле ES (20 символов base64url).
+pub fn new_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let t = now_ms() as u64;
+    let h = cdb_common::hash::hash_u64(t ^ (seq << 20) ^ std::process::id() as u64);
+    let mut bytes = Vec::with_capacity(15);
+    bytes.extend_from_slice(&t.to_be_bytes()[2..]);
+    bytes.extend_from_slice(&(seq as u32).to_be_bytes());
+    bytes.extend_from_slice(&h.to_be_bytes()[..5]);
+    const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(20);
+    for c in bytes.chunks(3) {
+        let v = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for k in 0..4 {
+            out.push(A[((v >> (18 - 6 * k)) & 63) as usize] as char);
+        }
+    }
+    out
+}
+
+pub fn uuid() -> String {
+    new_id().chars().take(22).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn murmur_matches_reference() {
+        // эталон: Lucene StringHelper.murmurhash3_x86_32 для "hello" (seed 0) = 0x248bfa47
+        assert_eq!(murmur3_x86_32(b"hello", 0) as u32, 0x248bfa47);
+        assert_eq!(murmur3_x86_32(b"", 0), 0);
+        assert_eq!(routing_num_shards(1), 1024);
+        assert_eq!(routing_num_shards(3), 768);
+        assert_eq!(routing_num_shards(5), 640);
+        assert!(wildcard("hedis_*", "hedis_scorecard_2024"));
+        assert!(wildcard("*_2024", "hedis_scorecard_2024"));
+        assert!(!wildcard("*_2024", "hedis_scorecard_2024_x"));
+        assert!(wildcard("desc_*", "desc_en"));
+        assert!(wildcard("*", ""));
+    }
+}
+
+/// Разбор длительности ES («1s», «500ms», «1m»); «-1» и мусор → None.
+pub fn parse_duration(s: &str) -> Option<std::time::Duration> {
+    let s = s.trim();
+    let pos = s.find(|c: char| !c.is_ascii_digit())?;
+    let (n, u) = s.split_at(pos);
+    let n: u64 = n.parse().ok()?;
+    let ms = match u {
+        "nanos" => return Some(std::time::Duration::from_nanos(n)),
+        "micros" => return Some(std::time::Duration::from_micros(n)),
+        "ms" => n,
+        "s" => n * 1000,
+        "m" => n * 60_000,
+        "h" => n * 3_600_000,
+        "d" => n * 86_400_000,
+        _ => return None,
+    };
+    Some(std::time::Duration::from_millis(ms))
+}
