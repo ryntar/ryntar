@@ -76,3 +76,15 @@
     cluster recovery (`writer.py` log). Documents sent without acknowledgment may or may not be present.
 35. **Snapshot restore check** — snapshot into a separate emulator bucket, `helm uninstall` + deletion of node PVCs,
     a new cluster with a new data prefix in storage; the list of indexes with `docs.count` and `compare` are compared.
+36. **The Docker VM has 8 GB of RAM and 10 CPUs** (OrbStack default on this 16 GB machine): the coredb cluster
+    (3 data pods × 2 GiB, 3 masters × 512 MiB, coordinator, GCS emulator) and the monitoring stack fit; Elasticsearch
+    for the load comparison runs in the same kind cluster *after* coredb is uninstalled (both do not fit at once).
+37. **Fair load comparison** = same kind cluster, same per-node resources for the data nodes (2 CPU / 2 GiB; ES heap
+    1 GiB = 50%), 3 data nodes, the same data (`small`) with `number_of_replicas: 1`, the same query mix and client
+    from the host through the same NodePort. coredb additionally runs 3 small master pods and a coordinator (ES nodes
+    carry all roles) — this is listed next to the results.
+38. **Write durability default** — every acknowledged shard bulk is journaled in the object store (`COREDB_WAL=store`),
+    the closest equivalent of Elasticsearch's `index.translog.durability: request` in a design without a local
+    translog.
+39. **Scroll/PIT on a killed node** returns `404 search_context_missing_exception`, exactly as Elasticsearch does; the
+    prod-test counts it as a correct error, not as a failure.
