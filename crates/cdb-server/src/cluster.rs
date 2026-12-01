@@ -604,6 +604,7 @@ pub struct Node {
     pub stop: Arc<AtomicBool>,
     pub draining: AtomicBool,
     applied: AtomicU64,
+    gc_at: Mutex<HashMap<(String, u32), Instant>>,
     rr: AtomicU64,
     incarnation: String,
 }
@@ -715,6 +716,7 @@ impl Node {
             copies: Mutex::new(HashMap::new()),
             uploaded: Mutex::new(HashSet::new()),
             shard_locks: Mutex::new(HashMap::new()),
+            gc_at: Mutex::new(HashMap::new()),
             ctxs: Mutex::new(HashMap::new()),
             stop,
             draining: AtomicBool::new(false),
@@ -1339,6 +1341,46 @@ impl Node {
         Ok(())
     }
 
+    /// Object-store garbage collection (at most once a minute per shard): delete segment objects that are not
+    /// referenced by any retained manifest and are not in the primary's current snapshot. Snapshots keep own copies.
+    fn gc_segments(&self, index: &Arc<Index>, shard: u32) {
+        {
+            let Ok(mut g) = self.gc_at.lock() else { return };
+            let k = (index.uuid.clone(), shard);
+            if g.get(&k).is_some_and(|t: &Instant| t.elapsed() < Duration::from_secs(60)) {
+                return;
+            }
+            g.insert(k, Instant::now());
+        }
+        let prefix = format!("idx/{}/{shard}/", index.uuid);
+        let Ok(names) = self.store.list(&prefix) else { return };
+        let mut keep: HashSet<String> = index.shard_segments(shard).into_iter().map(|(s, _)| s.base.clone()).collect();
+        for m in names.iter().filter(|n| n.contains("/manifest-")) {
+            // a manifest that cannot be read: skip this round (never delete without the full reference set)
+            let Ok(Some(b)) = self.store.get(m) else { return };
+            let Ok(v) = serde_json::from_slice::<J>(&b) else { return };
+            for seg in v["segs"].as_array().into_iter().flatten() {
+                if let Some(b) = seg["base"].as_str() {
+                    keep.insert(b.to_string());
+                }
+            }
+        }
+        let mut deleted = 0u64;
+        for n in names.iter().filter(|n| n.contains("/seg-")) {
+            let rel = n.strip_prefix("idx/").unwrap_or(n);
+            let base = rel.rsplit_once('.').map(|x| x.0).unwrap_or(rel);
+            if !keep.contains(base) && self.store.delete(n).is_ok() {
+                deleted += 1;
+                if let Ok(mut u) = self.uploaded.lock() {
+                    u.remove(base);
+                }
+            }
+        }
+        if deleted > 0 {
+            crate::obs::count("storage_gc_deleted_total", &[], deleted);
+        }
+    }
+
     /// Shard publication by the primary copy: refresh, upload of new segments, manifest, broadcast to replicas.
     pub fn publish(&self, index: &Arc<Index>, shard: u32) -> EsResult<u64> {
         let lock = self.shard_lock(&index.uuid, shard);
@@ -1430,6 +1472,7 @@ impl Node {
                 let _ = self.store.delete(old);
             }
         }
+        self.gc_segments(index, shard);
         if let Ok(mut c) = self.copies.lock() {
             if let Some(x) = c.get_mut(&(index.uuid.clone(), shard)) {
                 x.published = ver;
@@ -2082,6 +2125,15 @@ fn delete_index(n: &Node, expr: &str) -> EsResult<Response> {
     }
     for i in list {
         n.propose_sync(json!({"op": "delete_index", "name": i.name}))?;
+        // objects of the deleted index in the object store — in the background (snapshots keep their own copies)
+        let (store, uuid) = (n.store.clone(), i.uuid.clone());
+        std::thread::spawn(move || {
+            if let Ok(names) = store.list(&format!("idx/{uuid}/")) {
+                for x in names {
+                    let _ = store.delete(&x);
+                }
+            }
+        });
     }
     ok(json!({"acknowledged": true}))
 }
