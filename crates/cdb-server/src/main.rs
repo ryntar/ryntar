@@ -21,6 +21,7 @@ mod multiterm;
 mod objstore;
 mod obs;
 mod query;
+mod querystring;
 mod raft;
 mod script;
 mod search;

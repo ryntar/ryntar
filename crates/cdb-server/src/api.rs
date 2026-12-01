@@ -1472,7 +1472,13 @@ impl Server {
         // URL parameters that duplicate the body
         for (k, v) in &req.query {
             match k.as_str() {
-                "q" => return Err(EsError::unsupported("query string search (?q=)")),
+                // the query string of the URL replaces the query of the body, as in Elasticsearch
+                "q" => {
+                    if body.is_null() {
+                        body = json!({});
+                    }
+                    body["query"] = crate::querystring::from_url(&req.query).unwrap_or(J::Null);
+                }
                 "track_total_hits" => {
                     let val = match v.as_str() {
                         "true" | "" => J::Bool(true),
@@ -1800,10 +1806,6 @@ impl Server {
     }
 
     fn count(&self, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
-        // the same rule as in _search: a parameter that changes the result set is never silently dropped
-        if req.param("q").is_some() {
-            return Err(EsError::unsupported("query string search (?q=)"));
-        }
         let body = body_json(req)?;
         if let Some(o) = body.as_object() {
             if o.keys().any(|k| k != "query") {
@@ -1813,7 +1815,9 @@ impl Server {
                 )));
             }
         }
-        let q = body.get("query").cloned().unwrap_or(json!({"match_all": {}}));
+        let q = crate::querystring::from_url(&req.query)
+            .or_else(|| body.get("query").cloned())
+            .unwrap_or(json!({"match_all": {}}));
         let sreq = SearchReq::parse(
             &json!({"query": q, "size": 0, "track_total_hits": true, "sort": ["_doc"]}),
             &[],
@@ -2513,14 +2517,16 @@ mod server_tests {
     }
 
     #[test]
-    fn count_rejects_query_string_like_search() {
+    fn count_and_search_take_the_url_query_string() {
         let (s, dir) = server();
         call(&s, "POST", "/_bulk?refresh=true", &bulk_body("cq", 5));
+        // bulk_body: k = g{i % 7}, t = "word{i % 3} common"
+        assert_eq!(call(&s, "GET", "/cq/_count?q=k:g1", "").1["count"], json!(1));
         assert_eq!(
-            call(&s, "GET", "/cq/_count?q=k:g1", "").0,
-            call(&s, "GET", "/cq/_search?q=k:g1", "").0
+            call(&s, "GET", "/cq/_search?q=k:g1", "").1["hits"]["total"]["value"],
+            json!(1)
         );
-        assert_eq!(call(&s, "GET", "/cq/_count?q=k:g1", "").0, 400);
+        assert_eq!(call(&s, "GET", "/cq/_count?q=t:word0", "").1["count"], json!(2));
         assert_eq!(call(&s, "GET", "/cq/_count", "").1["count"], json!(5));
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -3032,6 +3038,213 @@ mod server_tests {
         call(&s, "POST", "/pq/_search?request_cache=true", q);
         let (after, ..) = search::REQ_CACHE.lock().map(|c| c.stats()).unwrap();
         assert_eq!(before, after, "entries were added to the request cache");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn query_string_and_simple_query_string() {
+        let (s, dir) = server();
+        let map = r#"{"mappings":{"properties":{"title":{"type":"text"},"body":{"type":"text"},"tag":{"type":"keyword"},"n":{"type":"long"},"d":{"type":"date"},"ok":{"type":"boolean"}}}}"#;
+        assert_eq!(call(&s, "PUT", "/qs", map).0, 200);
+        let docs = [
+            (
+                1,
+                r#"{"title":"quick brown fox","body":"jumps over the lazy dog","tag":"News-1","n":5,"d":"2026-02-10","ok":true}"#,
+            ),
+            (
+                2,
+                r#"{"title":"quick red fox","body":"sleeps all day","tag":"blog","n":10,"d":"2026-03-01","ok":false}"#,
+            ),
+            (
+                3,
+                r#"{"title":"slow brown bear","body":"quick to anger","tag":"News-2","n":20,"d":"2026-03-15"}"#,
+            ),
+            (
+                4,
+                r#"{"title":"lazy turtle","body":"nothing here","tag":"misc","n":42}"#,
+            ),
+        ];
+        for half in docs.chunks(2) {
+            let mut b = String::new();
+            for (id, src) in half {
+                b.push_str(&format!(
+                    "{{\"index\":{{\"_index\":\"qs\",\"_id\":\"{id}\"}}}}\n{src}\n"
+                ));
+            }
+            assert_eq!(call(&s, "POST", "/_bulk?refresh=true", &b).1["errors"], json!(false));
+        }
+        let run = |q: J| -> (u16, String) {
+            let (st, v) = call(
+                &s,
+                "POST",
+                "/qs/_search",
+                &json!({"query": q, "sort": ["n"]}).to_string(),
+            );
+            let ids: Vec<&str> = v["hits"]["hits"]
+                .as_array()
+                .map(|a| a.iter().map(|h| h["_id"].as_str().unwrap()).collect())
+                .unwrap_or_default();
+            (st, ids.join(","))
+        };
+        let qs = |query: &str| -> String {
+            let (st, ids) = run(json!({"query_string": {"query": query}}));
+            assert_eq!(st, 200, "{query}");
+            ids
+        };
+        let qsp = |p: J| -> String {
+            let (st, ids) = run(json!({ "query_string": p }));
+            assert_eq!(st, 200, "{p}");
+            ids
+        };
+        // words over all fields; operators
+        assert_eq!(qs("quick"), "1,2,3");
+        assert_eq!(qs("quick brown"), "1,2,3");
+        assert_eq!(qs("quick AND brown"), "1,3");
+        assert_eq!(qs("title:quick AND title:brown"), "1");
+        assert_eq!(qs("title:(quick OR bear)"), "1,2,3");
+        assert_eq!(qs("title:quick -title:red"), "1");
+        assert_eq!(qs("title:quick NOT title:red"), "1");
+        assert_eq!(qs("NOT title:quick"), "3,4");
+        assert_eq!(qs("+title:fox +body:sleeps"), "2");
+        assert_eq!(qs("(title:bear OR title:turtle) AND n:>=42"), "4");
+        assert_eq!(qsp(json!({"query": "quick brown", "default_operator": "AND"})), "1");
+        assert_eq!(
+            qsp(json!({"query": "quick brown", "default_field": "title", "default_operator": "and"})),
+            "1"
+        );
+        assert_eq!(qsp(json!({"query": "quick", "fields": ["body"]})), "3");
+        assert_eq!(qsp(json!({"query": "quick", "fields": ["tit*", "body^2"]})), "1,2,3");
+        // phrases, slop
+        assert_eq!(qs(r#""quick brown""#), "1");
+        assert_eq!(qs(r#"title:"quick fox""#), "");
+        assert_eq!(qs(r#"title:"quick fox"~1"#), "1,2");
+        assert_eq!(
+            qsp(json!({"query": "quick fox", "default_field": "title", "type": "phrase", "phrase_slop": 1})),
+            "1,2"
+        );
+        // keywords are exact, text patterns are lower-cased like the indexed terms
+        assert_eq!(qs("tag:News-1"), "1");
+        assert_eq!(qs("tag:news-1"), "");
+        assert_eq!(qs("tag:News*"), "1,3");
+        assert_eq!(qs("title:QUI*"), "1,2");
+        assert_eq!(qs("title:qu?ck"), "1,2");
+        assert_eq!(qs("tag:/News-[12]/"), "1,3");
+        assert_eq!(qs("title:quikc~"), "1,2");
+        assert_eq!(qs("title:quikc~0"), "");
+        // numbers, dates, booleans; ranges
+        assert_eq!(qs("n:10"), "2");
+        assert_eq!(qs("n:[5 TO 10]"), "1,2");
+        assert_eq!(qs("n:{5 TO 20}"), "2");
+        assert_eq!(qs("n:[20 TO *]"), "3,4");
+        assert_eq!(qs("n:<10"), "1");
+        assert_eq!(qs("d:[2026-03-01 TO 2026-03-31]"), "2,3");
+        assert_eq!(qs("d:>2026-02-10"), "2,3");
+        assert_eq!(qs("ok:true"), "1");
+        assert_eq!(qs("tag:[blog TO misc]"), "2,4");
+        // existence, match all
+        assert_eq!(qs("_exists_:d"), "1,2,3");
+        assert_eq!(qs("ok:*"), "1,2");
+        assert_eq!(qs("*"), "1,2,3,4");
+        assert_eq!(qs("*:*"), "1,2,3,4");
+        assert_eq!(qs("NOT _exists_:d"), "4");
+        // a word over all fields skips the fields it cannot be a value of; a number also matches numbers
+        assert_eq!(qs("42"), "4");
+        assert_eq!(qs("unknown_field:x"), "");
+        // an explicit field of a strict type is not lenient
+        assert_eq!(run(json!({"query_string": {"query": "n:abc"}})).0, 400);
+        assert_eq!(qsp(json!({"query": "n:abc OR title:bear", "lenient": true})), "3");
+        // boosts change the order, not the set
+        let (_, v) = call(
+            &s,
+            "POST",
+            "/qs/_search",
+            r#"{"query":{"query_string":{"query":"title:bear^5 OR title:quick"}}}"#,
+        );
+        assert_eq!(v["hits"]["hits"][0]["_id"], json!("3"), "{v}");
+        let (_, v) = call(
+            &s,
+            "POST",
+            "/qs/_search",
+            r#"{"query":{"query_string":{"query":"quick","fields":["title","body^10"]}}}"#,
+        );
+        assert_eq!(v["hits"]["hits"][0]["_id"], json!("3"), "{v}");
+        // minimum_should_match on the top level
+        assert_eq!(
+            qsp(json!({"query": "title:quick title:brown title:fox", "minimum_should_match": 3})),
+            "1"
+        );
+        // syntax errors are 400 with the Elasticsearch shape
+        for bad in ["title:(quick", "\"open", "n:[1 TO", "AND", "title:quick^x"] {
+            let (st, v) = call(
+                &s,
+                "POST",
+                "/qs/_search",
+                &json!({"query": {"query_string": {"query": bad}}}).to_string(),
+            );
+            assert_eq!(st, 400, "{bad}");
+            assert!(v.to_string().contains("Failed to parse query"), "{bad}: {v}");
+        }
+        assert_eq!(
+            run(json!({"query_string": {"query": "a", "fields": ["title"], "default_field": "body"}})).0,
+            400
+        );
+        assert_eq!(
+            run(json!({"query_string": {"query": "*ick", "allow_leading_wildcard": false}})).0,
+            400
+        );
+        assert_eq!(run(json!({"query_string": {}})).0, 400);
+        // highlighting sees through the query string
+        let hl = json!({"query": {"query_string": {"query": "title:fox"}}, "highlight": {"fields": {"title": {}}}});
+        let (_, v) = call(&s, "POST", "/qs/_search", &hl.to_string());
+        assert!(
+            v["hits"]["hits"][0]["highlight"]["title"][0]
+                .as_str()
+                .unwrap()
+                .contains("<em>fox</em>"),
+            "{v}"
+        );
+        // URL form
+        assert_eq!(
+            call(&s, "GET", "/qs/_search?q=title:bear", "").1["hits"]["total"]["value"],
+            json!(1)
+        );
+        assert_eq!(
+            call(&s, "GET", "/qs/_count?q=quick brown&default_operator=AND", "").1["count"],
+            json!(1)
+        );
+        assert_eq!(call(&s, "GET", "/qs/_count?q=brown&df=title", "").1["count"], json!(2));
+        assert_eq!(call(&s, "GET", "/qs/_search?q=title:(", "").0, 400);
+
+        // simple_query_string: same leaves, its own operators, never a syntax error
+        let sq = |query: &str, extra: J| -> String {
+            let mut p = json!({"query": query});
+            for (k, v) in extra.as_object().into_iter().flatten() {
+                p[k] = v.clone();
+            }
+            let (st, ids) = run(json!({ "simple_query_string": p }));
+            assert_eq!(st, 200, "{query}");
+            ids
+        };
+        let title = json!({"fields": ["title"]});
+        assert_eq!(sq("quick brown", title.clone()), "1,2,3");
+        assert_eq!(sq("quick + brown", title.clone()), "1");
+        assert_eq!(
+            sq("quick brown", json!({"fields": ["title"], "default_operator": "and"})),
+            "1"
+        );
+        assert_eq!(sq("bear | turtle", title.clone()), "3,4");
+        assert_eq!(
+            sq("quick -red", json!({"fields": ["title"], "default_operator": "and"})),
+            "1"
+        );
+        assert_eq!(sq("\"quick fox\"~1", title.clone()), "1,2");
+        assert_eq!(sq("\"quick brown\"", title.clone()), "1");
+        assert_eq!(sq("qui*", title.clone()), "1,2");
+        assert_eq!(sq("quikc~1", title.clone()), "1,2");
+        assert_eq!(sq("(bear | turtle) + lazy", title.clone()), "4");
+        assert_eq!(sq("quick", json!({})), "1,2,3");
+        assert_eq!(sq("\"open (", title.clone()), "");
+        assert_eq!(sq("fox (", title), "1,2");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

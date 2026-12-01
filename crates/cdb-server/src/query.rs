@@ -165,6 +165,12 @@ pub enum Q {
         name: &'static str,
         boost: f32,
     },
+    /// `query_string` / `simple_query_string`: parsed syntax, expanded into ordinary queries on the shard,
+    /// where the mapping tells what each field is (see `querystring`)
+    QueryString {
+        ast: Arc<crate::querystring::Node>,
+        opts: Arc<crate::querystring::Opts>,
+    },
     Fuzzy {
         field: String,
         value: String,
@@ -227,7 +233,7 @@ fn single_field<'a>(name: &str, v: &'a J) -> EsResult<(String, &'a J)> {
 
 /// `fuzziness`: `AUTO` (optionally `AUTO:low,high`) or an edit distance 0..=2 given as a number or a string.
 /// Anything above 2 is rejected like in ES (`Fuzziness.fromEdits`), not silently clamped.
-fn parse_fuzz(v: Option<&J>) -> EsResult<Fuzz> {
+pub(crate) fn parse_fuzz(v: Option<&J>) -> EsResult<Fuzz> {
     let edits = |x: f64, shown: &dyn std::fmt::Display| -> EsResult<Fuzz> {
         // ES truncates the float form ("1.5" → 1)
         let n = x.trunc();
@@ -673,42 +679,16 @@ fn parse_q(v: &J) -> EsResult<Q> {
             }
         }
         // ES queries that the server knows but does not execute
-        other @ ("query_string"
-        | "simple_query_string"
-        | "nested"
-        | "has_child"
-        | "has_parent"
-        | "parent_id"
-        | "function_score"
-        | "script_score"
-        | "script"
-        | "more_like_this"
-        | "terms_set"
-        | "intervals"
-        | "boosting"
-        | "geo_distance"
-        | "geo_polygon"
-        | "geo_grid"
-        | "distance_feature"
-        | "rank_feature"
-        | "knn"
-        | "percolate"
-        | "pinned"
-        | "wrapper"
-        | "combined_fields"
-        | "span_term"
-        | "span_near"
-        | "span_or"
-        | "span_not"
-        | "span_first"
-        | "span_multi"
-        | "span_containing"
-        | "span_within"
-        | "field_masking_span"
-        | "semantic"
-        | "sparse_vector"
-        | "text_expansion"
-        | "shape") => return Err(EsError::unsupported(format!("query [{other}]"))),
+        "query_string" => crate::querystring::parse_query_string(body)?,
+        "simple_query_string" => crate::querystring::parse_simple_query_string(body)?,
+        other @ ("nested" | "has_child" | "has_parent" | "parent_id" | "function_score" | "script_score" | "script"
+        | "more_like_this" | "terms_set" | "intervals" | "boosting" | "geo_distance" | "geo_polygon"
+        | "geo_grid" | "distance_feature" | "rank_feature" | "knn" | "percolate" | "pinned" | "wrapper"
+        | "combined_fields" | "span_term" | "span_near" | "span_or" | "span_not" | "span_first"
+        | "span_multi" | "span_containing" | "span_within" | "field_masking_span" | "semantic"
+        | "sparse_vector" | "text_expansion" | "shape") => {
+            return Err(EsError::unsupported(format!("query [{other}]")))
+        }
         other => return Err(EsError::parsing(format!("unknown query [{other}]"))),
     })
 }
@@ -739,6 +719,9 @@ pub struct ShardCtx<'a> {
     /// (term, weight) list and the blended document frequency. Built once per request — every segment of the
     /// shard reuses it.
     expansions: std::sync::Mutex<HashMap<String, Arc<Expansion>>>,
+    /// Query strings expanded against this index's mapping, by the address of the parsed syntax tree:
+    /// expanded once per request, evaluated on every segment.
+    expanded: std::sync::Mutex<HashMap<usize, Arc<Q>>>,
 }
 
 /// A term expanded over the dictionaries of all segments of the shard.
@@ -845,6 +828,7 @@ impl<'a> ShardCtx<'a> {
             scores,
             kw_stats: std::sync::Mutex::new(HashMap::new()),
             expansions: std::sync::Mutex::new(HashMap::new()),
+            expanded: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -1000,8 +984,11 @@ impl<'a> ShardCtx<'a> {
                 matcher,
                 name,
                 boost,
-                ..
             } => filt(self.multi_term(st, field, matcher, name)?, *boost),
+            Q::QueryString { ast, opts } => {
+                let q = self.query_string(ast, opts)?;
+                return self.eval(&q, st, scored);
+            }
             Q::Fuzzy {
                 field,
                 value,
@@ -1942,6 +1929,27 @@ impl<'a> ShardCtx<'a> {
             parts.push(self.blended_res(st, &tf, &exp, boost, dc, ttf, need));
         }
         parts.finish(and, msm)
+    }
+
+    /// The ordinary queries a query string stands for in this index.
+    pub(crate) fn query_string(
+        &self,
+        ast: &Arc<crate::querystring::Node>,
+        opts: &crate::querystring::Opts,
+    ) -> EsResult<Arc<Q>> {
+        let key = Arc::as_ptr(ast) as usize;
+        if let Some(q) = self.expanded.lock().ok().and_then(|m| m.get(&key).cloned()) {
+            return Ok(q);
+        }
+        let q = crate::querystring::expand(ast, opts, self.mapping)?;
+        // the limits of hand-written queries apply to what the string expands to
+        let mut clauses = 0usize;
+        check_limits(&q, 0, &mut clauses)?;
+        let q = Arc::new(q);
+        if let Ok(mut m) = self.expanded.lock() {
+            m.insert(key, q.clone());
+        }
+        Ok(q)
     }
 
     /// The request-wide cache of term expansions (see `ShardCtx::expansions`).
@@ -2917,6 +2925,7 @@ pub fn highlight_terms(q: &Q, field: &str, ctx: &ShardCtx<'_>, out: &mut Vec<Str
             }
         }
         Q::Prefix { field: f, value, .. } if f == field => out.push(format!("{value}*")),
+        Q::QueryString { ast, opts } => highlight_terms(&*ctx.query_string(ast, opts)?, field, ctx, out)?,
         Q::MatchPhrasePrefix {
             field: f,
             query,

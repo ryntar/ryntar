@@ -29,8 +29,13 @@ mimalloc = { version = "0.1", default-features = false }
 [profile.release]
 opt-level = 3
 debug = 1
-codegen-units = 4
-lto = "thin"
+# One codegen unit and whole-program LTO: the hot loops are optimized as one program. With several units the
+# way code was split between them — which changes whenever a module is added — decided what got inlined, and
+# unrelated changes moved aggregation speed by ~3%. Measured on the bench queries: fat LTO is 1.5% faster
+# overall (3% on aggregations) than thin LTO with one unit, which in turn equals thin LTO with four units at
+# its best split.
+codegen-units = 1
+lto = "fat"
 
 [profile.bench]
 inherits = "release"

@@ -3579,16 +3579,15 @@ fn cat_indices(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response
 }
 
 fn count(n: &Node, req: &Request, idx: &str) -> EsResult<Response> {
-    if req.param("q").is_some() {
-        return Err(EsError::unsupported("query string search (?q=)"));
-    }
     let b = body(req);
     if let Some(o) = b.as_object() {
         if let Some(k) = o.keys().find(|k| *k != "query") {
             return Err(EsError::parsing(format!("request does not support [{k}]")));
         }
     }
-    let q = b.get("query").cloned().unwrap_or(json!({"match_all": {}}));
+    let q = crate::querystring::from_url(&req.query)
+        .or_else(|| b.get("query").cloned())
+        .unwrap_or(json!({"match_all": {}}));
     let body = json!({"query": q, "size": 0, "track_total_hits": true, "sort": ["_doc"]});
     let sreq = SearchReq::parse(&body, &[])?;
     let shards = n.rshards(idx, req)?;

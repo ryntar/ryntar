@@ -80,7 +80,8 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | scroll: `?scroll=`, `POST /_search/scroll`, `DELETE /_search/scroll` (including `_all`) | yes; pages are continued by cursor, so a deep scroll costs the same per page as a shallow one |
 | `_analyze` (analyzer, field, tokenizer + filter) | yes |
 | `preference=_shards:N` | yes |
-| `?q=` (query string; rejected with 400 by `_search` and `_count` alike), `_reindex`, `_update_by_query`, `_delete_by_query`, index templates, ILM, `_sql`, `_eql` | no |
+| `?q=` with `df`, `default_operator`, `analyzer`, `lenient` on `_search` and `_count` (replaces the query of the body) | yes |
+| `_reindex`, `_update_by_query`, `_delete_by_query`, index templates, ILM, `_sql`, `_eql` | no |
 
 ## Indexes and mappings
 
@@ -126,8 +127,20 @@ for `gte` / `lt` and up to the last millisecond for `gt` / `lte`, as in Elastics
 optional operators `~` (complement), `&` (intersection) and `<n-m>` (interval) are rejected. Patterns are limited
 to 1000 characters (`index.max_regex_length`).
 
-Not supported: `query_string`, `simple_query_string`, `nested`, `function_score`, `script_score`, `knn`, span
-queries — a "not supported" error; named time zones (`Europe/Berlin`) in `time_zone`.
+`query_string`: boolean operators (`AND OR NOT && || !`, `+ -`) combined by Lucene's clause rule, `field:value`,
+`field:(group)`, field patterns, phrases with `~slop`, wildcards, `/regex/`, `term~N`, ranges (`[a TO b]`,
+`{a TO b}`, `field:>=10`), `^boost`, `_exists_:field`, escaping; parameters `default_field`, `fields` (with boosts),
+`default_operator`, `analyzer`, `lenient`, `minimum_should_match`, `tie_breaker`, `type` (`best_fields`,
+`most_fields`, `phrase`), `phrase_slop`, `fuzziness`, `fuzzy_prefix_length`, `fuzzy_max_expansions`,
+`fuzzy_transpositions`, `allow_leading_wildcard`, `time_zone`, `boost`. Without a default field a word is searched
+in every field it can be a value of. A syntax error is 400 `query_shard_exception`.
+
+`simple_query_string`: `+ | -`, `"phrase"`, `prefix*`, `( )`, `term~N`, `"phrase"~N`; `fields`,
+`default_operator`, `analyzer`, `lenient`, `minimum_should_match`; never a syntax error.
+
+Not supported: `nested`, `function_score`, `script_score`, `knn`, span queries — a "not supported" error; named
+time zones (`Europe/Berlin`) in `time_zone`; `query_string` types `cross_fields`, `phrase_prefix`, `bool_prefix`;
+`simple_query_string` `flags` and `quote_field_suffix`.
 
 Limits (ES defaults): 4096 clauses per query (`indices.query.bool.max_clause_count`), nesting depth 30
 (`indices.query.bool.max_nested_depth`), 65536 values in `terms` (`index.max_terms_count`).
