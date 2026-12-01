@@ -5,6 +5,7 @@
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+mod aggmath;
 mod aggs;
 mod analysis;
 mod api;
@@ -30,6 +31,7 @@ mod snapshot;
 mod stem;
 mod templates;
 mod text;
+mod tz;
 mod util;
 mod util_fmt;
 

@@ -29,6 +29,8 @@ serde = { version = "1", features = ["derive", "rc"] }
 bincode = "1"
 crc32fast = "1"
 regex = "1"
+# time zones: the IANA database is compiled in, so named zones work without system tzdata (Alpine image)
+jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-bundle-always"] }
 
 [lints]
 workspace = true

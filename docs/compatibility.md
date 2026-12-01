@@ -122,7 +122,7 @@ sort field's type),
 `timeout` (accepted), `terminate_after` — no.
 
 Dates in `range`: date math (`now-1d/d`, `2026-01-01||+1M/M`; units `y M w d h H m s`), `format` (named formats
-and Java-style patterns, `||`-separated), `time_zone` as a UTC offset. Incomplete dates and `/unit` round down
+and Java-style patterns, `||`-separated), `time_zone` (UTC offsets and IANA names such as `Europe/Berlin`, with daylight saving). Incomplete dates and `/unit` round down
 for `gte` / `lt` and up to the last millisecond for `gt` / `lte`, as in Elasticsearch. A request that mentions
 `now` is never served from the request cache.
 
@@ -141,8 +141,8 @@ in every field it can be a value of. A syntax error is 400 `query_shard_exceptio
 `simple_query_string`: `+ | -`, `"phrase"`, `prefix*`, `( )`, `term~N`, `"phrase"~N`; `fields`,
 `default_operator`, `analyzer`, `lenient`, `minimum_should_match`; never a syntax error.
 
-Not supported: `nested`, `function_score`, `script_score`, `knn`, span queries — a "not supported" error; named
-time zones (`Europe/Berlin`) in `time_zone`; `query_string` types `cross_fields`, `phrase_prefix`, `bool_prefix`;
+Not supported: `nested`, `function_score`, `script_score`, `knn`, span queries — a "not supported" error;
+`query_string` types `cross_fields`, `phrase_prefix`, `bool_prefix`;
 `simple_query_string` `flags` and `quote_field_suffix`.
 
 Limits (ES defaults): 4096 clauses per query (`indices.query.bool.max_clause_count`), nesting depth 30
@@ -151,14 +151,25 @@ Limits (ES defaults): 4096 clauses per query (`indices.query.bool.max_clause_cou
 ## Aggregations
 
 `terms` (`size`, `shard_size`, `order` by `_count`/`_key`/sub-metric, `min_doc_count`, `missing`, by `_index`),
-`sum`, `min`, `max`, `avg`, `value_count`, `stats`, `cardinality` (`precision_threshold`, HLL++ as in ES),
-`missing`, `histogram`, `date_histogram` (`fixed_interval`, `calendar_interval` minute…year, UTC), `range` (`keyed`),
-`filter`, `filters`, `top_hits` (`size`, `from`, `sort`, `_source`), nested aggregations, `bucket_script`,
-`bucket_sort` (`sort`, `from`, `size`, `gap_policy`). At most 65536 buckets per response (`search.max_buckets`);
-`top_hits` window up to 100 (`index.max_inner_result_window`).
+`sum`, `min`, `max`, `avg`, `value_count`, `stats`, `extended_stats` (`sigma`), `cardinality`
+(`precision_threshold`, HLL++ as in ES), `percentiles` (`percents`, `keyed`, `tdigest.compression`),
+`percentile_ranks`, `missing`, `histogram`, `date_histogram` (`fixed_interval`, `calendar_interval` minute…year,
+`time_zone` — offsets and IANA names with daylight saving, `format`, `extended_bounds`, `keyed`), `range`
+(`keyed`), `date_range` (date math, `format`, `time_zone`), `composite` (sources `terms`, `histogram`,
+`date_histogram`; `size`, `after`, `order`, `missing_bucket`), `filter`, `filters`, `top_hits` (`size`, `from`,
+`sort`, `_source`), nested aggregations, `bucket_script`, `bucket_sort` (`sort`, `from`, `size`, `gap_policy`).
+At most 65536 buckets per response (`search.max_buckets`); `top_hits` window up to 100
+(`index.max_inner_result_window`). Buckets can be ordered by any metric, including `percentiles[99]` and
+`extended_stats.variance`.
 
-Not supported: `percentiles`, `extended_stats`, `composite`, `significant_terms`, `nested`, `geo_*`, `date_range`, `scripted_metric`,
-`time_zone` other than UTC.
+Percentiles follow the Elasticsearch default digest: up to 2000 values per bucket (20 × compression) the result
+is exact — linear interpolation between the two closest ranks; beyond that a t-digest (scale function k2) of
+bounded size, whose answers are approximate and, as in Elasticsearch, not bit-identical between runs with a
+different shard layout.
+
+Not supported: `significant_terms`, `nested`, `geo_*`, `scripted_metric`, `median_absolute_deviation`, the
+`hdr` percentile method, composite sources over arrays (a document counts once, by its smallest value) and the
+`geotile_grid` source.
 
 ## Painless (subset)
 

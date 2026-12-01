@@ -3153,8 +3153,13 @@ mod server_tests {
             ids(json!({"range": {"d": {"gte": "2026-02-11", "lte": "2026-02-11", "time_zone": "+03:00"}}})),
             "2,3"
         );
+        // named zones: Berlin is UTC+1 in February, so 23:30Z on the 10th is 00:30 local on the 11th
         assert_eq!(
-            status(json!({"range": {"d": {"gte": "2026-02-11", "time_zone": "Europe/Berlin"}}})),
+            ids(json!({"range": {"d": {"gte": "2026-02-11", "lte": "2026-02-11", "time_zone": "Europe/Berlin"}}})),
+            "2,3"
+        );
+        assert_eq!(
+            status(json!({"range": {"d": {"gte": "2026-02-11", "time_zone": "Mars/Olympus"}}})),
             400
         );
         // formats
@@ -3672,6 +3677,304 @@ mod server_tests {
         let mut last = String::new();
         s.save_catalog(&mut last).unwrap();
         assert!(last.contains("\"old\""));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn statistical_date_and_composite_aggregations() {
+        let (s, dir) = server();
+        let map = r#"{"settings":{"number_of_shards":2},"mappings":{"properties":{"g":{"type":"keyword"},"n":{"type":"long"},"v":{"type":"double"},"d":{"type":"date"}}}}"#;
+        assert_eq!(call(&s, "PUT", "/ag", map).0, 200);
+        let dates = [
+            "2026-01-31T23:30:00Z",
+            "2026-02-01T00:30:00Z",
+            "2026-02-15T10:00:00Z",
+            // the day Berlin switches to summer time: 01:30 and 03:30 local, an hour apart
+            "2026-03-29T00:30:00Z",
+            "2026-03-29T01:30:00Z",
+            "2026-04-10T00:00:00Z",
+            "2026-04-11T00:00:00Z",
+            "2026-04-12T00:00:00Z",
+            "2026-04-13T00:00:00Z",
+            "2026-04-14T00:00:00Z",
+        ];
+        let mut b = String::new();
+        for n in 1..=10 {
+            b.push_str(&format!("{{\"index\":{{\"_index\":\"ag\",\"_id\":\"{n}\"}}}}\n"));
+            b.push_str(&format!(
+                "{{\"g\":\"{}\",\"n\":{n},\"v\":{},\"d\":\"{}\"}}\n",
+                if n <= 5 { "a" } else { "b" },
+                n * 10,
+                dates[n - 1]
+            ));
+        }
+        assert_eq!(call(&s, "POST", "/_bulk?refresh=true", &b).1["errors"], json!(false));
+        let aggs = |a: J| -> J {
+            let (st, v) = call(&s, "POST", "/ag/_search", &json!({"size": 0, "aggs": a}).to_string());
+            assert_eq!(st, 200, "{v}");
+            v["aggregations"].clone()
+        };
+        let close = |a: &J, want: f64| (a.as_f64().unwrap_or(f64::NAN) - want).abs() < 1e-9;
+
+        // extended_stats over 10, 20, …, 100
+        let a =
+            aggs(json!({"e": {"extended_stats": {"field": "v"}}, "none": {"extended_stats": {"field": "missing"}}}));
+        let e = &a["e"];
+        assert_eq!(
+            (&e["count"], &e["min"], &e["max"], &e["avg"], &e["sum"]),
+            (&json!(10), &json!(10.0), &json!(100.0), &json!(55.0), &json!(550.0))
+        );
+        assert_eq!(e["sum_of_squares"], json!(38500.0));
+        assert!(
+            close(&e["variance"], 825.0) && close(&e["variance_population"], 825.0),
+            "{e}"
+        );
+        assert!(close(&e["variance_sampling"], 8250.0 / 9.0), "{e}");
+        let std = 825f64.sqrt();
+        assert!(
+            close(&e["std_deviation"], std) && close(&e["std_deviation_sampling"], (8250.0f64 / 9.0).sqrt()),
+            "{e}"
+        );
+        assert!(close(&e["std_deviation_bounds"]["upper"], 55.0 + 2.0 * std), "{e}");
+        assert!(close(&e["std_deviation_bounds"]["lower"], 55.0 - 2.0 * std), "{e}");
+        assert_eq!(
+            (&a["none"]["count"], &a["none"]["avg"], &a["none"]["variance"]),
+            (&json!(0), &J::Null, &J::Null)
+        );
+        assert_eq!(a["none"]["std_deviation_bounds"]["upper"], J::Null);
+
+        // percentiles: exact on small sets (interpolated between the closest ranks), merged across shards
+        let a = aggs(json!({
+            "p": {"percentiles": {"field": "v"}},
+            "some": {"percentiles": {"field": "v", "percents": [50, 99.9], "keyed": false}},
+            "r": {"percentile_ranks": {"field": "v", "values": [55, 10, 1000]}},
+            "dates": {"percentiles": {"field": "d", "percents": [0]}},
+            "none": {"percentiles": {"field": "missing", "percents": [50]}}
+        }));
+        let p = &a["p"]["values"];
+        for (key, want) in [
+            ("1.0", 10.9),
+            ("5.0", 14.5),
+            ("25.0", 32.5),
+            ("50.0", 55.0),
+            ("75.0", 77.5),
+            ("95.0", 95.5),
+            ("99.0", 99.1),
+        ] {
+            assert!(close(&p[key], want), "{key}: {p}");
+        }
+        assert_eq!(a["some"]["values"][0], json!({"key": 50.0, "value": 55.0}));
+        assert!(close(&a["some"]["values"][1]["value"], 99.91), "{a}");
+        assert_eq!(a["r"]["values"], json!({"55.0": 50.0, "10.0": 5.0, "1000.0": 100.0}));
+        assert_eq!(a["dates"]["values"]["0.0_as_string"], json!("2026-01-31T23:30:00.000Z"));
+        assert_eq!(a["none"]["values"]["50.0"], J::Null);
+        // a bucket can be ordered by a percentile of its documents (medians: a = 30, b = 80)
+        let a = aggs(
+            json!({"g": {"terms": {"field": "g", "order": {"p[50]": "desc"}}, "aggs": {"p": {"percentiles": {"field": "v", "percents": [50]}}}}}),
+        );
+        assert_eq!(
+            (
+                &a["g"]["buckets"][0]["key"],
+                &a["g"]["buckets"][0]["p"]["values"]["50.0"]
+            ),
+            (&json!("b"), &json!(80.0))
+        );
+
+        // date_histogram by calendar month: in UTC, and on the wall clock of a zone with daylight saving
+        let a = aggs(json!({
+            "utc": {"date_histogram": {"field": "d", "calendar_interval": "month"}},
+            "berlin": {"date_histogram": {"field": "d", "calendar_interval": "month", "time_zone": "Europe/Berlin"}},
+            "fixed": {"date_histogram": {"field": "d", "calendar_interval": "month", "time_zone": "+01:00", "format": "yyyy-MM", "keyed": true}},
+            "hours": {"date_histogram": {"field": "d", "fixed_interval": "1h", "time_zone": "Europe/Berlin", "min_doc_count": 1}}
+        }));
+        let rows = |name: &str| -> Vec<(String, u64)> {
+            a[name]["buckets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|b| {
+                    (
+                        b["key_as_string"].as_str().unwrap().to_string(),
+                        b["doc_count"].as_u64().unwrap(),
+                    )
+                })
+                .collect()
+        };
+        let pairs = |v: &[(&str, u64)]| v.iter().map(|(k, c)| (k.to_string(), *c)).collect::<Vec<_>>();
+        assert_eq!(
+            rows("utc"),
+            pairs(&[
+                ("2026-01-01T00:00:00.000Z", 1),
+                ("2026-02-01T00:00:00.000Z", 2),
+                ("2026-03-01T00:00:00.000Z", 2),
+                ("2026-04-01T00:00:00.000Z", 5)
+            ])
+        );
+        // 23:30Z on January 31 is already February in Berlin; April starts at +02:00
+        assert_eq!(
+            rows("berlin"),
+            pairs(&[
+                ("2026-02-01T00:00:00.000+01:00", 3),
+                ("2026-03-01T00:00:00.000+01:00", 2),
+                ("2026-04-01T00:00:00.000+02:00", 5)
+            ])
+        );
+        // the key is the instant the bucket starts at
+        assert_eq!(a["berlin"]["buckets"][0]["key"], json!(1769900400000i64));
+        assert_eq!(a["berlin"]["buckets"][2]["key"], json!(1774994400000i64));
+        assert_eq!(a["fixed"]["buckets"]["2026-02"]["doc_count"], json!(3));
+        assert_eq!(a["fixed"]["buckets"]["2026-04"]["doc_count"], json!(5));
+        // an hour apart in time, two hours apart on the clock across the switch
+        let hours = rows("hours");
+        assert!(
+            hours.contains(&("2026-03-29T01:00:00.000+01:00".to_string(), 1)),
+            "{hours:?}"
+        );
+        assert!(
+            hours.contains(&("2026-03-29T03:00:00.000+02:00".to_string(), 1)),
+            "{hours:?}"
+        );
+        // extended_bounds generate empty buckets beyond the data
+        let (_, v) = call(
+            &s,
+            "POST",
+            "/ag/_search",
+            r#"{"size":0,"query":{"range":{"n":{"lte":2}}},"aggs":{"days":{"date_histogram":{"field":"d","fixed_interval":"1d","format":"yyyy-MM-dd","min_doc_count":0,"extended_bounds":{"min":"2026-01-30","max":"2026-02-02"}}}}}"#,
+        );
+        let days: Vec<(String, u64)> = v["aggregations"]["days"]["buckets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| {
+                (
+                    b["key_as_string"].as_str().unwrap().to_string(),
+                    b["doc_count"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            days,
+            pairs(&[
+                ("2026-01-30", 0),
+                ("2026-01-31", 1),
+                ("2026-02-01", 1),
+                ("2026-02-02", 0)
+            ])
+        );
+        assert_eq!(call(&s, "POST", "/ag/_search", r#"{"size":0,"aggs":{"x":{"date_histogram":{"field":"d","calendar_interval":"day","time_zone":"Mars/Olympus"}}}}"#).0, 400);
+
+        // date_range: both ends round down; keys are the formatted bounds
+        let a = aggs(json!({
+            "r": {"date_range": {"field": "d", "ranges": [{"to": "2026-02-01"}, {"from": "2026-02-01", "to": "2026-03-01"}, {"from": "2026-03-01||/M", "key": "spring"}]}},
+            "f": {"date_range": {"field": "d", "format": "yyyy-MM", "time_zone": "+01:00", "keyed": true, "ranges": [{"to": "2026-02"}, {"from": "2026-02"}]}}
+        }));
+        let r = a["r"]["buckets"].as_array().unwrap();
+        assert_eq!(
+            (&r[0]["key"], &r[0]["doc_count"]),
+            (&json!("*-2026-02-01T00:00:00.000Z"), &json!(1))
+        );
+        assert_eq!(r[0]["to_as_string"], json!("2026-02-01T00:00:00.000Z"));
+        assert_eq!(
+            (&r[1]["key"], &r[1]["doc_count"]),
+            (&json!("2026-02-01T00:00:00.000Z-2026-03-01T00:00:00.000Z"), &json!(2))
+        );
+        assert_eq!(
+            (&r[1]["from"], &r[1]["from_as_string"]),
+            (&json!(1769904000000.0), &json!("2026-02-01T00:00:00.000Z"))
+        );
+        assert_eq!((&r[2]["key"], &r[2]["doc_count"]), (&json!("spring"), &json!(7)));
+        // at +01:00 the first document (23:30Z on January 31) belongs to February
+        assert_eq!(
+            (
+                &a["f"]["buckets"]["*-2026-02"]["doc_count"],
+                &a["f"]["buckets"]["2026-02-*"]["doc_count"]
+            ),
+            (&json!(0), &json!(10))
+        );
+
+        // composite: every combination of the sources, page by page
+        let sources = json!([{"g": {"terms": {"field": "g"}}}, {"h": {"histogram": {"field": "n", "interval": 5}}}]);
+        let page = |after: Option<J>| -> J {
+            let mut c = json!({"size": 2, "sources": sources});
+            if let Some(a) = after {
+                c["after"] = a;
+            }
+            aggs(json!({"c": {"composite": c, "aggs": {"s": {"sum": {"field": "v"}}}}}))["c"].clone()
+        };
+        let keys = |p: &J| -> Vec<(String, f64, u64, f64)> {
+            p["buckets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|b| {
+                    (
+                        b["key"]["g"].as_str().unwrap().to_string(),
+                        b["key"]["h"].as_f64().unwrap(),
+                        b["doc_count"].as_u64().unwrap(),
+                        b["s"]["value"].as_f64().unwrap(),
+                    )
+                })
+                .collect()
+        };
+        let p1 = page(None);
+        assert_eq!(keys(&p1), vec![("a".into(), 0.0, 4, 100.0), ("a".into(), 5.0, 1, 50.0)]);
+        assert_eq!(p1["after_key"], json!({"g": "a", "h": 5.0}));
+        let p2 = page(Some(p1["after_key"].clone()));
+        assert_eq!(
+            keys(&p2),
+            vec![("b".into(), 5.0, 4, 300.0), ("b".into(), 10.0, 1, 100.0)]
+        );
+        let p3 = page(Some(p2["after_key"].clone()));
+        assert_eq!((keys(&p3).len(), p3.get("after_key")), (0, None));
+        // descending source, a date source, a missing bucket
+        let a = aggs(json!({"c": {"composite": {"size": 3, "sources": [
+            {"g": {"terms": {"field": "g", "order": "desc"}}},
+            {"m": {"date_histogram": {"field": "d", "calendar_interval": "month", "time_zone": "Europe/Berlin", "format": "yyyy-MM"}}}
+        ]}}}));
+        let got: Vec<(String, String, u64)> = a["c"]["buckets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| {
+                (
+                    b["key"]["g"].as_str().unwrap().into(),
+                    b["key"]["m"].as_str().unwrap().into(),
+                    b["doc_count"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("b".into(), "2026-04".into(), 5),
+                ("a".into(), "2026-02".into(), 3),
+                ("a".into(), "2026-03".into(), 2)
+            ]
+        );
+        // the formatted key works as the cursor
+        let after = a["c"]["after_key"].clone();
+        assert_eq!(after, json!({"g": "a", "m": "2026-03"}));
+        call(&s, "PUT", "/ag/_doc/11?refresh=true", r#"{"n":11}"#);
+        let a =
+            aggs(json!({"c": {"composite": {"sources": [{"g": {"terms": {"field": "g", "missing_bucket": true}}}]}}}));
+        assert_eq!(a["c"]["buckets"][0], json!({"key": {"g": null}, "doc_count": 1}));
+        assert_eq!(a["c"]["buckets"].as_array().unwrap().len(), 3);
+        let a = aggs(json!({"c": {"composite": {"sources": [{"g": {"terms": {"field": "g"}}}]}}}));
+        assert_eq!(a["c"]["buckets"].as_array().unwrap().len(), 2);
+        for bad in [
+            json!({"c": {"composite": {"sources": []}}}),
+            json!({"c": {"composite": {"sources": [{"g": {"terms": {"field": "g"}}}], "after": {"x": 1}}}}),
+            json!({"c": {"composite": {"sources": [{"g": {"geotile_grid": {"field": "g"}}}]}}}),
+            json!({"p": {"percentiles": {"field": "v", "percents": [101]}}}),
+            json!({"p": {"percentile_ranks": {"field": "v"}}}),
+            json!({"e": {"extended_stats": {"field": "v", "sigma": -1}}}),
+        ] {
+            assert_eq!(
+                call(&s, "POST", "/ag/_search", &json!({"size": 0, "aggs": bad}).to_string()).0,
+                400,
+                "{bad}"
+            );
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 }

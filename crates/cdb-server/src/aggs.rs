@@ -68,6 +68,21 @@ pub enum Kind {
         field: String,
         precision: u32,
     },
+    ExtStats {
+        field: String,
+        /// width of `std_deviation_bounds` in standard deviations
+        sigma: f64,
+        missing: Option<J>,
+    },
+    /// `percentiles` (`points` are percents) and `percentile_ranks` (`points` are values, `ranks` set)
+    Percentiles {
+        field: String,
+        points: Vec<f64>,
+        ranks: bool,
+        keyed: bool,
+        compression: f64,
+        missing: Option<J>,
+    },
     Missing {
         field: String,
     },
@@ -84,11 +99,29 @@ pub enum Kind {
         min_doc_count: u64,
         date: bool,
         months: u32,
+        /// `time_zone` of a date histogram: buckets are cut on the wall clock of the zone. Bucket keys are
+        /// kept as wall-clock time until the response is rendered (`None` — UTC, the two coincide).
+        zone: Option<crate::tz::Zone>,
+        /// `format` of `key_as_string`
+        format: Option<String>,
+        /// `extended_bounds`: the range empty buckets are generated for, beyond the data (instants for a
+        /// date histogram)
+        bounds: Option<(f64, f64)>,
+        keyed: bool,
     },
     Range {
         field: String,
         ranges: Vec<(Option<String>, Option<f64>, Option<f64>)>,
         keyed: bool,
+        /// `date_range`: bounds are instants; the format and zone they are printed with
+        date: Option<(Option<String>, crate::tz::Zone)>,
+    },
+    /// `composite`: every combination of the source values, in key order, `size` per page
+    Composite {
+        sources: Vec<CompSource>,
+        size: usize,
+        /// the key of the last bucket of the previous page
+        after: Option<Map<String, J>>,
     },
     TopHits {
         size: usize,
@@ -105,6 +138,290 @@ pub enum Kind {
         from: usize,
         size: Option<usize>,
     },
+}
+
+/// One value source of a composite aggregation.
+#[derive(Clone, Debug)]
+pub struct CompSource {
+    pub name: String,
+    pub field: String,
+    pub kind: CompKind,
+    pub desc: bool,
+    /// documents without the field form a bucket with a null key instead of being skipped
+    pub missing_bucket: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum CompKind {
+    Terms,
+    Histogram {
+        interval: f64,
+    },
+    /// keys are wall-clock time of `zone` until rendered, as in a date histogram
+    Date {
+        interval: f64,
+        offset: f64,
+        months: u32,
+        zone: Option<crate::tz::Zone>,
+        format: Option<String>,
+    },
+}
+
+impl CompSource {
+    /// The key a value contributes.
+    #[inline]
+    fn key(&self, dv: &Dv, row: usize) -> Option<TKey> {
+        match &self.kind {
+            CompKind::Terms => match dv {
+                Dv::K { .. } => dv.str_arc(row).map(TKey::S),
+                Dv::I { .. } => dv.i64(row).map(TKey::I),
+                Dv::F { .. } => dv.f64(row).map(|f| TKey::F(f.to_bits())),
+                Dv::Missing => None,
+            },
+            CompKind::Histogram { interval } => dv
+                .f64(row)
+                .map(|v| TKey::F(((v / interval).floor() * interval).to_bits())),
+            CompKind::Date {
+                interval,
+                offset,
+                months,
+                zone,
+                ..
+            } => dv.f64(row).map(|v| {
+                let v = match zone {
+                    Some(z) => z.to_local(v as i64) as f64,
+                    None => v,
+                };
+                TKey::I(if *months > 0 {
+                    crate::util_fmt::month_floor(v as i64, *months)
+                } else {
+                    (((v - offset) / interval).floor() * interval + offset) as i64
+                })
+            }),
+        }
+    }
+
+    /// The key as it appears in the response (and comes back in `after`).
+    fn render(&self, k: &Option<TKey>) -> J {
+        match (k, &self.kind) {
+            (None, _) => J::Null,
+            (Some(TKey::S(s)), _) => J::String(s.to_string()),
+            (Some(TKey::I(local)), CompKind::Date { zone, format, .. }) => {
+                let utc = crate::tz::Zone::UTC;
+                let zone = zone.as_ref().unwrap_or(&utc);
+                let instant = zone.to_utc(*local);
+                match format {
+                    Some(f) => J::String(crate::datemath::format_date(Some(f), instant, zone)),
+                    None => json!(instant),
+                }
+            }
+            (Some(TKey::I(i)), _) => json!(i),
+            (Some(TKey::F(bits)), _) => num_json(f64::from_bits(*bits)),
+        }
+    }
+
+    /// Where a key stands relative to the `after` value of this source.
+    fn cmp_after(&self, k: &Option<TKey>, after: &J) -> std::cmp::Ordering {
+        use std::cmp::Ordering::*;
+        let natural = match (k, after) {
+            (None, J::Null) => Equal,
+            (None, _) => Less,
+            (Some(_), J::Null) => Greater,
+            (Some(TKey::S(s)), a) => match a.as_str() {
+                Some(a) => s.as_bytes().cmp(a.as_bytes()),
+                None => s.as_bytes().cmp(a.to_string().as_bytes()),
+            },
+            (Some(TKey::I(local)), a) => {
+                let want = match &self.kind {
+                    // the response key is an instant (or its formatted form): back to wall-clock time
+                    CompKind::Date { zone, format, .. } => {
+                        let utc = crate::tz::Zone::UTC;
+                        let zone = zone.as_ref().unwrap_or(&utc);
+                        let opts = crate::datemath::DateOpts {
+                            format: format.clone(),
+                            zone: zone.clone(),
+                            now: 0,
+                        };
+                        crate::datemath::resolve(a, false, &opts)
+                            .map(|ms| zone.to_local(ms))
+                            .unwrap_or(i64::MIN)
+                    }
+                    _ => a.as_i64().or_else(|| a.as_f64().map(|f| f as i64)).unwrap_or(i64::MIN),
+                };
+                local.cmp(&want)
+            }
+            (Some(TKey::F(bits)), a) => f64::from_bits(*bits).total_cmp(&a.as_f64().unwrap_or(f64::NEG_INFINITY)),
+        };
+        if self.desc {
+            natural.reverse()
+        } else {
+            natural
+        }
+    }
+}
+
+/// Order of composite keys: source by source, each in its own direction; a missing value sorts first
+/// ascending and last descending (the Elasticsearch default `missing_order`).
+fn cmp_comp(sources: &[CompSource], a: &[Option<TKey>], b: &[Option<TKey>]) -> std::cmp::Ordering {
+    for (i, s) in sources.iter().enumerate() {
+        let o = match (&a[i], &b[i]) {
+            (None, None) => std::cmp::Ordering::Equal,
+            (None, Some(_)) => std::cmp::Ordering::Less,
+            (Some(_), None) => std::cmp::Ordering::Greater,
+            (Some(x), Some(y)) => cmp_key(x, y),
+        };
+        let o = if s.desc { o.reverse() } else { o };
+        if o.is_ne() {
+            return o;
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+/// Whether a composite key comes strictly after the `after` key of the request.
+fn comp_is_after(sources: &[CompSource], k: &[Option<TKey>], after: &Map<String, J>) -> bool {
+    for (i, s) in sources.iter().enumerate() {
+        let o = s.cmp_after(&k[i], after.get(&s.name).unwrap_or(&J::Null));
+        if o.is_ne() {
+            return o.is_gt();
+        }
+    }
+    false
+}
+
+/// Sorted buckets of a composite page: those after `after`, at most `size`.
+fn comp_page(
+    sources: &[CompSource],
+    map: CompMap,
+    after: Option<&Map<String, J>>,
+    size: usize,
+) -> Vec<(Vec<Option<TKey>>, Bucket)> {
+    let mut list: Vec<(Vec<Option<TKey>>, Bucket)> = map
+        .into_iter()
+        .filter(|(k, _)| after.is_none_or(|a| comp_is_after(sources, k, a)))
+        .collect();
+    if list.len() > size {
+        list.select_nth_unstable_by(size, |a, b| cmp_comp(sources, &a.0, &b.0));
+        list.truncate(size);
+    }
+    list.sort_by(|a, b| cmp_comp(sources, &a.0, &b.0));
+    list
+}
+
+/// Fixed or calendar interval of a date histogram: (interval in ms, calendar months, offset of the week grid).
+fn date_interval(v: &J) -> EsResult<(f64, u32, f64)> {
+    if let Some(c) = v.get("calendar_interval").and_then(|x| x.as_str()) {
+        return Ok(match c {
+            "1m" | "minute" => (60_000.0, 0, 0.0),
+            "1h" | "hour" => (3_600_000.0, 0, 0.0),
+            "1d" | "day" => (86_400_000.0, 0, 0.0),
+            // a calendar week starts on Monday (the epoch is a Thursday)
+            "1w" | "week" => (604_800_000.0, 0, 4.0 * 86_400_000.0),
+            "1M" | "month" => (1.0, 1, 0.0),
+            "1q" | "quarter" => (1.0, 3, 0.0),
+            "1y" | "year" => (1.0, 12, 0.0),
+            other => {
+                return Err(EsError::illegal(format!(
+                    "The supplied interval [{other}] could not be parsed as a calendar interval."
+                )))
+            }
+        });
+    }
+    let s = v
+        .get("fixed_interval")
+        .or(v.get("interval"))
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| EsError::illegal("Invalid interval specified, must be non-null and non-empty"))?;
+    Ok((parse_interval(s)?, 0, 0.0))
+}
+
+fn parse_composite(name: &str, v: &J) -> EsResult<Kind> {
+    let list = v
+        .get("sources")
+        .and_then(|s| s.as_array())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| EsError::illegal(format!("Composite [sources] cannot be null or empty in [{name}]")))?;
+    let mut sources: Vec<CompSource> = Vec::with_capacity(list.len());
+    for s in list {
+        let (src_name, def) = s
+            .as_object()
+            .filter(|o| o.len() == 1)
+            .and_then(|o| o.iter().next())
+            .ok_or_else(|| {
+                EsError::parsing(format!(
+                    "[composite] source in [{name}] must be an object with one name"
+                ))
+            })?;
+        let (ty, body) = def
+            .as_object()
+            .filter(|o| o.len() == 1)
+            .and_then(|o| o.iter().next())
+            .ok_or_else(|| EsError::parsing(format!("[composite] source [{src_name}] must have one type")))?;
+        let kind = match ty.as_str() {
+            "terms" => CompKind::Terms,
+            "histogram" => {
+                let interval = body
+                    .get("interval")
+                    .and_then(|x| x.as_f64())
+                    .filter(|i| *i > 0.0)
+                    .ok_or_else(|| EsError::illegal("[interval] must be greater than 0 for [histogram] source"))?;
+                CompKind::Histogram { interval }
+            }
+            "date_histogram" => {
+                let (interval, months, offset) = date_interval(body)?;
+                let zone = match body.get("time_zone").and_then(|x| x.as_str()) {
+                    None => None,
+                    Some(z) => Some(
+                        crate::tz::Zone::parse(z)
+                            .ok_or_else(|| EsError::illegal(format!("unknown time-zone ID: {z}")))?,
+                    )
+                    .filter(|z| !z.is_utc()),
+                };
+                CompKind::Date {
+                    interval,
+                    offset,
+                    months,
+                    zone,
+                    format: body.get("format").and_then(|x| x.as_str()).map(String::from),
+                }
+            }
+            other => return Err(EsError::unsupported(format!("composite source type [{other}]"))),
+        };
+        if sources.iter().any(|x| x.name == *src_name) {
+            return Err(EsError::illegal(format!(
+                "Composite source names must be unique, found duplicates: [{src_name}]"
+            )));
+        }
+        sources.push(CompSource {
+            name: src_name.clone(),
+            field: field_of(body, ty)?,
+            kind,
+            desc: body
+                .get("order")
+                .and_then(|x| x.as_str())
+                .is_some_and(|o| o.eq_ignore_ascii_case("desc")),
+            missing_bucket: body.get("missing_bucket").and_then(|x| x.as_bool()).unwrap_or(false),
+        });
+    }
+    let after = match v.get("after") {
+        None | Some(J::Null) => None,
+        Some(J::Object(a)) => {
+            if a.len() != sources.len() || sources.iter().any(|s| !a.contains_key(&s.name)) {
+                return Err(EsError::illegal(format!(
+                    "[after] has {} value(s) but [sources] has {}",
+                    a.len(),
+                    sources.len()
+                )));
+            }
+            Some(a.clone())
+        }
+        Some(_) => return Err(EsError::parsing("[composite] [after] must be an object")),
+    };
+    let size = v.get("size").and_then(|x| x.as_u64()).unwrap_or(10) as usize;
+    if size == 0 {
+        return Err(EsError::illegal("[size] must be greater than 0 for [composite]"));
+    }
+    Ok(Kind::Composite { sources, size, after })
 }
 
 #[derive(Clone, Debug)]
@@ -215,6 +532,69 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                             .min(40_000),
                     ),
                 },
+                "extended_stats" => {
+                    let sigma = v.get("sigma").and_then(|x| x.as_f64()).unwrap_or(2.0);
+                    if sigma < 0.0 {
+                        return Err(EsError::illegal(format!(
+                            "[sigma] must be greater than or equal to 0. Found [{sigma}] in [{name}]"
+                        )));
+                    }
+                    Kind::ExtStats {
+                        field: field_of(v, k)?,
+                        sigma,
+                        missing: v.get("missing").cloned(),
+                    }
+                }
+                "percentiles" | "percentile_ranks" => {
+                    let ranks = k == "percentile_ranks";
+                    if v.get("hdr").is_some() {
+                        return Err(EsError::unsupported(format!("[{k}] with the hdr method")));
+                    }
+                    let list = |key: &str| -> EsResult<Option<Vec<f64>>> {
+                        match v.get(key) {
+                            None => Ok(None),
+                            Some(J::Array(a)) => a
+                                .iter()
+                                .map(|x| {
+                                    x.as_f64()
+                                        .ok_or_else(|| EsError::parsing(format!("[{key}] must be numbers in [{name}]")))
+                                })
+                                .collect::<EsResult<Vec<f64>>>()
+                                .map(Some),
+                            Some(_) => Err(EsError::parsing(format!("[{key}] must be an array in [{name}]"))),
+                        }
+                    };
+                    let points = if ranks {
+                        list("values")?
+                            .filter(|p| !p.is_empty())
+                            .ok_or_else(|| EsError::illegal(format!("[values] must not be an empty array: [{name}]")))?
+                    } else {
+                        let p = list("percents")?.unwrap_or_else(|| vec![1.0, 5.0, 25.0, 50.0, 75.0, 95.0, 99.0]);
+                        if p.is_empty() {
+                            return Err(EsError::illegal(format!(
+                                "[percents] must not be an empty array: [{name}]"
+                            )));
+                        }
+                        if let Some(bad) = p.iter().find(|x| !(0.0..=100.0).contains(*x)) {
+                            return Err(EsError::illegal(format!(
+                                "percent must be in [0,100], got [{bad}]: [{name}]"
+                            )));
+                        }
+                        p
+                    };
+                    Kind::Percentiles {
+                        field: field_of(v, k)?,
+                        points,
+                        ranks,
+                        keyed: v.get("keyed").and_then(|x| x.as_bool()).unwrap_or(true),
+                        compression: v
+                            .get("tdigest")
+                            .and_then(|t| t.get("compression"))
+                            .and_then(|x| x.as_f64())
+                            .unwrap_or(crate::aggmath::DEFAULT_COMPRESSION),
+                        missing: v.get("missing").cloned(),
+                    }
+                }
                 "missing" => Kind::Missing { field: field_of(v, k)? },
                 "filter" => Kind::Filter(query::parse(v)?),
                 "filters" => {
@@ -245,13 +625,6 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                     let mut months = 0u32;
                     let mut cal_offset = 0.0;
                     let interval = if date {
-                        if let Some(tz) = v.get("time_zone").and_then(|x| x.as_str()) {
-                            if !matches!(tz, "UTC" | "Z" | "+00:00" | "Etc/UTC" | "GMT") {
-                                return Err(EsError::unsupported(format!(
-                                    "date_histogram time_zone [{tz}] (only UTC)"
-                                )));
-                            }
-                        }
                         if let Some(c) = v.get("calendar_interval").and_then(|x| x.as_str()) {
                             match c {
                                 "1m" | "minute" => 60_000.0,
@@ -296,6 +669,48 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                     if interval <= 0.0 {
                         return Err(EsError::illegal("[interval] must be >0 for histogram aggregation"));
                     }
+                    let zone = match v.get("time_zone").and_then(|x| x.as_str()).filter(|_| date) {
+                        None => None,
+                        Some(z) => Some(
+                            crate::tz::Zone::parse(z)
+                                .ok_or_else(|| EsError::illegal(format!("unknown time-zone ID: {z}")))?,
+                        )
+                        .filter(|z| !z.is_utc()),
+                    };
+                    let format = v.get("format").and_then(|x| x.as_str()).map(String::from);
+                    // extended_bounds: numbers, or for dates anything a date range accepts
+                    let bounds = match v.get("extended_bounds") {
+                        None => None,
+                        Some(b) => {
+                            let opts =
+                                crate::datemath::DateOpts::new(format.as_deref(), None).map_err(EsError::illegal)?;
+                            let side = |key: &str, up: bool| -> EsResult<Option<f64>> {
+                                match b.get(key) {
+                                    None | Some(J::Null) => Ok(None),
+                                    Some(x) if !date => x
+                                        .as_f64()
+                                        .map(Some)
+                                        .ok_or_else(|| EsError::parsing("[extended_bounds] must be numbers")),
+                                    Some(x) => {
+                                        let instant = crate::datemath::resolve(x, up, &opts)
+                                            .map_err(|e| EsError::new(400, "parse_exception", e))?;
+                                        Ok(Some(instant as f64))
+                                    }
+                                }
+                            };
+                            match (side("min", false)?, side("max", false)?) {
+                                (Some(a), Some(z)) if a > z => {
+                                    return Err(EsError::illegal(format!(
+                                        "[extended_bounds.min][{a}] cannot be greater than [extended_bounds.max][{z}] for histogram aggregation [{name}]"
+                                    )))
+                                }
+                                (Some(a), Some(z)) => Some((a, z)),
+                                (Some(a), None) => Some((a, a)),
+                                (None, Some(z)) => Some((z, z)),
+                                (None, None) => None,
+                            }
+                        }
+                    };
                     Kind::Histogram {
                         field: field_of(v, k)?,
                         interval,
@@ -303,6 +718,10 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                         min_doc_count: num("min_doc_count").unwrap_or(0),
                         date,
                         months,
+                        zone,
+                        format,
+                        bounds,
+                        keyed: v.get("keyed").and_then(|x| x.as_bool()).unwrap_or(false),
                     }
                 }
                 "range" => Kind::Range {
@@ -323,7 +742,42 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                         })
                         .unwrap_or_default(),
                     keyed: v.get("keyed").and_then(|x| x.as_bool()).unwrap_or(false),
+                    date: None,
                 },
+                "date_range" => {
+                    let format = v.get("format").and_then(|x| x.as_str());
+                    let opts = crate::datemath::DateOpts::new(format, v.get("time_zone").and_then(|x| x.as_str()))
+                        .map_err(EsError::illegal)?;
+                    // both ends of a date range round down (`now-1M/M` is the start of that month)
+                    let bound = |r: &J, key: &str| -> EsResult<Option<f64>> {
+                        match r.get(key) {
+                            None | Some(J::Null) => Ok(None),
+                            Some(x) => crate::datemath::resolve(x, false, &opts)
+                                .map(|ms| Some(ms as f64))
+                                .map_err(|e| EsError::new(400, "parse_exception", e)),
+                        }
+                    };
+                    let mut ranges = Vec::new();
+                    for r in v.get("ranges").and_then(|r| r.as_array()).into_iter().flatten() {
+                        ranges.push((
+                            r.get("key").and_then(|x| x.as_str()).map(String::from),
+                            bound(r, "from")?,
+                            bound(r, "to")?,
+                        ));
+                    }
+                    if ranges.is_empty() {
+                        return Err(EsError::illegal(format!(
+                            "No [ranges] specified for the [{name}] aggregation"
+                        )));
+                    }
+                    Kind::Range {
+                        field: field_of(v, k)?,
+                        ranges,
+                        keyed: v.get("keyed").and_then(|x| x.as_bool()).unwrap_or(false),
+                        date: Some((format.map(String::from), opts.zone.clone())),
+                    }
+                }
+                "composite" => parse_composite(name, v)?,
                 "top_hits" => {
                     let body = json!({"sort": v.get("sort").cloned().unwrap_or(J::Array(vec![])), "_source": v.get("_source").cloned().unwrap_or(J::Bool(true))});
                     let req = crate::search::SearchReq::parse(&body, &[])?;
@@ -501,10 +955,15 @@ pub struct Bucket {
 
 /// Terms buckets: insertion order is stable (bucket indices can be cached by ordinals).
 pub type BMap = indexmap::IndexMap<TKey, Bucket, rustc_hash::FxBuildHasher>;
+/// Composite buckets by key (one optional value per source).
+pub type CompMap = HashMap<Vec<Option<TKey>>, Bucket, rustc_hash::FxBuildHasher>;
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub enum St {
     Met(Met),
+    Ext(crate::aggmath::ExtMet),
+    Pct(crate::aggmath::Digest),
+    Comp(CompMap),
     Card(rustc_hash::FxHashSet<TKey>),
     Terms {
         buckets: BMap,
@@ -525,6 +984,8 @@ fn new_state(d: &AggDef) -> St {
     match &d.kind {
         Kind::Metric { .. } => St::Met(Met::default()),
         Kind::Cardinality { .. } => St::Card(rustc_hash::FxHashSet::default()),
+        Kind::ExtStats { .. } => St::Ext(crate::aggmath::ExtMet::default()),
+        Kind::Percentiles { compression, .. } => St::Pct(crate::aggmath::Digest::new(*compression)),
         Kind::Terms { .. } => St::Terms {
             buckets: BMap::default(),
             other: 0,
@@ -557,6 +1018,7 @@ fn new_state(d: &AggDef) -> St {
         ),
         Kind::Histogram { .. } => St::Hist(BTreeMap::new(), Vec::new()),
         Kind::TopHits { .. } => St::Top(Vec::new()),
+        Kind::Composite { .. } => St::Comp(CompMap::default()),
         Kind::BucketScript { .. } | Kind::BucketSort { .. } => St::None,
     }
 }
@@ -576,6 +1038,8 @@ struct Prep {
     const_key: Option<TKey>,
     /// further values of the field in this segment, if it is multi-valued there
     multi: Option<Arc<crate::index::MultiCol>>,
+    /// columns of the sources of a composite aggregation
+    comp: Vec<Arc<Dv>>,
     subs: Vec<Prep>,
 }
 
@@ -593,6 +1057,8 @@ fn prep(d: &AggDef, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Prep> {
         Kind::Terms { field, .. }
         | Kind::Metric { field, .. }
         | Kind::Cardinality { field, .. }
+        | Kind::ExtStats { field, .. }
+        | Kind::Percentiles { field, .. }
         | Kind::Missing { field }
         | Kind::Histogram { field, .. }
         | Kind::Range { field, .. } => Some(field.as_str()),
@@ -620,7 +1086,23 @@ fn prep(d: &AggDef, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Prep> {
         _ => vec![],
     };
     let const_key = (field_name == Some("_index")).then(|| TKey::S(Arc::from(ctx.index.name.as_str())));
+    let mut comp = Vec::new();
+    if let Kind::Composite { sources, .. } = &d.kind {
+        for s in sources {
+            comp.push(match ctx.mapping.get(&s.field) {
+                Some(f) if f.ty.is_text() => {
+                    return Err(EsError::illegal(format!(
+                        "Fielddata is disabled on [{}] in [{}]. Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead.",
+                        f.path, ctx.index.name
+                    )))
+                }
+                Some(f) => st.seg.dv(f.col)?,
+                None => Arc::new(Dv::Missing),
+            });
+        }
+    }
     Ok(Prep {
+        comp,
         multi: field.as_ref().and_then(|f| st.seg.multi.get(&f.col).cloned()),
         dv,
         field,
@@ -867,6 +1349,8 @@ fn collect_extra(
                 }
             }
         }
+        (Kind::ExtStats { .. }, St::Ext(m)) => range.filter_map(num).for_each(|v| m.add(v)),
+        (Kind::Percentiles { .. }, St::Pct(dg)) => range.filter_map(num).for_each(|v| dg.add(v)),
         (Kind::Cardinality { .. }, St::Card(set)) => {
             if let (true, MvVals::K(codes), Some(Dv::K { dict, .. })) = (p.root, &m.vals, p.dv.as_deref()) {
                 if p.seen.is_empty() {
@@ -925,11 +1409,17 @@ fn collect_extra(
                 interval,
                 offset,
                 months,
+                zone,
                 ..
             },
             St::Hist(h, _),
         ) => {
             let bucket_of = |v: f64| {
+                // a zone cuts buckets on its wall clock
+                let v = match zone {
+                    Some(z) => z.to_local(v as i64) as f64,
+                    None => v,
+                };
                 f2key(if *months > 0 {
                     crate::util_fmt::month_floor(v as i64, *months) as f64
                 } else {
@@ -987,6 +1477,46 @@ fn collect_primary(
                 }
             } else if *kind == MetricKind::ValueCount && p.dv.as_ref().is_some_and(|dv| dv.has(r)) {
                 m.count += 1;
+            }
+        }
+        (Kind::Composite { sources, .. }, St::Comp(map)) => {
+            let mut key: Vec<Option<TKey>> = Vec::with_capacity(sources.len());
+            for (s, dv) in sources.iter().zip(&p.comp) {
+                match s.key(dv, r) {
+                    Some(k) => key.push(Some(k)),
+                    None if s.missing_bucket => key.push(None),
+                    // a document without one of the values is in no bucket
+                    None => return Ok(()),
+                }
+            }
+            if map.len() >= limits::MAX_SHARD_HISTOGRAM_BUCKETS && !map.contains_key(&key) {
+                return Err(limits::too_many_buckets(limits::MAX_SHARD_HISTOGRAM_BUCKETS));
+            }
+            let b = map.entry(key).or_insert_with(|| Bucket {
+                count: 0,
+                subs: d.subs.iter().map(new_state).collect(),
+            });
+            b.count += 1;
+            for (i, sd) in d.subs.iter().enumerate() {
+                collect_one(sd, &mut p.subs[i], &mut b.subs[i], row, score, ctx, st)?;
+            }
+        }
+        (Kind::ExtStats { missing, .. }, St::Ext(m)) => {
+            let v =
+                p.dv.as_ref()
+                    .and_then(|dv| dv.f64(r))
+                    .or_else(|| missing.as_ref().and_then(|x| x.as_f64()));
+            if let Some(v) = v {
+                m.add(v);
+            }
+        }
+        (Kind::Percentiles { missing, .. }, St::Pct(dg)) => {
+            let v =
+                p.dv.as_ref()
+                    .and_then(|dv| dv.f64(r))
+                    .or_else(|| missing.as_ref().and_then(|x| x.as_f64()));
+            if let Some(v) = v {
+                dg.add(v);
             }
         }
         (Kind::Cardinality { .. }, St::Card(set)) => {
@@ -1125,11 +1655,17 @@ fn collect_primary(
                 interval,
                 offset,
                 months,
+                zone,
                 ..
             },
             St::Hist(h, _),
         ) => {
             if let Some(v) = p.dv.as_ref().and_then(|dv| dv.f64(r)) {
+                // a zone cuts buckets on its wall clock
+                let v = match zone {
+                    Some(z) => z.to_local(v as i64) as f64,
+                    None => v,
+                };
                 let key = if *months > 0 {
                     crate::util_fmt::month_floor(v as i64, *months) as f64
                 } else {
@@ -1313,6 +1849,14 @@ impl ShardAggs {
                         };
                         *buckets = list.into_iter().collect();
                     }
+                    (Kind::Composite { sources, size, after }, St::Comp(map)) => {
+                        // a shard sends only what can be on the page: its first `size` buckets after `after`
+                        let mut page = comp_page(sources, std::mem::take(map), after.as_ref(), *size);
+                        for (_, b) in page.iter_mut() {
+                            walk(&d.subs, &mut b.subs, single);
+                        }
+                        *map = page.into_iter().collect();
+                    }
                     (_, St::One(b)) => walk(&d.subs, &mut b.subs, single),
                     (_, St::Many(bs)) => {
                         for b in bs {
@@ -1356,6 +1900,37 @@ fn metric_value(d: &AggDef, s: &St, sub: Option<&str>) -> Option<f64> {
             }
         }
         (Kind::Cardinality { precision, .. }, St::Card(c)) => Some(card_estimate(c, *precision) as f64),
+        (Kind::ExtStats { sigma, .. }, St::Ext(m)) => {
+            let std = m.variance().map(f64::sqrt);
+            match sub.unwrap_or("avg") {
+                "count" => Some(m.count as f64),
+                "sum" => Some(m.sum.value),
+                "min" => (m.count > 0).then_some(m.min),
+                "max" => (m.count > 0).then_some(m.max),
+                "avg" => m.avg(),
+                "sum_of_squares" => (m.count > 0).then_some(m.sum_sq.value),
+                "variance" | "variance_population" => m.variance(),
+                "variance_sampling" => m.variance_sampling(),
+                "std_deviation" | "std_deviation_population" => std,
+                "std_deviation_sampling" => m.variance_sampling().map(f64::sqrt),
+                "std_upper" => Some(m.avg()? + sigma * std?),
+                "std_lower" => Some(m.avg()? - sigma * std?),
+                _ => None,
+            }
+        }
+        (Kind::Percentiles { points, ranks, .. }, St::Pct(dg)) => {
+            // `agg.50`, `agg[50]`; without a point — the first one requested
+            let point = match sub {
+                Some(s) => s.trim_matches(['[', ']']).parse::<f64>().ok()?,
+                None => *points.first()?,
+            };
+            let mut dg = dg.clone();
+            if *ranks {
+                dg.cdf(point).map(|c| c * 100.0)
+            } else {
+                dg.quantile(point / 100.0)
+            }
+        }
         _ => None,
     }
 }
@@ -1364,9 +1939,11 @@ fn bucket_path_value(subs: &[AggDef], b: &Bucket, path: &str) -> Option<f64> {
     if path == "_count" {
         return Some(b.count as f64);
     }
-    let (name, sub) = match path.split_once('.') {
-        Some((n, s)) => (n, Some(s)),
-        None => match path.split_once('>') {
+    // `metric.property`, `percentiles[99.9]`
+    let (name, sub) = match (path.split_once('['), path.split_once('.')) {
+        (Some((n, s)), _) => (n, Some(s)),
+        (None, Some((n, s))) => (n, Some(s)),
+        (None, None) => match path.split_once('>') {
             Some(_) => return None,
             None => (path, None),
         },
@@ -1442,6 +2019,18 @@ fn merge_state(d: &AggDef, into: &mut St, from: St, plain: bool) {
             a.max = a.max.max(b.max);
         }
         (St::Card(a), St::Card(b)) => a.extend(b),
+        (St::Comp(a), St::Comp(b)) => {
+            for (k, bucket) in b {
+                match a.get_mut(&k) {
+                    Some(mine) => merge_bucket(&d.subs, mine, bucket, true),
+                    None => {
+                        a.insert(k, bucket);
+                    }
+                }
+            }
+        }
+        (St::Ext(a), St::Ext(b)) => a.merge(&b),
+        (St::Pct(a), St::Pct(b)) => a.merge(b),
         (
             St::Terms {
                 other, error, pending, ..
@@ -1607,6 +2196,7 @@ fn finalize(d: &AggDef, s: &mut St) {
         St::Hist(h, _) => h.values_mut().for_each(|b| finalize_subs(&d.subs, &mut b.subs)),
         St::One(b) => finalize_subs(&d.subs, &mut b.subs),
         St::Many(bs) => bs.iter_mut().for_each(|b| finalize_subs(&d.subs, &mut b.subs)),
+        St::Comp(map) => map.values_mut().for_each(|b| finalize_subs(&d.subs, &mut b.subs)),
         _ => {}
     }
 }
@@ -1749,6 +2339,105 @@ fn render(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
             }
         }
         (Kind::Cardinality { precision, .. }, St::Card(c)) => json!({"value": card_estimate(&c, *precision)}),
+        (Kind::Composite { sources, size, after }, St::Comp(map)) => {
+            let page = comp_page(sources, map, after.as_ref(), *size);
+            cx.budget.add(page.len())?;
+            let key_json = |k: &[Option<TKey>]| -> J {
+                J::Object(
+                    sources
+                        .iter()
+                        .zip(k)
+                        .map(|(s, v)| (s.name.clone(), s.render(v)))
+                        .collect(),
+                )
+            };
+            let after_key = page.last().map(|(k, _)| key_json(k));
+            let mut out = Vec::with_capacity(page.len());
+            for (k, b) in page {
+                let mut o = Map::new();
+                o.insert("key".into(), key_json(&k));
+                o.insert("doc_count".into(), json!(b.count));
+                render_subs(&d.subs, b.subs, cx, &mut o)?;
+                out.push(o);
+            }
+            apply_pipelines(&d.subs, &mut out)?;
+            let mut res = Map::new();
+            // the cursor for the next page; absent when there is nothing more
+            if let Some(a) = after_key {
+                res.insert("after_key".into(), a);
+            }
+            res.insert("buckets".into(), json!(out));
+            J::Object(res)
+        }
+        (Kind::ExtStats { sigma, .. }, St::Ext(m)) => {
+            let opt = |v: Option<f64>| v.filter(|x| x.is_finite()).map_or(J::Null, num_json);
+            let (avg, var, var_s) = (m.avg(), m.variance(), m.variance_sampling());
+            let (std, std_s) = (var.map(f64::sqrt), var_s.map(f64::sqrt));
+            let bound = |std: Option<f64>, sign: f64| opt(avg.zip(std).map(|(a, s)| a + sign * sigma * s));
+            json!({
+                "count": m.count,
+                "min": opt((m.count > 0).then_some(m.min)),
+                "max": opt((m.count > 0).then_some(m.max)),
+                "avg": opt(avg),
+                "sum": num_json(m.sum.value),
+                "sum_of_squares": opt((m.count > 0).then_some(m.sum_sq.value)),
+                "variance": opt(var),
+                "variance_population": opt(var),
+                "variance_sampling": opt(var_s),
+                "std_deviation": opt(std),
+                "std_deviation_population": opt(std),
+                "std_deviation_sampling": opt(std_s),
+                "std_deviation_bounds": {
+                    "upper": bound(std, 1.0),
+                    "lower": bound(std, -1.0),
+                    "upper_population": bound(std, 1.0),
+                    "lower_population": bound(std, -1.0),
+                    "upper_sampling": bound(std_s, 1.0),
+                    "lower_sampling": bound(std_s, -1.0),
+                },
+            })
+        }
+        (
+            Kind::Percentiles {
+                field,
+                points,
+                ranks,
+                keyed,
+                ..
+            },
+            St::Pct(mut dg),
+        ) => {
+            // percentiles of a date field are dates; ranks are always percents
+            let date = !*ranks && matches!(ty(field), Some(FType::Date { .. }));
+            let mut map = Map::new();
+            let mut list = Vec::new();
+            for p in points {
+                let v = if *ranks {
+                    dg.cdf(*p).map(|c| c * 100.0)
+                } else {
+                    dg.quantile(*p / 100.0)
+                };
+                let value = v.filter(|x| x.is_finite()).map_or(J::Null, num_json);
+                let text = v.filter(|_| date).map(|x| crate::util_fmt::date_string(x as i64));
+                if *keyed {
+                    // keys are printed the way Java prints a double: 50.0, 99.9
+                    let key = format!("{p:?}");
+                    if let Some(t) = text {
+                        map.insert(format!("{key}_as_string"), J::String(t));
+                    }
+                    map.insert(key, value);
+                } else {
+                    let mut o = Map::new();
+                    o.insert("key".into(), num_json(*p));
+                    o.insert("value".into(), value);
+                    if let Some(t) = text {
+                        o.insert("value_as_string".into(), J::String(t));
+                    }
+                    list.push(J::Object(o));
+                }
+            }
+            json!({"values": if *keyed { J::Object(map) } else { J::Array(list) }})
+        }
         (
             Kind::Terms {
                 field,
@@ -1825,25 +2514,44 @@ fn render(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
             }
             json!({"buckets": if *keyed { J::Object(keyed_out) } else { J::Array(arr) }})
         }
-        (Kind::Range { ranges, keyed, .. }, St::Many(bs)) => {
+        (
+            Kind::Range {
+                ranges,
+                keyed,
+                date,
+                field,
+            },
+            St::Many(bs),
+        ) => {
             cx.budget.add(bs.len())?;
             let mut arr = Vec::new();
             let mut km = Map::new();
+            // a range over a date field prints its bounds as dates, in the zone and format of a date_range
+            let utc = (None, crate::tz::Zone::UTC);
+            let as_date = date
+                .as_ref()
+                .or_else(|| matches!(ty(field), Some(FType::Date { .. })).then_some(&utc));
+            let text = |v: f64| match as_date {
+                Some((format, zone)) => crate::datemath::format_date(format.as_deref(), v as i64, zone),
+                None => fmt_num(v),
+            };
             for ((key, from, to), b) in ranges.iter().zip(bs) {
-                let k = key.clone().unwrap_or_else(|| {
-                    format!(
-                        "{}-{}",
-                        from.map_or("*".into(), fmt_num),
-                        to.map_or("*".into(), fmt_num)
-                    )
-                });
+                let k = key
+                    .clone()
+                    .unwrap_or_else(|| format!("{}-{}", from.map_or("*".into(), text), to.map_or("*".into(), text)));
                 let mut o = Map::new();
                 o.insert("key".into(), J::String(k.clone()));
                 if let Some(f) = from {
                     o.insert("from".into(), json!(f));
+                    if as_date.is_some() {
+                        o.insert("from_as_string".into(), J::String(text(*f)));
+                    }
                 }
                 if let Some(t) = to {
                     o.insert("to".into(), json!(t));
+                    if as_date.is_some() {
+                        o.insert("to_as_string".into(), J::String(text(*t)));
+                    }
                 }
                 o.insert("doc_count".into(), json!(b.count));
                 render_subs(&d.subs, b.subs, cx, &mut o)?;
@@ -1859,11 +2567,15 @@ fn render(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
         (
             Kind::Histogram {
                 interval,
+                offset,
                 min_doc_count,
                 date,
                 field,
                 months,
-                ..
+                zone,
+                format,
+                bounds,
+                keyed,
             },
             St::Hist(h, _),
         ) => {
@@ -1871,9 +2583,25 @@ fn render(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
             let keys: Vec<f64> = h.keys().map(|k| key2f(*k)).collect();
             let mut entries: Vec<(f64, Bucket)> = keys.into_iter().zip(h.into_values()).collect();
             entries.sort_by(|a, b| a.0.total_cmp(&b.0));
-            // empty buckets between the first and last when min_doc_count = 0
-            if *min_doc_count == 0 && entries.len() > 1 {
-                let (first, last) = (entries[0].0, entries[entries.len() - 1].0);
+            let utc_zone = crate::tz::Zone::UTC;
+            let zone = zone.as_ref().unwrap_or(&utc_zone);
+            // the bucket a value falls into (as in collection: on the wall clock of the zone)
+            let floor = |v: f64| {
+                let v = if *date { zone.to_local(v as i64) as f64 } else { v };
+                if *months > 0 {
+                    crate::util_fmt::month_floor(v as i64, *months) as f64
+                } else {
+                    ((v - offset) / interval).floor() * interval + offset
+                }
+            };
+            // empty buckets between the first and last when min_doc_count = 0; extended_bounds widen the range
+            let range = match (entries.first().map(|e| e.0), entries.last().map(|e| e.0), bounds) {
+                (Some(a), Some(z), Some((lo, hi))) => Some((a.min(floor(*lo)), z.max(floor(*hi)))),
+                (Some(a), Some(z), None) => Some((a, z)),
+                (None, _, Some((lo, hi))) | (_, None, Some((lo, hi))) => Some((floor(*lo), floor(*hi))),
+                _ => None,
+            };
+            if let Some((first, last)) = range.filter(|(a, z)| *min_doc_count == 0 && (a < z || entries.is_empty())) {
                 let half = if *months > 0 { 0.5 } else { interval / 2.0 };
                 let keys = gap_keys(first, last, *interval, *months, &cx.budget)?;
                 let mut filled = Vec::with_capacity(keys.len().max(entries.len()));
@@ -1906,11 +2634,15 @@ fn render(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                 cx.budget.add(1)?;
                 let mut o = Map::new();
                 if as_date {
-                    o.insert(
-                        "key_as_string".into(),
-                        J::String(crate::util_fmt::date_string(k as i64)),
-                    );
-                    o.insert("key".into(), json!(k as i64));
+                    // the key was collected as wall-clock time: the instant it stands for is the response key
+                    let instant = zone.to_utc(k as i64);
+                    let text = if format.is_none() && zone.is_utc() {
+                        crate::util_fmt::date_string(instant)
+                    } else {
+                        crate::datemath::format_date(format.as_deref(), instant, zone)
+                    };
+                    o.insert("key_as_string".into(), J::String(text));
+                    o.insert("key".into(), json!(instant));
                 } else {
                     o.insert("key".into(), json!(k));
                 }
@@ -1919,7 +2651,23 @@ fn render(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                 out.push(o);
             }
             apply_pipelines(&d.subs, &mut out)?;
-            json!({"buckets": out})
+            if *keyed {
+                // an object keyed by the bucket key (its string form for dates)
+                let mut map = Map::new();
+                for o in out {
+                    let key = match o.get("key_as_string").and_then(|x| x.as_str()) {
+                        Some(s) => s.to_string(),
+                        None => o
+                            .get("key")
+                            .map(|k| format!("{:?}", k.as_f64().unwrap_or(0.0)))
+                            .unwrap_or_default(),
+                    };
+                    map.insert(key, J::Object(o));
+                }
+                json!({ "buckets": map })
+            } else {
+                json!({"buckets": out})
+            }
         }
         (Kind::TopHits { size, from, sort, .. }, St::Top(mut list)) => {
             let total = list.len();
@@ -2087,9 +2835,11 @@ impl ShardAggs {
         fn walk(defs: &[AggDef], ctx: &ShardCtx<'_>, out: &mut HashMap<String, FType>) {
             for d in defs {
                 let f = match &d.kind {
-                    Kind::Terms { field, .. } | Kind::Metric { field, .. } | Kind::Histogram { field, .. } => {
-                        Some(field)
-                    }
+                    Kind::Terms { field, .. }
+                    | Kind::Metric { field, .. }
+                    | Kind::Histogram { field, .. }
+                    | Kind::Range { field, .. }
+                    | Kind::Percentiles { field, .. } => Some(field),
                     _ => None,
                 };
                 if let Some(f) = f {

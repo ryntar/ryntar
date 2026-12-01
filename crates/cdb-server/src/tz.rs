@@ -1,0 +1,163 @@
+//! Time zones of queries and aggregations: UTC offsets (`+03:00`, `-0530`, `Z`) and IANA names
+//! (`Europe/Berlin`). The IANA database is compiled into the binary.
+//!
+//! Local time is represented as "milliseconds since the epoch of the wall clock": the instant that would
+//! show the same date and time in UTC. Rounding to days, months and so on happens on that number.
+use std::sync::Arc;
+
+const HOUR: i64 = 3_600_000;
+const MINUTE: i64 = 60_000;
+
+#[derive(Clone, Debug)]
+pub enum Zone {
+    /// a constant offset from UTC, milliseconds east
+    Fixed(i64),
+    Named(Arc<str>, jiff::tz::TimeZone),
+}
+
+impl PartialEq for Zone {
+    fn eq(&self, other: &Zone) -> bool {
+        match (self, other) {
+            (Zone::Fixed(a), Zone::Fixed(b)) => a == b,
+            (Zone::Named(a, _), Zone::Named(b, _)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+/// `+03`, `+03:00`, `-0530` → milliseconds east of UTC.
+fn parse_offset(z: &str) -> Option<i64> {
+    let sign = match z.as_bytes().first()? {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    let digits: String = z[1..].chars().filter(|c| *c != ':').collect();
+    if !digits.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let (h, m): (i64, i64) = match digits.len() {
+        2 => (digits.parse().ok()?, 0),
+        4 => (digits[..2].parse().ok()?, digits[2..].parse().ok()?),
+        _ => return None,
+    };
+    (h <= 18 && m < 60).then_some(sign * (h * HOUR + m * MINUTE))
+}
+
+impl Zone {
+    pub const UTC: Zone = Zone::Fixed(0);
+
+    pub fn parse(z: &str) -> Option<Zone> {
+        if matches!(z, "Z" | "z" | "UTC" | "utc" | "GMT" | "Etc/UTC") {
+            return Some(Zone::UTC);
+        }
+        if let Some(ms) = parse_offset(z) {
+            return Some(Zone::Fixed(ms));
+        }
+        jiff::tz::TimeZone::get(z).ok().map(|tz| Zone::Named(Arc::from(z), tz))
+    }
+
+    /// A zone written inside a date (`Z`, `+03:00`): never a name.
+    pub fn parse_fixed(z: &str) -> Option<i64> {
+        if matches!(z, "Z" | "z") {
+            return Some(0);
+        }
+        parse_offset(z)
+    }
+
+    pub fn is_utc(&self) -> bool {
+        matches!(self, Zone::Fixed(0))
+    }
+
+    /// Offset from UTC in effect at an instant, milliseconds east.
+    #[inline]
+    pub fn offset_at(&self, utc: i64) -> i64 {
+        match self {
+            Zone::Fixed(ms) => *ms,
+            Zone::Named(_, tz) => match jiff::Timestamp::from_millisecond(utc) {
+                Ok(ts) => tz.to_offset(ts).seconds() as i64 * 1000,
+                Err(_) => 0,
+            },
+        }
+    }
+
+    /// The wall-clock time of an instant.
+    #[inline]
+    pub fn to_local(&self, utc: i64) -> i64 {
+        utc + self.offset_at(utc)
+    }
+
+    /// The instant of a wall-clock time. A time skipped by a transition (spring forward) maps to the instant
+    /// of the transition's end; a repeated one (fall back) to its first occurrence — the rule Elasticsearch
+    /// and java.time use.
+    pub fn to_utc(&self, local: i64) -> i64 {
+        match self {
+            Zone::Fixed(ms) => local - ms,
+            Zone::Named(_, tz) => {
+                let dt = match jiff::Timestamp::from_millisecond(local) {
+                    Ok(ts) => ts.to_zoned(jiff::tz::TimeZone::UTC).datetime(),
+                    Err(_) => return local,
+                };
+                match tz.to_ambiguous_timestamp(dt).compatible() {
+                    Ok(ts) => ts.as_millisecond(),
+                    Err(_) => local,
+                }
+            }
+        }
+    }
+
+    /// `Z` or `+03:00` for the offset in effect at an instant (ISO 8601).
+    pub fn offset_text(&self, utc: i64) -> String {
+        let ms = self.offset_at(utc);
+        if ms == 0 {
+            return "Z".into();
+        }
+        let (sign, abs) = if ms < 0 { ('-', -ms) } else { ('+', ms) };
+        format!("{sign}{:02}:{:02}", abs / HOUR, abs % HOUR / MINUTE)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Milliseconds of a UTC date-time.
+    fn ms(y: i64, mo: i64, d: i64, h: i64, mi: i64) -> i64 {
+        crate::datemath::civil_ms(y, mo, d) + h * HOUR + mi * MINUTE
+    }
+
+    #[test]
+    fn fixed_offsets() {
+        assert!(Zone::parse("UTC").unwrap().is_utc());
+        assert_eq!(Zone::parse("+03:00"), Some(Zone::Fixed(3 * HOUR)));
+        assert_eq!(Zone::parse("-0530"), Some(Zone::Fixed(-(5 * HOUR + 30 * MINUTE))));
+        assert_eq!(Zone::parse("+25:00"), None);
+        assert_eq!(Zone::parse("Mars/Olympus"), None);
+        let z = Zone::Fixed(3 * HOUR);
+        assert_eq!(z.to_local(0), 3 * HOUR);
+        assert_eq!(z.to_utc(3 * HOUR), 0);
+        assert_eq!(z.offset_text(0), "+03:00");
+        assert_eq!(Zone::UTC.offset_text(0), "Z");
+        assert_eq!(Zone::Fixed(-(5 * HOUR + 30 * MINUTE)).offset_text(0), "-05:30");
+    }
+
+    #[test]
+    fn named_zones_follow_daylight_saving() {
+        let berlin = Zone::parse("Europe/Berlin").unwrap();
+        // winter +01:00, summer +02:00
+        assert_eq!(berlin.offset_at(ms(2026, 1, 15, 12, 0)), HOUR);
+        assert_eq!(berlin.offset_at(ms(2026, 7, 15, 12, 0)), 2 * HOUR);
+        assert_eq!(berlin.offset_text(ms(2026, 7, 15, 12, 0)), "+02:00");
+        // local midnight of a summer day is 22:00 UTC of the day before
+        assert_eq!(berlin.to_utc(ms(2026, 7, 15, 0, 0)), ms(2026, 7, 14, 22, 0));
+        assert_eq!(berlin.to_local(ms(2026, 7, 14, 22, 0)), ms(2026, 7, 15, 0, 0));
+        // 2026-03-29 02:30 does not exist in Berlin (clocks jump 02:00 → 03:00): it maps past the gap
+        assert_eq!(berlin.to_utc(ms(2026, 3, 29, 2, 30)), ms(2026, 3, 29, 1, 30));
+        // 2026-10-25 02:30 happens twice: the first occurrence (still summer time)
+        assert_eq!(berlin.to_utc(ms(2026, 10, 25, 2, 30)), ms(2026, 10, 25, 0, 30));
+        // a zone without daylight saving
+        let tokyo = Zone::parse("Asia/Tokyo").unwrap();
+        assert_eq!(tokyo.offset_at(ms(2026, 7, 1, 0, 0)), 9 * HOUR);
+        assert_eq!(Zone::parse("Europe/Berlin"), Some(berlin));
+    }
+}

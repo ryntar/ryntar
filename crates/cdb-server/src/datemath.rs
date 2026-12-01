@@ -9,8 +9,7 @@
 //!   **up** — to the last millisecond of the unit — for `gt` / `lte`;
 //! * `time_zone` applies to dates written without an offset and to rounding; it does not move `now`.
 //!
-//! Zones are UTC offsets (`+03:00`, `-0530`, `Z`, `UTC`). Named zones need the time-zone database and are
-//! rejected with a clear error.
+//! Zones are UTC offsets (`+03:00`, `-0530`, `Z`, `UTC`) and IANA names (`Europe/Berlin`), see [`crate::tz`].
 use serde_json::Value as J;
 
 const SECOND: i64 = 1000;
@@ -23,51 +22,44 @@ const DAY: i64 = 24 * HOUR;
 pub struct DateOpts {
     /// `format` of the query: one or more patterns separated by `||`
     pub format: Option<String>,
-    /// `time_zone` as an offset from UTC, milliseconds
-    pub offset: i64,
+    /// `time_zone` of the query
+    pub zone: crate::tz::Zone,
     /// the instant `now` stands for — taken once per request, so every shard sees the same value
     pub now: i64,
 }
 
 impl DateOpts {
     pub fn new(format: Option<&str>, time_zone: Option<&str>) -> Result<DateOpts, String> {
-        let offset = match time_zone {
-            None => 0,
-            Some(z) => parse_zone(z).ok_or_else(|| {
-                format!("time_zone [{z}]: only UTC offsets (for example +03:00) are supported by this server")
-            })?,
+        let zone = match time_zone {
+            None => crate::tz::Zone::UTC,
+            Some(z) => crate::tz::Zone::parse(z).ok_or_else(|| format!("unknown time-zone ID: {z}"))?,
         };
         Ok(DateOpts {
             format: format.map(String::from),
-            offset,
+            zone,
             now: crate::util::now_ms() as i64,
         })
     }
 }
 
-/// `Z`, `UTC`, `+03`, `+03:00`, `-0530` → milliseconds east of UTC.
+/// An offset written inside a date (`Z`, `+03:00`, `-0530`) → milliseconds east of UTC.
 pub fn parse_zone(z: &str) -> Option<i64> {
-    if matches!(z, "Z" | "z" | "UTC" | "utc" | "GMT" | "Etc/UTC") {
-        return Some(0);
-    }
-    let sign = match z.as_bytes().first()? {
-        b'+' => 1,
-        b'-' => -1,
-        _ => return None,
-    };
-    let digits: String = z[1..].chars().filter(|c| *c != ':').collect();
-    if !digits.bytes().all(|c| c.is_ascii_digit()) {
-        return None;
-    }
-    let (h, m): (i64, i64) = match digits.len() {
-        2 => (digits.parse().ok()?, 0),
-        4 => (digits[..2].parse().ok()?, digits[2..].parse().ok()?),
-        _ => return None,
-    };
-    (h <= 18 && m < 60).then_some(sign * (h * HOUR + m * MINUTE))
+    crate::tz::Zone::parse_fixed(z)
 }
 
 // ------------------------------------------------------------------ calendar
+
+/// Milliseconds since the epoch of midnight of a civil date.
+#[cfg(test)]
+pub fn civil_ms(y: i64, m: i64, d: i64) -> i64 {
+    days_from_civil(y, m, d) * DAY
+}
+
+/// (year, month, day, milliseconds into the day) of a timestamp.
+pub fn civil_of(ms: i64) -> (i64, i64, i64, i64) {
+    let (y, m, d) = civil_from_days(ms.div_euclid(DAY));
+    (y, m, d, ms.rem_euclid(DAY))
+}
 
 /// Days since 1970-01-01 of a civil date (proleptic Gregorian; H. Hinnant's algorithm).
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
@@ -383,6 +375,14 @@ fn parse_absolute(s: &str, o: &DateOpts) -> Result<Parsed, String> {
     Err(format!("failed to parse date field [{s}] with format [{formats}]"))
 }
 
+/// The instant of a parsed date: by its own offset if it has one, otherwise in the zone of the query.
+fn to_utc(p: &Parsed, o: &DateOpts) -> i64 {
+    match p.offset {
+        Some(off) => p.local - off,
+        None => o.zone.to_utc(p.local),
+    }
+}
+
 // ------------------------------------------------------------------ entry point
 
 /// Resolves a date value of a query to epoch milliseconds. `round_up` — the bound is `gt` or `lte`.
@@ -407,19 +407,15 @@ pub fn resolve(v: &J, round_up: bool, o: &DateOpts) -> Result<i64, String> {
         (o.now, rest, None)
     } else if let Some((date, math)) = s.split_once("||") {
         let p = parse_absolute(date, o)?;
-        (p.local - p.offset.unwrap_or(o.offset), math, None)
+        (to_utc(&p, o), math, None)
     } else {
         let p = parse_absolute(s, o)?;
         // a date with missing components is rounded like `/unit`
-        (
-            p.local - p.offset.unwrap_or(o.offset),
-            "",
-            (p.unit != Unit::Milli).then_some(p.unit),
-        )
+        (to_utc(&p, o), "", (p.unit != Unit::Milli).then_some(p.unit))
     };
     if let Some(u) = unit_up.take() {
         if round_up {
-            utc = u.round(utc + o.offset, true) - o.offset;
+            utc = o.zone.to_utc(u.round(o.zone.to_local(utc), true));
         }
     }
     let bad = || format!("failed to parse date math expression [{s}]");
@@ -434,7 +430,7 @@ pub fn resolve(v: &J, round_up: bool, o: &DateOpts) -> Result<i64, String> {
                 i += 1;
                 // rounding happens in the query's time zone; rounding up applies only to the last operation
                 let up = round_up && i == m.len();
-                utc = u.round(utc + o.offset, up) - o.offset;
+                utc = o.zone.to_utc(u.round(o.zone.to_local(utc), up));
             }
             '+' | '-' => {
                 let start = i;
@@ -448,12 +444,136 @@ pub fn resolve(v: &J, round_up: bool, o: &DateOpts) -> Result<i64, String> {
                 };
                 let u = m.get(i).copied().and_then(Unit::of).ok_or_else(bad)?;
                 i += 1;
-                utc = u.add(utc + o.offset, if op == '-' { -n } else { n }) - o.offset;
+                utc = o
+                    .zone
+                    .to_utc(u.add(o.zone.to_local(utc), if op == '-' { -n } else { n }));
             }
             _ => return Err(bad()),
         }
     }
     Ok(utc)
+}
+
+const MONTHS: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+const DAYS: [&str; 7] = [
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
+];
+
+/// Formats an instant for output (`key_as_string`, `from_as_string`): in the given zone, by a named format
+/// or a Java-style pattern (the first of a `||` list). Without a format — `strict_date_optional_time`.
+pub fn format_date(format: Option<&str>, utc: i64, zone: &crate::tz::Zone) -> String {
+    let local = zone.to_local(utc);
+    let (y, mo, d, in_day) = civil_of(local);
+    let (h, mi, s, ms) = (
+        in_day / HOUR,
+        in_day % HOUR / MINUTE,
+        in_day % MINUTE / SECOND,
+        in_day % SECOND,
+    );
+    let iso = |with_millis: bool, with_zone: bool| {
+        let mut out = format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}");
+        if with_millis {
+            out.push_str(&format!(".{ms:03}"));
+        }
+        if with_zone {
+            out.push_str(&zone.offset_text(utc));
+        }
+        out
+    };
+    let pattern = match format.map(|f| f.split("||").next().unwrap_or(f).trim()) {
+        None
+        | Some(
+            "strict_date_optional_time"
+            | "date_optional_time"
+            | "date_time"
+            | "strict_date_time"
+            | "strict_date_optional_time_nanos",
+        ) => return iso(true, true),
+        Some("date_time_no_millis" | "strict_date_time_no_millis") => return iso(false, true),
+        Some("date_hour_minute_second" | "strict_date_hour_minute_second") => return iso(false, false),
+        Some("epoch_millis") => return utc.to_string(),
+        Some("epoch_second") => return utc.div_euclid(1000).to_string(),
+        Some("date" | "strict_date") => "yyyy-MM-dd",
+        Some("year" | "strict_year") => "yyyy",
+        Some("year_month" | "strict_year_month") => "yyyy-MM",
+        Some("basic_date") => "yyyyMMdd",
+        Some(p) => p,
+    };
+    let off = zone.offset_at(utc);
+    let offset = |colon: bool, minutes: bool, z: bool| -> String {
+        if off == 0 && z {
+            return "Z".into();
+        }
+        let (sign, abs) = if off < 0 { ('-', -off) } else { ('+', off) };
+        match (minutes, colon) {
+            (false, _) => format!("{sign}{:02}", abs / HOUR),
+            (true, true) => format!("{sign}{:02}:{:02}", abs / HOUR, abs % HOUR / MINUTE),
+            (true, false) => format!("{sign}{:02}{:02}", abs / HOUR, abs % HOUR / MINUTE),
+        }
+    };
+    // day of week: 1970-01-01 was a Thursday
+    let dow = (local.div_euclid(DAY) + 3).rem_euclid(7) as usize;
+    let p: Vec<char> = pattern.chars().collect();
+    let mut out = String::with_capacity(pattern.len() + 8);
+    let mut i = 0;
+    while i < p.len() {
+        let c = p[i];
+        let mut run = 1;
+        while i + run < p.len() && p[i + run] == c {
+            run += 1;
+        }
+        let num = |v: i64| if run >= 2 { format!("{v:0run$}") } else { v.to_string() };
+        match c {
+            'y' | 'u' if run == 2 => out.push_str(&format!("{:02}", y.rem_euclid(100))),
+            'y' | 'u' => out.push_str(&num(y)),
+            'M' if run == 3 => out.push_str(&MONTHS[(mo - 1) as usize][..3]),
+            'M' if run >= 4 => out.push_str(MONTHS[(mo - 1) as usize]),
+            'M' => out.push_str(&num(mo)),
+            'd' => out.push_str(&num(d)),
+            'H' => out.push_str(&num(h)),
+            'h' => out.push_str(&num(if h % 12 == 0 { 12 } else { h % 12 })),
+            'm' => out.push_str(&num(mi)),
+            's' => out.push_str(&num(s)),
+            'S' => out.push_str(&format!("{ms:03}000000")[..run.min(9)]),
+            'a' => out.push_str(if h < 12 { "AM" } else { "PM" }),
+            'E' if run >= 4 => out.push_str(DAYS[dow]),
+            'E' => out.push_str(&DAYS[dow][..3]),
+            'X' => out.push_str(&offset(run >= 3, run >= 2, true)),
+            'x' => out.push_str(&offset(run >= 3, run >= 2, false)),
+            'Z' => out.push_str(&offset(run >= 3, true, false)),
+            '\'' => {
+                let end = p[i + 1..]
+                    .iter()
+                    .position(|c| *c == '\'')
+                    .map_or(p.len(), |e| e + i + 1);
+                out.extend(&p[i + 1..end]);
+                i = end + 1;
+                continue;
+            }
+            c => (0..run).for_each(|_| out.push(c)),
+        }
+        i += run;
+    }
+    out
 }
 
 /// Whether a request body contains date math relative to `now`: such a request must not be served from a
@@ -562,8 +682,57 @@ mod tests {
         assert_eq!(at("now/d", false, &o), ms("2026-03-14T21:00:00.000Z"));
         assert_eq!(parse_zone("-0530"), Some(-(5 * HOUR + 30 * MINUTE)));
         assert_eq!(parse_zone("Z"), Some(0));
-        assert!(DateOpts::new(None, Some("Europe/Berlin")).is_err());
+        assert!(DateOpts::new(None, Some("Mars/Olympus")).is_err());
+        // a named zone: the offset depends on the date (Berlin is +01:00 in winter, +02:00 in summer)
+        let b = opts(None, Some("Europe/Berlin"));
+        assert_eq!(at("2026-01-15", false, &b), ms("2026-01-14T23:00:00.000Z"));
+        assert_eq!(at("2026-07-15", false, &b), ms("2026-07-14T22:00:00.000Z"));
+        assert_eq!(at("2026-07-15", true, &b), ms("2026-07-15T21:59:59.999Z"));
+        // a month that contains the switch to summer time: its ends use different offsets
+        assert_eq!(at("2026-03", false, &b), ms("2026-02-28T23:00:00.000Z"));
+        assert_eq!(at("2026-03", true, &b), ms("2026-03-31T21:59:59.999Z"));
         assert!(parse_zone("+25:00").is_none());
+    }
+
+    #[test]
+    fn formatting() {
+        use crate::tz::Zone;
+        let t = ms("2026-03-05T07:08:09.123Z");
+        let utc = Zone::UTC;
+        assert_eq!(format_date(None, t, &utc), "2026-03-05T07:08:09.123Z");
+        assert_eq!(format_date(Some("yyyy-MM-dd"), t, &utc), "2026-03-05");
+        assert_eq!(format_date(Some("date"), t, &utc), "2026-03-05");
+        assert_eq!(format_date(Some("dd/MM/yy HH:mm:ss"), t, &utc), "05/03/26 07:08:09");
+        assert_eq!(
+            format_date(Some("d MMM yyyy, EEE h:mm a"), t, &utc),
+            "5 Mar 2026, Thu 7:08 AM"
+        );
+        assert_eq!(format_date(Some("MMMM EEEE"), t, &utc), "March Thursday");
+        assert_eq!(
+            format_date(Some("yyyy-MM-dd'T'HH:mm:ss.SSSXXX"), t, &utc),
+            "2026-03-05T07:08:09.123Z"
+        );
+        assert_eq!(format_date(Some("epoch_millis"), t, &utc), t.to_string());
+        assert_eq!(format_date(Some("epoch_second"), t, &utc), (t / 1000).to_string());
+        assert_eq!(format_date(Some("yyyy-MM||yyyy"), t, &utc), "2026-03");
+        // in a zone: the wall clock and the offset of that instant
+        let berlin = Zone::parse("Europe/Berlin").unwrap();
+        assert_eq!(format_date(None, t, &berlin), "2026-03-05T08:08:09.123+01:00");
+        assert_eq!(
+            format_date(None, ms("2026-07-05T07:00:00.000Z"), &berlin),
+            "2026-07-05T09:00:00.000+02:00"
+        );
+        assert_eq!(format_date(Some("HH:mm xx"), t, &berlin), "08:08 +0100");
+        assert_eq!(
+            format_date(Some("yyyy-MM-dd HH Z"), t, &Zone::Fixed(-(5 * HOUR + 30 * MINUTE))),
+            "2026-03-05 01 -0530"
+        );
+        // a pattern round-trips through the parser
+        let o = opts(Some("dd/MM/yyyy HH:mm"), None);
+        assert_eq!(
+            at(&format_date(Some("dd/MM/yyyy HH:mm"), t, &utc), false, &o),
+            ms("2026-03-05T07:08:00.000Z")
+        );
     }
 
     #[test]
