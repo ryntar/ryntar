@@ -116,7 +116,10 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let cache = cdb_format::BlockCache::new(cfg.block_cache_size, budget.clone());
+    // квоты памяти сервера (ADR-0030): кэш структур (колонки, текстовые индексы) 45% лимита,
+    // кэш сырых блоков не больше 15% (он нужен в основном для _source и разового декодирования)
+    index::STRUCTS.cap.store(cfg.memory_limit * 45 / 100, std::sync::atomic::Ordering::Relaxed);
+    let cache = cdb_format::BlockCache::new(cfg.block_cache_size.min(cfg.memory_limit * 15 / 100), budget.clone());
     let threads = if cfg.threads == 0 {
         std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
     } else {

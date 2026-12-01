@@ -133,6 +133,13 @@ impl TextField {
         })
     }
 
+    /// Оценка памяти индекса (вес в кэше).
+    pub fn bytes(&self) -> usize {
+        let p: usize = self.postings.iter().map(|p| (p.docs.len() + p.freqs.len() + p.pos_start.len() + p.positions.len()) * 4 + 96).sum();
+        let t: usize = self.terms.iter().map(|s| s.len() * 2 + 64).sum();
+        p + t + self.norms.len() + self.present.serialized_size()
+    }
+
     pub fn term(&self, t: &str) -> Option<&Postings> {
         self.lookup.get(t).map(|i| &self.postings[*i as usize])
     }

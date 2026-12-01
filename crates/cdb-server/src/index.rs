@@ -114,6 +114,17 @@ impl Dv {
         }
     }
     #[inline]
+    /// Оценка занимаемой памяти (для веса в кэше).
+    pub fn bytes(&self) -> usize {
+        let bm = |v: &Option<Bitmap>| v.as_ref().map_or(0, |b| b.len() / 8);
+        match self {
+            Dv::F { vals, valid } => vals.len() * 8 + bm(valid),
+            Dv::I { vals, valid } => vals.len() * 8 + bm(valid),
+            Dv::K { codes, valid, dict } => codes.len() * 4 + bm(valid) + dict.iter().map(|s| s.len() + 32).sum::<usize>(),
+            Dv::Missing => 16,
+        }
+    }
+
     /// Значение keyword как общий указатель (без копирования строки).
     #[inline]
     pub fn str_arc(&self, row: usize) -> Option<Arc<str>> {
@@ -153,8 +164,6 @@ pub struct Seg {
     pub ignored: HashMap<u32, Vec<String>>,
     /// geo_shape: кольца по строке, по пути поля.
     pub shapes: HashMap<String, Arc<Vec<Option<Arc<Vec<Vec<Vec<(f64, f64)>>>>>>>>,
-    dv: Mutex<HashMap<u32, Arc<Dv>>>,
-    text: Mutex<HashMap<String, Arc<TextField>>>,
     storage: Arc<dyn Storage>,
     cache: Arc<BlockCache>,
 }
@@ -166,6 +175,7 @@ impl Drop for Seg {
         let _ = self.storage.delete(self.reader.path());
         self.cache.purge_file(self.reader.file_id());
         self.cache.purge_file(self.reader.file_id() ^ 0x5352_4300);
+        STRUCTS.purge(self.reader.file_id());
     }
 }
 
@@ -180,15 +190,21 @@ impl Seg {
     }
 
     /// Колонка doc values (кэшируется в сегменте).
+    /// Декодированная колонка: кэш структур (своя квота памяти, LRU, одна сборка на ключ; ADR-0030).
     pub fn dv(&self, col: u32) -> EsResult<Arc<Dv>> {
-        if let Some(d) = self.dv.lock().ok().and_then(|m| m.get(&col).cloned()) {
-            return Ok(d);
+        STRUCTS.get_or_build((self.reader.file_id(), 10, col), || {
+            let d = self.decode_col(col)?;
+            let w = d.bytes();
+            Ok((d, w))
+        })
+    }
+
+    /// Колонка без помещения в кэш (слияние: каждая колонка нужна один раз).
+    pub fn dv_uncached(&self, col: u32) -> EsResult<Arc<Dv>> {
+        match STRUCTS.get::<Dv>((self.reader.file_id(), 10, col)) {
+            Some(d) => Ok(d),
+            None => Ok(Arc::new(self.decode_col(col)?)),
         }
-        let d = Arc::new(self.decode_col(col)?);
-        if let Ok(mut m) = self.dv.lock() {
-            m.insert(col, d.clone());
-        }
-        Ok(d)
     }
 
     fn decode_col(&self, col: u32) -> EsResult<Dv> {
@@ -310,21 +326,20 @@ impl Seg {
 
     /// Текстовый индекс поля (строится при первом обращении).
     pub fn text_field(&self, f: &FieldDef, reg: &Registry) -> EsResult<Arc<TextField>> {
-        if let Some(t) = self.text.lock().ok().and_then(|m| m.get(&f.path).cloned()) {
-            return Ok(t);
-        }
-        // значения берутся из _source на диске: в памяти держится только построенный индекс
-        let mut rows = Vec::with_capacity(self.rows as usize);
-        for r in 0..self.rows {
-            rows.push(self.text_values(&f.source_path, r)?);
-        }
-        let vals = TextVals::from_rows(rows);
-        let t = Arc::new(TextField::build(f, reg, Some(&vals), self.rows)?);
-        if let Ok(mut m) = self.text.lock() {
-            m.insert(f.path.clone(), t.clone());
-        }
-        Ok(t)
+        STRUCTS.get_or_build((self.reader.file_id(), 11, f.col), || {
+            // значения берутся из _source на диске: в памяти держится только построенный индекс
+            let mut rows = Vec::with_capacity(self.rows as usize);
+            for r in 0..self.rows {
+                rows.push(self.text_values(&f.source_path, r)?);
+            }
+            let vals = TextVals::from_rows(rows);
+            let t = TextField::build(f, reg, Some(&vals), self.rows)?;
+            let w = t.bytes();
+            Ok((t, w))
+        })
     }
+
+
 }
 
 #[derive(Clone)]
@@ -1190,7 +1205,7 @@ impl Index {
             };
             for k in 0..ncols {
                 let col = d.col + k;
-                let dvs: Vec<Arc<Dv>> = segs.iter().map(|st| st.seg.dv(col)).collect::<EsResult<_>>()?;
+                let dvs: Vec<Arc<Dv>> = segs.iter().map(|st| st.seg.dv_uncached(col)).collect::<EsResult<_>>()?;
                 let valid = Bitmap::from_fn(n, |i| dvs[rows[i].0 as usize].has(rows[i].1 as usize));
                 if valid.count_ones() == 0 {
                     continue;
@@ -1287,8 +1302,6 @@ impl Index {
             src_path,
             ignored,
             shapes,
-            dv: Mutex::new(HashMap::new()),
-            text: Mutex::new(HashMap::new()),
             storage: self.storage.clone(),
             cache: self.cache.clone(),
         }))
@@ -1457,8 +1470,6 @@ impl Index {
             src_path,
             ignored,
             shapes,
-            dv: Mutex::new(HashMap::new()),
-            text: Mutex::new(HashMap::new()),
             storage: self.storage.clone(),
             cache: self.cache.clone(),
         };
@@ -1659,6 +1670,87 @@ mod tests {
 }
 
 
+/// Кэш построенных структур сегментов (декодированные колонки, текстовые индексы): своя квота памяти,
+/// вытеснение LRU, одна сборка на ключ — остальные потоки ждут готовый результат (ADR-0030).
+pub struct StructCache {
+    map: Mutex<(HashMap<(u64, u8, u32), (Arc<dyn std::any::Any + Send + Sync>, usize, u64)>, usize, u64)>,
+    building: Mutex<HashMap<(u64, u8, u32), Arc<Mutex<()>>>>,
+    pub cap: std::sync::atomic::AtomicUsize,
+    pub hits: AtomicU64,
+    pub misses: AtomicU64,
+    pub evictions: AtomicU64,
+}
+
+pub static STRUCTS: std::sync::LazyLock<StructCache> = std::sync::LazyLock::new(|| StructCache {
+    map: Mutex::new((HashMap::new(), 0, 0)),
+    building: Mutex::new(HashMap::new()),
+    cap: std::sync::atomic::AtomicUsize::new(1 << 30),
+    hits: AtomicU64::new(0),
+    misses: AtomicU64::new(0),
+    evictions: AtomicU64::new(0),
+});
+
+impl StructCache {
+    pub fn get<T: std::any::Any + Send + Sync>(&self, k: (u64, u8, u32)) -> Option<Arc<T>> {
+        let mut g = self.map.lock().unwrap_or_else(|p| p.into_inner());
+        g.2 += 1;
+        let t = g.2;
+        let e = g.0.get_mut(&k)?;
+        e.2 = t;
+        e.0.clone().downcast::<T>().ok()
+    }
+
+    pub fn get_or_build<T: std::any::Any + Send + Sync>(&self, k: (u64, u8, u32), f: impl FnOnce() -> EsResult<(T, usize)>) -> EsResult<Arc<T>> {
+        if let Some(v) = self.get::<T>(k) {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(v);
+        }
+        let lock = self.building.lock().unwrap_or_else(|p| p.into_inner()).entry(k).or_default().clone();
+        let _g = lock.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(v) = self.get::<T>(k) {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(v);
+        }
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        let (v, w) = f()?;
+        let v = Arc::new(v);
+        {
+            let mut g = self.map.lock().unwrap_or_else(|p| p.into_inner());
+            g.2 += 1;
+            let t = g.2;
+            g.1 += w;
+            if let Some(old) = g.0.insert(k, (v.clone(), w, t)) {
+                g.1 -= old.1;
+            }
+            let cap = self.cap.load(Ordering::Relaxed);
+            while g.1 > cap && g.0.len() > 1 {
+                let Some(victim) = g.0.iter().filter(|e| *e.0 != k).min_by_key(|e| e.1 .2).map(|e| *e.0) else { break };
+                if let Some(old) = g.0.remove(&victim) {
+                    g.1 -= old.1;
+                    self.evictions.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        self.building.lock().unwrap_or_else(|p| p.into_inner()).remove(&k);
+        Ok(v)
+    }
+
+    pub fn purge(&self, file: u64) {
+        let mut g = self.map.lock().unwrap_or_else(|p| p.into_inner());
+        let keys: Vec<_> = g.0.keys().filter(|k| k.0 == file).copied().collect();
+        for k in keys {
+            if let Some(old) = g.0.remove(&k) {
+                g.1 -= old.1;
+            }
+        }
+    }
+
+    pub fn stats(&self) -> (usize, usize, u64, u64, u64) {
+        let g = self.map.lock().unwrap_or_else(|p| p.into_inner());
+        (g.0.len(), g.1, self.hits.load(Ordering::Relaxed), self.misses.load(Ordering::Relaxed), self.evictions.load(Ordering::Relaxed))
+    }
+}
+
 /// Сведения сегмента, которых нет в колоночном файле: индекс блоков `_source`, `_id`, версии, `_ignored`, фигуры.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct SegMeta {
@@ -1706,8 +1798,6 @@ impl Index {
             src_path: format!("{base}.src"),
             ignored: m.ignored,
             shapes: m.shapes,
-            dv: Mutex::new(HashMap::new()),
-            text: Mutex::new(HashMap::new()),
             storage: self.storage.clone(),
             cache: self.cache.clone(),
         };
