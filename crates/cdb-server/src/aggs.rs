@@ -469,12 +469,15 @@ pub struct Bucket {
     pub subs: Vec<St>,
 }
 
+/// Корзины terms: порядок вставки стабилен (индексы корзин можно кэшировать по ординалам).
+pub type BMap = indexmap::IndexMap<TKey, Bucket, rustc_hash::FxBuildHasher>;
+
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub enum St {
     Met(Met),
     Card(rustc_hash::FxHashSet<TKey>),
     Terms {
-        buckets: rustc_hash::FxHashMap<TKey, Bucket>,
+        buckets: BMap,
         other: u64,
         error: u64,
         shard_size: usize,
@@ -493,7 +496,7 @@ fn new_state(d: &AggDef) -> St {
         Kind::Metric { .. } => St::Met(Met::default()),
         Kind::Cardinality { .. } => St::Card(rustc_hash::FxHashSet::default()),
         Kind::Terms { .. } => St::Terms {
-            buckets: rustc_hash::FxHashMap::default(),
+            buckets: BMap::default(),
             other: 0,
             error: 0,
             shard_size: 0,
@@ -533,7 +536,10 @@ struct Prep {
     dv: Option<Arc<Dv>>,
     field: Option<FieldDef>,
     docs: Vec<RoaringBitmap>,
-    key_cache: Vec<Option<TKey>>,
+    /// корневая агрегация (одно состояние на запрос): можно кэшировать слоты корзин по ординалам
+    root: bool,
+    /// код словаря сегмента → индекс корзины в BMap (u32::MAX — ещё нет); только для корневых terms
+    slots: Vec<u32>,
     /// метаполе _index: один ключ на весь шард
     const_key: Option<TKey>,
     subs: Vec<Prep>,
@@ -588,7 +594,8 @@ fn prep(d: &AggDef, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Prep> {
         dv,
         field,
         docs,
-        key_cache: vec![None; card],
+        root: false,
+        slots: Vec::new(),
         const_key,
         subs: d.subs.iter().map(|s| prep(s, ctx, st)).collect::<EsResult<_>>()?,
     })
@@ -600,13 +607,7 @@ fn key_of(p: &mut Prep, row: usize) -> Option<TKey> {
     }
     let dv = p.dv.as_ref()?;
     match &**dv {
-        Dv::K { .. } => {
-            let c = dv.code(row)? as usize;
-            if p.key_cache[c].is_none() {
-                p.key_cache[c] = dv.str(row).map(|s| TKey::S(Arc::from(s)));
-            }
-            p.key_cache[c].clone()
-        }
+        Dv::K { .. } => dv.str_arc(row).map(TKey::S),
         Dv::I { .. } => dv.i64(row).map(TKey::I),
         Dv::F { .. } => dv.f64(row).map(|f| TKey::F(f.to_bits())),
         Dv::Missing => None,
@@ -641,16 +642,13 @@ fn collect_one(
             }
         }
         (Kind::Cardinality { .. }, St::Card(set)) => {
-            // keyword: проверка по ссылке из кэша ключей, клон только для нового значения
+            // keyword: ключ — общий указатель словаря сегмента; клон только для нового значения
             if let Some(dv) = p.dv.as_deref() {
-                if let (Dv::K { .. }, Some(c)) = (dv, dv.code(r)) {
-                    let c = c as usize;
-                    if p.key_cache[c].is_none() {
-                        p.key_cache[c] = dv.str(r).map(|s| TKey::S(Arc::from(s)));
-                    }
-                    if let Some(k) = p.key_cache[c].as_ref() {
-                        if !set.contains(k) {
-                            set.insert(k.clone());
+                if let (Dv::K { dict, .. }, Some(c)) = (dv, dv.code(r)) {
+                    if let Some(k) = dict.get(c as usize) {
+                        let probe = TKey::S(k.clone());
+                        if !set.contains(&probe) {
+                            set.insert(probe);
                         }
                         return Ok(());
                     }
@@ -662,31 +660,42 @@ fn collect_one(
             }
         }
         (Kind::Terms { missing, .. }, St::Terms { buckets, .. }) => {
-            // быстрый путь: keyword по коду словаря — ключ берётся из кэша без клонирования
+            // быстрый путь: keyword по ординалу словаря сегмента. Для корневой агрегации — массив слотов
+            // «код → индекс корзины» (без хеширования строки на каждой строке), иначе — поиск по ключу.
             if p.const_key.is_none() {
-                let Prep {
-                    dv, key_cache, subs, ..
-                } = &mut *p;
+                let Prep { dv, root, slots, subs, .. } = &mut *p;
                 if let Some(dv) = dv.as_deref() {
-                    if let (Dv::K { .. }, Some(c)) = (dv, dv.code(r)) {
+                    if let (Dv::K { dict, .. }, Some(c)) = (dv, dv.code(r)) {
                         let c = c as usize;
-                        if key_cache[c].is_none() {
-                            key_cache[c] = dv.str(r).map(|s| TKey::S(Arc::from(s)));
-                        }
-                        if let Some(k) = key_cache[c].as_ref() {
-                            let b = match buckets.get_mut(k) {
-                                Some(b) => b,
-                                None => buckets.entry(k.clone()).or_insert_with(|| Bucket {
-                                    count: 0,
-                                    subs: d.subs.iter().map(new_state).collect(),
-                                }),
-                            };
+                        let idx = if *root {
+                            if slots.is_empty() {
+                                *slots = vec![u32::MAX; dict.len()];
+                            }
+                            match slots[c] {
+                                u32::MAX => {
+                                    let key = TKey::S(dict[c].clone());
+                                    let e = buckets.entry(key);
+                                    let i = e.index();
+                                    e.or_insert_with(|| Bucket { count: 0, subs: d.subs.iter().map(new_state).collect() });
+                                    slots[c] = i as u32;
+                                    i
+                                }
+                                i => i as usize,
+                            }
+                        } else {
+                            let key = TKey::S(dict[c].clone());
+                            let e = buckets.entry(key);
+                            let i = e.index();
+                            e.or_insert_with(|| Bucket { count: 0, subs: d.subs.iter().map(new_state).collect() });
+                            i
+                        };
+                        if let Some((_, b)) = buckets.get_index_mut(idx) {
                             b.count += 1;
                             for (i, sd) in d.subs.iter().enumerate() {
                                 collect_one(sd, &mut subs[i], &mut b.subs[i], row, score, ctx, st)?;
                             }
-                            return Ok(());
                         }
+                        return Ok(());
                     }
                 }
             }
@@ -846,6 +855,9 @@ impl ShardAggs {
         scores: Option<&[f32]>,
     ) -> EsResult<()> {
         let mut preps: Vec<Prep> = self.defs.iter().map(|d| prep(d, ctx, st)).collect::<EsResult<_>>()?;
+        for p in preps.iter_mut() {
+            p.root = true;
+        }
         // быстрый путь: метрики верхнего уровня без подагрегаций — по колонке целиком
         for row in docs {
             let score = scores.map_or(0.0, |s| s[row as usize]);
@@ -890,7 +902,7 @@ impl ShardAggs {
                             })
                             .max(*size);
                         *ss = ssz;
-                        let mut list: Vec<(TKey, Bucket)> = buckets.drain().collect();
+                        let mut list: Vec<(TKey, Bucket)> = buckets.drain(..).collect();
                         list.retain(|(_, b)| b.count >= (*min_doc_count).min(1));
                         let total: u64 = list.iter().map(|(_, b)| b.count).sum();
                         top_buckets(&mut list, ssz, order, &d.subs);
@@ -1162,7 +1174,7 @@ fn finalize(d: &AggDef, s: &mut St) {
         St::Terms { buckets, pending, .. } if !pending.is_empty() => {
             let mut lists = Vec::new();
             if !buckets.is_empty() {
-                let mut own: Vec<(TKey, Bucket)> = buckets.drain().collect();
+                let mut own: Vec<(TKey, Bucket)> = buckets.drain(..).collect();
                 own.sort_by(|a, b| cmp_key(&a.0, &b.0));
                 lists.push(own);
             }

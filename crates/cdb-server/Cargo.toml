@@ -23,6 +23,7 @@ unicode-normalization.workspace = true
 rust-stemmers = "1"
 mimalloc = { workspace = true }
 rustc-hash = "2"
+indexmap = { version = "2", features = ["serde"] }
 ureq = { version = "2", default-features = false, features = ["tls"] }
 serde = { version = "1", features = ["derive", "rc"] }
 bincode = "1"
