@@ -24,7 +24,7 @@ wait_green() {
 }
 leader() { curl -s "$URL/_cat/nodes" | awk '$3=="*"{print $4}'; }
 compare() {
-  local c=$(cd $STAND && ES_URL=$URL ./bin/difftest compare 2>&1 | grep -o "совпало [0-9]* из [0-9]*" | awk '{print $2}')
+  local c=$(cd $STAND && ES_URL=$URL ./bin/difftest compare 2>&1 | grep -o "matched [0-9]* of [0-9]*" | awk '{print $2}')
   [[ $c != $BASE ]] && cp $STAND/reports/report.md $OUT/compare-$(date +%H%M%S).md 2>/dev/null
   echo $c
 }
