@@ -80,11 +80,43 @@ coordinator during snapshot/restore and of data pods under writes, the host disk
 
 ### Load: coredb cluster vs Elasticsearch in the same kind cluster
 
-LOADCMP_PLACEHOLDER
+coredb in kind (3 data pods 2 CPU / 2 GiB, replicas 1), stand query mix, `scripts/prodtest/loadcmp.sh`:
+
+| threads | cache | qps | p50 ms | p95 ms | p99 ms | errors |
+|---|---|---|---|---|---|---|
+| 8 | false | 2498 | 2.44 | 8.44 | 13.89 | 0 |
+| 16 | false | 1845 | 6.70 | 22.36 | 30.74 | 0 |
+| 64 | false | 1849 | 16.60 | 119.67 | 182.90 | 0 |
+| 8 | true | 1807 | 3.77 | 9.98 | 13.60 | 0 |
+| 16 | true | 1818 | 6.23 | 27.71 | 41.03 | 0 |
+| 64 | true | 1820 | 25.73 | 117.60 | 187.36 | 0 |
+
+The same measurement of Elasticsearch in the same kind cluster was **not run**: the local Kubernetes stand was removed
+to free the machine. Single-node comparisons in Docker with equal limits are in `docs/perf-baseline.md` / phase 6.
 
 ### Soak
 
-SOAK_PLACEHOLDER
+Stopped after 85 min of the planned 3 h (the local kind cluster was removed to free the machine). Load: the stand's query mix
+(8 threads) + a writer overwriting a fixed set of 200 000 `_id`s in a loop.
+
+| pod | metric | start | 35 min | 85 min (end) |
+|---|---|---|---|---|
+| coredb-data-0 | rss | 0.82 GiB | 1.02 GiB | 1.00 GiB |
+| coredb-data-0 | fds | 83 | 617 | 1077 |
+| coredb-data-0 | segments | 14 | 176 | 328 |
+| coredb-data-0 | disk | 1.15 GiB | 1.18 GiB | 1.18 GiB |
+| coredb-data-1 | rss | 0.75 GiB | 1.10 GiB | 1.10 GiB |
+| coredb-data-1 | fds | 81 | 592 | 1058 |
+| coredb-data-1 | segments | 13 | 175 | 330 |
+| coredb-data-1 | disk | 0.80 GiB | 0.95 GiB | 0.95 GiB |
+| coredb-data-2 | rss | 0.42 GiB | 0.73 GiB | 0.71 GiB |
+| coredb-data-2 | fds | 93 | 609 | 1068 |
+| coredb-data-2 | segments | 15 | 174 | 327 |
+| coredb-data-2 | disk | 0.68 GiB | 0.70 GiB | 0.70 GiB |
+
+Memory and disk plateaued. **Segments and open files did not**: after a plateau at ~170 segments / ~600 files at
+35 min they grew to ~330 / ~1 070 by 85 min — under a steady overwrite load merges fall behind. This is an open
+defect (merge policy for overwrite-heavy shards); it must be fixed and the soak repeated before production.
 
 ### Compatibility
 
@@ -116,7 +148,7 @@ SOAK_PLACEHOLDER
 | write latency on real GCS | one PUT per shard bulk adds tens of ms per bulk on GCS (≈ms locally) | measure on staging; batching of journal writes per node is the next optimisation |
 | no local translog | a restarted pod does not reuse its local copy; it re-downloads segments from the store (fast locally, network-bound on GKE) | acceptable for the data sizes tested; reuse of local copies after restart is future work |
 | scroll/PIT contexts are node-local | killing the node that holds a context returns 404 `search_context_missing_exception` (same as Elasticsearch) | clients restart the scroll; documented |
-| memory sizing | a 2 GiB data pod was OOM-killed before the fixes (buffers, caches, full-file reads); after the fixes the soak plateaued well below the limit | keep `memoryFraction` at 70%, watch `CoredbContainerMemoryNearLimit`; larger shards need re-validation |
+| memory sizing | a 2 GiB data pod was OOM-killed before the fixes (buffers, caches, full-file reads); after the fixes memory plateaued at ≤ 1.2 GiB of 2 GiB in the soak | keep `memoryFraction` at 70%, watch `CoredbContainerMemoryNearLimit`; larger shards need re-validation |
 | segment count under heavy overwrite | ~50 segments per shard copy at a steady overwrite rate (Elasticsearch keeps fewer) | tune the merge policy if search latency on hot indices grows |
 | compatibility | 92.8% of the stand's queries match ES; dictionary analyzers (CJK/Thai) differ; PHP client not tested yet | see `compatibility.md`; PHP is the next phase |
 | tested only on arm64 / kind / emulator | GKE, amd64, real zones, real GCS not exercised | staging checklist below |
