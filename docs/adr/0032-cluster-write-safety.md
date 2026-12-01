@@ -39,6 +39,10 @@ the cluster recovered. The causes found:
     of the shard into memory to compute checksums.
 15. With `podManagementPolicy: Parallel`, a rolling update replaced not-ready data pods without waiting; while copies
     were recovering (or the cluster red) all data pods were deleted at once.
+16. Removing a copy cleared the shard by installing an empty segment list with `upto = u64::MAX`, which also set the
+    sequence counter to u64::MAX. When the copy was assigned to the same node again (e.g. as an empty primary with a
+    new allocation id), new operations got seq_no u64::MAX, 0, 1, … — below everything already published — and were
+    lost on the next manifest / journal GC (kill_data 69, partition_node 70 lost writes, all with seq_no 0…67).
 
 ## Decision
 
@@ -76,6 +80,8 @@ the cluster recovered. The causes found:
     cache 30% of the limit in cluster mode (45% single-node); segment upload as a stream with the checksum computed
     on the way and cached per segment.
 15. Data pods use `podManagementPolicy: OrderedReady` (one pod at a time, next only after Ready = copies recovered).
+16. `Index::reset_shard` clears a removed copy completely (segments, buffer, ids) and restarts the sequence counters
+    from zero; a regression test checks that the next operation gets seq_no 0.
 
 ## Consequences
 

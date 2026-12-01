@@ -1145,6 +1145,7 @@ impl Node {
             }
         }
         let mut start_recovery = Vec::new();
+        let mut to_reset: Vec<(String, u32)> = Vec::new();
         {
             let mut copies = self.copies.lock().map_err(err500)?;
             // removed copies, and copies assigned again under a new allocation id (the old local data is stale)
@@ -1155,9 +1156,7 @@ impl Node {
                 .collect();
             for k in gone {
                 copies.remove(&k);
-                if let Some(i) = self.server.cat().indices.values().find(|i| i.uuid == k.0).cloned() {
-                    let _ = i.reset_shard(k.1);
-                }
+                to_reset.push(k);
             }
             for (k, (primary, term, name, aid)) in want {
                 match copies.get_mut(&k) {
@@ -1196,6 +1195,19 @@ impl Node {
                         start_recovery.push((name, k.0.clone(), k.1, primary));
                     }
                 }
+            }
+        }
+        // clear removed copies under the shard lock (a running shard bulk finishes first; the next one sees the copy
+        // gone) and before recoveries of re-assigned copies start
+        for (uuid, shard) in to_reset {
+            let lock = self.shard_lock(&uuid, shard);
+            let _g = lock.lock().map_err(err500)?;
+            let reassigned = self.copies.lock().map(|c| c.get(&(uuid.clone(), shard)).is_some_and(|c| c.started)).unwrap_or(false);
+            if reassigned {
+                continue;
+            }
+            if let Some(i) = self.server.cat().indices.values().find(|i| i.uuid == uuid).cloned() {
+                let _ = i.reset_shard(shard);
             }
         }
         for (name, uuid, shard, primary) in start_recovery {
@@ -2501,12 +2513,15 @@ fn send_ops(n: &Node, ops: Vec<WOp>, refresh: bool) -> EsResult<Vec<(usize, Stri
 fn shard_bulk(n: &Node, b: &J) -> EsResult<J> {
     let uuid = b["uuid"].as_str().unwrap_or("").to_string();
     let sh = b["shard"].as_u64().unwrap_or(0) as u32;
-    if !n.is_local_primary(&uuid, sh) {
-        return Err(EsError::new(
+    let not_primary = || {
+        EsError::new(
             503,
             "shard_not_in_primary_mode_exception",
             format!("[{uuid}][{sh}] not a started primary on [{}]", n.conf.id),
-        ));
+        )
+    };
+    if !n.is_local_primary(&uuid, sh) {
+        return Err(not_primary());
     }
     let index = n.index_by_uuid(&uuid)?;
     let ops = b["ops"].as_array().cloned().unwrap_or_default();
@@ -2532,6 +2547,11 @@ fn shard_bulk(n: &Node, b: &J) -> EsResult<J> {
     }
     let lock = n.shard_lock(&uuid, sh);
     let _g = lock.lock().map_err(err500)?;
+    // re-check under the shard lock: the copy may have been removed (and its shard cleared) meanwhile
+    if !n.is_local_primary(&uuid, sh) {
+        return Err(not_primary());
+    }
+    let my_term = n.copies.lock().ok().and_then(|c| c.get(&(uuid.clone(), sh)).map(|c| c.term)).unwrap_or(0);
     let mut items = Vec::new();
     let mut rops = Vec::new();
     let srv = &n.server;
@@ -2604,6 +2624,11 @@ fn shard_bulk(n: &Node, b: &J) -> EsResult<J> {
         let s = n.sm.get();
         if let Some(im) = s.indices.get(&index.name) {
             let r = &im.routing[sh as usize];
+            // the state snapshot must still name this node as the primary of the copy's term; otherwise the role moved
+            // on while the operations were applied: they are not acknowledged (the client retries on the new primary)
+            if r.primary.as_deref() != Some(n.conf.id.as_str()) || r.term != my_term {
+                return Err(not_primary());
+            }
             let payload = json!({"uuid": uuid, "shard": sh, "term": r.term, "ops": hex(&bincode::serialize(&rops).map_err(err500)?)});
             let failed: Vec<(String, bool)> = std::thread::scope(|sc| {
                 let hs: Vec<_> = r
