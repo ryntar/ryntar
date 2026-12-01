@@ -1037,7 +1037,30 @@ impl<'a> ShardCtx<'a> {
             Some(d) => *d &= b,
             None => *docs = Some(b.clone()),
         };
-        for q in filter {
+        // сначала селективные фильтры, затем range по дробным полям — только по уже отобранным строкам
+        // (из закэшированной колонки, без распаковки всех блоков)
+        let is_frange = |q: &Q| matches!(q, Q::Range { field, .. } if self.field(field).is_some_and(|f| f.ty.is_float()));
+        for q in filter.iter().filter(|q| !is_frange(q)) {
+            let r = self.eval(q, st, false)?;
+            and(&mut docs, &r.docs);
+        }
+        for q in filter.iter().filter(|q| is_frange(q)) {
+            if let (Some(d), Q::Range { field, gt, gte, lt, lte, .. }) = (docs.as_ref(), q) {
+                if (d.len() as u64) * 4 < rows as u64 {
+                    if let Some(f) = self.field(field) {
+                        let b = |v: &Option<J>| v.as_ref().and_then(num_value);
+                        let (gt, gte, lt, lte) = (b(gt), b(gte), b(lt), b(lte));
+                        let dv = st.seg.dv(f.col)?;
+                        let keep = RoaringBitmap::from_sorted_iter(d.iter().filter(|&r| match dv.f64(r as usize) {
+                            Some(x) => gt.is_none_or(|g| x > g) && gte.is_none_or(|g| x >= g) && lt.is_none_or(|l| x < l) && lte.is_none_or(|l| x <= l),
+                            None => false,
+                        }))
+                        .unwrap_or_default();
+                        docs = Some(keep);
+                        continue;
+                    }
+                }
+            }
             let r = self.eval(q, st, false)?;
             and(&mut docs, &r.docs);
         }
