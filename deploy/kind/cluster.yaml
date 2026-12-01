@@ -1,0 +1,19 @@
+# Локальный кластер: 1 управляющий узел + 3 рабочих в разных «зонах» (метка topology.kubernetes.io/zone)
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: coredb
+nodes:
+  - role: control-plane
+    extraPortMappings:
+      - containerPort: 30920
+        hostPort: 30920
+      - containerPort: 30300
+        hostPort: 30300
+      - containerPort: 30900
+        hostPort: 30900
+  - role: worker
+    labels: {topology.kubernetes.io/zone: zone-a}
+  - role: worker
+    labels: {topology.kubernetes.io/zone: zone-b}
+  - role: worker
+    labels: {topology.kubernetes.io/zone: zone-c}

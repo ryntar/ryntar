@@ -1,0 +1,29 @@
+{{- if .Values.gcsEmulator.enabled }}
+apiVersion: v1
+kind: Service
+metadata: {name: {{ .Release.Name }}-gcs}
+spec:
+  selector: {app: coredb-gcs}
+  ports: [{name: http, port: 4443}]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: {{ .Release.Name }}-gcs}
+spec:
+  serviceName: {{ .Release.Name }}-gcs
+  replicas: 1
+  selector: {matchLabels: {app: coredb-gcs}}
+  template:
+    metadata: {labels: {app: coredb-gcs}}
+    spec:
+      containers:
+        - name: gcs
+          image: {{ .Values.gcsEmulator.image }}
+          args: ["-scheme", "http", "-port", "4443", "-backend", "filesystem", "-filesystem-root", "/storage", "-external-url", "http://{{ .Release.Name }}-gcs:4443"]
+          ports: [{name: http, containerPort: 4443}]
+          volumeMounts: [{name: storage, mountPath: /storage}]
+          resources: {requests: {cpu: 100m, memory: 128Mi}, limits: {memory: 1Gi}}
+  volumeClaimTemplates:
+    - metadata: {name: storage}
+      spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: {{ .Values.gcsEmulator.persistence.size }}}}}
+{{- end }}

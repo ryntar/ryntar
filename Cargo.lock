@@ -178,6 +178,7 @@ dependencies = [
  "cdb-format",
  "crc32fast",
  "criterion",
+ "libc",
  "mimalloc",
  "proptest",
  "rayon",

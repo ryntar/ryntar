@@ -1,0 +1,105 @@
+apiVersion: v1
+kind: Service
+metadata: {name: {{ .Release.Name }}-data, labels: {app: coredb, role: data}}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: {app: coredb, role: data}
+  ports: [{name: http, port: 9200}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: {{ .Release.Name }}, labels: {app: coredb}}
+spec:
+  # клиентский сервис: только узлы с ролью координатора и только готовые (не мастера)
+  type: {{ .Values.service.type }}
+  selector: {app: coredb, client: "true"}
+  ports:
+    - name: http
+      port: 9200
+      targetPort: http
+      {{- if eq .Values.service.type "NodePort" }}
+      nodePort: {{ .Values.service.nodePort }}
+      {{- end }}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: {{ .Release.Name }}-data}
+spec:
+  serviceName: {{ .Release.Name }}-data
+  replicas: {{ .Values.data.replicas }}
+  podManagementPolicy: Parallel
+  updateStrategy: {type: RollingUpdate}
+  selector: {matchLabels: {app: coredb, role: data}}
+  template:
+    metadata:
+      labels: {app: coredb, role: data, client: {{ ternary "true" "false" (contains "coordinator" .Values.data.roles) | quote }}}
+      annotations: {prometheus.io/scrape: "true", prometheus.io/port: "9200", prometheus.io/path: /_prometheus/metrics}
+    spec:
+      terminationGracePeriodSeconds: {{ .Values.data.terminationGracePeriodSeconds }}
+      affinity:
+        podAntiAffinity:
+          {{- if eq .Values.data.podAntiAffinity "required" }}
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector: {matchLabels: {app: coredb, role: data}}
+              topologyKey: kubernetes.io/hostname
+          {{- else }}
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector: {matchLabels: {app: coredb, role: data}}
+                topologyKey: kubernetes.io/hostname
+          {{- end }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector: {matchLabels: {app: coredb, role: data}}
+      containers:
+        - name: coredb
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["--http-addr", "0.0.0.0:9200", "--data-dir", "/data", "--roles", "{{ .Values.data.roles }}",
+                 "--advertise", "$(POD_NAME).{{ .Release.Name }}-data.{{ .Release.Namespace }}.svc:9200",
+                 "--memory-limit", "{{ .Values.data.memoryFraction }}", "--drain-timeout-s", "{{ .Values.data.drainTimeoutSeconds }}"]
+          env:
+{{ include "coredb.env" . | indent 12 }}
+          ports: [{name: http, containerPort: 9200}]
+{{ include "coredb.probes" . | indent 10 }}
+          resources: {{ toYaml .Values.data.resources | nindent 12 }}
+          volumeMounts: [{name: data, mountPath: /data}]
+  volumeClaimTemplates:
+    - metadata: {name: data}
+      spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: {{ .Values.data.persistence.size }}}}}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: {name: {{ .Release.Name }}-data}
+spec:
+  maxUnavailable: 1
+  selector: {matchLabels: {app: coredb, role: data}}
+{{- if gt (int .Values.coordinator.replicas) 0 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: {{ .Release.Name }}-coordinator}
+spec:
+  replicas: {{ .Values.coordinator.replicas }}
+  selector: {matchLabels: {app: coredb, role: coordinator}}
+  template:
+    metadata:
+      labels: {app: coredb, role: coordinator, client: "true"}
+    spec:
+      containers:
+        - name: coredb
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          args: ["--http-addr", "0.0.0.0:9200", "--data-dir", "/tmp/coredb", "--roles", "coordinator",
+                 "--advertise", "$(POD_IP):9200", "--memory-limit", "60%"]
+          env:
+            - name: POD_IP
+              valueFrom: {fieldRef: {fieldPath: status.podIP}}
+{{ include "coredb.env" . | indent 12 }}
+          ports: [{name: http, containerPort: 9200}]
+{{ include "coredb.probes" . | indent 10 }}
+          resources: {{ toYaml .Values.coordinator.resources | nindent 12 }}
+{{- end }}

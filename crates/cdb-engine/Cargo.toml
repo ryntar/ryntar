@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+libc.workspace = true
 cdb-common.workspace = true
 cdb-codec.workspace = true
 cdb-format.workspace = true

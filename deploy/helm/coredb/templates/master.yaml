@@ -1,0 +1,57 @@
+apiVersion: v1
+kind: Service
+metadata: {name: {{ .Release.Name }}-master, labels: {app: coredb, role: master}}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: {app: coredb, role: master}
+  ports: [{name: http, port: 9200}]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: {{ .Release.Name }}-master}
+spec:
+  serviceName: {{ .Release.Name }}-master
+  replicas: {{ .Values.master.replicas }}
+  podManagementPolicy: Parallel
+  selector: {matchLabels: {app: coredb, role: master}}
+  template:
+    metadata:
+      labels: {app: coredb, role: master}
+      annotations: {prometheus.io/scrape: "true", prometheus.io/port: "9200", prometheus.io/path: /_prometheus/metrics}
+    spec:
+      terminationGracePeriodSeconds: 30
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector: {matchLabels: {app: coredb, role: master}}
+              topologyKey: kubernetes.io/hostname
+      containers:
+        - name: coredb
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["--http-addr", "0.0.0.0:9200", "--data-dir", "/data", "--roles", "master",
+                 "--advertise", "$(POD_NAME).{{ .Release.Name }}-master.{{ .Release.Namespace }}.svc:9200", "--memory-limit", "60%"]
+          env:
+{{ include "coredb.env" . | indent 12 }}
+          ports: [{name: http, containerPort: 9200}]
+          startupProbe:
+            httpGet: {path: /_internal/ping, port: http}
+            periodSeconds: 2
+            failureThreshold: 60
+          livenessProbe:
+            httpGet: {path: /_internal/ping, port: http}
+            periodSeconds: 10
+          resources: {{ toYaml .Values.master.resources | nindent 12 }}
+          volumeMounts: [{name: data, mountPath: /data}]
+  volumeClaimTemplates:
+    - metadata: {name: data}
+      spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: {{ .Values.master.persistence.size }}}}}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: {name: {{ .Release.Name }}-master}
+spec:
+  # кворум Raft: недоступным может быть только меньшинство
+  minAvailable: {{ add1 (div (int .Values.master.replicas) 2) }}
+  selector: {matchLabels: {app: coredb, role: master}}

@@ -139,6 +139,7 @@ pub struct GcsStore {
     token: Mutex<Option<(String, Instant)>>,
     emulator: bool,
     attempts: u32,
+    bucket_ok: AtomicBool,
 }
 
 fn enc(s: &str) -> String {
@@ -171,12 +172,20 @@ impl GcsStore {
             token: Mutex::new(None),
             emulator,
             attempts: 6,
+            bucket_ok: AtomicBool::new(!emulator),
         };
-        if emulator {
-            // эмулятору бакет создаётся явно (409 — уже есть)
-            let _ = s.agent.post(&format!("{}/storage/v1/b?project=local", s.base)).send_string(&format!("{{\"name\":\"{bucket}\"}}"));
-        }
         Ok(s)
+    }
+
+    /// Эмулятору бакет создаётся явно и лениво (эмулятор может подняться позже узлов); 409 — уже есть.
+    fn ensure_bucket(&self) {
+        if self.bucket_ok.load(Ordering::Relaxed) {
+            return;
+        }
+        match self.agent.post(&format!("{}/storage/v1/b?project=local", self.base)).send_string(&format!("{{\"name\":\"{}\"}}", self.bucket)) {
+            Ok(_) | Err(ureq::Error::Status(409, _)) => self.bucket_ok.store(true, Ordering::Relaxed),
+            Err(_) => {}
+        }
     }
 
     fn full(&self, name: &str) -> String {
@@ -216,6 +225,7 @@ impl GcsStore {
     fn retry<T>(&self, what: &str, mut f: impl FnMut() -> Result<T, Fail>) -> EsResult<T> {
         let mut last = String::new();
         for n in 0..self.attempts {
+            self.ensure_bucket();
             match f() {
                 Ok(v) => {
                     STATS.healthy.store(true, Ordering::Relaxed);

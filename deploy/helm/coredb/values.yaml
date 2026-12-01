@@ -1,0 +1,67 @@
+image:
+  repository: coredb-server
+  tag: dev
+  pullPolicy: IfNotPresent
+
+clusterName: coredb
+
+# Хранилище сегментов и снапшотов. gcs://<bucket>/<prefix>; endpoint — эмулятор (пусто — настоящий GCS)
+storage:
+  url: gcs://coredb/cluster
+  endpoint: http://coredb-gcs:4443
+  # для настоящего GCS: Workload Identity (сервер метаданных) или секрет с токеном
+  tokenSecret: ""
+
+master:
+  replicas: 3
+  resources:
+    requests: {cpu: 100m, memory: 128Mi}
+    limits: {cpu: "1", memory: 256Mi}
+  persistence: {size: 1Gi}
+
+data:
+  replicas: 3
+  # роли узлов данных: данные + координатор (клиентский Service ходит только сюда)
+  roles: data,coordinator
+  resources:
+    requests: {cpu: 500m, memory: 1Gi}
+    limits: {cpu: "2", memory: 1536Mi}
+  persistence: {size: 5Gi}
+  # доля лимита контейнера для сервера (остальное — стек, файловый кэш)
+  memoryFraction: "70%"
+  terminationGracePeriodSeconds: 180
+  drainTimeoutSeconds: 150
+  # обязательный разнос копий по узлам Kubernetes
+  podAntiAffinity: required
+
+coordinator:
+  # отдельные координаторы без данных (0 — роль на узлах данных)
+  replicas: 0
+  resources:
+    requests: {cpu: 250m, memory: 256Mi}
+    limits: {cpu: "1", memory: 512Mi}
+
+service:
+  type: NodePort
+  nodePort: 30920
+
+http:
+  maxInflight: 64
+  queue: 1000
+  maxBody: 100MB
+
+logLevel: info
+logFormat: json
+
+gcsEmulator:
+  enabled: true
+  image: fsouza/fake-gcs-server:1.52
+  persistence: {size: 6Gi}
+
+otel:
+  # OTLP/HTTP (JSON) — например jaeger: http://jaeger:4318
+  endpoint: ""
+  sampleRatio: "1.0"
+
+metrics:
+  serviceMonitor: false
