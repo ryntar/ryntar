@@ -20,6 +20,7 @@ mod mapping;
 mod query;
 mod script;
 mod search;
+mod snapshot;
 mod stem;
 mod text;
 mod util;

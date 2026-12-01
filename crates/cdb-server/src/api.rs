@@ -144,6 +144,16 @@ impl Server {
         self.route_local(req)
     }
 
+    /// Маршрутизация с ошибкой как значением (внутренние вызовы).
+    pub(crate) fn handle_checked(&self, req: &Request) -> EsResult<Response> {
+        let r = self.route(req)?;
+        if r.status >= 400 {
+            let v: J = serde_json::from_slice(&r.body).unwrap_or(J::Null);
+            return Err(EsError::new(r.status, v["error"]["type"].as_str().unwrap_or("exception"), v["error"]["reason"].as_str().unwrap_or("").to_string()));
+        }
+        Ok(r)
+    }
+
     /// Обработка без кластерного слоя (один узел; в кластере — проверки на локальном каталоге).
     pub(crate) fn route_local(&self, req: &Request) -> EsResult<Response> {
         let parts: Vec<&str> = req

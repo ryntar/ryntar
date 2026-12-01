@@ -604,28 +604,37 @@ impl Node {
         Ok(r)
     }
 
+    /// Подтверждение как в ES (`acknowledged`): все живые узлы применили состояние не ниже текущего.
     fn catch_up(&self) {
         let target = self.remote_version();
         let end = Instant::now() + Duration::from_secs(10);
         while self.applied.load(Ordering::SeqCst) < target && Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(10));
         }
-    }
-
-    fn remote_version(&self) -> u64 {
-        if let Some(r) = &self.raft {
-            if r.is_leader() {
-                return self.sm.version();
-            }
-        }
-        for (_, addr) in &self.conf.masters {
-            if let Ok(v) = self.agent.get(&format!("http://{addr}/_internal/state/version")).timeout(Duration::from_secs(2)).call() {
-                if let Ok(n) = v.into_string().unwrap_or_default().trim().parse::<u64>() {
-                    return n;
+        let nodes: Vec<String> = self.sm.get().nodes.values().filter(|n| n.alive).map(|n| n.addr.clone()).collect();
+        for addr in nodes {
+            while Instant::now() < end {
+                let v = self.agent.get(&format!("http://{addr}/_internal/state/applied")).timeout(Duration::from_secs(1)).call().ok().and_then(|r| r.into_string().ok()).and_then(|s| s.trim().parse::<u64>().ok());
+                match v {
+                    Some(v) if v >= target => break,
+                    None => break, // узел недоступен — его снимет лидер
+                    _ => std::thread::sleep(Duration::from_millis(10)),
                 }
             }
         }
-        self.sm.version()
+    }
+
+    /// Наибольшая версия состояния среди мастеров (лидер знает последнюю зафиксированную).
+    fn remote_version(&self) -> u64 {
+        let mut best = self.sm.version();
+        for (_, addr) in &self.conf.masters {
+            if let Ok(v) = self.agent.get(&format!("http://{addr}/_internal/state/version")).timeout(Duration::from_secs(2)).call() {
+                if let Ok(n) = v.into_string().unwrap_or_default().trim().parse::<u64>() {
+                    best = best.max(n);
+                }
+            }
+        }
+        best
     }
 
     // ------------------------------------------------------------ фоновые циклы
@@ -1227,6 +1236,9 @@ fn body(req: &Request) -> J {
 
 /// Маршруты кластерного режима. `None` — обработать как на одном узле.
 pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Response>> {
+    if parts.first() == Some(&"_snapshot") {
+        return crate::snapshot::route(n, req, parts);
+    }
     let m = req.method.as_str();
     let r = match (m, parts) {
         ("POST", ["_internal", "raft", what]) => {
@@ -1241,6 +1253,7 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         }
         ("GET", ["_internal", "raft", "status"]) => ok(n.raft.as_ref().map(|r| r.status()).unwrap_or(J::Null)),
         ("GET", ["_internal", "state", "version"]) => Ok(Response::text(200, n.sm.version().to_string())),
+        ("GET", ["_internal", "state", "applied"]) => Ok(Response::text(200, n.applied.load(Ordering::SeqCst).to_string())),
         ("GET", ["_internal", "state"]) => {
             let since: u64 = req.param("since").and_then(|x| x.parse().ok()).unwrap_or(0);
             n.sm.wait(since + 1, Duration::from_secs(2));
