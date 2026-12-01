@@ -91,6 +91,8 @@ scenario() {
   # the write index is deleted before compare: test-bench queries over _all must not see it
   curl -s -XDELETE "$URL/prodtest_writes" >/dev/null
   local cmp=$(compare)
+  # acceptable client errors (a correct error, as Elasticsearch returns it): connection reset / 503 retried by the
+  # client, partial results, and a lost scroll/PIT context on a killed node (search_context_missing_exception, 404)
   python3 - "$name" "$OUT/$name-load.json" "$ver" "$tg" "$cmp" "$BASE" >> $SUM <<'EOF'
 import json, sys
 name, lf, ver, tg, cmp, base = sys.argv[1:]
@@ -103,7 +105,7 @@ try:
     v = json.loads(ver); data = f'{v["acked"]} / {v["missing_acked"]}'; dok = v["ok"]
 except Exception:
     data, dok = ver[:60], False
-ok = dok and cmp == base and tg != "timeout" and (errs == 0 or all(k in ("conn",) or k.startswith("503") or k == "partial" for k in kinds))
+ok = dok and cmp == base and tg != "timeout" and (errs == 0 or all(k in ("conn",) or k.startswith("503") or k == "partial" or k == "404:search_context_missing_exception" for k in kinds))
 kinds_s = ", ".join(f"{k}: {n}" for k, n in sorted(kinds.items())) or "—"
 print(f"| {name} | {qps} | {errs} | {retried} | {kinds_s} | {tg} | {data} | {cmp}/{base} | {'OK' if ok else 'FAIL'} |")
 EOF
