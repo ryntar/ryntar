@@ -22,6 +22,7 @@ unicode-general-category = "1"
 unicode-normalization.workspace = true
 rust-stemmers = "1"
 mimalloc = { workspace = true }
+rustc-hash = "2"
 
 [lints]
 workspace = true

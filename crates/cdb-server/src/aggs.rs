@@ -332,8 +332,8 @@ pub struct Bucket {
 #[derive(Clone, Debug)]
 pub enum St {
     Met(Met),
-    Card(HashSet<TKey>),
-    Terms { buckets: HashMap<TKey, Bucket>, other: u64, error: u64, shard_size: usize, truncated_len: usize, pending: Vec<Vec<(TKey, Bucket)>> },
+    Card(rustc_hash::FxHashSet<TKey>),
+    Terms { buckets: rustc_hash::FxHashMap<TKey, Bucket>, other: u64, error: u64, shard_size: usize, truncated_len: usize, pending: Vec<Vec<(TKey, Bucket)>> },
     One(Box<Bucket>),
     Many(Vec<Bucket>),
     Hist(BTreeMap<i64, Bucket>, Vec<Vec<(i64, Bucket)>>),
@@ -344,8 +344,8 @@ pub enum St {
 fn new_state(d: &AggDef) -> St {
     match &d.kind {
         Kind::Metric { .. } => St::Met(Met::default()),
-        Kind::Cardinality { .. } => St::Card(HashSet::new()),
-        Kind::Terms { .. } => St::Terms { buckets: HashMap::new(), other: 0, error: 0, shard_size: 0, truncated_len: 0, pending: Vec::new() },
+        Kind::Cardinality { .. } => St::Card(rustc_hash::FxHashSet::default()),
+        Kind::Terms { .. } => St::Terms { buckets: rustc_hash::FxHashMap::default(), other: 0, error: 0, shard_size: 0, truncated_len: 0, pending: Vec::new() },
         Kind::Missing { .. } | Kind::Filter(_) => St::One(Box::new(Bucket { count: 0, subs: d.subs.iter().map(new_state).collect() })),
         Kind::Filters { named, .. } => St::Many(named.iter().map(|_| Bucket { count: 0, subs: d.subs.iter().map(new_state).collect() }).collect()),
         Kind::Range { ranges, .. } => St::Many(ranges.iter().map(|_| Bucket { count: 0, subs: d.subs.iter().map(new_state).collect() }).collect()),
@@ -440,12 +440,50 @@ fn collect_one(d: &AggDef, p: &mut Prep, s: &mut St, row: u32, score: f32, ctx: 
             }
         }
         (Kind::Cardinality { .. }, St::Card(set)) => {
+            // keyword: проверка по ссылке из кэша ключей, клон только для нового значения
+            if let Some(dv) = p.dv.as_deref() {
+                if let (Dv::K { .. }, Some(c)) = (dv, dv.code(r)) {
+                    let c = c as usize;
+                    if p.key_cache[c].is_none() {
+                        p.key_cache[c] = dv.str(r).map(|s| TKey::S(Arc::from(s)));
+                    }
+                    if let Some(k) = p.key_cache[c].as_ref() {
+                        if !set.contains(k) {
+                            set.insert(k.clone());
+                        }
+                        return Ok(());
+                    }
+                }
+            }
             if let Some(k) = key_of(p, r) {
                 // -0.0 и +0.0 — одно значение (как при хешировании long-битов sortable double в ES — нет, различны)
                 set.insert(k);
             }
         }
         (Kind::Terms { missing, .. }, St::Terms { buckets, .. }) => {
+            // быстрый путь: keyword по коду словаря — ключ берётся из кэша без клонирования
+            if p.const_key.is_none() {
+                let Prep { dv, key_cache, subs, .. } = &mut *p;
+                if let Some(dv) = dv.as_deref() {
+                    if let (Dv::K { .. }, Some(c)) = (dv, dv.code(r)) {
+                        let c = c as usize;
+                        if key_cache[c].is_none() {
+                            key_cache[c] = dv.str(r).map(|s| TKey::S(Arc::from(s)));
+                        }
+                        if let Some(k) = key_cache[c].as_ref() {
+                            let b = match buckets.get_mut(k) {
+                                Some(b) => b,
+                                None => buckets.entry(k.clone()).or_insert_with(|| Bucket { count: 0, subs: d.subs.iter().map(new_state).collect() }),
+                            };
+                            b.count += 1;
+                            for (i, sd) in d.subs.iter().enumerate() {
+                                collect_one(sd, &mut subs[i], &mut b.subs[i], row, score, ctx, st)?;
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
+            }
             let k = key_of(p, r).or_else(|| {
                 missing.as_ref().map(|m| match (m, p.field.as_ref().map(|f| &f.ty)) {
                     (J::String(s), _) => TKey::S(Arc::from(s.as_str())),
@@ -578,11 +616,8 @@ impl ShardAggs {
                         *ss = ssz;
                         let mut list: Vec<(TKey, Bucket)> = buckets.drain().collect();
                         list.retain(|(_, b)| b.count >= (*min_doc_count).min(1));
-                        sort_buckets(&mut list, order, &d.subs);
                         let total: u64 = list.iter().map(|(_, b)| b.count).sum();
-                        if list.len() > ssz {
-                            list.truncate(ssz);
-                        }
+                        top_buckets(&mut list, ssz, order, &d.subs);
                         *truncated_len = list.len();
                         let kept: u64 = list.iter().map(|(_, b)| b.count).sum();
                         *other = total - kept;
@@ -670,7 +705,22 @@ fn cmp_key(a: &TKey, b: &TKey) -> std::cmp::Ordering {
 }
 
 fn sort_buckets(list: &mut [(TKey, Bucket)], order: &[(OrderKey, bool)], subs: &[AggDef]) {
-    list.sort_by(|a, b| {
+    list.sort_by(|a, b| bucket_cmp(a, b, order, subs));
+}
+
+/// Лучшие `n` корзин в порядке `order` (линейный отбор + сортировка только отобранных).
+fn top_buckets(list: &mut Vec<(TKey, Bucket)>, n: usize, order: &[(OrderKey, bool)], subs: &[AggDef]) {
+    if n > 0 && list.len() > n {
+        list.select_nth_unstable_by(n - 1, |a, b| bucket_cmp(a, b, order, subs));
+        list.truncate(n);
+    } else if n == 0 {
+        list.clear();
+    }
+    sort_buckets(list, order, subs);
+}
+
+fn bucket_cmp(a: &(TKey, Bucket), b: &(TKey, Bucket), order: &[(OrderKey, bool)], subs: &[AggDef]) -> std::cmp::Ordering {
+    {
         for (k, desc) in order {
             let o = match k {
                 OrderKey::Count => a.1.count.cmp(&b.1.count),
@@ -687,7 +737,7 @@ fn sort_buckets(list: &mut [(TKey, Bucket)], order: &[(OrderKey, bool)], subs: &
         }
         // ES всегда добавляет _key asc как последний критерий
         cmp_key(&a.0, &b.0)
-    });
+    }
 }
 
 // ------------------------------------------------------------------ сведение шардов
@@ -726,7 +776,7 @@ fn merge_state(d: &AggDef, into: &mut St, from: St, plain: bool) {
 }
 
 /// Значение cardinality, как его оценивает ES (HyperLogLog++), по точному множеству ключей.
-fn card_estimate(set: &HashSet<TKey>, precision: u32) -> u64 {
+fn card_estimate(set: &rustc_hash::FxHashSet<TKey>, precision: u32) -> u64 {
     let hashes: Vec<u64> = set
         .iter()
         .map(|k| match k {

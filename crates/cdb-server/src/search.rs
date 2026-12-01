@@ -409,6 +409,13 @@ pub fn run_shard(t: &Target, shard_idx: usize, req: &SearchReq, specs: &[SortSpe
         None => None,
     };
     let mut doc_base = 0i64;
+    let mut worst: Option<Vec<SK>> = None;
+    // строки сегмента уже упорядочены по index.sort: если запрос сортирует по первому полю индексной
+    // сортировки в том же направлении, лучшие k строк сегмента — первые k подходящих
+    let presorted = match (specs.first(), t.index.settings.read().ok().and_then(|s| s.sort.first().cloned())) {
+        (Some(SortSpec { field: SortField::Field(f), desc, missing_first, missing_value: None }), Some((sf, sdesc))) => *f == sf && *desc == sdesc && !*missing_first,
+        _ => false,
+    };
     for (si, st) in t.snap.segs.iter().enumerate() {
         let res = ctx.eval(&req.query, st, true)?;
         let mut docs = res.docs;
@@ -424,7 +431,11 @@ pub fn run_shard(t: &Target, shard_idx: usize, req: &SearchReq, specs: &[SortSpe
         total += docs.len();
         if k > 0 {
             let srcs = key_sources(specs, &ctx, st)?;
+            let mut taken = 0usize;
             for row in &docs {
+                if presorted && taken >= k {
+                    break;
+                }
                 let score = res.scores.as_ref().map_or(f32::NAN, |s| s[row as usize]);
                 if score > max_score {
                     max_score = score;
@@ -437,11 +448,19 @@ pub fn run_shard(t: &Target, shard_idx: usize, req: &SearchReq, specs: &[SortSpe
                         continue;
                     }
                 }
+                // строки шарда идут по возрастанию doc: при равных ключах новая строка хуже худшей из лучших k
+                if let Some(w) = &worst {
+                    if cmp_keys(specs, &keys, w) != Ordering::Less {
+                        continue;
+                    }
+                }
                 cands.push(Cand { keys, shard_idx, seg: si, row, score, doc });
-            }
-            // держим только лучшие k
-            if cands.len() > 4 * k + 1024 {
-                trim(&mut cands, specs, k);
+                taken += 1;
+                // держим только лучшие k
+                if cands.len() > 4 * k + 1024 {
+                    trim(&mut cands, specs, k);
+                    worst = cands.last().map(|c| c.keys.clone());
+                }
             }
         } else if need_scores {
             if let Some(s) = &res.scores {
