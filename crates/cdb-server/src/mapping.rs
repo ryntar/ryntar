@@ -6,10 +6,17 @@ use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum FType {
-    Keyword { ignore_above: Option<usize> },
-    Text { analyzer: String, search_analyzer: Option<String> },
+    Keyword {
+        ignore_above: Option<usize>,
+    },
+    Text {
+        analyzer: String,
+        search_analyzer: Option<String>,
+    },
     /// search_as_you_type: основное поле + подполя ._2gram, ._3gram, ._index_prefix (создаются отдельными полями).
-    SearchAsYouType { analyzer: String },
+    SearchAsYouType {
+        analyzer: String,
+    },
     Long,
     Integer,
     Short,
@@ -17,7 +24,9 @@ pub enum FType {
     Double,
     Float,
     HalfFloat,
-    Date { format: String },
+    Date {
+        format: String,
+    },
     Boolean,
     GeoPoint,
     GeoShape,
@@ -43,7 +52,10 @@ impl FType {
         }
     }
     pub fn is_integer(&self) -> bool {
-        matches!(self, FType::Long | FType::Integer | FType::Short | FType::Byte | FType::Date { .. } | FType::Boolean)
+        matches!(
+            self,
+            FType::Long | FType::Integer | FType::Short | FType::Byte | FType::Date { .. } | FType::Boolean
+        )
     }
     pub fn is_float(&self) -> bool {
         matches!(self, FType::Double | FType::Float | FType::HalfFloat)
@@ -67,7 +79,8 @@ pub struct FieldDef {
     pub source_path: String,
     /// Для подполей search_as_you_type: размер шингла (2, 3) или 0; 255 — поле префиксов.
     pub shingle: u8,
-    /// Ограничение длины (для text-подполей с analyzer поверх keyword не используется).
+    /// `index: false` из маппинга (сохраняется для вывода; поиск по таким полям не ограничивается)
+    #[allow(dead_code)]
     pub index: bool,
 }
 
@@ -91,12 +104,18 @@ pub enum Dynamic {
 }
 
 fn date_format(v: &J) -> String {
-    v.get("format").and_then(|f| f.as_str()).unwrap_or("strict_date_optional_time||epoch_millis").to_string()
+    v.get("format")
+        .and_then(|f| f.as_str())
+        .unwrap_or("strict_date_optional_time||epoch_millis")
+        .to_string()
 }
 
 impl Mapping {
     pub fn new() -> Self {
-        Mapping { next_col: 1, ..Default::default() } // колонка 0 — _id
+        Mapping {
+            next_col: 1,
+            ..Default::default()
+        } // колонка 0 — _id
     }
 
     fn alloc(&mut self, n: u32) -> u32 {
@@ -107,10 +126,19 @@ impl Mapping {
 
     fn parse_type(path: &str, v: &J) -> EsResult<Option<FType>> {
         let t = v.get("type").and_then(|t| t.as_str()).unwrap_or("object");
-        let analyzer = v.get("analyzer").and_then(|a| a.as_str()).unwrap_or("standard").to_string();
+        let analyzer = v
+            .get("analyzer")
+            .and_then(|a| a.as_str())
+            .unwrap_or("standard")
+            .to_string();
         Ok(Some(match t {
-            "keyword" | "constant_keyword" | "wildcard" => FType::Keyword { ignore_above: v.get("ignore_above").and_then(|x| x.as_u64()).map(|x| x as usize) },
-            "text" | "match_only_text" => FType::Text { analyzer, search_analyzer: v.get("search_analyzer").and_then(|a| a.as_str()).map(String::from) },
+            "keyword" | "constant_keyword" | "wildcard" => FType::Keyword {
+                ignore_above: v.get("ignore_above").and_then(|x| x.as_u64()).map(|x| x as usize),
+            },
+            "text" | "match_only_text" => FType::Text {
+                analyzer,
+                search_analyzer: v.get("search_analyzer").and_then(|a| a.as_str()).map(String::from),
+            },
             "search_as_you_type" => FType::SearchAsYouType { analyzer },
             "long" | "unsigned_long" => FType::Long,
             "integer" => FType::Integer,
@@ -124,7 +152,11 @@ impl Mapping {
             "geo_point" => FType::GeoPoint,
             "geo_shape" | "shape" => FType::GeoShape,
             "object" | "nested" | "flattened" => return Ok(None),
-            other => return Err(EsError::mapper_parsing(format!("No handler for type [{other}] declared on field [{path}]"))),
+            other => {
+                return Err(EsError::mapper_parsing(format!(
+                    "No handler for type [{other}] declared on field [{path}]"
+                )))
+            }
         }))
     }
 
@@ -149,16 +181,32 @@ impl Mapping {
             return Ok(());
         }
         let col = self.alloc(Self::cols_for(&ty));
-        self.fields.insert(path.to_string(), FieldDef { path: path.to_string(), ty, col, source_path: source_path.to_string(), shingle, index: true });
+        self.fields.insert(
+            path.to_string(),
+            FieldDef {
+                path: path.to_string(),
+                ty,
+                col,
+                source_path: source_path.to_string(),
+                shingle,
+                index: true,
+            },
+        );
         Ok(())
     }
 
     /// Разобрать `properties` (рекурсивно, с префиксом).
     pub fn merge_properties(&mut self, prefix: &str, props: &Map<String, J>) -> EsResult<()> {
         for (name, v) in props {
-            let path = if prefix.is_empty() { name.clone() } else { format!("{prefix}.{name}") };
+            let path = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}.{name}")
+            };
             if !v.is_object() {
-                return Err(EsError::mapper_parsing(format!("Expected map for property [fields] on field [{name}] but got a class java.lang.String")));
+                return Err(EsError::mapper_parsing(format!(
+                    "Expected map for property [fields] on field [{name}] but got a class java.lang.String"
+                )));
             }
             match Self::parse_type(&path, v)? {
                 None => {
@@ -176,7 +224,15 @@ impl Mapping {
                     self.add_field(&path, ty, &path, 0)?;
                     if sayt {
                         for (suffix, sh) in [("._2gram", 2u8), ("._3gram", 3), ("._index_prefix", 255)] {
-                            self.add_field(&format!("{path}{suffix}"), FType::Text { analyzer: analyzer.clone(), search_analyzer: None }, &path, sh)?;
+                            self.add_field(
+                                &format!("{path}{suffix}"),
+                                FType::Text {
+                                    analyzer: analyzer.clone(),
+                                    search_analyzer: None,
+                                },
+                                &path,
+                                sh,
+                            )?;
                         }
                     }
                     if let Some(fs) = v.get("fields").and_then(|f| f.as_object()) {
@@ -229,7 +285,11 @@ impl Mapping {
             Dynamic::False => return Ok(None),
             Dynamic::Strict => {
                 let name = path.rsplit('.').next().unwrap_or(path);
-                return Err(EsError::new(400, "strict_dynamic_mapping_exception", format!("[{path}] dynamic introduction of [{name}] within [_doc] is not allowed")));
+                return Err(EsError::new(
+                    400,
+                    "strict_dynamic_mapping_exception",
+                    format!("[{path}] dynamic introduction of [{name}] within [_doc] is not allowed"),
+                ));
             }
             Dynamic::True => {}
         }
@@ -243,16 +303,37 @@ impl Mapping {
         };
         let name = path.rsplit('.').next().unwrap_or(path);
         for (_, t) in self.dynamic_templates.clone() {
-            let ok_type = t.get("match_mapping_type").and_then(|x| x.as_str()).is_none_or(|x| x == "*" || x == mtype);
-            let ok_name = t.get("match").and_then(|x| x.as_str()).is_none_or(|p| crate::util::wildcard(p, name));
-            let ok_path = t.get("path_match").and_then(|x| x.as_str()).is_none_or(|p| crate::util::wildcard(p, path));
-            let ok_un = t.get("unmatch").and_then(|x| x.as_str()).is_none_or(|p| !crate::util::wildcard(p, name));
+            let ok_type = t
+                .get("match_mapping_type")
+                .and_then(|x| x.as_str())
+                .is_none_or(|x| x == "*" || x == mtype);
+            let ok_name = t
+                .get("match")
+                .and_then(|x| x.as_str())
+                .is_none_or(|p| crate::util::wildcard(p, name));
+            let ok_path = t
+                .get("path_match")
+                .and_then(|x| x.as_str())
+                .is_none_or(|p| crate::util::wildcard(p, path));
+            let ok_un = t
+                .get("unmatch")
+                .and_then(|x| x.as_str())
+                .is_none_or(|p| !crate::util::wildcard(p, name));
             if ok_type && ok_name && ok_path && ok_un {
                 if let Some(m) = t.get("mapping") {
                     let mut m = m.clone();
                     if let Some(o) = m.as_object_mut() {
                         if o.get("type").and_then(|x| x.as_str()) == Some("{dynamic_type}") {
-                            o.insert("type".into(), J::String(if mtype == "string" { "keyword".into() } else if mtype == "double" { "float".into() } else { mtype.into() }));
+                            o.insert(
+                                "type".into(),
+                                J::String(if mtype == "string" {
+                                    "keyword".into()
+                                } else if mtype == "double" {
+                                    "float".into()
+                                } else {
+                                    mtype.into()
+                                }),
+                            );
                         }
                     }
                     let mut props = Map::new();
@@ -266,7 +347,10 @@ impl Mapping {
         match mtype {
             "string" => {
                 // ES: text + подполе keyword с ignore_above 256
-                self.merge_flat(path, json!({"type": "text", "fields": {"keyword": {"type": "keyword", "ignore_above": 256}}}))?;
+                self.merge_flat(
+                    path,
+                    json!({"type": "text", "fields": {"keyword": {"type": "keyword", "ignore_above": 256}}}),
+                )?;
             }
             "boolean" => self.merge_flat(path, json!({"type": "boolean"}))?,
             "double" => self.merge_flat(path, json!({"type": "float"}))?,
@@ -297,7 +381,10 @@ impl Mapping {
         if !pattern.contains('*') {
             return self.fields.get(pattern).into_iter().collect();
         }
-        self.fields.values().filter(|f| crate::util::wildcard(pattern, &f.path)).collect()
+        self.fields
+            .values()
+            .filter(|f| crate::util::wildcard(pattern, &f.path))
+            .collect()
     }
 
     /// Представление для GET _mapping (близкое к тому, что хранит ES).
@@ -311,7 +398,10 @@ impl Mapping {
                 FType::Keyword { ignore_above: Some(n) } => {
                     def.insert("ignore_above".into(), json!(n));
                 }
-                FType::Text { analyzer, search_analyzer } => {
+                FType::Text {
+                    analyzer,
+                    search_analyzer,
+                } => {
                     if analyzer != "standard" {
                         def.insert("analyzer".into(), json!(analyzer));
                     }
@@ -327,7 +417,11 @@ impl Mapping {
                 }
                 _ => {}
             }
-            let subs: Vec<&FieldDef> = self.fields.values().filter(|s| s.source_path == f.path && s.path != f.path && s.shingle == 0).collect();
+            let subs: Vec<&FieldDef> = self
+                .fields
+                .values()
+                .filter(|s| s.source_path == f.path && s.path != f.path && s.shingle == 0)
+                .collect();
             if !subs.is_empty() {
                 let mut fs = Map::new();
                 for s in subs {
@@ -350,10 +444,20 @@ impl Mapping {
         }
         let mut m = Map::new();
         if self.dynamic != Dynamic::True {
-            m.insert("dynamic".into(), J::String(if self.dynamic == Dynamic::Strict { "strict".into() } else { "false".into() }));
+            m.insert(
+                "dynamic".into(),
+                J::String(if self.dynamic == Dynamic::Strict {
+                    "strict".into()
+                } else {
+                    "false".into()
+                }),
+            );
         }
         if !self.dynamic_templates.is_empty() {
-            m.insert("dynamic_templates".into(), J::Array(self.dynamic_templates.iter().map(|(k, v)| json!({ k: v })).collect()));
+            m.insert(
+                "dynamic_templates".into(),
+                J::Array(self.dynamic_templates.iter().map(|(k, v)| json!({ k: v })).collect()),
+            );
         }
         if !root.is_empty() {
             m.insert("properties".into(), J::Object(root));
@@ -368,7 +472,9 @@ fn insert_path(root: &mut Map<String, J>, path: &str, def: J) {
             root.insert(path.to_string(), def);
         }
         Some((head, rest)) => {
-            let e = root.entry(head.to_string()).or_insert_with(|| json!({"properties": {}}));
+            let e = root
+                .entry(head.to_string())
+                .or_insert_with(|| json!({"properties": {}}));
             if let Some(p) = e.as_object_mut().and_then(|o| {
                 o.entry("properties").or_insert_with(|| J::Object(Map::new()));
                 o.get_mut("properties")
@@ -401,7 +507,11 @@ pub fn flatten_settings(prefix: &str, v: &J, out: &mut BTreeMap<String, J>) {
     match v {
         J::Object(o) => {
             for (k, x) in o {
-                let p = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
+                let p = if prefix.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{prefix}.{k}")
+                };
                 if p == "index.analysis" || p == "analysis" {
                     out.insert("index.analysis".into(), x.clone());
                     continue;
@@ -410,7 +520,11 @@ pub fn flatten_settings(prefix: &str, v: &J, out: &mut BTreeMap<String, J>) {
             }
         }
         _ => {
-            let key = if prefix.starts_with("index.") { prefix.to_string() } else { format!("index.{prefix}") };
+            let key = if prefix.starts_with("index.") {
+                prefix.to_string()
+            } else {
+                format!("index.{prefix}")
+            };
             out.insert(key, v.clone());
         }
     }
@@ -438,15 +552,24 @@ impl Settings {
         flatten_settings("", v, &mut flat);
         let shards = num(flat.get("index.number_of_shards")).unwrap_or(1) as u32;
         if shards == 0 || shards > 1024 {
-            return Err(EsError::illegal(format!("Failed to parse value [{shards}] for setting [index.number_of_shards] must be >= 1")));
+            return Err(EsError::illegal(format!(
+                "Failed to parse value [{shards}] for setting [index.number_of_shards] must be >= 1"
+            )));
         }
         let fields = as_list(flat.get("index.sort.field"));
         let orders = as_list(flat.get("index.sort.order"));
-        let sort = fields.iter().enumerate().map(|(i, f)| (f.clone(), orders.get(i).map(|o| o == "desc").unwrap_or(false))).collect();
+        let sort = fields
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.clone(), orders.get(i).map(|o| o == "desc").unwrap_or(false)))
+            .collect();
         Ok(Settings {
             shards,
             replicas: num(flat.get("index.number_of_replicas")).unwrap_or(1) as u32,
-            refresh_interval: flat.get("index.refresh_interval").and_then(|x| x.as_str()).map(String::from),
+            refresh_interval: flat
+                .get("index.refresh_interval")
+                .and_then(|x| x.as_str())
+                .map(String::from),
             max_result_window: num(flat.get("index.max_result_window")).unwrap_or(10_000) as usize,
             total_fields_limit: num(flat.get("index.mapping.total_fields.limit")).unwrap_or(1000) as usize,
             sort,
@@ -463,7 +586,11 @@ impl Settings {
         flatten_settings("", v, &mut flat);
         for (k, x) in &flat {
             match k.as_str() {
-                "index.number_of_shards" => return Err(EsError::illegal("final index setting [index.number_of_shards], not updateable")),
+                "index.number_of_shards" => {
+                    return Err(EsError::illegal(
+                        "final index setting [index.number_of_shards], not updateable",
+                    ))
+                }
                 "index.refresh_interval" => self.refresh_interval = x.as_str().map(String::from),
                 "index.number_of_replicas" => self.replicas = num(Some(x)).unwrap_or(self.replicas as u64) as u32,
                 "index.max_result_window" => self.max_result_window = num(Some(x)).unwrap_or(10_000) as usize,
@@ -489,12 +616,15 @@ impl Settings {
                 if key == "analysis" || key.starts_with("analysis.") {
                     continue;
                 }
-                idx.insert(key.to_string(), match v {
-                    J::Number(n) => J::String(n.to_string()),
-                    J::Bool(b) => J::String(b.to_string()),
-                    J::Array(a) => J::Array(a.clone()),
-                    other => other.clone(),
-                });
+                idx.insert(
+                    key.to_string(),
+                    match v {
+                        J::Number(n) => J::String(n.to_string()),
+                        J::Bool(b) => J::String(b.to_string()),
+                        J::Array(a) => J::Array(a.clone()),
+                        other => other.clone(),
+                    },
+                );
             }
         }
         idx.insert("number_of_shards".into(), J::String(self.shards.to_string()));

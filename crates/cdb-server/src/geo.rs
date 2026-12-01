@@ -90,21 +90,35 @@ fn on_seg(a: (f64, f64), b: (f64, f64), p: (f64, f64)) -> bool {
     p.0 >= a.0.min(b.0) && p.0 <= a.0.max(b.0) && p.1 >= a.1.min(b.1) && p.1 <= a.1.max(b.1)
 }
 fn segs_intersect(p1: (f64, f64), p2: (f64, f64), q1: (f64, f64), q2: (f64, f64)) -> bool {
-    let (d1, d2, d3, d4) = (orient(q1, q2, p1), orient(q1, q2, p2), orient(p1, p2, q1), orient(p1, p2, q2));
+    let (d1, d2, d3, d4) = (
+        orient(q1, q2, p1),
+        orient(q1, q2, p2),
+        orient(p1, p2, q1),
+        orient(p1, p2, q2),
+    );
     if ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0)) && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0)) {
         return true;
     }
-    (d1 == 0.0 && on_seg(q1, q2, p1)) || (d2 == 0.0 && on_seg(q1, q2, p2)) || (d3 == 0.0 && on_seg(p1, p2, q1)) || (d4 == 0.0 && on_seg(p1, p2, q2))
+    (d1 == 0.0 && on_seg(q1, q2, p1))
+        || (d2 == 0.0 && on_seg(q1, q2, p2))
+        || (d3 == 0.0 && on_seg(p1, p2, q1))
+        || (d4 == 0.0 && on_seg(p1, p2, q2))
 }
 
 fn polys_intersect(a: &[Rings], b: &[Rings]) -> bool {
     for pa in a {
         for pb in b {
             // вершина одного внутри другого
-            if pa.first().and_then(|r| r.first()).is_some_and(|&(x, y)| point_in_poly(x, y, pb) || pb.first().is_some_and(|r| r.len() == 1 && r[0] == (x, y))) {
+            if pa.first().and_then(|r| r.first()).is_some_and(|&(x, y)| {
+                point_in_poly(x, y, pb) || pb.first().is_some_and(|r| r.len() == 1 && r[0] == (x, y))
+            }) {
                 return true;
             }
-            if pb.first().and_then(|r| r.first()).is_some_and(|&(x, y)| point_in_poly(x, y, pa)) {
+            if pb
+                .first()
+                .and_then(|r| r.first())
+                .is_some_and(|&(x, y)| point_in_poly(x, y, pa))
+            {
                 return true;
             }
             for ra in pa {
@@ -127,14 +141,21 @@ fn polys_intersect(a: &[Rings], b: &[Rings]) -> bool {
 }
 
 fn rect(left: f64, bottom: f64, right: f64, top: f64) -> Rings {
-    vec![vec![(left, bottom), (right, bottom), (right, top), (left, top), (left, bottom)]]
+    vec![vec![
+        (left, bottom),
+        (right, bottom),
+        (right, top),
+        (left, top),
+        (left, bottom),
+    ]]
 }
 
 pub fn shape_intersects_box(shape: &[Rings], top: f64, left: f64, bottom: f64, right: f64) -> bool {
     if left <= right {
         polys_intersect(shape, &[rect(left, bottom, right, top)])
     } else {
-        polys_intersect(shape, &[rect(left, bottom, 180.0, top)]) || polys_intersect(shape, &[rect(-180.0, bottom, right, top)])
+        polys_intersect(shape, &[rect(left, bottom, 180.0, top)])
+            || polys_intersect(shape, &[rect(-180.0, bottom, right, top)])
     }
 }
 

@@ -25,22 +25,102 @@ pub enum Fuzz {
 pub enum Q {
     MatchAll(f32),
     MatchNone,
-    Term { field: String, value: J, boost: f32 },
-    Terms { field: String, values: Vec<J>, boost: f32 },
-    Range { field: String, gt: Option<J>, gte: Option<J>, lt: Option<J>, lte: Option<J>, boost: f32 },
-    Exists { field: String, boost: f32 },
+    Term {
+        field: String,
+        value: J,
+        boost: f32,
+    },
+    Terms {
+        field: String,
+        values: Vec<J>,
+        boost: f32,
+    },
+    Range {
+        field: String,
+        gt: Option<J>,
+        gte: Option<J>,
+        lt: Option<J>,
+        lte: Option<J>,
+        boost: f32,
+    },
+    Exists {
+        field: String,
+        boost: f32,
+    },
     Ids(Vec<String>),
-    Prefix { field: String, value: String, boost: f32 },
-    Bool { must: Vec<Q>, filter: Vec<Q>, should: Vec<Q>, must_not: Vec<Q>, msm: Option<J>, boost: f32 },
-    ConstantScore { filter: Box<Q>, boost: f32 },
-    DisMax { queries: Vec<Q>, tie: f32, boost: f32 },
-    Match { field: String, query: String, and: bool, fuzz: Fuzz, prefix_length: usize, max_expansions: usize, msm: Option<J>, boost: f32, analyzer: Option<String> },
-    MatchPhrase { field: String, query: String, slop: u32, boost: f32, analyzer: Option<String> },
-    MatchPhrasePrefix { field: String, query: String, boost: f32 },
-    MultiMatch { fields: Vec<(String, f32)>, query: String, typ: String, and: bool, fuzz: Fuzz, prefix_length: usize, tie: f32, boost: f32 },
-    BoolPrefix { field: String, query: String, boost: f32 },
-    GeoBox { field: String, top: f64, left: f64, bottom: f64, right: f64 },
-    GeoShape { field: String, rings: Vec<Vec<Vec<(f64, f64)>>>, relation: String },
+    Prefix {
+        field: String,
+        value: String,
+        boost: f32,
+    },
+    Bool {
+        must: Vec<Q>,
+        filter: Vec<Q>,
+        should: Vec<Q>,
+        must_not: Vec<Q>,
+        msm: Option<J>,
+        boost: f32,
+    },
+    ConstantScore {
+        filter: Box<Q>,
+        boost: f32,
+    },
+    DisMax {
+        queries: Vec<Q>,
+        tie: f32,
+        boost: f32,
+    },
+    Match {
+        field: String,
+        query: String,
+        and: bool,
+        fuzz: Fuzz,
+        prefix_length: usize,
+        max_expansions: usize,
+        msm: Option<J>,
+        boost: f32,
+        analyzer: Option<String>,
+    },
+    MatchPhrase {
+        field: String,
+        query: String,
+        slop: u32,
+        boost: f32,
+        analyzer: Option<String>,
+    },
+    #[allow(dead_code)]
+    MatchPhrasePrefix {
+        field: String,
+        query: String,
+        boost: f32,
+    },
+    MultiMatch {
+        fields: Vec<(String, f32)>,
+        query: String,
+        typ: String,
+        and: bool,
+        fuzz: Fuzz,
+        prefix_length: usize,
+        tie: f32,
+        boost: f32,
+    },
+    BoolPrefix {
+        field: String,
+        query: String,
+        boost: f32,
+    },
+    GeoBox {
+        field: String,
+        top: f64,
+        left: f64,
+        bottom: f64,
+        right: f64,
+    },
+    GeoShape {
+        field: String,
+        rings: Vec<Vec<Vec<(f64, f64)>>>,
+        relation: String,
+    },
 }
 
 fn boost_of(v: &J) -> f32 {
@@ -49,11 +129,18 @@ fn boost_of(v: &J) -> f32 {
 
 /// `{field: value}` или `{field: {value/query: .., ...}}` → (поле, параметры)
 fn single_field<'a>(name: &str, v: &'a J) -> EsResult<(String, &'a J)> {
-    let o = v.as_object().ok_or_else(|| EsError::parsing(format!("[{name}] query malformed, no start_object after query name")))?;
+    let o = v
+        .as_object()
+        .ok_or_else(|| EsError::parsing(format!("[{name}] query malformed, no start_object after query name")))?;
     let mut it = o.iter().filter(|(k, _)| k.as_str() != "boost" && k.as_str() != "_name");
-    let (f, p) = it.next().ok_or_else(|| EsError::illegal(format!("[{name}] query doesn't support multiple fields, found none")))?;
+    let (f, p) = it
+        .next()
+        .ok_or_else(|| EsError::illegal(format!("[{name}] query doesn't support multiple fields, found none")))?;
     if it.next().is_some() {
-        return Err(EsError::parsing(format!("[{name}] query doesn't support multiple fields, found [{}] and others", f)));
+        return Err(EsError::parsing(format!(
+            "[{name}] query doesn't support multiple fields, found [{}] and others",
+            f
+        )));
     }
     Ok((f.clone(), p))
 }
@@ -61,17 +148,27 @@ fn single_field<'a>(name: &str, v: &'a J) -> EsResult<(String, &'a J)> {
 fn parse_fuzz(v: Option<&J>) -> EsResult<Fuzz> {
     Ok(match v {
         None => Fuzz::None,
-        Some(J::String(s)) if s.eq_ignore_ascii_case("auto") || s.to_ascii_uppercase().starts_with("AUTO") => Fuzz::Auto,
-        Some(J::String(s)) => Fuzz::Fixed(s.parse().map_err(|_| EsError::illegal(format!("failed to parse fuzziness [{s}]")))?),
+        Some(J::String(s)) if s.eq_ignore_ascii_case("auto") || s.to_ascii_uppercase().starts_with("AUTO") => {
+            Fuzz::Auto
+        }
+        Some(J::String(s)) => Fuzz::Fixed(
+            s.parse()
+                .map_err(|_| EsError::illegal(format!("failed to parse fuzziness [{s}]")))?,
+        ),
         Some(J::Number(n)) => Fuzz::Fixed(n.as_u64().unwrap_or(0).min(2) as u32),
         Some(other) => return Err(EsError::illegal(format!("failed to parse fuzziness [{other}]"))),
     })
 }
 
 pub fn parse(v: &J) -> EsResult<Q> {
-    let o = v.as_object().ok_or_else(|| EsError::parsing("query malformed, must start with start_object"))?;
+    let o = v
+        .as_object()
+        .ok_or_else(|| EsError::parsing("query malformed, must start with start_object"))?;
     if o.len() != 1 {
-        return Err(EsError::parsing(format!("[_na] query malformed, expected a single query but found {} keys", o.len())));
+        return Err(EsError::parsing(format!(
+            "[_na] query malformed, expected a single query but found {} keys",
+            o.len()
+        )));
     }
     let (name, body) = o.iter().next().ok_or_else(|| EsError::parsing("empty query"))?;
     let list = |x: Option<&J>| -> EsResult<Vec<Q>> {
@@ -87,22 +184,45 @@ pub fn parse(v: &J) -> EsResult<Q> {
         "term" => {
             let (field, p) = single_field(name, body)?;
             match p {
-                J::Object(m) => Q::Term { field, value: m.get("value").cloned().ok_or_else(|| EsError::parsing("[term] query does not support value missing"))?, boost: boost_of(p) },
-                v => Q::Term { field, value: v.clone(), boost: 1.0 },
+                J::Object(m) => Q::Term {
+                    field,
+                    value: m
+                        .get("value")
+                        .cloned()
+                        .ok_or_else(|| EsError::parsing("[term] query does not support value missing"))?,
+                    boost: boost_of(p),
+                },
+                v => Q::Term {
+                    field,
+                    value: v.clone(),
+                    boost: 1.0,
+                },
             }
         }
         "terms" => {
             let bo = boost_of(body);
             let (field, p) = single_field(name, body)?;
-            let values = p.as_array().cloned().ok_or_else(|| EsError::parsing("[terms] query does not support terms lookup by this server"))?;
-            Q::Terms { field, values, boost: bo }
+            let values = p
+                .as_array()
+                .cloned()
+                .ok_or_else(|| EsError::parsing("[terms] query does not support terms lookup by this server"))?;
+            Q::Terms {
+                field,
+                values,
+                boost: bo,
+            }
         }
         "range" => {
             let (field, p) = single_field(name, body)?;
             if p.get("format").is_some() || p.get("time_zone").is_some() {
                 return Err(EsError::unsupported("range query with format or time_zone"));
             }
-            let (mut gt, mut gte, mut lt, mut lte) = (p.get("gt").cloned(), p.get("gte").cloned(), p.get("lt").cloned(), p.get("lte").cloned());
+            let (mut gt, mut gte, mut lt, mut lte) = (
+                p.get("gt").cloned(),
+                p.get("gte").cloned(),
+                p.get("lt").cloned(),
+                p.get("lte").cloned(),
+            );
             if let Some(f) = p.get("from").filter(|x| !x.is_null()) {
                 if p.get("include_lower").and_then(|x| x.as_bool()).unwrap_or(true) {
                     gte = Some(f.clone())
@@ -118,10 +238,29 @@ pub fn parse(v: &J) -> EsResult<Q> {
                 }
             }
             let nn = |x: Option<J>| x.filter(|v| !v.is_null());
-            Q::Range { field, gt: nn(gt), gte: nn(gte), lt: nn(lt), lte: nn(lte), boost: boost_of(p) }
+            Q::Range {
+                field,
+                gt: nn(gt),
+                gte: nn(gte),
+                lt: nn(lt),
+                lte: nn(lte),
+                boost: boost_of(p),
+            }
         }
-        "exists" => Q::Exists { field: body.get("field").and_then(|f| f.as_str()).ok_or_else(|| EsError::parsing("[exists] must be provided with a [field]"))?.to_string(), boost: boost_of(body) },
-        "ids" => Q::Ids(body.get("values").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default()),
+        "exists" => Q::Exists {
+            field: body
+                .get("field")
+                .and_then(|f| f.as_str())
+                .ok_or_else(|| EsError::parsing("[exists] must be provided with a [field]"))?
+                .to_string(),
+            boost: boost_of(body),
+        },
+        "ids" => Q::Ids(
+            body.get("values")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_default(),
+        ),
         "prefix" => {
             let (field, p) = single_field(name, body)?;
             let value = match p {
@@ -129,11 +268,25 @@ pub fn parse(v: &J) -> EsResult<Q> {
                 J::String(s) => s.clone(),
                 _ => return Err(EsError::parsing("[prefix] malformed")),
             };
-            Q::Prefix { field, value, boost: boost_of(p) }
+            Q::Prefix {
+                field,
+                value,
+                boost: boost_of(p),
+            }
         }
         "bool" => {
             for k in body.as_object().into_iter().flatten().map(|(k, _)| k) {
-                if !matches!(k.as_str(), "must" | "filter" | "should" | "must_not" | "minimum_should_match" | "boost" | "_name" | "adjust_pure_negative") {
+                if !matches!(
+                    k.as_str(),
+                    "must"
+                        | "filter"
+                        | "should"
+                        | "must_not"
+                        | "minimum_should_match"
+                        | "boost"
+                        | "_name"
+                        | "adjust_pure_negative"
+                ) {
                     return Err(EsError::parsing(format!("[bool] query does not support [{k}]")));
                 }
             }
@@ -146,15 +299,31 @@ pub fn parse(v: &J) -> EsResult<Q> {
                 boost: boost_of(body),
             }
         }
-        "constant_score" => Q::ConstantScore { filter: Box::new(parse(body.get("filter").ok_or_else(|| EsError::parsing("[constant_score] requires a 'filter' element"))?)?), boost: boost_of(body) },
-        "dis_max" => Q::DisMax { queries: list(body.get("queries"))?, tie: body.get("tie_breaker").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32, boost: boost_of(body) },
+        "constant_score" => Q::ConstantScore {
+            filter: Box::new(parse(
+                body.get("filter")
+                    .ok_or_else(|| EsError::parsing("[constant_score] requires a 'filter' element"))?,
+            )?),
+            boost: boost_of(body),
+        },
+        "dis_max" => Q::DisMax {
+            queries: list(body.get("queries"))?,
+            tie: body.get("tie_breaker").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+            boost: boost_of(body),
+        },
         "match" => {
             let (field, p) = single_field(name, body)?;
             match p {
                 J::Object(m) => Q::Match {
                     field,
-                    query: m.get("query").map(json_text).ok_or_else(|| EsError::parsing("[match] requires query value"))?,
-                    and: m.get("operator").and_then(|x| x.as_str()).is_some_and(|s| s.eq_ignore_ascii_case("and")),
+                    query: m
+                        .get("query")
+                        .map(json_text)
+                        .ok_or_else(|| EsError::parsing("[match] requires query value"))?,
+                    and: m
+                        .get("operator")
+                        .and_then(|x| x.as_str())
+                        .is_some_and(|s| s.eq_ignore_ascii_case("and")),
                     fuzz: parse_fuzz(m.get("fuzziness"))?,
                     prefix_length: m.get("prefix_length").and_then(|x| x.as_u64()).unwrap_or(0) as usize,
                     max_expansions: m.get("max_expansions").and_then(|x| x.as_u64()).unwrap_or(50) as usize,
@@ -162,7 +331,17 @@ pub fn parse(v: &J) -> EsResult<Q> {
                     boost: boost_of(p),
                     analyzer: m.get("analyzer").and_then(|x| x.as_str()).map(String::from),
                 },
-                v => Q::Match { field, query: json_text(v), and: false, fuzz: Fuzz::None, prefix_length: 0, max_expansions: 50, msm: None, boost: 1.0, analyzer: None },
+                v => Q::Match {
+                    field,
+                    query: json_text(v),
+                    and: false,
+                    fuzz: Fuzz::None,
+                    prefix_length: 0,
+                    max_expansions: 50,
+                    msm: None,
+                    boost: 1.0,
+                    analyzer: None,
+                },
             }
         }
         "match_phrase" => {
@@ -175,19 +354,36 @@ pub fn parse(v: &J) -> EsResult<Q> {
                     boost: boost_of(p),
                     analyzer: m.get("analyzer").and_then(|x| x.as_str()).map(String::from),
                 },
-                v => Q::MatchPhrase { field, query: json_text(v), slop: 0, boost: 1.0, analyzer: None },
+                v => Q::MatchPhrase {
+                    field,
+                    query: json_text(v),
+                    slop: 0,
+                    boost: 1.0,
+                    analyzer: None,
+                },
             }
         }
         "match_phrase_prefix" => {
             let (field, p) = single_field(name, body)?;
-            Q::MatchPhrasePrefix { field, query: p.get("query").map(json_text).unwrap_or_else(|| json_text(p)), boost: boost_of(p) }
+            Q::MatchPhrasePrefix {
+                field,
+                query: p.get("query").map(json_text).unwrap_or_else(|| json_text(p)),
+                boost: boost_of(p),
+            }
         }
         "match_bool_prefix" => {
             let (field, p) = single_field(name, body)?;
-            Q::BoolPrefix { field, query: p.get("query").map(json_text).unwrap_or_else(|| json_text(p)), boost: boost_of(p) }
+            Q::BoolPrefix {
+                field,
+                query: p.get("query").map(json_text).unwrap_or_else(|| json_text(p)),
+                boost: boost_of(p),
+            }
         }
         "multi_match" => {
-            let query = body.get("query").map(json_text).ok_or_else(|| EsError::parsing("[multi_match] requires query"))?;
+            let query = body
+                .get("query")
+                .map(json_text)
+                .ok_or_else(|| EsError::parsing("[multi_match] requires query"))?;
             let fields = body
                 .get("fields")
                 .and_then(|f| f.as_array())
@@ -201,7 +397,11 @@ pub fn parse(v: &J) -> EsResult<Q> {
                         .collect()
                 })
                 .unwrap_or_else(|| vec![("*".to_string(), 1.0)]);
-            let typ = body.get("type").and_then(|x| x.as_str()).unwrap_or("best_fields").to_string();
+            let typ = body
+                .get("type")
+                .and_then(|x| x.as_str())
+                .unwrap_or("best_fields")
+                .to_string();
             if !matches!(typ.as_str(), "best_fields" | "most_fields" | "bool_prefix" | "phrase") {
                 return Err(EsError::unsupported(format!("multi_match type [{typ}]")));
             }
@@ -209,7 +409,10 @@ pub fn parse(v: &J) -> EsResult<Q> {
                 fields,
                 query,
                 typ,
-                and: body.get("operator").and_then(|x| x.as_str()).is_some_and(|s| s.eq_ignore_ascii_case("and")),
+                and: body
+                    .get("operator")
+                    .and_then(|x| x.as_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case("and")),
                 fuzz: parse_fuzz(body.get("fuzziness"))?,
                 prefix_length: body.get("prefix_length").and_then(|x| x.as_u64()).unwrap_or(0) as usize,
                 tie: body.get("tie_breaker").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
@@ -219,28 +422,85 @@ pub fn parse(v: &J) -> EsResult<Q> {
         "geo_bounding_box" => {
             let (field, p) = single_field(name, body)?;
             let pt = |k: &str| -> EsResult<(f64, f64)> {
-                let x = p.get(k).ok_or_else(|| EsError::parsing(format!("failed to parse [geo_bounding_box]: missing [{k}]")))?;
-                let lat = x.get("lat").and_then(|v| v.as_f64()).ok_or_else(|| EsError::parsing("geo_bounding_box: lat"))?;
-                let lon = x.get("lon").and_then(|v| v.as_f64()).ok_or_else(|| EsError::parsing("geo_bounding_box: lon"))?;
+                let x = p
+                    .get(k)
+                    .ok_or_else(|| EsError::parsing(format!("failed to parse [geo_bounding_box]: missing [{k}]")))?;
+                let lat = x
+                    .get("lat")
+                    .and_then(|v| v.as_f64())
+                    .ok_or_else(|| EsError::parsing("geo_bounding_box: lat"))?;
+                let lon = x
+                    .get("lon")
+                    .and_then(|v| v.as_f64())
+                    .ok_or_else(|| EsError::parsing("geo_bounding_box: lon"))?;
                 Ok((lat, lon))
             };
             let (tl, br) = (pt("top_left")?, pt("bottom_right")?);
-            Q::GeoBox { field, top: tl.0, left: tl.1, bottom: br.0, right: br.1 }
+            Q::GeoBox {
+                field,
+                top: tl.0,
+                left: tl.1,
+                bottom: br.0,
+                right: br.1,
+            }
         }
         "geo_shape" => {
             let (field, p) = single_field(name, body)?;
-            let shape = p.get("shape").ok_or_else(|| EsError::unsupported("geo_shape with indexed_shape"))?;
-            let rings = crate::index::parse_shape(shape).ok_or_else(|| EsError::parsing("failed to parse geo_shape shape"))?;
-            Q::GeoShape { field, rings, relation: p.get("relation").and_then(|x| x.as_str()).unwrap_or("intersects").to_string() }
+            let shape = p
+                .get("shape")
+                .ok_or_else(|| EsError::unsupported("geo_shape with indexed_shape"))?;
+            let rings =
+                crate::index::parse_shape(shape).ok_or_else(|| EsError::parsing("failed to parse geo_shape shape"))?;
+            Q::GeoShape {
+                field,
+                rings,
+                relation: p
+                    .get("relation")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("intersects")
+                    .to_string(),
+            }
         }
         // запросы ES, которые сервер знает, но не исполняет
-        other @ ("wildcard" | "regexp" | "fuzzy" | "query_string" | "simple_query_string" | "nested" | "has_child" | "has_parent"
-        | "parent_id" | "function_score" | "script_score" | "script" | "more_like_this" | "terms_set" | "intervals" | "boosting"
-        | "geo_distance" | "geo_polygon" | "geo_grid" | "distance_feature" | "rank_feature" | "knn" | "percolate" | "pinned"
-        | "wrapper" | "combined_fields" | "span_term" | "span_near" | "span_or" | "span_not" | "span_first" | "span_multi"
-        | "span_containing" | "span_within" | "field_masking_span" | "semantic" | "sparse_vector" | "text_expansion" | "shape") => {
-            return Err(EsError::unsupported(format!("query [{other}]")))
-        }
+        other @ ("wildcard"
+        | "regexp"
+        | "fuzzy"
+        | "query_string"
+        | "simple_query_string"
+        | "nested"
+        | "has_child"
+        | "has_parent"
+        | "parent_id"
+        | "function_score"
+        | "script_score"
+        | "script"
+        | "more_like_this"
+        | "terms_set"
+        | "intervals"
+        | "boosting"
+        | "geo_distance"
+        | "geo_polygon"
+        | "geo_grid"
+        | "distance_feature"
+        | "rank_feature"
+        | "knn"
+        | "percolate"
+        | "pinned"
+        | "wrapper"
+        | "combined_fields"
+        | "span_term"
+        | "span_near"
+        | "span_or"
+        | "span_not"
+        | "span_first"
+        | "span_multi"
+        | "span_containing"
+        | "span_within"
+        | "field_masking_span"
+        | "semantic"
+        | "sparse_vector"
+        | "text_expansion"
+        | "shape") => return Err(EsError::unsupported(format!("query [{other}]"))),
         other => return Err(EsError::parsing(format!("unknown query [{other}]"))),
     })
 }
@@ -283,17 +543,32 @@ fn core_value(f: &FieldDef, v: &J) -> EsResult<Option<Value>> {
             J::String(s) => s.clone().into_bytes(),
             J::Bool(b) => b.to_string().into_bytes(),
             J::Number(n) => n.to_string().into_bytes(),
-            _ => return Err(EsError::parsing(format!("[term] query does not support [{v}] for field [{}]", f.path))),
+            _ => {
+                return Err(EsError::parsing(format!(
+                    "[term] query does not support [{v}] for field [{}]",
+                    f.path
+                )))
+            }
         })),
         FType::Date { .. } => parse_date(v).map(Value::I64),
         FType::Boolean => match v {
             J::Bool(b) => Some(Value::I64(*b as i64)),
             J::String(s) if s == "true" => Some(Value::I64(1)),
             J::String(s) if s == "false" => Some(Value::I64(0)),
-            _ => return Err(EsError::illegal(format!("Can't parse boolean value [{v}], expected [true] or [false]"))),
+            _ => {
+                return Err(EsError::illegal(format!(
+                    "Can't parse boolean value [{v}], expected [true] or [false]"
+                )))
+            }
         },
         t if t.is_integer() => {
-            let x = num_value(v).ok_or_else(|| EsError::new(400, "number_format_exception", format!("For input string: \"{}\"", json_text(v))))?;
+            let x = num_value(v).ok_or_else(|| {
+                EsError::new(
+                    400,
+                    "number_format_exception",
+                    format!("For input string: \"{}\"", json_text(v)),
+                )
+            })?;
             if x.fract() != 0.0 {
                 // целое поле и дробное значение в term — совпадений нет
                 return Ok(None);
@@ -301,7 +576,13 @@ fn core_value(f: &FieldDef, v: &J) -> EsResult<Option<Value>> {
             Some(Value::I64(x as i64))
         }
         t if t.is_float() => {
-            let x = num_value(v).ok_or_else(|| EsError::new(400, "number_format_exception", format!("For input string: \"{}\"", json_text(v))))?;
+            let x = num_value(v).ok_or_else(|| {
+                EsError::new(
+                    400,
+                    "number_format_exception",
+                    format!("For input string: \"{}\"", json_text(v)),
+                )
+            })?;
             Some(Value::F64(match t {
                 FType::Float | FType::HalfFloat => x as f32 as f64,
                 _ => x,
@@ -343,7 +624,10 @@ impl<'a> ShardCtx<'a> {
         };
         Ok(match q {
             Q::MatchAll(b) => filt(all_rows(st), *b),
-            Q::MatchNone => Res { docs: RoaringBitmap::new(), scores: need.then(|| vec![0.0; rows as usize]) },
+            Q::MatchNone => Res {
+                docs: RoaringBitmap::new(),
+                scores: need.then(|| vec![0.0; rows as usize]),
+            },
             Q::Term { field, value, boost } => {
                 if let Some(f) = self.field(field).filter(|f| f.ty.is_text()) {
                     return self.text_terms(st, f, &[vec![value_text(value)]], false, *boost, need);
@@ -369,7 +653,14 @@ impl<'a> ShardCtx<'a> {
                 })?;
                 filt(docs, *boost)
             }
-            Q::Range { field, gt, gte, lt, lte, boost } => {
+            Q::Range {
+                field,
+                gt,
+                gte,
+                lt,
+                lte,
+                boost,
+            } => {
                 let docs = self.pred(st, field, |f| {
                     let conv = |x: &Option<J>| -> EsResult<Option<Value>> {
                         match x {
@@ -380,9 +671,21 @@ impl<'a> ShardCtx<'a> {
                                     if v.as_str().is_some_and(|s| s.starts_with("now")) {
                                         return Err(EsError::unsupported("date math (now) in range queries"));
                                     }
-                                    Ok(Some(Value::I64(parse_date(v).ok_or_else(|| EsError::new(400, "parse_exception", format!("failed to parse date field [{}]", value_text(v))))?)))
+                                    Ok(Some(Value::I64(parse_date(v).ok_or_else(|| {
+                                        EsError::new(
+                                            400,
+                                            "parse_exception",
+                                            format!("failed to parse date field [{}]", value_text(v)),
+                                        )
+                                    })?)))
                                 }
-                                t if t.is_numeric() => Ok(Some(Value::F64(num_value(v).ok_or_else(|| EsError::new(400, "number_format_exception", format!("For input string: \"{}\"", value_text(v))))?))),
+                                t if t.is_numeric() => Ok(Some(Value::F64(num_value(v).ok_or_else(|| {
+                                    EsError::new(
+                                        400,
+                                        "number_format_exception",
+                                        format!("For input string: \"{}\"", value_text(v)),
+                                    )
+                                })?))),
                                 _ => Ok(None),
                             },
                         }
@@ -401,7 +704,17 @@ impl<'a> ShardCtx<'a> {
                     let fix = |b: Option<(Value, bool)>, is_lo: bool| -> Option<(Value, bool)> {
                         match (b, f.ty.is_integer()) {
                             (Some((Value::F64(x), inc)), true) => {
-                                let v = if is_lo { if inc { x.ceil() } else { x.floor() + 1.0 } } else if inc { x.floor() } else { x.ceil() - 1.0 };
+                                let v = if is_lo {
+                                    if inc {
+                                        x.ceil()
+                                    } else {
+                                        x.floor() + 1.0
+                                    }
+                                } else if inc {
+                                    x.floor()
+                                } else {
+                                    x.ceil() - 1.0
+                                };
                                 Some((Value::I64(v.clamp(-9.2e18, 9.2e18) as i64), true))
                             }
                             (b, _) => b,
@@ -413,7 +726,12 @@ impl<'a> ShardCtx<'a> {
             }
             Q::Exists { field, boost } => {
                 let mut docs = RoaringBitmap::new();
-                for f in self.mapping.matching(field).into_iter().chain(self.mapping.matching(&format!("{field}.*"))) {
+                for f in self
+                    .mapping
+                    .matching(field)
+                    .into_iter()
+                    .chain(self.mapping.matching(&format!("{field}.*")))
+                {
                     if f.ty.is_text() {
                         let tf = st.seg.text_field(f, &self.index.analyzers)?;
                         for r in tf.present.iter() {
@@ -439,7 +757,12 @@ impl<'a> ShardCtx<'a> {
                 filt(docs, 1.0)
             }
             Q::Prefix { field, value, boost } => {
-                let Some(f) = self.field(field) else { return Ok(Res { docs: RoaringBitmap::new(), scores: need.then(|| vec![0.0; rows as usize]) }) };
+                let Some(f) = self.field(field) else {
+                    return Ok(Res {
+                        docs: RoaringBitmap::new(),
+                        scores: need.then(|| vec![0.0; rows as usize]),
+                    });
+                };
                 let mut docs = RoaringBitmap::new();
                 if f.ty.is_text() {
                     let tf = st.seg.text_field(f, &self.index.analyzers)?;
@@ -460,14 +783,24 @@ impl<'a> ShardCtx<'a> {
                 }
                 filt(docs, *boost)
             }
-            Q::Bool { must, filter, should, must_not, msm, boost } => self.eval_bool(st, must, filter, should, must_not, msm.as_ref(), *boost, need)?,
+            Q::Bool {
+                must,
+                filter,
+                should,
+                must_not,
+                msm,
+                boost,
+            } => self.eval_bool(st, must, filter, should, must_not, msm.as_ref(), *boost, need)?,
             Q::ConstantScore { filter, boost } => {
                 let r = self.eval(filter, st, false)?;
                 filt(r.docs, *boost)
             }
             Q::DisMax { queries, tie, boost } => {
                 let mut docs = RoaringBitmap::new();
-                let parts: Vec<Res> = queries.iter().map(|q| self.eval(q, st, true)).collect::<EsResult<_>>()?;
+                let parts: Vec<Res> = queries
+                    .iter()
+                    .map(|q| self.eval(q, st, true))
+                    .collect::<EsResult<_>>()?;
                 for p in &parts {
                     docs |= &p.docs;
                 }
@@ -488,13 +821,48 @@ impl<'a> ShardCtx<'a> {
                 });
                 Res { docs, scores }
             }
-            Q::Match { field, query, and, fuzz, prefix_length, max_expansions, msm, boost, analyzer } => {
-                self.eval_match(st, field, query, *and, fuzz, *prefix_length, *max_expansions, msm.as_ref(), *boost, analyzer.as_deref(), need)?
-            }
-            Q::MatchPhrase { field, query, slop, boost, analyzer } => self.eval_phrase(st, field, query, *slop, *boost, analyzer.as_deref(), need)?,
+            Q::Match {
+                field,
+                query,
+                and,
+                fuzz,
+                prefix_length,
+                max_expansions,
+                msm,
+                boost,
+                analyzer,
+            } => self.eval_match(
+                st,
+                field,
+                query,
+                *and,
+                fuzz,
+                *prefix_length,
+                *max_expansions,
+                msm.as_ref(),
+                *boost,
+                analyzer.as_deref(),
+                need,
+            )?,
+            Q::MatchPhrase {
+                field,
+                query,
+                slop,
+                boost,
+                analyzer,
+            } => self.eval_phrase(st, field, query, *slop, *boost, analyzer.as_deref(), need)?,
             Q::MatchPhrasePrefix { .. } => return Err(EsError::unsupported("match_phrase_prefix")),
             Q::BoolPrefix { field, query, boost } => self.eval_bool_prefix(st, field, query, *boost, need)?,
-            Q::MultiMatch { fields, query, typ, and, fuzz, prefix_length, tie, boost } => {
+            Q::MultiMatch {
+                fields,
+                query,
+                typ,
+                and,
+                fuzz,
+                prefix_length,
+                tie,
+                boost,
+            } => {
                 let mut resolved: Vec<(String, f32)> = Vec::new();
                 for (f, b) in fields {
                     for d in self.mapping.matching(f) {
@@ -504,24 +872,68 @@ impl<'a> ShardCtx<'a> {
                     }
                 }
                 if resolved.is_empty() {
-                    return Ok(Res { docs: RoaringBitmap::new(), scores: need.then(|| vec![0.0; rows as usize]) });
+                    return Ok(Res {
+                        docs: RoaringBitmap::new(),
+                        scores: need.then(|| vec![0.0; rows as usize]),
+                    });
                 }
                 let parts: Vec<Q> = resolved
                     .iter()
                     .map(|(f, b)| match typ.as_str() {
-                        "bool_prefix" => Q::BoolPrefix { field: f.clone(), query: query.clone(), boost: *b },
-                        "phrase" => Q::MatchPhrase { field: f.clone(), query: query.clone(), slop: 0, boost: *b, analyzer: None },
-                        _ => Q::Match { field: f.clone(), query: query.clone(), and: *and, fuzz: fuzz.clone(), prefix_length: *prefix_length, max_expansions: 50, msm: None, boost: *b, analyzer: None },
+                        "bool_prefix" => Q::BoolPrefix {
+                            field: f.clone(),
+                            query: query.clone(),
+                            boost: *b,
+                        },
+                        "phrase" => Q::MatchPhrase {
+                            field: f.clone(),
+                            query: query.clone(),
+                            slop: 0,
+                            boost: *b,
+                            analyzer: None,
+                        },
+                        _ => Q::Match {
+                            field: f.clone(),
+                            query: query.clone(),
+                            and: *and,
+                            fuzz: fuzz.clone(),
+                            prefix_length: *prefix_length,
+                            max_expansions: 50,
+                            msm: None,
+                            boost: *b,
+                            analyzer: None,
+                        },
                     })
                     .collect();
                 if typ == "most_fields" || typ == "bool_prefix" {
-                    let q = Q::Bool { must: vec![], filter: vec![], should: parts, must_not: vec![], msm: None, boost: *boost };
+                    let q = Q::Bool {
+                        must: vec![],
+                        filter: vec![],
+                        should: parts,
+                        must_not: vec![],
+                        msm: None,
+                        boost: *boost,
+                    };
                     self.eval(&q, st, scored)?
                 } else {
-                    self.eval(&Q::DisMax { queries: parts, tie: *tie, boost: *boost }, st, scored)?
+                    self.eval(
+                        &Q::DisMax {
+                            queries: parts,
+                            tie: *tie,
+                            boost: *boost,
+                        },
+                        st,
+                        scored,
+                    )?
                 }
             }
-            Q::GeoBox { field, top, left, bottom, right } => {
+            Q::GeoBox {
+                field,
+                top,
+                left,
+                bottom,
+                right,
+            } => {
                 let f = self.field(field);
                 let mut docs = RoaringBitmap::new();
                 if let Some(f) = f {
@@ -553,7 +965,13 @@ impl<'a> ShardCtx<'a> {
                                 }
                             }
                         }
-                        _ => return Err(EsError::new(400, "query_shard_exception", format!("field [{field}] is not a geo_point or geo_shape field"))),
+                        _ => {
+                            return Err(EsError::new(
+                                400,
+                                "query_shard_exception",
+                                format!("field [{field}] is not a geo_point or geo_shape field"),
+                            ))
+                        }
                     }
                 }
                 filt(docs, 1.0)
@@ -582,8 +1000,15 @@ impl<'a> ShardCtx<'a> {
         })
     }
 
-    fn pred(&self, st: &SegState, field: &str, mk: impl Fn(&FieldDef) -> EsResult<Option<Pred>>) -> EsResult<RoaringBitmap> {
-        let Some(f) = self.field(field) else { return Ok(RoaringBitmap::new()) };
+    fn pred(
+        &self,
+        st: &SegState,
+        field: &str,
+        mk: impl Fn(&FieldDef) -> EsResult<Option<Pred>>,
+    ) -> EsResult<RoaringBitmap> {
+        let Some(f) = self.field(field) else {
+            return Ok(RoaringBitmap::new());
+        };
         if field == "_id" {
             return Ok(RoaringBitmap::new());
         }
@@ -594,7 +1019,17 @@ impl<'a> ShardCtx<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn eval_bool(&self, st: &SegState, must: &[Q], filter: &[Q], should: &[Q], must_not: &[Q], msm: Option<&J>, boost: f32, need: bool) -> EsResult<Res> {
+    fn eval_bool(
+        &self,
+        st: &SegState,
+        must: &[Q],
+        filter: &[Q],
+        should: &[Q],
+        must_not: &[Q],
+        msm: Option<&J>,
+        boost: f32,
+        need: bool,
+    ) -> EsResult<Res> {
         let rows = st.seg.rows;
         let mut docs: Option<RoaringBitmap> = None;
         let mut scores: Option<Vec<f64>> = need.then(|| vec![0f64; rows as usize]);
@@ -684,7 +1119,10 @@ impl<'a> ShardCtx<'a> {
             return self.index.analyzers.get(a);
         }
         match &f.ty {
-            FType::Text { analyzer, search_analyzer } => self.index.analyzers.get(search_analyzer.as_deref().unwrap_or(analyzer)),
+            FType::Text {
+                analyzer,
+                search_analyzer,
+            } => self.index.analyzers.get(search_analyzer.as_deref().unwrap_or(analyzer)),
             FType::SearchAsYouType { analyzer } => self.index.analyzers.get(analyzer),
             _ => self.index.analyzers.get("keyword"),
         }
@@ -713,13 +1151,33 @@ impl<'a> ShardCtx<'a> {
     /// Дизъюнкция/конъюнкция «сегментов» запроса. Каждый сегмент — набор альтернатив (последовательностей термов):
     /// одна альтернатива из одного терма — TermQuery, несколько однословных — SynonymQuery,
     /// многословные — фразы (как QueryBuilder Lucene для графа синонимов).
-    fn text_terms(&self, st: &SegState, f: &FieldDef, segments: &[Vec<String>], and: bool, boost: f32, need: bool) -> EsResult<Res> {
-        let alts: Vec<Vec<Vec<String>>> = segments.iter().map(|s| s.iter().map(|t| vec![t.clone()]).collect()).collect();
+    fn text_terms(
+        &self,
+        st: &SegState,
+        f: &FieldDef,
+        segments: &[Vec<String>],
+        and: bool,
+        boost: f32,
+        need: bool,
+    ) -> EsResult<Res> {
+        let alts: Vec<Vec<Vec<String>>> = segments
+            .iter()
+            .map(|s| s.iter().map(|t| vec![t.clone()]).collect())
+            .collect();
         self.text_graph(st, f, &alts, and, None, boost, need)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn text_graph(&self, st: &SegState, f: &FieldDef, segs: &[Vec<Vec<String>>], and: bool, msm: Option<&J>, boost: f32, need: bool) -> EsResult<Res> {
+    fn text_graph(
+        &self,
+        st: &SegState,
+        f: &FieldDef,
+        segs: &[Vec<Vec<String>>],
+        and: bool,
+        msm: Option<&J>,
+        boost: f32,
+        need: bool,
+    ) -> EsResult<Res> {
         let rows = st.seg.rows;
         let tf = st.seg.text_field(f, &self.index.analyzers)?;
         let (dc, ttf) = if need { self.field_stats(f)? } else { (0, 0) };
@@ -733,7 +1191,22 @@ impl<'a> ShardCtx<'a> {
                 let mut docs = RoaringBitmap::new();
                 let mut sc = need.then(|| vec![0f64; rows as usize]);
                 for a in alts {
-                    let r = if a.len() == 1 { self.term_res(st, &tf, f, &a[0], boost, dc, ttf, need)? } else { self.phrase_res(st, &tf, f, a, &(0..a.len() as u32).collect::<Vec<_>>(), 0, boost, dc, ttf, need)? };
+                    let r = if a.len() == 1 {
+                        self.term_res(st, &tf, f, &a[0], boost, dc, ttf, need)?
+                    } else {
+                        self.phrase_res(
+                            st,
+                            &tf,
+                            f,
+                            a,
+                            &(0..a.len() as u32).collect::<Vec<_>>(),
+                            0,
+                            boost,
+                            dc,
+                            ttf,
+                            need,
+                        )?
+                    };
                     docs |= &r.docs;
                     if let (Some(s), Some(rs)) = (sc.as_mut(), r.scores.as_ref()) {
                         for d in &r.docs {
@@ -741,7 +1214,10 @@ impl<'a> ShardCtx<'a> {
                         }
                     }
                 }
-                Res { docs, scores: sc.map(|s| s.into_iter().map(|x| x as f32).collect()) }
+                Res {
+                    docs,
+                    scores: sc.map(|s| s.into_iter().map(|x| x as f32).collect()),
+                }
             };
             parts.push(res);
         }
@@ -749,12 +1225,26 @@ impl<'a> ShardCtx<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn term_res(&self, st: &SegState, tf: &TextField, f: &FieldDef, term: &str, boost: f32, dc: u64, ttf: u64, need: bool) -> EsResult<Res> {
+    fn term_res(
+        &self,
+        st: &SegState,
+        tf: &TextField,
+        f: &FieldDef,
+        term: &str,
+        boost: f32,
+        dc: u64,
+        ttf: u64,
+        need: bool,
+    ) -> EsResult<Res> {
         let rows = st.seg.rows;
         let mut docs = RoaringBitmap::new();
         let mut scores = need.then(|| vec![0f32; rows as usize]);
         if let Some(p) = tf.term(term) {
-            let sim = if need { Some(Bm25::new(boost, idf(self.doc_freq(f, term)?, dc), dc, ttf)) } else { None };
+            let sim = if need {
+                Some(Bm25::new(boost, idf(self.doc_freq(f, term)?, dc), dc, ttf))
+            } else {
+                None
+            };
             for (i, &d) in p.docs.iter().enumerate() {
                 if st.live(d) {
                     docs.insert(d);
@@ -769,7 +1259,17 @@ impl<'a> ShardCtx<'a> {
 
     /// SynonymQuery: один псевдотерм — частоты складываются, df = максимум, ttf = сумма.
     #[allow(clippy::too_many_arguments)]
-    fn synonym_res(&self, st: &SegState, tf: &TextField, f: &FieldDef, alts: &[Vec<String>], boost: f32, dc: u64, ttf: u64, need: bool) -> EsResult<Res> {
+    fn synonym_res(
+        &self,
+        st: &SegState,
+        tf: &TextField,
+        f: &FieldDef,
+        alts: &[Vec<String>],
+        boost: f32,
+        dc: u64,
+        ttf: u64,
+        need: bool,
+    ) -> EsResult<Res> {
         let rows = st.seg.rows;
         let mut freq: HashMap<u32, u32> = HashMap::new();
         let mut df = 0u64;
@@ -799,13 +1299,30 @@ impl<'a> ShardCtx<'a> {
 
     /// Фраза: термы с позициями (смещения внутри фразы), slop.
     #[allow(clippy::too_many_arguments)]
-    fn phrase_res(&self, st: &SegState, tf: &TextField, f: &FieldDef, terms: &[String], offs: &[u32], slop: u32, boost: f32, dc: u64, ttf: u64, need: bool) -> EsResult<Res> {
+    fn phrase_res(
+        &self,
+        st: &SegState,
+        tf: &TextField,
+        f: &FieldDef,
+        terms: &[String],
+        offs: &[u32],
+        slop: u32,
+        boost: f32,
+        dc: u64,
+        ttf: u64,
+        need: bool,
+    ) -> EsResult<Res> {
         let rows = st.seg.rows;
         let mut lists = Vec::new();
         for t in terms {
             match tf.term(t) {
                 Some(p) => lists.push(p),
-                None => return Ok(Res { docs: RoaringBitmap::new(), scores: need.then(|| vec![0.0; rows as usize]) }),
+                None => {
+                    return Ok(Res {
+                        docs: RoaringBitmap::new(),
+                        scores: need.then(|| vec![0.0; rows as usize]),
+                    })
+                }
             }
         }
         // пересечение документов
@@ -876,7 +1393,7 @@ impl<'a> ShardCtx<'a> {
             while i < terms.len() {
                 let mut hit = None;
                 for len in (1..=syn.max_len.min(terms.len() - i)).rev() {
-                    if let Some(g) = syn.index.get(&terms[i..i + len].to_vec()) {
+                    if let Some(g) = syn.index.get(&terms[i..i + len]) {
                         hit = Some((len, *g));
                         break;
                     }
@@ -898,14 +1415,41 @@ impl<'a> ShardCtx<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn eval_match(&self, st: &SegState, field: &str, query: &str, and: bool, fuzz: &Fuzz, prefix_length: usize, max_exp: usize, msm: Option<&J>, boost: f32, analyzer: Option<&str>, need: bool) -> EsResult<Res> {
+    fn eval_match(
+        &self,
+        st: &SegState,
+        field: &str,
+        query: &str,
+        and: bool,
+        fuzz: &Fuzz,
+        prefix_length: usize,
+        max_exp: usize,
+        msm: Option<&J>,
+        boost: f32,
+        analyzer: Option<&str>,
+        need: bool,
+    ) -> EsResult<Res> {
         let rows = st.seg.rows;
-        let none = || Res { docs: RoaringBitmap::new(), scores: need.then(|| vec![0.0; rows as usize]) };
+        let none = || Res {
+            docs: RoaringBitmap::new(),
+            scores: need.then(|| vec![0.0; rows as usize]),
+        };
         let Some(f) = self.field(field) else { return Ok(none()) };
         if !f.ty.is_text() {
             // match по keyword/числу — term-запрос
-            if matches!(f.ty, FType::Keyword { .. }) || f.ty.is_numeric() || matches!(f.ty, FType::Date { .. } | FType::Boolean) {
-                return self.eval(&Q::Term { field: field.into(), value: J::String(query.into()), boost }, st, need);
+            if matches!(f.ty, FType::Keyword { .. })
+                || f.ty.is_numeric()
+                || matches!(f.ty, FType::Date { .. } | FType::Boolean)
+            {
+                return self.eval(
+                    &Q::Term {
+                        field: field.into(),
+                        value: J::String(query.into()),
+                        boost,
+                    },
+                    st,
+                    need,
+                );
             }
             return Ok(none());
         }
@@ -963,13 +1507,23 @@ impl<'a> ShardCtx<'a> {
                     }
                 }
             }
-            parts.push(Res { docs, scores: sc.map(|s| s.into_iter().map(|x| x as f32).collect()) });
+            parts.push(Res {
+                docs,
+                scores: sc.map(|s| s.into_iter().map(|x| x as f32).collect()),
+            });
         }
         combine(parts, and, msm, rows, need, st)
     }
 
     /// Расширение нечёткого терма по словарю шарда: (терм, вес), не больше `max` лучших по весу.
-    fn fuzzy_expand(&self, f: &FieldDef, term: &str, edits: u32, prefix: usize, max: usize) -> EsResult<Vec<(String, f32)>> {
+    fn fuzzy_expand(
+        &self,
+        f: &FieldDef,
+        term: &str,
+        edits: u32,
+        prefix: usize,
+        max: usize,
+    ) -> EsResult<Vec<(String, f32)>> {
         let q: Vec<char> = term.chars().collect();
         let pre: String = q.iter().take(prefix).collect();
         let mut found: HashMap<String, f32> = HashMap::new();
@@ -985,24 +1539,52 @@ impl<'a> ShardCtx<'a> {
                 }
                 let ed = osa_distance(&q, &c, edits);
                 if ed <= edits {
-                    let b = if ed == 0 { 1.0 } else { 1.0 - ed as f32 / c.len().min(q.len()) as f32 };
+                    let b = if ed == 0 {
+                        1.0
+                    } else {
+                        1.0 - ed as f32 / c.len().min(q.len()) as f32
+                    };
                     found.insert(t.to_string(), b);
                 }
             }
         }
         let mut v: Vec<(String, f32)> = found.into_iter().collect();
-        v.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.as_bytes().cmp(b.0.as_bytes())));
+        v.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.0.as_bytes().cmp(b.0.as_bytes()))
+        });
         v.truncate(max);
         Ok(v)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn eval_phrase(&self, st: &SegState, field: &str, query: &str, slop: u32, boost: f32, analyzer: Option<&str>, need: bool) -> EsResult<Res> {
+    fn eval_phrase(
+        &self,
+        st: &SegState,
+        field: &str,
+        query: &str,
+        slop: u32,
+        boost: f32,
+        analyzer: Option<&str>,
+        need: bool,
+    ) -> EsResult<Res> {
         let rows = st.seg.rows;
-        let none = || Res { docs: RoaringBitmap::new(), scores: need.then(|| vec![0.0; rows as usize]) };
+        let none = || Res {
+            docs: RoaringBitmap::new(),
+            scores: need.then(|| vec![0.0; rows as usize]),
+        };
         let Some(f) = self.field(field) else { return Ok(none()) };
         if !f.ty.is_text() {
-            return self.eval(&Q::Term { field: field.into(), value: J::String(query.into()), boost }, st, need);
+            return self.eval(
+                &Q::Term {
+                    field: field.into(),
+                    value: J::String(query.into()),
+                    boost,
+                },
+                st,
+                need,
+            );
         }
         let an = self.search_analyzer(f, analyzer)?;
         let toks = an.analyze(query);
@@ -1022,7 +1604,10 @@ impl<'a> ShardCtx<'a> {
 
     fn eval_bool_prefix(&self, st: &SegState, field: &str, query: &str, boost: f32, need: bool) -> EsResult<Res> {
         let rows = st.seg.rows;
-        let none = || Res { docs: RoaringBitmap::new(), scores: need.then(|| vec![0.0; rows as usize]) };
+        let none = || Res {
+            docs: RoaringBitmap::new(),
+            scores: need.then(|| vec![0.0; rows as usize]),
+        };
         let Some(f) = self.field(field) else { return Ok(none()) };
         if !f.ty.is_text() {
             return Ok(none());
@@ -1040,7 +1625,10 @@ impl<'a> ShardCtx<'a> {
             parts.push(self.term_res(st, &tf, f, &t.term, boost, dc, ttf, need)?);
         }
         // последний терм — префикс: на поле search_as_you_type это терм поля ._index_prefix
-        let prefix_field = self.mapping.get(&format!("{}._index_prefix", f.source_path)).filter(|_| matches!(f.ty, FType::SearchAsYouType { .. }));
+        let prefix_field = self
+            .mapping
+            .get(&format!("{}._index_prefix", f.source_path))
+            .filter(|_| matches!(f.ty, FType::SearchAsYouType { .. }));
         let last_res = match prefix_field {
             Some(pf) => {
                 // ES: ConstantScore(<поле>._index_prefix:<префикс>) — счёт равен boost
@@ -1086,7 +1674,9 @@ fn parse_msm(v: &J, n: i64) -> EsResult<i64> {
         _ => return Err(EsError::parsing("minimum_should_match malformed")),
     };
     let r = if let Some(p) = s.strip_suffix('%') {
-        let p: f64 = p.parse().map_err(|_| EsError::parsing(format!("invalid minimum_should_match [{s}]")))?;
+        let p: f64 = p
+            .parse()
+            .map_err(|_| EsError::parsing(format!("invalid minimum_should_match [{s}]")))?;
         let x = (n as f64 * p / 100.0) as i64;
         if p < 0.0 {
             n + x
@@ -1094,7 +1684,9 @@ fn parse_msm(v: &J, n: i64) -> EsResult<i64> {
             x
         }
     } else {
-        let x: i64 = s.parse().map_err(|_| EsError::parsing(format!("invalid minimum_should_match [{s}]")))?;
+        let x: i64 = s
+            .parse()
+            .map_err(|_| EsError::parsing(format!("invalid minimum_should_match [{s}]")))?;
         if x < 0 {
             n + x
         } else {
@@ -1107,7 +1699,11 @@ fn parse_msm(v: &J, n: i64) -> EsResult<i64> {
 /// Объединить части (OR с minimum_should_match или AND), оценки складываются.
 fn combine(parts: Vec<Res>, and: bool, msm: Option<&J>, rows: u32, need: bool, st: &SegState) -> EsResult<Res> {
     let n = parts.len() as i64;
-    let min = if and { n } else { msm.map(|v| parse_msm(v, n)).transpose()?.unwrap_or(1).max(1) };
+    let min = if and {
+        n
+    } else {
+        msm.map(|v| parse_msm(v, n)).transpose()?.unwrap_or(1).max(1)
+    };
     let mut counts: HashMap<u32, i64> = HashMap::new();
     for p in &parts {
         for d in &p.docs {
@@ -1165,7 +1761,9 @@ fn phrase_freq(pos: &[&[u32]], offs: &[u32], slop: u32) -> f32 {
         inq[k] = false;
         Some(k)
     };
-    let top = |cur: &[i64], inq: &[bool]| -> Option<i64> { (0..n).filter(|k| inq[*k]).min_by_key(|k| key(cur, *k)).map(|k| cur[k]) };
+    let top = |cur: &[i64], inq: &[bool]| -> Option<i64> {
+        (0..n).filter(|k| inq[*k]).min_by_key(|k| key(cur, *k)).map(|k| cur[k])
+    };
     let mut freq = 0f32;
     let slop = slop as i64;
     let mut positioned = true;
@@ -1240,7 +1838,9 @@ pub const PHRASE_SEP: &str = "\u{1}";
 
 pub fn highlight_terms(q: &Q, field: &str, ctx: &ShardCtx<'_>, out: &mut Vec<String>) -> EsResult<()> {
     match q {
-        Q::Bool { must, should, filter, .. } => {
+        Q::Bool {
+            must, should, filter, ..
+        } => {
             for x in must.iter().chain(should).chain(filter) {
                 highlight_terms(x, field, ctx, out)?;
             }
@@ -1252,7 +1852,15 @@ pub fn highlight_terms(q: &Q, field: &str, ctx: &ShardCtx<'_>, out: &mut Vec<Str
         }
         Q::ConstantScore { filter, .. } => highlight_terms(filter, field, ctx, out)?,
         Q::Term { field: f, value, .. } if f == field => out.push(value_text(value)),
-        Q::Match { field: f, query, fuzz, prefix_length, max_expansions, analyzer, .. } if f == field => {
+        Q::Match {
+            field: f,
+            query,
+            fuzz,
+            prefix_length,
+            max_expansions,
+            analyzer,
+            ..
+        } if f == field => {
             if let Some(fd) = ctx.mapping.get(f) {
                 let an = ctx.search_analyzer(fd, analyzer.as_deref())?;
                 if matches!(fuzz, Fuzz::None | Fuzz::Fixed(0)) {
@@ -1279,12 +1887,21 @@ pub fn highlight_terms(q: &Q, field: &str, ctx: &ShardCtx<'_>, out: &mut Vec<Str
                                 _ => 2,
                             },
                         };
-                        out.extend(ctx.fuzzy_expand(fd, &t, edits, *prefix_length, *max_expansions)?.into_iter().map(|x| x.0));
+                        out.extend(
+                            ctx.fuzzy_expand(fd, &t, edits, *prefix_length, *max_expansions)?
+                                .into_iter()
+                                .map(|x| x.0),
+                        );
                     }
                 }
             }
         }
-        Q::MatchPhrase { field: f, query, analyzer, .. } if f == field => {
+        Q::MatchPhrase {
+            field: f,
+            query,
+            analyzer,
+            ..
+        } if f == field => {
             if let Some(fd) = ctx.mapping.get(f) {
                 // фраза подсвечивается одним фрагментом (режим weight matches в ES); термы фразы разделены \u{1}
                 let ts = ctx.search_analyzer(fd, analyzer.as_deref())?.terms(query);
@@ -1293,13 +1910,34 @@ pub fn highlight_terms(q: &Q, field: &str, ctx: &ShardCtx<'_>, out: &mut Vec<Str
                 }
             }
         }
-        Q::MultiMatch { fields, query, typ, fuzz, prefix_length, .. } => {
+        Q::MultiMatch {
+            fields,
+            query,
+            typ,
+            fuzz,
+            prefix_length,
+            ..
+        } => {
             for (pat, _) in fields {
                 if crate::util::wildcard(pat, field) || pat == field {
                     let sub = if typ == "bool_prefix" {
-                        Q::BoolPrefix { field: field.into(), query: query.clone(), boost: 1.0 }
+                        Q::BoolPrefix {
+                            field: field.into(),
+                            query: query.clone(),
+                            boost: 1.0,
+                        }
                     } else {
-                        Q::Match { field: field.into(), query: query.clone(), and: false, fuzz: fuzz.clone(), prefix_length: *prefix_length, max_expansions: 50, msm: None, boost: 1.0, analyzer: None }
+                        Q::Match {
+                            field: field.into(),
+                            query: query.clone(),
+                            and: false,
+                            fuzz: fuzz.clone(),
+                            prefix_length: *prefix_length,
+                            max_expansions: 50,
+                            msm: None,
+                            boost: 1.0,
+                            analyzer: None,
+                        }
                     };
                     highlight_terms(&sub, field, ctx, out)?;
                 }

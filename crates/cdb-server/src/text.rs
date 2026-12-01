@@ -12,7 +12,9 @@ pub struct TextVals {
 
 impl TextVals {
     pub fn from_rows(v: Vec<Option<Vec<String>>>) -> Self {
-        TextVals { rows: v.into_iter().map(|r| r.map(|x| x.into_boxed_slice())).collect() }
+        TextVals {
+            rows: v.into_iter().map(|r| r.map(|x| x.into_boxed_slice())).collect(),
+        }
     }
     pub fn get(&self, row: u32) -> Option<&[String]> {
         self.rows.get(row as usize).and_then(|r| r.as_deref())
@@ -42,6 +44,8 @@ pub struct TextField {
     pub norms: Vec<u8>,
     pub doc_count: u64,
     pub sum_ttf: u64,
+    /// анализатор приближённый (словарные письменности), см. compatibility.md
+    #[allow(dead_code)]
     pub approximate: bool,
     /// строки, где у поля есть значение (для exists)
     pub present: roaring::RoaringBitmap,
@@ -101,7 +105,12 @@ impl TextField {
         for (ti, t) in terms.iter().enumerate() {
             let mut list = map.remove(t).unwrap_or_default();
             list.sort_by_key(|x| x.0);
-            let mut p = Postings { docs: Vec::with_capacity(list.len()), freqs: Vec::with_capacity(list.len()), pos_start: vec![0], positions: Vec::new() };
+            let mut p = Postings {
+                docs: Vec::with_capacity(list.len()),
+                freqs: Vec::with_capacity(list.len()),
+                pos_start: vec![0],
+                positions: Vec::new(),
+            };
             for (d, mut pos) in list {
                 pos.sort_unstable();
                 p.docs.push(d);
@@ -112,7 +121,16 @@ impl TextField {
             postings.push(p);
             lookup.insert(t.clone(), ti as u32);
         }
-        Ok(TextField { terms, postings, lookup, norms, doc_count, sum_ttf, approximate: an.approximate, present })
+        Ok(TextField {
+            terms,
+            postings,
+            lookup,
+            norms,
+            doc_count,
+            sum_ttf,
+            approximate: an.approximate,
+            present,
+        })
     }
 
     pub fn term(&self, t: &str) -> Option<&Postings> {
@@ -121,7 +139,11 @@ impl TextField {
     /// Термы с префиксом (в порядке словаря).
     pub fn prefix<'a>(&'a self, p: &'a str) -> impl Iterator<Item = (usize, &'a str)> + 'a {
         let start = self.terms.partition_point(|t| t.as_bytes() < p.as_bytes());
-        self.terms[start..].iter().enumerate().take_while(move |(_, t)| t.starts_with(p)).map(move |(i, t)| (start + i, t.as_str()))
+        self.terms[start..]
+            .iter()
+            .enumerate()
+            .take_while(move |(_, t)| t.starts_with(p))
+            .map(move |(i, t)| (start + i, t.as_str()))
     }
 }
 
@@ -140,7 +162,12 @@ pub fn shingle_for(shingle: u8, toks: Vec<crate::analysis::Token>) -> Vec<crate:
                     let chars: Vec<(usize, char)> = term.char_indices().collect();
                     for len in 1..=20usize.min(chars.len()) {
                         let e = chars[len - 1].0 + chars[len - 1].1.len_utf8();
-                        out.push(Token { term: term[..e].to_string(), pos: toks[i].pos, start: w[0].start, end: w[n - 1].end });
+                        out.push(Token {
+                            term: term[..e].to_string(),
+                            pos: toks[i].pos,
+                            start: w[0].start,
+                            end: w[n - 1].end,
+                        });
                     }
                 }
             }
@@ -214,13 +241,20 @@ pub struct Bm25 {
 
 impl Bm25 {
     pub fn new(boost: f32, idf: f32, doc_count: u64, sum_ttf: u64) -> Bm25 {
-        let avgdl = if doc_count == 0 { 1.0 } else { (sum_ttf as f64 / doc_count as f64) as f32 };
+        let avgdl = if doc_count == 0 {
+            1.0
+        } else {
+            (sum_ttf as f64 / doc_count as f64) as f32
+        };
         let mut cache = [0f32; 256];
         for (i, c) in cache.iter_mut().enumerate() {
             *c = 1.0 / (K1 * ((1.0 - B) + B * byte4_to_int(i as u8) as f32 / avgdl));
         }
         // как в ES 9 (Lucene BM25Similarity с множителем k1 + 1 в весе)
-        Bm25 { weight: boost * idf * (K1 + 1.0), cache }
+        Bm25 {
+            weight: boost * idf * (K1 + 1.0),
+            cache,
+        }
     }
     #[inline]
     pub fn score(&self, freq: f32, norm: u8) -> f32 {

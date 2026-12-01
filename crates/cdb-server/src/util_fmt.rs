@@ -15,7 +15,12 @@ pub fn date_string(ms: i64) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + i64::from(m <= 2);
-    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{milli:03}Z", rem / 3600, rem % 3600 / 60, rem % 60)
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{milli:03}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
 }
 
 /// Дни эпохи → (год, месяц 1..12, день).
@@ -67,7 +72,10 @@ mod tests {
         assert_eq!(date_string(month_floor(t, 1)), "2025-05-01T00:00:00.000Z");
         assert_eq!(date_string(month_floor(t, 3)), "2025-04-01T00:00:00.000Z");
         assert_eq!(date_string(month_floor(t, 12)), "2025-01-01T00:00:00.000Z");
-        assert_eq!(date_string(add_months(month_floor(t, 1), 8)), "2026-01-01T00:00:00.000Z");
+        assert_eq!(
+            date_string(add_months(month_floor(t, 1), 8)),
+            "2026-01-01T00:00:00.000Z"
+        );
         assert_eq!(civil_from_days(0), (1970, 1, 1));
     }
 }

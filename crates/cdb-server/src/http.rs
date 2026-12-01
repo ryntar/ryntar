@@ -21,10 +21,17 @@ pub struct Request {
 
 impl Request {
     pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
     }
     pub fn param(&self, name: &str) -> Option<&str> {
-        self.query.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+        self.query
+            .iter()
+            .rev()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
     }
     pub fn flag(&self, name: &str) -> bool {
         matches!(self.param(name), Some("" | "true"))
@@ -40,10 +47,20 @@ pub struct Response {
 
 impl Response {
     pub fn json(status: u16, body: Vec<u8>) -> Self {
-        Response { status, body, content_type: "application/json", headers: Vec::new() }
+        Response {
+            status,
+            body,
+            content_type: "application/json",
+            headers: Vec::new(),
+        }
     }
     pub fn text(status: u16, body: impl Into<Vec<u8>>) -> Self {
-        Response { status, body: body.into(), content_type: "text/plain; charset=UTF-8", headers: Vec::new() }
+        Response {
+            status,
+            body: body.into(),
+            content_type: "text/plain; charset=UTF-8",
+            headers: Vec::new(),
+        }
     }
 }
 
@@ -71,10 +88,16 @@ pub enum Admit {
 
 impl Gate {
     pub fn new(limits: Limits) -> Arc<Self> {
-        Arc::new(Gate { state: Mutex::new((0, 0)), cv: Condvar::new(), limits })
+        Arc::new(Gate {
+            state: Mutex::new((0, 0)),
+            cv: Condvar::new(),
+            limits,
+        })
     }
     fn enter(&self) -> Admit {
-        let Ok(mut s) = self.state.lock() else { return Admit::Rejected };
+        let Ok(mut s) = self.state.lock() else {
+            return Admit::Rejected;
+        };
         if s.0 < self.limits.max_inflight {
             s.0 += 1;
             return Admit::Ok;
@@ -105,9 +128,6 @@ impl Gate {
         }
         self.cv.notify_one();
     }
-    pub fn inflight(&self) -> usize {
-        self.state.lock().map(|s| s.0).unwrap_or(0)
-    }
 }
 
 pub type Handler = Arc<dyn Fn(&Request) -> Response + Send + Sync>;
@@ -118,8 +138,10 @@ fn decode_pct(s: &str, plus_space: bool) -> String {
     let mut i = 0;
     while i < b.len() {
         match b[i] {
-            b'%' if i + 2 < b.len() + 0 && i + 2 <= b.len() - 1 => {
-                let h = std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok());
+            b'%' if i + 2 < b.len() => {
+                let h = std::str::from_utf8(&b[i + 1..i + 3])
+                    .ok()
+                    .and_then(|h| u8::from_str_radix(h, 16).ok());
                 match h {
                     Some(v) => {
                         out.push(v);
@@ -177,7 +199,12 @@ fn read_request(r: &mut BufReader<TcpStream>, limits: &Limits) -> Result<Request
             headers.push((k.trim().to_string(), v.trim().to_string()));
         }
     }
-    let get = |n: &str| headers.iter().find(|(k, _): &&(String, String)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v.clone());
+    let get = |n: &str| {
+        headers
+            .iter()
+            .find(|(k, _): &&(String, String)| k.eq_ignore_ascii_case(n))
+            .map(|(_, v)| v.clone())
+    };
     let mut body = Vec::new();
     if get("transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked")) {
         loop {
@@ -185,7 +212,8 @@ fn read_request(r: &mut BufReader<TcpStream>, limits: &Limits) -> Result<Request
             if r.read_line(&mut sz).unwrap_or(0) == 0 {
                 return Err(ReadErr::Closed);
             }
-            let n = usize::from_str_radix(sz.trim().split(';').next().unwrap_or("0"), 16).map_err(|_| ReadErr::Bad(400, "bad chunk size".into()))?;
+            let n = usize::from_str_radix(sz.trim().split(';').next().unwrap_or("0"), 16)
+                .map_err(|_| ReadErr::Bad(400, "bad chunk size".into()))?;
             if n == 0 {
                 // хвостовые заголовки до пустой строки
                 loop {
@@ -197,7 +225,10 @@ fn read_request(r: &mut BufReader<TcpStream>, limits: &Limits) -> Result<Request
                 break;
             }
             if body.len() + n > limits.max_body {
-                return Err(ReadErr::Bad(413, format!("request body is larger than the limit of [{}] bytes", limits.max_body)));
+                return Err(ReadErr::Bad(
+                    413,
+                    format!("request body is larger than the limit of [{}] bytes", limits.max_body),
+                ));
             }
             let start = body.len();
             body.resize(start + n, 0);
@@ -209,7 +240,10 @@ fn read_request(r: &mut BufReader<TcpStream>, limits: &Limits) -> Result<Request
         let n: usize = cl.parse().map_err(|_| ReadErr::Bad(400, "bad content-length".into()))?;
         if n > limits.max_body {
             // тело нужно дочитать или закрыть соединение; закрываем
-            return Err(ReadErr::Bad(413, format!("request body is larger than the limit of [{}] bytes", limits.max_body)));
+            return Err(ReadErr::Bad(
+                413,
+                format!("request body is larger than the limit of [{}] bytes", limits.max_body),
+            ));
         }
         body.resize(n, 0);
         r.read_exact(&mut body).map_err(|_| ReadErr::Closed)?;
@@ -217,9 +251,13 @@ fn read_request(r: &mut BufReader<TcpStream>, limits: &Limits) -> Result<Request
     if get("content-encoding").is_some_and(|v| v.eq_ignore_ascii_case("gzip")) && !body.is_empty() {
         let mut d = flate2::read::GzDecoder::new(&body[..]).take(limits.max_body as u64 + 1);
         let mut out = Vec::new();
-        d.read_to_end(&mut out).map_err(|_| ReadErr::Bad(400, "invalid gzip request body".into()))?;
+        d.read_to_end(&mut out)
+            .map_err(|_| ReadErr::Bad(400, "invalid gzip request body".into()))?;
         if out.len() > limits.max_body {
-            return Err(ReadErr::Bad(413, format!("request body is larger than the limit of [{}] bytes", limits.max_body)));
+            return Err(ReadErr::Bad(
+                413,
+                format!("request body is larger than the limit of [{}] bytes", limits.max_body),
+            ));
         }
         body = out;
     }
@@ -232,7 +270,13 @@ fn read_request(r: &mut BufReader<TcpStream>, limits: &Limits) -> Result<Request
             None => (decode_pct(kv, true), String::new()),
         })
         .collect();
-    Ok(Request { method, path: decode_pct(p, false), query, headers, body })
+    Ok(Request {
+        method,
+        path: decode_pct(p, false),
+        query,
+        headers,
+        body,
+    })
 }
 
 fn status_text(s: u16) -> &'static str {
@@ -255,7 +299,14 @@ fn status_text(s: u16) -> &'static str {
     }
 }
 
-fn write_response(w: &mut TcpStream, req_method: &str, accept_gzip: bool, compat: Option<&str>, mut resp: Response, keep_alive: bool) -> std::io::Result<()> {
+fn write_response(
+    w: &mut TcpStream,
+    req_method: &str,
+    accept_gzip: bool,
+    compat: Option<&str>,
+    mut resp: Response,
+    keep_alive: bool,
+) -> std::io::Result<()> {
     let mut body = std::mem::take(&mut resp.body);
     let mut gz = false;
     if accept_gzip && body.len() > 256 {
@@ -298,7 +349,10 @@ fn write_response(w: &mut TcpStream, req_method: &str, accept_gzip: bool, compat
 
 pub fn error_body(status: u16, typ: &str, reason: &str) -> Vec<u8> {
     let e = serde_json::json!({"type": typ, "reason": reason});
-    serde_json::to_vec(&serde_json::json!({"error": {"root_cause": [e.clone()], "type": typ, "reason": reason}, "status": status})).unwrap_or_default()
+    serde_json::to_vec(
+        &serde_json::json!({"error": {"root_cause": [e.clone()], "type": typ, "reason": reason}, "status": status}),
+    )
+    .unwrap_or_default()
 }
 
 fn handle_conn(stream: TcpStream, handler: Handler, gate: Arc<Gate>, limits: Limits) {
@@ -311,15 +365,34 @@ fn handle_conn(stream: TcpStream, handler: Handler, gate: Arc<Gate>, limits: Lim
             Ok(q) => q,
             Err(ReadErr::Closed) => return,
             Err(ReadErr::Bad(code, msg)) => {
-                let typ = if code == 413 { "content_too_long_exception" } else { "illegal_argument_exception" };
-                let _ = write_response(&mut w, "GET", false, None, Response::json(code, error_body(code, typ, &msg)), false);
+                let typ = if code == 413 {
+                    "content_too_long_exception"
+                } else {
+                    "illegal_argument_exception"
+                };
+                let _ = write_response(
+                    &mut w,
+                    "GET",
+                    false,
+                    None,
+                    Response::json(code, error_body(code, typ, &msg)),
+                    false,
+                );
                 return;
             }
         };
         let http10 = false;
-        let keep_alive = !http10 && !req.header("connection").is_some_and(|c| c.eq_ignore_ascii_case("close"));
-        let accept_gzip = req.header("accept-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("gzip"));
-        let compat = req.header("accept").and_then(|a| a.split("compatible-with=").nth(1)).map(|v| v.trim().trim_end_matches(';').to_string());
+        let keep_alive = !http10
+            && !req
+                .header("connection")
+                .is_some_and(|c| c.eq_ignore_ascii_case("close"));
+        let accept_gzip = req
+            .header("accept-encoding")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("gzip"));
+        let compat = req
+            .header("accept")
+            .and_then(|a| a.split("compatible-with=").nth(1))
+            .map(|v| v.trim().trim_end_matches(';').to_string());
         let resp = match gate.enter() {
             Admit::Rejected => {
                 let reason = format!(
@@ -330,13 +403,18 @@ fn handle_conn(stream: TcpStream, handler: Handler, gate: Arc<Gate>, limits: Lim
             }
             Admit::Ok => {
                 let h = handler.clone();
-                let resp = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h(&req)))
-                    .unwrap_or_else(|_| Response::json(500, error_body(500, "exception", "internal error while handling the request")));
+                let resp = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h(&req))).unwrap_or_else(|_| {
+                    Response::json(
+                        500,
+                        error_body(500, "exception", "internal error while handling the request"),
+                    )
+                });
                 gate.leave();
                 resp
             }
         };
-        if write_response(&mut w, &req.method, accept_gzip, compat.as_deref(), resp, keep_alive).is_err() || !keep_alive {
+        if write_response(&mut w, &req.method, accept_gzip, compat.as_deref(), resp, keep_alive).is_err() || !keep_alive
+        {
             return;
         }
     }
@@ -354,15 +432,28 @@ pub fn serve(addr: &str, handler: Handler, limits: Limits, stop: Arc<AtomicBool>
                 let _ = stream.set_nonblocking(false);
                 if conns.load(Ordering::Relaxed) >= limits.max_connections {
                     let mut s = stream;
-                    let _ = write_response(&mut s, "GET", false, None, Response::json(429, error_body(429, "es_rejected_execution_exception", "too many open connections")), false);
+                    let _ = write_response(
+                        &mut s,
+                        "GET",
+                        false,
+                        None,
+                        Response::json(
+                            429,
+                            error_body(429, "es_rejected_execution_exception", "too many open connections"),
+                        ),
+                        false,
+                    );
                     continue;
                 }
                 conns.fetch_add(1, Ordering::Relaxed);
                 let (h, g, l, c) = (handler.clone(), gate.clone(), limits.clone(), conns.clone());
-                let spawned = std::thread::Builder::new().name("http-conn".into()).stack_size(8 << 20).spawn(move || {
-                    handle_conn(stream, h, g, l);
-                    c.fetch_sub(1, Ordering::Relaxed);
-                });
+                let spawned = std::thread::Builder::new()
+                    .name("http-conn".into())
+                    .stack_size(8 << 20)
+                    .spawn(move || {
+                        handle_conn(stream, h, g, l);
+                        c.fetch_sub(1, Ordering::Relaxed);
+                    });
                 if spawned.is_err() {
                     conns.fetch_sub(1, Ordering::Relaxed);
                 }

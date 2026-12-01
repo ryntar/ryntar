@@ -47,7 +47,13 @@ fn lex(s: &str) -> EsResult<Vec<T>> {
             i += 1;
         } else if ch.is_ascii_digit() || (ch == '.' && c.get(i + 1).is_some_and(|x| x.is_ascii_digit())) {
             let st = i;
-            while i < c.len() && (c[i].is_ascii_digit() || c[i] == '.' || c[i] == 'e' || c[i] == 'E' || ((c[i] == '-' || c[i] == '+') && matches!(c[i - 1], 'e' | 'E'))) {
+            while i < c.len()
+                && (c[i].is_ascii_digit()
+                    || c[i] == '.'
+                    || c[i] == 'e'
+                    || c[i] == 'E'
+                    || ((c[i] == '-' || c[i] == '+') && matches!(c[i - 1], 'e' | 'E')))
+            {
                 i += 1;
             }
             let txt: String = c[st..i].iter().collect();
@@ -55,7 +61,9 @@ fn lex(s: &str) -> EsResult<Vec<T>> {
             if i < c.len() && matches!(c[i], 'L' | 'l' | 'd' | 'D' | 'f' | 'F') {
                 i += 1;
             }
-            out.push(T::Num(txt.parse().map_err(|_| EsError::new(400, "script_exception", format!("compile error: bad number [{txt}]")))?));
+            out.push(T::Num(txt.parse().map_err(|_| {
+                EsError::new(400, "script_exception", format!("compile error: bad number [{txt}]"))
+            })?));
         } else if ch == '\'' || ch == '"' {
             let q = ch;
             i += 1;
@@ -80,7 +88,11 @@ fn lex(s: &str) -> EsResult<Vec<T>> {
                 out.push(T::Op(ch.to_string()));
                 i += 1;
             } else {
-                return Err(EsError::new(400, "script_exception", format!("compile error: unexpected character [{ch}]")));
+                return Err(EsError::new(
+                    400,
+                    "script_exception",
+                    format!("compile error: unexpected character [{ch}]"),
+                ));
             }
         }
     }
@@ -105,7 +117,11 @@ impl Parser {
             self.i += 1;
             Ok(())
         } else {
-            Err(EsError::new(400, "script_exception", format!("compile error: expected [{o}]")))
+            Err(EsError::new(
+                400,
+                "script_exception",
+                format!("compile error: expected [{o}]"),
+            ))
         }
     }
     fn expr(&mut self) -> EsResult<E> {
@@ -132,11 +148,8 @@ impl Parser {
     }
     fn bin(&mut self, min: u8) -> EsResult<E> {
         let mut lhs = self.unary()?;
-        loop {
-            let op = match self.t.get(self.i) {
-                Some(T::Op(o)) => o.clone(),
-                _ => break,
-            };
+        while let Some(T::Op(o)) = self.t.get(self.i) {
+            let op = o.clone();
             let Some(p) = Self::prec(&op) else { break };
             // левоассоциативно: правый операнд берёт только операторы строго старше
             if p <= min {
@@ -170,7 +183,11 @@ impl Parser {
             self.expect(")")?;
             return Ok(e);
         }
-        let tok = self.t.get(self.i).cloned().ok_or_else(|| EsError::new(400, "script_exception", "compile error: unexpected end of script"))?;
+        let tok = self
+            .t
+            .get(self.i)
+            .cloned()
+            .ok_or_else(|| EsError::new(400, "script_exception", "compile error: unexpected end of script"))?;
         self.i += 1;
         match tok {
             T::Num(n) => Ok(E::Num(n)),
@@ -244,7 +261,11 @@ impl Parser {
                 "return" => self.expr(),
                 other => Err(unsupported(&format!("identifier [{other}]"))),
             },
-            T::Op(o) => Err(EsError::new(400, "script_exception", format!("compile error: unexpected [{o}]"))),
+            T::Op(o) => Err(EsError::new(
+                400,
+                "script_exception",
+                format!("compile error: unexpected [{o}]"),
+            )),
         }
     }
 }
@@ -265,15 +286,27 @@ pub fn compile(src: &str) -> EsResult<Program> {
 fn num(v: &Val) -> EsResult<f64> {
     match v {
         Val::Num(x) => Ok(*x),
-        Val::Bool(_) | Val::Str(_) => Err(EsError::new(400, "script_exception", "runtime error: cannot apply arithmetic to non-number")),
-        Val::Null => Err(EsError::new(400, "script_exception", "runtime error: null value in arithmetic")),
+        Val::Bool(_) | Val::Str(_) => Err(EsError::new(
+            400,
+            "script_exception",
+            "runtime error: cannot apply arithmetic to non-number",
+        )),
+        Val::Null => Err(EsError::new(
+            400,
+            "script_exception",
+            "runtime error: null value in arithmetic",
+        )),
     }
 }
 
 fn truthy(v: &Val) -> EsResult<bool> {
     match v {
         Val::Bool(b) => Ok(*b),
-        _ => Err(EsError::new(400, "script_exception", "runtime error: cannot cast to boolean")),
+        _ => Err(EsError::new(
+            400,
+            "script_exception",
+            "runtime error: cannot cast to boolean",
+        )),
     }
 }
 
@@ -358,11 +391,35 @@ mod tests {
         p.insert("n".to_string(), Val::Num(3.0));
         p.insert("d".to_string(), Val::Num(4.0));
         let none = |_: &str| None;
-        assert_eq!(compile("params.d == 0 ? 0 : params.n / params.d").unwrap().eval(&p, &none).unwrap(), Val::Num(0.75));
-        assert_eq!(compile("params.d - params.n").unwrap().eval(&p, &none).unwrap(), Val::Num(1.0));
-        assert_eq!(compile("1 + 2 * 3 - 4 / 2").unwrap().eval(&p, &none).unwrap(), Val::Num(5.0));
-        assert_eq!(compile("params['n'] > 2 && !(params.d < 1)").unwrap().eval(&p, &none).unwrap(), Val::Bool(true));
-        assert_eq!(compile("Math.max(params.n, 10) + doc['x'].value").unwrap().eval(&p, &|_| Some(1.0)).unwrap(), Val::Num(11.0));
+        assert_eq!(
+            compile("params.d == 0 ? 0 : params.n / params.d")
+                .unwrap()
+                .eval(&p, &none)
+                .unwrap(),
+            Val::Num(0.75)
+        );
+        assert_eq!(
+            compile("params.d - params.n").unwrap().eval(&p, &none).unwrap(),
+            Val::Num(1.0)
+        );
+        assert_eq!(
+            compile("1 + 2 * 3 - 4 / 2").unwrap().eval(&p, &none).unwrap(),
+            Val::Num(5.0)
+        );
+        assert_eq!(
+            compile("params['n'] > 2 && !(params.d < 1)")
+                .unwrap()
+                .eval(&p, &none)
+                .unwrap(),
+            Val::Bool(true)
+        );
+        assert_eq!(
+            compile("Math.max(params.n, 10) + doc['x'].value")
+                .unwrap()
+                .eval(&p, &|_| Some(1.0))
+                .unwrap(),
+            Val::Num(11.0)
+        );
         assert!(compile("for (int i = 0; i < 3; i++) {}").is_err());
         assert!(compile("params.x.size()").is_err());
     }

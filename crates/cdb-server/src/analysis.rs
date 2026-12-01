@@ -18,13 +18,19 @@ pub struct Token {
 
 #[derive(Clone, Debug)]
 pub enum Tokenizer {
-    Standard { max_len: usize },
+    Standard {
+        max_len: usize,
+    },
     /// ICU-токенизатор: правила UAX#29 (словарная сегментация тайского и CJK не воспроизводится).
     Icu,
     Keyword,
     Whitespace,
     /// edge_ngram: последовательности символов разрешённых классов → префиксы длиной min..=max.
-    EdgeNgram { min: usize, max: usize, classes: Vec<String> },
+    EdgeNgram {
+        min: usize,
+        max: usize,
+        classes: Vec<String>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -50,9 +56,14 @@ pub enum Filter {
     DecimalDigit,
     Apostrophe,
     EnglishPossessive,
-    EdgeNgram { min: usize, max: usize },
+    EdgeNgram {
+        min: usize,
+        max: usize,
+    },
     #[allow(dead_code)]
-    Shingle { size: usize },
+    Shingle {
+        size: usize,
+    },
     /// synonym_graph / synonym: группы равнозначных последовательностей слов.
     Synonyms(Arc<Synonyms>),
 }
@@ -109,21 +120,36 @@ fn standard_tokens(text: &str, max_len: usize, out: &mut Vec<Token>) {
         let t = &text[s..e];
         // токены длиннее max_token_length режутся на куски (как в Lucene)
         if t.chars().count() <= max_len {
-            out.push(Token { term: t.to_string(), pos, start: s, end: e });
+            out.push(Token {
+                term: t.to_string(),
+                pos,
+                start: s,
+                end: e,
+            });
             pos += 1;
         } else {
             let mut cs = s;
             let mut n = 0;
             for (i, _) in t.char_indices() {
                 if n == max_len {
-                    out.push(Token { term: text[cs..s + i].to_string(), pos, start: cs, end: s + i });
+                    out.push(Token {
+                        term: text[cs..s + i].to_string(),
+                        pos,
+                        start: cs,
+                        end: s + i,
+                    });
                     pos += 1;
                     cs = s + i;
                     n = 0;
                 }
                 n += 1;
             }
-            out.push(Token { term: text[cs..e].to_string(), pos, start: cs, end: e });
+            out.push(Token {
+                term: text[cs..e].to_string(),
+                pos,
+                start: cs,
+                end: e,
+            });
             pos += 1;
         }
     };
@@ -173,9 +199,15 @@ fn char_class_ok(c: char, classes: &[String]) -> bool {
         // как Character.isLetter / Character.isDigit в Java: по общей категории Unicode
         "letter" => {
             use unicode_general_category::{get_general_category as gc, GeneralCategory as G};
-            matches!(gc(c), G::UppercaseLetter | G::LowercaseLetter | G::TitlecaseLetter | G::ModifierLetter | G::OtherLetter)
+            matches!(
+                gc(c),
+                G::UppercaseLetter | G::LowercaseLetter | G::TitlecaseLetter | G::ModifierLetter | G::OtherLetter
+            )
         }
-        "digit" => unicode_general_category::get_general_category(c) == unicode_general_category::GeneralCategory::DecimalNumber,
+        "digit" => {
+            unicode_general_category::get_general_category(c)
+                == unicode_general_category::GeneralCategory::DecimalNumber
+        }
         "whitespace" => c.is_whitespace(),
         "punctuation" => c.is_ascii_punctuation() || (!c.is_alphanumeric() && !c.is_whitespace() && !is_emoji(c)),
         "symbol" => is_emoji(c) || "$+<=>^`|~".contains(c),
@@ -189,7 +221,12 @@ impl Tokenizer {
             Tokenizer::Standard { max_len } => standard_tokens(text, *max_len, out),
             Tokenizer::Icu => standard_tokens(text, 255, out),
             Tokenizer::Keyword => {
-                out.push(Token { term: text.to_string(), pos: 0, start: 0, end: text.len() });
+                out.push(Token {
+                    term: text.to_string(),
+                    pos: 0,
+                    start: 0,
+                    end: text.len(),
+                });
             }
             Tokenizer::Whitespace => {
                 let mut pos = 0;
@@ -198,7 +235,12 @@ impl Tokenizer {
                     match (c.is_whitespace(), start) {
                         (false, None) => start = Some(i),
                         (true, Some(s)) => {
-                            out.push(Token { term: text[s..i].to_string(), pos, start: s, end: i });
+                            out.push(Token {
+                                term: text[s..i].to_string(),
+                                pos,
+                                start: s,
+                                end: i,
+                            });
                             pos += 1;
                             start = None;
                         }
@@ -216,7 +258,12 @@ impl Tokenizer {
                     for len in *min..=(*max).min(run.len()) {
                         let s = run[0].0;
                         let e = run[len - 1].0 + run[len - 1].1.len_utf8();
-                        out.push(Token { term: text[s..e].to_string(), pos: *pos, start: s, end: e });
+                        out.push(Token {
+                            term: text[s..e].to_string(),
+                            pos: *pos,
+                            start: s,
+                            end: e,
+                        });
                         *pos += 1;
                     }
                     run.clear();
@@ -271,28 +318,42 @@ fn icu_fold(s: &str) -> String {
 }
 
 fn fold_diacritics(s: &str) -> String {
-    s.nfkd().filter(|c| !matches!(*c as u32, 0x0300..=0x036F)).collect::<String>()
+    s.nfkd()
+        .filter(|c| !matches!(*c as u32, 0x0300..=0x036F))
+        .collect::<String>()
 }
 
 impl Filter {
     /// Применить фильтр к потоку токенов.
     fn apply(&self, toks: Vec<Token>) -> Vec<Token> {
         let map = |toks: Vec<Token>, f: &dyn Fn(&str) -> String| -> Vec<Token> {
-            toks.into_iter().map(|mut t| {
-                t.term = f(&t.term);
-                t
-            }).filter(|t| !t.term.is_empty()).collect()
+            toks.into_iter()
+                .map(|mut t| {
+                    t.term = f(&t.term);
+                    t
+                })
+                .filter(|t| !t.term.is_empty())
+                .collect()
         };
         match self {
             Filter::Lowercase => map(toks, &lower),
             Filter::TurkishLowercase => map(toks, &|s| {
-                s.chars().map(|c| match c {
-                    'I' => 'ı',
-                    '\u{130}' => 'i',
-                    c => lower_char(c),
-                }).collect()
+                s.chars()
+                    .map(|c| match c {
+                        'I' => 'ı',
+                        '\u{130}' => 'i',
+                        c => lower_char(c),
+                    })
+                    .collect()
             }),
-            Filter::IcuNormalizer => map(toks, &|s| s.nfkc().flat_map(|c| c.to_lowercase()).collect::<String>().replace('ß', "ss").nfkc().collect()),
+            Filter::IcuNormalizer => map(toks, &|s| {
+                s.nfkc()
+                    .flat_map(|c| c.to_lowercase())
+                    .collect::<String>()
+                    .replace('ß', "ss")
+                    .nfkc()
+                    .collect()
+            }),
             Filter::IcuFolding => map(toks, &icu_fold),
             Filter::AsciiFolding => map(toks, &|s| fold_diacritics(s).nfc().collect()),
             Filter::Stop(words) => toks.into_iter().filter(|t| !words.contains(&t.term)).collect(),
@@ -310,7 +371,15 @@ impl Filter {
             Filter::HindiStem => map(toks, &crate::stem::hindi_stem),
             Filter::IndicNormalization => map(toks, &|s| s.nfc().collect()),
             Filter::DecimalDigit => map(toks, &|s| {
-                s.chars().map(|c| if c.is_numeric() && !c.is_ascii_digit() { c.to_digit(10).and_then(|d| char::from_digit(d, 10)).unwrap_or(c) } else { c }).collect()
+                s.chars()
+                    .map(|c| {
+                        if c.is_numeric() && !c.is_ascii_digit() {
+                            c.to_digit(10).and_then(|d| char::from_digit(d, 10)).unwrap_or(c)
+                        } else {
+                            c
+                        }
+                    })
+                    .collect()
             }),
             Filter::Apostrophe => map(toks, &|s| match s.find(['\'', '\u{2019}']) {
                 Some(i) => s[..i].to_string(),
@@ -330,7 +399,12 @@ impl Filter {
                     let chars: Vec<(usize, char)> = t.term.char_indices().collect();
                     for len in *min..=(*max).min(chars.len()) {
                         let e = chars[len - 1].0 + chars[len - 1].1.len_utf8();
-                        out.push(Token { term: t.term[..e].to_string(), pos: t.pos, start: t.start, end: t.end });
+                        out.push(Token {
+                            term: t.term[..e].to_string(),
+                            pos: t.pos,
+                            start: t.start,
+                            end: t.end,
+                        });
                     }
                 }
                 out
@@ -339,7 +413,12 @@ impl Filter {
                 let mut out = Vec::new();
                 for w in toks.windows(*size) {
                     let term = w.iter().map(|t| t.term.as_str()).collect::<Vec<_>>().join(" ");
-                    out.push(Token { term, pos: w[0].pos, start: w[0].start, end: w[size - 1].end });
+                    out.push(Token {
+                        term,
+                        pos: w[0].pos,
+                        start: w[0].start,
+                        end: w[size - 1].end,
+                    });
                 }
                 out
             }
@@ -368,7 +447,12 @@ fn apply_synonyms(syn: &Synonyms, toks: Vec<Token>) -> Vec<Token> {
                 let (s, e) = (toks[i].start, toks[i + len - 1].end);
                 for variant in &syn.groups[g] {
                     for (k, w) in variant.iter().enumerate() {
-                        out.push(Token { term: w.clone(), pos: base + k as u32, start: s, end: e });
+                        out.push(Token {
+                            term: w.clone(),
+                            pos: base + k as u32,
+                            start: s,
+                            end: e,
+                        });
                     }
                 }
                 i += len;
@@ -398,7 +482,12 @@ impl Analyzer {
 }
 
 fn std_analyzer(name: &str, filters: Vec<Filter>) -> Analyzer {
-    Analyzer { name: name.into(), tokenizer: Tokenizer::Standard { max_len: 255 }, filters, approximate: false }
+    Analyzer {
+        name: name.into(),
+        tokenizer: Tokenizer::Standard { max_len: 255 },
+        filters,
+        approximate: false,
+    }
 }
 
 /// Встроенный анализатор по имени.
@@ -407,21 +496,94 @@ pub fn builtin(name: &str) -> Option<Analyzer> {
     let empty = || Filter::Stop(Arc::new(Default::default()));
     Some(match name {
         "standard" | "default" => std_analyzer(name, vec![Filter::Lowercase]),
-        "simple" => Analyzer { name: name.into(), tokenizer: Tokenizer::Standard { max_len: 255 }, filters: vec![Filter::Lowercase], approximate: true },
-        "whitespace" => Analyzer { name: name.into(), tokenizer: Tokenizer::Whitespace, filters: vec![], approximate: false },
-        "keyword" => Analyzer { name: name.into(), tokenizer: Tokenizer::Keyword, filters: vec![], approximate: false },
-        "english" => std_analyzer(name, vec![Filter::EnglishPossessive, Filter::Lowercase, Filter::Stop(Arc::new(crate::stem::english_stop())), Filter::Porter]),
+        "simple" => Analyzer {
+            name: name.into(),
+            tokenizer: Tokenizer::Standard { max_len: 255 },
+            filters: vec![Filter::Lowercase],
+            approximate: true,
+        },
+        "whitespace" => Analyzer {
+            name: name.into(),
+            tokenizer: Tokenizer::Whitespace,
+            filters: vec![],
+            approximate: false,
+        },
+        "keyword" => Analyzer {
+            name: name.into(),
+            tokenizer: Tokenizer::Keyword,
+            filters: vec![],
+            approximate: false,
+        },
+        "english" => std_analyzer(
+            name,
+            vec![
+                Filter::EnglishPossessive,
+                Filter::Lowercase,
+                Filter::Stop(Arc::new(crate::stem::english_stop())),
+                Filter::Porter,
+            ],
+        ),
         "russian" => std_analyzer(name, vec![Filter::Lowercase, empty(), Filter::Snowball(A::Russian)]),
-        "german" => std_analyzer(name, vec![Filter::Lowercase, empty(), Filter::GermanNormalization, Filter::GermanLightStem]),
+        "german" => std_analyzer(
+            name,
+            vec![
+                Filter::Lowercase,
+                empty(),
+                Filter::GermanNormalization,
+                Filter::GermanLightStem,
+            ],
+        ),
         "spanish" => std_analyzer(name, vec![Filter::Lowercase, empty(), Filter::SpanishLightStem]),
-        "turkish" => std_analyzer(name, vec![Filter::Apostrophe, Filter::TurkishLowercase, empty(), Filter::Snowball(A::Turkish)]),
-        "arabic" => std_analyzer(name, vec![Filter::Lowercase, Filter::DecimalDigit, empty(), Filter::ArabicNormalization, Filter::ArabicStem]),
-        "hindi" => std_analyzer(name, vec![Filter::Lowercase, Filter::DecimalDigit, Filter::IndicNormalization, Filter::HindiNormalization, empty(), Filter::HindiStem]),
+        "turkish" => std_analyzer(
+            name,
+            vec![
+                Filter::Apostrophe,
+                Filter::TurkishLowercase,
+                empty(),
+                Filter::Snowball(A::Turkish),
+            ],
+        ),
+        "arabic" => std_analyzer(
+            name,
+            vec![
+                Filter::Lowercase,
+                Filter::DecimalDigit,
+                empty(),
+                Filter::ArabicNormalization,
+                Filter::ArabicStem,
+            ],
+        ),
+        "hindi" => std_analyzer(
+            name,
+            vec![
+                Filter::Lowercase,
+                Filter::DecimalDigit,
+                Filter::IndicNormalization,
+                Filter::HindiNormalization,
+                empty(),
+                Filter::HindiStem,
+            ],
+        ),
         // ES: icu_normalizer (char filter) + icu_tokenizer + icu_folding
-        "icu_analyzer" => Analyzer { name: name.into(), tokenizer: Tokenizer::Icu, filters: vec![Filter::IcuFolding], approximate: false },
+        "icu_analyzer" => Analyzer {
+            name: name.into(),
+            tokenizer: Tokenizer::Icu,
+            filters: vec![Filter::IcuFolding],
+            approximate: false,
+        },
         // словарные анализаторы (тайский, китайский, японский, корейский) не воспроизводятся: приближение
-        "thai" => Analyzer { name: name.into(), tokenizer: Tokenizer::Standard { max_len: 255 }, filters: vec![Filter::Lowercase, Filter::DecimalDigit], approximate: true },
-        "smartcn" | "kuromoji" | "nori" | "cjk" => Analyzer { name: name.into(), tokenizer: Tokenizer::Standard { max_len: 255 }, filters: vec![Filter::Lowercase], approximate: true },
+        "thai" => Analyzer {
+            name: name.into(),
+            tokenizer: Tokenizer::Standard { max_len: 255 },
+            filters: vec![Filter::Lowercase, Filter::DecimalDigit],
+            approximate: true,
+        },
+        "smartcn" | "kuromoji" | "nori" | "cjk" => Analyzer {
+            name: name.into(),
+            tokenizer: Tokenizer::Standard { max_len: 255 },
+            filters: vec![Filter::Lowercase],
+            approximate: true,
+        },
         _ => return None,
     })
 }
@@ -432,13 +594,21 @@ fn parse_filter(name: &str, defs: &J) -> EsResult<Vec<Filter>> {
         return Ok(match t {
             "synonym" | "synonym_graph" => {
                 let mut syn = Synonyms::default();
-                let lines: Vec<String> = d.get("synonyms").and_then(|x| x.as_array()).map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect()).unwrap_or_default();
+                let lines: Vec<String> = d
+                    .get("synonyms")
+                    .and_then(|x| x.as_array())
+                    .map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect())
+                    .unwrap_or_default();
                 let std = builtin("standard").ok_or_else(|| EsError::illegal("no standard analyzer"))?;
                 for l in lines {
                     if l.contains("=>") {
                         return Err(EsError::unsupported("explicit synonym mappings (=>)"));
                     }
-                    let variants: Vec<Vec<String>> = l.split(',').map(|v| std.terms(v.trim())).filter(|v| !v.is_empty()).collect();
+                    let variants: Vec<Vec<String>> = l
+                        .split(',')
+                        .map(|v| std.terms(v.trim()))
+                        .filter(|v| !v.is_empty())
+                        .collect();
                     let g = syn.groups.len();
                     for v in &variants {
                         syn.max_len = syn.max_len.max(v.len());
@@ -453,7 +623,12 @@ fn parse_filter(name: &str, defs: &J) -> EsResult<Vec<Filter>> {
                 max: d.get("max_gram").and_then(|x| x.as_u64()).unwrap_or(2) as usize,
             }],
             "lowercase" => vec![Filter::Lowercase],
-            "stop" => vec![Filter::Stop(Arc::new(d.get("stopwords").and_then(|x| x.as_array()).map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect()).unwrap_or_default()))],
+            "stop" => vec![Filter::Stop(Arc::new(
+                d.get("stopwords")
+                    .and_then(|x| x.as_array())
+                    .map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect())
+                    .unwrap_or_default(),
+            ))],
             other => return Err(EsError::unsupported(format!("token filter type [{other}]"))),
         });
     }
@@ -474,9 +649,15 @@ fn parse_tokenizer(name: &str, defs: &J) -> EsResult<Tokenizer> {
             "edge_ngram" | "edgeNGram" => Tokenizer::EdgeNgram {
                 min: d.get("min_gram").and_then(|x| x.as_u64()).unwrap_or(1) as usize,
                 max: d.get("max_gram").and_then(|x| x.as_u64()).unwrap_or(2) as usize,
-                classes: d.get("token_chars").and_then(|x| x.as_array()).map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect()).unwrap_or_default(),
+                classes: d
+                    .get("token_chars")
+                    .and_then(|x| x.as_array())
+                    .map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect())
+                    .unwrap_or_default(),
             },
-            "standard" => Tokenizer::Standard { max_len: d.get("max_token_length").and_then(|x| x.as_u64()).unwrap_or(255) as usize },
+            "standard" => Tokenizer::Standard {
+                max_len: d.get("max_token_length").and_then(|x| x.as_u64()).unwrap_or(255) as usize,
+            },
             "keyword" => Tokenizer::Keyword,
             "whitespace" => Tokenizer::Whitespace,
             "icu_tokenizer" => Tokenizer::Icu,
@@ -508,16 +689,25 @@ impl Registry {
             for (name, d) in an {
                 let t = d.get("type").and_then(|x| x.as_str()).unwrap_or("custom");
                 let a = if t == "custom" {
-                    let tok = parse_tokenizer(d.get("tokenizer").and_then(|x| x.as_str()).unwrap_or("standard"), tok_defs)?;
+                    let tok = parse_tokenizer(
+                        d.get("tokenizer").and_then(|x| x.as_str()).unwrap_or("standard"),
+                        tok_defs,
+                    )?;
                     let mut filters = Vec::new();
                     for f in d.get("filter").and_then(|x| x.as_array()).into_iter().flatten() {
                         if let Some(fname) = f.as_str() {
                             filters.extend(parse_filter(fname, filt_defs)?);
                         }
                     }
-                    Analyzer { name: name.clone(), tokenizer: tok, filters, approximate: false }
+                    Analyzer {
+                        name: name.clone(),
+                        tokenizer: tok,
+                        filters,
+                        approximate: false,
+                    }
                 } else {
-                    let mut b = builtin(t).ok_or_else(|| EsError::illegal(format!("Unknown analyzer type [{t}] for [{name}]")))?;
+                    let mut b = builtin(t)
+                        .ok_or_else(|| EsError::illegal(format!("Unknown analyzer type [{t}] for [{name}]")))?;
                     b.name = name.clone();
                     b
                 };
@@ -531,7 +721,9 @@ impl Registry {
         if let Some(a) = self.custom.get(name) {
             return Ok(a.clone());
         }
-        builtin(name).map(Arc::new).ok_or_else(|| EsError::illegal(format!("failed to find analyzer [{name}]")))
+        builtin(name)
+            .map(Arc::new)
+            .ok_or_else(|| EsError::illegal(format!("failed to find analyzer [{name}]")))
     }
 }
 
@@ -541,13 +733,26 @@ mod tests {
     #[test]
     fn standard_tokenizer_basics() {
         let a = builtin("standard").unwrap();
-        assert_eq!(a.terms("O'Brien & Sons <clinic> \"quoted\""), vec!["o'brien", "sons", "clinic", "quoted"]);
-        assert_eq!(a.terms("Клиника 医院 İstanbul 4029.41 group_row"), vec!["клиника", "医", "院", "istanbul", "4029.41", "group_row"]);
+        assert_eq!(
+            a.terms("O'Brien & Sons <clinic> \"quoted\""),
+            vec!["o'brien", "sons", "clinic", "quoted"]
+        );
+        assert_eq!(
+            a.terms("Клиника 医院 İstanbul 4029.41 group_row"),
+            vec!["клиника", "医", "院", "istanbul", "4029.41", "group_row"]
+        );
         assert_eq!(a.terms("คลินิกสุขภาพ test"), vec!["คลินิกสุขภาพ", "test"]);
-        let e = Tokenizer::EdgeNgram { min: 1, max: 3, classes: vec!["letter".into(), "digit".into()] };
+        let e = Tokenizer::EdgeNgram {
+            min: 1,
+            max: 3,
+            classes: vec!["letter".into(), "digit".into()],
+        };
         let mut t = Vec::new();
         e.tokenize("ab cd", &mut t);
-        assert_eq!(t.iter().map(|x| x.term.as_str()).collect::<Vec<_>>(), vec!["a", "ab", "c", "cd"]);
+        assert_eq!(
+            t.iter().map(|x| x.term.as_str()).collect::<Vec<_>>(),
+            vec!["a", "ab", "c", "cd"]
+        );
         assert_eq!(t[2].pos, 2);
     }
 }

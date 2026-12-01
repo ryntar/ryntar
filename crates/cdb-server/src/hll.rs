@@ -27,10 +27,18 @@ pub fn murmur3_128_h1(data: &[u8]) -> u64 {
         let mut k2 = u64::from_le_bytes(b[8..16].try_into().unwrap_or([0; 8]));
         k1 = k1.wrapping_mul(C1).rotate_left(31).wrapping_mul(C2);
         h1 ^= k1;
-        h1 = h1.rotate_left(27).wrapping_add(h2).wrapping_mul(5).wrapping_add(0x52dc_e729);
+        h1 = h1
+            .rotate_left(27)
+            .wrapping_add(h2)
+            .wrapping_mul(5)
+            .wrapping_add(0x52dc_e729);
         k2 = k2.wrapping_mul(C2).rotate_left(33).wrapping_mul(C1);
         h2 ^= k2;
-        h2 = h2.rotate_left(31).wrapping_add(h1).wrapping_mul(5).wrapping_add(0x3849_5ab5);
+        h2 = h2
+            .rotate_left(31)
+            .wrapping_add(h1)
+            .wrapping_mul(5)
+            .wrapping_add(0x3849_5ab5);
     }
     let tail = &data[n * 16..];
     let (mut k1, mut k2) = (0u64, 0u64);
@@ -84,7 +92,9 @@ fn encode(hash: u64, p: u32) -> u32 {
     }
 }
 
-const THRESHOLDS: [u64; 15] = [10, 20, 40, 80, 220, 400, 900, 1800, 3100, 6500, 11500, 20000, 50000, 120000, 350000];
+const THRESHOLDS: [u64; 15] = [
+    10, 20, 40, 80, 220, 400, 900, 1800, 3100, 6500, 11500, 20000, 50000, 120000, 350000,
+];
 
 /// Оценка числа различных значений по их 64-битным хешам.
 pub fn estimate(hashes: &[u64], p: u32) -> u64 {

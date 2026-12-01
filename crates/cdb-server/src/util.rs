@@ -83,7 +83,10 @@ pub fn shard_for_id(id: &str, shards: u32) -> u32 {
 }
 
 pub fn now_ms() -> u128 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
 }
 
 /// Идентификатор в стиле ES (20 символов base64url).
@@ -112,26 +115,6 @@ pub fn uuid() -> String {
     new_id().chars().take(22).collect()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn murmur_matches_reference() {
-        // эталон: Lucene StringHelper.murmurhash3_x86_32 для "hello" (seed 0) = 0x248bfa47
-        assert_eq!(murmur3_x86_32(b"hello", 0) as u32, 0x248bfa47);
-        assert_eq!(murmur3_x86_32(b"", 0), 0);
-        // размещение, наблюдаемое в ES 9.5.7 (preference=_shards:N) для индекса с 3 шардами
-        for (id, shard) in [("qo24-000000", 2), ("qo24-000001", 1), ("qo24-000002", 1), ("qo24-000004", 2), ("qo24-000007", 0), ("qo24-000013", 0)] {
-            assert_eq!(shard_for_id(id, 3), shard, "{id}");
-        }
-        assert!(wildcard("hedis_*", "hedis_scorecard_2024"));
-        assert!(wildcard("*_2024", "hedis_scorecard_2024"));
-        assert!(!wildcard("*_2024", "hedis_scorecard_2024_x"));
-        assert!(wildcard("desc_*", "desc_en"));
-        assert!(wildcard("*", ""));
-    }
-}
-
 /// Разбор длительности ES («1s», «500ms», «1m»); «-1» и мусор → None.
 pub fn parse_duration(s: &str) -> Option<std::time::Duration> {
     let s = s.trim();
@@ -149,4 +132,31 @@ pub fn parse_duration(s: &str) -> Option<std::time::Duration> {
         _ => return None,
     };
     Some(std::time::Duration::from_millis(ms))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn murmur_matches_reference() {
+        // эталон: Lucene StringHelper.murmurhash3_x86_32 для "hello" (seed 0) = 0x248bfa47
+        assert_eq!(murmur3_x86_32(b"hello", 0) as u32, 0x248bfa47);
+        assert_eq!(murmur3_x86_32(b"", 0), 0);
+        // размещение, наблюдаемое в ES 9.5.7 (preference=_shards:N) для индекса с 3 шардами
+        for (id, shard) in [
+            ("qo24-000000", 2),
+            ("qo24-000001", 1),
+            ("qo24-000002", 1),
+            ("qo24-000004", 2),
+            ("qo24-000007", 0),
+            ("qo24-000013", 0),
+        ] {
+            assert_eq!(shard_for_id(id, 3), shard, "{id}");
+        }
+        assert!(wildcard("hedis_*", "hedis_scorecard_2024"));
+        assert!(wildcard("*_2024", "hedis_scorecard_2024"));
+        assert!(!wildcard("*_2024", "hedis_scorecard_2024_x"));
+        assert!(wildcard("desc_*", "desc_en"));
+        assert!(wildcard("*", ""));
+    }
 }

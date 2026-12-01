@@ -14,6 +14,7 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct Target {
     pub index: Arc<Index>,
+    #[allow(dead_code)]
     pub shard: u32,
     pub snap: Arc<ShardSnapshot>,
 }
@@ -57,7 +58,10 @@ pub struct Cand {
 pub enum SourceFilter {
     All,
     None,
-    Filter { includes: Vec<String>, excludes: Vec<String> },
+    Filter {
+        includes: Vec<String>,
+        excludes: Vec<String>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -108,7 +112,10 @@ fn parse_sort_item(v: &J) -> EsResult<SortSpec> {
                     Some(x) => missing_value = Some(x.clone()),
                 }
                 for k in m.keys() {
-                    if !matches!(k.as_str(), "order" | "missing" | "unmapped_type" | "format" | "numeric_type") {
+                    if !matches!(
+                        k.as_str(),
+                        "order" | "missing" | "unmapped_type" | "format" | "numeric_type"
+                    ) {
                         return Err(EsError::unsupported(format!("sort option [{k}]")));
                     }
                 }
@@ -116,7 +123,12 @@ fn parse_sort_item(v: &J) -> EsResult<SortSpec> {
             Some(_) => return Err(EsError::parsing("[sort] malformed")),
             None => {}
         }
-        Ok(SortSpec { field, desc, missing_first, missing_value })
+        Ok(SortSpec {
+            field,
+            desc,
+            missing_first,
+            missing_value,
+        })
     };
     match v {
         J::String(s) => mk(s, None),
@@ -142,8 +154,14 @@ fn parse_source(v: Option<&J>) -> EsResult<SourceFilter> {
     Ok(match v {
         None | Some(J::Bool(true)) => SourceFilter::All,
         Some(J::Bool(false)) => SourceFilter::None,
-        Some(J::String(_)) | Some(J::Array(_)) => SourceFilter::Filter { includes: list(v), excludes: vec![] },
-        Some(J::Object(m)) => SourceFilter::Filter { includes: list(m.get("includes").or(m.get("include"))), excludes: list(m.get("excludes").or(m.get("exclude"))) },
+        Some(J::String(_)) | Some(J::Array(_)) => SourceFilter::Filter {
+            includes: list(v),
+            excludes: vec![],
+        },
+        Some(J::Object(m)) => SourceFilter::Filter {
+            includes: list(m.get("includes").or(m.get("include"))),
+            excludes: list(m.get("excludes").or(m.get("exclude"))),
+        },
         Some(_) => return Err(EsError::parsing("[_source] malformed")),
     })
 }
@@ -152,11 +170,32 @@ impl SearchReq {
     pub fn parse(body: &J, params: &[(String, String)]) -> EsResult<SearchReq> {
         let empty = J::Object(Map::new());
         let body = if body.is_null() { &empty } else { body };
-        let o = body.as_object().ok_or_else(|| EsError::parsing("request body must be an object"))?;
+        let o = body
+            .as_object()
+            .ok_or_else(|| EsError::parsing("request body must be an object"))?;
         for k in o.keys() {
             if !matches!(
                 k.as_str(),
-                "query" | "from" | "size" | "sort" | "_source" | "track_total_hits" | "search_after" | "highlight" | "aggs" | "aggregations" | "pit" | "track_scores" | "post_filter" | "timeout" | "stored_fields" | "version" | "seq_no_primary_term" | "explain" | "min_score" | "terminate_after"
+                "query"
+                    | "from"
+                    | "size"
+                    | "sort"
+                    | "_source"
+                    | "track_total_hits"
+                    | "search_after"
+                    | "highlight"
+                    | "aggs"
+                    | "aggregations"
+                    | "pit"
+                    | "track_scores"
+                    | "post_filter"
+                    | "timeout"
+                    | "stored_fields"
+                    | "version"
+                    | "seq_no_primary_term"
+                    | "explain"
+                    | "min_score"
+                    | "terminate_after"
             ) {
                 return Err(EsError::parsing(format!("Unknown key for a START_OBJECT in [{k}].")));
             }
@@ -173,9 +212,17 @@ impl SearchReq {
         };
         let num = |k: &str, d: usize| -> EsResult<usize> {
             match (o.get(k), param(k)) {
-                (Some(J::Number(n)), _) => n.as_i64().filter(|x| *x >= 0).map(|x| x as usize).ok_or_else(|| EsError::illegal(format!("[{k}] parameter cannot be negative, found [{n}]"))),
-                (Some(J::String(s)), _) => s.parse().map_err(|_| EsError::illegal(format!("failed to parse [{k}]"))),
-                (None, Some(s)) => s.parse().map_err(|_| EsError::illegal(format!("failed to parse [{k}]"))),
+                (Some(J::Number(n)), _) => n
+                    .as_i64()
+                    .filter(|x| *x >= 0)
+                    .map(|x| x as usize)
+                    .ok_or_else(|| EsError::illegal(format!("[{k}] parameter cannot be negative, found [{n}]"))),
+                (Some(J::String(s)), _) => s
+                    .parse()
+                    .map_err(|_| EsError::illegal(format!("failed to parse [{k}]"))),
+                (None, Some(s)) => s
+                    .parse()
+                    .map_err(|_| EsError::illegal(format!("failed to parse [{k}]"))),
                 _ => Ok(d),
             }
         };
@@ -196,10 +243,21 @@ impl SearchReq {
         let highlight = match o.get("highlight") {
             None => None,
             Some(h) => {
-                let tag = |k: &str, d: &str| h.get(k).and_then(|x| x.as_array()).and_then(|a| a.first()).and_then(|x| x.as_str()).unwrap_or(d).to_string();
+                let tag = |k: &str, d: &str| {
+                    h.get(k)
+                        .and_then(|x| x.as_array())
+                        .and_then(|a| a.first())
+                        .and_then(|x| x.as_str())
+                        .unwrap_or(d)
+                        .to_string()
+                };
                 let fields: Vec<(String, J)> = match h.get("fields") {
                     Some(J::Object(m)) => m.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-                    Some(J::Array(a)) => a.iter().filter_map(|x| x.as_object()).flat_map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone()))).collect(),
+                    Some(J::Array(a)) => a
+                        .iter()
+                        .filter_map(|x| x.as_object())
+                        .flat_map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())))
+                        .collect(),
                     _ => vec![],
                 };
                 if let Some(t) = h.get("type").and_then(|x| x.as_str()) {
@@ -252,8 +310,20 @@ pub fn cmp_keys(specs: &[SortSpec], a: &[SK], b: &[SK]) -> Ordering {
                 (Some(x), Some(y)) => x.as_bytes().cmp(y.as_bytes()),
                 (None, None) => Ordering::Equal,
                 // отсутствующие: _last по умолчанию независимо от порядка
-                (None, Some(_)) => return if s.missing_first { Ordering::Less } else { Ordering::Greater },
-                (Some(_), None) => return if s.missing_first { Ordering::Greater } else { Ordering::Less },
+                (None, Some(_)) => {
+                    return if s.missing_first {
+                        Ordering::Less
+                    } else {
+                        Ordering::Greater
+                    }
+                }
+                (Some(_), None) => {
+                    return if s.missing_first {
+                        Ordering::Greater
+                    } else {
+                        Ordering::Less
+                    }
+                }
             },
             // разные типы (поле по-разному отображено в индексах): числа раньше строк
             (SK::F(x), SK::I(y)) => cmp_f64(*x, *y as f64),
@@ -350,7 +420,11 @@ fn make_keys(srcs: &[KeySrc], row: u32, score: f32, doc: i64, shard_doc: i64) ->
             KeySrc::ShardDoc => SK::I(shard_doc),
             KeySrc::F(dv, m) => dv.f64(row as usize).map(SK::F).unwrap_or_else(|| m.clone()),
             KeySrc::I(dv, m) => dv.i64(row as usize).map(SK::I).unwrap_or_else(|| m.clone()),
-            KeySrc::S(dv, m, dict) => SK::S(dv.code(row as usize).and_then(|c| dict.get(c as usize).cloned().flatten()).or_else(|| m.clone())),
+            KeySrc::S(dv, m, dict) => SK::S(
+                dv.code(row as usize)
+                    .and_then(|c| dict.get(c as usize).cloned().flatten())
+                    .or_else(|| m.clone()),
+            ),
             KeySrc::Missing(m) => m.clone(),
         })
         .collect()
@@ -359,7 +433,11 @@ fn make_keys(srcs: &[KeySrc], row: u32, score: f32, doc: i64, shard_doc: i64) ->
 /// Значения search_after → ключи (по типам спецификации).
 fn after_keys(specs: &[SortSpec], vals: &[J]) -> EsResult<Vec<SK>> {
     if vals.len() != specs.len() {
-        return Err(EsError::illegal(format!("search_after has {} value(s) but sort has {}.", vals.len(), specs.len())));
+        return Err(EsError::illegal(format!(
+            "search_after has {} value(s) but sort has {}.",
+            vals.len(),
+            specs.len()
+        )));
     }
     specs
         .iter()
@@ -397,10 +475,22 @@ pub struct ShardResult {
 }
 
 /// Выполнить запрос на одном шарде.
-pub fn run_shard(t: &Target, shard_idx: usize, req: &SearchReq, specs: &[SortSpec], k: usize, after: Option<&Vec<SK>>) -> EsResult<ShardResult> {
+pub fn run_shard(
+    t: &Target,
+    shard_idx: usize,
+    req: &SearchReq,
+    specs: &[SortSpec],
+    k: usize,
+    after: Option<&Vec<SK>>,
+) -> EsResult<ShardResult> {
     let mapping = t.index.mapping();
     let need_scores = req.needs_scores();
-    let ctx = ShardCtx { index: &t.index, snap: &t.snap, mapping: &mapping, scores: need_scores };
+    let ctx = ShardCtx {
+        index: &t.index,
+        snap: &t.snap,
+        mapping: &mapping,
+        scores: need_scores,
+    };
     let mut total = 0u64;
     let mut cands: Vec<Cand> = Vec::new();
     let mut max_score = f32::NEG_INFINITY;
@@ -412,8 +502,19 @@ pub fn run_shard(t: &Target, shard_idx: usize, req: &SearchReq, specs: &[SortSpe
     let mut worst: Option<Vec<SK>> = None;
     // строки сегмента уже упорядочены по index.sort: если запрос сортирует по первому полю индексной
     // сортировки в том же направлении, лучшие k строк сегмента — первые k подходящих
-    let presorted = match (specs.first(), t.index.settings.read().ok().and_then(|s| s.sort.first().cloned())) {
-        (Some(SortSpec { field: SortField::Field(f), desc, missing_first, missing_value: None }), Some((sf, sdesc))) => *f == sf && *desc == sdesc && !*missing_first,
+    let presorted = match (
+        specs.first(),
+        t.index.settings.read().ok().and_then(|s| s.sort.first().cloned()),
+    ) {
+        (
+            Some(SortSpec {
+                field: SortField::Field(f),
+                desc,
+                missing_first,
+                missing_value: None,
+            }),
+            Some((sf, sdesc)),
+        ) => *f == sf && *desc == sdesc && !*missing_first,
         _ => false,
     };
     for (si, st) in t.snap.segs.iter().enumerate() {
@@ -454,7 +555,14 @@ pub fn run_shard(t: &Target, shard_idx: usize, req: &SearchReq, specs: &[SortSpe
                         continue;
                     }
                 }
-                cands.push(Cand { keys, shard_idx, seg: si, row, score, doc });
+                cands.push(Cand {
+                    keys,
+                    shard_idx,
+                    seg: si,
+                    row,
+                    score,
+                    doc,
+                });
                 taken += 1;
                 // держим только лучшие k
                 if cands.len() > 4 * k + 1024 {
@@ -472,11 +580,18 @@ pub fn run_shard(t: &Target, shard_idx: usize, req: &SearchReq, specs: &[SortSpe
         doc_base += st.seg.rows as i64;
     }
     trim(&mut cands, specs, k);
-    Ok(ShardResult { total, cands, aggs: agg, max_score })
+    Ok(ShardResult {
+        total,
+        cands,
+        aggs: agg,
+        max_score,
+    })
 }
 
 fn cand_cmp(specs: &[SortSpec], a: &Cand, b: &Cand) -> Ordering {
-    cmp_keys(specs, &a.keys, &b.keys).then(a.shard_idx.cmp(&b.shard_idx)).then(a.doc.cmp(&b.doc))
+    cmp_keys(specs, &a.keys, &b.keys)
+        .then(a.shard_idx.cmp(&b.shard_idx))
+        .then(a.doc.cmp(&b.doc))
 }
 
 fn trim(c: &mut Vec<Cand>, specs: &[SortSpec], k: usize) {
@@ -502,14 +617,27 @@ fn filter_obj(v: &J, prefix: &str, inc: &[String], exc: &[String]) -> J {
     let J::Object(m) = v else { return v.clone() };
     let mut out = Map::new();
     for (k, x) in m {
-        let p = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
+        let p = if prefix.is_empty() {
+            k.clone()
+        } else {
+            format!("{prefix}.{k}")
+        };
         if exc.iter().any(|e| crate::util::wildcard(e, &p)) {
             continue;
         }
-        let full = inc.is_empty() || inc.iter().any(|i| crate::util::wildcard(i, &p) || p.starts_with(&format!("{i}.")));
-        let deeper = inc.iter().any(|i| i.starts_with(&format!("{p}.")) || (i.contains('*') && crate::util::wildcard(i, &format!("{p}.x"))));
+        let full = inc.is_empty()
+            || inc
+                .iter()
+                .any(|i| crate::util::wildcard(i, &p) || p.starts_with(&format!("{i}.")));
+        let deeper = inc.iter().any(|i| {
+            i.starts_with(&format!("{p}.")) || (i.contains('*') && crate::util::wildcard(i, &format!("{p}.x")))
+        });
         if full {
-            let y = if x.is_object() { filter_obj(x, &p, &[], exc) } else { x.clone() };
+            let y = if x.is_object() {
+                filter_obj(x, &p, &[], exc)
+            } else {
+                x.clone()
+            };
             out.insert(k.clone(), y);
         } else if deeper && x.is_object() {
             let y = filter_obj(x, &p, inc, exc);
@@ -523,7 +651,11 @@ fn filter_obj(v: &J, prefix: &str, inc: &[String], exc: &[String]) -> J {
 
 fn sort_value_json(k: &SK) -> J {
     match k {
-        SK::F(x) if x.is_infinite() => J::String(if *x > 0.0 { "Infinity".into() } else { "-Infinity".into() }),
+        SK::F(x) if x.is_infinite() => J::String(if *x > 0.0 {
+            "Infinity".into()
+        } else {
+            "-Infinity".into()
+        }),
         SK::F(x) if x.is_nan() => J::String("NaN".into()),
         SK::F(x) => json!(x),
         SK::I(x) => json!(x),
@@ -546,11 +678,22 @@ pub fn score_json(s: f32) -> J {
 pub fn search(targets: &[Target], req: &SearchReq, pool: &rayon::ThreadPool) -> EsResult<(J, Vec<Cand>)> {
     let mut specs = req.sort.clone();
     if specs.is_empty() {
-        specs.push(SortSpec { field: SortField::Score, desc: true, missing_first: false, missing_value: None });
+        specs.push(SortSpec {
+            field: SortField::Score,
+            desc: true,
+            missing_first: false,
+            missing_value: None,
+        });
     }
     let k = req.from + req.size;
     let after = req.search_after.as_ref().map(|a| after_keys(&specs, a)).transpose()?;
-    let results: Vec<EsResult<ShardResult>> = pool.install(|| targets.par_iter().enumerate().map(|(i, t)| run_shard(t, i, req, &specs, k, after.as_ref())).collect());
+    let results: Vec<EsResult<ShardResult>> = pool.install(|| {
+        targets
+            .par_iter()
+            .enumerate()
+            .map(|(i, t)| run_shard(t, i, req, &specs, k, after.as_ref()))
+            .collect()
+    });
     let mut total = 0u64;
     let mut all: Vec<Cand> = Vec::new();
     let mut shard_aggs = Vec::new();
@@ -574,11 +717,21 @@ pub fn search(targets: &[Target], req: &SearchReq, pool: &rayon::ThreadPool) -> 
     }
     // при size = 0 ES не собирает top docs, и max_score = null
     let show_max = req.size > 0 && (!req.explicit_sort || req.track_scores);
-    hits_obj.insert("max_score".into(), if show_max && max_score.is_finite() { score_json(max_score) } else { J::Null });
+    hits_obj.insert(
+        "max_score".into(),
+        if show_max && max_score.is_finite() {
+            score_json(max_score)
+        } else {
+            J::Null
+        },
+    );
     hits_obj.insert("hits".into(), J::Array(hits));
     let mut out = Map::new();
     out.insert("timed_out".into(), J::Bool(false));
-    out.insert("_shards".into(), json!({"total": targets.len(), "successful": targets.len(), "skipped": 0, "failed": 0}));
+    out.insert(
+        "_shards".into(),
+        json!({"total": targets.len(), "successful": targets.len(), "skipped": 0, "failed": 0}),
+    );
     out.insert("hits".into(), J::Object(hits_obj));
     if let Some(a) = &req.aggs {
         out.insert("aggregations".into(), aggs::reduce(a, shard_aggs)?);
@@ -595,7 +748,8 @@ pub fn fetch(targets: &[Target], page: &[Cand], req: &SearchReq, specs: &[SortSp
         let mut h = Map::new();
         h.insert("_index".into(), J::String(t.index.name.clone()));
         h.insert("_id".into(), J::String(st.seg.ids[c.row as usize].to_string()));
-        let scored = !req.explicit_sort || req.track_scores || specs.iter().any(|s| matches!(s.field, SortField::Score));
+        let scored =
+            !req.explicit_sort || req.track_scores || specs.iter().any(|s| matches!(s.field, SortField::Score));
         h.insert("_score".into(), if scored { score_json(c.score) } else { J::Null });
         if let Some(ig) = st.seg.ignored.get(&c.row) {
             h.insert("_ignored".into(), json!(ig));
@@ -605,12 +759,15 @@ pub fn fetch(targets: &[Target], page: &[Cand], req: &SearchReq, specs: &[SortSp
             let raw = st.seg.source(c.row)?;
             match &req.source {
                 SourceFilter::All => {
-                    let rv: Box<serde_json::value::RawValue> = serde_json::from_slice::<Box<serde_json::value::RawValue>>(&raw).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
+                    let rv: Box<serde_json::value::RawValue> =
+                        serde_json::from_slice::<Box<serde_json::value::RawValue>>(&raw)
+                            .map_err(|e| EsError::new(500, "exception", e.to_string()))?;
                     h.insert("_source".into(), serde_json::to_value(rv).unwrap_or(J::Null));
                 }
                 SourceFilter::None => {}
                 f => {
-                    let src: J = serde_json::from_slice(&raw).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
+                    let src: J =
+                        serde_json::from_slice(&raw).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
                     if let Some(x) = filter_source(&src, f) {
                         h.insert("_source".into(), x);
                     }
@@ -619,7 +776,12 @@ pub fn fetch(targets: &[Target], page: &[Cand], req: &SearchReq, specs: &[SortSp
         }
         if let Some(hl) = &req.highlight {
             let mapping = t.index.mapping();
-            let ctx = ShardCtx { index: &t.index, snap: &t.snap, mapping: &mapping, scores: false };
+            let ctx = ShardCtx {
+                index: &t.index,
+                snap: &t.snap,
+                mapping: &mapping,
+                scores: false,
+            };
             let mut hm = Map::new();
             for (pat, opts) in &hl.fields {
                 for f in mapping.matching(pat) {
@@ -640,7 +802,15 @@ pub fn fetch(targets: &[Target], page: &[Cand], req: &SearchReq, specs: &[SortSp
     Ok(hits)
 }
 
-fn highlight_field(ctx: &ShardCtx<'_>, st: &SegState, row: u32, f: &FieldDef, req: &SearchReq, hl: &Highlight, opts: &J) -> EsResult<Option<Vec<String>>> {
+fn highlight_field(
+    ctx: &ShardCtx<'_>,
+    st: &SegState,
+    row: u32,
+    f: &FieldDef,
+    req: &SearchReq,
+    hl: &Highlight,
+    opts: &J,
+) -> EsResult<Option<Vec<String>>> {
     if !f.ty.is_text() && !matches!(f.ty, FType::Keyword { .. }) {
         return Ok(None);
     }
@@ -649,13 +819,23 @@ fn highlight_field(ctx: &ShardCtx<'_>, st: &SegState, row: u32, f: &FieldDef, re
     if terms.is_empty() {
         return Ok(None);
     }
-    let Some(vals) = st.seg.text_values(&f.source_path, row)? else { return Ok(None) };
+    let Some(vals) = st.seg.text_values(&f.source_path, row)? else {
+        return Ok(None);
+    };
     let an = match &f.ty {
         FType::Text { analyzer, .. } | FType::SearchAsYouType { analyzer } => ctx.index.analyzers.get(analyzer)?,
         _ => ctx.index.analyzers.get("keyword")?,
     };
-    let frag_size = opts.get("fragment_size").and_then(|x| x.as_u64()).map(|x| x as usize).unwrap_or(hl.fragment_size);
-    let nfrags = opts.get("number_of_fragments").and_then(|x| x.as_u64()).map(|x| x as usize).unwrap_or(hl.fragments);
+    let frag_size = opts
+        .get("fragment_size")
+        .and_then(|x| x.as_u64())
+        .map(|x| x as usize)
+        .unwrap_or(hl.fragment_size);
+    let nfrags = opts
+        .get("number_of_fragments")
+        .and_then(|x| x.as_u64())
+        .map(|x| x as usize)
+        .unwrap_or(hl.fragments);
     // содержимое: значения через U+2029 (как MULTIVAL_SEP_CHAR в ES), совпадения в байтовых смещениях
     let mut content = String::new();
     let mut matches: Vec<(usize, usize, String)> = Vec::new();
@@ -720,7 +900,11 @@ fn highlight_field(ctx: &ShardCtx<'_>, st: &SegState, row: u32, f: &FieldDef, re
         value_bounds
             .iter()
             .filter_map(|&(s0, e0)| {
-                let ms: Vec<(usize, usize)> = merged.iter().filter(|m| m.0 >= s0 && m.1 <= e0).map(|m| (m.0, m.1)).collect();
+                let ms: Vec<(usize, usize)> = merged
+                    .iter()
+                    .filter(|m| m.0 >= s0 && m.1 <= e0)
+                    .map(|m| (m.0, m.1))
+                    .collect();
                 (!ms.is_empty()).then_some((s0, e0, ms))
             })
             .collect()
@@ -775,7 +959,11 @@ impl Units {
             p += c.len_utf16();
         }
         u16pos.push(p);
-        Units { chars, u16pos, len_bytes: s.len() }
+        Units {
+            chars,
+            u16pos,
+            len_bytes: s.len(),
+        }
     }
     fn len(&self) -> usize {
         *self.u16pos.last().unwrap_or(&0)
@@ -849,7 +1037,11 @@ fn word_bounds(u: &Units) -> Vec<usize> {
 
 fn preceding(b: &[usize], off: usize) -> usize {
     let i = b.partition_point(|x| *x < off);
-    if i == 0 { 0 } else { b[i - 1] }
+    if i == 0 {
+        0
+    } else {
+        b[i - 1]
+    }
 }
 fn following(b: &[usize], off: usize, len: usize) -> usize {
     let i = b.partition_point(|x| *x <= off);
@@ -899,12 +1091,27 @@ impl Bounded<'_> {
 
 /// Пассажи UnifiedHighlighter (Lucene FieldHighlighter + PassageScorer, k1 = 1.2, b = 0.75, pivot = 87):
 /// лучшие `n` по счёту, затем по порядку в тексте. Возвращает (начало, конец, совпадения) в байтах.
-fn unified_passages(content: &str, matches: &[(usize, usize, String)], max_len: usize, n: usize) -> Vec<(usize, usize, Vec<(usize, usize)>)> {
+fn unified_passages(
+    content: &str,
+    matches: &[(usize, usize, String)],
+    max_len: usize,
+    n: usize,
+) -> Vec<(usize, usize, Vec<(usize, usize)>)> {
     let u = Units::new(content);
     let len = u.len();
     let sent = sentence_bounds(&u);
     let word = word_bounds(&u);
-    let mut sc = Bounded { sent: &sent, word: &word, len, max: max_len, win_start: 0, win_end: 0, inner_start: 0, inner_end: 0, started: false };
+    let mut sc = Bounded {
+        sent: &sent,
+        word: &word,
+        len,
+        max: max_len,
+        win_start: 0,
+        win_end: 0,
+        inner_start: 0,
+        inner_end: 0,
+        started: false,
+    };
     let (k1, b, pivot) = (1.2f32, 0.75f32, 87f32);
     let score = |ps: usize, pe: usize, ms: &[(usize, usize, &str)]| -> f32 {
         let mut freq: Vec<(&str, u32)> = Vec::new();
@@ -960,10 +1167,20 @@ fn unified_passages(content: &str, matches: &[(usize, usize, String)], max_len: 
     }
     finish!();
     // очередь Lucene: при равном счёте вытесняется более ранний пассаж
-    done.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then(b.1.cmp(&a.1)));
+    done.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(b.1.cmp(&a.1))
+    });
     done.truncate(n);
     done.sort_by_key(|p| p.1);
     done.into_iter()
-        .map(|(_, ps, pe, ms)| (u.to_byte(ps), u.to_byte(pe), ms.into_iter().map(|(a, b, _)| (u.to_byte(a), u.to_byte(b))).collect()))
+        .map(|(_, ps, pe, ms)| {
+            (
+                u.to_byte(ps),
+                u.to_byte(pe),
+                ms.into_iter().map(|(a, b, _)| (u.to_byte(a), u.to_byte(b))).collect(),
+            )
+        })
         .collect()
 }

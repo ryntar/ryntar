@@ -1,4 +1,7 @@
 //! coredb-server: HTTP-сервер, совместимый с REST API Elasticsearch (подмножество), поверх ядра coredb.
+// Сложные типы сервера (кортежи корзин и пассажей) читаются проще на месте, чем через псевдонимы.
+#![allow(clippy::type_complexity)]
+
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
@@ -70,16 +73,36 @@ fn main() {
     let addr = flag(&rest, "http-addr", "COREDB_HTTP_ADDR", "0.0.0.0:9200");
     let num = |n: &str, e: &str, d: &str| flag(&rest, n, e, d);
     let limits = http::Limits {
-        max_body: cdb_common::config::parse_size(&num("http-max-body", "COREDB_HTTP_MAX_BODY", "100MB")).unwrap_or(100 << 20) as usize,
-        max_inflight: num("http-max-inflight", "COREDB_HTTP_MAX_INFLIGHT", "64").parse().unwrap_or(64),
+        max_body: cdb_common::config::parse_size(&num("http-max-body", "COREDB_HTTP_MAX_BODY", "100MB"))
+            .unwrap_or(100 << 20) as usize,
+        max_inflight: num("http-max-inflight", "COREDB_HTTP_MAX_INFLIGHT", "64")
+            .parse()
+            .unwrap_or(64),
         max_queue: num("http-queue", "COREDB_HTTP_QUEUE", "1000").parse().unwrap_or(1000),
-        queue_timeout: Duration::from_millis(num("http-queue-timeout-ms", "COREDB_HTTP_QUEUE_TIMEOUT_MS", "30000").parse().unwrap_or(30000)),
-        idle_timeout: Duration::from_secs(num("http-idle-timeout-s", "COREDB_HTTP_IDLE_TIMEOUT_S", "300").parse().unwrap_or(300)),
-        max_connections: num("http-max-connections", "COREDB_HTTP_MAX_CONNECTIONS", "4096").parse().unwrap_or(4096),
+        queue_timeout: Duration::from_millis(
+            num("http-queue-timeout-ms", "COREDB_HTTP_QUEUE_TIMEOUT_MS", "30000")
+                .parse()
+                .unwrap_or(30000),
+        ),
+        idle_timeout: Duration::from_secs(
+            num("http-idle-timeout-s", "COREDB_HTTP_IDLE_TIMEOUT_S", "300")
+                .parse()
+                .unwrap_or(300),
+        ),
+        max_connections: num("http-max-connections", "COREDB_HTTP_MAX_CONNECTIONS", "4096")
+            .parse()
+            .unwrap_or(4096),
     };
 
-    let budget = cdb_common::mem::MemoryBudget::new(cfg.memory_limit, cfg.block_cache_size, cfg.query_memory, cfg.ingest_memory);
-    cdb_common::metrics::METRICS.memory_limit_bytes.set(cfg.memory_limit as i64);
+    let budget = cdb_common::mem::MemoryBudget::new(
+        cfg.memory_limit,
+        cfg.block_cache_size,
+        cfg.query_memory,
+        cfg.ingest_memory,
+    );
+    cdb_common::metrics::METRICS
+        .memory_limit_bytes
+        .set(cfg.memory_limit as i64);
     let data = cfg.data_dir.join("server");
     let _ = std::fs::remove_dir_all(&data); // данные не переживают перезапуск (см. assumptions)
     let storage: Arc<dyn cdb_format::storage::Storage> = match cdb_format::storage::LocalFs::new(&data) {
@@ -90,8 +113,18 @@ fn main() {
         }
     };
     let cache = cdb_format::BlockCache::new(cfg.block_cache_size, budget.clone());
-    let threads = if cfg.threads == 0 { std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) } else { cfg.threads };
-    let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(threads).thread_name(|i| format!("search-{i}")).build().expect("thread pool"));
+    let threads = if cfg.threads == 0 {
+        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
+    } else {
+        cfg.threads
+    };
+    let pool = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("search-{i}"))
+            .build()
+            .expect("thread pool"),
+    );
     let conf = api::ServerConf {
         version: ES_VERSION.into(),
         cluster_name: flag(&rest, "cluster-name", "COREDB_CLUSTER_NAME", "coredb"),
@@ -134,7 +167,9 @@ fn main() {
     let handler: http::Handler = Arc::new(move |req: &http::Request| {
         if req.path == "/_prometheus/metrics" {
             let mut out = String::new();
-            cdb_common::metrics::METRICS.memory_used_bytes.set(s2.budget.used() as i64);
+            cdb_common::metrics::METRICS
+                .memory_used_bytes
+                .set(s2.budget.used() as i64);
             cdb_common::metrics::METRICS.render_prometheus(&mut out);
             return http::Response::text(200, out);
         }

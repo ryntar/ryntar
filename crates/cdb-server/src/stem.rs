@@ -4,8 +4,9 @@ use std::collections::HashSet;
 
 pub fn english_stop() -> HashSet<String> {
     [
-        "a", "an", "and", "are", "as", "at", "be", "but", "by", "for", "if", "in", "into", "is", "it", "no", "not", "of", "on", "or", "such", "that", "the", "their", "then",
-        "there", "these", "they", "this", "to", "was", "will", "with",
+        "a", "an", "and", "are", "as", "at", "be", "but", "by", "for", "if", "in", "into", "is", "it", "no", "not",
+        "of", "on", "or", "such", "that", "the", "their", "then", "there", "these", "they", "this", "to", "was",
+        "will", "with",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -160,9 +161,20 @@ impl P {
             'a' => &[("ational", "ate"), ("tional", "tion")],
             'c' => &[("enci", "ence"), ("anci", "ance")],
             'e' => &[("izer", "ize")],
-            'l' => &[("bli", "ble"), ("alli", "al"), ("entli", "ent"), ("eli", "e"), ("ousli", "ous")],
+            'l' => &[
+                ("bli", "ble"),
+                ("alli", "al"),
+                ("entli", "ent"),
+                ("eli", "e"),
+                ("ousli", "ous"),
+            ],
             'o' => &[("ization", "ize"), ("ation", "ate"), ("ator", "ate")],
-            's' => &[("alism", "al"), ("iveness", "ive"), ("fulness", "ful"), ("ousness", "ous")],
+            's' => &[
+                ("alism", "al"),
+                ("iveness", "ive"),
+                ("fulness", "ful"),
+                ("ousness", "ous"),
+            ],
             't' => &[("aliti", "al"), ("iviti", "ive"), ("biliti", "ble")],
             'g' => &[("logi", "log")],
             _ => &[],
@@ -336,17 +348,16 @@ pub fn german_light(w: &str) -> String {
         len -= 3;
     } else if len > 4 && s[len - 2] == 'e' && matches!(s[len - 1], 'm' | 'n' | 'r' | 's') {
         len -= 2;
-    } else if len > 3 && s[len - 1] == 'e' {
-        len -= 1;
-    } else if len > 3 && s[len - 1] == 's' && st_ending(s[len - 2]) {
+    } else if len > 3 && (s[len - 1] == 'e' || (s[len - 1] == 's' && st_ending(s[len - 2]))) {
         len -= 1;
     }
     // step2
     if len > 5 && s[len - 3] == 'e' && s[len - 2] == 's' && s[len - 1] == 't' {
         len -= 3;
-    } else if len > 4 && s[len - 2] == 'e' && (s[len - 1] == 'r' || s[len - 1] == 'n') {
-        len -= 2;
-    } else if len > 4 && s[len - 2] == 's' && s[len - 1] == 't' && st_ending(s[len - 3]) {
+    } else if len > 4
+        && ((s[len - 2] == 'e' && (s[len - 1] == 'r' || s[len - 1] == 'n'))
+            || (s[len - 2] == 's' && s[len - 1] == 't' && st_ending(s[len - 3])))
+    {
         len -= 2;
     }
     s.truncate(len);
@@ -418,7 +429,11 @@ pub fn arabic_stem(w: &str) -> String {
         &['\u{0648}'],
     ];
     for p in prefixes {
-        let ok = if p.len() == 1 { s.len() >= 4 } else { s.len() >= p.len() + 2 };
+        let ok = if p.len() == 1 {
+            s.len() >= 4
+        } else {
+            s.len() >= p.len() + 2
+        };
         if ok && s.starts_with(p) {
             s.drain(..p.len());
             break;
@@ -491,9 +506,59 @@ pub fn hindi_stem(w: &str) -> String {
     };
     let groups: [(usize, &[&str]); 5] = [
         (5, &["ाएंगी", "ाएंगे", "ाऊंगी", "ाऊंगा", "ाइयाँ", "ाइयों", "ाइयां"]),
-        (4, &["ाएगी", "ाएगा", "ाओगी", "ाओगे", "एंगी", "ेंगी", "एंगे", "ेंगे", "ूंगी", "ूंगा", "ातीं", "नाओं", "नाएं", "ताओं", "ताएं", "ियाँ", "ियों", "ियां"]),
-        (3, &["ाकर", "ाइए", "ाईं", "ाया", "ेगी", "ेगा", "ोगी", "ोगे", "ाने", "ाना", "ाते", "ाती", "ाता", "तीं", "ाओं", "ाएं", "ुओं", "ुएं", "ुआं"]),
-        (2, &["कर", "ाओ", "िए", "ाई", "ाए", "ने", "नी", "ना", "ते", "ीं", "ती", "ता", "ाँ", "ां", "ों", "ें"]),
+        (
+            4,
+            &[
+                "ाएगी",
+                "ाएगा",
+                "ाओगी",
+                "ाओगे",
+                "एंगी",
+                "ेंगी",
+                "एंगे",
+                "ेंगे",
+                "ूंगी",
+                "ूंगा",
+                "ातीं",
+                "नाओं",
+                "नाएं",
+                "ताओं",
+                "ताएं",
+                "ियाँ",
+                "ियों",
+                "ियां",
+            ],
+        ),
+        (
+            3,
+            &[
+                "ाकर",
+                "ाइए",
+                "ाईं",
+                "ाया",
+                "ेगी",
+                "ेगा",
+                "ोगी",
+                "ोगे",
+                "ाने",
+                "ाना",
+                "ाते",
+                "ाती",
+                "ाता",
+                "तीं",
+                "ाओं",
+                "ाएं",
+                "ुओं",
+                "ुएं",
+                "ुआं",
+            ],
+        ),
+        (
+            2,
+            &[
+                "कर", "ाओ", "िए", "ाई", "ाए", "ने", "नी", "ना", "ते", "ीं", "ती", "ता", "ाँ", "ां", "ों", "ें",
+            ],
+        ),
         (1, &["ो", "े", "ू", "ु", "ी", "ि", "ा"]),
     ];
     for (n, list) in groups {
