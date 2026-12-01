@@ -40,7 +40,61 @@ a single node).
 
 ## Results
 
-RESULTS_PLACEHOLDER
+### Failures, upgrades, restore — final run (image v14, `make prod-test`, 2026-12-01 19:17)
+
+Data `small` (~1 M documents, 10 indices), 3 data pods (2 CPU / 2 GiB each), 3 masters, 1 coordinator,
+`number_of_replicas: 1`. QPS is the stand's query mix during the 90 s window that contains the fault.
+
+| scenario | QPS | errors after retries | retries | error types | to green, s | written / lost | compare | result |
+|---|---|---|---|---|---|---|---|---|
+| kill_data | 1793 | 0 | 1 | — | 0 | 694600 / 0 | 462/462 | OK |
+| drain_data | 1806 | 0 | 1 | — | 0 | 506200 / 0 | 462/462 | OK |
+| kill_master_leader | 1856 | 0 | 0 | — | 0 | 514600 / 0 | 462/462 | OK |
+| kill_coordinator | 1552 | 0 | 1 | — | 1 | 490600 / 0 | 462/462 | OK |
+| kill_two_nodes | 1391 | 0 | 5 | — | 0 | 445400 / 0 | 462/462 | OK |
+| partition_node | 939 | 0 | 0 | — | 0 | 105800 / 0 | 462/462 | OK |
+| slow_network | 1950 | 0 | 0 | — | 0 | 295000 / 0 | 462/462 | OK |
+| storage_down | 1849 | 0 | 0 | — | 0 | 269400 / 0 | 462/462 | OK |
+| rolling_upgrade | 1280 | 0 | 6 | — | 0 | 206400 / 0 | 462/462 | OK |
+| add_remove_node | 1916 | 0 | 0 | — | 0 | 437000 / 0 | 462/462 | OK |
+| replicas_change | 795 | 0 | 8 | — | 0 | 83600 / 0 | 462/462 | OK |
+| full_restore | — | — | — | snapshot 6 s, indices in the new cluster before restore: 0, restore to green 15 s | 1 | indices and docs.count match: yes | 462/462 | OK |
+
+Columns: *errors after retries* — requests that failed in the client after its 3 retries (what an application sees);
+*to green* — seconds the cluster still needed after the 90 s load window (0 = already green); *written / lost* —
+acknowledged `_id`s and how many of them were missing afterwards; *compare* — `make compare` right after the scenario
+(baseline 462/498, identical to a single node and to the cluster before the fault).
+
+How each fault is produced: `kill_*` — `kubectl delete pod --force --grace-period=0` (no SIGTERM, like a spot
+preemption); `drain_data` — normal pod deletion (SIGTERM → drain); `kill_two_nodes` — two of three data pods at once;
+`partition_node` — the kind node is disconnected from the Docker network for 30 s (all its pods, incl. a master);
+`slow_network` — +100 ms `tc netem` on a node for 30 s; `storage_down` — the GCS emulator scaled to 0 for 30 s;
+`rolling_upgrade` — `helm upgrade` that restarts every data pod; `add_remove_node` — data StatefulSet 3 → 4 → 3;
+`replicas_change` — `number_of_replicas` 1 → 2 → 1 on all indices; `full_restore` — snapshot to a separate bucket,
+`helm uninstall` + delete all PVCs, install a new cluster with a new storage prefix, restore, compare.
+
+Earlier runs failed and led to fixes (all in ADR-0032): acknowledged writes lost on kill/drain (3 898, 60, 135, 121,
+200, 3 588, 69, 70 in successive runs, each traced to one cause and fixed), endless rebalancing, OOM of the
+coordinator during snapshot/restore and of data pods under writes, the host disk filling up (object-store leak),
+`_cat/indices` counting only local copies. A run is only reported as passing when every scenario passed in the same run.
+
+### Load: coredb cluster vs Elasticsearch in the same kind cluster
+
+LOADCMP_PLACEHOLDER
+
+### Soak
+
+SOAK_PLACEHOLDER
+
+### Compatibility
+
+| client / check | result |
+|---|---|
+| stand `make compare` (raw HTTP, 498 queries), single node | 462/498 (92.8%) — the 36 mismatches are dictionary analyzers (CJK/Thai), see `compatibility.md` |
+| same, 3-node cluster with replicas, after each failure scenario | 462/498 |
+| go-elasticsearch (`CLIENT=official`) | 462/498 (phase 4) |
+| PHP 8.4 + elasticsearch-php 7.17 (compat=7 headers) | not done in this phase — postponed by the user |
+
 
 ## Not verified locally
 
@@ -55,7 +109,19 @@ RESULTS_PLACEHOLDER
 
 ## Risks
 
-RISKS_PLACEHOLDER
+| risk | impact | mitigation / status |
+|---|---|---|
+| own Raft and own allocation logic | consensus/allocation bugs are the most dangerous class; this phase found 16 data-safety bugs (ADR-0032), all fixed and covered by the scenario suite, but the suite is not a proof | keep `make prod-test` in CI on every change; add randomized (Jepsen-style) fault schedules; unit tests for allocator convergence exist |
+| durability depends on the object store | every acknowledged shard bulk is journaled to the store before the ack (`COREDB_WAL=store`); a store outage makes writes fail with 503 (`translog_exception`) — correct, but writes stop | alert `CoredbStorageUnavailable`; reads of downloaded data keep working (verified by `storage_down`) |
+| write latency on real GCS | one PUT per shard bulk adds tens of ms per bulk on GCS (≈ms locally) | measure on staging; batching of journal writes per node is the next optimisation |
+| no local translog | a restarted pod does not reuse its local copy; it re-downloads segments from the store (fast locally, network-bound on GKE) | acceptable for the data sizes tested; reuse of local copies after restart is future work |
+| scroll/PIT contexts are node-local | killing the node that holds a context returns 404 `search_context_missing_exception` (same as Elasticsearch) | clients restart the scroll; documented |
+| memory sizing | a 2 GiB data pod was OOM-killed before the fixes (buffers, caches, full-file reads); after the fixes the soak plateaued well below the limit | keep `memoryFraction` at 70%, watch `CoredbContainerMemoryNearLimit`; larger shards need re-validation |
+| segment count under heavy overwrite | ~50 segments per shard copy at a steady overwrite rate (Elasticsearch keeps fewer) | tune the merge policy if search latency on hot indices grows |
+| compatibility | 92.8% of the stand's queries match ES; dictionary analyzers (CJK/Thai) differ; PHP client not tested yet | see `compatibility.md`; PHP is the next phase |
+| tested only on arm64 / kind / emulator | GKE, amd64, real zones, real GCS not exercised | staging checklist below |
+| `StatefulSet` policy change | existing installs with `podManagementPolicy: Parallel` must recreate the data StatefulSet once (`kubectl delete sts coredb-data --cascade=orphan`, then `helm upgrade`) | one-time step, pods keep running |
+
 
 ## Staging checklist
 

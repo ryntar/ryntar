@@ -19,11 +19,15 @@ echo "ts,pod,rss,fds,segments,disk,docs" > $OUT/samples.csv
 end=$(( $(date +%s) + SECS ))
 while (( $(date +%s) < end )); do
   for p in $(kubectl -n $NS get pods -l role=data -o name | cut -d/ -f2); do
-    m=$(kubectl -n $NS port-forward pod/$p 19400:9200 >/dev/null 2>&1 & pf=$!; sleep 1; curl -s -m 5 localhost:19400/_prometheus/metrics; kill $pf 2>/dev/null)
-    python3 - "$p" <<<"$m" >> $OUT/samples.csv <<'PY'
+    kubectl -n $NS port-forward pod/$p 19400:9200 >/dev/null 2>&1 &
+    local_pf=$!
+    sleep 1
+    curl -s -m 5 localhost:19400/_prometheus/metrics > $OUT/.m 2>/dev/null
+    kill $local_pf 2>/dev/null; wait $local_pf 2>/dev/null
+    python3 - "$p" "$OUT/.m" >> $OUT/samples.csv <<'PY'
 import sys, time
-pod = sys.argv[1]; v = {"rss": 0, "fds": 0, "seg": 0, "disk": 0, "docs": 0}
-for l in sys.stdin:
+pod, path = sys.argv[1], sys.argv[2]; v = {"rss": 0, "fds": 0, "seg": 0, "disk": 0, "docs": 0}
+for l in open(path):
     if l.startswith("#"): continue
     k, _, x = l.rpartition(" ")
     try: x = float(x)
@@ -33,7 +37,8 @@ for l in sys.stdin:
     elif k.startswith("coredb_index_segments"): v["seg"] += x
     elif k == "coredb_disk_used_bytes": v["disk"] = x
     elif k.startswith("coredb_index_docs"): v["docs"] += x
-print(f'{int(time.time())},{pod},{int(v["rss"])},{int(v["fds"])},{int(v["seg"])},{int(v["disk"])},{int(v["docs"])}')
+if v["rss"]:
+    print(f'{int(time.time())},{pod},{int(v["rss"])},{int(v["fds"])},{int(v["seg"])},{int(v["disk"])},{int(v["docs"])}')
 PY
   done
   sleep 60

@@ -23,6 +23,23 @@ Check on the test bench: `ES_URL=http://localhost:9201 make seed compare` → 46
 CJK/Thai analyzers. What is supported and how it differs: [docs/compatibility.md](docs/compatibility.md);
 report and speed comparison with ES: [docs/server-report.md](docs/server-report.md).
 
+## Local production-like stand (Kubernetes)
+
+Everything runs locally: kind (1 control-plane + 3 workers), fake-gcs-server instead of GCS, no cloud access.
+
+```bash
+make -C .. prod-up          # kind cluster + image + Helm chart + stand data, waits for green (http://localhost:30920)
+make -C .. prod-test        # 12 failure / upgrade / restore scenarios under load, summary in docs/prodtest-results/
+deploy/monitoring/install.sh   # Prometheus :30900, Grafana :30300 (dashboard "coredb — cluster"), Jaeger
+scripts/prodtest/soak.sh       # SOAK_HOURS=3: memory / files / segments / disk must plateau
+scripts/prodtest/loadcmp.sh coredb   # p50/p95/p99 and QPS at 8/16/64 threads
+make -C .. prod-down
+```
+
+Chart: [deploy/helm/coredb](deploy/helm/coredb), image: [deploy/docker](deploy/docker), dashboards:
+[deploy/grafana](deploy/grafana), alerts: [deploy/alerts](deploy/alerts). Results, what could not be verified
+locally, risks and the staging checklist: [docs/prod-readiness.md](docs/prod-readiness.md).
+
 ## Core
 
 * [docs/hardening-report.md](docs/hardening-report.md) — report of the "hardening" stage: before → after, limits, comparison with ClickHouse / DuckDB / Elasticsearch, errors, risks;
