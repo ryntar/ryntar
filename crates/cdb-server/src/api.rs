@@ -1574,6 +1574,8 @@ impl Server {
             params.sort();
             format!("{}?{:?}", body, params)
         });
+        // a request relative to `now` gives a different answer every millisecond: its text is not a cache key
+        let cache_key = cache_key.filter(|k| !crate::datemath::mentions_now(k));
         // cache of the finished response: key — snapshot versions of all shards of the request + the request; a hit is served without reduction
         let resp_key = cache_key.as_ref().map(|k| {
             let mut s = String::with_capacity(k.len() + targets.len() * 40 + 2);
@@ -2371,7 +2373,12 @@ mod server_tests {
         );
         call(&s, "PUT", "/x/_doc/1", r#"{"a":1}"#);
         assert_eq!(call(&s, "PUT", "/x/_create/1", r#"{"a":1}"#).0, 409);
-        let (st, e) = call(&s, "POST", "/x/_search", r#"{"query":{"wildcard":{"a":"b*"}}}"#);
+        let (st, e) = call(
+            &s,
+            "POST",
+            "/x/_search",
+            r#"{"query":{"nested":{"path":"a","query":{"match_all":{}}}}}"#,
+        );
         assert_eq!(st, 400);
         assert!(e["error"]["reason"]
             .as_str()
@@ -2838,6 +2845,193 @@ mod server_tests {
             .0,
             400
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pattern_queries_and_date_math() {
+        let (s, dir) = server();
+        let map = r#"{"mappings":{"properties":{"title":{"type":"text"},"code":{"type":"keyword"},"n":{"type":"long"},"d":{"type":"date"}}}}"#;
+        assert_eq!(call(&s, "PUT", "/pq", map).0, 200);
+        let docs = [
+            (
+                1,
+                r#"{"title":"quick brown fox","code":["AB-100","zz-9"],"n":1,"d":"2026-02-10T12:00:00Z"}"#,
+            ),
+            (
+                2,
+                r#"{"title":"quick brown foxes jump","code":"AB-200","n":2,"d":"2026-02-10T23:30:00Z"}"#,
+            ),
+            (
+                3,
+                r#"{"title":"the quickest brown dog","code":"ab-300","n":3,"d":"2026-02-11T00:00:00Z"}"#,
+            ),
+            (
+                4,
+                r#"{"title":"slow green turtle","code":"CD-100","n":4,"d":"2026-03-01T08:00:00Z"}"#,
+            ),
+        ];
+        // two segments
+        for half in docs.chunks(2) {
+            let mut b = String::new();
+            for (id, src) in half {
+                b.push_str(&format!(
+                    "{{\"index\":{{\"_index\":\"pq\",\"_id\":\"{id}\"}}}}\n{src}\n"
+                ));
+            }
+            assert_eq!(call(&s, "POST", "/_bulk?refresh=true", &b).1["errors"], json!(false));
+        }
+        let ids = |q: J| -> String {
+            let (st, v) = call(
+                &s,
+                "POST",
+                "/pq/_search",
+                &json!({"query": q, "sort": ["n"]}).to_string(),
+            );
+            assert_eq!(st, 200, "{v}");
+            let ids: Vec<&str> = v["hits"]["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|h| h["_id"].as_str().unwrap())
+                .collect();
+            ids.join(",")
+        };
+        let status = |q: J| call(&s, "POST", "/pq/_search", &json!({"query": q}).to_string()).0;
+        // wildcard: keyword values (any value of an array), text terms
+        assert_eq!(ids(json!({"wildcard": {"code": "AB-*"}})), "1,2");
+        assert_eq!(
+            ids(json!({"wildcard": {"code": {"value": "ab-?00", "case_insensitive": true}}})),
+            "1,2,3"
+        );
+        assert_eq!(ids(json!({"wildcard": {"code": "*-100"}})), "1,4");
+        assert_eq!(ids(json!({"wildcard": {"code": "zz*"}})), "1");
+        assert_eq!(ids(json!({"wildcard": {"title": "qu*k"}})), "1,2");
+        assert_eq!(ids(json!({"wildcard": {"title": {"wildcard": "f?x"}}})), "1");
+        assert_eq!(ids(json!({"wildcard": {"missing_field": "*"}})), "");
+        // regexp: Lucene syntax, anchored
+        assert_eq!(ids(json!({"regexp": {"code": "AB-[12]00"}})), "1,2");
+        assert_eq!(
+            ids(json!({"regexp": {"code": {"value": "ab-.*", "case_insensitive": true}}})),
+            "1,2,3"
+        );
+        assert_eq!(ids(json!({"regexp": {"code": "[A-Z]{2}-100"}})), "1,4");
+        assert_eq!(ids(json!({"regexp": {"title": "quick(est)?"}})), "1,2,3");
+        assert_eq!(ids(json!({"regexp": {"title": "fox"}})), "1");
+        assert_eq!(status(json!({"regexp": {"code": "AB-("}})), 400);
+        assert_eq!(status(json!({"regexp": {"code": "~AB"}})), 400);
+        // patterns apply to text and keyword fields only
+        assert_eq!(status(json!({"wildcard": {"n": "1*"}})), 400);
+        // prefix, also ignoring case
+        assert_eq!(ids(json!({"prefix": {"code": "AB"}})), "1,2");
+        assert_eq!(
+            ids(json!({"prefix": {"code": {"value": "ab", "case_insensitive": true}}})),
+            "1,2,3"
+        );
+        assert_eq!(ids(json!({"prefix": {"title": "quick"}})), "1,2,3");
+        // fuzzy: not analyzed; AUTO by default
+        assert_eq!(ids(json!({"fuzzy": {"title": "quikc"}})), "1,2");
+        assert_eq!(
+            ids(json!({"fuzzy": {"title": {"value": "quikc", "transpositions": false}}})),
+            ""
+        );
+        assert_eq!(ids(json!({"fuzzy": {"title": {"value": "fax", "fuzziness": 1}}})), "1");
+        assert_eq!(ids(json!({"fuzzy": {"title": {"value": "fax", "fuzziness": 0}}})), "");
+        assert_eq!(
+            ids(json!({"fuzzy": {"code": {"value": "AB-101", "fuzziness": 1}}})),
+            "1"
+        );
+        assert_eq!(
+            ids(json!({"fuzzy": {"code": {"value": "AB-10", "fuzziness": 2, "prefix_length": 3}}})),
+            "1,2"
+        );
+        assert_eq!(status(json!({"fuzzy": {"n": 1}})), 400);
+        assert_eq!(
+            status(json!({"fuzzy": {"title": {"value": "fox", "fuzziness": 3}}})),
+            400
+        );
+        // an exact term outranks its fuzzy neighbours
+        let (_, v) = call(
+            &s,
+            "POST",
+            "/pq/_search",
+            r#"{"query":{"fuzzy":{"title":{"value":"fox","fuzziness":2}}}}"#,
+        );
+        assert_eq!(v["hits"]["hits"][0]["_id"], json!("1"), "{v}");
+        // match_phrase_prefix: a phrase whose last term is a prefix
+        assert_eq!(ids(json!({"match_phrase_prefix": {"title": "quick brown f"}})), "1,2");
+        assert_eq!(ids(json!({"match_phrase_prefix": {"title": "brown fo"}})), "1,2");
+        assert_eq!(ids(json!({"match_phrase_prefix": {"title": "brown foxe"}})), "2");
+        assert_eq!(ids(json!({"match_phrase_prefix": {"title": "qui"}})), "1,2,3");
+        assert_eq!(ids(json!({"match_phrase_prefix": {"title": "brown quick"}})), "");
+        assert_eq!(
+            ids(json!({"match_phrase_prefix": {"title": {"query": "quick fo", "slop": 1}}})),
+            "1,2"
+        );
+        assert_eq!(
+            ids(json!({"match_phrase_prefix": {"title": {"query": "brown f", "max_expansions": 1}}})),
+            "1"
+        );
+        let hl =
+            json!({"query": {"match_phrase_prefix": {"title": "brown fo"}}, "highlight": {"fields": {"title": {}}}});
+        let (_, v) = call(&s, "POST", "/pq/_search", &hl.to_string());
+        assert!(
+            v["hits"]["hits"][0]["highlight"]["title"][0]
+                .as_str()
+                .unwrap()
+                .contains("<em>"),
+            "{v}"
+        );
+        // dates: incomplete dates round by what is missing, down for gte/lt and up for gt/lte
+        assert_eq!(
+            ids(json!({"range": {"d": {"gte": "2026-02-10", "lte": "2026-02-10"}}})),
+            "1,2"
+        );
+        assert_eq!(ids(json!({"range": {"d": {"gt": "2026-02-10"}}})), "3,4");
+        assert_eq!(ids(json!({"range": {"d": {"lt": "2026-02-11"}}})), "1,2");
+        assert_eq!(
+            ids(json!({"range": {"d": {"gte": "2026-02", "lte": "2026-02"}}})),
+            "1,2,3"
+        );
+        // date math on an explicit anchor
+        assert_eq!(
+            ids(json!({"range": {"d": {"gte": "2026-02-10||+1d/d", "lt": "2026-02-10||+1M/M"}}})),
+            "3"
+        );
+        assert_eq!(ids(json!({"range": {"d": {"lte": "2026-03-01||-1d/M"}}})), "1,2,3");
+        // a time zone moves the day: 23:30Z on the 10th is already the 11th at +03:00
+        assert_eq!(
+            ids(json!({"range": {"d": {"gte": "2026-02-11", "lte": "2026-02-11", "time_zone": "+03:00"}}})),
+            "2,3"
+        );
+        assert_eq!(
+            status(json!({"range": {"d": {"gte": "2026-02-11", "time_zone": "Europe/Berlin"}}})),
+            400
+        );
+        // formats
+        assert_eq!(
+            ids(json!({"range": {"d": {"gte": "11/02/2026", "format": "dd/MM/yyyy"}}})),
+            "3,4"
+        );
+        assert_eq!(
+            ids(json!({"range": {"d": {"gte": 1770768000, "format": "epoch_second"}}})),
+            "3,4"
+        );
+        assert_eq!(status(json!({"range": {"d": {"gte": "11/02/2026"}}})), 400);
+        // now: everything indexed lies in the past of a far future and in the future of a far past
+        assert_eq!(ids(json!({"range": {"d": {"lte": "now+100y"}}})), "1,2,3,4");
+        assert_eq!(
+            ids(json!({"range": {"d": {"gte": "now-1000y/y", "lt": "now-500y"}}})),
+            ""
+        );
+        assert_eq!(status(json!({"range": {"d": {"gte": "now-1q"}}})), 400);
+        // a request relative to now is never answered from the request cache
+        let q = r#"{"size":0,"query":{"range":{"d":{"lte":"now"}}}}"#;
+        let (before, ..) = search::REQ_CACHE.lock().map(|c| c.stats()).unwrap();
+        call(&s, "POST", "/pq/_search?request_cache=true", q);
+        call(&s, "POST", "/pq/_search?request_cache=true", q);
+        let (after, ..) = search::REQ_CACHE.lock().map(|c| c.stats()).unwrap();
+        assert_eq!(before, after, "entries were added to the request cache");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

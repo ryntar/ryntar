@@ -101,6 +101,8 @@ pub enum Q {
         lt: Option<J>,
         lte: Option<J>,
         boost: f32,
+        /// how date bounds are read: `format`, `time_zone`, and the instant `now` stands for
+        date: Arc<crate::datemath::DateOpts>,
     },
     Exists {
         field: String,
@@ -147,10 +149,29 @@ pub enum Q {
         boost: f32,
         analyzer: Option<String>,
     },
-    #[allow(dead_code)]
     MatchPhrasePrefix {
         field: String,
         query: String,
+        slop: u32,
+        max_expansions: usize,
+        boost: f32,
+        analyzer: Option<String>,
+    },
+    /// `wildcard`, `regexp`, case-insensitive `prefix`: a pattern over the terms of the field
+    MultiTerm {
+        field: String,
+        matcher: Arc<crate::multiterm::TermMatcher>,
+        /// query name for messages
+        name: &'static str,
+        boost: f32,
+    },
+    Fuzzy {
+        field: String,
+        value: String,
+        fuzz: Fuzz,
+        prefix_length: usize,
+        max_expansions: usize,
+        transpositions: bool,
         boost: f32,
     },
     MultiMatch {
@@ -339,9 +360,12 @@ fn parse_q(v: &J) -> EsResult<Q> {
         }
         "range" => {
             let (field, p) = single_field(name, body)?;
-            if p.get("format").is_some() || p.get("time_zone").is_some() {
-                return Err(EsError::unsupported("range query with format or time_zone"));
-            }
+            let date = crate::datemath::DateOpts::new(
+                p.get("format").and_then(|x| x.as_str()),
+                p.get("time_zone").and_then(|x| x.as_str()),
+            )
+            .map(Arc::new)
+            .map_err(EsError::illegal)?;
             let (mut gt, mut gte, mut lt, mut lte) = (
                 p.get("gt").cloned(),
                 p.get("gte").cloned(),
@@ -370,6 +394,7 @@ fn parse_q(v: &J) -> EsResult<Q> {
                 lt: nn(lt),
                 lte: nn(lte),
                 boost: boost_of(p),
+                date,
             }
         }
         "exists" => Q::Exists {
@@ -393,9 +418,67 @@ fn parse_q(v: &J) -> EsResult<Q> {
                 J::String(s) => s.clone(),
                 _ => return Err(EsError::parsing("[prefix] malformed")),
             };
-            Q::Prefix {
+            if p.get("case_insensitive").and_then(|x| x.as_bool()) == Some(true) {
+                Q::MultiTerm {
+                    field,
+                    matcher: Arc::new(crate::multiterm::TermMatcher::prefix(&value, true)),
+                    name: "prefix",
+                    boost: boost_of(p),
+                }
+            } else {
+                Q::Prefix {
+                    field,
+                    value,
+                    boost: boost_of(p),
+                }
+            }
+        }
+        "wildcard" | "regexp" => {
+            let (field, p) = single_field(name, body)?;
+            let value = match p {
+                J::Object(m) => m
+                    .get("value")
+                    .or_else(|| m.get(name.as_str()))
+                    .and_then(|x| x.as_str())
+                    .ok_or_else(|| EsError::parsing(format!("[{name}] query requires a string [value]")))?
+                    .to_string(),
+                J::String(s) => s.clone(),
+                _ => return Err(EsError::parsing(format!("[{name}] query malformed"))),
+            };
+            let ci = p.get("case_insensitive").and_then(|x| x.as_bool()) == Some(true);
+            let (matcher, name) = if name == "wildcard" {
+                (crate::multiterm::TermMatcher::wildcard(&value, ci), "wildcard")
+            } else {
+                (crate::multiterm::TermMatcher::regexp(&value, ci)?, "regexp")
+            };
+            Q::MultiTerm {
+                field,
+                matcher: Arc::new(matcher),
+                name,
+                boost: boost_of(p),
+            }
+        }
+        "fuzzy" => {
+            let (field, p) = single_field(name, body)?;
+            let value = match p {
+                J::Object(m) => m
+                    .get("value")
+                    .map(json_text)
+                    .ok_or_else(|| EsError::parsing("[fuzzy] query requires a [value]"))?,
+                v => json_text(v),
+            };
+            // a fuzzy query without `fuzziness` means AUTO (unlike `match`, where it means exact)
+            let fuzz = match p.get("fuzziness") {
+                None => Fuzz::Auto,
+                f => parse_fuzz(f)?,
+            };
+            Q::Fuzzy {
                 field,
                 value,
+                fuzz,
+                prefix_length: p.get("prefix_length").and_then(|x| x.as_u64()).unwrap_or(0) as usize,
+                max_expansions: p.get("max_expansions").and_then(|x| x.as_u64()).unwrap_or(50) as usize,
+                transpositions: p.get("transpositions").and_then(|x| x.as_bool()).unwrap_or(true),
                 boost: boost_of(p),
             }
         }
@@ -493,7 +576,10 @@ fn parse_q(v: &J) -> EsResult<Q> {
             Q::MatchPhrasePrefix {
                 field,
                 query: p.get("query").map(json_text).unwrap_or_else(|| json_text(p)),
+                slop: p.get("slop").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+                max_expansions: p.get("max_expansions").and_then(|x| x.as_u64()).unwrap_or(50) as usize,
                 boost: boost_of(p),
+                analyzer: p.get("analyzer").and_then(|x| x.as_str()).map(String::from),
             }
         }
         "match_bool_prefix" => {
@@ -587,10 +673,7 @@ fn parse_q(v: &J) -> EsResult<Q> {
             }
         }
         // ES queries that the server knows but does not execute
-        other @ ("wildcard"
-        | "regexp"
-        | "fuzzy"
-        | "query_string"
+        other @ ("query_string"
         | "simple_query_string"
         | "nested"
         | "has_child"
@@ -652,6 +735,22 @@ pub struct ShardCtx<'a> {
     /// (column, value) → (doc frequency, docs with the field) of a keyword term over the whole shard:
     /// computed once per request, not once per segment
     kw_stats: std::sync::Mutex<HashMap<(u32, Box<str>), (u64, u64)>>,
+    /// Expansions of fuzzy and prefix terms over the shard dictionary, by a key describing the expansion:
+    /// (term, weight) list and the blended document frequency. Built once per request — every segment of the
+    /// shard reuses it.
+    expansions: std::sync::Mutex<HashMap<String, Arc<Expansion>>>,
+}
+
+/// A term expanded over the dictionaries of all segments of the shard.
+pub(crate) struct Expansion {
+    /// (term, score weight relative to an exact match)
+    terms: Vec<(String, f32)>,
+    /// largest document frequency among the terms (blended-frequency scoring)
+    df: u64,
+    /// sum of the terms' idf (phrase scoring)
+    sum_idf: f64,
+    /// documents that have the field (for keyword fields; text fields take it from the field statistics)
+    doc_count: u64,
 }
 
 /// The number ES expects in a field: f64 for numeric fields.
@@ -745,6 +844,7 @@ impl<'a> ShardCtx<'a> {
             mapping,
             scores,
             kw_stats: std::sync::Mutex::new(HashMap::new()),
+            expansions: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -801,25 +901,19 @@ impl<'a> ShardCtx<'a> {
                 lt,
                 lte,
                 boost,
+                date,
             } => {
                 let docs = self.pred(st, field, |f| {
-                    let conv = |x: &Option<J>| -> EsResult<Option<Value>> {
+                    // `up` — the bound rounds up (gt, lte): date math and incomplete dates
+                    let conv = |x: &Option<J>, up: bool| -> EsResult<Option<Value>> {
                         match x {
                             None => Ok(None),
                             Some(v) => match &f.ty {
                                 FType::Keyword { .. } => Ok(Some(Value::Str(value_text(v).into_bytes()))),
-                                FType::Date { .. } => {
-                                    if v.as_str().is_some_and(|s| s.starts_with("now")) {
-                                        return Err(EsError::unsupported("date math (now) in range queries"));
-                                    }
-                                    Ok(Some(Value::I64(parse_date(v).ok_or_else(|| {
-                                        EsError::new(
-                                            400,
-                                            "parse_exception",
-                                            format!("failed to parse date field [{}]", value_text(v)),
-                                        )
-                                    })?)))
-                                }
+                                FType::Date { .. } => Ok(Some(Value::I64(
+                                    crate::datemath::resolve(v, up, date)
+                                        .map_err(|e| EsError::new(400, "parse_exception", e))?,
+                                ))),
                                 t if t.is_numeric() => Ok(Some(Value::F64(num_value(v).ok_or_else(|| {
                                     EsError::new(
                                         400,
@@ -831,12 +925,12 @@ impl<'a> ShardCtx<'a> {
                             },
                         }
                     };
-                    let lo = match (conv(gte)?, conv(gt)?) {
+                    let lo = match (conv(gte, false)?, conv(gt, true)?) {
                         (Some(a), _) => Some((a, true)),
                         (None, Some(b)) => Some((b, false)),
                         _ => None,
                     };
-                    let hi = match (conv(lte)?, conv(lt)?) {
+                    let hi = match (conv(lte, true)?, conv(lt, false)?) {
                         (Some(a), _) => Some((a, true)),
                         (None, Some(b)) => Some((b, false)),
                         _ => None,
@@ -898,53 +992,35 @@ impl<'a> ShardCtx<'a> {
                 filt(docs, 1.0)
             }
             Q::Prefix { field, value, boost } => {
-                let Some(f) = self.field(field) else {
-                    return Ok(Res {
-                        docs: RoaringBitmap::new(),
-                        scores: need.then(|| vec![0.0; rows as usize]),
-                    });
-                };
-                let mut docs = RoaringBitmap::new();
-                if f.ty.is_text() {
-                    let tf = st.seg.text_field(f, &self.index.analyzers)?;
-                    for (ti, _) in tf.prefix(value) {
-                        for d in &tf.posting(ti).docs {
-                            if st.live(*d) {
-                                docs.insert(*d);
-                            }
-                        }
-                    }
-                } else if let FType::Keyword { .. } = f.ty {
-                    let dv = st.seg.dv(f.col)?;
-                    if let crate::index::Dv::K { codes, valid, dict } = &*dv {
-                        // the dictionary is sorted, so the values with the prefix are one range of codes:
-                        // the scan compares integers, not strings
-                        let from = dict.partition_point(|d| d.as_bytes() < value.as_bytes()) as u32;
-                        let to = from + dict[from as usize..].partition_point(|d| d.starts_with(value.as_str())) as u32;
-                        if from < to {
-                            for (r, c) in codes.iter().enumerate() {
-                                if *c >= from && *c < to && valid.as_ref().is_none_or(|v| v.get(r)) && st.live(r as u32)
-                                {
-                                    docs.insert(r as u32);
-                                }
-                            }
-                            if let Some(crate::index::MultiCol {
-                                vals: crate::index::MvVals::K(mv),
-                                ..
-                            }) = st.seg.multi.get(&f.col).map(|m| &**m)
-                            {
-                                let m = &st.seg.multi[&f.col];
-                                for (r, range) in m.iter() {
-                                    if st.live(r) && mv[range].iter().any(|c| *c >= from && *c < to) {
-                                        docs.insert(r);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                filt(docs, *boost)
+                let m = crate::multiterm::TermMatcher::prefix(value, false);
+                filt(self.multi_term(st, field, &m, "prefix")?, *boost)
             }
+            Q::MultiTerm {
+                field,
+                matcher,
+                name,
+                boost,
+                ..
+            } => filt(self.multi_term(st, field, matcher, name)?, *boost),
+            Q::Fuzzy {
+                field,
+                value,
+                fuzz,
+                prefix_length,
+                max_expansions,
+                transpositions,
+                boost,
+            } => self.eval_fuzzy(
+                st,
+                field,
+                value,
+                fuzz,
+                *prefix_length,
+                *max_expansions,
+                *transpositions,
+                *boost,
+                need,
+            )?,
             Q::Bool {
                 must,
                 filter,
@@ -1011,7 +1087,23 @@ impl<'a> ShardCtx<'a> {
                 boost,
                 analyzer,
             } => self.eval_phrase(st, field, query, *slop, *boost, analyzer.as_deref(), need)?,
-            Q::MatchPhrasePrefix { .. } => return Err(EsError::unsupported("match_phrase_prefix")),
+            Q::MatchPhrasePrefix {
+                field,
+                query,
+                slop,
+                max_expansions,
+                boost,
+                analyzer,
+            } => self.eval_phrase_prefix(
+                st,
+                field,
+                query,
+                *slop,
+                *max_expansions,
+                *boost,
+                analyzer.as_deref(),
+                need,
+            )?,
             Q::BoolPrefix { field, query, boost } => self.eval_bool_prefix(st, field, query, *boost, need)?,
             Q::MultiMatch {
                 fields,
@@ -1672,6 +1764,32 @@ impl<'a> ShardCtx<'a> {
                 }
             }
         }
+        self.phrase_lists(st, tf, &lists, offs, slop, boost, dc, ttf, need, || {
+            let mut sum_idf = 0f64;
+            for t in terms {
+                sum_idf += idf(self.doc_freq(f, t)?, dc) as f64;
+            }
+            Ok(sum_idf)
+        })
+    }
+
+    /// Phrase matching over postings lists, one per position (`offs` — the positions relative to the first).
+    /// `sum_idf` — the idf of the phrase: the sum over its terms, computed only when scores are needed.
+    #[allow(clippy::too_many_arguments)]
+    fn phrase_lists(
+        &self,
+        st: &SegState,
+        tf: &TextField,
+        lists: &[&crate::text::Postings],
+        offs: &[u32],
+        slop: u32,
+        boost: f32,
+        dc: u64,
+        ttf: u64,
+        need: bool,
+        sum_idf: impl FnOnce() -> EsResult<f64>,
+    ) -> EsResult<Res> {
+        let rows = st.seg.rows;
         // intersection of documents
         let mut idx = vec![0usize; lists.len()];
         let mut docs = RoaringBitmap::new();
@@ -1712,11 +1830,7 @@ impl<'a> ShardCtx<'a> {
             }
         }
         let scores = if need {
-            let mut sum_idf = 0f64;
-            for t in terms {
-                sum_idf += idf(self.doc_freq(f, t)?, dc) as f64;
-            }
-            let sim = Bm25::new(boost, sum_idf as f32, dc, ttf);
+            let sim = Bm25::new(boost, sum_idf()? as f32, dc, ttf);
             let mut s = vec![0f32; rows as usize];
             for (d, fr) in &freqs {
                 s[*d as usize] = sim.score(*fr, tf.norms[*d as usize]);
@@ -1824,68 +1938,56 @@ impl<'a> ShardCtx<'a> {
                 continue;
             }
             let t = &seg[0][0];
-            let edits = match fuzz {
-                Fuzz::Fixed(n) => *n,
-                _ => match t.chars().count() {
-                    0..=2 => 0,
-                    3..=5 => 1,
-                    _ => 2,
-                },
-            };
-            let expansions = self.fuzzy_expand(f, t, edits, prefix_length, max_exp)?;
-            // blended frequency: df = maximum over the selected terms
-            let mut df = 0u64;
-            if need {
-                for (term, _) in &expansions {
-                    df = df.max(self.doc_freq(f, term)?);
-                }
-            }
-            let mut docs = RoaringBitmap::new();
-            let mut sc = need.then(|| vec![0f64; rows as usize]);
-            for (term, b) in &expansions {
-                if let Some(p) = tf.term(term) {
-                    let sim = Bm25::new(boost * b, idf(df, dc), dc, ttf);
-                    for (i, &d) in p.docs.iter().enumerate() {
-                        if st.live(d) {
-                            docs.insert(d);
-                            if let Some(s) = sc.as_mut() {
-                                s[d as usize] += sim.score(p.freqs[i] as f32, tf.norms[d as usize]) as f64;
-                            }
-                        }
-                    }
-                }
-            }
-            parts.push(Res {
-                docs,
-                scores: sc.map(|s| s.into_iter().map(|x| x as f32).collect()),
-            });
+            let exp = self.fuzzy_expansion(f, t, fuzz_edits(fuzz, t), prefix_length, max_exp, true, need)?;
+            parts.push(self.blended_res(st, &tf, &exp, boost, dc, ttf, need));
         }
         parts.finish(and, msm)
     }
 
-    /// Expansion of a fuzzy term using the shard dictionary: (term, weight), at most `max` best by weight.
-    fn fuzzy_expand(
-        &self,
-        f: &FieldDef,
+    /// The request-wide cache of term expansions (see `ShardCtx::expansions`).
+    fn expansion(&self, key: String, build: impl FnOnce() -> EsResult<Expansion>) -> EsResult<Arc<Expansion>> {
+        if let Some(e) = self.expansions.lock().ok().and_then(|m| m.get(&key).cloned()) {
+            return Ok(e);
+        }
+        let e = Arc::new(build()?);
+        if let Ok(mut m) = self.expansions.lock() {
+            m.insert(key, e.clone());
+        }
+        Ok(e)
+    }
+
+    /// Terms of the field within `edits` of `term`, best first, at most `max` (Lucene's top-terms rewrite).
+    /// `dicts` yields the sorted dictionary of every segment.
+    fn fuzzy_terms<'d, S: AsRef<str> + 'd>(
+        dicts: impl Iterator<Item = &'d [S]>,
         term: &str,
         edits: u32,
         prefix: usize,
         max: usize,
-    ) -> EsResult<Vec<(String, f32)>> {
+        transpositions: bool,
+    ) -> Vec<(String, f32)> {
         let q: Vec<char> = term.chars().collect();
         let pre: String = q.iter().take(prefix).collect();
         let mut found: HashMap<String, f32> = HashMap::new();
-        for st in &self.snap.segs {
-            let tf = st.seg.text_field(f, &self.index.analyzers)?;
-            for (_, t) in tf.prefix(&pre) {
-                if found.contains_key(t) {
+        let mut c: Vec<char> = Vec::new();
+        let mut rows = EditRows::default();
+        for dict in dicts {
+            let from = dict.partition_point(|t| t.as_ref().as_bytes() < pre.as_bytes());
+            for t in dict[from..]
+                .iter()
+                .map(|t| t.as_ref())
+                .take_while(|t| t.starts_with(pre.as_str()))
+            {
+                // a cheap bound first: the lengths alone may already differ by more than the budget
+                if (t.len() as i64 - term.len() as i64).unsigned_abs() > 4 * edits as u64 + 3 || found.contains_key(t) {
                     continue;
                 }
-                let c: Vec<char> = t.chars().collect();
+                c.clear();
+                c.extend(t.chars());
                 if (c.len() as i64 - q.len() as i64).unsigned_abs() as u32 > edits {
                     continue;
                 }
-                let ed = osa_distance(&q, &c, edits);
+                let ed = rows.distance(&q, &c, edits, transpositions);
                 if ed <= edits {
                     let b = if ed == 0 {
                         1.0
@@ -1903,7 +2005,428 @@ impl<'a> ShardCtx<'a> {
                 .then(a.0.as_bytes().cmp(b.0.as_bytes()))
         });
         v.truncate(max);
-        Ok(v)
+        v
+    }
+
+    /// Fuzzy expansion of a term of a text field over the whole shard, with the blended document frequency.
+    #[allow(clippy::too_many_arguments)]
+    fn fuzzy_expansion(
+        &self,
+        f: &FieldDef,
+        term: &str,
+        edits: u32,
+        prefix: usize,
+        max: usize,
+        transpositions: bool,
+        need: bool,
+    ) -> EsResult<Arc<Expansion>> {
+        let key = format!(
+            "fz\u{1}{}\u{1}{term}\u{1}{edits}\u{1}{prefix}\u{1}{max}\u{1}{transpositions}\u{1}{need}",
+            f.col
+        );
+        self.expansion(key, || {
+            let mut tfs = Vec::with_capacity(self.snap.segs.len());
+            for st in &self.snap.segs {
+                tfs.push(st.seg.text_field(f, &self.index.analyzers)?);
+            }
+            let terms = Self::fuzzy_terms(
+                tfs.iter().map(|tf| tf.terms.as_slice()),
+                term,
+                edits,
+                prefix,
+                max,
+                transpositions,
+            );
+            // blended frequency: df = maximum over the selected terms
+            let mut df = 0u64;
+            if need {
+                for (t, _) in &terms {
+                    df = df.max(tfs.iter().map(|tf| tf.term(t).map_or(0, |p| p.docs.len() as u64)).sum());
+                }
+            }
+            Ok(Expansion {
+                terms,
+                df,
+                sum_idf: 0.0,
+                doc_count: 0,
+            })
+        })
+    }
+
+    /// Documents containing any of the expanded terms; each term scores as BM25 with the blended frequency
+    /// and its own weight (`TopTermsBlendedFreqScoringRewrite`).
+    #[allow(clippy::too_many_arguments)]
+    fn blended_res(
+        &self,
+        st: &SegState,
+        tf: &TextField,
+        exp: &Expansion,
+        boost: f32,
+        dc: u64,
+        ttf: u64,
+        need: bool,
+    ) -> Res {
+        let rows = st.seg.rows;
+        let mut docs = RoaringBitmap::new();
+        let mut sc = need.then(|| vec![0f64; rows as usize]);
+        for (term, b) in &exp.terms {
+            if let Some(p) = tf.term(term) {
+                let sim = Bm25::new(boost * b, idf(exp.df, dc), dc, ttf);
+                for (i, &d) in p.docs.iter().enumerate() {
+                    if st.live(d) {
+                        docs.insert(d);
+                        if let Some(s) = sc.as_mut() {
+                            s[d as usize] += sim.score(p.freqs[i] as f32, tf.norms[d as usize]) as f64;
+                        }
+                    }
+                }
+            }
+        }
+        Res {
+            docs,
+            scores: sc.map(|s| s.into_iter().map(|x| x as f32).collect()),
+        }
+    }
+
+    /// Rows of a keyword column one of whose values has one of the dictionary codes chosen by `pick`
+    /// (ascending). The scan compares integers; a handful of codes is answered from the inverted index of the
+    /// column when it has one.
+    fn keyword_rows(
+        &self,
+        st: &SegState,
+        f: &FieldDef,
+        pick: impl FnOnce(&[Arc<str>]) -> Vec<u32>,
+    ) -> EsResult<RoaringBitmap> {
+        use crate::index::{Dv, MvVals};
+        let dv = st.seg.dv(f.col)?;
+        let Dv::K { codes, valid, dict } = &*dv else {
+            return Ok(RoaringBitmap::new());
+        };
+        let want = pick(dict);
+        let (Some(&lo), Some(&hi)) = (want.first(), want.last()) else {
+            return Ok(RoaringBitmap::new());
+        };
+        // one test per value: a range check when the codes are consecutive, a bitmap over the range otherwise
+        let dense = (hi - lo) as usize + 1 == want.len();
+        let mut bits = Vec::new();
+        if !dense {
+            bits = vec![0u64; ((hi - lo) as usize >> 6) + 1];
+            for c in &want {
+                bits[(c - lo) as usize >> 6] |= 1 << ((c - lo) & 63);
+            }
+        }
+        let hit = |c: u32| c >= lo && c <= hi && (dense || bits[(c - lo) as usize >> 6] >> ((c - lo) & 63) & 1 == 1);
+        let mut docs = RoaringBitmap::new();
+        let mut from_postings = false;
+        if want.len() <= 16 {
+            if let Some(meta) = st.seg.reader.column(f.col)? {
+                let mut lists = Vec::with_capacity(want.len());
+                for c in &want {
+                    match st.seg.reader.postings(&meta, *c)? {
+                        Some(p) => lists.push(p),
+                        None => break,
+                    }
+                }
+                if lists.len() == want.len() {
+                    for p in lists {
+                        docs |= &*p;
+                    }
+                    from_postings = true;
+                }
+            }
+        }
+        if !from_postings {
+            match valid {
+                None => docs.extend(
+                    codes
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, c)| hit(**c))
+                        .map(|(r, _)| r as u32),
+                ),
+                Some(v) => docs.extend(
+                    codes
+                        .iter()
+                        .enumerate()
+                        .filter(|(r, c)| hit(**c) && v.get(*r))
+                        .map(|(r, _)| r as u32),
+                ),
+            }
+        }
+        if let Some(m) = st.seg.multi.get(&f.col) {
+            if let MvVals::K(mv) = &m.vals {
+                for (r, range) in m.iter() {
+                    if mv[range].iter().any(|c| hit(*c)) {
+                        docs.insert(r);
+                    }
+                }
+            }
+        }
+        if let Some(d) = &st.deletes {
+            docs -= &**d;
+        }
+        Ok(docs)
+    }
+
+    /// `prefix`, `wildcard`, `regexp`: documents with a term matching the pattern. Constant score, as the
+    /// default rewrite of these queries in Elasticsearch.
+    fn multi_term(
+        &self,
+        st: &SegState,
+        field: &str,
+        m: &crate::multiterm::TermMatcher,
+        name: &str,
+    ) -> EsResult<RoaringBitmap> {
+        let Some(f) = self.field(field) else {
+            return Ok(RoaringBitmap::new());
+        };
+        if f.ty.is_text() {
+            let tf = st.seg.text_field(f, &self.index.analyzers)?;
+            let mut docs = RoaringBitmap::new();
+            for ti in m.matches(&tf.terms) {
+                for d in &tf.posting(ti).docs {
+                    if st.live(*d) {
+                        docs.insert(*d);
+                    }
+                }
+            }
+            return Ok(docs);
+        }
+        if matches!(f.ty, FType::Keyword { .. }) {
+            return self.keyword_rows(st, f, |dict| m.matches(dict).map(|c| c as u32).collect());
+        }
+        Err(EsError::new(
+            400,
+            "query_shard_exception",
+            format!(
+                "Can only use {name} queries on keyword, text and wildcard fields - not on [{field}] which is of type [{}]",
+                f.ty.name()
+            ),
+        ))
+    }
+
+    /// The `fuzzy` query: the value is not analyzed. Text fields score like a fuzzy `match` of one term;
+    /// keyword fields the same way with frequency 1 and no length norm.
+    #[allow(clippy::too_many_arguments)]
+    fn eval_fuzzy(
+        &self,
+        st: &SegState,
+        field: &str,
+        value: &str,
+        fuzz: &Fuzz,
+        prefix_length: usize,
+        max_exp: usize,
+        transpositions: bool,
+        boost: f32,
+        need: bool,
+    ) -> EsResult<Res> {
+        use crate::index::Dv;
+        let rows = st.seg.rows;
+        let none = || Res {
+            docs: RoaringBitmap::new(),
+            scores: need.then(|| vec![0.0; rows as usize]),
+        };
+        let Some(f) = self.field(field) else { return Ok(none()) };
+        let edits = fuzz_edits(fuzz, value);
+        if f.ty.is_text() {
+            let tf = st.seg.text_field(f, &self.index.analyzers)?;
+            let (dc, ttf) = if need { self.field_stats(f)? } else { (0, 0) };
+            let exp = self.fuzzy_expansion(f, value, edits, prefix_length, max_exp, transpositions, need)?;
+            return Ok(self.blended_res(st, &tf, &exp, boost, dc, ttf, need));
+        }
+        if !matches!(f.ty, FType::Keyword { .. }) {
+            return Err(EsError::new(
+                400,
+                "query_shard_exception",
+                format!(
+                    "Can only use fuzzy queries on keyword and text fields - not on [{field}] which is of type [{}]",
+                    f.ty.name()
+                ),
+            ));
+        }
+        let key = format!(
+            "fk\u{1}{}\u{1}{value}\u{1}{edits}\u{1}{prefix_length}\u{1}{max_exp}\u{1}{transpositions}\u{1}{need}",
+            f.col
+        );
+        let exp = self.expansion(key, || {
+            let mut dvs = Vec::with_capacity(self.snap.segs.len());
+            for s in &self.snap.segs {
+                dvs.push(s.seg.dv(f.col)?);
+            }
+            let dicts = dvs.iter().filter_map(|d| match &**d {
+                Dv::K { dict, .. } => Some(dict.as_slice()),
+                _ => None,
+            });
+            let terms = Self::fuzzy_terms(dicts, value, edits, prefix_length, max_exp, transpositions);
+            let (mut df, mut doc_count) = (0u64, 0u64);
+            if need {
+                for (t, _) in &terms {
+                    let (d, dc) = self.keyword_term_stats(f, t)?;
+                    df = df.max(d);
+                    doc_count = dc;
+                }
+            }
+            Ok(Expansion {
+                terms,
+                df,
+                sum_idf: 0.0,
+                doc_count,
+            })
+        })?;
+        // code → weight of the expanded terms present in this segment
+        let dv = st.seg.dv(f.col)?;
+        let Dv::K { dict, .. } = &*dv else { return Ok(none()) };
+        let mut weights: Vec<(u32, f32)> = exp
+            .terms
+            .iter()
+            .filter_map(|(t, b)| {
+                dict.binary_search_by(|d| d.as_bytes().cmp(t.as_bytes()))
+                    .ok()
+                    .map(|c| (c as u32, *b))
+            })
+            .collect();
+        weights.sort_unstable_by_key(|w| w.0);
+        let docs = self.keyword_rows(st, f, |_| weights.iter().map(|w| w.0).collect())?;
+        let scores = need.then(|| {
+            let mut s = vec![0f32; rows as usize];
+            let score = |c: u32| {
+                weights.binary_search_by_key(&c, |w| w.0).ok().map_or(0.0, |i| {
+                    Bm25::new(
+                        boost * weights[i].1,
+                        idf(exp.df, exp.doc_count),
+                        exp.doc_count,
+                        exp.doc_count,
+                    )
+                    .score(1.0, 1)
+                })
+            };
+            let multi = st.seg.multi.get(&f.col);
+            for d in &docs {
+                let mut v = dv.code(d as usize).map_or(0.0, score);
+                if let Some(crate::index::MvVals::K(mv)) = multi.map(|m| &m.vals) {
+                    v += mv[multi.map_or(0..0, |m| m.range(d))]
+                        .iter()
+                        .map(|c| score(*c))
+                        .sum::<f32>();
+                }
+                s[d as usize] = v;
+            }
+            s
+        });
+        Ok(Res { docs, scores })
+    }
+
+    /// `match_phrase_prefix`: the analyzed terms form a phrase whose last term is a prefix, expanded to the
+    /// first `max_expansions` terms of the shard dictionary (Lucene's `MultiPhrasePrefixQuery`).
+    #[allow(clippy::too_many_arguments)]
+    fn eval_phrase_prefix(
+        &self,
+        st: &SegState,
+        field: &str,
+        query: &str,
+        slop: u32,
+        max_exp: usize,
+        boost: f32,
+        analyzer: Option<&str>,
+        need: bool,
+    ) -> EsResult<Res> {
+        let rows = st.seg.rows;
+        let none = || Res {
+            docs: RoaringBitmap::new(),
+            scores: need.then(|| vec![0.0; rows as usize]),
+        };
+        let Some(f) = self.field(field) else { return Ok(none()) };
+        if !f.ty.is_text() {
+            return Err(EsError::new(
+                400,
+                "query_shard_exception",
+                format!(
+                    "Can only use phrase prefix queries on text fields - not on [{field}] which is of type [{}]",
+                    f.ty.name()
+                ),
+            ));
+        }
+        let an = self.search_analyzer(f, analyzer)?;
+        let toks = an.analyze(query);
+        let Some(last) = toks.last() else { return Ok(none()) };
+        let tf = st.seg.text_field(f, &self.index.analyzers)?;
+        let (dc, ttf) = if need { self.field_stats(f)? } else { (0, 0) };
+        let key = format!("pp\u{1}{}\u{1}{}\u{1}{max_exp}\u{1}{need}", f.col, last.term);
+        let exp = self.expansion(key, || {
+            let mut tfs = Vec::with_capacity(self.snap.segs.len());
+            for s in &self.snap.segs {
+                tfs.push(s.seg.text_field(f, &self.index.analyzers)?);
+            }
+            // the first `max_exp` distinct terms with the prefix, in dictionary order across the segments
+            let mut terms: Vec<&str> = Vec::new();
+            for t in &tfs {
+                terms.extend(t.prefix(&last.term).take(max_exp).map(|(_, s)| s));
+            }
+            terms.sort_unstable();
+            terms.dedup();
+            terms.truncate(max_exp);
+            let mut sum_idf = 0f64;
+            if need {
+                for t in &terms {
+                    let df: u64 = tfs.iter().map(|x| x.term(t).map_or(0, |p| p.docs.len() as u64)).sum();
+                    sum_idf += idf(df, dc) as f64;
+                }
+            }
+            Ok(Expansion {
+                terms: terms.into_iter().map(|t| (t.to_string(), 1.0)).collect(),
+                df: 0,
+                sum_idf,
+                doc_count: 0,
+            })
+        })?;
+        if toks.len() == 1 {
+            // a single position: a disjunction of the expanded terms, each scored on its own
+            let mut parts = Combiner::new(rows, need);
+            for (t, _) in &exp.terms {
+                parts.push(self.term_res(st, &tf, f, t, boost, dc, ttf, need)?);
+            }
+            return parts.finish(false, None);
+        }
+        // the last position is the union of the postings of the expanded terms present in this segment
+        let mut merged: Vec<(u32, &[u32])> = Vec::new();
+        for (t, _) in &exp.terms {
+            if let Some(p) = tf.term(t) {
+                merged.extend(p.docs.iter().enumerate().map(|(i, d)| (*d, p.positions_of(i))));
+            }
+        }
+        merged.sort_unstable_by_key(|m| m.0);
+        let mut union = crate::text::Postings::default();
+        for (d, pos) in merged {
+            if union.docs.last() != Some(&d) {
+                union.docs.push(d);
+                union.pos_start.push(union.positions.len() as u32);
+            }
+            union.positions.extend_from_slice(pos);
+        }
+        union.pos_start.push(union.positions.len() as u32);
+        // positions of one document may come from several terms: each document's run is put in order
+        for i in 0..union.docs.len() {
+            let (a, b) = (union.pos_start[i] as usize, union.pos_start[i + 1] as usize);
+            union.positions[a..b].sort_unstable();
+        }
+        let mut lists: Vec<&crate::text::Postings> = Vec::with_capacity(toks.len());
+        for t in &toks[..toks.len() - 1] {
+            match tf.term(&t.term) {
+                Some(p) => lists.push(p),
+                None => return Ok(none()),
+            }
+        }
+        lists.push(&union);
+        let base = toks[0].pos;
+        let offs: Vec<u32> = toks.iter().map(|t| t.pos - base).collect();
+        let lead = &toks[..toks.len() - 1];
+        self.phrase_lists(st, &tf, &lists, &offs, slop, boost, dc, ttf, need, || {
+            let mut sum = exp.sum_idf;
+            for t in lead {
+                sum += idf(self.doc_freq(f, &t.term)?, dc) as f64;
+            }
+            Ok(sum)
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2218,31 +2741,59 @@ fn phrase_freq(pos: &[&[u32]], offs: &[u32], slop: u32) -> f32 {
 }
 
 /// Damerau–Levenshtein distance (optimal string alignment), with cutoff by `max`.
-pub fn osa_distance(a: &[char], b: &[char], max: u32) -> u32 {
-    let (n, m) = (a.len(), b.len());
-    let mut d = vec![vec![0u32; m + 1]; n + 1];
-    for (i, row) in d.iter_mut().enumerate() {
-        row[0] = i as u32;
+/// Edits a fuzzy term is allowed: the explicit number or AUTO by the length of the term.
+fn fuzz_edits(fuzz: &Fuzz, term: &str) -> u32 {
+    match fuzz {
+        Fuzz::Fixed(n) => *n,
+        _ => match term.chars().count() {
+            0..=2 => 0,
+            3..=5 => 1,
+            _ => 2,
+        },
     }
-    for j in 0..=m {
-        d[0][j] = j as u32;
-    }
-    for i in 1..=n {
-        let mut row_min = u32::MAX;
-        for j in 1..=m {
-            let cost = (a[i - 1] != b[j - 1]) as u32;
-            let mut v = (d[i - 1][j] + 1).min(d[i][j - 1] + 1).min(d[i - 1][j - 1] + cost);
-            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
-                v = v.min(d[i - 2][j - 2] + 1);
+}
+
+/// Edit distance with a budget, over three rolling rows kept between calls (a dictionary scan computes
+/// thousands of distances: no allocation per term).
+#[derive(Default)]
+struct EditRows {
+    prev2: Vec<u32>,
+    prev: Vec<u32>,
+    cur: Vec<u32>,
+}
+
+impl EditRows {
+    /// Levenshtein distance between `a` and `b`, with adjacent transpositions as one edit when
+    /// `transpositions` (optimal string alignment — Lucene's fuzzy automaton). Returns `max + 1` as soon as
+    /// the distance is known to exceed `max`.
+    fn distance(&mut self, a: &[char], b: &[char], max: u32, transpositions: bool) -> u32 {
+        let m = b.len();
+        self.prev.clear();
+        self.prev.extend(0..=m as u32);
+        self.prev2.clear();
+        self.prev2.resize(m + 1, 0);
+        self.cur.clear();
+        self.cur.resize(m + 1, 0);
+        for i in 1..=a.len() {
+            self.cur[0] = i as u32;
+            let mut row_min = self.cur[0];
+            for j in 1..=m {
+                let cost = (a[i - 1] != b[j - 1]) as u32;
+                let mut v = (self.prev[j] + 1).min(self.cur[j - 1] + 1).min(self.prev[j - 1] + cost);
+                if transpositions && i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                    v = v.min(self.prev2[j - 2] + 1);
+                }
+                self.cur[j] = v;
+                row_min = row_min.min(v);
             }
-            d[i][j] = v;
-            row_min = row_min.min(v);
+            if row_min > max {
+                return max + 1;
+            }
+            std::mem::swap(&mut self.prev2, &mut self.prev);
+            std::mem::swap(&mut self.prev, &mut self.cur);
         }
-        if row_min > max {
-            return max + 1;
-        }
+        self.prev[m]
     }
-    d[n][m]
 }
 
 /// For highlighting: all query terms for a field (with fuzzy and prefix expansion).
@@ -2292,19 +2843,16 @@ pub fn highlight_terms(q: &Q, field: &str, ctx: &ShardCtx<'_>, out: &mut Vec<Str
                             continue;
                         }
                         let t = seg[0][0].clone();
-                        let edits = match fuzz {
-                            Fuzz::Fixed(n) => *n,
-                            _ => match t.chars().count() {
-                                0..=2 => 0,
-                                3..=5 => 1,
-                                _ => 2,
-                            },
-                        };
-                        out.extend(
-                            ctx.fuzzy_expand(fd, &t, edits, *prefix_length, *max_expansions)?
-                                .into_iter()
-                                .map(|x| x.0),
-                        );
+                        let exp = ctx.fuzzy_expansion(
+                            fd,
+                            &t,
+                            fuzz_edits(fuzz, &t),
+                            *prefix_length,
+                            *max_expansions,
+                            true,
+                            false,
+                        )?;
+                        out.extend(exp.terms.iter().map(|x| x.0.clone()));
                     }
                 }
             }
@@ -2369,6 +2917,52 @@ pub fn highlight_terms(q: &Q, field: &str, ctx: &ShardCtx<'_>, out: &mut Vec<Str
             }
         }
         Q::Prefix { field: f, value, .. } if f == field => out.push(format!("{value}*")),
+        Q::MatchPhrasePrefix {
+            field: f,
+            query,
+            analyzer,
+            ..
+        } if f == field => {
+            if let Some(fd) = ctx.mapping.get(field).filter(|fd| fd.ty.is_text()) {
+                let an = ctx.search_analyzer(fd, analyzer.as_deref())?;
+                let mut terms: Vec<String> = an.analyze(query).into_iter().map(|t| t.term).collect();
+                if let Some(last) = terms.last_mut() {
+                    last.push('*');
+                }
+                out.extend(terms);
+            }
+        }
+        Q::MultiTerm { field: f, matcher, .. } if f == field => {
+            // the terms the pattern matches in this shard (bounded: highlighting needs a list, not a set of docs)
+            if let Some(fd) = ctx.mapping.get(field).filter(|fd| fd.ty.is_text()) {
+                for st in &ctx.snap.segs {
+                    let tf = st.seg.text_field(fd, &ctx.index.analyzers)?;
+                    out.extend(matcher.matches(&tf.terms).take(1024).map(|i| tf.terms[i].clone()));
+                }
+            }
+        }
+        Q::Fuzzy {
+            field: f,
+            value,
+            fuzz,
+            prefix_length,
+            max_expansions,
+            transpositions,
+            ..
+        } if f == field => {
+            if let Some(fd) = ctx.mapping.get(field).filter(|fd| fd.ty.is_text()) {
+                let exp = ctx.fuzzy_expansion(
+                    fd,
+                    value,
+                    fuzz_edits(fuzz, value),
+                    *prefix_length,
+                    *max_expansions,
+                    *transpositions,
+                    false,
+                )?;
+                out.extend(exp.terms.iter().map(|(t, _)| t.clone()));
+            }
+        }
         _ => {}
     }
     Ok(())

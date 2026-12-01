@@ -1,0 +1,615 @@
+//! Term patterns of the multi-term queries: `prefix`, `wildcard`, `regexp`.
+//!
+//! A pattern is matched against the terms of a sorted dictionary (text index terms, keyword values). Whatever
+//! literal text the pattern starts with narrows the scan to one contiguous range of the dictionary by binary
+//! search; only the terms inside it are tested.
+//!
+//! `regexp` takes the Lucene regular-expression syntax (always anchored at both ends). It is parsed here —
+//! so syntax errors are reported the Lucene way and the literal prefix is known — and executed by the `regex`
+//! crate's automaton. The optional Lucene operators that need automaton algebra (`~` complement,
+//! `&` intersection, `<n-m>` numeric interval) are rejected with a clear error instead of being read as
+//! literal characters.
+use crate::error::{EsError, EsResult};
+
+/// `index.max_regex_length`.
+pub const MAX_REGEX_LENGTH: usize = 1000;
+/// Compiled size of a regular expression (states of the automaton, bytes). A pattern over the limit is the
+/// analogue of Lucene's `too_complex_to_determinize_exception`.
+const REGEX_SIZE_LIMIT: usize = 8 << 20;
+
+#[derive(Clone, Debug)]
+enum Tok {
+    Lit(Vec<u8>),
+    /// `?` — exactly one character
+    One,
+    /// `*` — any sequence
+    Many,
+}
+
+#[derive(Clone, Debug)]
+enum Kind {
+    /// every term in the prefix range matches
+    Prefix,
+    Glob(Vec<Tok>),
+    Regex(regex::Regex),
+}
+
+#[derive(Clone, Debug)]
+pub struct TermMatcher {
+    /// literal start of every matching term (empty when the pattern does not start with literal text or
+    /// ignores case)
+    prefix: String,
+    kind: Kind,
+    /// terms are lower-cased before matching (the pattern already is)
+    fold: bool,
+}
+
+fn utf8_len(first: u8) -> usize {
+    match first {
+        0..=0x7f => 1,
+        0xc0..=0xdf => 2,
+        0xe0..=0xef => 3,
+        _ => 4,
+    }
+}
+
+fn glob(toks: &[Tok], s: &[u8]) -> bool {
+    let (mut ti, mut si) = (0usize, 0usize);
+    // where to resume after the last `*`: (token after it, position it has consumed up to)
+    let mut star: Option<(usize, usize)> = None;
+    loop {
+        let step = match toks.get(ti) {
+            Some(Tok::Many) => {
+                star = Some((ti + 1, si));
+                ti += 1;
+                continue;
+            }
+            Some(Tok::One) if si < s.len() => Some(utf8_len(s[si])),
+            Some(Tok::Lit(l)) if s[si..].starts_with(l) => Some(l.len()),
+            None if si == s.len() => return true,
+            _ => None,
+        };
+        match (step, star) {
+            (Some(n), _) => {
+                si += n;
+                ti += 1;
+            }
+            (None, Some((t, p))) if p < s.len() => {
+                let next = p + utf8_len(s[p]);
+                star = Some((t, next));
+                ti = t;
+                si = next;
+            }
+            _ => return false,
+        }
+    }
+}
+
+impl TermMatcher {
+    pub fn prefix(value: &str, case_insensitive: bool) -> TermMatcher {
+        if case_insensitive {
+            let mut toks = vec![Tok::Lit(value.to_lowercase().into_bytes())];
+            toks.push(Tok::Many);
+            return TermMatcher {
+                prefix: String::new(),
+                kind: Kind::Glob(toks),
+                fold: true,
+            };
+        }
+        TermMatcher {
+            prefix: value.to_string(),
+            kind: Kind::Prefix,
+            fold: false,
+        }
+    }
+
+    /// `*` — any sequence, `?` — one character, `\` escapes the next character.
+    pub fn wildcard(pattern: &str, case_insensitive: bool) -> TermMatcher {
+        let pattern = if case_insensitive {
+            pattern.to_lowercase()
+        } else {
+            pattern.to_string()
+        };
+        let mut toks: Vec<Tok> = Vec::new();
+        let mut lit = Vec::new();
+        let mut chars = pattern.chars();
+        let mut buf = [0u8; 4];
+        while let Some(c) = chars.next() {
+            let tok = match c {
+                '*' => Tok::Many,
+                '?' => Tok::One,
+                '\\' => {
+                    lit.extend_from_slice(chars.next().unwrap_or('\\').encode_utf8(&mut buf).as_bytes());
+                    continue;
+                }
+                c => {
+                    lit.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                    continue;
+                }
+            };
+            if !lit.is_empty() {
+                toks.push(Tok::Lit(std::mem::take(&mut lit)));
+            }
+            // `**` is `*`
+            if !(matches!(tok, Tok::Many) && matches!(toks.last(), Some(Tok::Many))) {
+                toks.push(tok);
+            }
+        }
+        if !lit.is_empty() {
+            toks.push(Tok::Lit(lit));
+        }
+        let prefix = match toks.first() {
+            Some(Tok::Lit(l)) if !case_insensitive => String::from_utf8_lossy(l).into_owned(),
+            _ => String::new(),
+        };
+        TermMatcher {
+            prefix,
+            kind: Kind::Glob(toks),
+            fold: case_insensitive,
+        }
+    }
+
+    pub fn regexp(pattern: &str, case_insensitive: bool) -> EsResult<TermMatcher> {
+        if pattern.len() > MAX_REGEX_LENGTH {
+            return Err(EsError::illegal(format!(
+                "The length of regex [{}] used in the Regexp Query request has exceeded the allowed maximum of [{MAX_REGEX_LENGTH}]. This maximum can be set by changing the [index.max_regex_length] index level setting.",
+                pattern.len()
+            )));
+        }
+        let ast = Parser::new(pattern).parse()?;
+        let mut source = String::with_capacity(pattern.len() + 16);
+        source.push_str("^(?:");
+        ast.emit(&mut source);
+        source.push_str(")$");
+        let re = regex::RegexBuilder::new(&source)
+            .case_insensitive(case_insensitive)
+            .dot_matches_new_line(true)
+            .size_limit(REGEX_SIZE_LIMIT)
+            .build()
+            .map_err(|e| match e {
+                regex::Error::CompiledTooBig(_) => EsError::new(
+                    400,
+                    "too_complex_to_determinize_exception",
+                    format!("Determinizing automaton for regexp [{pattern}] would require too many states"),
+                ),
+                e => EsError::illegal(format!("failed to compile regexp [{pattern}]: {e}")),
+            })?;
+        let prefix = if case_insensitive {
+            String::new()
+        } else {
+            ast.literal_prefix().0
+        };
+        Ok(TermMatcher {
+            prefix,
+            kind: Kind::Regex(re),
+            fold: false,
+        })
+    }
+
+    #[inline]
+    pub fn is_match(&self, term: &str) -> bool {
+        match &self.kind {
+            Kind::Prefix => term.starts_with(self.prefix.as_str()),
+            Kind::Glob(toks) if self.fold => glob(toks, term.to_lowercase().as_bytes()),
+            Kind::Glob(toks) => glob(toks, term.as_bytes()),
+            Kind::Regex(re) => re.is_match(term),
+        }
+    }
+
+    /// Indexes of the matching terms of a dictionary sorted in byte order.
+    pub fn matches<'a, S: AsRef<str>>(&'a self, sorted: &'a [S]) -> impl Iterator<Item = usize> + 'a {
+        let p = self.prefix.as_bytes();
+        let from = sorted.partition_point(|t| t.as_ref().as_bytes() < p);
+        let len = sorted[from..].partition_point(|t| t.as_ref().as_bytes().starts_with(p));
+        let all = matches!(self.kind, Kind::Prefix);
+        (from..from + len).filter(move |i| all || self.is_match(sorted[*i].as_ref()))
+    }
+}
+
+// ------------------------------------------------------------------ Lucene regular expressions
+
+#[derive(Debug)]
+enum Node {
+    Lit(String),
+    /// `.`
+    Any,
+    /// `@`
+    AnyString,
+    /// `#` — matches nothing
+    Nothing,
+    /// a character class, already in the target syntax
+    Class(String),
+    Concat(Vec<Node>),
+    Alt(Vec<Node>),
+    Repeat(Box<Node>, u32, Option<u32>),
+}
+
+impl Node {
+    fn emit(&self, out: &mut String) {
+        match self {
+            Node::Lit(s) => out.push_str(&regex::escape(s)),
+            Node::Any => out.push('.'),
+            Node::AnyString => out.push_str(".*"),
+            Node::Nothing => out.push_str(r"\P{any}"),
+            Node::Class(c) => out.push_str(c),
+            Node::Concat(items) => items.iter().for_each(|n| n.emit(out)),
+            Node::Alt(items) => {
+                out.push_str("(?:");
+                for (i, n) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push('|');
+                    }
+                    n.emit(out);
+                }
+                out.push(')');
+            }
+            Node::Repeat(n, min, max) => {
+                out.push_str("(?:");
+                n.emit(out);
+                out.push(')');
+                match (min, max) {
+                    (0, None) => out.push('*'),
+                    (1, None) => out.push('+'),
+                    (0, Some(1)) => out.push('?'),
+                    (a, None) => out.push_str(&format!("{{{a},}}")),
+                    (a, Some(b)) => out.push_str(&format!("{{{a},{b}}}")),
+                }
+            }
+        }
+    }
+
+    /// (literal text every match starts with, whether the node is exactly that literal)
+    fn literal_prefix(&self) -> (String, bool) {
+        match self {
+            Node::Lit(s) => (s.clone(), true),
+            Node::Concat(items) => {
+                let mut out = String::new();
+                for n in items {
+                    let (p, exact) = n.literal_prefix();
+                    out.push_str(&p);
+                    if !exact {
+                        return (out, false);
+                    }
+                }
+                (out, true)
+            }
+            Node::Repeat(n, min, _) if *min >= 1 => (n.literal_prefix().0, false),
+            _ => (String::new(), false),
+        }
+    }
+}
+
+struct Parser<'a> {
+    src: &'a str,
+    chars: Vec<char>,
+    pos: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn new(src: &'a str) -> Self {
+        Parser {
+            src,
+            chars: src.chars().collect(),
+            pos: 0,
+        }
+    }
+
+    fn err(&self, what: &str) -> EsError {
+        EsError::illegal(format!(
+            "failed to parse regexp [{}]: {what} at position {}",
+            self.src, self.pos
+        ))
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+
+    fn eat(&mut self, c: char) -> bool {
+        if self.peek() == Some(c) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn parse(mut self) -> EsResult<Node> {
+        if self.chars.is_empty() {
+            return Ok(Node::Lit(String::new()));
+        }
+        let n = self.union()?;
+        if self.pos < self.chars.len() {
+            return Err(self.err("end-of-string expected"));
+        }
+        Ok(n)
+    }
+
+    fn union(&mut self) -> EsResult<Node> {
+        let mut alts = vec![self.concat()?];
+        while self.eat('|') {
+            alts.push(self.concat()?);
+        }
+        Ok(if alts.len() == 1 {
+            alts.remove(0)
+        } else {
+            Node::Alt(alts)
+        })
+    }
+
+    fn concat(&mut self) -> EsResult<Node> {
+        let mut items: Vec<Node> = Vec::new();
+        while let Some(c) = self.peek() {
+            if c == '|' || c == ')' {
+                break;
+            }
+            if c == '&' {
+                return Err(EsError::unsupported(
+                    "regexp intersection operator [&] (escape it to match the character)",
+                ));
+            }
+            let n = self.repeat()?;
+            // adjacent literals form one literal: a longer dictionary prefix and a simpler program
+            match (items.last_mut(), n) {
+                (Some(Node::Lit(a)), Node::Lit(b)) => a.push_str(&b),
+                (_, n) => items.push(n),
+            }
+        }
+        Ok(match items.len() {
+            0 => Node::Lit(String::new()),
+            1 => items.remove(0),
+            _ => Node::Concat(items),
+        })
+    }
+
+    fn number(&mut self) -> Option<u32> {
+        let start = self.pos;
+        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+            self.pos += 1;
+        }
+        self.chars[start..self.pos].iter().collect::<String>().parse().ok()
+    }
+
+    fn repeat(&mut self) -> EsResult<Node> {
+        let mut n = self.simple()?;
+        loop {
+            n = match self.peek() {
+                Some('?') => Node::Repeat(Box::new(n), 0, Some(1)),
+                Some('*') => Node::Repeat(Box::new(n), 0, None),
+                Some('+') => Node::Repeat(Box::new(n), 1, None),
+                Some('{') => {
+                    self.pos += 1;
+                    let min = self.number().ok_or_else(|| self.err("integer expected"))?;
+                    let max = if self.eat(',') {
+                        if self.peek() == Some('}') {
+                            None
+                        } else {
+                            Some(self.number().ok_or_else(|| self.err("integer expected"))?)
+                        }
+                    } else {
+                        Some(min)
+                    };
+                    if !self.eat('}') {
+                        return Err(self.err("expected '}'"));
+                    }
+                    if max.is_some_and(|m| m < min) || min > 1000 || max.is_some_and(|m| m > 1000) {
+                        return Err(self.err("illegal repetition range"));
+                    }
+                    n = Node::Repeat(Box::new(n), min, max);
+                    continue;
+                }
+                _ => return Ok(n),
+            };
+            self.pos += 1;
+        }
+    }
+
+    /// `\d`, `\w`, `\s` and their negations (Lucene 9 predefined classes); `None` — an ordinary escaped character.
+    fn predefined(c: char) -> Option<&'static str> {
+        Some(match c {
+            'd' => "[0-9]",
+            'D' => "[^0-9]",
+            's' => r"[ \t\n\r]",
+            'S' => r"[^ \t\n\r]",
+            'w' => "[A-Za-z0-9_]",
+            'W' => "[^A-Za-z0-9_]",
+            _ => return None,
+        })
+    }
+
+    fn class_char(out: &mut String, c: char) {
+        // everything the target syntax gives a meaning inside brackets is escaped
+        if matches!(c, '\\' | ']' | '[' | '^' | '-' | '&' | '~') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+
+    fn class(&mut self) -> EsResult<Node> {
+        let mut out = String::from("[");
+        if self.eat('^') {
+            out.push('^');
+        }
+        let mut any = false;
+        loop {
+            let Some(c) = self.peek() else {
+                return Err(self.err("expected ']'"));
+            };
+            if c == ']' && any {
+                self.pos += 1;
+                break;
+            }
+            self.pos += 1;
+            let lo = if c == '\\' {
+                let e = self.peek().ok_or_else(|| self.err("unexpected end-of-string"))?;
+                self.pos += 1;
+                if let Some(p) = Self::predefined(e) {
+                    // a class inside a class: the target syntax nests bracket expressions
+                    out.push_str(p);
+                    any = true;
+                    continue;
+                }
+                e
+            } else {
+                c
+            };
+            Self::class_char(&mut out, lo);
+            if self.peek() == Some('-') && self.chars.get(self.pos + 1).is_some_and(|c| *c != ']') {
+                self.pos += 1;
+                let mut hi = self.peek().ok_or_else(|| self.err("unexpected end-of-string"))?;
+                self.pos += 1;
+                if hi == '\\' {
+                    hi = self.peek().ok_or_else(|| self.err("unexpected end-of-string"))?;
+                    self.pos += 1;
+                }
+                if hi < lo {
+                    return Err(self.err("illegal character range"));
+                }
+                out.push('-');
+                Self::class_char(&mut out, hi);
+            }
+            any = true;
+        }
+        out.push(']');
+        Ok(Node::Class(out))
+    }
+
+    fn simple(&mut self) -> EsResult<Node> {
+        let c = self.peek().ok_or_else(|| self.err("unexpected end-of-string"))?;
+        self.pos += 1;
+        Ok(match c {
+            '.' => Node::Any,
+            '@' => Node::AnyString,
+            '#' => Node::Nothing,
+            '[' => self.class()?,
+            '(' => {
+                if self.eat(')') {
+                    Node::Lit(String::new())
+                } else {
+                    let n = self.union()?;
+                    if !self.eat(')') {
+                        return Err(self.err("expected ')'"));
+                    }
+                    n
+                }
+            }
+            '"' => {
+                let start = self.pos;
+                while self.peek().is_some_and(|c| c != '"') {
+                    self.pos += 1;
+                }
+                let s: String = self.chars[start..self.pos].iter().collect();
+                if !self.eat('"') {
+                    return Err(self.err("expected '\"'"));
+                }
+                Node::Lit(s)
+            }
+            '\\' => {
+                let e = self.peek().ok_or_else(|| self.err("unexpected end-of-string"))?;
+                self.pos += 1;
+                match Self::predefined(e) {
+                    Some(p) => Node::Class(p.to_string()),
+                    None => Node::Lit(e.to_string()),
+                }
+            }
+            '~' => {
+                return Err(EsError::unsupported(
+                    "regexp complement operator [~] (escape it to match the character)",
+                ))
+            }
+            '<' => {
+                return Err(EsError::unsupported(
+                    "regexp interval operator [<n-m>] (escape [<] to match the character)",
+                ))
+            }
+            ')' | ']' | '}' | '?' | '*' | '+' | '{' => {
+                self.pos -= 1;
+                return Err(self.err("unexpected character"));
+            }
+            c => Node::Lit(c.to_string()),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hits(m: &TermMatcher, dict: &[&str]) -> Vec<String> {
+        m.matches(dict).map(|i| dict[i].to_string()).collect()
+    }
+
+    const DICT: [&str; 9] = ["", "Bar", "a", "ab", "abc", "abd", "b", "bar", "x*y"];
+
+    #[test]
+    fn wildcard_patterns() {
+        let w = |p: &str| hits(&TermMatcher::wildcard(p, false), &DICT);
+        assert_eq!(w("ab*"), ["ab", "abc", "abd"]);
+        assert_eq!(w("ab?"), ["abc", "abd"]);
+        assert_eq!(w("*"), DICT);
+        assert_eq!(w("?"), ["a", "b"]);
+        assert_eq!(w("*b*"), ["ab", "abc", "abd", "b", "bar"]);
+        assert_eq!(w("a*c"), ["abc"]);
+        assert_eq!(w("**a**r**"), ["Bar", "bar"]);
+        assert_eq!(w(r"x\*y"), ["x*y"]);
+        assert_eq!(w(""), [""]);
+        assert_eq!(hits(&TermMatcher::wildcard("BA?", true), &DICT), ["Bar", "bar"]);
+        // `?` is one character, not one byte
+        let uni = ["δα", "δ", "δομ", "ξη"];
+        let mut sorted = uni;
+        sorted.sort_unstable();
+        assert_eq!(hits(&TermMatcher::wildcard("δ?", false), &sorted), ["δα"]);
+        assert_eq!(hits(&TermMatcher::wildcard("?η", false), &sorted), ["ξη"]);
+    }
+
+    #[test]
+    fn prefix_patterns() {
+        assert_eq!(hits(&TermMatcher::prefix("ab", false), &DICT), ["ab", "abc", "abd"]);
+        assert_eq!(hits(&TermMatcher::prefix("", false), &DICT), DICT);
+        assert_eq!(hits(&TermMatcher::prefix("BA", true), &DICT), ["Bar", "bar"]);
+    }
+
+    #[test]
+    fn regexp_patterns() {
+        let r = |p: &str| hits(&TermMatcher::regexp(p, false).unwrap(), &DICT);
+        // anchored at both ends
+        assert_eq!(r("ab"), ["ab"]);
+        assert_eq!(r("ab."), ["abc", "abd"]);
+        assert_eq!(r("ab.*"), ["ab", "abc", "abd"]);
+        assert_eq!(r("a(b|bc)"), ["ab", "abc"]);
+        assert_eq!(r("ab[c-d]"), ["abc", "abd"]);
+        assert_eq!(r("ab[^c]"), ["abd"]);
+        assert_eq!(r("[ab]{1,2}"), ["a", "ab", "b"]);
+        assert_eq!(r("a?b+a?r?"), ["ab", "b", "bar"]);
+        assert_eq!(r("@"), DICT);
+        assert_eq!(r("#"), Vec::<String>::new());
+        assert_eq!(r("()"), [""]);
+        assert_eq!(r(r#""x*y""#), ["x*y"]);
+        assert_eq!(r(r"x\*y"), ["x*y"]);
+        assert_eq!(r(r"\w+"), ["Bar", "a", "ab", "abc", "abd", "b", "bar"]);
+        assert_eq!(hits(&TermMatcher::regexp("BAR", true).unwrap(), &DICT), ["Bar", "bar"]);
+        // the literal start narrows the scan
+        assert_eq!(TermMatcher::regexp("ab(c|d)x", false).unwrap().prefix, "ab");
+        assert_eq!(TermMatcher::regexp("(ab)+c", false).unwrap().prefix, "ab");
+        assert_eq!(TermMatcher::regexp("a|b", false).unwrap().prefix, "");
+    }
+
+    #[test]
+    fn regexp_errors() {
+        for bad in ["(", "a)", "[a", "a{2", "a{3,1}", "*a", r"a\"] {
+            assert_eq!(
+                TermMatcher::regexp(bad, false).err().map(|e| e.status),
+                Some(400),
+                "{bad}"
+            );
+        }
+        for unsupported in ["~a", "a&b", "<1-10>"] {
+            let e = TermMatcher::regexp(unsupported, false).unwrap_err();
+            assert!(e.reason.starts_with("not supported"), "{unsupported}: {}", e.reason);
+        }
+        assert!(TermMatcher::regexp(&"a".repeat(MAX_REGEX_LENGTH + 1), false).is_err());
+        // a pattern whose automaton would be huge is refused, not compiled
+        let e = TermMatcher::regexp("((a|b|c|d){1000}){1000}", false).unwrap_err();
+        assert_eq!(e.typ, "too_complex_to_determinize_exception");
+    }
+}

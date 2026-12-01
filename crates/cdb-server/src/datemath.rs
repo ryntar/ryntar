@@ -1,0 +1,588 @@
+//! Date values of queries: date math (`now-1d/d`, `2026-01-01||+1M`), `format`, `time_zone`, and rounding
+//! of incomplete dates.
+//!
+//! Elasticsearch rules reproduced here:
+//!
+//! * a value is `now` or a date followed by `||`, then any number of `+N<unit>`, `-N<unit>`, `/<unit>`
+//!   (units `y M w d h H m s`);
+//! * rounding (`/d`, or a date with missing components such as `2026-01`) goes **down** for `gte` / `lt` and
+//!   **up** — to the last millisecond of the unit — for `gt` / `lte`;
+//! * `time_zone` applies to dates written without an offset and to rounding; it does not move `now`.
+//!
+//! Zones are UTC offsets (`+03:00`, `-0530`, `Z`, `UTC`). Named zones need the time-zone database and are
+//! rejected with a clear error.
+use serde_json::Value as J;
+
+const SECOND: i64 = 1000;
+const MINUTE: i64 = 60 * SECOND;
+const HOUR: i64 = 60 * MINUTE;
+const DAY: i64 = 24 * HOUR;
+
+/// How date values of one request are read.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DateOpts {
+    /// `format` of the query: one or more patterns separated by `||`
+    pub format: Option<String>,
+    /// `time_zone` as an offset from UTC, milliseconds
+    pub offset: i64,
+    /// the instant `now` stands for — taken once per request, so every shard sees the same value
+    pub now: i64,
+}
+
+impl DateOpts {
+    pub fn new(format: Option<&str>, time_zone: Option<&str>) -> Result<DateOpts, String> {
+        let offset = match time_zone {
+            None => 0,
+            Some(z) => parse_zone(z).ok_or_else(|| {
+                format!("time_zone [{z}]: only UTC offsets (for example +03:00) are supported by this server")
+            })?,
+        };
+        Ok(DateOpts {
+            format: format.map(String::from),
+            offset,
+            now: crate::util::now_ms() as i64,
+        })
+    }
+}
+
+/// `Z`, `UTC`, `+03`, `+03:00`, `-0530` → milliseconds east of UTC.
+pub fn parse_zone(z: &str) -> Option<i64> {
+    if matches!(z, "Z" | "z" | "UTC" | "utc" | "GMT" | "Etc/UTC") {
+        return Some(0);
+    }
+    let sign = match z.as_bytes().first()? {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    let digits: String = z[1..].chars().filter(|c| *c != ':').collect();
+    if !digits.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let (h, m): (i64, i64) = match digits.len() {
+        2 => (digits.parse().ok()?, 0),
+        4 => (digits[..2].parse().ok()?, digits[2..].parse().ok()?),
+        _ => return None,
+    };
+    (h <= 18 && m < 60).then_some(sign * (h * HOUR + m * MINUTE))
+}
+
+// ------------------------------------------------------------------ calendar
+
+/// Days since 1970-01-01 of a civil date (proleptic Gregorian; H. Hinnant's algorithm).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
+}
+
+fn days_in_month(y: i64, m: i64) -> i64 {
+    days_from_civil(if m == 12 { y + 1 } else { y }, if m == 12 { 1 } else { m + 1 }, 1) - days_from_civil(y, m, 1)
+}
+
+/// Adds calendar months to a local timestamp, clamping the day to the length of the target month.
+fn add_months(local: i64, n: i64) -> i64 {
+    let (days, in_day) = (local.div_euclid(DAY), local.rem_euclid(DAY));
+    let (y, m, d) = civil_from_days(days);
+    let total = y * 12 + (m - 1) + n;
+    let (ny, nm) = (total.div_euclid(12), total.rem_euclid(12) + 1);
+    days_from_civil(ny, nm, d.min(days_in_month(ny, nm))) * DAY + in_day
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Unit {
+    Year,
+    Month,
+    Week,
+    Day,
+    Hour,
+    Minute,
+    Second,
+    Milli,
+}
+
+impl Unit {
+    fn of(c: char) -> Option<Unit> {
+        Some(match c {
+            'y' => Unit::Year,
+            'M' => Unit::Month,
+            'w' => Unit::Week,
+            'd' => Unit::Day,
+            'h' | 'H' => Unit::Hour,
+            'm' => Unit::Minute,
+            's' => Unit::Second,
+            _ => return None,
+        })
+    }
+
+    /// Start of the unit containing a local timestamp.
+    fn floor(self, local: i64) -> i64 {
+        let days = local.div_euclid(DAY);
+        let (y, m, _) = civil_from_days(days);
+        match self {
+            Unit::Year => days_from_civil(y, 1, 1) * DAY,
+            Unit::Month => days_from_civil(y, m, 1) * DAY,
+            // ISO weeks start on Monday; 1970-01-01 was a Thursday
+            Unit::Week => (days - (days + 3).rem_euclid(7)) * DAY,
+            Unit::Day => days * DAY,
+            Unit::Hour => local - local.rem_euclid(HOUR),
+            Unit::Minute => local - local.rem_euclid(MINUTE),
+            Unit::Second => local - local.rem_euclid(SECOND),
+            Unit::Milli => local,
+        }
+    }
+
+    fn add(self, local: i64, n: i64) -> i64 {
+        match self {
+            Unit::Year => add_months(local, 12 * n),
+            Unit::Month => add_months(local, n),
+            Unit::Week => local + 7 * DAY * n,
+            Unit::Day => local + DAY * n,
+            Unit::Hour => local + HOUR * n,
+            Unit::Minute => local + MINUTE * n,
+            Unit::Second => local + SECOND * n,
+            Unit::Milli => local + n,
+        }
+    }
+
+    /// Rounds a local timestamp to the unit: down, or up to the unit's last millisecond.
+    fn round(self, local: i64, up: bool) -> i64 {
+        let start = self.floor(local);
+        if up {
+            self.add(start, 1) - 1
+        } else {
+            start
+        }
+    }
+}
+
+// ------------------------------------------------------------------ absolute dates
+
+/// A parsed date: local timestamp, the explicit offset if the text had one, and the smallest unit written.
+struct Parsed {
+    local: i64,
+    offset: Option<i64>,
+    unit: Unit,
+}
+
+fn int(s: &str, at: &mut usize, len: usize) -> Option<i64> {
+    let part = s.get(*at..*at + len)?;
+    if !part.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    *at += len;
+    part.parse().ok()
+}
+
+/// `strict_date_optional_time`: `yyyy[-MM[-dd['T'HH[:mm[:ss[.SSS]]]][zone]]]`.
+fn parse_iso(s: &str) -> Option<Parsed> {
+    let b = s.as_bytes();
+    let mut at = 0;
+    let y = int(s, &mut at, 4)?;
+    let (mut mo, mut d, mut h, mut mi, mut sec, mut ms) = (1, 1, 0, 0, 0, 0);
+    let mut unit = Unit::Year;
+    let mut offset = None;
+    if b.get(at) == Some(&b'-') {
+        at += 1;
+        mo = int(s, &mut at, 2)?;
+        unit = Unit::Month;
+        if b.get(at) == Some(&b'-') {
+            at += 1;
+            d = int(s, &mut at, 2)?;
+            unit = Unit::Day;
+            if matches!(b.get(at), Some(b'T' | b' ')) {
+                at += 1;
+                h = int(s, &mut at, 2)?;
+                unit = Unit::Hour;
+                if b.get(at) == Some(&b':') {
+                    at += 1;
+                    mi = int(s, &mut at, 2)?;
+                    unit = Unit::Minute;
+                    if b.get(at) == Some(&b':') {
+                        at += 1;
+                        sec = int(s, &mut at, 2)?;
+                        unit = Unit::Second;
+                        if matches!(b.get(at), Some(b'.' | b',')) {
+                            at += 1;
+                            let start = at;
+                            while b.get(at).is_some_and(|c| c.is_ascii_digit()) {
+                                at += 1;
+                            }
+                            let frac = &s[start..at];
+                            if frac.is_empty() {
+                                return None;
+                            }
+                            ms = format!("{:0<3}", &frac[..frac.len().min(3)]).parse().ok()?;
+                            unit = Unit::Milli;
+                        }
+                    }
+                }
+                if at < b.len() {
+                    offset = Some(parse_zone(&s[at..])?);
+                    at = b.len();
+                }
+            }
+        }
+    }
+    if at != b.len() || !(1..=12).contains(&mo) || d < 1 || d > days_in_month(y, mo) || h > 23 || mi > 59 || sec > 59 {
+        return None;
+    }
+    Some(Parsed {
+        local: days_from_civil(y, mo, d) * DAY + h * HOUR + mi * MINUTE + sec * SECOND + ms,
+        offset,
+        unit,
+    })
+}
+
+/// A Java-style pattern: `yyyy`/`uuuu`, `MM`, `dd`, `HH`, `mm`, `ss`, `SSS`, zone (`XXX`, `XX`, `X`, `Z`,
+/// `ZZ`), quoted literals and punctuation. The text must match the pattern completely.
+fn parse_pattern(pattern: &str, s: &str) -> Option<Parsed> {
+    let p: Vec<char> = pattern.chars().collect();
+    let (mut y, mut mo, mut d, mut h, mut mi, mut sec, mut ms) = (1970, 1, 1, 0, 0, 0, 0);
+    let mut unit = Unit::Year;
+    let mut offset = None;
+    let (mut i, mut at) = (0usize, 0usize);
+    let finer = |a: Unit, b: Unit| if (b as u8) > (a as u8) { b } else { a };
+    while i < p.len() {
+        let c = p[i];
+        let mut run = 1;
+        while i + run < p.len() && p[i + run] == c {
+            run += 1;
+        }
+        match c {
+            'y' | 'u' => y = int(s, &mut at, 4)?,
+            'M' => {
+                mo = int(s, &mut at, 2)?;
+                unit = finer(unit, Unit::Month);
+            }
+            'd' => {
+                d = int(s, &mut at, 2)?;
+                unit = finer(unit, Unit::Day);
+            }
+            'H' => {
+                h = int(s, &mut at, 2)?;
+                unit = finer(unit, Unit::Hour);
+            }
+            'm' => {
+                mi = int(s, &mut at, 2)?;
+                unit = finer(unit, Unit::Minute);
+            }
+            's' => {
+                sec = int(s, &mut at, 2)?;
+                unit = finer(unit, Unit::Second);
+            }
+            'S' => {
+                let v = int(s, &mut at, run)?;
+                ms = format!("{:0<3}", &format!("{v:0run$}")[..run.min(3)]).parse().ok()?;
+                unit = Unit::Milli;
+            }
+            'X' | 'Z' | 'x' => {
+                let rest = &s[at..];
+                let len = if rest.starts_with(['Z', 'z']) {
+                    1
+                } else {
+                    rest.char_indices()
+                        .take_while(|(k, c)| (*k == 0 && matches!(c, '+' | '-')) || c.is_ascii_digit() || *c == ':')
+                        .count()
+                };
+                offset = Some(parse_zone(&rest[..len])?);
+                at += len;
+            }
+            '\'' => {
+                // quoted literal: up to the closing quote
+                let end = p[i + 1..].iter().position(|c| *c == '\'')? + i + 1;
+                let lit: String = p[i + 1..end].iter().collect();
+                if !s[at..].starts_with(&lit) {
+                    return None;
+                }
+                at += lit.len();
+                i = end + 1;
+                continue;
+            }
+            c if c.is_ascii_alphabetic() => return None,
+            c => {
+                for _ in 0..run {
+                    if !s[at..].starts_with(c) {
+                        return None;
+                    }
+                    at += c.len_utf8();
+                }
+            }
+        }
+        i += run;
+    }
+    if at != s.len() || !(1..=12).contains(&mo) || d < 1 || d > days_in_month(y, mo) || h > 23 || mi > 59 || sec > 59 {
+        return None;
+    }
+    Some(Parsed {
+        local: days_from_civil(y, mo, d) * DAY + h * HOUR + mi * MINUTE + sec * SECOND + ms,
+        offset,
+        unit,
+    })
+}
+
+/// One format name or pattern against a text. `Ok(None)` — the text is not in this format.
+fn parse_with(format: &str, s: &str) -> Result<Option<Parsed>, String> {
+    let epoch = |scale: i64| {
+        s.parse::<i64>().ok().map(|v| Parsed {
+            local: v * scale,
+            offset: Some(0),
+            unit: Unit::Milli,
+        })
+    };
+    Ok(match format {
+        "epoch_millis" => epoch(1),
+        "epoch_second" => epoch(1000),
+        "strict_date_optional_time"
+        | "date_optional_time"
+        | "strict_date_optional_time_nanos"
+        | "date_time"
+        | "strict_date_time"
+        | "date_time_no_millis"
+        | "strict_date_time_no_millis"
+        | "date_hour_minute_second"
+        | "strict_date_hour_minute_second" => parse_iso(s),
+        "date" | "strict_date" => parse_iso(s).filter(|p| p.unit == Unit::Day),
+        "year" | "strict_year" => parse_iso(s).filter(|p| p.unit == Unit::Year),
+        "year_month" | "strict_year_month" => parse_iso(s).filter(|p| p.unit == Unit::Month),
+        "basic_date" => parse_pattern("yyyyMMdd", s),
+        "basic_date_time_no_millis" => parse_pattern("yyyyMMdd'T'HHmmssX", s),
+        pattern => {
+            // a word that is not made of pattern letters is a format name this server does not know
+            let letters = |c: char| "yuMdHmsSXZx".contains(c);
+            if pattern.contains('_') || pattern.chars().all(|c| c.is_ascii_alphabetic() && !letters(c)) {
+                return Err(format!("date format [{pattern}] is not supported by this server"));
+            }
+            parse_pattern(pattern, s)
+        }
+    })
+}
+
+fn parse_absolute(s: &str, o: &DateOpts) -> Result<Parsed, String> {
+    let formats = o.format.as_deref().unwrap_or("strict_date_optional_time||epoch_millis");
+    for f in formats.split("||") {
+        if let Some(p) = parse_with(f.trim(), s)? {
+            return Ok(p);
+        }
+    }
+    Err(format!("failed to parse date field [{s}] with format [{formats}]"))
+}
+
+// ------------------------------------------------------------------ entry point
+
+/// Resolves a date value of a query to epoch milliseconds. `round_up` — the bound is `gt` or `lte`.
+pub fn resolve(v: &J, round_up: bool, o: &DateOpts) -> Result<i64, String> {
+    let s = match v {
+        J::Number(n) => {
+            let x = n
+                .as_i64()
+                .or_else(|| n.as_f64().map(|f| f as i64))
+                .ok_or("not a date")?;
+            let seconds = o
+                .format
+                .as_deref()
+                .is_some_and(|f| f.split("||").all(|p| p.trim() == "epoch_second"));
+            return Ok(if seconds { x * 1000 } else { x });
+        }
+        J::String(s) => s.trim(),
+        other => return Err(format!("failed to parse date field [{other}]")),
+    };
+    // anchor: `now`, or a date before `||`; then the math expression
+    let (mut utc, math, mut unit_up) = if let Some(rest) = s.strip_prefix("now") {
+        (o.now, rest, None)
+    } else if let Some((date, math)) = s.split_once("||") {
+        let p = parse_absolute(date, o)?;
+        (p.local - p.offset.unwrap_or(o.offset), math, None)
+    } else {
+        let p = parse_absolute(s, o)?;
+        // a date with missing components is rounded like `/unit`
+        (
+            p.local - p.offset.unwrap_or(o.offset),
+            "",
+            (p.unit != Unit::Milli).then_some(p.unit),
+        )
+    };
+    if let Some(u) = unit_up.take() {
+        if round_up {
+            utc = u.round(utc + o.offset, true) - o.offset;
+        }
+    }
+    let bad = || format!("failed to parse date math expression [{s}]");
+    let m: Vec<char> = math.chars().collect();
+    let mut i = 0;
+    while i < m.len() {
+        let op = m[i];
+        i += 1;
+        match op {
+            '/' => {
+                let u = m.get(i).copied().and_then(Unit::of).ok_or_else(bad)?;
+                i += 1;
+                // rounding happens in the query's time zone; rounding up applies only to the last operation
+                let up = round_up && i == m.len();
+                utc = u.round(utc + o.offset, up) - o.offset;
+            }
+            '+' | '-' => {
+                let start = i;
+                while m.get(i).is_some_and(|c| c.is_ascii_digit()) {
+                    i += 1;
+                }
+                let n: i64 = if i == start {
+                    1
+                } else {
+                    m[start..i].iter().collect::<String>().parse().map_err(|_| bad())?
+                };
+                let u = m.get(i).copied().and_then(Unit::of).ok_or_else(bad)?;
+                i += 1;
+                utc = u.add(utc + o.offset, if op == '-' { -n } else { n }) - o.offset;
+            }
+            _ => return Err(bad()),
+        }
+    }
+    Ok(utc)
+}
+
+/// Whether a request body contains date math relative to `now`: such a request must not be served from a
+/// cache keyed by its text.
+pub fn mentions_now(body: &str) -> bool {
+    body.contains("\"now")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn ms(date: &str) -> i64 {
+        let p = parse_iso(date).unwrap();
+        p.local - p.offset.unwrap_or(0)
+    }
+
+    fn opts(format: Option<&str>, zone: Option<&str>) -> DateOpts {
+        DateOpts {
+            // 2026-03-15T10:20:30.400Z, a Sunday
+            now: ms("2026-03-15T10:20:30.400Z"),
+            ..DateOpts::new(format, zone).unwrap()
+        }
+    }
+
+    fn at(v: &str, up: bool, o: &DateOpts) -> i64 {
+        resolve(&json!(v), up, o).unwrap()
+    }
+
+    #[test]
+    fn calendar_round_trip() {
+        for (y, m, d) in [
+            (1970, 1, 1),
+            (2000, 2, 29),
+            (2026, 12, 31),
+            (1969, 12, 31),
+            (1600, 3, 1),
+        ] {
+            assert_eq!(civil_from_days(days_from_civil(y, m, d)), (y, m, d));
+        }
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(
+            (days_in_month(2024, 2), days_in_month(2025, 2), days_in_month(2025, 12)),
+            (29, 28, 31)
+        );
+    }
+
+    #[test]
+    fn now_arithmetic_and_rounding() {
+        let o = opts(None, None);
+        assert_eq!(at("now", false, &o), o.now);
+        assert_eq!(at("now-1d", false, &o), ms("2026-03-14T10:20:30.400Z"));
+        assert_eq!(at("now+2h-30m", false, &o), ms("2026-03-15T11:50:30.400Z"));
+        assert_eq!(at("now/d", false, &o), ms("2026-03-15T00:00:00.000Z"));
+        assert_eq!(at("now/d", true, &o), ms("2026-03-15T23:59:59.999Z"));
+        assert_eq!(at("now-1M/M", false, &o), ms("2026-02-01T00:00:00.000Z"));
+        assert_eq!(at("now-1M/M", true, &o), ms("2026-02-28T23:59:59.999Z"));
+        assert_eq!(at("now/y", true, &o), ms("2026-12-31T23:59:59.999Z"));
+        // weeks start on Monday
+        assert_eq!(at("now/w", false, &o), ms("2026-03-09T00:00:00.000Z"));
+        assert_eq!(at("now/w", true, &o), ms("2026-03-15T23:59:59.999Z"));
+        // only the last rounding rounds up
+        assert_eq!(at("now/d+6h", true, &o), ms("2026-03-15T06:00:00.000Z"));
+        assert_eq!(at("now+y", false, &o), ms("2027-03-15T10:20:30.400Z"));
+        assert!(resolve(&json!("now+1x"), false, &o).is_err());
+        assert!(resolve(&json!("now*2"), false, &o).is_err());
+    }
+
+    #[test]
+    fn month_arithmetic_clamps_the_day() {
+        let o = opts(None, None);
+        assert_eq!(at("2026-01-31||+1M", false, &o), ms("2026-02-28T00:00:00.000Z"));
+        assert_eq!(at("2024-02-29||+1y", false, &o), ms("2025-02-28T00:00:00.000Z"));
+        assert_eq!(at("2026-03-31||-1M/d", true, &o), ms("2026-02-28T23:59:59.999Z"));
+    }
+
+    #[test]
+    fn incomplete_dates_round_by_what_is_missing() {
+        let o = opts(None, None);
+        assert_eq!(at("2026-02", false, &o), ms("2026-02-01T00:00:00.000Z"));
+        assert_eq!(at("2026-02", true, &o), ms("2026-02-28T23:59:59.999Z"));
+        assert_eq!(at("2026", true, &o), ms("2026-12-31T23:59:59.999Z"));
+        assert_eq!(at("2026-02-10", true, &o), ms("2026-02-10T23:59:59.999Z"));
+        assert_eq!(at("2026-02-10T07", true, &o), ms("2026-02-10T07:59:59.999Z"));
+        assert_eq!(at("2026-02-10T07:08:09", true, &o), ms("2026-02-10T07:08:09.999Z"));
+        // a complete timestamp is exact either way
+        assert_eq!(at("2026-02-10T07:08:09.123Z", true, &o), ms("2026-02-10T07:08:09.123Z"));
+        assert_eq!(
+            resolve(&json!(1_700_000_000_000i64), true, &o).unwrap(),
+            1_700_000_000_000
+        );
+        assert_eq!(at("1700000000000", true, &o), 1_700_000_000_000);
+    }
+
+    #[test]
+    fn time_zone_moves_local_dates_and_rounding_but_not_now() {
+        let o = opts(None, Some("+03:00"));
+        // a date without an offset is local to the zone
+        assert_eq!(at("2026-02-10", false, &o), ms("2026-02-09T21:00:00.000Z"));
+        assert_eq!(at("2026-02-10", true, &o), ms("2026-02-10T20:59:59.999Z"));
+        // an explicit offset wins
+        assert_eq!(at("2026-02-10T00:00:00Z", false, &o), ms("2026-02-10T00:00:00.000Z"));
+        // `now` is an instant; rounding it happens in the zone (10:20Z is 13:20 local)
+        assert_eq!(at("now", false, &o), o.now);
+        assert_eq!(at("now/d", false, &o), ms("2026-03-14T21:00:00.000Z"));
+        assert_eq!(parse_zone("-0530"), Some(-(5 * HOUR + 30 * MINUTE)));
+        assert_eq!(parse_zone("Z"), Some(0));
+        assert!(DateOpts::new(None, Some("Europe/Berlin")).is_err());
+        assert!(parse_zone("+25:00").is_none());
+    }
+
+    #[test]
+    fn formats() {
+        let o = opts(Some("dd/MM/yyyy||yyyy"), None);
+        assert_eq!(at("10/02/2026", false, &o), ms("2026-02-10T00:00:00.000Z"));
+        assert_eq!(at("10/02/2026", true, &o), ms("2026-02-10T23:59:59.999Z"));
+        assert_eq!(at("2026", true, &o), ms("2026-12-31T23:59:59.999Z"));
+        assert!(resolve(&json!("2026-02-10"), false, &o).is_err());
+        let o = opts(Some("yyyy-MM-dd HH:mm:ss"), None);
+        assert_eq!(at("2026-02-10 07:08:09", false, &o), ms("2026-02-10T07:08:09.000Z"));
+        let o = opts(Some("epoch_second"), None);
+        assert_eq!(at("1700000000", false, &o), 1_700_000_000_000);
+        assert_eq!(resolve(&json!(1_700_000_000), false, &o).unwrap(), 1_700_000_000_000);
+        let o = opts(Some("yyyyMMdd'T'HHmmssZ"), None);
+        assert_eq!(at("20260210T070809+0100", false, &o), ms("2026-02-10T06:08:09.000Z"));
+        assert!(resolve(&json!("x"), false, &opts(Some("weird_named_format"), None)).is_err());
+        // invalid calendar dates are rejected, not normalized
+        assert!(resolve(&json!("2026-02-30"), false, &opts(None, None)).is_err());
+        assert!(resolve(&json!("2026-13-01"), false, &opts(None, None)).is_err());
+    }
+}

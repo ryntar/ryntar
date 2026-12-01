@@ -104,10 +104,11 @@ A buffer larger than 48 MB is flushed into an unpublished segment (visibility do
 ## Queries
 
 `match_all`, `match_none`, `bool` (must / filter / should / must_not / `minimum_should_match`), `term`, `terms`,
-`range` (numbers, dates, `gt/gte/lt/lte`; no date math, `format` or `time_zone`), `exists`, `ids`, `prefix`,
+`range` (numbers, keywords, dates, `gt/gte/lt/lte`), `exists`, `ids`, `prefix`, `wildcard`, `regexp`, `fuzzy`
+(the last four with `case_insensitive` where Elasticsearch has it; constant score for the pattern queries),
 all of these on `_id` too (`range` on `_id` is an error, as in ES), `constant_score`, `dis_max`, `match`
 (operator, `minimum_should_match`, `fuzziness` AUTO / AUTO:l,h / 0..2, `prefix_length`, `max_expansions`, analyzer, synonyms),
-`match_phrase` (slop), `match_bool_prefix`, `multi_match` (`best_fields`, `most_fields`, `phrase`, `bool_prefix`,
+`match_phrase` (slop), `match_phrase_prefix` (`slop`, `max_expansions`), `match_bool_prefix`, `multi_match` (`best_fields`, `most_fields`, `phrase`, `bool_prefix`,
 `tie_breaker`, `^boost`, field wildcards), `geo_bounding_box`, `geo_shape` (`intersects`, envelope/polygon).
 
 Search: `from`, `size`, `sort` (field asc/desc, `missing`, `_doc`, `_shard_doc`, `_score`, multiple keys),
@@ -116,8 +117,17 @@ sort field's type),
 `post_filter`, `highlight` (unified: `fields`, `pre_tags`/`post_tags`, `fragment_size`, `number_of_fragments`),
 `timeout` (accepted), `terminate_after` — no.
 
-Not supported: `wildcard`, `regexp`, `fuzzy` (as a standalone query), `query_string`, `simple_query_string`, `nested`,
-`function_score`, `script_score`, `knn`, `match_phrase_prefix`, span queries — a "not supported" error.
+Dates in `range`: date math (`now-1d/d`, `2026-01-01||+1M/M`; units `y M w d h H m s`), `format` (named formats
+and Java-style patterns, `||`-separated), `time_zone` as a UTC offset. Incomplete dates and `/unit` round down
+for `gte` / `lt` and up to the last millisecond for `gt` / `lte`, as in Elasticsearch. A request that mentions
+`now` is never served from the request cache.
+
+`regexp` takes the Lucene syntax (anchored; `. ? + * | ( ) [ ] { }`, `"quoted"`, `@`, `#`, `\d \w \s`); the
+optional operators `~` (complement), `&` (intersection) and `<n-m>` (interval) are rejected. Patterns are limited
+to 1000 characters (`index.max_regex_length`).
+
+Not supported: `query_string`, `simple_query_string`, `nested`, `function_score`, `script_score`, `knn`, span
+queries — a "not supported" error; named time zones (`Europe/Berlin`) in `time_zone`.
 
 Limits (ES defaults): 4096 clauses per query (`indices.query.bool.max_clause_count`), nesting depth 30
 (`indices.query.bool.max_nested_depth`), 65536 values in `terms` (`index.max_terms_count`).

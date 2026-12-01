@@ -211,6 +211,7 @@ dependencies = [
  "indexmap",
  "mimalloc",
  "rayon",
+ "regex",
  "roaring",
  "rust-stemmers",
  "rustc-hash",
