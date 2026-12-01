@@ -43,6 +43,8 @@ pub struct TextField {
     pub doc_count: u64,
     pub sum_ttf: u64,
     pub approximate: bool,
+    /// строки, где у поля есть значение (для exists)
+    pub present: roaring::RoaringBitmap,
 }
 
 /// Позиционный промежуток между значениями массива (position_increment_gap по умолчанию).
@@ -57,9 +59,11 @@ impl TextField {
         let mut map: HashMap<String, Vec<(u32, Vec<u32>)>> = HashMap::new();
         let mut norms = vec![0u8; rows as usize];
         let (mut doc_count, mut sum_ttf) = (0u64, 0u64);
+        let mut present = roaring::RoaringBitmap::new();
         if let Some(vals) = vals {
             for row in 0..rows {
                 let Some(values) = vals.get(row) else { continue };
+                present.insert(row);
                 let mut per_doc: HashMap<String, Vec<u32>> = HashMap::new();
                 let mut base = 0u32;
                 let mut len = 0u32;
@@ -108,7 +112,7 @@ impl TextField {
             postings.push(p);
             lookup.insert(t.clone(), ti as u32);
         }
-        Ok(TextField { terms, postings, lookup, norms, doc_count, sum_ttf, approximate: an.approximate })
+        Ok(TextField { terms, postings, lookup, norms, doc_count, sum_ttf, approximate: an.approximate, present })
     }
 
     pub fn term(&self, t: &str) -> Option<&Postings> {

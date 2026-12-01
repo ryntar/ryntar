@@ -40,7 +40,6 @@ pub struct Server {
     pits: Mutex<HashMap<String, Pit>>,
     scrolls: Mutex<HashMap<String, Scroll>>,
     pub cluster_uuid: String,
-    pub started: Instant,
 }
 
 fn ok(v: J) -> EsResult<Response> {
@@ -92,7 +91,6 @@ impl Server {
             pits: Mutex::new(HashMap::new()),
             scrolls: Mutex::new(HashMap::new()),
             cluster_uuid: util::uuid(),
-            started: Instant::now(),
         }
     }
 
@@ -174,11 +172,11 @@ impl Server {
             ("GET", [idx, "_source", id]) => self.get_source(idx, id),
             ("DELETE", [idx, "_doc", id]) => self.delete_one(req, idx, id),
             ("POST", [idx, "_update", id]) => self.update_one(req, idx, id),
+            ("GET", ["_nodes"] | ["_nodes", ..]) => self.nodes(),
             ("PUT", [idx]) => self.create_index(req, idx),
             ("DELETE", [idx]) => self.delete_index(idx),
             ("HEAD", [idx]) => self.exists_index(idx),
             ("GET", [idx]) => self.get_index(idx),
-            ("GET", ["_nodes"] | ["_nodes", ..]) => self.nodes(),
             (_, [p, ..]) if p.starts_with('_') => Err(EsError::new(400, "illegal_argument_exception", format!("request [{}] contains unrecognized parameter or endpoint: not supported by this server", req.path))),
             _ => Err(EsError::new(405, "illegal_argument_exception", format!("Incorrect HTTP method for uri [{}] and method [{m}], allowed: [GET, POST]", req.path))),
         }
@@ -574,12 +572,9 @@ impl Server {
         let max: usize = req.param("max_num_segments").and_then(|x| x.parse().ok()).unwrap_or(1);
         let list = self.cat().resolve(expr.copied().unwrap_or("_all"), true)?;
         let n: usize = list.iter().map(|i| i.shard_count() as usize).sum();
-        let results: Vec<EsResult<()>> = self.pool.install(|| {
-            use rayon::prelude::*;
-            list.par_iter().map(|i| i.force_merge(max)).collect()
-        });
-        for r in results {
-            r?;
+        // по одному индексу: слияние материализует шард целиком, параллельность умножила бы пик памяти
+        for i in &list {
+            i.force_merge(max)?;
         }
         ok(json!({"_shards": {"total": n * 2, "successful": n, "failed": 0}}))
     }

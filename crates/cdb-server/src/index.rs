@@ -127,8 +127,6 @@ pub struct Seg {
     src_blocks: Vec<(u64, u32, u32)>,
     src_path: String,
     pub ignored: HashMap<u32, Vec<String>>,
-    /// Текстовые значения по пути поля-источника.
-    pub text_vals: HashMap<String, Arc<TextVals>>,
     /// geo_shape: кольца по строке, по пути поля.
     pub shapes: HashMap<String, Arc<Vec<Option<Arc<Vec<Vec<Vec<(f64, f64)>>>>>>>>,
     dv: Mutex<HashMap<u32, Arc<Dv>>>,
@@ -247,13 +245,28 @@ impl Seg {
         Ok(Arc::from(blk.data.get(s..e).unwrap_or(&[])))
     }
 
+    /// Строковые значения поля `path` строки `row` из `_source` (None — поля нет).
+    pub fn text_values(&self, path: &str, row: u32) -> EsResult<Option<Vec<String>>> {
+        let src = self.source(row)?;
+        let v: J = serde_json::from_slice(&src).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
+        let mut out = Vec::new();
+        let parts: Vec<&str> = path.split('.').collect();
+        collect_path(&v, &parts, &mut out);
+        Ok(if out.is_empty() { None } else { Some(out) })
+    }
+
     /// Текстовый индекс поля (строится при первом обращении).
     pub fn text_field(&self, f: &FieldDef, reg: &Registry) -> EsResult<Arc<TextField>> {
         if let Some(t) = self.text.lock().ok().and_then(|m| m.get(&f.path).cloned()) {
             return Ok(t);
         }
-        let vals = self.text_vals.get(&f.source_path).cloned();
-        let t = Arc::new(TextField::build(f, reg, vals.as_deref(), self.rows)?);
+        // значения берутся из _source на диске: в памяти держится только построенный индекс
+        let mut rows = Vec::with_capacity(self.rows as usize);
+        for r in 0..self.rows {
+            rows.push(self.text_values(&f.source_path, r)?);
+        }
+        let vals = TextVals::from_rows(rows);
+        let t = Arc::new(TextField::build(f, reg, Some(&vals), self.rows)?);
         if let Ok(mut m) = self.text.lock() {
             m.insert(f.path.clone(), t.clone());
         }
@@ -291,8 +304,15 @@ impl ShardSnapshot {
     }
 }
 
+/// Порог буфера индексации шарда, после которого он сбрасывается в неопубликованный сегмент.
+const FLUSH_BYTES: usize = 48 << 20;
+
 pub struct ShardWrite {
     pending: Vec<PendingDoc>,
+    /// оценка памяти буфера
+    pending_bytes: usize,
+    /// сегменты, сброшенные из буфера, но ещё не опубликованные (станут видимы при refresh)
+    flushed: Vec<SegState>,
     pending_deletes: Vec<(u64, u32)>,
     ids: HashMap<Box<str>, IdEntry>,
     next_seq: u64,
@@ -470,7 +490,7 @@ impl Index {
         let shards = (0..settings.shards)
             .map(|id| Shard {
                 id,
-                write: Mutex::new(ShardWrite { pending: Vec::new(), pending_deletes: Vec::new(), ids: HashMap::new(), next_seq: 0, dirty: false }),
+                write: Mutex::new(ShardWrite { pending: Vec::new(), pending_bytes: 0, flushed: Vec::new(), pending_deletes: Vec::new(), ids: HashMap::new(), next_seq: 0, dirty: false }),
                 snap: RwLock::new(Arc::new(ShardSnapshot::default())),
             })
             .collect();
@@ -565,7 +585,9 @@ impl Index {
     fn index_value(&self, path: &str, v: &J, out: &mut ParsedDoc) -> EsResult<()> {
         let mapping = self.mapping();
         let Some(f) = mapping.get(path) else { return Ok(()) };
-        let subs: Vec<FieldDef> = mapping.fields.values().filter(|s| s.source_path == path && s.path != path).cloned().collect();
+        // подполя (multi-fields) лежат в BTreeMap сразу за «path.»
+        let prefix = format!("{path}.");
+        let subs: Vec<FieldDef> = mapping.fields.range(prefix.clone()..).take_while(|(k, _)| k.starts_with(&prefix)).map(|(_, s)| s).filter(|s| s.source_path == path).cloned().collect();
         let f = f.clone();
         drop(mapping);
         let values: Vec<&J> = match v {
@@ -578,15 +600,7 @@ impl Index {
         }
         for def in std::iter::once(&f).chain(subs.iter()) {
             if def.ty.is_text() {
-                if def.path == f.path || !out.text.iter().any(|(p, _)| p == &f.path) {
-                    let strs: Vec<String> = values.iter().map(|x| match x {
-                        J::String(s) => s.clone(),
-                        other => other.to_string(),
-                    }).collect();
-                    if !out.text.iter().any(|(p, _)| p == &f.path) {
-                        out.text.push((f.path.clone(), strs));
-                    }
-                }
+                // текст индексируется лениво из _source (см. Seg::text_field)
                 continue;
             }
             let doc_valued = !matches!(def.ty, FType::GeoShape);
@@ -690,9 +704,13 @@ impl Index {
             // предыдущая версия ещё в буфере: она будет пропущена при refresh (проверка по ids)
             let _ = old;
         }
+        w.pending_bytes += source.len() + id.len() + 96 + doc.vals.len() * 48 + doc.vals.iter().map(|(_, v)| if let Val::S(x) = v { x.len() } else { 0 }).sum::<usize>();
         w.pending.push(PendingDoc { id: id.clone(), source, doc, seq_no, version });
         w.ids.insert(id.into_boxed_str(), IdEntry { version, seq_no, loc: Some(Loc::Pending(pi)) });
         w.dirty = true;
+        if w.pending_bytes >= FLUSH_BYTES {
+            self.flush_locked(&mut w, shard.id)?;
+        }
         Ok(OpOutcome { result: if exists { OpResult::Updated } else { OpResult::Created }, version, seq_no, shard: sh })
     }
 
@@ -731,6 +749,9 @@ impl Index {
                     return Ok(w.pending.get(i as usize).map(|p| (p.source.clone(), seq_no, version)));
                 }
                 Some(IdEntry { loc: Some(Loc::Seg(s, r)), seq_no, version }) => {
+                    if let Some(st) = w.flushed.iter().find(|x| x.seg.id == s) {
+                        return Ok(Some((st.seg.source(r)?, seq_no, version)));
+                    }
                     drop(w);
                     let snap = shard.snapshot();
                     if let Some(st) = snap.segs.iter().find(|x| x.seg.id == s) {
@@ -764,13 +785,10 @@ impl Index {
         self.shards.iter().any(|s| s.write.lock().map(|w| w.dirty).unwrap_or(false))
     }
 
-    fn refresh_shard(&self, shard: &Shard) -> EsResult<()> {
-        let mut w = shard.write.lock().map_err(|_| EsError::new(500, "exception", "shard lock"))?;
-        if !w.dirty {
-            return Ok(());
-        }
+    /// Сбросить буфер шарда в неопубликованный сегмент (ограничивает память при refresh_interval = -1).
+    fn flush_locked(&self, w: &mut ShardWrite, shard_id: u32) -> EsResult<()> {
         let pending = std::mem::take(&mut w.pending);
-        let deletes = std::mem::take(&mut w.pending_deletes);
+        w.pending_bytes = 0;
         // живые версии из буфера (последняя запись по _id)
         let mut keep: Vec<PendingDoc> = Vec::with_capacity(pending.len());
         for (i, p) in pending.into_iter().enumerate() {
@@ -778,8 +796,29 @@ impl Index {
                 keep.push(p);
             }
         }
+        if keep.is_empty() {
+            return Ok(());
+        }
+        let seg_id = self.next_seg.fetch_add(1, Ordering::SeqCst);
+        let (seg, order) = self.build_segment(shard_id, seg_id, keep.iter().collect())?;
+        for (row, pi) in order.iter().enumerate() {
+            let p = &keep[*pi];
+            w.ids.insert(p.id.clone().into_boxed_str(), IdEntry { version: p.version, seq_no: p.seq_no, loc: Some(Loc::Seg(seg_id, row as u32)) });
+        }
+        w.flushed.push(SegState { seg: Arc::new(seg), deletes: None });
+        Ok(())
+    }
+
+    fn refresh_shard(&self, shard: &Shard) -> EsResult<()> {
+        let mut w = shard.write.lock().map_err(|_| EsError::new(500, "exception", "shard lock"))?;
+        if !w.dirty {
+            return Ok(());
+        }
+        self.flush_locked(&mut w, shard.id)?;
+        let deletes = std::mem::take(&mut w.pending_deletes);
         let cur = shard.snapshot();
         let mut segs = cur.segs.clone();
+        segs.extend(std::mem::take(&mut w.flushed));
         // удаления в опубликованных сегментах
         let mut by_seg: HashMap<u64, Vec<u32>> = HashMap::new();
         for (s, r) in deletes {
@@ -793,15 +832,6 @@ impl Index {
             }
         }
         segs.retain(|s| s.live_count() > 0);
-        if !keep.is_empty() {
-            let seg_id = self.next_seg.fetch_add(1, Ordering::SeqCst);
-            let (seg, order) = self.build_segment(shard.id, seg_id, keep.iter().collect())?;
-            for (row, pi) in order.iter().enumerate() {
-                let p = &keep[*pi];
-                w.ids.insert(p.id.clone().into_boxed_str(), IdEntry { version: p.version, seq_no: p.seq_no, loc: Some(Loc::Seg(seg_id, row as u32)) });
-            }
-            segs.push(SegState { seg: Arc::new(seg), deletes: None });
-        }
         w.dirty = false;
         let snap = Arc::new(ShardSnapshot { segs, version: cur.version + 1 });
         *shard.snap.write().map_err(|_| EsError::new(500, "exception", "snapshot lock"))? = snap;
@@ -947,13 +977,6 @@ impl Index {
             pos += stored.len() as u64;
         }
         sw.finish()?;
-        // текстовые значения
-        let mut text_vals: HashMap<String, Vec<Option<Vec<String>>>> = HashMap::new();
-        for (row, &i) in order.iter().enumerate() {
-            for (p, v) in &docs[i].doc.text {
-                text_vals.entry(p.clone()).or_insert_with(|| vec![None; n])[row] = Some(v.clone());
-            }
-        }
         let mut ignored = HashMap::new();
         for (row, &i) in order.iter().enumerate() {
             if !docs[i].doc.ignored.is_empty() {
@@ -975,7 +998,6 @@ impl Index {
             src_blocks,
             src_path,
             ignored,
-            text_vals: text_vals.into_iter().map(|(k, v)| (k, Arc::new(TextVals::from_rows(v)))).collect(),
             shapes,
             dv: Mutex::new(HashMap::new()),
             text: Mutex::new(HashMap::new()),
@@ -1044,7 +1066,7 @@ impl Catalog {
     /// Разрешить выражение имён (`a,b`, маски, алиасы) в список индексов. `allow_missing` — как ignore_unavailable.
     pub fn resolve(&self, expr: &str, allow_no_indices: bool) -> EsResult<Vec<Arc<Index>>> {
         let mut out: Vec<Arc<Index>> = Vec::new();
-        let mut push = |i: &Arc<Index>, out: &mut Vec<Arc<Index>>| {
+        let push = |i: &Arc<Index>, out: &mut Vec<Arc<Index>>| {
             if !out.iter().any(|x| x.name == i.name) {
                 out.push(i.clone());
             }
@@ -1125,5 +1147,38 @@ mod tests {
         assert_eq!(parse_date_str("2024-03-15T10:20:30.5Z"), Some(1710498030500));
         assert_eq!(parse_date_str("2024-03-15T10:20:30+02:00"), Some(1710490830000));
         assert_eq!(parse_date_str("1710460800000"), Some(1710460800000));
+    }
+}
+
+/// Значения по пути с точками; ключи в источнике могут быть как вложенными объектами, так и «a.b».
+fn collect_path(v: &J, parts: &[&str], out: &mut Vec<String>) {
+    if parts.is_empty() {
+        match v {
+            J::Null => {}
+            J::String(s) => out.push(s.clone()),
+            J::Array(a) => {
+                for x in a {
+                    collect_path(x, parts, out);
+                }
+            }
+            J::Object(_) => {}
+            other => out.push(other.to_string()),
+        }
+        return;
+    }
+    match v {
+        J::Object(o) => {
+            for k in 1..=parts.len() {
+                if let Some(x) = o.get(&parts[..k].join(".")) {
+                    collect_path(x, &parts[k..], out);
+                }
+            }
+        }
+        J::Array(a) => {
+            for x in a {
+                collect_path(x, parts, out);
+            }
+        }
+        _ => {}
     }
 }

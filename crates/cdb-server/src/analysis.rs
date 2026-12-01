@@ -51,6 +51,7 @@ pub enum Filter {
     Apostrophe,
     EnglishPossessive,
     EdgeNgram { min: usize, max: usize },
+    #[allow(dead_code)]
     Shingle { size: usize },
     /// synonym_graph / synonym: группы равнозначных последовательностей слов.
     Synonyms(Arc<Synonyms>),
@@ -84,7 +85,7 @@ fn is_hiragana(c: char) -> bool {
     matches!(c as u32, 0x3040..=0x309F)
 }
 fn is_emoji(c: char) -> bool {
-    matches!(c as u32, 0x1F000..=0x1FAFF | 0x2600..=0x27BF | 0x1F1E6..=0x1F1FF | 0x2300..=0x23FF | 0x2B00..=0x2BFF)
+    matches!(c as u32, 0x1F000..=0x1FAFF | 0x2600..=0x27BF | 0x2300..=0x23FF | 0x2B00..=0x2BFF)
 }
 
 /// Lucene-совместимое приведение к нижнему регистру: простое отображение по символу (`Character.toLowerCase`).

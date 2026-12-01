@@ -629,7 +629,7 @@ fn highlight_field(ctx: &ShardCtx<'_>, st: &SegState, row: u32, f: &FieldDef, re
     if terms.is_empty() {
         return Ok(None);
     }
-    let Some(vals) = st.seg.text_vals.get(&f.source_path).and_then(|v| v.get(row).map(|x| x.to_vec())) else { return Ok(None) };
+    let Some(vals) = st.seg.text_values(&f.source_path, row)? else { return Ok(None) };
     let an = match &f.ty {
         FType::Text { analyzer, .. } | FType::SearchAsYouType { analyzer } => ctx.index.analyzers.get(analyzer)?,
         _ => ctx.index.analyzers.get("keyword")?,

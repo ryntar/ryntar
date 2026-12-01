@@ -407,12 +407,10 @@ impl<'a> ShardCtx<'a> {
                 let mut docs = RoaringBitmap::new();
                 for f in self.mapping.matching(field).into_iter().chain(self.mapping.matching(&format!("{field}.*"))) {
                     if f.ty.is_text() {
-                        let vals = st.seg.text_vals.get(&f.source_path);
-                        if let Some(v) = vals {
-                            for r in 0..rows {
-                                if st.live(r) && v.get(r).is_some_and(|x| x.iter().any(|s| !s.is_empty() || f.shingle != 0 || true)) {
-                                    docs.insert(r);
-                                }
+                        let tf = st.seg.text_field(f, &self.index.analyzers)?;
+                        for r in tf.present.iter() {
+                            if r < rows && st.live(r) {
+                                docs.insert(r);
                             }
                         }
                     } else {
