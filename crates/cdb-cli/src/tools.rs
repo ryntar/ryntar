@@ -522,6 +522,8 @@ pub fn bench(cfg: &Config, f: &Flags) -> Result<()> {
     let t_open = Instant::now();
     let table = Table::open(eng.storage.clone(), name, eng.cache(), eng.ctx.clone())?;
     let open_ms = t_open.elapsed().as_secs_f64() * 1e3;
+    // --result-cache N: кэш результатов (по умолчанию выключен, чтобы замеры показывали сам движок)
+    table.set_result_cache(f.num("result-cache", 0)? as usize);
     let spec = spec_of(&table);
     let snap = table.snapshot();
     let rows = snap.live_rows();

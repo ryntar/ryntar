@@ -140,7 +140,11 @@ pub struct Table {
     commit_lock: Mutex<()>,
     next_seg: AtomicU64,
     retired: Mutex<Vec<(String, u64, Weak<SegmentReader>)>>,
+    /// Кэш результатов запросов: (вместимость, ключ → результат).
+    results: Mutex<ResultCache>,
 }
+
+type ResultCache = (usize, HashMap<String, Box<dyn std::any::Any + Send + Sync>>);
 
 /// Маршрутизация: номер шарда по ключу документа.
 #[inline]
@@ -301,6 +305,7 @@ impl Table {
             commit_lock: Mutex::new(()),
             next_seg: AtomicU64::new(tm.next_segment_id),
             retired: Mutex::new(Vec::new()),
+            results: Mutex::new((0, HashMap::new())),
         };
         let state = table.load_state(tm, &HashMap::new())?;
         if !read_only {
@@ -423,11 +428,60 @@ impl Table {
 
     pub fn topn(&self, q: &TopNQuery) -> Result<TopNResult> {
         let snap = self.snapshot();
-        exec_topn(&self.ctx, &self.schema, &snap.segments(None)?, q)
+        let key = self.result_key('t', snap.version(), q);
+        if let Some(hit) = key.as_ref().and_then(|k| self.result_get::<TopNResult>(k)) {
+            return Ok(hit);
+        }
+        let r = exec_topn(&self.ctx, &self.schema, &snap.segments(None)?, q)?;
+        if let Some(k) = key {
+            if r.rows.len() <= 1000 {
+                self.result_put(k, r.clone());
+            }
+        }
+        Ok(r)
     }
     pub fn agg(&self, q: &AggQuery) -> Result<AggResult> {
         let snap = self.snapshot();
-        exec_agg(&self.ctx, &self.schema, &snap.segments(None)?, q)
+        let key = self.result_key('a', snap.version(), q);
+        if let Some(hit) = key.as_ref().and_then(|k| self.result_get::<AggResult>(k)) {
+            return Ok(hit);
+        }
+        let r = exec_agg(&self.ctx, &self.schema, &snap.segments(None)?, q)?;
+        if let Some(k) = key {
+            if r.groups.len() <= 10_000 {
+                self.result_put(k, r.clone());
+            }
+        }
+        Ok(r)
+    }
+
+    /// Включить кэш результатов запросов на `entries` записей (0 — выключить; по умолчанию выключен).
+    /// Данные версии неизменяемы, поэтому повторный запрос с теми же параметрами к той же версии таблицы
+    /// может вернуть готовый ответ. Ключ — версия таблицы и полный текст запроса; при публикации новой
+    /// версии старые записи перестают находиться и вытесняются.
+    pub fn set_result_cache(&self, entries: usize) {
+        if let Ok(mut c) = self.results.lock() {
+            c.0 = entries;
+            c.1.clear();
+        }
+    }
+    fn result_key(&self, kind: char, version: u64, q: &dyn std::fmt::Debug) -> Option<String> {
+        if self.results.lock().map(|c| c.0 == 0).unwrap_or(true) {
+            return None;
+        }
+        Some(format!("{kind}{version}:{q:?}"))
+    }
+    fn result_get<T: Clone + 'static>(&self, key: &str) -> Option<T> {
+        let c = self.results.lock().ok()?;
+        c.1.get(key).and_then(|v| v.downcast_ref::<T>()).cloned()
+    }
+    fn result_put<T: Send + Sync + 'static>(&self, key: String, value: T) {
+        if let Ok(mut c) = self.results.lock() {
+            if c.1.len() >= c.0 {
+                c.1.clear(); // простое вытеснение: кэш маленький и дешёвый в наполнении
+            }
+            c.1.insert(key, Box::new(value));
+        }
     }
 
     /// Документ целиком по ключу: все колонки схемы (точечный доступ, параллельно по колонкам).

@@ -44,6 +44,8 @@ def call(c, req):
 def q(v, p):
     v = sorted(v); return v[min(int(len(v) * p), len(v) - 1)] if v else float("nan")
 only = arg("--only", None)
+if "--no-request-cache" in sys.argv:  # вычислять каждый раз, не брать готовый ответ из кэша результатов
+    SC = [(n, (lambda f: lambda i: (f(i)[0], f(i)[1] + ("?request_cache=false" if f(i)[1].endswith("_search") else ""), f(i)[2]))(f), w) for n, f, w in SC]
 for name, mk, weight in SC:
     if only and only not in name: continue
     c = conn()

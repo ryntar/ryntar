@@ -254,8 +254,15 @@ impl Storage for LocalFs {
     /// Собственный дескриптор (или отображение) для читателя сегмента: закрывается вместе с читателем,
     /// в общую карту дескрипторов не попадает.
     fn open_read(&self, path: &str) -> Result<Option<Arc<dyn ReadAt>>> {
+        // отображение файла в память дорого создавать (сотни микросекунд на большой файл) — оно общее и
+        // кэшируется; обычный дескриптор дёшев и у каждого читателя свой
+        let handle = if self.mmap {
+            self.handle(path)?
+        } else {
+            Arc::new(self.open_handle(path)?)
+        };
         Ok(Some(Arc::new(LocalFile {
-            handle: Arc::new(self.open_handle(path)?),
+            handle,
             path: path.to_string(),
         })))
     }

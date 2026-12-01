@@ -752,3 +752,39 @@ fn one_shard_and_many_shards_give_identical_results() {
         }
     }
 }
+
+/// Кэш результатов: повторный запрос отдаётся из кэша, а после публикации новой версии (загрузка, удаление,
+/// слияние) ответ всегда соответствует новым данным.
+#[test]
+fn result_cache_never_serves_stale_versions() {
+    let st: Arc<dyn Storage> = Arc::new(MemStorage::new());
+    let table = new_table(st, 2);
+    table.set_result_cache(8); // маленькая вместимость: проверяем и вытеснение
+    let mut model = Model::default();
+    for round in 0..4u64 {
+        let rows = gen_rows(600, 900 + round, &format!("rc{round}-"));
+        table.write(&batch(&rows)).unwrap();
+        model.upsert(&rows);
+        check(
+            &table,
+            &model,
+            &format!("кэш результатов, раунд {round}: первый проход"),
+        );
+        check(
+            &table,
+            &model,
+            &format!("кэш результатов, раунд {round}: второй проход (из кэша)"),
+        );
+        if round == 1 {
+            table.delete(&Pred::Eq(1, Value::str("alpha"))).unwrap();
+            model.rows.retain(|_, r| r[1] != Value::str("alpha"));
+            check(&table, &model, "кэш результатов: после удаления");
+        }
+        if round == 2 {
+            table.compact_all().unwrap();
+            check(&table, &model, "кэш результатов: после слияния");
+        }
+    }
+    table.set_result_cache(0);
+    check(&table, &model, "кэш результатов выключен");
+}
