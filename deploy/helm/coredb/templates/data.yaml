@@ -98,6 +98,7 @@ spec:
   template:
     metadata:
       labels: {app: coredb, role: coordinator, client: "true"}
+      annotations: {prometheus.io/scrape: "true", prometheus.io/port: "9200", prometheus.io/path: /_prometheus/metrics}
     spec:
       containers:
         - name: coredb
