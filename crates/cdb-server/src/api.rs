@@ -1788,3 +1788,194 @@ mod fp_tests {
         assert_eq!(filter_path(v, "nope"), json!({}));
     }
 }
+
+#[cfg(test)]
+mod server_tests {
+    use super::*;
+
+    fn server() -> (Server, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("cdbs-test-{}", util::new_id()));
+        let storage: Arc<dyn Storage> = Arc::new(cdb_format::storage::LocalFs::new(&dir).expect("fs"));
+        let budget = cdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
+        let cache = BlockCache::new(64 << 20, budget.clone());
+        let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().expect("pool"));
+        let conf = ServerConf {
+            version: "9.5.7".into(),
+            cluster_name: "t".into(),
+            node_name: "n".into(),
+        };
+        (Server::new(conf, storage, cache, pool, budget), dir)
+    }
+
+    fn call(s: &Server, method: &str, path_q: &str, body: &str) -> (u16, J) {
+        let (path, q) = path_q.split_once('?').unwrap_or((path_q, ""));
+        let query = q
+            .split('&')
+            .filter(|x| !x.is_empty())
+            .map(|kv| match kv.split_once('=') {
+                Some((k, v)) => (k.to_string(), v.to_string()),
+                None => (kv.to_string(), String::new()),
+            })
+            .collect();
+        let req = Request {
+            method: method.into(),
+            path: path.into(),
+            query,
+            headers: vec![],
+            body: body.as_bytes().to_vec(),
+        };
+        let r = s.handle(&req);
+        (r.status, serde_json::from_slice(&r.body).unwrap_or(J::Null))
+    }
+
+    fn bulk_body(index: &str, n: usize) -> String {
+        let mut b = String::new();
+        for i in 0..n {
+            b.push_str(&format!("{{\"index\":{{\"_index\":\"{index}\",\"_id\":\"d{i}\"}}}}\n"));
+            b.push_str(&format!(
+                "{{\"k\":\"g{}\",\"v\":{}.25,\"t\":\"word{} common\"}}\n",
+                i % 7,
+                i,
+                i % 3
+            ));
+        }
+        b
+    }
+
+    #[test]
+    fn refresh_controls_visibility_and_get_is_realtime() {
+        let (s, dir) = server();
+        assert_eq!(
+            call(
+                &s,
+                "PUT",
+                "/a",
+                r#"{"settings":{"number_of_shards":2,"refresh_interval":"-1"}}"#
+            )
+            .0,
+            200
+        );
+        let (st, r) = call(&s, "POST", "/_bulk", &bulk_body("a", 50));
+        assert_eq!((st, r["errors"].clone()), (200, J::Bool(false)));
+        assert_eq!(
+            call(&s, "POST", "/a/_count", "").1["count"],
+            json!(0),
+            "до refresh документы не видны поиску"
+        );
+        assert_eq!(
+            call(&s, "GET", "/a/_doc/d7", "").1["found"],
+            json!(true),
+            "GET по _id видит буфер"
+        );
+        call(&s, "POST", "/a/_refresh", "");
+        assert_eq!(call(&s, "POST", "/a/_count", "").1["count"], json!(50));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pit_is_isolated_from_later_writes() {
+        let (s, dir) = server();
+        call(&s, "POST", "/_bulk?refresh=true", &bulk_body("p", 20));
+        let pit = call(&s, "POST", "/p/_pit?keep_alive=1m", "").1["id"].clone();
+        call(&s, "DELETE", "/p/_doc/d1?refresh=true", "");
+        call(&s, "POST", "/_bulk?refresh=true", &bulk_body("p", 30));
+        let body = json!({"size": 0, "track_total_hits": true, "pit": {"id": pit}}).to_string();
+        assert_eq!(
+            call(&s, "POST", "/_search", &body).1["hits"]["total"]["value"],
+            json!(20)
+        );
+        assert_eq!(call(&s, "POST", "/p/_count", "").1["count"], json!(30));
+        assert_eq!(call(&s, "DELETE", "/_pit", &json!({"id": pit}).to_string()).0, 200);
+        assert_eq!(call(&s, "POST", "/_search", &body).0, 404);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn aliases_switch_atomically() {
+        let (s, dir) = server();
+        call(&s, "POST", "/_bulk?refresh=true", &bulk_body("v1", 5));
+        call(&s, "POST", "/_bulk?refresh=true", &bulk_body("v2", 9));
+        call(
+            &s,
+            "POST",
+            "/_aliases",
+            r#"{"actions":[{"add":{"index":"v1","alias":"cur"}}]}"#,
+        );
+        assert_eq!(call(&s, "POST", "/cur/_count", "").1["count"], json!(5));
+        let (st, _) = call(
+            &s,
+            "POST",
+            "/_aliases",
+            r#"{"actions":[{"remove":{"index":"v1","alias":"cur"}},{"add":{"index":"v2","alias":"cur"}}]}"#,
+        );
+        assert_eq!(st, 200);
+        assert_eq!(call(&s, "POST", "/cur/_count", "").1["count"], json!(9));
+        // ошибка в любом действии — ничего не меняется
+        let (st, _) = call(
+            &s,
+            "POST",
+            "/_aliases",
+            r#"{"actions":[{"add":{"index":"v1","alias":"cur"}},{"remove":{"index":"v2","alias":"nope"}}]}"#,
+        );
+        assert_eq!(st, 404);
+        assert_eq!(call(&s, "POST", "/cur/_count", "").1["count"], json!(9));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn exact_results_do_not_depend_on_shard_count() {
+        let (s, dir) = server();
+        for (name, shards) in [("s1", 1), ("s5", 5)] {
+            call(
+                &s,
+                "PUT",
+                &format!("/{name}"),
+                &format!(r#"{{"settings":{{"number_of_shards":{shards}}}}}"#),
+            );
+            call(&s, "POST", "/_bulk?refresh=true", &bulk_body(name, 200));
+        }
+        let q = r#"{"size":5,"sort":[{"v":"desc"}],"query":{"range":{"v":{"gte":10}}},
+                   "aggs":{"g":{"terms":{"field":"k.keyword","size":10,"order":{"_key":"asc"}},"aggs":{"m":{"max":{"field":"v"}}}},"c":{"value_count":{"field":"v"}}}}"#;
+        let (a, b) = (
+            call(&s, "POST", "/s1/_search", q).1,
+            call(&s, "POST", "/s5/_search", q).1,
+        );
+        let ids = |r: &J| {
+            r["hits"]["hits"]
+                .as_array()
+                .map(|h| h.iter().map(|x| x["_id"].clone()).collect::<Vec<_>>())
+        };
+        assert_eq!(ids(&a), ids(&b));
+        assert_eq!(a["aggregations"], b["aggregations"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn errors_have_es_shape() {
+        let (s, dir) = server();
+        let (st, e) = call(&s, "POST", "/missing/_search", "{}");
+        assert_eq!(
+            (st, e["error"]["type"].as_str()),
+            (404, Some("index_not_found_exception"))
+        );
+        assert_eq!(e["error"]["root_cause"][0]["type"], json!("index_not_found_exception"));
+        call(&s, "PUT", "/x", "{}");
+        assert_eq!(
+            call(&s, "PUT", "/x", "{}").1["error"]["type"],
+            json!("resource_already_exists_exception")
+        );
+        call(&s, "PUT", "/x/_doc/1", r#"{"a":1}"#);
+        assert_eq!(call(&s, "PUT", "/x/_create/1", r#"{"a":1}"#).0, 409);
+        let (st, e) = call(&s, "POST", "/x/_search", r#"{"query":{"wildcard":{"a":"b*"}}}"#);
+        assert_eq!(st, 400);
+        assert!(e["error"]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("not supported by this server"));
+        assert_eq!(
+            call(&s, "POST", "/x/_search", "{bad").1["error"]["type"],
+            json!("x_content_parse_exception")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
