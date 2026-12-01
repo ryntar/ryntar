@@ -74,6 +74,17 @@ pub(crate) fn check_result_window(targets: &[Target], req: &SearchReq, scroll: b
     enforce_result_window(if max == usize::MAX { 10_000 } else { max }, req, scroll)
 }
 
+/// Elasticsearch raises the window limits on the shards, so a client sees them as a failed query phase
+/// (`search_phase_execution_exception` with the `illegal_argument_exception` as the cause); request validation
+/// errors stay as they are.
+pub(crate) fn window_error(e: EsError, index: &str) -> EsError {
+    if e.typ == "illegal_argument_exception" {
+        EsError::shard_failure(e, index)
+    } else {
+        e
+    }
+}
+
 /// The window rule: `from + size` for a plain or `search_after` request, the batch size for a scroll
 /// (a scroll does not page with `from`).
 pub(crate) fn enforce_result_window(max: usize, req: &SearchReq, scroll: bool) -> EsResult<()> {
@@ -1544,7 +1555,8 @@ impl Server {
             None => self.targets(idx.copied().unwrap_or("_all"), req)?,
         };
         let scroll = req.param("scroll").map(parse_keep_alive).transpose()?;
-        check_result_window(&targets, &sreq, scroll.is_some())?;
+        check_result_window(&targets, &sreq, scroll.is_some())
+            .map_err(|e| window_error(e, targets.first().map_or("", |t| t.index.name.as_str())))?;
         // results cache: request_cache=true|false; by default — only size 0 (as in ES) and if enabled on the index
         let cache_on = match req.param("request_cache") {
             Some("true") => true,
@@ -2441,10 +2453,11 @@ mod server_tests {
         // a scroll batch is bounded by the same setting and does not take `from`
         let (st, v) = call(&s, "POST", "/w1/_search?scroll=1m", r#"{"size":20000}"#);
         assert_eq!(st, 400);
-        assert!(v["error"]["reason"]
-            .as_str()
-            .unwrap()
-            .starts_with("Batch size is too large"));
+        // the Elasticsearch shape: a failed query phase caused by an illegal argument
+        assert_eq!(v["error"]["type"], json!("search_phase_execution_exception"));
+        let cause = &v["error"]["root_cause"][0];
+        assert_eq!(cause["type"], json!("illegal_argument_exception"));
+        assert!(cause["reason"].as_str().unwrap().starts_with("Batch size is too large"));
         assert_eq!(
             call(&s, "POST", "/w1/_search?scroll=1m", r#"{"from":5,"size":5}"#).0,
             400

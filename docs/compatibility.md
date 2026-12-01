@@ -3,14 +3,14 @@
 The reference is Elasticsearch 9.5.7 from the bench (`docker-compose.yml` in the root of the bench repository). Goal: a Go application using the
 official `go-elasticsearch/v9` client works with `coredb-server` by changing only the address.
 
-## Check results (2026-12-01)
+## Check results (2026-12-01, re-run after the security and correctness fixes of commit 59c168d)
 
 | check | result |
 |---|---|
 | bench `make compare`, `CLIENT=raw` | **462 / 498 (92.8%)** |
 | bench `make compare`, `CLIENT=official` (go-elasticsearch v9.5.3) | **462 / 498 (92.8%)**, same queries |
 | ES against its own references (bench determinism control) | 498 / 498 |
-| `scripts/server/api_conformance.py` — 37 calls outside the bench queries (indexes, errors, bulk, aliases, `_cat`, gzip) | **37 / 37** |
+| `scripts/server/api_conformance.py` — 37 calls outside the bench queries (indexes, errors, bulk, aliases, `_cat`, gzip) | **37 / 37** (measured before 59c168d; not re-run since) |
 | `examples/go-client` — the same binary against ES and coredb-server | output is byte-for-byte identical |
 | `_count` of all 10 bench indexes after `make seed` | 10 / 10 |
 
@@ -22,14 +22,17 @@ All queries without full-text search over CJK/Thai match completely, including t
 
 | feature | status |
 |---|---|
-| HTTP/1.1, keep-alive, chunked and Content-Length | yes |
+| HTTP/1.1 and HTTP/1.0, keep-alive, chunked and Content-Length | yes; framing is strict (see [security.md](security.md)): `Transfer-Encoding` together with `Content-Length`, conflicting lengths, folded or malformed headers → 400, encodings other than `chunked` → 501 |
 | gzip of request body (`Content-Encoding: gzip`) and response (`Accept-Encoding: gzip`) | yes |
 | headers `X-elastic-product: Elasticsearch`, `content-type: application/json` | yes |
 | `Accept: application/vnd.elasticsearch+json;compatible-with=N` → same content-type in the response | yes |
 | `GET /` and `HEAD /` with version 9.5.7, `lucene_version`, `minimum_*_compatibility_version` | yes |
-| body limit (`--http-max-body`, default 100 MB) → 413 | yes |
+| body limit (`--http-max-body`, default 100 MB) → 413; request line 16 KiB → 414; headers 64 KiB → 431 | yes |
+| slow clients: headers within 30 s, body at ≥ 16 KiB/s → 408 | yes (Elasticsearch has no such limit) |
 | concurrent-request limit and queue (`--http-max-inflight`, `--http-queue`, `--http-queue-timeout-ms`) → 429 `es_rejected_execution_exception` | yes |
 | connection limit, idle timeout | yes |
+| authentication: `Authorization: Basic` / `ApiKey`, roles read / write / admin → 401 / 403 `security_exception` | optional, off by default ([security.md](security.md)) |
+| `GET /_health/live`, `GET /_health/ready` (not in ES) | probes, always open |
 | `filter_path` (includes, `-excludes`, `*`, `**`) | yes |
 | `error_trace`, `pretty`, `human` | ignored (same response, no formatting) |
 | JSON key order | as in ES (inserted in ES order), except `_source` — it is returned byte-for-byte as loaded |
@@ -46,7 +49,14 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | index already exists, invalid name | 400 `resource_already_exists_exception`, `invalid_index_name_exception` |
 | version conflict (`_create`, `op_type=create`) | 409 `version_conflict_engine_exception` |
 | invalid JSON, unknown query | 400 `x_content_parse_exception`, `parsing_exception` |
-| `from+size` window > `max_result_window` | 400 `search_phase_execution_exception` |
+| `from+size` window or scroll batch > `index.max_result_window` | 400 `search_phase_execution_exception` caused by `illegal_argument_exception` |
+| `from` in a scroll request | 400 `action_request_validation_exception` |
+| more than 65536 aggregation buckets | 400 `too_many_buckets_exception` |
+| too many clauses / terms, query nested too deep, `fuzziness` outside 0..2 | 400 `illegal_argument_exception` / `parsing_exception` with the ES texts |
+| concurrent change during `_update` (no `retry_on_conflict` left) | 409 `version_conflict_engine_exception` |
+| too many open scrolls / points in time (500 each), `keep_alive` over 24 h or unparsable | 429 `too_many_scroll_contexts_exception`, 400 `illegal_argument_exception` |
+| `DELETE` by wildcard or `_all` | 400 `illegal_argument_exception` (`action.destructive_requires_name`, default true) |
+| index creation over the shard limit (1000 per data node) | 400 `validation_exception` |
 | aggregation on a text field, script errors | 400 `search_phase_execution_exception` with the cause in `root_cause` |
 | query memory budget exceeded | 429 `circuit_breaking_exception` |
 | queue overflow | 429 `es_rejected_execution_exception` |
@@ -56,20 +66,21 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 
 | API | support |
 |---|---|
-| `PUT /{index}` (settings, mappings, aliases), `DELETE`, `HEAD`, `GET /{index}` | yes; index auto-creation on write |
+| `PUT /{index}` (settings, mappings, aliases), `DELETE`, `HEAD`, `GET /{index}` | yes; index auto-creation on write; `DELETE` needs explicit names unless `COREDB_DESTRUCTIVE_REQUIRES_NAME=false` |
 | `GET/PUT /{index}/_mapping`, `GET/PUT /{index}/_settings` | yes (`refresh_interval`, `max_result_window`, `number_of_replicas`, etc.) |
 | `_bulk` (index / create / update / delete, per-item errors, `refresh`), `/{index}/_bulk` | yes |
-| `_doc` (PUT/POST/GET/HEAD/DELETE), `_create`, `_update` (`doc`, `doc_as_upsert`, `upsert`, `detect_noop`), `_source` | yes; `script` in update — no |
+| `_doc` (PUT/POST/GET/HEAD/DELETE), `_create`, `_update` (`doc`, `doc_as_upsert`, `upsert`, `detect_noop`, `retry_on_conflict`), `_source` | yes; `script` in update — no |
 | `_refresh`, `_forcemerge?max_num_segments` | yes |
 | `_aliases` (add / remove / remove_index, atomic), `/{index}/_alias/{name}`, `GET _alias` | yes; filtered aliases and routing — no |
 | `_cat/indices`, `_cat/aliases`, `_cat/health`, `_cat/count` (`format=json`, `h=`, `v`) | yes |
-| `_cluster/health` (`wait_for_status`, per index) | yes (single node) |
+| `_cluster/health` (`wait_for_status`, per index), `_cluster/state`, `_cat/nodes`, `_cat/shards` | yes (the last three in cluster mode) |
+| snapshots: `_snapshot/{repo}` (`fs` under `path.repo`, `gcs`), create / list / delete / `_restore` | cluster mode only |
 | `_search` GET/POST, `_count`, `_msearch` | yes |
 | PIT: `POST /{index}/_pit?keep_alive`, search with `pit`, `DELETE /_pit` | yes |
-| scroll: `?scroll=`, `POST /_search/scroll`, `DELETE /_search/scroll` (including `_all`) | yes |
+| scroll: `?scroll=`, `POST /_search/scroll`, `DELETE /_search/scroll` (including `_all`) | yes; pages are continued by cursor, so a deep scroll costs the same per page as a shallow one |
 | `_analyze` (analyzer, field, tokenizer + filter) | yes |
 | `preference=_shards:N` | yes |
-| `?q=` (query string), `_reindex`, `_update_by_query`, `_delete_by_query`, index templates, ILM, snapshots, `_sql`, `_eql` | no |
+| `?q=` (query string; rejected with 400 by `_search` and `_count` alike), `_reindex`, `_update_by_query`, `_delete_by_query`, index templates, ILM, `_sql`, `_eql` | no |
 
 ## Indexes and mappings
 
@@ -93,18 +104,23 @@ A buffer larger than 48 MB is flushed into an unpublished segment (visibility do
 ## Queries
 
 `match_all`, `match_none`, `bool` (must / filter / should / must_not / `minimum_should_match`), `term`, `terms`,
-`range` (numbers, dates, `gt/gte/lt/lte`), `exists`, `ids`, `prefix`, `constant_score`, `dis_max`, `match`
-(operator, `minimum_should_match`, `fuzziness` AUTO/N, `prefix_length`, `max_expansions`, analyzer, synonyms),
+`range` (numbers, dates, `gt/gte/lt/lte`; no date math, `format` or `time_zone`), `exists`, `ids`, `prefix`,
+all of these on `_id` too (`range` on `_id` is an error, as in ES), `constant_score`, `dis_max`, `match`
+(operator, `minimum_should_match`, `fuzziness` AUTO / AUTO:l,h / 0..2, `prefix_length`, `max_expansions`, analyzer, synonyms),
 `match_phrase` (slop), `match_bool_prefix`, `multi_match` (`best_fields`, `most_fields`, `phrase`, `bool_prefix`,
 `tie_breaker`, `^boost`, field wildcards), `geo_bounding_box`, `geo_shape` (`intersects`, envelope/polygon).
 
 Search: `from`, `size`, `sort` (field asc/desc, `missing`, `_doc`, `_shard_doc`, `_score`, multiple keys),
-`_source` (true/false/includes/excludes), `track_total_hits` (bool/number), `track_scores`, `search_after`,
+`_source` (true/false/includes/excludes), `track_total_hits` (bool/number), `track_scores`, `search_after` (values of another JSON type are converted to the
+sort field's type),
 `post_filter`, `highlight` (unified: `fields`, `pre_tags`/`post_tags`, `fragment_size`, `number_of_fragments`),
 `timeout` (accepted), `terminate_after` — no.
 
 Not supported: `wildcard`, `regexp`, `fuzzy` (as a standalone query), `query_string`, `simple_query_string`, `nested`,
 `function_score`, `script_score`, `knn`, `match_phrase_prefix`, span queries — a "not supported" error.
+
+Limits (ES defaults): 4096 clauses per query (`indices.query.bool.max_clause_count`), nesting depth 30
+(`indices.query.bool.max_nested_depth`), 65536 values in `terms` (`index.max_terms_count`).
 
 ## Aggregations
 
@@ -112,7 +128,8 @@ Not supported: `wildcard`, `regexp`, `fuzzy` (as a standalone query), `query_str
 `sum`, `min`, `max`, `avg`, `value_count`, `stats`, `cardinality` (`precision_threshold`, HLL++ as in ES),
 `missing`, `histogram`, `date_histogram` (`fixed_interval`, `calendar_interval` minute…year, UTC), `range` (`keyed`),
 `filter`, `filters`, `top_hits` (`size`, `from`, `sort`, `_source`), nested aggregations, `bucket_script`,
-`bucket_sort` (`sort`, `from`, `size`, `gap_policy`).
+`bucket_sort` (`sort`, `from`, `size`, `gap_policy`). At most 65536 buckets per response (`search.max_buckets`);
+`top_hits` window up to 100 (`index.max_inner_result_window`).
 
 Not supported: `percentiles`, `extended_stats`, `composite`, `significant_terms`, `nested`, `geo_*`, `date_range`, `scripted_metric`,
 `time_zone` other than UTC.
@@ -121,7 +138,8 @@ Not supported: `percentiles`, `extended_stats`, `composite`, `significant_terms`
 
 A single expression: numbers, strings, `true/false/null`, arithmetic `+ - * / %`, comparisons, `&& || !`, ternary operator,
 `params.x` / `params['x']`, `doc['f'].value` (in aggregations), `bucket_script` path variables, `Math.abs/min/max/round/
-floor/ceil/sqrt/pow/log`. Anything else is a "not supported" error.
+floor/ceil/sqrt/pow/log`. Anything else is a "not supported" error. A script is limited to 65535 characters
+(`script.max_size_in_bytes`) and 200 levels of nesting.
 
 ## Text analysis
 
@@ -140,11 +158,17 @@ BM25 with Lucene arithmetic (float, SmallFloat norms, k1 + 1 in the weight) — 
    (Thai), and the analyzers are marked as approximate. Consequences: different `n`/`avgdl` in BM25 and a different set of matches —
    on fields with such texts and on mixed fields (`desc_mixed`: 352 of 543 documents are split differently).
    Queries on these fields work, but order and `_score` differ. How to close the ICU part is described in the report.
-2. **No storage across restarts**: the server data directory is wiped at startup, the bench reloads the data.
+2. **Explicit synonym rules** (`a, b => c`) in `synonym_graph` are rejected; comma-separated groups work.
 3. **Arrays with several values** in doc-valued fields (keyword, numbers, dates) and arrays of objects produce a
    `document_parsing_exception` / "not supported" error (the bench data has none).
 4. **`reason` texts** in errors match in meaning and type, but not always verbatim (for example, the position `[1:17]`
    in a field parse error).
-5. **Single node**: replicas are not placed (`number_of_replicas` > 0 gives `yellow`, as in single-node ES).
+5. **Cluster mode** (`--masters`) places replicas and survives the loss of a data node (ADR-0032). A single
+   node keeps `number_of_replicas` > 0 unassigned and reports `yellow`, as single-node ES does. `_reindex`-style
+   APIs, filtered aliases and cross-cluster features are absent in both modes.
 6. **Results with several segments in a shard**: the metric summation order is the same as ES's for one segment;
    after `_forcemerge?max_num_segments=1` (as in the bench) the match is exact.
+7. **Stricter than Elasticsearch by design**: HTTP framing (see the HTTP table), deadlines for slow clients, the
+   limit on open points in time, and the role required for an unclassified write endpoint (`admin`).
+8. **Durability**: data persists across restarts (catalog and shard manifests, ADR-0027); in cluster mode every
+   acknowledged bulk is journaled in the object store before the response (ADR-0032).

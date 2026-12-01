@@ -3378,7 +3378,8 @@ fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
             .filter_map(|s| cat.indices.get(&s.index))
             .filter_map(|i| i.settings.read().ok().map(|s| s.max_result_window))
             .min();
-        crate::api::enforce_result_window(window.unwrap_or(10_000), &sreq, scroll.is_some())?;
+        crate::api::enforce_result_window(window.unwrap_or(10_000), &sreq, scroll.is_some())
+            .map_err(|e| crate::api::window_error(e, shards.first().map_or("", |s| s.index.as_str())))?;
     }
     let allow_partial = req.param("allow_partial_search_results") != Some("false")
         && b.get("allow_partial_search_results") != Some(&J::Bool(false));
@@ -3711,7 +3712,8 @@ fn scroll(n: &Node, req: &Request, path_id: Option<&str>) -> EsResult<Response> 
             .filter_map(|s| cat.indices.get(&s.index))
             .filter_map(|i| i.settings.read().ok().map(|s| s.max_result_window))
             .min();
-        crate::api::enforce_result_window(window.unwrap_or(10_000), &sreq, true)?;
+        crate::api::enforce_result_window(window.unwrap_or(10_000), &sreq, true)
+            .map_err(|e| crate::api::window_error(e, shards.first().map_or("", |s| s.index.as_str())))?;
     }
     if let Some(c) = st["cursor"].as_str() {
         sreq.cursor = Some(bincode::deserialize(&unhex(c)).map_err(|_| EsError::illegal("invalid scroll id"))?);
