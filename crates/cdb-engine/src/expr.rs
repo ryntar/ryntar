@@ -153,68 +153,154 @@ impl Builder {
         i
     }
 
-    fn add(&mut self, e: &Expr, depth: usize) -> Result<u32> {
-        if depth > 10_000 {
-            return Err(Error::invalid("expression nested too deeply"));
+    /// Обход дерева в порядке «сначала аргументы» на явном стеке: глубина выражения (сумма тысяч слагаемых
+    /// цепочкой — это глубина в тысячи узлов) не расходует стек потока. Рекурсивный вариант переполнял стек
+    /// под AddressSanitizer уже на 1000 слагаемых.
+    fn add(&mut self, root: &Expr) -> Result<u32> {
+        enum Frame<'a> {
+            Enter(&'a Expr),
+            Exit(&'a Expr),
         }
-        let num = |b: &mut Builder, x: &Expr| -> Result<u32> {
-            let i = b.add(x, depth + 1)?;
-            if b.nodes[i as usize].is_bool {
-                return Err(Error::invalid("expected a numeric expression, got boolean"));
+        const MAX_NODES: usize = 4_000_000;
+        let mut stack = vec![Frame::Enter(root)];
+        let mut ids: Vec<u32> = Vec::new();
+        let mut visited = 0usize;
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Enter(e) => {
+                    visited += 1;
+                    if visited > MAX_NODES {
+                        return Err(Error::invalid("expression is too large"));
+                    }
+                    stack.push(Frame::Exit(e));
+                    match e {
+                        Expr::Col(_) | Expr::Lit(_) | Expr::Null => {}
+                        Expr::Add(a, b)
+                        | Expr::Sub(a, b)
+                        | Expr::Mul(a, b)
+                        | Expr::Div(a, b)
+                        | Expr::Coalesce(a, b)
+                        | Expr::Cmp(_, a, b)
+                        | Expr::And(a, b)
+                        | Expr::Or(a, b) => {
+                            stack.push(Frame::Enter(b));
+                            stack.push(Frame::Enter(a));
+                        }
+                        Expr::Neg(a) | Expr::Not(a) | Expr::IsNull(a) => stack.push(Frame::Enter(a)),
+                        Expr::If(c, a, b) => {
+                            stack.push(Frame::Enter(b));
+                            stack.push(Frame::Enter(a));
+                            stack.push(Frame::Enter(c));
+                        }
+                    }
+                }
+                Frame::Exit(e) => {
+                    let mut pop = |want_bool: Option<bool>, nodes: &Vec<Node>| -> Result<u32> {
+                        let i = ids.pop().ok_or_else(|| Error::invalid("malformed expression"))?;
+                        match want_bool {
+                            Some(true) if !nodes[i as usize].is_bool => {
+                                Err(Error::invalid("expected a boolean expression, got numeric"))
+                            }
+                            Some(false) if nodes[i as usize].is_bool => {
+                                Err(Error::invalid("expected a numeric expression, got boolean"))
+                            }
+                            _ => Ok(i),
+                        }
+                    };
+                    // аргументы снимаются в обратном порядке
+                    let id = match e {
+                        Expr::Col(c) => self.intern(Op::Col(*c), [NONE; 3], false),
+                        Expr::Lit(v) => self.intern(Op::Lit(v.to_bits()), [NONE; 3], false),
+                        Expr::Null => self.intern(Op::Null, [NONE; 3], false),
+                        Expr::Add(..) | Expr::Sub(..) | Expr::Mul(..) | Expr::Div(..) | Expr::Coalesce(..) => {
+                            let y = pop(Some(false), &self.nodes)?;
+                            let x = pop(Some(false), &self.nodes)?;
+                            let op = match e {
+                                Expr::Add(..) => Op::Add,
+                                Expr::Sub(..) => Op::Sub,
+                                Expr::Mul(..) => Op::Mul,
+                                Expr::Div(..) => Op::Div,
+                                _ => Op::Coalesce,
+                            };
+                            self.intern(op, [x, y, NONE], false)
+                        }
+                        Expr::Neg(_) => {
+                            let x = pop(Some(false), &self.nodes)?;
+                            self.intern(Op::Neg, [x, NONE, NONE], false)
+                        }
+                        Expr::Cmp(op, ..) => {
+                            let y = pop(Some(false), &self.nodes)?;
+                            let x = pop(Some(false), &self.nodes)?;
+                            self.intern(Op::Cmp(*op), [x, y, NONE], true)
+                        }
+                        Expr::And(..) | Expr::Or(..) => {
+                            let y = pop(Some(true), &self.nodes)?;
+                            let x = pop(Some(true), &self.nodes)?;
+                            self.intern(
+                                if matches!(e, Expr::And(..)) { Op::And } else { Op::Or },
+                                [x, y, NONE],
+                                true,
+                            )
+                        }
+                        Expr::Not(_) => {
+                            let x = pop(Some(true), &self.nodes)?;
+                            self.intern(Op::Not, [x, NONE, NONE], true)
+                        }
+                        Expr::IsNull(_) => {
+                            let x = pop(None, &self.nodes)?;
+                            self.intern(Op::IsNull, [x, NONE, NONE], true)
+                        }
+                        Expr::If(..) => {
+                            let y = pop(Some(false), &self.nodes)?;
+                            let x = pop(Some(false), &self.nodes)?;
+                            let c = pop(Some(true), &self.nodes)?;
+                            self.intern(Op::If, [c, x, y], false)
+                        }
+                    };
+                    ids.push(id);
+                }
             }
-            Ok(i)
-        };
-        let boolean = |b: &mut Builder, x: &Expr| -> Result<u32> {
-            let i = b.add(x, depth + 1)?;
-            if !b.nodes[i as usize].is_bool {
-                return Err(Error::invalid("expected a boolean expression, got numeric"));
+        }
+        ids.pop().ok_or_else(|| Error::invalid("empty expression"))
+    }
+}
+
+/// Освобождение дерева без рекурсии: штатный `Drop` для вложенных `Box` рекурсивен и на очень глубоком
+/// выражении переполнил бы стек так же, как рекурсивная компиляция.
+impl Drop for Expr {
+    fn drop(&mut self) {
+        fn take(e: &mut Expr, stack: &mut Vec<Expr>) {
+            let mut grab = |b: &mut Box<Expr>| {
+                if !matches!(**b, Expr::Col(_) | Expr::Lit(_) | Expr::Null) {
+                    stack.push(std::mem::replace(&mut **b, Expr::Null));
+                }
+            };
+            match e {
+                Expr::Col(_) | Expr::Lit(_) | Expr::Null => {}
+                Expr::Add(a, b)
+                | Expr::Sub(a, b)
+                | Expr::Mul(a, b)
+                | Expr::Div(a, b)
+                | Expr::Coalesce(a, b)
+                | Expr::Cmp(_, a, b)
+                | Expr::And(a, b)
+                | Expr::Or(a, b) => {
+                    grab(a);
+                    grab(b);
+                }
+                Expr::Neg(a) | Expr::Not(a) | Expr::IsNull(a) => grab(a),
+                Expr::If(c, a, b) => {
+                    grab(c);
+                    grab(a);
+                    grab(b);
+                }
             }
-            Ok(i)
-        };
-        Ok(match e {
-            Expr::Col(c) => self.intern(Op::Col(*c), [NONE; 3], false),
-            Expr::Lit(v) => self.intern(Op::Lit(v.to_bits()), [NONE; 3], false),
-            Expr::Null => self.intern(Op::Null, [NONE; 3], false),
-            Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(a, b) | Expr::Coalesce(a, b) => {
-                let (x, y) = (num(self, a)?, num(self, b)?);
-                let op = match e {
-                    Expr::Add(..) => Op::Add,
-                    Expr::Sub(..) => Op::Sub,
-                    Expr::Mul(..) => Op::Mul,
-                    Expr::Div(..) => Op::Div,
-                    _ => Op::Coalesce,
-                };
-                self.intern(op, [x, y, NONE], false)
-            }
-            Expr::Neg(a) => {
-                let x = num(self, a)?;
-                self.intern(Op::Neg, [x, NONE, NONE], false)
-            }
-            Expr::Cmp(op, a, b) => {
-                let (x, y) = (num(self, a)?, num(self, b)?);
-                self.intern(Op::Cmp(*op), [x, y, NONE], true)
-            }
-            Expr::And(a, b) | Expr::Or(a, b) => {
-                let (x, y) = (boolean(self, a)?, boolean(self, b)?);
-                self.intern(
-                    if matches!(e, Expr::And(..)) { Op::And } else { Op::Or },
-                    [x, y, NONE],
-                    true,
-                )
-            }
-            Expr::Not(a) => {
-                let x = boolean(self, a)?;
-                self.intern(Op::Not, [x, NONE, NONE], true)
-            }
-            Expr::IsNull(a) => {
-                let x = self.add(a, depth + 1)?;
-                self.intern(Op::IsNull, [x, NONE, NONE], true)
-            }
-            Expr::If(c, a, b) => {
-                let (c, x, y) = (boolean(self, c)?, num(self, a)?, num(self, b)?);
-                self.intern(Op::If, [c, x, y], false)
-            }
-        })
+        }
+        let mut stack = Vec::new();
+        take(self, &mut stack);
+        while let Some(mut e) = stack.pop() {
+            take(&mut e, &mut stack);
+        }
     }
 }
 
@@ -224,7 +310,7 @@ impl CompiledExpr {
             nodes: Vec::new(),
             seen: HashMap::new(),
         };
-        let root = b.add(e, 0)? as usize;
+        let root = b.add(e)? as usize;
         let mut nodes = b.nodes;
         // узлы созданы в порядке обхода «сначала аргументы» → корень последний из достижимых
         nodes.truncate(root + 1);

@@ -29,13 +29,24 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
         with:
-          components: miri
-      # unsafe-код: SIMD-диспетчеризация и кодеки (cdb-codec), учёт памяти и логгер (cdb-common).
-      # mmap и sysctl — FFI, которые miri не исполняет; они покрыты обычными тестами.
-      - run: cargo miri test -p cdb-codec -p cdb-common --lib
-        env:
-          MIRIFLAGS: -Zmiri-disable-isolation
-          PROPTEST_CASES: 8
+          components: miri, rust-src
+      # весь unsafe, доступный интерпретатору; тесты с внешними функциями (zstd, sysctl, mmap) miri не исполняет
+      - run: scripts/sanitizers.sh miri
+      - run: "! grep -l 'Undefined Behavior' target/san-logs/*.log"
+
+  sanitizers:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        san: [asan, tsan]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      # AddressSanitizer (+LeakSanitizer на Linux) и ThreadSanitizer на всех тестах, включая soak и стресс
+      - run: scripts/sanitizers.sh ${{ matrix.san }} | tee san.txt
+      - run: "! grep -q FAILED san.txt"
 
   fuzz-smoke:
     runs-on: ubuntu-latest
@@ -43,5 +54,43 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
       - run: cargo install cargo-fuzz --locked
-      - run: cd fuzz && cargo fuzz run segment_read -- -max_total_time=120
-      - run: cd fuzz && cargo fuzz run block_decode -- -max_total_time=120
+      - run: |
+          cd fuzz
+          for t in segment_read block_decode codec_decode expr_eval; do
+            cargo fuzz run $t -- -max_total_time=90
+          done
+
+  soak:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # длинный цикл загрузка → запросы → удаления → слияния: память, файлы и дескрипторы выходят на плато
+      - run: cargo test --release -p cdb-engine --test stability
+        env:
+          CDB_SOAK_CYCLES: 3000
+          CDB_STRESS_ROUNDS: 200
+
+  bench-regression:
+    # Сравнение с базовой веткой на том же раннере: абсолютные числа на общих машинах шумные,
+    # поэтому сравниваются два прогона подряд и допускается ухудшение до 1,5 раза.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: base
+        run: |
+          git checkout ${{ github.event.pull_request.base.sha }}
+          cargo build --release -p cdb-cli
+          target/release/coredb gen --data-dir /tmp/base --table t --rows 2000000 --doubles 30 --log-level warn
+          target/release/coredb bench --data-dir /tmp/base --table t --iters 600 --cold-iters 20 --json base.json --log-level warn
+      - name: head
+        run: |
+          git checkout ${{ github.sha }}
+          cargo build --release -p cdb-cli
+          target/release/coredb gen --data-dir /tmp/head --table t --rows 2000000 --doubles 30 --log-level warn
+          target/release/coredb bench --data-dir /tmp/head --table t --iters 600 --cold-iters 20 --json head.json --log-level warn
+      - run: python3 scripts/bench_compare.py base.json head.json --max-ratio 1.5 --metrics warm_p50,qps_n

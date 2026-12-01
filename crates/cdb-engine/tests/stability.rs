@@ -394,6 +394,8 @@ fn soak_resources_reach_plateau() {
     let (topn, aggs) = sample_queries();
     let mut samples: Vec<(usize, usize, usize, u64)> = Vec::new(); // (файлы, дескрипторы, учтённая память, строки)
     let mut held = Vec::new();
+    // не меньше 8 точек измерения при любом числе циклов (под санитайзерами циклов меньше)
+    let sample_every = (cycles / 12).max(1);
     for c in 0..cycles {
         // данные «скользящим окном»: новые ключи приходят, старые удаляются — объём таблицы стабилен
         let rows = gen_rows(200, 1000 + c as u64, &format!("w{:05}-", c));
@@ -416,7 +418,7 @@ fn soak_resources_reach_plateau() {
         t.agg(&aggs[c % aggs.len()]).unwrap();
         t.maybe_compact().unwrap();
         t.gc();
-        if c % 25 == 24 {
+        if c % sample_every == sample_every - 1 {
             check(&t, &model, &format!("цикл {c}"));
             samples.push((
                 fs.list("t").unwrap().len(),

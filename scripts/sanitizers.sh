@@ -18,9 +18,10 @@ run() { # имя, команда...
   grep -E "^test result" "$LOG/$name.log" | awk '{p+=$4; f+=$6} END {print "   passed:", p+0, "failed:", f+0}'
 }
 if [ "$WHAT" = miri ] || [ "$WHAT" = all ]; then
+  # Внешние функции (zstd, sysctl, mmap, flock) miri не исполняет — такие тесты пропускаются.
   # miri: весь unsafe, доступный интерпретатору (кодеки, битовые карты, учёт памяти, логгер, кэш, выражения)
-  MIRIFLAGS="-Zmiri-disable-isolation" PROPTEST_CASES=2 run miri-codec cargo +nightly miri test -p cdb-codec --lib -- --skip presence_modes_and_sizes --skip alp_is_compact --skip accuracy
-  MIRIFLAGS="-Zmiri-disable-isolation" run miri-common cargo +nightly miri test -p cdb-common --lib -- --skip concurrent_never_exceeds --skip precedence
+  MIRIFLAGS="-Zmiri-disable-isolation" PROPTEST_CASES=2 run miri-codec cargo +nightly miri test -p cdb-codec --lib -- --skip presence_modes_and_sizes --skip alp_is_compact --skip accuracy --skip compress::tests
+  MIRIFLAGS="-Zmiri-disable-isolation" run miri-common cargo +nightly miri test -p cdb-common --lib -- --skip concurrent_never_exceeds --skip config:: --skip sysinfo::
   MIRIFLAGS="-Zmiri-disable-isolation" PROPTEST_CASES=2 run miri-format cargo +nightly miri test -p cdb-format --lib -- --skip all_backends --skip concurrent
 fi
 if [ "$WHAT" = asan ] || [ "$WHAT" = all ]; then
