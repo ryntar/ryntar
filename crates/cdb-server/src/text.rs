@@ -21,6 +21,7 @@ impl TextVals {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Postings {
     pub docs: Vec<u32>,
     pub freqs: Vec<u32>,
@@ -138,6 +139,23 @@ impl TextField {
         let p: usize = self.postings.iter().map(|p| (p.docs.len() + p.freqs.len() + p.pos_start.len() + p.positions.len()) * 4 + 96).sum();
         let t: usize = self.terms.iter().map(|s| s.len() * 2 + 64).sum();
         p + t + self.norms.len() + self.present.serialized_size()
+    }
+
+    /// Сохранение на диск (bincode): термы, постинги, нормы, статистика, `present`; словарь поиска строится при чтении.
+    pub fn to_bytes(&self) -> EsResult<Vec<u8>> {
+        let mut present = Vec::new();
+        self.present.serialize_into(&mut present).map_err(|e| crate::error::EsError::new(500, "exception", e.to_string()))?;
+        bincode::serialize(&(&self.terms, &self.postings, &self.norms, self.doc_count, self.sum_ttf, self.approximate, present))
+            .map_err(|e| crate::error::EsError::new(500, "exception", e.to_string()))
+    }
+
+    pub fn from_bytes(b: &[u8]) -> EsResult<TextField> {
+        type Wire = (Vec<String>, Vec<Postings>, Vec<u8>, u64, u64, bool, Vec<u8>);
+        let (terms, postings, norms, doc_count, sum_ttf, approximate, present): Wire =
+            bincode::deserialize(b).map_err(|e| crate::error::EsError::new(500, "corrupt_index_exception", e.to_string()))?;
+        let lookup = terms.iter().enumerate().map(|(i, s)| (s.clone(), i as u32)).collect();
+        let present = roaring::RoaringBitmap::deserialize_from(&present[..]).map_err(|e| crate::error::EsError::new(500, "corrupt_index_exception", e.to_string()))?;
+        Ok(TextField { terms, postings, lookup, norms, doc_count, sum_ttf, approximate, present })
     }
 
     pub fn term(&self, t: &str) -> Option<&Postings> {

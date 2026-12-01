@@ -170,6 +170,14 @@ pub struct Seg {
 
 impl Drop for Seg {
     fn drop(&mut self) {
+        if let Some((dir, name)) = self.base.rsplit_once('/') {
+            if let Ok(list) = self.storage.list(dir) {
+                for f in list.iter().filter(|x| x.starts_with(&format!("{name}.tx")) || x.contains(&format!("{name}.tx"))) {
+                    let p = if f.contains('/') { f.clone() } else { format!("{dir}/{f}") };
+                    let _ = self.storage.delete(&p);
+                }
+            }
+        }
         let _ = self.storage.delete(&format!("{}.meta", self.base));
         let _ = self.storage.delete(&self.src_path);
         let _ = self.storage.delete(self.reader.path());
@@ -327,17 +335,63 @@ impl Seg {
     /// Текстовый индекс поля (строится при первом обращении).
     pub fn text_field(&self, f: &FieldDef, reg: &Registry) -> EsResult<Arc<TextField>> {
         STRUCTS.get_or_build((self.reader.file_id(), 11, f.col), || {
-            // значения берутся из _source на диске: в памяти держится только построенный индекс
-            let mut rows = Vec::with_capacity(self.rows as usize);
-            for r in 0..self.rows {
-                rows.push(self.text_values(&f.source_path, r)?);
-            }
-            let vals = TextVals::from_rows(rows);
-            let t = TextField::build(f, reg, Some(&vals), self.rows)?;
+            let t = match self.load_text(f.col)? {
+                Some(t) => t,
+                None => {
+                    let t = self.build_text(f, reg)?;
+                    self.save_text(f.col, &t)?;
+                    t
+                }
+            };
             let w = t.bytes();
             Ok((t, w))
         })
     }
+
+    fn text_path(&self, col: u32) -> String {
+        format!("{}.tx{col}", self.base)
+    }
+
+    /// Текстовый индекс с диска (построенный при слиянии или при первом запросе).
+    fn load_text(&self, col: u32) -> EsResult<Option<TextField>> {
+        let p = self.text_path(col);
+        let Ok(size) = self.storage.size(&p) else { return Ok(None) };
+        let raw = self.storage.read_at(&p, 0, size as usize)?;
+        Ok(Some(TextField::from_bytes(&raw)?))
+    }
+
+    fn save_text(&self, col: u32, t: &TextField) -> EsResult<()> {
+        let p = self.text_path(col);
+        let tmp = format!("{p}.tmp");
+        let b = t.to_bytes()?;
+        let mut w = self.storage.create(&tmp)?;
+        w.write_all(&b)?;
+        w.finish()?;
+        self.storage.rename(&tmp, &p)?;
+        Ok(())
+    }
+
+    /// Построить текстовый индекс из `_source` (значения читаются с диска, в памяти — только индекс).
+    fn build_text(&self, f: &FieldDef, reg: &Registry) -> EsResult<TextField> {
+        let mut rows = Vec::with_capacity(self.rows as usize);
+        for r in 0..self.rows {
+            rows.push(self.text_values(&f.source_path, r)?);
+        }
+        let vals = TextVals::from_rows(rows);
+        TextField::build(f, reg, Some(&vals), self.rows)
+    }
+
+    /// Заранее построить и сохранить текстовые индексы полей (без помещения в кэш).
+    pub fn prebuild_text(&self, fields: &[FieldDef], reg: &Registry) -> EsResult<()> {
+        for f in fields {
+            if self.storage.size(&self.text_path(f.col)).is_err() {
+                let t = self.build_text(f, reg)?;
+                self.save_text(f.col, &t)?;
+            }
+        }
+        Ok(())
+    }
+
 
 
 }
@@ -1504,6 +1558,17 @@ impl Index {
             // потоковое слияние по колонкам: память — одна колонка, а не весь шард (ADR-0029)
             let seg_id = self.next_seg.fetch_add(1, Ordering::SeqCst);
             let merged = self.merge_streaming(shard.id, seg_id, &cur.segs)?;
+            // текстовые индексы слитого сегмента строятся сразу (ADR-0031): первый запрос не платит за сборку
+            if let Some(seg) = merged.as_ref() {
+                let fields: Vec<FieldDef> = self.mapping().fields.values().filter(|f| f.ty.is_text()).cloned().collect();
+                let res: Vec<EsResult<()>> = {
+                    use rayon::prelude::*;
+                    fields.par_iter().map(|f| seg.prebuild_text(std::slice::from_ref(f), &self.analyzers)).collect()
+                };
+                for r in res {
+                    r?;
+                }
+            }
             let segs = match merged {
                 None => vec![],
                 Some(seg) => {
