@@ -127,7 +127,14 @@ pub enum AggOut {
     Distinct(f64),
 }
 
-/// Hash of a numeric value for HLL: −0 and +0 are treated as one value.
+/// Hash of an integer column value for HLL: the exact 64-bit value, no float conversion
+/// (i64 values above 2^53 that differ only in the low bits stay distinct).
+#[inline]
+pub fn int_hash(v: i64) -> u64 {
+    hash_u64(v as u64)
+}
+
+/// Hash of a floating-point value for HLL: −0 and +0 are treated as one value.
 #[inline]
 pub fn num_hash(v: f64) -> u64 {
     hash_u64(if v == 0.0 {
@@ -492,13 +499,22 @@ pub fn segment_agg(
                                 continue;
                             }
                             let valid = blk.validity();
-                            if is_int && !distinct {
+                            if is_int {
                                 stage::timed(Stage::Decode, || blk.decode_i64(&mut iv))?;
-                                for_rows!(|i| {
-                                    if valid.as_ref().is_none_or(|v| v.get(i)) {
-                                        state!(i).add_i64(iv[i]);
-                                    }
-                                });
+                                if distinct {
+                                    // exact i64 identity: an f64 round-trip would merge distinct values above 2^53
+                                    for_rows!(|i| {
+                                        if valid.as_ref().is_none_or(|v| v.get(i)) {
+                                            state!(i).add_hash(int_hash(iv[i]));
+                                        }
+                                    });
+                                } else {
+                                    for_rows!(|i| {
+                                        if valid.as_ref().is_none_or(|v| v.get(i)) {
+                                            state!(i).add_i64(iv[i]);
+                                        }
+                                    });
+                                }
                             } else {
                                 stage::timed(Stage::Decode, || blk.decode_f64(&mut fv))?;
                                 if distinct {

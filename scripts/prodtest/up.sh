@@ -13,6 +13,7 @@ docker buildx build --platform linux/$(uname -m | sed 's/x86_64/amd64/;s/aarch64
 kind load docker-image coredb-server:$TAG --name coredb
 helm upgrade --install coredb $R/deploy/helm/coredb -n coredb --create-namespace \
   --set image.tag=$TAG --set coordinator.replicas=1 \
+  --set service.type=NodePort --set networkPolicy.enabled=false --set destructiveRequiresName=false \
   --set data.resources.limits.memory=2Gi --set master.resources.limits.memory=512Mi --set master.resources.requests.memory=256Mi
 kubectl -n coredb rollout status statefulset/coredb-master --timeout=600s
 kubectl -n coredb rollout status statefulset/coredb-data --timeout=900s

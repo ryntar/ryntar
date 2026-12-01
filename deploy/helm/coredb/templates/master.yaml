@@ -21,6 +21,7 @@ spec:
       annotations: {prometheus.io/scrape: "true", prometheus.io/port: "9200", prometheus.io/path: /_prometheus/metrics}
     spec:
       terminationGracePeriodSeconds: 30
+      securityContext: {{ toYaml .Values.podSecurityContext | nindent 8 }}
       affinity:
         podAntiAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
@@ -36,14 +37,19 @@ spec:
 {{ include "coredb.env" . | indent 12 }}
           ports: [{name: http, containerPort: 9200}]
           startupProbe:
-            httpGet: {path: /_internal/ping, port: http}
+            httpGet: {path: /_health/live, port: http}
             periodSeconds: 2
             failureThreshold: 60
           livenessProbe:
-            httpGet: {path: /_internal/ping, port: http}
+            httpGet: {path: /_health/live, port: http}
             periodSeconds: 10
           resources: {{ toYaml .Values.master.resources | nindent 12 }}
-          volumeMounts: [{name: data, mountPath: /data}]
+          securityContext: {{ toYaml .Values.securityContext | nindent 12 }}
+          volumeMounts:
+            - {name: data, mountPath: /data}
+{{ include "coredb.authVolumeMount" . | indent 12 }}
+      volumes:
+{{ include "coredb.authVolume" . | indent 8 }}
   volumeClaimTemplates:
     - metadata: {name: data}
       spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: {{ .Values.master.persistence.size }}}}}

@@ -229,6 +229,9 @@ fn apply_cmd(s: &mut CState, c: &J) -> J {
                 json!({"error": "exists", "uuid": s.indices[&name].uuid})
             } else {
                 match serde_json::from_value::<IndexMeta>(c["meta"].clone()) {
+                    Ok(m) if shard_limit_exceeded(s, &m).is_some() => {
+                        json!({"error": "shard_limit", "reason": shard_limit_exceeded(s, &m)})
+                    }
                     Ok(mut m) => {
                         m.routing = vec![Routing::default(); m.shards as usize];
                         if let Some(a) = m.body.get("aliases").and_then(|x| x.as_object()) {
@@ -662,7 +665,9 @@ pub struct Node {
     uploaded: Mutex<HashMap<String, Vec<(String, u64, u32)>>>,
     shard_locks: Mutex<HashMap<(String, u32), Arc<Mutex<()>>>>,
     /// pinned shard snapshots: PIT/scroll and the fetch phase
-    ctxs: Mutex<HashMap<String, (Arc<Index>, u32, Arc<crate::index::ShardSnapshot>, Instant)>>,
+    ctxs: Mutex<CtxTable>,
+    /// results of recent shard bulks by request id (idempotent retries)
+    bulk_dedupe: Mutex<BulkDedupe>,
     pub stop: Arc<AtomicBool>,
     pub draining: AtomicBool,
     applied: AtomicU64,
@@ -779,7 +784,8 @@ impl Node {
             uploaded: Mutex::new(HashMap::new()),
             shard_locks: Mutex::new(HashMap::new()),
             gc_at: Mutex::new(HashMap::new()),
-            ctxs: Mutex::new(HashMap::new()),
+            ctxs: Mutex::new(CtxTable::new()),
+            bulk_dedupe: Mutex::new(BulkDedupe::default()),
             stop,
             draining: AtomicBool::new(false),
             applied: AtomicU64::new(0),
@@ -801,12 +807,20 @@ impl Node {
         Ok(node)
     }
 
+    /// Internal GET to another node, authenticated with the cluster secret.
+    fn internal_get(&self, url: &str) -> ureq::Request {
+        crate::auth::sign(self.agent.get(url))
+    }
+
+    /// What `/_health/ready` reports: shard copies are started and the node is not being drained.
+    pub fn probe_ready(&self) -> bool {
+        self.ready() && !self.draining.load(Ordering::Relaxed)
+    }
+
     /// Internal request; continues the trace of the current request (W3C traceparent).
     fn req(&self, addr: &str, path: &str) -> ureq::Request {
-        let r = self
-            .agent
-            .post(&format!("http://{addr}{path}"))
-            .set("content-type", "application/json");
+        let r =
+            crate::auth::sign(self.agent.post(&format!("http://{addr}{path}"))).set("content-type", "application/json");
         match crate::obs::current() {
             Some(t) => r.set("traceparent", &t.traceparent()),
             None => r,
@@ -922,8 +936,7 @@ impl Node {
         for addr in nodes {
             while Instant::now() < end {
                 let v = self
-                    .agent
-                    .get(&format!("http://{addr}/_internal/state/applied"))
+                    .internal_get(&format!("http://{addr}/_internal/state/applied"))
                     .timeout(Duration::from_secs(1))
                     .call()
                     .ok()
@@ -943,8 +956,7 @@ impl Node {
         let mut best = self.sm.version();
         for (_, addr) in &self.conf.masters {
             if let Ok(v) = self
-                .agent
-                .get(&format!("http://{addr}/_internal/state/version"))
+                .internal_get(&format!("http://{addr}/_internal/state/version"))
                 .timeout(Duration::from_secs(2))
                 .call()
             {
@@ -990,7 +1002,7 @@ impl Node {
                 // non-master: state from any master (long poll)
                 for (_, addr) in &self.conf.masters {
                     let url = format!("http://{addr}/_internal/state?since={}", self.sm.version());
-                    if let Ok(r) = self.agent.get(&url).timeout(Duration::from_secs(5)).call() {
+                    if let Ok(r) = self.internal_get(&url).timeout(Duration::from_secs(5)).call() {
                         if let Ok(s) = serde_json::from_str::<CState>(&r.into_string().unwrap_or_default()) {
                             if s.version > self.sm.version() {
                                 self.sm.set(s);
@@ -1030,8 +1042,7 @@ impl Node {
             for (id, n) in &s.nodes {
                 let ok = id == &self.conf.id
                     || self
-                        .agent
-                        .get(&format!("http://{}/_internal/ping", n.addr))
+                        .internal_get(&format!("http://{}/_internal/ping", n.addr))
                         .timeout(Duration::from_millis(800))
                         .call()
                         .is_ok();
@@ -1065,6 +1076,10 @@ impl Node {
         let mut last: HashMap<String, Instant> = HashMap::new();
         while !self.stop.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(200));
+            // expired search contexts release their pinned segments even when no search touches the table
+            if let Ok(mut c) = self.ctxs.lock() {
+                c.sweep(Instant::now(), false);
+            }
             let list: Vec<Arc<Index>> = self.server.cat().indices.values().cloned().collect();
             for i in list {
                 let iv = i
@@ -1370,6 +1385,13 @@ impl Node {
     /// Download missing files (with a crc32 check), open segments and swap in the shard snapshot.
     fn install_manifest(&self, index: &Index, shard: u32, m: &J) -> EsResult<()> {
         let segs: Vec<SegFile> = serde_json::from_value(m["segs"].clone()).map_err(err500)?;
+        // segment names become object-store and local file paths: a manifest (from a peer or read back from
+        // the store) is validated before the first byte is fetched
+        for f in &segs {
+            for (ext, ..) in &f.files {
+                crate::snapshot::validate_seg_file(&f.base, ext)?;
+            }
+        }
         let upto = m["seq"].as_u64().unwrap_or(0);
         let st = index.storage().clone();
         let current: HashMap<u64, Arc<crate::index::Seg>> = index
@@ -1829,7 +1851,12 @@ impl ShardExec for Remote<'_> {
             format!("[{}][{}] no started copies", rs.index, rs.shard),
         );
         for n in self.order(i) {
-            let body = json!({"uuid": rs.uuid, "shard": rs.shard, "idx": i, "body": self.body, "params": self.params, "k": k, "ctx": rs.ctx.as_ref().map(|c| c.1.clone())});
+            let cursor = req
+                .cursor
+                .as_ref()
+                .and_then(|c| bincode::serialize(c).ok())
+                .map(|b| hex(&b));
+            let body = json!({"uuid": rs.uuid, "shard": rs.shard, "idx": i, "body": self.body, "params": self.params, "k": k, "ctx": rs.ctx.as_ref().map(|c| c.1.clone()), "cursor": cursor});
             let res = if n == self.node.conf.id {
                 self.node.shard_query(&body)
             } else {
@@ -1896,6 +1923,203 @@ impl ShardExec for Remote<'_> {
     }
 }
 
+/// A shard snapshot pinned for a coordinator: the fetch phase of one search, or a scroll / point in time.
+struct ShardCtx {
+    index: Arc<Index>,
+    shard: u32,
+    snap: Arc<crate::index::ShardSnapshot>,
+    expires: Instant,
+    /// Every use extends the context by this much, so a scroll or PIT in active use does not expire mid-way.
+    keep_alive: Duration,
+}
+
+/// Pinned shard snapshots of this data node. Bounded in number ([`util::MAX_SHARD_CONTEXTS`]) and in lifetime
+/// ([`util::MAX_KEEP_ALIVE`]): a pinned snapshot keeps its segments from being deleted after merges.
+struct CtxTable {
+    map: HashMap<String, ShardCtx>,
+    swept: Instant,
+}
+
+impl CtxTable {
+    fn new() -> Self {
+        CtxTable {
+            map: HashMap::new(),
+            swept: Instant::now(),
+        }
+    }
+
+    /// Drops expired contexts. Cheap to call on every request: the full scan runs at most once a second.
+    fn sweep(&mut self, now: Instant, force: bool) {
+        if force || now.duration_since(self.swept) >= Duration::from_secs(1) {
+            self.map.retain(|_, c| c.expires > now);
+            self.swept = now;
+        }
+    }
+
+    fn insert(
+        &mut self,
+        id: String,
+        index: Arc<Index>,
+        shard: u32,
+        snap: Arc<crate::index::ShardSnapshot>,
+        keep_alive: Duration,
+    ) -> EsResult<()> {
+        let now = Instant::now();
+        self.sweep(now, self.map.len() >= util::MAX_SHARD_CONTEXTS);
+        if self.map.len() >= util::MAX_SHARD_CONTEXTS {
+            return Err(util::too_many_contexts("search", util::MAX_SHARD_CONTEXTS));
+        }
+        let keep_alive = keep_alive.min(util::MAX_KEEP_ALIVE);
+        self.map.insert(
+            id,
+            ShardCtx {
+                index,
+                shard,
+                snap,
+                expires: now + keep_alive,
+                keep_alive,
+            },
+        );
+        Ok(())
+    }
+
+    /// The live context `id`, with its expiry pushed out by its keep-alive.
+    fn touch(&mut self, id: &str) -> Option<&ShardCtx> {
+        let now = Instant::now();
+        if self.map.get(id).is_some_and(|c| c.expires <= now) {
+            self.map.remove(id);
+        }
+        let c = self.map.get_mut(id)?;
+        c.expires = c.expires.max(now + c.keep_alive);
+        Some(c)
+    }
+}
+
+/// How long the result of an applied shard bulk is remembered for retries of the same request.
+const BULK_DEDUPE_TTL: Duration = Duration::from_secs(120);
+/// Total bulk items whose results are remembered (an item result is a couple of hundred bytes).
+const BULK_DEDUPE_ITEMS: usize = 200_000;
+
+/// One shard bulk request seen by this primary: in flight (`None`) or finished.
+struct BulkSlot {
+    /// `Some(Ok)` — applied, the response to repeat; `Some(Err)` — failed, the caller should send it again.
+    done: Mutex<Option<Result<J, ()>>>,
+    cv: std::sync::Condvar,
+}
+
+/// Makes shard bulks idempotent against coordinator retries. A coordinator retries a shard bulk when the
+/// response is lost or late (timeout, connection reset) although the primary applied it — replaying would run
+/// the operations twice (a `create` would turn into a conflict, an update would bump the version again).
+/// Every shard bulk carries a request id; the primary answers a repeated id with the stored response and makes
+/// a concurrent duplicate wait for the first execution instead of racing it.
+#[derive(Default)]
+struct BulkDedupe {
+    slots: HashMap<String, Arc<BulkSlot>>,
+    /// finished requests, oldest first: (id, when, items)
+    finished: std::collections::VecDeque<(String, Instant, usize)>,
+    items: usize,
+}
+
+impl BulkDedupe {
+    fn evict(&mut self, now: Instant) {
+        while let Some((_, at, n)) = self.finished.front() {
+            if self.items <= BULK_DEDUPE_ITEMS && now.duration_since(*at) < BULK_DEDUPE_TTL {
+                break;
+            }
+            self.items -= *n;
+            if let Some((id, ..)) = self.finished.pop_front() {
+                self.slots.remove(&id);
+            }
+        }
+    }
+}
+
+/// Finishes a slot on every exit path, including a panic in the bulk: waiters are never left hanging.
+struct BulkSlotGuard<'a> {
+    table: &'a Mutex<BulkDedupe>,
+    id: &'a str,
+    slot: Arc<BulkSlot>,
+    result: Option<(J, usize)>,
+}
+
+impl Drop for BulkSlotGuard<'_> {
+    fn drop(&mut self) {
+        let outcome = self.result.take();
+        if let Ok(mut t) = self.table.lock() {
+            match &outcome {
+                Some((_, items)) => {
+                    t.finished.push_back((self.id.to_string(), Instant::now(), *items));
+                    t.items += *items;
+                    t.evict(Instant::now());
+                }
+                None => {
+                    t.slots.remove(self.id);
+                }
+            }
+        }
+        if let Ok(mut d) = self.slot.done.lock() {
+            *d = Some(outcome.map(|(v, _)| v).ok_or(()));
+        }
+        self.slot.cv.notify_all();
+    }
+}
+
+/// [`shard_bulk`] executed at most once per request id (see [`BulkDedupe`]).
+fn shard_bulk_once(n: &Node, b: &J) -> EsResult<J> {
+    let Some(id) = b["req"].as_str() else {
+        return shard_bulk(n, b);
+    };
+    let retry_later = || {
+        EsError::new(
+            503,
+            "shard_not_in_primary_mode_exception",
+            "the first attempt of this bulk did not complete, retry",
+        )
+    };
+    let (slot, owner) = {
+        let mut t = n.bulk_dedupe.lock().map_err(err500)?;
+        t.evict(Instant::now());
+        match t.slots.get(id) {
+            Some(s) => (s.clone(), false),
+            None => {
+                let s = Arc::new(BulkSlot {
+                    done: Mutex::new(None),
+                    cv: std::sync::Condvar::new(),
+                });
+                t.slots.insert(id.to_string(), s.clone());
+                (s, true)
+            }
+        }
+    };
+    if !owner {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut d = slot.done.lock().map_err(err500)?;
+        loop {
+            match &*d {
+                Some(Ok(v)) => return Ok(v.clone()),
+                Some(Err(())) => return Err(retry_later()),
+                None => {}
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(retry_later());
+            }
+            d = slot.cv.wait_timeout(d, left).map_err(err500)?.0;
+        }
+    }
+    let mut guard = BulkSlotGuard {
+        table: &n.bulk_dedupe,
+        id,
+        slot,
+        result: None,
+    };
+    let r = shard_bulk(n, b);
+    if let Ok(v) = &r {
+        guard.result = Some((v.clone(), v["items"].as_array().map_or(1, |a| a.len().max(1))));
+    }
+    r
+}
+
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -1910,15 +2134,15 @@ impl Node {
     pub fn shard_query(&self, b: &J) -> EsResult<(ShardResult, String)> {
         let (index, shard, snap) = match b["ctx"].as_str() {
             Some(c) => {
-                let m = self.ctxs.lock().map_err(err500)?;
-                let (i, s, sn, _) = m.get(c).ok_or_else(|| {
+                let mut m = self.ctxs.lock().map_err(err500)?;
+                let x = m.touch(c).ok_or_else(|| {
                     EsError::new(
                         404,
                         "search_context_missing_exception",
                         format!("No search context found for id [{c}]"),
                     )
                 })?;
-                (i.clone(), *s, sn.clone())
+                (x.index.clone(), x.shard, x.snap.clone())
             }
             None => {
                 let i = self.index_by_uuid(b["uuid"].as_str().unwrap_or(""))?;
@@ -1940,7 +2164,10 @@ impl Node {
             }
         };
         let params: Vec<(String, String)> = serde_json::from_value(b["params"].clone()).unwrap_or_default();
-        let req = SearchReq::parse(&b["body"], &params)?;
+        let mut req = SearchReq::parse(&b["body"], &params)?;
+        if let Some(c) = b["cursor"].as_str() {
+            req.cursor = Some(bincode::deserialize(&unhex(c)).map_err(|_| EsError::illegal("invalid scroll cursor"))?);
+        }
         let specs = search::effective_specs(&req);
         let after = req
             .search_after
@@ -1961,21 +2188,22 @@ impl Node {
             after.as_ref(),
         )?;
         let tok = util::new_id();
-        let mut m = self.ctxs.lock().map_err(err500)?;
-        let now = Instant::now();
-        m.retain(|_, v| v.3 > now);
-        m.insert(tok.clone(), (index, shard, snap, now + Duration::from_secs(60)));
+        // the fetch phase follows within the same request: a short-lived pin of the snapshot that was searched
+        self.ctxs
+            .lock()
+            .map_err(err500)?
+            .insert(tok.clone(), index, shard, snap, Duration::from_secs(60))?;
         Ok((r, tok))
     }
 
     pub fn shard_fetch(&self, b: &J) -> EsResult<Vec<J>> {
         let tok = b["token"].as_str().unwrap_or("");
         let (index, shard, snap) = {
-            let m = self.ctxs.lock().map_err(err500)?;
-            let (i, s, sn, _) = m
-                .get(tok)
+            let mut m = self.ctxs.lock().map_err(err500)?;
+            let x = m
+                .touch(tok)
                 .ok_or_else(|| EsError::new(404, "search_context_missing_exception", "fetch context expired"))?;
-            (i.clone(), *s, sn.clone())
+            (x.index.clone(), x.shard, x.snap.clone())
         };
         let params: Vec<(String, String)> = serde_json::from_value(b["params"].clone()).unwrap_or_default();
         let req = SearchReq::parse(&b["body"], &params)?;
@@ -1990,13 +2218,14 @@ impl Node {
     fn open_ctx(&self, b: &J) -> EsResult<String> {
         let i = self.index_by_uuid(b["uuid"].as_str().unwrap_or(""))?;
         let sh = b["shard"].as_u64().unwrap_or(0) as u32;
-        let ka = b["keep_alive_ms"].as_u64().unwrap_or(60_000);
+        let ka = Duration::from_millis(b["keep_alive_ms"].as_u64().unwrap_or(60_000));
         let id = util::new_id();
-        let sn = i.shards[sh as usize].snapshot();
-        self.ctxs
-            .lock()
-            .map_err(err500)?
-            .insert(id.clone(), (i, sh, sn, Instant::now() + Duration::from_millis(ka)));
+        let shard = i
+            .shards
+            .get(sh as usize)
+            .ok_or_else(|| EsError::illegal(format!("[{}] has no shard [{sh}]", i.name)))?;
+        let sn = shard.snapshot();
+        self.ctxs.lock().map_err(err500)?.insert(id.clone(), i, sh, sn, ka)?;
         Ok(id)
     }
 
@@ -2104,7 +2333,7 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
             Err(e) => Err(e),
         },
         ("POST", ["_internal", "shard", "fetch"]) => n.shard_fetch(&body(req)).and_then(|h| ok(J::Array(h))),
-        ("POST", ["_internal", "shard", "bulk"]) => shard_bulk(n, &body(req)).and_then(ok),
+        ("POST", ["_internal", "shard", "bulk"]) => shard_bulk_once(n, &body(req)).and_then(ok),
         ("POST", ["_internal", "shard", "replicate"]) => replica_ops(n, &body(req)).and_then(ok),
         ("POST", ["_internal", "shard", "publish"]) => {
             let b = body(req);
@@ -2197,7 +2426,7 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
             let removed = n
                 .ctxs
                 .lock()
-                .map(|mut m| m.remove(b["id"].as_str().unwrap_or("")).is_some())
+                .map(|mut m| m.map.remove(b["id"].as_str().unwrap_or("")).is_some())
                 .unwrap_or(false);
             ok(json!({"freed": removed}))
         }
@@ -2259,6 +2488,42 @@ fn wait_primaries(n: &Node, name: &str, timeout: Duration) {
     }
 }
 
+/// Shard copies one data node may hold (ES `cluster.max_shards_per_node`).
+const MAX_SHARDS_PER_NODE: u64 = 1000;
+
+/// The Elasticsearch shard limit: creating `m` must not take the cluster over
+/// `MAX_SHARDS_PER_NODE × data nodes` shard copies. It is what bounds index auto-creation by writes.
+/// Evaluated inside the state machine, so concurrent creations cannot overshoot it.
+fn shard_limit_exceeded(s: &CState, m: &IndexMeta) -> Option<String> {
+    let copies = |shards: u32, replicas: u32| shards as u64 * (1 + replicas as u64);
+    let open: u64 = s.indices.values().map(|i| copies(i.shards, i.replicas)).sum();
+    let add = copies(m.shards, m.replicas);
+    let max = MAX_SHARDS_PER_NODE * s.nodes.values().filter(|n| n.data).count().max(1) as u64;
+    (open + add > max).then(|| {
+        format!(
+            "this action would add [{add}] shards, but this cluster currently has [{open}]/[{max}] maximum normal shards open"
+        )
+    })
+}
+
+/// Turns the state machine's answer to `create_index` into a result: `Ok(true)` — created,
+/// `Ok(false)` — an index with this name already exists.
+fn created(name: &str, r: &J) -> EsResult<bool> {
+    match r["error"].as_str() {
+        None => Ok(true),
+        Some("exists") => Ok(false),
+        Some("shard_limit") => Err(EsError::new(
+            400,
+            "validation_exception",
+            format!(
+                "Validation Failed: 1: {};",
+                r["reason"].as_str().unwrap_or("shard limit reached")
+            ),
+        )),
+        Some(other) => Err(EsError::illegal(format!("cannot create index [{name}]: {other}"))),
+    }
+}
+
 fn create_index_cmd(n: &Node, name: &str, b: &J) -> EsResult<J> {
     // validation and parsing as on a single node
     let settings = Settings::parse(b.get("settings").unwrap_or(&J::Null), util::uuid(), util::now_ms())?;
@@ -2299,7 +2564,7 @@ fn create_index(n: &Node, name: &str, req: &Request) -> EsResult<Response> {
         ));
     }
     let r = create_index_cmd(n, name, &b)?;
-    if r.get("error").is_some() {
+    if !created(name, &r)? {
         return Err(EsError::exists(name, r["uuid"].as_str().unwrap_or("")));
     }
     wait_primaries(n, name, Duration::from_secs(30));
@@ -2307,6 +2572,7 @@ fn create_index(n: &Node, name: &str, req: &Request) -> EsResult<Response> {
 }
 
 fn delete_index(n: &Node, expr: &str) -> EsResult<Response> {
+    util::check_destructive(expr)?;
     let list = n.server.cat().resolve(expr, true)?;
     if list.is_empty() && !expr.contains('*') {
         return Err(EsError::index_not_found(expr));
@@ -2410,8 +2676,7 @@ fn cat_nodes(n: &Node) -> EsResult<Response> {
     let s = n.sm.get();
     let leader = n.raft.as_ref().and_then(|r| r.leader()).map(|l| l.0).or_else(|| {
         n.conf.masters.iter().find_map(|(_, a)| {
-            n.agent
-                .get(&format!("http://{a}/_internal/raft/status"))
+            n.internal_get(&format!("http://{a}/_internal/raft/status"))
                 .call()
                 .ok()
                 .and_then(|r| serde_json::from_str::<J>(&r.into_string().ok()?).ok())
@@ -2469,6 +2734,8 @@ struct WOp {
     index: Arc<Index>,
     id: String,
     src: Vec<u8>,
+    /// `retry_on_conflict` of an update
+    retry: u32,
 }
 
 fn write_index(n: &Node, name: &str) -> EsResult<Arc<Index>> {
@@ -2477,7 +2744,8 @@ fn write_index(n: &Node, name: &str) -> EsResult<Arc<Index>> {
     }
     // auto-creation, as with action.auto_create_index
     crate::api::valid_index_name(name)?;
-    let _ = create_index_cmd(n, name, &J::Null)?;
+    // losing the race to a concurrent creation of the same index is fine; hitting the shard limit is an error
+    created(name, &create_index_cmd(n, name, &J::Null)?)?;
     wait_primaries(n, name, Duration::from_secs(30));
     n.server
         .cat()
@@ -2500,9 +2768,10 @@ fn send_ops(n: &Node, ops: Vec<WOp>, refresh: bool) -> EsResult<Vec<(usize, Stri
                     let uuid = ops[0].index.uuid.clone();
                     let payload: Vec<J> = ops
                         .iter()
-                        .map(|o| json!({"action": o.action, "id": o.id, "src": String::from_utf8_lossy(&o.src)}))
+                        .map(|o| json!({"action": o.action, "id": o.id, "src": String::from_utf8_lossy(&o.src), "retry": o.retry}))
                         .collect();
-                    let body = json!({"uuid": uuid, "name": name, "shard": sh, "ops": payload, "refresh": refresh});
+                    // `req` identifies this shard bulk across the retries below: the primary applies it once
+                    let body = json!({"uuid": uuid, "name": name, "shard": sh, "ops": payload, "refresh": refresh, "req": util::new_id()});
                     let mut last = EsError::new(
                         503,
                         "unavailable_shards_exception",
@@ -2518,7 +2787,7 @@ fn send_ops(n: &Node, ops: Vec<WOp>, refresh: bool) -> EsResult<Vec<(usize, Stri
                             .and_then(|r| r.primary.clone());
                         if let Some(p) = prim {
                             let res = if p == n.conf.id {
-                                shard_bulk(n, &body)
+                                shard_bulk_once(n, &body)
                             } else {
                                 n.node_addr(&p)
                                     .map_or(Err(last.clone()), |a| n.post(&a, "/_internal/shard/bulk", &body))
@@ -2630,7 +2899,8 @@ fn shard_bulk(n: &Node, b: &J) -> EsResult<J> {
             }
             _ => {
                 let body: J = serde_json::from_slice(&src).map_err(|e| EsError::x_content(e.to_string()))?;
-                let out = srv.do_update(&index, &id, &body)?;
+                let retry = o["retry"].as_u64().unwrap_or(0) as u32;
+                let out = srv.do_update(&index, &id, &body, retry)?;
                 let st = if matches!(out.result, crate::index::OpResult::Created) {
                     201
                 } else {
@@ -2817,6 +3087,8 @@ fn parse_bulk(n: &Node, req: &Request, default_index: Option<&&str>) -> EsResult
     let mut ops = Vec::new();
     let mut errs = Vec::new();
     let mut pos = 0;
+    // each index name is resolved (and auto-created) once per request, not once per operation
+    let mut resolved: HashMap<String, EsResult<Arc<Index>>> = HashMap::new();
     while let Some(line) = lines.next() {
         let meta: J = serde_json::from_slice(line)
             .map_err(|e| EsError::illegal(format!("Malformed action/metadata line [{}]: {e}", pos + 1)))?;
@@ -2844,7 +3116,15 @@ fn parse_bulk(n: &Node, req: &Request, default_index: Option<&&str>) -> EsResult
             "delete" => vec![],
             other => return Err(EsError::illegal(format!("Malformed action/metadata line [{}], expected one of [create, delete, index, update] but found [{other}]", pos + 1))),
         };
-        match write_index(n, &idx) {
+        let target = match resolved.get(&idx) {
+            Some(r) => r.clone(),
+            None => {
+                let r = write_index(n, &idx);
+                resolved.insert(idx.clone(), r.clone());
+                r
+            }
+        };
+        match target {
             Ok(index) => {
                 let id = match (id, action.as_str()) {
                     (Some(i), _) => i,
@@ -2873,6 +3153,7 @@ fn parse_bulk(n: &Node, req: &Request, default_index: Option<&&str>) -> EsResult
                     index,
                     id,
                     src,
+                    retry: m.get("retry_on_conflict").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
                 });
             }
             Err(e) => errs.push((
@@ -2910,6 +3191,7 @@ fn single_write(n: &Node, req: &Request, idx: &str, id: Option<&&str>, create: b
         index,
         id,
         src: req.body.clone(),
+        retry: 0,
     };
     single_result(send_ops(
         n,
@@ -2930,6 +3212,7 @@ fn single_delete(n: &Node, req: &Request, idx: &str, id: &str) -> EsResult<Respo
         index,
         id: id.to_string(),
         src: vec![],
+        retry: 0,
     };
     single_result(send_ops(
         n,
@@ -2946,6 +3229,7 @@ fn single_update(n: &Node, req: &Request, idx: &str, id: &str) -> EsResult<Respo
         index,
         id: id.to_string(),
         src: req.body.clone(),
+        retry: req.param("retry_on_conflict").and_then(|x| x.parse().ok()).unwrap_or(0),
     };
     single_result(send_ops(
         n,
@@ -3086,14 +3370,21 @@ fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
         }
         None => n.rshards(idx.copied().unwrap_or("_all"), req)?,
     };
-    if sreq.from + sreq.size > 10_000 && sreq.search_after.is_none() && req.param("scroll").is_none() {
-        return Err(EsError::new(400, "search_phase_execution_exception", format!("Result window is too large, from + size must be less than or equal to: [10000] but was [{}]. See the scroll api for a more efficient way to request large data sets.", sreq.from + sreq.size)));
+    let scroll = req.param("scroll").map(util::parse_keep_alive).transpose()?;
+    {
+        let cat = n.server.cat();
+        let window = shards
+            .iter()
+            .filter_map(|s| cat.indices.get(&s.index))
+            .filter_map(|i| i.settings.read().ok().map(|s| s.max_result_window))
+            .min();
+        crate::api::enforce_result_window(window.unwrap_or(10_000), &sreq, scroll.is_some())?;
     }
     let allow_partial = req.param("allow_partial_search_results") != Some("false")
         && b.get("allow_partial_search_results") != Some(&J::Bool(false));
-    let mut out = if let Some(ka) = req.param("scroll") {
+    let mut out = if let Some(ka) = scroll {
         // scroll: pin shard snapshots and return the first page
-        let ms = util::parse_duration(ka).unwrap_or(Duration::from_secs(60)).as_millis() as u64;
+        let ms = ka.as_millis() as u64;
         let pinned = pin(n, shards, ms)?;
         let exec = Remote {
             node: n,
@@ -3102,9 +3393,8 @@ fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
             params: params.clone(),
             used: Mutex::new(HashMap::new()),
         };
-        let (mut o, _) = search::search_with(&exec, &sreq, &n.server.pool, allow_partial)?;
-        let st =
-            json!({"ctx": encode_rs(&pinned), "body": b, "params": params, "offset": sreq.from + sreq.size, "ms": ms});
+        let (mut o, page) = search::search_with(&exec, &sreq, &n.server.pool, allow_partial)?;
+        let st = json!({"ctx": encode_rs(&pinned), "body": b, "params": params, "cursor": encode_cursor(page.last()), "ms": ms});
         o["_scroll_id"] = J::String(format!("cdbS{}", hex(st.to_string().as_bytes())));
         o
     } else {
@@ -3288,6 +3578,9 @@ fn cat_indices(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response
 }
 
 fn count(n: &Node, req: &Request, idx: &str) -> EsResult<Response> {
+    if req.param("q").is_some() {
+        return Err(EsError::unsupported("query string search (?q=)"));
+    }
     let b = body(req);
     if let Some(o) = b.as_object() {
         if let Some(k) = o.keys().find(|k| *k != "query") {
@@ -3320,7 +3613,7 @@ fn open_pit(n: &Node, req: &Request, idx: &str) -> EsResult<Response> {
             "Validation Failed: 1: [keep_alive] is not specified;",
         )
     })?;
-    let ms = util::parse_duration(ka).unwrap_or(Duration::from_secs(60)).as_millis() as u64;
+    let ms = util::parse_keep_alive(ka)?.as_millis() as u64;
     let shards = pin(n, n.rshards(idx, req)?, ms)?;
     let k = shards.len();
     let id = format!("cdbP{}", hex(encode_rs(&shards).to_string().as_bytes()));
@@ -3363,6 +3656,12 @@ fn close_pit(n: &Node, req: &Request) -> EsResult<Response> {
     ))
 }
 
+/// The position after `last` for the scroll id (`null` — no hit returned yet).
+fn encode_cursor(last: Option<&Cand>) -> J {
+    last.and_then(|c| bincode::serialize(&search::Cursor::of(c)).ok())
+        .map_or(J::Null, |b| J::String(hex(&b)))
+}
+
 fn decode_scroll(id: &str) -> EsResult<J> {
     let raw = id.strip_prefix("cdbS").ok_or_else(|| {
         EsError::new(
@@ -3395,16 +3694,28 @@ fn scroll(n: &Node, req: &Request, path_id: Option<&str>) -> EsResult<Response> 
     let shards = decode_rs(&st["ctx"]);
     let mut body = st["body"].clone();
     let params: Vec<(String, String)> = serde_json::from_value(st["params"].clone()).unwrap_or_default();
-    let offset = st["offset"].as_u64().unwrap_or(0);
     if let Some(o) = body.as_object_mut() {
         o.remove("aggs");
         o.remove("aggregations");
-        o.insert("from".into(), json!(offset));
+        o.remove("from");
         if !o.contains_key("track_total_hits") {
             o.insert("track_total_hits".into(), json!(10000));
         }
     }
-    let sreq = SearchReq::parse(&body, &params)?;
+    let mut sreq = SearchReq::parse(&body, &params)?;
+    // the scroll id is client-held state: what it asks for is checked like a fresh request
+    {
+        let cat = n.server.cat();
+        let window = shards
+            .iter()
+            .filter_map(|s| cat.indices.get(&s.index))
+            .filter_map(|i| i.settings.read().ok().map(|s| s.max_result_window))
+            .min();
+        crate::api::enforce_result_window(window.unwrap_or(10_000), &sreq, true)?;
+    }
+    if let Some(c) = st["cursor"].as_str() {
+        sreq.cursor = Some(bincode::deserialize(&unhex(c)).map_err(|_| EsError::illegal("invalid scroll id"))?);
+    }
     let exec = Remote {
         node: n,
         shards,
@@ -3412,9 +3723,11 @@ fn scroll(n: &Node, req: &Request, path_id: Option<&str>) -> EsResult<Response> 
         params: params.clone(),
         used: Mutex::new(HashMap::new()),
     };
-    let (mut out, _) = search::search_with(&exec, &sreq, &n.server.pool, true)?;
+    let (mut out, page) = search::search_with(&exec, &sreq, &n.server.pool, true)?;
     let mut next = st.clone();
-    next["offset"] = json!(offset + sreq.size as u64);
+    if let Some(last) = page.last() {
+        next["cursor"] = encode_cursor(Some(last));
+    }
     out["_scroll_id"] = J::String(format!("cdbS{}", hex(next.to_string().as_bytes())));
     ok(crate::api::with_took_first(out, t0))
 }

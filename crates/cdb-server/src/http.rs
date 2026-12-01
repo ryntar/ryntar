@@ -70,9 +70,46 @@ pub struct Limits {
     pub max_inflight: usize,
     pub max_queue: usize,
     pub queue_timeout: Duration,
+    /// How long a keep-alive connection may sit with no request in progress.
     pub idle_timeout: Duration,
     pub max_connections: usize,
+    /// Absolute time to receive the request line and all headers, counted from the first byte of the request.
+    pub header_timeout: Duration,
+    /// Base time to receive the body; extended by `body bytes / min_body_rate`, so large uploads are not cut off
+    /// while a client that trickles bytes cannot hold a connection slot indefinitely.
+    pub body_timeout: Duration,
+    /// Minimum sustained upload rate, bytes per second.
+    pub min_body_rate: usize,
+    /// Time allowed for a single blocked write of the response (a client that stops reading).
+    pub write_timeout: Duration,
 }
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            max_body: 100 << 20,
+            max_inflight: 64,
+            max_queue: 1000,
+            queue_timeout: Duration::from_secs(30),
+            idle_timeout: Duration::from_secs(300),
+            max_connections: 4096,
+            header_timeout: Duration::from_secs(30),
+            body_timeout: Duration::from_secs(30),
+            min_body_rate: 16 << 10,
+            write_timeout: Duration::from_secs(60),
+        }
+    }
+}
+
+/// Longest request line / single header line (ES `http.max_initial_line_length` is 4 KiB; URLs with `q=` and
+/// `filter_path` are routinely longer in practice).
+const MAX_LINE: usize = 16 << 10;
+/// All header lines of one request together (ES `http.max_header_size` is 16 KiB by default).
+const MAX_HEADERS: usize = 64 << 10;
+const MAX_HEADER_COUNT: usize = 200;
+/// A body up to this size is reserved in one allocation; larger ones grow as bytes actually arrive, so a client
+/// cannot make the server commit `max_body` of memory by merely announcing a Content-Length.
+const BODY_RESERVE: usize = 16 << 20;
 
 /// Semaphore with a queue: at most `max_inflight` executing requests, at most `max_queue` waiting.
 pub struct Gate {
@@ -160,104 +197,281 @@ fn decode_pct(s: &str, plus_space: bool) -> String {
 }
 
 enum ReadErr {
+    /// The peer closed the connection (or it sat idle past `idle_timeout`): nothing to answer.
     Closed,
+    /// The request is in progress but the peer is too slow: answered with 408.
+    Timeout,
     Bad(u16, String),
 }
 
-fn read_request(r: &mut BufReader<TcpStream>, limits: &Limits) -> Result<Request, ReadErr> {
-    let mut line = String::new();
-    loop {
-        line.clear();
-        match r.read_line(&mut line) {
-            Ok(0) => return Err(ReadErr::Closed),
-            Ok(_) => {}
-            Err(_) => return Err(ReadErr::Closed),
-        }
-        if !line.trim().is_empty() {
-            break;
+/// Socket reader with deadlines. The socket itself has a short read timeout (`tick`); every wake-up and every
+/// completed read compares the clock with the current limit, so there is no `setsockopt` per request:
+/// while idle the limit is `idle_until`, inside a request it is the absolute `deadline`.
+struct Timed {
+    s: TcpStream,
+    idle_until: Instant,
+    deadline: Option<Instant>,
+    /// The request deadline passed (as opposed to the connection being idle or broken).
+    expired: bool,
+}
+
+impl Read for Timed {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            match self.s.read(buf) {
+                Ok(n) => {
+                    if let Some(d) = self.deadline {
+                        if n > 0 && Instant::now() > d {
+                            self.expired = true;
+                            return Err(std::io::ErrorKind::TimedOut.into());
+                        }
+                    }
+                    return Ok(n);
+                }
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                    if Instant::now() >= self.deadline.unwrap_or(self.idle_until) {
+                        self.expired = self.deadline.is_some();
+                        return Err(e);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
         }
     }
-    let mut parts = line.split_whitespace();
-    let method = parts.next().unwrap_or("").to_ascii_uppercase();
-    let target = parts.next().unwrap_or("/").to_string();
-    let mut headers = Vec::new();
+}
+
+type Reader = BufReader<Timed>;
+
+fn io_err(r: &Reader) -> ReadErr {
+    if r.get_ref().expired {
+        ReadErr::Timeout
+    } else {
+        ReadErr::Closed
+    }
+}
+
+/// Reads one line including its `\n` into `out` (cleared first); at most `max` bytes are ever buffered.
+/// `Ok(false)` — clean end of stream before any byte of the line.
+fn read_line(r: &mut Reader, out: &mut Vec<u8>, max: usize, too_long: u16) -> Result<bool, ReadErr> {
+    out.clear();
+    loop {
+        let buf = match r.fill_buf() {
+            Ok(b) => b,
+            Err(_) => return Err(io_err(r)),
+        };
+        if buf.is_empty() {
+            return if out.is_empty() {
+                Ok(false)
+            } else {
+                Err(ReadErr::Closed)
+            };
+        }
+        let (take, done) = match buf.iter().position(|&c| c == b'\n') {
+            Some(i) => (i + 1, true),
+            None => (buf.len(), false),
+        };
+        if out.len() + take > max {
+            return Err(ReadErr::Bad(too_long, format!("HTTP line is larger than {max} bytes")));
+        }
+        out.extend_from_slice(&buf[..take]);
+        r.consume(take);
+        if done {
+            return Ok(true);
+        }
+    }
+}
+
+fn trim_eol(line: &[u8]) -> &[u8] {
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    line.strip_suffix(b"\r").unwrap_or(line)
+}
+
+fn too_large(limits: &Limits) -> ReadErr {
+    ReadErr::Bad(
+        413,
+        format!("request body is larger than the limit of [{}] bytes", limits.max_body),
+    )
+}
+
+/// Appends exactly `n` body bytes to `body`. Memory is committed as bytes arrive, not up front.
+fn read_body(r: &mut Reader, body: &mut Vec<u8>, n: usize) -> Result<(), ReadErr> {
+    body.reserve(n.min(BODY_RESERVE));
+    let want = body.len() + n;
+    match r.by_ref().take(n as u64).read_to_end(body) {
+        Ok(_) if body.len() == want => Ok(()),
+        Ok(_) => Err(ReadErr::Closed),
+        Err(_) => Err(io_err(r)),
+    }
+}
+
+fn body_deadline(start: Instant, received: usize, limits: &Limits) -> Instant {
+    start + limits.body_timeout + Duration::from_secs((received / limits.min_body_rate.max(1)) as u64)
+}
+
+/// Parses the size line of a chunk: 1–16 hex digits, optionally followed by `;extension`.
+fn chunk_size(line: &[u8]) -> Option<usize> {
+    let hex = line.split(|&c| c == b';').next().unwrap_or_default();
+    let hex = std::str::from_utf8(hex).ok()?.trim_matches([' ', '\t']);
+    if hex.is_empty() || hex.len() > 16 || !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    usize::try_from(u64::from_str_radix(hex, 16).ok()?).ok()
+}
+
+/// Reads one request. Framing is strict where leniency enables request smuggling behind a proxy
+/// (RFC 9112 §6): a header name with whitespace, obsolete line folding, Transfer-Encoding other than `chunked`,
+/// Transfer-Encoding together with Content-Length, and conflicting Content-Length values are all rejected.
+/// Returns the request and whether the client speaks HTTP/1.0.
+fn read_request(r: &mut Reader, limits: &Limits) -> Result<(Request, bool), ReadErr> {
+    // idle phase: wait (up to idle_timeout) for the first byte of the next request
+    {
+        let t = r.get_mut();
+        t.deadline = None;
+        t.expired = false;
+        t.idle_until = Instant::now() + limits.idle_timeout;
+    }
+    match r.fill_buf() {
+        Ok([]) | Err(_) => return Err(ReadErr::Closed),
+        Ok(_) => {}
+    }
+    let started = Instant::now();
+    r.get_mut().deadline = Some(started + limits.header_timeout);
+
+    let mut line = Vec::with_capacity(256);
+    let mut blank = 0;
+    loop {
+        if !read_line(r, &mut line, MAX_LINE, 414)? {
+            return Err(ReadErr::Closed);
+        }
+        if !trim_eol(&line).is_empty() {
+            break;
+        }
+        // RFC 9112 §2.2: a server should ignore at least one empty line before the request line
+        blank += 1;
+        if blank > 4 {
+            return Err(ReadErr::Bad(400, "empty request line".into()));
+        }
+    }
+    let bad = |m: &str| ReadErr::Bad(400, m.to_string());
+    let first = std::str::from_utf8(trim_eol(&line)).map_err(|_| bad("request line is not valid UTF-8"))?;
+    let mut parts = first.split(' ').filter(|s| !s.is_empty());
+    let (Some(method), Some(target), Some(version), None) = (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(bad("malformed request line"));
+    };
+    let http10 = match version {
+        "HTTP/1.1" => false,
+        "HTTP/1.0" => true,
+        _ => return Err(ReadErr::Bad(505, format!("unsupported protocol version [{version}]"))),
+    };
+    let method = method.to_ascii_uppercase();
+    let target = target.to_string();
+
+    let mut headers: Vec<(String, String)> = Vec::new();
     let mut header_bytes = 0usize;
     loop {
-        let mut h = String::new();
-        match r.read_line(&mut h) {
-            Ok(0) | Err(_) => return Err(ReadErr::Closed),
-            Ok(n) => header_bytes += n,
+        if !read_line(r, &mut line, MAX_LINE, 431)? {
+            return Err(ReadErr::Closed);
         }
-        if header_bytes > 64 * 1024 {
+        header_bytes += line.len();
+        if header_bytes > MAX_HEADERS || headers.len() >= MAX_HEADER_COUNT {
             return Err(ReadErr::Bad(431, "request headers too large".into()));
         }
-        let h = h.trim_end_matches(['\r', '\n']);
+        let h = trim_eol(&line);
         if h.is_empty() {
             break;
         }
-        if let Some((k, v)) = h.split_once(':') {
-            headers.push((k.trim().to_string(), v.trim().to_string()));
+        let h = std::str::from_utf8(h).map_err(|_| bad("header is not valid UTF-8"))?;
+        let Some((k, v)) = h.split_once(':') else {
+            return Err(bad("malformed header line"));
+        };
+        if k.is_empty() || k.bytes().any(|c| c.is_ascii_whitespace() || c.is_ascii_control()) {
+            return Err(bad("malformed header name"));
         }
+        headers.push((k.to_string(), v.trim_matches([' ', '\t']).to_string()));
     }
-    let get = |n: &str| {
+    let all = |n: &'static str| {
         headers
             .iter()
-            .find(|(k, _): &&(String, String)| k.eq_ignore_ascii_case(n))
-            .map(|(_, v)| v.clone())
+            .filter(move |(k, _)| k.eq_ignore_ascii_case(n))
+            .map(|(_, v)| v.as_str())
     };
+    let chunked = match all("transfer-encoding").collect::<Vec<_>>().as_slice() {
+        [] => false,
+        [v] if v.eq_ignore_ascii_case("chunked") => true,
+        _ => return Err(ReadErr::Bad(501, "unsupported Transfer-Encoding".into())),
+    };
+    let mut content_length: Option<usize> = None;
+    for v in all("content-length") {
+        if v.is_empty() || !v.bytes().all(|c| c.is_ascii_digit()) {
+            return Err(bad("bad content-length"));
+        }
+        // more digits than usize holds is certainly over the limit
+        let n: usize = v.parse().map_err(|_| too_large(limits))?;
+        if content_length.is_some_and(|p| p != n) {
+            return Err(bad("conflicting content-length headers"));
+        }
+        content_length = Some(n);
+    }
+    if chunked && content_length.is_some() {
+        return Err(bad("both Transfer-Encoding and Content-Length are present"));
+    }
+
+    let body_start = Instant::now();
     let mut body = Vec::new();
-    if get("transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked")) {
+    if chunked {
         loop {
-            let mut sz = String::new();
-            if r.read_line(&mut sz).unwrap_or(0) == 0 {
+            r.get_mut().deadline = Some(body_deadline(body_start, body.len(), limits));
+            if !read_line(r, &mut line, 1024, 400)? {
                 return Err(ReadErr::Closed);
             }
-            let n = usize::from_str_radix(sz.trim().split(';').next().unwrap_or("0"), 16)
-                .map_err(|_| ReadErr::Bad(400, "bad chunk size".into()))?;
+            let n = chunk_size(trim_eol(&line)).ok_or_else(|| bad("bad chunk size"))?;
             if n == 0 {
-                // trailing headers up to the empty line
+                // trailer fields up to the empty line; they are not used and count against the header budget
                 loop {
-                    let mut t = String::new();
-                    if r.read_line(&mut t).unwrap_or(0) == 0 || t.trim().is_empty() {
+                    if !read_line(r, &mut line, MAX_LINE, 431)? {
+                        return Err(ReadErr::Closed);
+                    }
+                    header_bytes += line.len();
+                    if header_bytes > MAX_HEADERS {
+                        return Err(ReadErr::Bad(431, "request headers too large".into()));
+                    }
+                    if trim_eol(&line).is_empty() {
                         break;
                     }
                 }
                 break;
             }
-            if body.len() + n > limits.max_body {
-                return Err(ReadErr::Bad(
-                    413,
-                    format!("request body is larger than the limit of [{}] bytes", limits.max_body),
-                ));
+            if body.len().checked_add(n).is_none_or(|total| total > limits.max_body) {
+                return Err(too_large(limits));
             }
-            let start = body.len();
-            body.resize(start + n, 0);
-            r.read_exact(&mut body[start..]).map_err(|_| ReadErr::Closed)?;
+            r.get_mut().deadline = Some(body_deadline(body_start, body.len() + n, limits));
+            read_body(r, &mut body, n)?;
             let mut crlf = [0u8; 2];
-            let _ = r.read_exact(&mut crlf);
+            if r.read_exact(&mut crlf).is_err() {
+                return Err(io_err(r));
+            }
+            if &crlf != b"\r\n" {
+                return Err(bad("chunk is not terminated by CRLF"));
+            }
         }
-    } else if let Some(cl) = get("content-length") {
-        let n: usize = cl.parse().map_err(|_| ReadErr::Bad(400, "bad content-length".into()))?;
+    } else if let Some(n) = content_length {
         if n > limits.max_body {
-            // the body must be read to the end or the connection closed; we close
-            return Err(ReadErr::Bad(
-                413,
-                format!("request body is larger than the limit of [{}] bytes", limits.max_body),
-            ));
+            // the body would have to be read to the end to keep the connection; it is closed instead
+            return Err(too_large(limits));
         }
-        body.resize(n, 0);
-        r.read_exact(&mut body).map_err(|_| ReadErr::Closed)?;
+        r.get_mut().deadline = Some(body_deadline(body_start, n, limits));
+        read_body(r, &mut body, n)?;
     }
-    if get("content-encoding").is_some_and(|v| v.eq_ignore_ascii_case("gzip")) && !body.is_empty() {
+    let gzip = all("content-encoding").any(|v| v.eq_ignore_ascii_case("gzip"));
+    if gzip && !body.is_empty() {
         let mut d = flate2::read::GzDecoder::new(&body[..]).take(limits.max_body as u64 + 1);
         let mut out = Vec::new();
         d.read_to_end(&mut out)
             .map_err(|_| ReadErr::Bad(400, "invalid gzip request body".into()))?;
         if out.len() > limits.max_body {
-            return Err(ReadErr::Bad(
-                413,
-                format!("request body is larger than the limit of [{}] bytes", limits.max_body),
-            ));
+            return Err(too_large(limits));
         }
         body = out;
     }
@@ -270,13 +484,16 @@ fn read_request(r: &mut BufReader<TcpStream>, limits: &Limits) -> Result<Request
             None => (decode_pct(kv, true), String::new()),
         })
         .collect();
-    Ok(Request {
-        method,
-        path: decode_pct(p, false),
-        query,
-        headers,
-        body,
-    })
+    Ok((
+        Request {
+            method,
+            path: decode_pct(p, false),
+            query,
+            headers,
+            body,
+        },
+        http10,
+    ))
 }
 
 fn status_text(s: u16) -> &'static str {
@@ -286,15 +503,19 @@ fn status_text(s: u16) -> &'static str {
         400 => "Bad Request",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        401 => "Unauthorized",
+        403 => "Forbidden",
         408 => "Request Timeout",
         409 => "Conflict",
         413 => "Request Entity Too Large",
+        414 => "URI Too Long",
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         501 => "Not Implemented",
         503 => "Service Unavailable",
         504 => "Gateway Timeout",
+        505 => "HTTP Version Not Supported",
         _ => "Unknown",
     }
 }
@@ -355,20 +576,46 @@ pub fn error_body(status: u16, typ: &str, reason: &str) -> Vec<u8> {
     .unwrap_or_default()
 }
 
+/// `Connection` is a comma-separated list of options (RFC 9110 §7.6.1).
+fn connection_has(req: &Request, option: &str) -> bool {
+    req.header("connection")
+        .is_some_and(|c| c.split(',').any(|o| o.trim().eq_ignore_ascii_case(option)))
+}
+
 fn handle_conn(stream: TcpStream, handler: Handler, gate: Arc<Gate>, limits: Limits) {
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(limits.idle_timeout));
+    // deadlines are enforced by `Timed` on every wake-up; the socket timeout is only its clock granularity
+    let tick = limits
+        .idle_timeout
+        .min(limits.header_timeout)
+        .min(Duration::from_secs(5))
+        .max(Duration::from_millis(10));
+    let _ = stream.set_read_timeout(Some(tick));
+    let _ = stream.set_write_timeout(Some(limits.write_timeout));
     let Ok(mut w) = stream.try_clone() else { return };
-    let mut r = BufReader::with_capacity(64 * 1024, stream);
+    let mut r = BufReader::with_capacity(
+        64 * 1024,
+        Timed {
+            s: stream,
+            idle_until: Instant::now() + limits.idle_timeout,
+            deadline: None,
+            expired: false,
+        },
+    );
     loop {
-        let req = match read_request(&mut r, &limits) {
+        let (req, http10) = match read_request(&mut r, &limits) {
             Ok(q) => q,
             Err(ReadErr::Closed) => return,
-            Err(ReadErr::Bad(code, msg)) => {
-                let typ = if code == 413 {
-                    "content_too_long_exception"
-                } else {
-                    "illegal_argument_exception"
+            Err(e) => {
+                let (code, typ, msg) = match e {
+                    ReadErr::Timeout => (
+                        408,
+                        "timeout_exception",
+                        "timed out while reading the request".to_string(),
+                    ),
+                    ReadErr::Bad(413, msg) => (413, "content_too_long_exception", msg),
+                    ReadErr::Bad(code, msg) => (code, "illegal_argument_exception", msg),
+                    ReadErr::Closed => return,
                 };
                 let _ = write_response(
                     &mut w,
@@ -381,11 +628,13 @@ fn handle_conn(stream: TcpStream, handler: Handler, gate: Arc<Gate>, limits: Lim
                 return;
             }
         };
-        let http10 = false;
-        let keep_alive = !http10
-            && !req
-                .header("connection")
-                .is_some_and(|c| c.eq_ignore_ascii_case("close"));
+        // the handler runs without a read deadline; the next request gets a fresh one
+        r.get_mut().deadline = None;
+        let keep_alive = if http10 {
+            connection_has(&req, "keep-alive")
+        } else {
+            !connection_has(&req, "close")
+        };
         let accept_gzip = req
             .header("accept-encoding")
             .is_some_and(|v| v.to_ascii_lowercase().contains("gzip"));
@@ -420,6 +669,22 @@ fn handle_conn(stream: TcpStream, handler: Handler, gate: Arc<Gate>, limits: Lim
     }
 }
 
+/// One of `max_connections` slots, held for the lifetime of a connection thread.
+struct ConnSlot(Arc<AtomicUsize>);
+
+impl ConnSlot {
+    fn take(conns: &Arc<AtomicUsize>) -> Self {
+        conns.fetch_add(1, Ordering::Relaxed);
+        ConnSlot(conns.clone())
+    }
+}
+
+impl Drop for ConnSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Start the server; returns when `stop` becomes true.
 pub fn serve(addr: &str, handler: Handler, limits: Limits, stop: Arc<AtomicBool>) -> std::io::Result<()> {
     let listener = TcpListener::bind(addr)?;
@@ -445,22 +710,212 @@ pub fn serve(addr: &str, handler: Handler, limits: Limits, stop: Arc<AtomicBool>
                     );
                     continue;
                 }
-                conns.fetch_add(1, Ordering::Relaxed);
-                let (h, g, l, c) = (handler.clone(), gate.clone(), limits.clone(), conns.clone());
-                let spawned = std::thread::Builder::new()
+                // the slot is released when the guard drops: on normal exit, on a panic in the connection thread,
+                // and when the thread could not be spawned (the closure, with the guard in it, is dropped)
+                let slot = ConnSlot::take(&conns);
+                let (h, g, l) = (handler.clone(), gate.clone(), limits.clone());
+                let _ = std::thread::Builder::new()
                     .name("http-conn".into())
                     .stack_size(8 << 20)
                     .spawn(move || {
+                        let _slot = slot;
                         handle_conn(stream, h, g, l);
-                        c.fetch_sub(1, Ordering::Relaxed);
                     });
-                if spawned.is_err() {
-                    conns.fetch_sub(1, Ordering::Relaxed);
-                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(2)),
             Err(_) => std::thread::sleep(Duration::from_millis(10)),
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Starts one connection handler on a loopback socket and returns the client end.
+    fn connect(limits: Limits) -> TcpStream {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler: Handler =
+            Arc::new(|req: &Request| Response::text(200, format!("{} {} {}", req.method, req.path, req.body.len())));
+        let gate = Gate::new(limits.clone());
+        std::thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            handle_conn(s, handler, gate, limits);
+        });
+        let c = TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        c
+    }
+
+    fn fast() -> Limits {
+        Limits {
+            max_body: 1 << 20,
+            header_timeout: Duration::from_millis(300),
+            body_timeout: Duration::from_millis(300),
+            ..Limits::default()
+        }
+    }
+
+    /// Sends `raw` and returns everything the server answers until it closes the connection.
+    fn exchange(limits: Limits, raw: &[u8]) -> String {
+        let mut c = connect(limits);
+        c.write_all(raw).unwrap();
+        let mut out = String::new();
+        let _ = c.read_to_string(&mut out);
+        out
+    }
+
+    fn status(resp: &str) -> &str {
+        resp.split(' ').nth(1).unwrap_or("")
+    }
+
+    #[test]
+    fn keep_alive_content_length_and_chunked() {
+        let mut c = connect(fast());
+        c.write_all(b"POST /a HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc")
+            .unwrap();
+        c.write_all(b"POST /b HTTP/1.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2;x=1\r\nab\r\n3\r\ncde\r\n0\r\nT: 1\r\n\r\n")
+            .unwrap();
+        let mut out = String::new();
+        c.read_to_string(&mut out).unwrap();
+        assert!(out.contains("POST /a 3"), "{out}");
+        assert!(out.contains("POST /b 5"), "{out}");
+        assert_eq!(out.matches("HTTP/1.1 200").count(), 2);
+    }
+
+    #[test]
+    fn http10_closes_unless_keep_alive() {
+        let out = exchange(fast(), b"GET /x HTTP/1.0\r\n\r\n");
+        assert!(out.contains("connection: close"), "{out}");
+        assert_eq!(status(&exchange(fast(), b"GET /x HTTP/2.0\r\n\r\n")), "505");
+    }
+
+    #[test]
+    fn line_and_header_limits() {
+        let long = "a".repeat(MAX_LINE + 10);
+        assert_eq!(
+            status(&exchange(fast(), format!("GET /{long} HTTP/1.1\r\n\r\n").as_bytes())),
+            "414"
+        );
+        assert_eq!(
+            status(&exchange(
+                fast(),
+                format!("GET / HTTP/1.1\r\nX: {long}\r\n\r\n").as_bytes()
+            )),
+            "431"
+        );
+        // a line that never ends must not be buffered without bound: the server answers after MAX_LINE bytes
+        let mut c = connect(fast());
+        let chunk = [b'a'; 4096];
+        let mut sent = 0;
+        while sent < MAX_LINE * 4 && c.write_all(&chunk).is_ok() {
+            sent += chunk.len();
+        }
+        let mut out = String::new();
+        let _ = c.read_to_string(&mut out);
+        assert_eq!(status(&out), "414");
+        let many = "X: 1\r\n".repeat(MAX_HEADER_COUNT + 1);
+        assert_eq!(
+            status(&exchange(fast(), format!("GET / HTTP/1.1\r\n{many}\r\n").as_bytes())),
+            "431"
+        );
+    }
+
+    #[test]
+    fn smuggling_vectors_are_rejected() {
+        for raw in [
+            &b"POST / HTTP/1.1\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"[..],
+            b"POST / HTTP/1.1\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\nabcd",
+            b"POST / HTTP/1.1\r\nContent-Length: +3\r\n\r\nabc",
+            b"POST / HTTP/1.1\r\nContent-Length : 3\r\n\r\nabc",
+            b"POST / HTTP/1.1\r\nX: 1\r\n folded\r\n\r\n",
+            b"POST / HTTP/1.1\r\nno-colon\r\n\r\n",
+            b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n+2\r\nab\r\n0\r\n\r\n",
+            b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nabXX0\r\n\r\n",
+        ] {
+            assert_eq!(
+                status(&exchange(fast(), raw)),
+                "400",
+                "{}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+        assert_eq!(
+            status(&exchange(
+                fast(),
+                b"POST / HTTP/1.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n"
+            )),
+            "501"
+        );
+    }
+
+    #[test]
+    fn body_limits_do_not_overflow() {
+        // 2^64-1: `len + n` must not wrap around the limit check
+        let raw = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\n";
+        assert_eq!(status(&exchange(fast(), raw)), "413");
+        let raw = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\nffffffffffffffff\r\n";
+        assert_eq!(status(&exchange(fast(), raw)), "413");
+        assert_eq!(
+            status(&exchange(
+                fast(),
+                b"POST / HTTP/1.1\r\nContent-Length: 99999999999999999999999\r\n\r\n"
+            )),
+            "413"
+        );
+        assert_eq!(
+            status(&exchange(fast(), b"POST / HTTP/1.1\r\nContent-Length: 2000000\r\n\r\n")),
+            "413"
+        );
+    }
+
+    #[test]
+    fn slow_requests_time_out() {
+        // headers that never finish
+        let t = Instant::now();
+        assert_eq!(status(&exchange(fast(), b"GET / HTTP/1.1\r\nX: 1\r\n")), "408");
+        assert!(t.elapsed() < Duration::from_secs(5));
+        // an announced body that never arrives
+        assert_eq!(
+            status(&exchange(fast(), b"POST / HTTP/1.1\r\nContent-Length: 10\r\n\r\nabc")),
+            "408"
+        );
+        // a trickle keeps resetting the socket timeout but not the absolute deadline
+        let mut c = connect(fast());
+        c.write_all(b"GET / HTTP/1.1\r\n").unwrap();
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(3) {
+            if c.write_all(b"X: 1\r\n").is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let mut out = String::new();
+        let _ = c.read_to_string(&mut out);
+        assert_eq!(status(&out), "408");
+    }
+
+    #[test]
+    fn idle_connection_is_closed_silently() {
+        let limits = Limits {
+            idle_timeout: Duration::from_millis(100),
+            ..fast()
+        };
+        assert_eq!(exchange(limits, b""), "");
+    }
+
+    #[test]
+    fn connection_slot_is_released_on_panic() {
+        let conns = Arc::new(AtomicUsize::new(0));
+        let slot = ConnSlot::take(&conns);
+        assert_eq!(conns.load(Ordering::Relaxed), 1);
+        let _ = std::thread::spawn(move || {
+            let _slot = slot;
+            panic!("connection thread died");
+        })
+        .join();
+        assert_eq!(conns.load(Ordering::Relaxed), 0);
+    }
 }

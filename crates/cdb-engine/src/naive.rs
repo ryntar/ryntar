@@ -189,6 +189,13 @@ impl NaiveTable {
                 .iter()
                 .map(|v| match v {
                     Value::Str(s) => s.clone(),
+                    // integers are distinct by their exact value (no f64 round-trip); the type tag keeps
+                    // them apart from the 8-byte float keys below
+                    Value::I64(x) => {
+                        let mut k = x.to_le_bytes().to_vec();
+                        k.push(b'i');
+                        k
+                    }
                     v => {
                         let f = v.as_f64().unwrap_or(0.0);
                         (if f == 0.0 {

@@ -23,8 +23,11 @@ struct Fixture {
 
 /// Data is distributed across `nsegs` segments (like shards) with small blocks.
 fn fixture(n: usize, nsegs: usize, seed: u64, block_rows: u32) -> Fixture {
+    fixture_rows(gen_rows(n, seed, "doc-"), nsegs, block_rows)
+}
+
+fn fixture_rows(rows: Vec<Vec<Value>>, nsegs: usize, block_rows: u32) -> Fixture {
     let schema = schema();
-    let rows = gen_rows(n, seed, "doc-");
     let st = Arc::new(MemStorage::new());
     let cache = BlockCache::unbounded(256 << 20);
     let mut segs = Vec::new();
@@ -468,4 +471,83 @@ fn pinned_thread_pool_executes_queries() {
         columns: vec![3],
     };
     assert_eq!(exec_topn(&ctx, &f.naive.schema, &f.segs, &q).unwrap(), f.naive.topn(&q));
+}
+
+/// Far more rows share the sort value (or are null) than the tie buffer holds: ties are resolved by
+/// document key in bounded portions, and the result must stay exactly the naive one.
+#[test]
+fn topn_with_massive_ties_and_nulls_matches_naive() {
+    let n = 30_000;
+    let mut rows = gen_rows(n, 77, "doc-");
+    for (i, r) in rows.iter_mut().enumerate() {
+        // rate: one value for ~70% of rows, null for ~20%, a few better/worse values
+        r[3] = match i % 10 {
+            0 | 1 => Value::Null,
+            2 => Value::F64((i % 7) as f64),
+            _ => Value::F64(3.0),
+        };
+        // qty: two values only
+        r[5] = Value::I64((i % 2) as i64);
+    }
+    for (nsegs, br) in [(1, 1024), (2, 256)] {
+        let f = fixture_rows(rows.clone(), nsegs, br);
+        let mut checked = 0;
+        for p in [Pred::All, Pred::Exists(1)] {
+            for s in sorts() {
+                for (offset, limit) in [(0, 50), (4990, 20), (0, 1), (0, 6000)] {
+                    let q = TopNQuery {
+                        filter: p.clone(),
+                        sort: s.clone(),
+                        offset,
+                        limit,
+                        columns: vec![3, 5],
+                    };
+                    let got = exec_topn(&f.ctx, &f.naive.schema, &f.segs, &q).unwrap();
+                    let want = f.naive.topn(&q);
+                    assert_eq!(got.total, want.total);
+                    assert_eq!(
+                        got.rows, want.rows,
+                        "segs={nsegs} {p:?} {s:?} offset {offset} limit {limit}"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked >= 100, "{checked}");
+    }
+}
+
+/// count_distinct over an integer column counts exact i64 values: neighbours above 2^53 collapse
+/// into one value when converted to f64 and must still be counted separately.
+#[test]
+fn count_distinct_on_large_integers_is_not_merged_by_float_rounding() {
+    let n = 4000usize;
+    let mut rows = gen_rows(n, 5, "doc-");
+    let base = (1i64 << 53) + 1;
+    for (i, r) in rows.iter_mut().enumerate() {
+        r[5] = Value::I64(base + i as i64); // every second value is not representable as f64
+    }
+    for (nsegs, br) in [(1, 512), (3, 256)] {
+        let f = fixture_rows(rows.clone(), nsegs, br);
+        for filter in [Pred::All, Pred::Exists(1)] {
+            let q = AggQuery {
+                filter,
+                group_by: vec![],
+                aggs: vec![AggSpec {
+                    func: AggFunc::CountDistinct,
+                    arg: AggArg::Col(5),
+                }],
+            };
+            let want = match f.naive.agg(&q).groups[0].1[0] {
+                cdb_engine::agg::AggOut::Distinct(v) => v,
+                ref o => panic!("{o:?}"),
+            };
+            let got = match exec_agg(&f.ctx, &f.naive.schema, &f.segs, &q).unwrap().groups[0].1[0] {
+                cdb_engine::agg::AggOut::Distinct(v) => v,
+                ref o => panic!("{o:?}"),
+            };
+            assert!(want > 3700.0, "the reference counts exact integers: {want}");
+            assert!((got - want).abs() / want < 0.05, "HLL estimate {got}, exact {want}");
+        }
+    }
 }

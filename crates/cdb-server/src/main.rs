@@ -8,6 +8,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 mod aggs;
 mod analysis;
 mod api;
+mod auth;
 mod cluster;
 mod error;
 mod geo;
@@ -55,6 +56,73 @@ fn flag(rest: &[String], name: &str, env: &str, default: &str) -> String {
     std::env::var(env).unwrap_or_else(|_| default.to_string())
 }
 
+/// Reads a secret from `--<name>-file` / `<ENV>_FILE` (preferred: a mounted secret) or from `<ENV>`.
+/// Secrets are deliberately not accepted as plain command-line values: those are visible in the process list.
+fn secret(rest: &[String], name: &str, env: &str) -> Result<Option<String>, String> {
+    let file = flag(rest, &format!("{name}-file"), &format!("{env}_FILE"), "");
+    let value = if file.is_empty() {
+        std::env::var(env).unwrap_or_default()
+    } else {
+        std::fs::read_to_string(&file).map_err(|e| format!("{name} file {file}: {e}"))?
+    };
+    let value = value.trim().to_string();
+    Ok((!value.is_empty()).then_some(value))
+}
+
+/// Cluster secret (mandatory in cluster mode) and optional client credentials.
+fn init_auth(rest: &[String], cluster: bool, addr: &str) -> Result<(), String> {
+    let cluster_secret = secret(rest, "cluster-secret", "COREDB_CLUSTER_SECRET")?;
+    match &cluster_secret {
+        Some(s) if s.len() < auth::MIN_CLUSTER_SECRET => {
+            return Err(format!(
+                "the cluster secret must be at least {} characters",
+                auth::MIN_CLUSTER_SECRET
+            ));
+        }
+        None if cluster => {
+            return Err(
+                "cluster mode requires a cluster secret shared by all nodes: set COREDB_CLUSTER_SECRET_FILE \
+                        (or --cluster-secret-file, or COREDB_CLUSTER_SECRET); node-to-node endpoints are \
+                        authenticated with it"
+                    .into(),
+            );
+        }
+        _ => {}
+    }
+    let mut credentials = Vec::new();
+    let file = flag(rest, "auth-file", "COREDB_AUTH_FILE", "");
+    if !file.is_empty() {
+        let text = std::fs::read_to_string(&file).map_err(|e| format!("auth file {file}: {e}"))?;
+        credentials = auth::parse_credentials(&text).map_err(|e| format!("auth file {file}: {e}"))?;
+    }
+    // the same convention as the Elasticsearch image: a password for the built-in superuser
+    if let Some(password) = secret(rest, "password", "COREDB_PASSWORD")? {
+        if credentials.iter().any(|c| c.name == "elastic") {
+            return Err("user [elastic] is defined both in the auth file and by COREDB_PASSWORD".into());
+        }
+        credentials.push(auth::Credential {
+            name: "elastic".into(),
+            secret: password,
+            role: auth::Role::Admin,
+        });
+    }
+    let open = credentials.is_empty();
+    auth::init(auth::Auth {
+        cluster_secret,
+        credentials,
+    });
+    let loopback = addr
+        .rsplit_once(':')
+        .map(|(h, _)| h.trim_matches(['[', ']']))
+        .is_some_and(|h| h == "localhost" || h.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()));
+    if open && !loopback {
+        cdb_common::log!(Module::Core, Level::Warn,
+            "client API is open without authentication on a non-loopback address: restrict network access or configure credentials (COREDB_AUTH_FILE / COREDB_PASSWORD)";
+            addr = addr);
+    }
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let env: Vec<(String, String)> = std::env::vars().collect();
@@ -75,7 +143,8 @@ fn main() {
     cfg.apply_logging();
     // the server's own flags are read from the raw arguments (parse_cli does not know about them)
     let rest = args.clone();
-    let addr = flag(&rest, "http-addr", "COREDB_HTTP_ADDR", "0.0.0.0:9200");
+    // like Elasticsearch, the default is loopback only: listening on other interfaces is an explicit decision
+    let addr = flag(&rest, "http-addr", "COREDB_HTTP_ADDR", "127.0.0.1:9200");
     let num = |n: &str, e: &str, d: &str| flag(&rest, n, e, d);
     let limits = http::Limits {
         max_body: cdb_common::config::parse_size(&num("http-max-body", "COREDB_HTTP_MAX_BODY", "100MB"))
@@ -97,7 +166,45 @@ fn main() {
         max_connections: num("http-max-connections", "COREDB_HTTP_MAX_CONNECTIONS", "4096")
             .parse()
             .unwrap_or(4096),
+        header_timeout: Duration::from_secs(
+            num("http-header-timeout-s", "COREDB_HTTP_HEADER_TIMEOUT_S", "30")
+                .parse()
+                .unwrap_or(30),
+        ),
+        body_timeout: Duration::from_secs(
+            num("http-body-timeout-s", "COREDB_HTTP_BODY_TIMEOUT_S", "30")
+                .parse()
+                .unwrap_or(30),
+        ),
+        min_body_rate: cdb_common::config::parse_size(&num("http-min-body-rate", "COREDB_HTTP_MIN_BODY_RATE", "16KB"))
+            .unwrap_or(16 << 10) as usize,
+        write_timeout: Duration::from_secs(
+            num("http-write-timeout-s", "COREDB_HTTP_WRITE_TIMEOUT_S", "60")
+                .parse()
+                .unwrap_or(60),
+        ),
     };
+    let masters = flag(&rest, "masters", "COREDB_MASTERS", "");
+    if let Err(e) = init_auth(&rest, !masters.is_empty(), &addr) {
+        eprintln!("error: {e}");
+        std::process::exit(2);
+    }
+    // where snapshot repositories may live (ES `path.repo`) and which storage endpoints besides Google's are
+    // trusted with repository traffic; both are comma-separated lists, empty by default
+    let list = |name: &str, env: &str| -> Vec<String> {
+        flag(&rest, name, env, "")
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    if let Err(e) = objstore::configure_repo_policy(
+        &list("path-repo", "COREDB_PATH_REPO"),
+        &list("gcs-endpoints", "COREDB_GCS_ENDPOINTS"),
+    ) {
+        eprintln!("error: repository policy: {}", e.reason);
+        std::process::exit(2);
+    }
 
     let budget = cdb_common::mem::MemoryBudget::new(
         cfg.memory_limit,
@@ -173,7 +280,7 @@ fn main() {
         c.cap = (cfg.memory_limit / 50).max(16 << 20);
     }
     let server = Arc::new(api::Server::new(conf, storage, cache, pool, budget));
-    if flag(&rest, "masters", "COREDB_MASTERS", "").is_empty() {
+    if masters.is_empty() {
         let t0 = Instant::now();
         match server.load_catalog() {
             Ok(n) => {
@@ -205,7 +312,6 @@ fn main() {
     for sig in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
         let _ = signal_hook::flag::register(sig, term.clone());
     }
-    let masters = flag(&rest, "masters", "COREDB_MASTERS", "");
     let cluster_node = if masters.is_empty() {
         None
     } else {
@@ -294,6 +400,8 @@ fn main() {
                 let mut last: HashMap<String, Instant> = HashMap::new();
                 while !stop.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(100));
+                    // expired scrolls and points in time release the segments they pin
+                    server.expire_contexts();
                     let list: Vec<_> = server.catalog.read().map(|c| c.indices.values().cloned().collect()).unwrap_or_default();
                     for i in list {
                         let Some(iv) = i.settings.read().ok().map(|s| s.refresh_interval.clone().unwrap_or_else(|| "1s".into())).and_then(|x| util::parse_duration(&x)) else { continue };
@@ -311,7 +419,28 @@ fn main() {
     }
 
     let s2 = server.clone();
+    let probe_node = cluster_node.clone();
     let handler: http::Handler = Arc::new(move |req: &http::Request| {
+        // orchestrator probes: open to everyone, carry no data
+        match req.path.as_str() {
+            "/_health/live" => return http::Response::json(200, b"{\"live\":true}".to_vec()),
+            "/_health/ready" => {
+                let ready = probe_node.as_ref().is_none_or(|n| n.probe_ready());
+                return http::Response::json(
+                    if ready { 200 } else { 503 },
+                    format!("{{\"ready\":{ready}}}").into_bytes(),
+                );
+            }
+            _ => {}
+        }
+        if let Some(denied) = auth::check(req) {
+            obs::count(
+                "http_requests_total",
+                &[("endpoint", "denied"), ("status", &denied.status.to_string())],
+                1,
+            );
+            return denied;
+        }
         if req.path == "/_prometheus/metrics" {
             let mut out = String::new();
             cdb_common::metrics::METRICS

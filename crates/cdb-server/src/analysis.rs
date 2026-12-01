@@ -255,7 +255,7 @@ impl Tokenizer {
                     if run.is_empty() {
                         return;
                     }
-                    for len in *min..=(*max).min(run.len()) {
+                    for len in (*min).max(1)..=(*max).min(run.len()) {
                         let s = run[0].0;
                         let e = run[len - 1].0 + run[len - 1].1.len_utf8();
                         out.push(Token {
@@ -397,7 +397,7 @@ impl Filter {
                 let mut out = Vec::new();
                 for t in toks {
                     let chars: Vec<(usize, char)> = t.term.char_indices().collect();
-                    for len in *min..=(*max).min(chars.len()) {
+                    for len in (*min).max(1)..=(*max).min(chars.len()) {
                         let e = chars[len - 1].0 + chars[len - 1].1.len_utf8();
                         out.push(Token {
                             term: t.term[..e].to_string(),
@@ -618,10 +618,10 @@ fn parse_filter(name: &str, defs: &J) -> EsResult<Vec<Filter>> {
                 }
                 vec![Filter::Synonyms(Arc::new(syn))]
             }
-            "edge_ngram" | "edgeNGram" => vec![Filter::EdgeNgram {
-                min: d.get("min_gram").and_then(|x| x.as_u64()).unwrap_or(1) as usize,
-                max: d.get("max_gram").and_then(|x| x.as_u64()).unwrap_or(2) as usize,
-            }],
+            "edge_ngram" | "edgeNGram" => {
+                let (min, max) = gram_bounds(d)?;
+                vec![Filter::EdgeNgram { min, max }]
+            }
             "lowercase" => vec![Filter::Lowercase],
             "stop" => vec![Filter::Stop(Arc::new(
                 d.get("stopwords")
@@ -642,13 +642,39 @@ fn parse_filter(name: &str, defs: &J) -> EsResult<Vec<Filter>> {
     })
 }
 
+/// `min_gram` / `max_gram` of an edge_ngram tokenizer or filter (defaults 1 and 2), validated like Lucene's
+/// `EdgeNGramTokenFilter`: 1 <= min_gram <= max_gram.
+fn gram_bounds(d: &J) -> EsResult<(usize, usize)> {
+    let get = |name: &str, default: i64| -> EsResult<i64> {
+        match d.get(name) {
+            None | Some(J::Null) => Ok(default),
+            Some(J::Number(n)) if n.as_i64().is_some() => Ok(n.as_i64().unwrap_or(default)),
+            Some(J::String(s)) => s
+                .trim()
+                .parse()
+                .map_err(|_| EsError::illegal(format!("Failed to parse value [{s}] for setting [{name}]"))),
+            Some(other) => Err(EsError::illegal(format!(
+                "Failed to parse value [{other}] for setting [{name}]"
+            ))),
+        }
+    };
+    let (min, max) = (get("min_gram", 1)?, get("max_gram", 2)?);
+    if min < 1 {
+        return Err(EsError::illegal("minGram must be greater than zero"));
+    }
+    if min > max {
+        return Err(EsError::illegal("minGram must not be greater than maxGram"));
+    }
+    Ok((min as usize, max as usize))
+}
+
 fn parse_tokenizer(name: &str, defs: &J) -> EsResult<Tokenizer> {
     if let Some(d) = defs.get(name) {
         let t = d.get("type").and_then(|x| x.as_str()).unwrap_or("");
         return Ok(match t {
             "edge_ngram" | "edgeNGram" => Tokenizer::EdgeNgram {
-                min: d.get("min_gram").and_then(|x| x.as_u64()).unwrap_or(1) as usize,
-                max: d.get("max_gram").and_then(|x| x.as_u64()).unwrap_or(2) as usize,
+                min: gram_bounds(d)?.0,
+                max: gram_bounds(d)?.1,
                 classes: d
                     .get("token_chars")
                     .and_then(|x| x.as_array())
@@ -754,5 +780,45 @@ mod tests {
             vec!["a", "ab", "c", "cd"]
         );
         assert_eq!(t[2].pos, 2);
+    }
+
+    #[test]
+    fn edge_ngram_bounds_are_validated() {
+        let ok = serde_json::json!({"type": "edge_ngram", "min_gram": 2, "max_gram": "5"});
+        assert_eq!(gram_bounds(&ok).unwrap(), (2, 5));
+        assert_eq!(gram_bounds(&serde_json::json!({})).unwrap(), (1, 2));
+        for bad in [
+            serde_json::json!({"min_gram": 0}),
+            serde_json::json!({"min_gram": -1}),
+            serde_json::json!({"min_gram": 3, "max_gram": 2}),
+            serde_json::json!({"min_gram": 1.5}),
+            serde_json::json!({"max_gram": "x"}),
+        ] {
+            let e = gram_bounds(&bad).unwrap_err();
+            assert_eq!((e.status, e.typ.as_str()), (400, "illegal_argument_exception"), "{bad}");
+        }
+        let defs = serde_json::json!({"t": {"type": "edge_ngram", "min_gram": 0, "max_gram": 3}});
+        assert!(parse_tokenizer("t", &defs).is_err());
+    }
+
+    /// A definition stored before the validation existed (min_gram = 0) must not panic at analysis time.
+    #[test]
+    fn edge_ngram_with_zero_min_does_not_panic() {
+        let e = Tokenizer::EdgeNgram {
+            min: 0,
+            max: 2,
+            classes: vec!["letter".into()],
+        };
+        let mut t = Vec::new();
+        e.tokenize("ab", &mut t);
+        assert_eq!(t.iter().map(|x| x.term.as_str()).collect::<Vec<_>>(), vec!["a", "ab"]);
+        let f = Filter::EdgeNgram { min: 0, max: 2 };
+        let out = f.apply(vec![Token {
+            term: "xy".into(),
+            pos: 0,
+            start: 0,
+            end: 2,
+        }]);
+        assert_eq!(out.iter().map(|x| x.term.as_str()).collect::<Vec<_>>(), vec!["x", "xy"]);
     }
 }

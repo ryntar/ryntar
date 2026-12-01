@@ -138,6 +138,9 @@ pub struct Table {
     _lock: Option<Box<dyn std::any::Any + Send + Sync>>,
     state: RwLock<Arc<TableState>>,
     commit_lock: Mutex<()>,
+    /// Set when a commit failed in a way that left the durable CURRENT pointer unknowable;
+    /// further commits are refused so a published manifest version is never rewritten.
+    poisoned: AtomicBool,
     next_seg: AtomicU64,
     retired: Mutex<Vec<(String, u64, Weak<SegmentReader>)>>,
     /// Query result cache: (capacity, key → result).
@@ -303,6 +306,7 @@ impl Table {
                 shards: Vec::new(),
             })),
             commit_lock: Mutex::new(()),
+            poisoned: AtomicBool::new(false),
             next_seg: AtomicU64::new(tm.next_segment_id),
             retired: Mutex::new(Vec::new()),
             results: Mutex::new((0, HashMap::new())),
@@ -579,6 +583,11 @@ impl Table {
 
     /// Publish new shard segment lists as one table version. Called under `commit_lock`.
     fn publish(&self, cur: &TableState, lists: HashMap<u32, Vec<Draft>>) -> Result<u64> {
+        if self.poisoned.load(Ordering::SeqCst) {
+            return Err(Error::Unavailable(
+                "table handle is out of sync with CURRENT after a failed commit; reopen the table".into(),
+            ));
+        }
         let started = Instant::now();
         let new_version = cur.manifest.version + 1;
         let mut tm = cur.manifest.clone();
@@ -630,26 +639,40 @@ impl Table {
             &manifest::table_manifest_path(&self.dir, new_version),
             &tm,
         )?;
-        // ---- commit point: before it readers see the old version, after it — the new one in full
-        manifest::publish_current(&*self.storage, &self.dir, new_version)?;
-
+        // The in-memory state of the new version is built BEFORE the commit point: everything that can
+        // fail (reading the manifests back, opening new segments, loading deletion maps) fails while
+        // CURRENT still names the old version. Such a failure leaves only unreferenced files of
+        // `new_version`, which the retry (same version number, same paths) rewrites and nobody reads.
         for sh in cur.shards.iter().flatten() {
             for v in &sh.segments {
                 reuse.entry(v.reader.path().to_string()).or_insert_with(|| v.clone());
             }
         }
         let new_state = Arc::new(self.load_state(tm, &reuse)?);
+        // ---- commit point: before it readers see the old version, after it — the new one in full
+        if let Err(e) = manifest::publish_current(&*self.storage, &self.dir, new_version) {
+            // The outcome of a failed CURRENT write is unknown (e.g. the rename happened but the
+            // directory sync or the object-store response failed). The durable pointer decides:
+            // if it names the new version, the commit happened and memory must follow it — otherwise
+            // the next commit would reuse `new_version` and overwrite published manifests.
+            match manifest::read_current(&*self.storage, &self.dir) {
+                Ok(Some(v)) if v == new_version => {}
+                Ok(_) => return Err(e),
+                Err(_) => {
+                    // CURRENT is unreadable: neither outcome can be proven, so refuse further commits
+                    // from this handle instead of guessing (reopening the table re-reads the truth).
+                    self.poisoned.store(true, Ordering::SeqCst);
+                    return Err(e);
+                }
+            }
+        }
+        // ---- from here on nothing may fail: memory and CURRENT must switch together
         let old_refs = self.referenced(cur);
         let new_refs = self.referenced(&new_state);
-        *self
-            .state
-            .write()
-            .map_err(|_| Error::Unavailable("state lock poisoned".into()))? = new_state;
+        // a poisoned lock only means some thread panicked while holding it; replacing the Arc is still sound
+        *self.state.write().unwrap_or_else(|p| p.into_inner()) = new_state;
         // cleanup: manifests and deletion maps of the previous version — immediately; segments — when readers release them
-        let mut retired = self
-            .retired
-            .lock()
-            .map_err(|_| Error::Unavailable("retired lock poisoned".into()))?;
+        let mut retired = self.retired.lock().unwrap_or_else(|p| p.into_inner());
         for f in old_refs.difference(&new_refs) {
             match cur
                 .shards

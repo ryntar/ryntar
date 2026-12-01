@@ -98,9 +98,16 @@ CASES = [
     ("delete missing index", "DELETE", "/cdbtest_a", None, {}),
 ]
 
-def main():
+def cleanup():
+    # by explicit names: wildcard deletes are refused by default (action.destructive_requires_name)
+    names = sorted({p.split("/")[1] for _, _, p, _, _ in CASES if p.startswith("/cdbtest_")})
     for b in (ES, US):
-        call(b, "DELETE", "/cdbtest_*")
+        for n in names:
+            call(b, "DELETE", f"/{n}")
+
+
+def main():
+    cleanup()
     ok = 0
     rows = []
     for name, m, p, body, hd in CASES:
@@ -116,8 +123,9 @@ def main():
     for r in rows:
         print(f"{'OK  ' if r[3] else 'DIFF'} {r[0]:<26} ES {r[1]} / us {r[2]}{r[4] if not r[3] else ''}")
     print(f"\n{ok}/{len(CASES)} matched")
-    for b in (ES, US):
-        call(b, "DELETE", "/cdbtest_*")
+    cleanup()
+    # a non-zero exit code makes the script usable as a CI gate
+    sys.exit(0 if ok == len(CASES) else 1)
 
 if __name__ == "__main__":
     main()

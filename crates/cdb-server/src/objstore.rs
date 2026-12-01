@@ -1,10 +1,11 @@
 //! Object storage behind a trait: a local directory and GCS (JSON API; locally — fake-gcs-server).
 //! Failures: timeouts, retries with exponential backoff; errors — `EsError` 503 `storage_exception`.
 use crate::error::{EsError, EsResult};
-use std::io::Read;
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 pub trait ObjectStore: Send + Sync {
@@ -14,6 +15,11 @@ pub trait ObjectStore: Send + Sync {
     fn delete(&self, name: &str) -> EsResult<()>;
     #[allow(dead_code)]
     fn describe(&self) -> String;
+    /// Atomically creates the object only if it does not exist yet; `false` — it already exists (nothing is written).
+    /// This is the primitive behind repository-level locks and exclusive snapshot names.
+    fn put_if_absent(&self, name: &str, data: &[u8]) -> EsResult<bool>;
+    /// Object size without reading it; None — no such object.
+    fn head(&self, name: &str) -> EsResult<Option<u64>>;
     /// Streaming object read (size, stream); None — no such object. By default — via `get`.
     fn open(&self, name: &str) -> EsResult<Option<(u64, Box<dyn Read + Send>)>> {
         Ok(self.get(name)?.map(|b| {
@@ -25,10 +31,65 @@ pub trait ObjectStore: Send + Sync {
     }
     /// Streaming write of `len` bytes from `r` (a single attempt: the stream cannot be rewound; `copy_object` retries).
     fn put_stream(&self, name: &str, r: &mut dyn Read, len: u64) -> EsResult<()> {
-        let mut b = Vec::with_capacity(len as usize);
+        // `len` comes from the caller's metadata: never pre-allocate from it unchecked
+        let mut b = Vec::with_capacity(len.min(1 << 20) as usize);
         r.read_to_end(&mut b).map_err(|e| unavailable(e.to_string()))?;
         self.put(name, &b)
     }
+}
+
+/// Longest accepted object name (GCS allows 1024 bytes).
+const MAX_NAME: usize = 1024;
+
+fn bad_name(name: &str, why: &str) -> EsError {
+    EsError::illegal(format!("invalid object name [{}]: {why}", name.escape_debug()))
+}
+
+fn check_component(name: &str, c: &str) -> EsResult<()> {
+    if c.is_empty() {
+        return Err(bad_name(name, "empty path component"));
+    }
+    if c == "." || c == ".." {
+        return Err(bad_name(name, "relative path component"));
+    }
+    if c.starts_with(TMP_PREFIX) {
+        return Err(bad_name(name, "reserved temporary-file prefix"));
+    }
+    Ok(())
+}
+
+fn check_chars(name: &str) -> EsResult<()> {
+    if name.len() > MAX_NAME {
+        return Err(bad_name(name, "too long"));
+    }
+    if name.bytes().any(|b| b < 0x20 || b == 0x7f || b == b'\\') {
+        return Err(bad_name(name, "control character or backslash"));
+    }
+    Ok(())
+}
+
+/// The single validator of object names for every store: a relative `/`-separated path whose components
+/// are non-empty and are not `.`/`..`. Names come from cluster state, manifests and snapshot metadata,
+/// i.e. from data that may be forged — nothing reaches the file system or a URL without passing here.
+pub fn validate_name(name: &str) -> EsResult<()> {
+    check_chars(name)?;
+    if name.is_empty() {
+        return Err(bad_name(name, "empty"));
+    }
+    name.split('/').try_for_each(|c| check_component(name, c))
+}
+
+/// Listing prefix: complete components obey `validate_name`; the last one may be partial or empty.
+fn validate_prefix(prefix: &str) -> EsResult<()> {
+    check_chars(prefix)?;
+    let (dir, last) = prefix.rsplit_once('/').unwrap_or(("", prefix));
+    if !dir.is_empty() || prefix.starts_with('/') {
+        dir.split('/').try_for_each(|c| check_component(prefix, c))?;
+    }
+    if last == ".." {
+        return Err(bad_name(prefix, "relative path component"));
+    }
+    Ok(())
 }
 
 /// Stream that counts crc32 and the length of what was read.
@@ -99,58 +160,223 @@ fn unavailable(msg: impl Into<String>) -> EsError {
 
 // ------------------------------------------------------------------ local directory
 
+/// Temporary files live next to their target as `.tmp-<id>`; names with this prefix are reserved and never listed.
+const TMP_PREFIX: &str = ".tmp-";
+
+fn io_err(e: std::io::Error) -> EsError {
+    unavailable(e.to_string())
+}
+
+fn sync_dir(d: &Path) -> std::io::Result<()> {
+    std::fs::File::open(d)?.sync_all()
+}
+
 pub struct FsStore {
     root: PathBuf,
+    /// fsync the file before the rename and the directory after it: an acknowledged `put` survives power loss.
+    durable: bool,
+    /// Directories known to exist (and to be durable): saves `mkdir -p` and directory fsyncs on every put.
+    dirs: Mutex<HashSet<PathBuf>>,
 }
 
 impl FsStore {
+    /// Durable store. `COREDB_STORE_FSYNC=0` turns fsync off (benchmarks on throwaway data);
+    /// unit tests default to non-durable so that the suite does not wait on the disk.
     pub fn new(root: impl Into<PathBuf>) -> EsResult<Self> {
+        let durable = !cfg!(test) && std::env::var("COREDB_STORE_FSYNC").map_or(true, |v| v != "0" && v != "off");
+        Self::with_durability(root, durable)
+    }
+
+    pub fn with_durability(root: impl Into<PathBuf>, durable: bool) -> EsResult<Self> {
         let root = root.into();
-        std::fs::create_dir_all(&root).map_err(|e| unavailable(e.to_string()))?;
-        Ok(FsStore { root })
+        std::fs::create_dir_all(&root).map_err(io_err)?;
+        Ok(FsStore {
+            root,
+            durable,
+            dirs: Mutex::new(HashSet::new()),
+        })
+    }
+
+    fn path(&self, name: &str) -> EsResult<PathBuf> {
+        validate_name(name)?;
+        Ok(self.root.join(name))
+    }
+
+    /// Creates the directory chain; in durable mode every newly created directory entry is fsynced into its parent.
+    fn ensure_dir(&self, d: &Path) -> std::io::Result<()> {
+        if self.dirs.lock().unwrap_or_else(|p| p.into_inner()).contains(d) {
+            return Ok(());
+        }
+        let mut created = Vec::new();
+        let mut cur = d;
+        while !cur.exists() {
+            created.push(cur);
+            match cur.parent() {
+                Some(p) => cur = p,
+                None => break,
+            }
+        }
+        std::fs::create_dir_all(d)?;
+        if self.durable {
+            for c in created.iter().rev() {
+                if let Some(p) = c.parent() {
+                    sync_dir(p)?;
+                }
+            }
+        }
+        self.dirs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(d.to_path_buf());
+        Ok(())
+    }
+
+    /// Writes the data into a temp file next to the target (fsynced in durable mode) and returns its path.
+    fn write_tmp(
+        &self,
+        dir: &Path,
+        fill: &mut dyn FnMut(&mut std::fs::File) -> std::io::Result<()>,
+    ) -> std::io::Result<PathBuf> {
+        let tmp = dir.join(format!("{TMP_PREFIX}{}", crate::util::new_id()));
+        let res = (|| {
+            let mut f = std::fs::File::create(&tmp)?;
+            fill(&mut f)?;
+            if self.durable {
+                f.sync_data()?;
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => Ok(tmp),
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                Err(e)
+            }
+        }
+    }
+
+    /// The whole write protocol: temp file → fsync → `publish` (rename or link) → fsync of the directory.
+    /// `publish` returns false when the target already exists and must stay untouched.
+    fn write_with(
+        &self,
+        name: &str,
+        fill: &mut dyn FnMut(&mut std::fs::File) -> std::io::Result<()>,
+        publish: &dyn Fn(&Path, &Path) -> std::io::Result<bool>,
+    ) -> EsResult<bool> {
+        let p = self.path(name)?;
+        let dir = p.parent().unwrap_or(&self.root).to_path_buf();
+        let mut attempt = 0;
+        let tmp = loop {
+            self.ensure_dir(&dir).map_err(io_err)?;
+            match self.write_tmp(&dir, fill) {
+                Ok(t) => break t,
+                // the directory was removed behind our back (index deletion): forget it and recreate once
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && attempt == 0 => {
+                    attempt += 1;
+                    self.dirs.lock().unwrap_or_else(|p| p.into_inner()).remove(&dir);
+                }
+                Err(e) => return Err(io_err(e)),
+            }
+        };
+        let done = publish(&tmp, &p);
+        if !matches!(done, Ok(true)) {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        let done = done.map_err(io_err)?;
+        if done && self.durable {
+            sync_dir(&dir).map_err(io_err)?;
+        }
+        Ok(done)
+    }
+}
+
+fn publish_rename(tmp: &Path, dst: &Path) -> std::io::Result<bool> {
+    std::fs::rename(tmp, dst).map(|()| true)
+}
+
+/// `link(2)` fails if the target exists — an atomic create-if-absent that never exposes a partial file.
+fn publish_exclusive(tmp: &Path, dst: &Path) -> std::io::Result<bool> {
+    match std::fs::hard_link(tmp, dst) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(tmp);
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e),
     }
 }
 
 impl ObjectStore for FsStore {
     fn put(&self, name: &str, data: &[u8]) -> EsResult<()> {
-        let p = self.root.join(name);
-        if let Some(d) = p.parent() {
-            std::fs::create_dir_all(d).map_err(|e| unavailable(e.to_string()))?;
-        }
-        // atomic: into a temp file and rename
-        let tmp = p.with_extension(format!("tmp{}", crate::util::new_id()));
-        std::fs::write(&tmp, data).map_err(|e| unavailable(e.to_string()))?;
-        std::fs::rename(&tmp, &p).map_err(|e| unavailable(e.to_string()))?;
+        self.write_with(name, &mut |f| f.write_all(data), &publish_rename)?;
         STATS.puts.fetch_add(1, Ordering::Relaxed);
         STATS.bytes_up.fetch_add(data.len() as u64, Ordering::Relaxed);
         Ok(())
     }
+    fn put_if_absent(&self, name: &str, data: &[u8]) -> EsResult<bool> {
+        let created = self.write_with(name, &mut |f| f.write_all(data), &publish_exclusive)?;
+        if created {
+            STATS.puts.fetch_add(1, Ordering::Relaxed);
+            STATS.bytes_up.fetch_add(data.len() as u64, Ordering::Relaxed);
+        }
+        Ok(created)
+    }
+    fn head(&self, name: &str) -> EsResult<Option<u64>> {
+        match std::fs::symlink_metadata(self.path(name)?) {
+            Ok(m) if m.is_file() => Ok(Some(m.len())),
+            Ok(_) => Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(io_err(e)),
+        }
+    }
     fn get(&self, name: &str) -> EsResult<Option<Vec<u8>>> {
-        match std::fs::read(self.root.join(name)) {
+        match std::fs::read(self.path(name)?) {
             Ok(b) => {
                 STATS.gets.fetch_add(1, Ordering::Relaxed);
                 STATS.bytes_down.fetch_add(b.len() as u64, Ordering::Relaxed);
                 Ok(Some(b))
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(unavailable(e.to_string())),
+            Err(e) => Err(io_err(e)),
         }
     }
+    /// Walks only the directory the prefix points into (never the whole root) and never follows symlinks.
     fn list(&self, prefix: &str) -> EsResult<Vec<String>> {
+        validate_prefix(prefix)?;
+        let (dir, last) = match prefix.rsplit_once('/') {
+            Some((d, l)) => (format!("{d}/"), l),
+            None => (String::new(), prefix),
+        };
         let mut out = Vec::new();
-        let base = self.root.clone();
-        let mut stack = vec![base.clone()];
-        while let Some(d) = stack.pop() {
-            let Ok(rd) = std::fs::read_dir(&d) else { continue };
-            for e in rd.flatten() {
-                let p = e.path();
-                if p.is_dir() {
-                    stack.push(p);
-                } else if let Ok(rel) = p.strip_prefix(&base) {
-                    let s = rel.to_string_lossy().replace('\\', "/");
-                    if s.starts_with(prefix) && !s.contains(".tmp") {
-                        out.push(s);
-                    }
+        // (directory, its name relative to the root with a trailing slash, name filter for its direct entries)
+        let mut stack = vec![(self.root.join(&dir), dir, last)];
+        while let Some((path, rel, filter)) = stack.pop() {
+            let rd = match std::fs::read_dir(&path) {
+                Ok(rd) => rd,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    continue
+                }
+                Err(e) => return Err(io_err(e)),
+            };
+            for e in rd {
+                let e = e.map_err(io_err)?;
+                let Some(name) = e.file_name().to_str().map(String::from) else {
+                    continue;
+                };
+                if !name.starts_with(filter) || name.starts_with(TMP_PREFIX) {
+                    continue;
+                }
+                // `file_type` does not follow symlinks: links are neither listed nor descended into
+                let ft = e.file_type().map_err(io_err)?;
+                if ft.is_dir() {
+                    stack.push((e.path(), format!("{rel}{name}/"), ""));
+                } else if ft.is_file() {
+                    out.push(format!("{rel}{name}"));
                 }
             }
         }
@@ -158,35 +384,36 @@ impl ObjectStore for FsStore {
         Ok(out)
     }
     fn delete(&self, name: &str) -> EsResult<()> {
-        match std::fs::remove_file(self.root.join(name)) {
+        match std::fs::remove_file(self.path(name)?) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(unavailable(e.to_string())),
+            Err(e) => Err(io_err(e)),
         }
     }
     fn describe(&self) -> String {
         format!("fs:{}", self.root.display())
     }
     fn open(&self, name: &str) -> EsResult<Option<(u64, Box<dyn Read + Send>)>> {
-        match std::fs::File::open(self.root.join(name)) {
+        match std::fs::File::open(self.path(name)?) {
             Ok(f) => {
                 let len = f.metadata().map(|m| m.len()).unwrap_or(0);
                 STATS.gets.fetch_add(1, Ordering::Relaxed);
                 Ok(Some((len, Box::new(std::io::BufReader::with_capacity(1 << 20, f)))))
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(unavailable(e.to_string())),
+            Err(e) => Err(io_err(e)),
         }
     }
     fn put_stream(&self, name: &str, r: &mut dyn Read, _len: u64) -> EsResult<()> {
-        let p = self.root.join(name);
-        if let Some(d) = p.parent() {
-            std::fs::create_dir_all(d).map_err(|e| unavailable(e.to_string()))?;
-        }
-        let tmp = p.with_extension(format!("tmp{}", crate::util::new_id()));
-        let mut f = std::fs::File::create(&tmp).map_err(|e| unavailable(e.to_string()))?;
-        let n = std::io::copy(r, &mut f).map_err(|e| unavailable(e.to_string()))?;
-        std::fs::rename(&tmp, &p).map_err(|e| unavailable(e.to_string()))?;
+        let mut n = 0;
+        self.write_with(
+            name,
+            &mut |f| {
+                n = std::io::copy(r, f)?;
+                Ok(())
+            },
+            &publish_rename,
+        )?;
         STATS.puts.fetch_add(1, Ordering::Relaxed);
         STATS.bytes_up.fetch_add(n, Ordering::Relaxed);
         Ok(())
@@ -240,20 +467,115 @@ fn enc(s: &str) -> String {
     o
 }
 
+/// The only origin that ever receives the service-account token.
+const GOOGLE_HOST: &str = "storage.googleapis.com";
+
+/// A parsed GCS endpoint: `scheme://host[:port]`, nothing else.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Endpoint {
+    /// Normalized origin: lower-case scheme and host, the port only when given.
+    pub origin: String,
+    /// The real Google endpoint (https, exact host, default port).
+    pub google: bool,
+}
+
+/// Strict endpoint parser: `http(s)://host[:port]` with an optional trailing slash. Credentials, paths, queries
+/// and fragments are rejected, and the host is compared exactly — no substring matching anywhere.
+pub fn parse_endpoint(s: &str) -> EsResult<Endpoint> {
+    let bad = |why: &str| EsError::illegal(format!("invalid gcs endpoint [{}]: {why}", s.escape_debug()));
+    let (scheme, rest) = s
+        .split_once("://")
+        .ok_or_else(|| bad("expected http(s)://host[:port]"))?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err(bad("scheme must be http or https"));
+    }
+    let authority = rest.strip_suffix('/').unwrap_or(rest);
+    if authority.is_empty() || authority.contains(['/', '?', '#', '@', '\\']) {
+        return Err(bad("only scheme://host[:port] is allowed"));
+    }
+    let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
+        let (h, tail) = v6.split_once(']').ok_or_else(|| bad("unterminated IPv6 literal"))?;
+        if h.is_empty() || !h.bytes().all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.') {
+            return Err(bad("invalid IPv6 literal"));
+        }
+        let port = match tail {
+            "" => None,
+            t => Some(t.strip_prefix(':').ok_or_else(|| bad("invalid port"))?),
+        };
+        (format!("[{}]", h.to_ascii_lowercase()), port)
+    } else {
+        let (h, p) = match authority.rsplit_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        };
+        let ok = !h.is_empty()
+            && !h.starts_with(['.', '-'])
+            && !h.ends_with(['.', '-'])
+            && !h.contains("..")
+            && h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+        if !ok {
+            return Err(bad("invalid host"));
+        }
+        (h.to_ascii_lowercase(), p)
+    };
+    let port = match port {
+        Some(p) => Some(
+            p.parse::<u16>()
+                .ok()
+                .filter(|n| *n != 0)
+                .ok_or_else(|| bad("invalid port"))?,
+        ),
+        None => None,
+    };
+    let google_host = host == GOOGLE_HOST;
+    if google_host && (scheme != "https" || port.is_some_and(|p| p != 443)) {
+        return Err(bad("the Google endpoint must be https://storage.googleapis.com"));
+    }
+    let origin = match port {
+        Some(p) if !google_host => format!("{scheme}://{host}:{p}"),
+        _ => format!("{scheme}://{host}"),
+    };
+    Ok(Endpoint {
+        origin,
+        google: google_host,
+    })
+}
+
+fn valid_bucket(b: &str) -> bool {
+    (3..=222).contains(&b.len())
+        && b.bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"-_.".contains(&c))
+        && b.as_bytes()[0].is_ascii_alphanumeric()
+        && b.as_bytes()[b.len() - 1].is_ascii_alphanumeric()
+}
+
 impl GcsStore {
     /// `base` — `https://storage.googleapis.com` or an emulator address (`http://fake-gcs:4443`).
+    /// The token is attached only when `base` is exactly the Google endpoint.
     pub fn new(base: &str, bucket: &str, prefix: &str) -> EsResult<Self> {
+        let ep = parse_endpoint(base)?;
+        if !valid_bucket(bucket) {
+            return Err(EsError::illegal(format!(
+                "invalid gcs bucket name [{}]",
+                bucket.escape_debug()
+            )));
+        }
+        let prefix = prefix.trim_matches('/');
+        if !prefix.is_empty() {
+            validate_name(prefix)?;
+        }
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(2))
             .timeout_read(Duration::from_secs(30))
             .timeout_write(Duration::from_secs(30))
             .max_idle_connections_per_host(16)
             .build();
-        let emulator = !base.contains("googleapis.com");
+        let emulator = !ep.google;
         let s = GcsStore {
-            base: base.trim_end_matches('/').to_string(),
+            base: ep.origin,
             bucket: bucket.to_string(),
-            prefix: prefix.trim_matches('/').to_string(),
+            prefix: prefix.to_string(),
             agent,
             token: Mutex::new(None),
             emulator,
@@ -349,6 +671,7 @@ impl GcsStore {
 
 impl ObjectStore for GcsStore {
     fn put(&self, name: &str, data: &[u8]) -> EsResult<()> {
+        validate_name(name)?;
         let url = format!(
             "{}/upload/storage/v1/b/{}/o?uploadType=media&name={}",
             self.base,
@@ -365,7 +688,61 @@ impl ObjectStore for GcsStore {
         STATS.bytes_up.fetch_add(data.len() as u64, Ordering::Relaxed);
         Ok(())
     }
+    /// `ifGenerationMatch=0`: the upload succeeds only if no live object has this name (412 otherwise).
+    fn put_if_absent(&self, name: &str, data: &[u8]) -> EsResult<bool> {
+        validate_name(name)?;
+        let url = format!(
+            "{}/upload/storage/v1/b/{}/o?uploadType=media&ifGenerationMatch=0&name={}",
+            self.base,
+            self.bucket,
+            enc(&self.full(name))
+        );
+        let mut calls = 0u32;
+        let created = self.retry("put", || {
+            calls += 1;
+            match self
+                .auth(self.agent.post(&url))
+                .set("Content-Type", "application/octet-stream")
+                .send_bytes(data)
+            {
+                Ok(_) => Ok(true),
+                Err(ureq::Error::Status(412, _)) => Ok(false),
+                Err(e) => Err(Fail::from(e)),
+            }
+        })?;
+        if created {
+            STATS.puts.fetch_add(1, Ordering::Relaxed);
+            STATS.bytes_up.fetch_add(data.len() as u64, Ordering::Relaxed);
+            return Ok(true);
+        }
+        // A retried upload whose first attempt was applied but whose response was lost also ends in 412:
+        // the object is ours if it holds exactly what we sent.
+        Ok(calls > 1 && self.get(name)?.as_deref() == Some(data))
+    }
+    fn head(&self, name: &str) -> EsResult<Option<u64>> {
+        validate_name(name)?;
+        let url = format!(
+            "{}/storage/v1/b/{}/o/{}?fields=size",
+            self.base,
+            self.bucket,
+            enc(&self.full(name))
+        );
+        self.retry("head", || match self.auth(self.agent.get(&url)).call() {
+            Err(ureq::Error::Status(404, _)) => Ok(None),
+            Ok(resp) => {
+                let v = json_body(resp)?;
+                let size = v["size"]
+                    .as_str()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .or_else(|| v["size"].as_u64());
+                size.map(Some)
+                    .ok_or_else(|| Fail::Fatal("object metadata without size".into()))
+            }
+            Err(e) => Err(Fail::from(e)),
+        })
+    }
     fn open(&self, name: &str) -> EsResult<Option<(u64, Box<dyn Read + Send>)>> {
+        validate_name(name)?;
         let url = format!(
             "{}/storage/v1/b/{}/o/{}?alt=media",
             self.base,
@@ -389,6 +766,7 @@ impl ObjectStore for GcsStore {
         Ok(r)
     }
     fn put_stream(&self, name: &str, r: &mut dyn Read, len: u64) -> EsResult<()> {
+        validate_name(name)?;
         let url = format!(
             "{}/upload/storage/v1/b/{}/o?uploadType=media&name={}",
             self.base,
@@ -417,6 +795,7 @@ impl ObjectStore for GcsStore {
         }
     }
     fn get(&self, name: &str) -> EsResult<Option<Vec<u8>>> {
+        validate_name(name)?;
         let url = format!(
             "{}/storage/v1/b/{}/o/{}?alt=media",
             self.base,
@@ -441,6 +820,7 @@ impl ObjectStore for GcsStore {
         Ok(r)
     }
     fn list(&self, prefix: &str) -> EsResult<Vec<String>> {
+        validate_prefix(prefix)?;
         let mut out = Vec::new();
         let mut token: Option<String> = None;
         loop {
@@ -473,6 +853,7 @@ impl ObjectStore for GcsStore {
         Ok(out)
     }
     fn delete(&self, name: &str) -> EsResult<()> {
+        validate_name(name)?;
         let url = format!("{}/storage/v1/b/{}/o/{}", self.base, self.bucket, enc(&self.full(name)));
         self.retry("delete", || match self.auth(self.agent.delete(&url)).call() {
             Ok(_) | Err(ureq::Error::Status(404, _)) => Ok(()),
@@ -484,7 +865,23 @@ impl ObjectStore for GcsStore {
     }
 }
 
-/// Storage by URL: `file:///path`, `gcs://bucket/prefix?endpoint=http://host:4443`.
+/// Emulator endpoint from the operator's environment (`STORAGE_EMULATOR_HOST`, with or without a scheme).
+fn env_emulator() -> Option<String> {
+    std::env::var("STORAGE_EMULATOR_HOST")
+        .ok()
+        .filter(|h| !h.is_empty())
+        .map(|h| {
+            if h.starts_with("http") {
+                h
+            } else {
+                format!("http://{h}")
+            }
+        })
+}
+
+/// The node's own storage by URL: `file:///path`, `gcs://bucket/prefix?endpoint=http://host:4443`.
+/// The URL comes from the operator (flags / environment), so the endpoint is trusted — and remembered,
+/// so that snapshot repositories may use the same emulator without extra configuration.
 pub fn open(url: &str) -> EsResult<Arc<dyn ObjectStore>> {
     if let Some(p) = url.strip_prefix("file://") {
         return Ok(Arc::new(FsStore::new(p)?));
@@ -495,20 +892,225 @@ pub fn open(url: &str) -> EsResult<Arc<dyn ObjectStore>> {
         let endpoint = q
             .split('&')
             .find_map(|kv| kv.strip_prefix("endpoint="))
+            .filter(|e| !e.is_empty())
             .map(String::from)
-            .or_else(|| {
-                std::env::var("STORAGE_EMULATOR_HOST").ok().map(|h| {
-                    if h.starts_with("http") {
-                        h
-                    } else {
-                        format!("http://{h}")
-                    }
-                })
-            })
-            .unwrap_or_else(|| "https://storage.googleapis.com".into());
-        return Ok(Arc::new(GcsStore::new(&endpoint, bucket, prefix)?));
+            .or_else(env_emulator)
+            .unwrap_or_else(|| format!("https://{GOOGLE_HOST}"));
+        let ep = parse_endpoint(&endpoint)?;
+        if !ep.google {
+            let mut t = TRUSTED_ENDPOINTS.lock().unwrap_or_else(|p| p.into_inner());
+            if !t.contains(&ep.origin) {
+                t.push(ep.origin.clone());
+            }
+        }
+        return Ok(Arc::new(GcsStore::new(&ep.origin, bucket, prefix)?));
     }
     Err(EsError::illegal(format!("unsupported object store url [{url}]")))
+}
+
+// ------------------------------------------------------------------ snapshot repository policy
+
+/// Where client-registered snapshot repositories may point (the `path.repo` idea of Elasticsearch):
+/// a repository definition arrives over the REST API, so without an allowlist it would let any client
+/// read and write arbitrary directories or make the node talk (with its token) to arbitrary hosts.
+#[derive(Debug, Clone, Default)]
+pub struct RepoPolicy {
+    /// Roots under which `fs` repositories may live. Empty — `fs` repositories are rejected.
+    pub path_repo: Vec<PathBuf>,
+    /// Origins of GCS emulators allowed in repository settings, besides the real Google endpoint.
+    pub gcs_endpoints: Vec<String>,
+}
+
+static POLICY: RwLock<Option<RepoPolicy>> = RwLock::new(None);
+/// Emulator endpoints the operator already uses for the node's own storage.
+static TRUSTED_ENDPOINTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn repo_err(msg: impl Into<String>) -> EsError {
+    EsError::new(500, "repository_exception", msg)
+}
+
+fn build_policy(path_repo: &[String], gcs_endpoints: &[String]) -> EsResult<RepoPolicy> {
+    let mut p = RepoPolicy::default();
+    for r in path_repo.iter().map(|r| r.trim()).filter(|r| !r.is_empty()) {
+        let r = Path::new(r);
+        if !r.is_absolute() {
+            return Err(EsError::illegal(format!(
+                "path.repo entry [{}] must be an absolute path",
+                r.display()
+            )));
+        }
+        p.path_repo
+            .push(canonical(r).map_err(|e| EsError::illegal(format!("path.repo entry [{}]: {e}", r.display())))?);
+    }
+    for e in gcs_endpoints.iter().map(|e| e.trim()).filter(|e| !e.is_empty()) {
+        p.gcs_endpoints.push(parse_endpoint(e)?.origin);
+    }
+    Ok(p)
+}
+
+/// Sets the repository policy; called once at startup from the server flags (`--path-repo`, `--gcs-endpoints`).
+/// Until it is called the policy is read from `COREDB_PATH_REPO` / `COREDB_GCS_ENDPOINTS` (comma-separated).
+pub fn configure_repo_policy(path_repo: &[String], gcs_endpoints: &[String]) -> EsResult<()> {
+    let p = build_policy(path_repo, gcs_endpoints)?;
+    *POLICY.write().unwrap_or_else(|p| p.into_inner()) = Some(p);
+    Ok(())
+}
+
+fn env_list(key: &str) -> Vec<String> {
+    std::env::var(key)
+        .map(|v| v.split(',').map(String::from).collect())
+        .unwrap_or_default()
+}
+
+fn repo_policy() -> RepoPolicy {
+    if let Some(p) = POLICY.read().unwrap_or_else(|p| p.into_inner()).as_ref() {
+        return p.clone();
+    }
+    // invalid environment entries are dropped one by one: a typo must not open the policy up
+    let mut p = RepoPolicy::default();
+    for r in env_list("COREDB_PATH_REPO") {
+        if let Ok(mut one) = build_policy(&[r], &[]) {
+            p.path_repo.append(&mut one.path_repo);
+        }
+    }
+    for e in env_list("COREDB_GCS_ENDPOINTS") {
+        if let Ok(mut one) = build_policy(&[], &[e]) {
+            p.gcs_endpoints.append(&mut one.gcs_endpoints);
+        }
+    }
+    p
+}
+
+/// Canonical form of a path whose tail may not exist yet: the deepest existing ancestor is resolved
+/// (symlinks included), the remaining components are appended as they are. `..` is rejected outright.
+fn canonical(p: &Path) -> std::io::Result<PathBuf> {
+    if p.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path must not contain '..'",
+        ));
+    }
+    let mut tail = Vec::new();
+    let mut cur = p;
+    loop {
+        match std::fs::canonicalize(cur) {
+            Ok(mut base) => {
+                base.extend(tail.iter().rev());
+                return Ok(base);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => match (cur.file_name(), cur.parent()) {
+                (Some(name), Some(parent)) => {
+                    tail.push(name.to_os_string());
+                    cur = parent;
+                }
+                _ => return Err(e),
+            },
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// A validated repository target.
+enum RepoTarget {
+    Fs(PathBuf),
+    Gcs {
+        endpoint: String,
+        bucket: String,
+        prefix: String,
+    },
+}
+
+fn resolve_repo(kind: &str, settings: &serde_json::Value, policy: &RepoPolicy) -> EsResult<RepoTarget> {
+    match kind {
+        "fs" => {
+            let loc = settings["location"]
+                .as_str()
+                .filter(|l| !l.is_empty() && !l.contains('\0'))
+                .ok_or_else(|| repo_err("missing location"))?;
+            let denied = || {
+                let why = if policy.path_repo.is_empty() {
+                    "because this setting is empty".to_string()
+                } else {
+                    format!("{:?}", policy.path_repo)
+                };
+                repo_err(format!(
+                    "location [{loc}] doesn't match any of the locations specified by path.repo {why}"
+                ))
+            };
+            let first = policy.path_repo.first().ok_or_else(denied)?;
+            let raw = Path::new(loc);
+            // a relative location is resolved against the first path.repo entry, as in Elasticsearch
+            let abs = if raw.is_absolute() {
+                raw.to_path_buf()
+            } else {
+                first.join(raw)
+            };
+            let real = canonical(&abs).map_err(|_| denied())?;
+            if !policy.path_repo.iter().any(|root| real.starts_with(root)) {
+                return Err(denied());
+            }
+            Ok(RepoTarget::Fs(real))
+        }
+        "gcs" => {
+            let bucket = settings["bucket"].as_str().ok_or_else(|| repo_err("missing bucket"))?;
+            if !valid_bucket(bucket) {
+                return Err(repo_err(format!("invalid bucket name [{}]", bucket.escape_debug())));
+            }
+            let prefix = settings["base_path"].as_str().unwrap_or("").trim_matches('/');
+            if !prefix.is_empty() {
+                validate_name(prefix).map_err(|e| repo_err(format!("invalid base_path: {}", e.reason)))?;
+            }
+            let ep = match settings["endpoint"].as_str().filter(|e| !e.is_empty()) {
+                Some(e) => {
+                    let ep = parse_endpoint(e).map_err(|e| repo_err(e.reason))?;
+                    let trusted = ep.google
+                        || policy.gcs_endpoints.contains(&ep.origin)
+                        || TRUSTED_ENDPOINTS
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .contains(&ep.origin)
+                        || env_emulator()
+                            .and_then(|h| parse_endpoint(&h).ok())
+                            .is_some_and(|h| h == ep);
+                    if !trusted {
+                        return Err(repo_err(format!(
+                            "endpoint [{}] is not allowed: only https://{GOOGLE_HOST} and the endpoints listed in gcs.endpoints may be used",
+                            ep.origin
+                        )));
+                    }
+                    ep
+                }
+                // no endpoint in the settings: the operator's emulator if configured, the real GCS otherwise
+                None => parse_endpoint(&env_emulator().unwrap_or_else(|| format!("https://{GOOGLE_HOST}")))
+                    .map_err(|e| repo_err(e.reason))?,
+            };
+            Ok(RepoTarget::Gcs {
+                endpoint: ep.origin,
+                bucket: bucket.to_string(),
+                prefix: prefix.to_string(),
+            })
+        }
+        other => Err(repo_err(format!("repository type [{other}] does not exist"))),
+    }
+}
+
+/// Checks repository settings against the policy without touching the storage (used before the
+/// definition is written into the cluster state).
+pub fn validate_repo(kind: &str, settings: &serde_json::Value) -> EsResult<()> {
+    resolve_repo(kind, settings, &repo_policy()).map(|_| ())
+}
+
+/// Opens a client-registered snapshot repository. The policy is enforced on every open, so a definition
+/// that is already in the cluster state cannot bypass it either.
+pub fn open_repo(kind: &str, settings: &serde_json::Value) -> EsResult<Arc<dyn ObjectStore>> {
+    Ok(match resolve_repo(kind, settings, &repo_policy())? {
+        RepoTarget::Fs(p) => Arc::new(FsStore::new(p)?),
+        RepoTarget::Gcs {
+            endpoint,
+            bucket,
+            prefix,
+        } => Arc::new(GcsStore::new(&endpoint, &bucket, &prefix)?),
+    })
 }
 
 #[allow(dead_code)]
@@ -519,9 +1121,14 @@ pub fn crc(data: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tmp(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("objst-{tag}-{}", crate::util::new_id()))
+    }
+
     #[test]
     fn fs_store_roundtrip() {
-        let d = std::env::temp_dir().join(format!("objst-{}", crate::util::new_id()));
+        let d = tmp("rt");
         let s = FsStore::new(&d).unwrap();
         s.put("a/b/c.bin", b"hello").unwrap();
         s.put("a/x.bin", b"x").unwrap();
@@ -534,5 +1141,234 @@ mod tests {
         s.delete("a/x.bin").unwrap();
         assert_eq!(s.list("a/").unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn durable_put_is_atomic_and_leaves_no_temp_files() {
+        let d = tmp("dur");
+        let s = FsStore::with_durability(&d, true).unwrap();
+        s.put("idx/u/0/wal/000001.bin", b"one").unwrap();
+        s.put("idx/u/0/wal/000001.bin", b"two").unwrap();
+        s.put_stream("idx/u/0/seg-1.seg", &mut &b"stream"[..], 6).unwrap();
+        assert_eq!(s.get("idx/u/0/wal/000001.bin").unwrap().unwrap(), b"two");
+        assert_eq!(s.head("idx/u/0/seg-1.seg").unwrap(), Some(6));
+        assert_eq!(s.head("idx/u/0").unwrap(), None, "a directory is not an object");
+        let on_disk: Vec<_> = std::fs::read_dir(d.join("idx/u/0/wal"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(on_disk.len(), 1, "{on_disk:?}");
+        // the directory is removed behind the store's back (index deletion): the next put recreates it
+        std::fs::remove_dir_all(d.join("idx")).unwrap();
+        s.put("idx/u/0/wal/000002.bin", b"x").unwrap();
+        assert_eq!(s.list("idx/").unwrap(), vec!["idx/u/0/wal/000002.bin".to_string()]);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn put_if_absent_creates_exactly_once() {
+        let d = tmp("excl");
+        let s = Arc::new(FsStore::new(&d).unwrap());
+        let wins: usize = std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..8u8)
+                .map(|i| {
+                    let s = s.clone();
+                    sc.spawn(move || s.put_if_absent("lock", &[i]).unwrap() as usize)
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).sum()
+        });
+        assert_eq!(wins, 1);
+        assert_eq!(s.get("lock").unwrap().unwrap().len(), 1);
+        assert_eq!(
+            s.list("").unwrap(),
+            vec!["lock".to_string()],
+            "losers leave no temp files"
+        );
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn names_cannot_escape_the_root() {
+        let d = tmp("esc");
+        let s = FsStore::new(d.join("root")).unwrap();
+        std::fs::write(d.join("secret"), b"s").unwrap();
+        for bad in [
+            "",
+            "/etc/passwd",
+            "../secret",
+            "a/../../secret",
+            "a//b",
+            "a/./b",
+            "a/",
+            "a\\b",
+            "a\0b",
+            ".tmp-x",
+            "a/.tmp-1",
+        ] {
+            assert!(validate_name(bad).is_err(), "{bad:?}");
+            assert!(s.put(bad, b"x").is_err(), "{bad:?}");
+            assert!(s.get(bad).is_err(), "{bad:?}");
+            assert!(s.head(bad).is_err(), "{bad:?}");
+            assert!(s.delete(bad).is_err(), "{bad:?}");
+            assert!(s.open(bad).is_err(), "{bad:?}");
+        }
+        for bad in ["../", "/", "a/../b", "a//b", ".."] {
+            assert!(s.list(bad).is_err(), "{bad:?}");
+        }
+        validate_name("idx/uuid/0/seg-00000001.seg").unwrap();
+        assert_eq!(std::fs::read(d.join("secret")).unwrap(), b"s");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn list_is_scoped_to_the_prefix_directory_and_ignores_symlinks() {
+        let d = tmp("ls");
+        let s = FsStore::new(d.join("root")).unwrap();
+        for n in [
+            "snap-a.json",
+            "snap-b.json",
+            "blobs/x.seg",
+            "idx/u/0/manifest-1.json",
+            "idx/u/0/manifest-2.json",
+            "idx/u/0/wal/1.bin",
+            "idx/u/10/manifest-1.json",
+        ] {
+            s.put(n, b"x").unwrap();
+        }
+        assert_eq!(s.list("snap-").unwrap(), vec!["snap-a.json", "snap-b.json"]);
+        assert_eq!(
+            s.list("idx/u/0/manifest-").unwrap(),
+            vec!["idx/u/0/manifest-1.json", "idx/u/0/manifest-2.json"]
+        );
+        assert_eq!(s.list("idx/u/0/").unwrap().len(), 3);
+        assert_eq!(s.list("idx/u/1").unwrap(), vec!["idx/u/10/manifest-1.json"]);
+        assert_eq!(s.list("nope/").unwrap(), Vec::<String>::new());
+        assert_eq!(s.list("").unwrap().len(), 7);
+        #[cfg(unix)]
+        {
+            std::fs::create_dir_all(d.join("outside")).unwrap();
+            std::fs::write(d.join("outside/secret"), b"s").unwrap();
+            std::os::unix::fs::symlink(d.join("outside"), d.join("root/blobs/link")).unwrap();
+            std::os::unix::fs::symlink(d.join("outside/secret"), d.join("root/blobs/file-link")).unwrap();
+            assert_eq!(s.list("blobs/").unwrap(), vec!["blobs/x.seg"]);
+            assert_eq!(s.head("blobs/file-link").unwrap(), None);
+        }
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn endpoint_is_parsed_not_substring_matched() {
+        let g = parse_endpoint("https://storage.googleapis.com").unwrap();
+        assert!(g.google);
+        assert_eq!(g.origin, "https://storage.googleapis.com");
+        assert!(parse_endpoint("HTTPS://Storage.GoogleApis.com:443/").unwrap().google);
+        let e = parse_endpoint("http://fake-gcs:4443").unwrap();
+        assert!(!e.google);
+        assert_eq!(e.origin, "http://fake-gcs:4443");
+        assert!(!parse_endpoint("http://[::1]:4443").unwrap().google);
+        // look-alikes are plain emulators (never get the token) …
+        for other in [
+            "https://storage.googleapis.com.evil.net",
+            "https://evil-storage.googleapis.com",
+            "http://googleapis.com.evil:80",
+        ] {
+            assert!(!parse_endpoint(other).unwrap().google, "{other}");
+        }
+        // … and everything that is not scheme://host[:port] is rejected
+        for bad in [
+            "http://attacker/googleapis.com",
+            "http://evil.net/?x=storage.googleapis.com",
+            "https://storage.googleapis.com@evil.net",
+            "https://evil.net#storage.googleapis.com",
+            "http://storage.googleapis.com",
+            "https://storage.googleapis.com:8443",
+            "ftp://host",
+            "host:4443",
+            "http://",
+            "http://host:0",
+            "http://host:99999",
+            "http://ho st",
+            "http://a..b",
+        ] {
+            assert!(parse_endpoint(bad).is_err(), "{bad}");
+        }
+        assert!(GcsStore::new("http://attacker/googleapis.com", "bucket", "").is_err());
+        assert!(GcsStore::new("http://fake-gcs:4443", "bucket", "p").unwrap().emulator);
+        assert!(
+            !GcsStore::new("https://storage.googleapis.com", "bucket", "p")
+                .unwrap()
+                .emulator
+        );
+        assert!(GcsStore::new("http://fake-gcs:4443", "b/../x", "").is_err());
+        assert!(GcsStore::new("http://fake-gcs:4443", "bucket", "../up").is_err());
+    }
+
+    #[test]
+    fn fs_repositories_must_live_under_path_repo() {
+        let d = tmp("pol");
+        std::fs::create_dir_all(d.join("repos")).unwrap();
+        std::fs::create_dir_all(d.join("other")).unwrap();
+        let root = d.join("repos").to_string_lossy().to_string();
+        let loc = |l: String| serde_json::json!({ "location": l });
+        // empty allowlist: fs repositories are off
+        let none = RepoPolicy::default();
+        let e = resolve_repo("fs", &loc(format!("{root}/a")), &none).err().unwrap();
+        assert!(e.reason.contains("because this setting is empty"), "{}", e.reason);
+        let p = build_policy(std::slice::from_ref(&root), &[]).unwrap();
+        assert!(matches!(
+            resolve_repo("fs", &loc(format!("{root}/a/b")), &p),
+            Ok(RepoTarget::Fs(_))
+        ));
+        // relative locations resolve against the first root
+        match resolve_repo("fs", &loc("nightly".into()), &p).ok().unwrap() {
+            RepoTarget::Fs(path) => assert!(path.ends_with("repos/nightly")),
+            _ => panic!(),
+        }
+        for bad in [
+            d.join("other").to_string_lossy().to_string(),
+            "/etc".to_string(),
+            format!("{root}/../other"),
+            format!("{root}-sibling"),
+            "../other".to_string(),
+            String::new(),
+        ] {
+            assert!(resolve_repo("fs", &loc(bad.clone()), &p).is_err(), "{bad}");
+        }
+        #[cfg(unix)]
+        {
+            // a symlink inside the root that points outside is resolved before the check
+            std::os::unix::fs::symlink(d.join("other"), d.join("repos/escape")).unwrap();
+            assert!(resolve_repo("fs", &loc(format!("{root}/escape/x")), &p).is_err());
+        }
+        assert!(resolve_repo("fs", &serde_json::json!({}), &p).is_err());
+        assert!(resolve_repo("s3", &serde_json::json!({}), &p).is_err());
+        assert!(build_policy(&["relative/root".into()], &[]).is_err());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn gcs_repositories_may_only_use_allowed_endpoints() {
+        let p = build_policy(&[], &["http://fake-gcs:4443/".into()]).unwrap();
+        let repo = |e: &str| serde_json::json!({"bucket": "snapshots", "base_path": "prod", "endpoint": e});
+        assert!(resolve_repo("gcs", &repo("http://fake-gcs:4443"), &p).is_ok());
+        assert!(resolve_repo("gcs", &repo("https://storage.googleapis.com"), &p).is_ok());
+        for bad in [
+            "http://attacker/googleapis.com",
+            "http://attacker:80",
+            "http://fake-gcs:4444",
+            "https://storage.googleapis.com.evil.net",
+        ] {
+            assert!(resolve_repo("gcs", &repo(bad), &p).is_err(), "{bad}");
+        }
+        assert!(resolve_repo("gcs", &serde_json::json!({"bucket": "../x"}), &p).is_err());
+        assert!(resolve_repo(
+            "gcs",
+            &serde_json::json!({"bucket": "snapshots", "base_path": "a/../../b"}),
+            &p
+        )
+        .is_err());
+        assert!(resolve_repo("gcs", &serde_json::json!({"base_path": "a"}), &p).is_err());
     }
 }

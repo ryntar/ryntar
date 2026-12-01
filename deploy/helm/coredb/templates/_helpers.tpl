@@ -3,7 +3,16 @@
 {{- $root := . -}}
 {{- range $i, $e := until $n -}}{{ if $i }},{{ end }}{{ $root.Release.Name }}-master-{{ $i }}={{ $root.Release.Name }}-master-{{ $i }}.{{ $root.Release.Name }}-master.{{ $root.Release.Namespace }}.svc:9200{{- end -}}
 {{- end -}}
+{{- define "coredb.clusterSecretName" -}}
+{{- default (printf "%s-cluster" .Release.Name) .Values.clusterSecret.existingSecret -}}
+{{- end -}}
 {{- define "coredb.env" -}}
+- name: COREDB_CLUSTER_SECRET
+  valueFrom: {secretKeyRef: {name: {{ include "coredb.clusterSecretName" . }}, key: secret}}
+{{- if .Values.auth.existingSecret }}
+- name: COREDB_AUTH_FILE
+  value: /etc/coredb/auth/credentials
+{{- end }}
 - name: POD_NAME
   valueFrom: {fieldRef: {fieldPath: metadata.name}}
 - name: NODE_NAME
@@ -19,6 +28,8 @@
   value: {{ printf "%s?endpoint=%s" .Values.storage.url .Values.storage.endpoint | quote }}
 - name: COREDB_CLUSTER_NAME
   value: {{ .Values.clusterName | quote }}
+- name: COREDB_DESTRUCTIVE_REQUIRES_NAME
+  value: {{ .Values.destructiveRequiresName | quote }}
 - name: COREDB_LOG_LEVEL
   value: {{ .Values.logLevel | quote }}
 - name: COREDB_LOG_FORMAT
@@ -44,17 +55,29 @@
 {{- end -}}
 {{- define "coredb.probes" -}}
 startupProbe:
-  httpGet: {path: /_internal/ping, port: http}
+  httpGet: {path: /_health/live, port: http}
   periodSeconds: 2
   failureThreshold: 60
 livenessProbe:
-  httpGet: {path: /_internal/ping, port: http}
+  httpGet: {path: /_health/live, port: http}
   periodSeconds: 10
   timeoutSeconds: 3
   failureThreshold: 3
 readinessProbe:
   # not ready until it has downloaded and started its shard copies (and while being drained from the cluster)
-  httpGet: {path: /_internal/ready, port: http}
+  httpGet: {path: /_health/ready, port: http}
   periodSeconds: 2
   failureThreshold: 2
+{{- end -}}
+
+{{- define "coredb.authVolumeMount" -}}
+{{- if .Values.auth.existingSecret }}
+- {name: auth, mountPath: /etc/coredb/auth, readOnly: true}
+{{- end }}
+{{- end -}}
+{{- define "coredb.authVolume" -}}
+{{- if .Values.auth.existingSecret }}
+- name: auth
+  secret: {secretName: {{ .Values.auth.existingSecret }}, defaultMode: 0440}
+{{- end }}
 {{- end -}}

@@ -517,6 +517,10 @@ impl FaultyStorage {
         self.reads_left.store(n, Ordering::SeqCst);
     }
     /// Corrupt every `n`-th read (0 — turn off).
+    /// Reads counted so far while corruption injection is on (lets a test measure reads per operation).
+    pub fn reads_counted(&self) -> i64 {
+        self.read_counter.load(Ordering::Relaxed)
+    }
     pub fn corrupt_every(&self, n: i64) {
         self.corrupt_every.store(n, Ordering::SeqCst);
     }

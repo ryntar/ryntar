@@ -46,6 +46,7 @@ spec:
         {{- end }}
     spec:
       terminationGracePeriodSeconds: {{ .Values.data.terminationGracePeriodSeconds }}
+      securityContext: {{ toYaml .Values.podSecurityContext | nindent 8 }}
       affinity:
         podAntiAffinity:
           {{- if eq .Values.data.podAntiAffinity "required" }}
@@ -76,7 +77,12 @@ spec:
           ports: [{name: http, containerPort: 9200}]
 {{ include "coredb.probes" . | indent 10 }}
           resources: {{ toYaml .Values.data.resources | nindent 12 }}
-          volumeMounts: [{name: data, mountPath: /data}]
+          securityContext: {{ toYaml .Values.securityContext | nindent 12 }}
+          volumeMounts:
+            - {name: data, mountPath: /data}
+{{ include "coredb.authVolumeMount" . | indent 12 }}
+      volumes:
+{{ include "coredb.authVolume" . | indent 8 }}
   volumeClaimTemplates:
     - metadata: {name: data}
       spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: {{ .Values.data.persistence.size }}}}}
@@ -100,10 +106,12 @@ spec:
       labels: {app: coredb, role: coordinator, client: "true"}
       annotations: {prometheus.io/scrape: "true", prometheus.io/port: "9200", prometheus.io/path: /_prometheus/metrics}
     spec:
+      securityContext: {{ toYaml .Values.podSecurityContext | nindent 8 }}
       containers:
         - name: coredb
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
-          args: ["--http-addr", "0.0.0.0:9200", "--data-dir", "/tmp/coredb", "--roles", "coordinator",
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["--http-addr", "0.0.0.0:9200", "--data-dir", "/data", "--roles", "coordinator",
                  "--advertise", "$(POD_IP):9200", "--memory-limit", "60%"]
           env:
             - name: POD_IP
@@ -112,4 +120,12 @@ spec:
           ports: [{name: http, containerPort: 9200}]
 {{ include "coredb.probes" . | indent 10 }}
           resources: {{ toYaml .Values.coordinator.resources | nindent 12 }}
+          securityContext: {{ toYaml .Values.securityContext | nindent 12 }}
+          volumeMounts:
+            # a coordinator keeps no data; the directory holds its node identity and cluster-state cache
+            - {name: data, mountPath: /data}
+{{ include "coredb.authVolumeMount" . | indent 12 }}
+      volumes:
+        - {name: data, emptyDir: {}}
+{{ include "coredb.authVolume" . | indent 8 }}
 {{- end }}

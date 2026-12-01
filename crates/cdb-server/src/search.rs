@@ -73,6 +73,35 @@ pub struct Highlight {
     pub fragments: usize,
 }
 
+/// Position of the last hit of a scroll page in the total hit order (sort keys, then shard, then document).
+/// The next page is "everything after it": each page costs a top-`size` selection, however deep the scroll is,
+/// instead of re-selecting `offset + size` hits and throwing the first `offset` away.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+pub struct Cursor {
+    pub keys: Vec<SK>,
+    pub shard_idx: usize,
+    pub doc: i64,
+}
+
+impl Cursor {
+    pub fn of(c: &Cand) -> Cursor {
+        Cursor {
+            keys: c.keys.clone(),
+            shard_idx: c.shard_idx,
+            doc: c.doc,
+        }
+    }
+
+    /// Whether a hit comes strictly after the cursor. The order is the one hits are merged in (`cand_cmp`).
+    fn admits(&self, specs: &[SortSpec], keys: &[SK], shard_idx: usize, doc: i64) -> bool {
+        match cmp_keys(specs, keys, &self.keys) {
+            Ordering::Greater => true,
+            Ordering::Less => false,
+            Ordering::Equal => (shard_idx, doc) > (self.shard_idx, self.doc),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SearchReq {
     pub query: Q,
@@ -87,6 +116,8 @@ pub struct SearchReq {
     pub aggs: Option<J>,
     pub track_scores: bool,
     pub post_filter: Option<Q>,
+    /// Scroll continuation (never set from a request body): only hits after this position are returned.
+    pub cursor: Option<Cursor>,
 }
 
 fn parse_sort_item(v: &J) -> EsResult<SortSpec> {
@@ -287,6 +318,7 @@ impl SearchReq {
             aggs: o.get("aggs").or(o.get("aggregations")).cloned(),
             track_scores: o.get("track_scores").and_then(|x| x.as_bool()).unwrap_or(false),
             post_filter: o.get("post_filter").map(query::parse).transpose()?,
+            cursor: None,
         })
     }
 
@@ -447,6 +479,11 @@ pub fn after_keys(specs: &[SortSpec], vals: &[J]) -> EsResult<Vec<SK>> {
         .zip(vals)
         .map(|(s, v)| {
             Ok(match (&s.field, v) {
+                (SortField::Score, J::String(x)) => SK::Score(
+                    x.trim()
+                        .parse()
+                        .map_err(|_| EsError::illegal("Failed to parse search_after value for field [_score]."))?,
+                ),
                 (SortField::Score, v) => SK::Score(v.as_f64().unwrap_or(0.0) as f32),
                 (_, J::Null) => SK::S(None),
                 (_, J::String(x)) if x == "Infinity" => SK::F(f64::INFINITY),
@@ -461,13 +498,69 @@ pub fn after_keys(specs: &[SortSpec], vals: &[J]) -> EsResult<Vec<SK>> {
         .collect()
 }
 
-fn normalize_after(a: &SK, k: &SK) -> SK {
-    // a numeric search_after key may arrive as an integer while the field is double (and vice versa)
-    match (a, k) {
-        (SK::I(x), SK::F(_)) => SK::F(*x as f64),
-        (SK::F(x), SK::I(_)) => SK::I(*x as i64),
-        _ => a.clone(),
-    }
+/// search_after keys brought to the key types of a segment. The coordinator parses the values without a
+/// mapping (`after_keys`), so a number may arrive for a keyword sort, a string (a numeral or a formatted date)
+/// for a numeric or date sort, an integer for a double field. Done once per segment, not per row.
+fn after_for_segment(specs: &[SortSpec], after: &[SK], srcs: &[KeySrc]) -> EsResult<Vec<SK>> {
+    let bad = |i: usize| {
+        let field = match &specs[i].field {
+            SortField::Field(f) => f.as_str(),
+            SortField::Score => "_score",
+            SortField::Doc => "_doc",
+            SortField::ShardDoc => "_shard_doc",
+        };
+        EsError::illegal(format!("Failed to parse search_after value for field [{field}]."))
+    };
+    let float_text = |x: f64| {
+        if x == f64::INFINITY {
+            "Infinity".to_string()
+        } else if x == f64::NEG_INFINITY {
+            "-Infinity".to_string()
+        } else {
+            x.to_string()
+        }
+    };
+    after
+        .iter()
+        .zip(srcs)
+        .enumerate()
+        .map(|(i, (a, src))| {
+            // the kind of key this source produces, and its "missing" key (what null stands for)
+            let (like, missing) = match src {
+                KeySrc::Score => (SK::Score(0.0), None),
+                KeySrc::Doc | KeySrc::ShardDoc => (SK::I(0), None),
+                KeySrc::F(_, m) => (SK::F(0.0), Some(m.clone())),
+                KeySrc::I(_, m) => (SK::I(0), Some(m.clone())),
+                KeySrc::S(_, m) => (SK::S(None), Some(SK::S(m.clone()))),
+                KeySrc::Missing(m) => (m.clone(), Some(m.clone())),
+            };
+            Ok(match (a, &like) {
+                (SK::S(None), _) => missing.unwrap_or(SK::S(None)),
+                (SK::I(x), SK::F(_)) => SK::F(*x as f64),
+                (SK::F(x), SK::I(_)) => SK::I(*x as i64),
+                (SK::S(Some(s)), SK::F(_)) => SK::F(s.trim().parse().map_err(|_| bad(i))?),
+                (SK::S(Some(s)), SK::I(_)) => {
+                    let s = s.trim();
+                    let v = match s {
+                        "true" => Some(1),
+                        "false" => Some(0),
+                        _ => s
+                            .parse::<i64>()
+                            .ok()
+                            .or_else(|| crate::index::parse_date_str(s))
+                            .or_else(|| s.parse::<f64>().ok().map(|x| x as i64)),
+                    };
+                    SK::I(v.ok_or_else(|| bad(i))?)
+                }
+                (SK::I(x), SK::S(_)) => SK::S(Some(Arc::from(x.to_string().as_str()))),
+                (SK::F(x), SK::S(_)) => SK::S(Some(Arc::from(float_text(*x).as_str()))),
+                (SK::I(x), SK::Score(_)) => SK::Score(*x as f32),
+                (SK::F(x), SK::Score(_)) => SK::Score(*x as f32),
+                (SK::S(Some(s)), SK::Score(_)) => SK::Score(s.trim().parse().map_err(|_| bad(i))?),
+                _ => a.clone(),
+            })
+        })
+        .collect()
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -489,12 +582,7 @@ pub fn run_shard(
 ) -> EsResult<ShardResult> {
     let mapping = t.index.mapping();
     let need_scores = req.needs_scores();
-    let ctx = ShardCtx {
-        index: &t.index,
-        snap: &t.snap,
-        mapping: &mapping,
-        scores: need_scores,
-    };
+    let ctx = ShardCtx::new(&t.index, &t.snap, &mapping, need_scores);
     let mut total = 0u64;
     let mut cands: Vec<Cand> = Vec::new();
     let mut max_score = f32::NEG_INFINITY;
@@ -506,6 +594,7 @@ pub fn run_shard(
     if agg.is_none()
         && req.post_filter.is_none()
         && after.is_none()
+        && req.cursor.is_none()
         && k > 0
         && need_scores
         && specs.len() == 1
@@ -613,8 +702,9 @@ pub fn run_shard(
         total += docs.len();
         if k > 0 {
             let srcs = key_sources(specs, &ctx, st)?;
+            let after_seg = after.map(|a| after_for_segment(specs, a, &srcs)).transpose()?;
             let mut taken = 0usize;
-            if after.is_none() && !presorted {
+            if after.is_none() && req.cursor.is_none() && !presorted {
                 // top-k selection by rows: compare directly by columns (key by key, without a key vector
                 // per row); keys are created only for the k selected segment rows
                 let sd = |row: u32| ((shard_idx as i64) << 32) | (doc_base + row as i64);
@@ -686,9 +776,13 @@ pub fn run_shard(
                     }
                 }
                 let keys = make_keys(&srcs, row, score, doc, ((shard_idx as i64) << 32) | doc);
-                if let Some(a) = after {
-                    let a2: Vec<SK> = a.iter().zip(&keys).map(|(x, k)| normalize_after(x, k)).collect();
-                    if cmp_keys(specs, &keys, &a2) != Ordering::Greater {
+                if let Some(a) = &after_seg {
+                    if cmp_keys(specs, &keys, a) != Ordering::Greater {
+                        continue;
+                    }
+                }
+                if let Some(c) = &req.cursor {
+                    if !c.admits(specs, &keys, shard_idx, doc) {
                         continue;
                     }
                 }
@@ -1148,8 +1242,8 @@ pub fn fetch(targets: &[Target], page: &[Cand], req: &SearchReq, specs: &[SortSp
             match &req.source {
                 SourceFilter::All => {
                     // _source without parsing: the original bytes are inserted into the response as is (util::to_json_bytes)
-                    let mut t = String::with_capacity(raw.len() + crate::util::RAW_MARK.len());
-                    t.push_str(crate::util::RAW_MARK);
+                    let mut t = String::with_capacity(raw.len() + crate::util::raw_mark().len());
+                    t.push_str(crate::util::raw_mark());
                     t.push_str(
                         std::str::from_utf8(&raw)
                             .map_err(|e| EsError::new(500, "exception", e.to_string()))?
@@ -1169,12 +1263,7 @@ pub fn fetch(targets: &[Target], page: &[Cand], req: &SearchReq, specs: &[SortSp
         }
         if let Some(hl) = &req.highlight {
             let mapping = t.index.mapping();
-            let ctx = ShardCtx {
-                index: &t.index,
-                snap: &t.snap,
-                mapping: &mapping,
-                scores: false,
-            };
+            let ctx = ShardCtx::new(&t.index, &t.snap, &mapping, false);
             let mut hm = Map::new();
             for (pat, opts) in &hl.fields {
                 for f in mapping.matching(pat) {
@@ -1576,4 +1665,362 @@ fn unified_passages(
             )
         })
         .collect()
+}
+
+#[cfg(test)]
+mod request_limit_tests {
+    use super::*;
+    use crate::api::{Server, ServerConf};
+    use crate::http::Request;
+    use crate::index::Dv;
+    use crate::query::limits;
+    use serde_json::json;
+
+    fn spec(field: SortField) -> SortSpec {
+        SortSpec {
+            field,
+            desc: false,
+            missing_first: false,
+            missing_value: None,
+        }
+    }
+
+    #[test]
+    fn search_after_is_converted_to_the_segment_key_types() {
+        let ints = Arc::new(Dv::I {
+            vals: vec![1, 2],
+            valid: None,
+        });
+        let floats = Arc::new(Dv::F {
+            vals: vec![1.0, 2.0],
+            valid: None,
+        });
+        let words = Arc::new(Dv::K {
+            codes: vec![0, 0],
+            valid: None,
+            dict: Arc::new(vec![Arc::from("a")]),
+        });
+        let f = |n: &str| spec(SortField::Field(n.into()));
+        let specs = vec![
+            f("i"),
+            f("f"),
+            f("k"),
+            spec(SortField::Score),
+            spec(SortField::ShardDoc),
+        ];
+        let srcs = vec![
+            KeySrc::I(ints, SK::I(i64::MAX)),
+            KeySrc::F(floats, SK::F(f64::INFINITY)),
+            KeySrc::S(words, None),
+            KeySrc::Score,
+            KeySrc::ShardDoc,
+        ];
+        let conv = |vals: J| -> EsResult<Vec<SK>> {
+            let after = after_keys(&specs, vals.as_array().unwrap())?;
+            after_for_segment(&specs, &after, &srcs)
+        };
+        // the natural forms
+        assert_eq!(
+            conv(json!([5, 1.5, "x", 0.5, 7])).unwrap(),
+            vec![
+                SK::I(5),
+                SK::F(1.5),
+                SK::S(Some(Arc::from("x"))),
+                SK::Score(0.5),
+                SK::I(7)
+            ]
+        );
+        // numbers as strings for numeric sorts, numbers for a keyword sort, an integer for a double field
+        assert_eq!(
+            conv(json!(["5", "1.5", 12, "0.5", "7"])).unwrap(),
+            vec![
+                SK::I(5),
+                SK::F(1.5),
+                SK::S(Some(Arc::from("12"))),
+                SK::Score(0.5),
+                SK::I(7)
+            ]
+        );
+        assert_eq!(
+            conv(json!([2.0, 3, 1.5, 1, 1])).unwrap()[..3],
+            [SK::I(2), SK::F(3.0), SK::S(Some(Arc::from("1.5")))]
+        );
+        // a formatted date for a date (long) sort, null → the "missing" key of the field
+        let d = conv(json!(["2024-01-02T00:00:00.000Z", null, null, 1, 1])).unwrap();
+        assert_eq!(
+            d[0],
+            SK::I(crate::index::parse_date_str("2024-01-02T00:00:00.000Z").unwrap())
+        );
+        assert_eq!(d[1], SK::F(f64::INFINITY));
+        assert_eq!(d[2], SK::S(None));
+        // what cannot be a key of the field is a 400, not a silently empty page
+        let e = conv(json!(["abc", 1, "x", 1, 1])).unwrap_err();
+        assert_eq!((e.status, e.typ.as_str()), (400, "illegal_argument_exception"));
+        assert!(e.reason.contains("[i]"));
+        assert!(conv(json!([1, "abc", "x", 1, 1])).is_err());
+    }
+
+    fn server() -> (Server, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("cdbs-limits-{}", crate::util::new_id()));
+        let storage: Arc<dyn cdb_format::storage::Storage> =
+            Arc::new(cdb_format::storage::LocalFs::new(&dir).expect("fs"));
+        let budget = cdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
+        let cache = cdb_format::BlockCache::new(64 << 20, budget.clone());
+        let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().expect("pool"));
+        let conf = ServerConf {
+            version: "9.5.7".into(),
+            cluster_name: "t".into(),
+            node_name: "n".into(),
+        };
+        (Server::new(conf, storage, cache, pool, budget), dir)
+    }
+
+    fn call(s: &Server, method: &str, path_q: &str, body: &str) -> (u16, J) {
+        let (path, q) = path_q.split_once('?').unwrap_or((path_q, ""));
+        let query = q
+            .split('&')
+            .filter(|x| !x.is_empty())
+            .map(|kv| match kv.split_once('=') {
+                Some((k, v)) => (k.to_string(), v.to_string()),
+                None => (kv.to_string(), String::new()),
+            })
+            .collect();
+        let req = Request {
+            method: method.into(),
+            path: path.into(),
+            query,
+            headers: vec![],
+            body: body.as_bytes().to_vec(),
+        };
+        let r = s.handle(&req);
+        (r.status, serde_json::from_slice(&r.body).unwrap_or(J::Null))
+    }
+
+    /// One shard, two segments: docs d0..d19 with k = g{i % 5}, n = i, v = i + 0.25, t = text.
+    fn seeded() -> (Server, std::path::PathBuf) {
+        let (s, dir) = server();
+        let (st, _) = call(
+            &s,
+            "PUT",
+            "/x",
+            r#"{"settings":{"number_of_shards":1},"mappings":{"properties":{
+                "k":{"type":"keyword"},"n":{"type":"long"},"v":{"type":"double"},"t":{"type":"text"}}}}"#,
+        );
+        assert_eq!(st, 200);
+        for half in 0..2 {
+            let mut b = String::new();
+            for i in (half * 10)..(half * 10 + 10) {
+                b.push_str(&format!("{{\"index\":{{\"_index\":\"x\",\"_id\":\"d{i}\"}}}}\n"));
+                b.push_str(&format!(
+                    "{{\"k\":\"g{}\",\"n\":{i},\"v\":{i}.25,\"t\":\"word{} common\"}}\n",
+                    i % 5,
+                    i % 3
+                ));
+            }
+            let (st, r) = call(&s, "POST", "/_bulk?refresh=true", &b);
+            assert_eq!((st, r["errors"].as_bool()), (200, Some(false)), "{r}");
+        }
+        (s, dir)
+    }
+
+    fn search(s: &Server, body: J) -> (u16, J) {
+        call(s, "POST", "/x/_search", &body.to_string())
+    }
+
+    fn ids(r: &J) -> Vec<String> {
+        let mut v: Vec<String> = r["hits"]["hits"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|h| h["_id"].as_str().map(String::from)).collect())
+            .unwrap_or_default();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn id_metafield_queries_use_the_id_map() {
+        let (s, dir) = seeded();
+        let q = |query: J| search(&s, json!({"query": query, "size": 50}));
+        assert_eq!(ids(&q(json!({"term": {"_id": "d3"}})).1), vec!["d3"]);
+        assert_eq!(ids(&q(json!({"term": {"_id": {"value": "d13"}}})).1), vec!["d13"]);
+        assert_eq!(
+            ids(&q(json!({"terms": {"_id": ["d1", "d12", "nope"]}})).1),
+            vec!["d1", "d12"]
+        );
+        assert_eq!(ids(&q(json!({"match": {"_id": "d7"}})).1), vec!["d7"]);
+        assert!(ids(&q(json!({"term": {"_id": "missing"}})).1).is_empty());
+        // prefix: d1 and d10..d19
+        assert_eq!(ids(&q(json!({"prefix": {"_id": "d1"}})).1).len(), 11);
+        assert_eq!(
+            q(json!({"exists": {"field": "_id"}})).1["hits"]["total"]["value"],
+            json!(20)
+        );
+        // inside a bool filter, and negated
+        let r = q(json!({"bool": {"filter": [{"term": {"k": "g1"}}, {"terms": {"_id": ["d1", "d2", "d6"]}}]}})).1;
+        assert_eq!(ids(&r), vec!["d1", "d6"]);
+        let r = q(json!({"bool": {"must_not": [{"prefix": {"_id": "d1"}}]}})).1;
+        assert_eq!(r["hits"]["total"]["value"], json!(9));
+        // a deleted document is not found by its id
+        assert_eq!(call(&s, "DELETE", "/x/_doc/d3?refresh=true", "").0, 200);
+        assert!(ids(&q(json!({"term": {"_id": "d3"}})).1).is_empty());
+        // range over _id is rejected, as in ES
+        let (st, r) = q(json!({"range": {"_id": {"gte": "d1"}}}));
+        assert_eq!(st, 400, "{r}");
+        assert!(r.to_string().contains("does not support range queries"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn keyword_term_score_uses_shard_statistics_once() {
+        let (s, dir) = seeded();
+        let (st, r) = search(&s, json!({"query": {"term": {"k": "g1"}}, "size": 50}));
+        assert_eq!(st, 200);
+        let hits = r["hits"]["hits"].as_array().unwrap();
+        // df = 4 of 20 docs with the field, over both segments
+        let expect = crate::text::Bm25::new(1.0, crate::text::idf(4, 20), 20, 20).score(1.0, 1);
+        assert_eq!(hits.len(), 4);
+        for h in hits {
+            let got = h["_score"].as_f64().unwrap() as f32;
+            assert!((got - expect).abs() < 1e-6, "score {got}, expected {expect}");
+        }
+        // a value absent from the dictionaries
+        assert_eq!(
+            search(&s, json!({"query": {"term": {"k": "zzz"}}})).1["hits"]["total"]["value"],
+            json!(0)
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn oversized_requests_are_rejected_with_400() {
+        let (s, dir) = seeded();
+        let rejected = |body: J, needle: &str| {
+            let (st, r) = search(&s, body.clone());
+            assert_eq!(st, 400, "{body} → {r}");
+            assert!(r.to_string().contains(needle), "{needle} not in {r}");
+        };
+        // histogram: gap filling between far-apart buckets with a tiny interval
+        rejected(
+            json!({"size": 0, "aggs": {"h": {"histogram": {"field": "v", "interval": 0.00001}}}}),
+            "too_many_buckets_exception",
+        );
+        // the same request with a sane interval works and fills the gaps
+        let (st, r) = search(
+            &s,
+            json!({"size": 0, "aggs": {"h": {"histogram": {"field": "n", "interval": 1}}}}),
+        );
+        assert_eq!(
+            (st, r["aggregations"]["h"]["buckets"].as_array().map(|b| b.len())),
+            (200, Some(20))
+        );
+        // bucket_sort: a huge window is just an empty/short page, invalid values are 400
+        let sorted =
+            |ps: J| json!({"size": 0, "aggs": {"t": {"terms": {"field": "k"}, "aggs": {"p": {"bucket_sort": ps}}}}});
+        let (st, r) = search(&s, sorted(json!({"from": i64::MAX, "size": i64::MAX})));
+        assert_eq!(
+            (st, r["aggregations"]["t"]["buckets"].as_array().map(|b| b.len())),
+            (200, Some(0)),
+            "{r}"
+        );
+        let (st, r) = search(&s, sorted(json!({"from": 3, "size": i64::MAX})));
+        assert_eq!(
+            (st, r["aggregations"]["t"]["buckets"].as_array().map(|b| b.len())),
+            (200, Some(2))
+        );
+        rejected(sorted(json!({"size": 0})), "[size] must be a positive integer");
+        rejected(sorted(json!({"from": -1})), "[from] must be a non-negative integer");
+        rejected(
+            sorted(json!({"from": u64::MAX})),
+            "[bucket_sort] failed to parse field [from]",
+        );
+        // top_hits window
+        rejected(
+            json!({"size": 0, "aggs": {"h": {"top_hits": {"size": 5000}}}}),
+            "max_inner_result_window",
+        );
+        // bucket_script: pathological nesting is a compile error
+        let script = format!("{}params.c{}", "(".repeat(5000), ")".repeat(5000));
+        rejected(
+            json!({"size": 0, "aggs": {"t": {"terms": {"field": "k"}, "aggs": {
+                "b": {"bucket_script": {"buckets_path": {"c": "_count"}, "script": script}}}}}}),
+            "script_exception",
+        );
+        // clause count, nesting depth, fuzziness
+        let clauses: Vec<J> = (0..limits::MAX_CLAUSE_COUNT + 1)
+            .map(|i| json!({"term": {"n": i}}))
+            .collect();
+        rejected(
+            json!({"query": {"bool": {"should": clauses}}}),
+            "too_many_nested_clauses",
+        );
+        let words = vec!["w"; limits::MAX_CLAUSE_COUNT + 1].join(" ");
+        rejected(json!({"query": {"match": {"t": words}}}), "too_many_nested_clauses");
+        let mut deep = json!({"match_all": {}});
+        for _ in 0..limits::MAX_NESTED_DEPTH + 1 {
+            deep = json!({"bool": {"filter": [deep]}});
+        }
+        rejected(json!({"query": deep}), "max_nested_depth");
+        rejected(
+            json!({"query": {"match": {"t": {"query": "word1", "fuzziness": "50"}}}}),
+            "Valid edit distances",
+        );
+        let (st, r) = search(
+            &s,
+            json!({"query": {"match": {"t": {"query": "wrd1", "fuzziness": "2"}}}}),
+        );
+        assert_eq!(st, 200);
+        assert!(r["hits"]["total"]["value"].as_u64().unwrap() > 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn search_after_accepts_values_of_another_json_type() {
+        let (s, dir) = seeded();
+        let page = |sort: J, after: J| {
+            let (st, r) = search(
+                &s,
+                json!({"size": 3, "sort": sort, "search_after": after, "_source": false}),
+            );
+            assert_eq!(st, 200, "{r}");
+            r["hits"]["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|h| h["_id"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        // long sort: the number and its string form give the same page
+        assert_eq!(page(json!([{"n": "asc"}]), json!([4])), vec!["d5", "d6", "d7"]);
+        assert_eq!(page(json!([{"n": "asc"}]), json!(["4"])), vec!["d5", "d6", "d7"]);
+        assert_eq!(page(json!([{"n": "desc"}]), json!(["17"])), vec!["d16", "d15", "d14"]);
+        // double sort: an integer and a string
+        assert_eq!(page(json!([{"v": "asc"}]), json!([4])), vec!["d4", "d5", "d6"]);
+        assert_eq!(page(json!([{"v": "asc"}]), json!(["4.25"])), vec!["d5", "d6", "d7"]);
+        // keyword sort with a tie-breaker; garbage for a numeric sort is a 400
+        assert_eq!(
+            page(json!([{"k": "asc"}, {"n": "asc"}]), json!(["g0", "10"])),
+            vec!["d15", "d1", "d6"]
+        );
+        let (st, r) = search(&s, json!({"sort": [{"n": "asc"}], "search_after": ["abc"]}));
+        assert_eq!(st, 400, "{r}");
+        assert!(r
+            .to_string()
+            .contains("Failed to parse search_after value for field [n]"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn edge_ngram_with_zero_min_gram_is_rejected_at_index_creation() {
+        let (s, dir) = server();
+        let (st, r) = call(
+            &s,
+            "PUT",
+            "/bad",
+            r#"{"settings":{"analysis":{"analyzer":{"a":{"type":"custom","tokenizer":"tk"}},
+                "tokenizer":{"tk":{"type":"edge_ngram","min_gram":0,"max_gram":3}}}},
+                "mappings":{"properties":{"t":{"type":"text","analyzer":"a"}}}}"#,
+        );
+        assert_eq!(st, 400, "{r}");
+        assert!(r.to_string().contains("minGram must be greater than zero"), "{r}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

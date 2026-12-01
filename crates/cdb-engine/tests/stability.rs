@@ -199,7 +199,10 @@ fn read_faults_give_errors_not_wrong_answers() {
     assert!(failed > 20, "failures {failed}, successes {ok}");
     // 2. data corruption on read: every k-th read is corrupted
     let (mut corrupt, mut good) = (0, 0);
-    for k in [1i64, 2, 3, 7, 50] {
+    // Rates from "every read" to "one read in thousands": a query here makes from a handful to a few hundred
+    // reads, so the dense rates exercise detection and the sparse ones guarantee that queries untouched by a
+    // corruption still return the exact answer (which reads are hit depends on thread interleaving).
+    for k in [1i64, 2, 3, 7, 50, 997, 5003] {
         faulty.corrupt_every(k);
         for q in &topn {
             match t.topn(q) {

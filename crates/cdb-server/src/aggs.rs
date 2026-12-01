@@ -4,7 +4,7 @@
 use crate::error::{EsError, EsResult};
 use crate::index::{Dv, SegState};
 use crate::mapping::{FType, FieldDef};
-use crate::query::{self, ShardCtx, Q};
+use crate::query::{self, limits, ShardCtx, Q};
 use crate::script;
 use roaring::RoaringBitmap;
 use serde_json::{json, Map, Value as J};
@@ -327,9 +327,17 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                 "top_hits" => {
                     let body = json!({"sort": v.get("sort").cloned().unwrap_or(J::Array(vec![])), "_source": v.get("_source").cloned().unwrap_or(J::Bool(true))});
                     let req = crate::search::SearchReq::parse(&body, &[])?;
+                    let (size, from) = (num("size").unwrap_or(3), num("from").unwrap_or(0));
+                    let window = size.saturating_add(from);
+                    if window > limits::MAX_INNER_RESULT_WINDOW as u64 {
+                        return Err(EsError::illegal(format!(
+                            "Top hits result window is too large, the top hits aggregator [{name}]'s from + size must be less than or equal to: [{}] but was [{window}]. This limit can be set by changing the [index.max_inner_result_window] index level setting.",
+                            limits::MAX_INNER_RESULT_WINDOW
+                        )));
+                    }
                     Kind::TopHits {
-                        size: num("size").unwrap_or(3) as usize,
-                        from: num("from").unwrap_or(0) as usize,
+                        size: size as usize,
+                        from: from as usize,
                         sort: req.sort,
                         source: req.source,
                     }
@@ -370,10 +378,32 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                             .collect(),
                         Some(_) => return Err(EsError::parsing("[bucket_sort] sort malformed")),
                     };
+                    // ES: `[from] must be a non-negative integer`, `[size] must be a positive integer`
+                    let int = |name: &str| -> EsResult<Option<i64>> {
+                        match v.get(name) {
+                            None | Some(J::Null) => Ok(None),
+                            Some(x) => x.as_i64().map(Some).ok_or_else(|| {
+                                EsError::parsing(format!("[bucket_sort] failed to parse field [{name}]"))
+                            }),
+                        }
+                    };
+                    let from = int("from")?.unwrap_or(0);
+                    if from < 0 {
+                        return Err(EsError::illegal(format!(
+                            "[from] must be a non-negative integer: [{from}]"
+                        )));
+                    }
+                    let size = int("size")?;
+                    if size.is_some_and(|s| s <= 0) {
+                        return Err(EsError::illegal(format!(
+                            "[size] must be a positive integer: [{}]",
+                            size.unwrap_or(0)
+                        )));
+                    }
                     Kind::BucketSort {
                         sort,
-                        from: num("from").unwrap_or(0) as usize,
-                        size: num("size").map(|x| x as usize),
+                        from: usize::try_from(from).unwrap_or(usize::MAX),
+                        size: size.map(|s| usize::try_from(s).unwrap_or(usize::MAX)),
                     }
                 }
                 other => return Err(EsError::unsupported(format!("aggregation type [{other}]"))),
@@ -926,7 +956,13 @@ fn collect_one(
                 } else {
                     ((v - offset) / interval).floor() * interval + offset
                 };
-                let b = h.entry(f2key(key)).or_insert_with(|| Bucket {
+                let key = f2key(key);
+                // memory guard for one histogram on a shard (ES relies on the request circuit breaker here);
+                // the lookup only runs once the map is already at the cap
+                if h.len() >= limits::MAX_SHARD_HISTOGRAM_BUCKETS && !h.contains_key(&key) {
+                    return Err(limits::too_many_buckets(limits::MAX_SHARD_HISTOGRAM_BUCKETS));
+                }
+                let b = h.entry(key).or_insert_with(|| Bucket {
                     count: 0,
                     subs: d.subs.iter().map(new_state).collect(),
                 });
@@ -1425,7 +1461,83 @@ fn is_date(d: &AggDef, f: Option<&FieldDef>) -> bool {
 }
 
 /// Output of one node after the reduce. `fields` — field types for formatting keys.
-fn render(d: &AggDef, s: St, types: &HashMap<String, FType>) -> EsResult<J> {
+/// `search.max_buckets`: the number of buckets a single response may contain, counted over the whole
+/// aggregation tree during the final reduce (as `MultiBucketConsumer` in ES).
+struct BucketBudget {
+    used: std::cell::Cell<usize>,
+    max: usize,
+}
+
+impl BucketBudget {
+    fn new(max: usize) -> Self {
+        BucketBudget {
+            used: std::cell::Cell::new(0),
+            max,
+        }
+    }
+    fn too_many(&self) -> EsError {
+        limits::too_many_buckets(self.max)
+    }
+    /// Account for `n` emitted buckets.
+    fn add(&self, n: usize) -> EsResult<()> {
+        let used = self.used.get().saturating_add(n);
+        if used > self.max {
+            return Err(self.too_many());
+        }
+        self.used.set(used);
+        Ok(())
+    }
+    /// Would `n` more buckets fit? (checked before materialising them; nothing is charged)
+    fn fits(&self, n: f64) -> EsResult<()> {
+        if n > (self.max - self.used.get()) as f64 {
+            return Err(self.too_many());
+        }
+        Ok(())
+    }
+}
+
+/// What the final rendering needs besides the states.
+struct RenderCx<'a> {
+    types: &'a HashMap<String, FType>,
+    budget: BucketBudget,
+}
+
+/// Keys of a histogram with `min_doc_count = 0`: every bucket from `first` to `last` inclusive.
+/// The count is derived arithmetically and validated against the budget before anything is allocated,
+/// and the i-th key is computed from `first` (not accumulated), so the sequence always advances.
+fn gap_keys(first: f64, last: f64, interval: f64, months: u32, budget: &BucketBudget) -> EsResult<Vec<f64>> {
+    if months > 0 {
+        // lower bound of the count (months are at most 31 days): rejects absurd spans before the walk
+        let span = (last - first) / (31.0 * 86_400_000.0 * months as f64);
+        budget.fits(span)?;
+        let mut keys = Vec::new();
+        let mut k = first as i64;
+        let last = last as i64;
+        while k <= last {
+            keys.push(k as f64);
+            let next = crate::util_fmt::add_months(k, months);
+            if next <= k {
+                break;
+            }
+            k = next;
+        }
+        budget.fits(keys.len() as f64)?;
+        return Ok(keys);
+    }
+    let n = ((last - first) / interval).round();
+    if !n.is_finite() {
+        return Err(budget.too_many());
+    }
+    budget.fits(n + 1.0)?;
+    let n = n as usize;
+    let mut keys: Vec<f64> = (0..=n).map(|i| first + i as f64 * interval).collect();
+    // where the interval is below the float resolution of the keys, neighbouring grid points coincide
+    keys.dedup();
+    Ok(keys)
+}
+
+fn render(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
+    let types = cx.types;
     let ty = |f: &str| types.get(f).cloned();
     Ok(match (&d.kind, s) {
         (Kind::Metric { kind, field, .. }, St::Met(m)) => {
@@ -1478,6 +1590,7 @@ fn render(d: &AggDef, s: St, types: &HashMap<String, FType>) -> EsResult<J> {
                 other += list[*size..].iter().map(|(_, b)| b.count).sum::<u64>();
                 list.truncate(*size);
             }
+            cx.budget.add(list.len())?;
             let fty = ty(field);
             let mut out = Vec::new();
             for (k, b) in list {
@@ -1505,7 +1618,7 @@ fn render(d: &AggDef, s: St, types: &HashMap<String, FType>) -> EsResult<J> {
                     }
                 }
                 o.insert("doc_count".into(), json!(b.count));
-                render_subs(&d.subs, b.subs, types, &mut o)?;
+                render_subs(&d.subs, b.subs, cx, &mut o)?;
                 out.push(o);
             }
             apply_pipelines(&d.subs, &mut out)?;
@@ -1514,16 +1627,17 @@ fn render(d: &AggDef, s: St, types: &HashMap<String, FType>) -> EsResult<J> {
         (Kind::Missing { .. } | Kind::Filter(_), St::One(b)) => {
             let mut o = Map::new();
             o.insert("doc_count".into(), json!(b.count));
-            render_subs(&d.subs, b.subs, types, &mut o)?;
+            render_subs(&d.subs, b.subs, cx, &mut o)?;
             J::Object(o)
         }
         (Kind::Filters { named, keyed }, St::Many(bs)) => {
+            cx.budget.add(bs.len())?;
             let mut keyed_out = Map::new();
             let mut arr = Vec::new();
             for ((n, _), b) in named.iter().zip(bs) {
                 let mut o = Map::new();
                 o.insert("doc_count".into(), json!(b.count));
-                render_subs(&d.subs, b.subs, types, &mut o)?;
+                render_subs(&d.subs, b.subs, cx, &mut o)?;
                 if *keyed {
                     keyed_out.insert(n.clone(), J::Object(o));
                 } else {
@@ -1533,6 +1647,7 @@ fn render(d: &AggDef, s: St, types: &HashMap<String, FType>) -> EsResult<J> {
             json!({"buckets": if *keyed { J::Object(keyed_out) } else { J::Array(arr) }})
         }
         (Kind::Range { ranges, keyed, .. }, St::Many(bs)) => {
+            cx.budget.add(bs.len())?;
             let mut arr = Vec::new();
             let mut km = Map::new();
             for ((key, from, to), b) in ranges.iter().zip(bs) {
@@ -1552,7 +1667,7 @@ fn render(d: &AggDef, s: St, types: &HashMap<String, FType>) -> EsResult<J> {
                     o.insert("to".into(), json!(t));
                 }
                 o.insert("doc_count".into(), json!(b.count));
-                render_subs(&d.subs, b.subs, types, &mut o)?;
+                render_subs(&d.subs, b.subs, cx, &mut o)?;
                 if *keyed {
                     o.remove("key");
                     km.insert(k, J::Object(o));
@@ -1580,15 +1695,17 @@ fn render(d: &AggDef, s: St, types: &HashMap<String, FType>) -> EsResult<J> {
             // empty buckets between the first and last when min_doc_count = 0
             if *min_doc_count == 0 && entries.len() > 1 {
                 let (first, last) = (entries[0].0, entries[entries.len() - 1].0);
-                let mut filled = Vec::new();
-                let mut it = entries.into_iter().peekable();
-                let mut k = first;
                 let half = if *months > 0 { 0.5 } else { interval / 2.0 };
-                while k <= last + half {
+                let keys = gap_keys(first, last, *interval, *months, &cx.budget)?;
+                let mut filled = Vec::with_capacity(keys.len().max(entries.len()));
+                let mut it = entries.into_iter().peekable();
+                for k in keys {
+                    // collected buckets below the grid point (possible only through float rounding) are kept
+                    while it.peek().is_some_and(|(x, _)| *x <= k - half) {
+                        filled.extend(it.next());
+                    }
                     match it.peek() {
-                        Some((x, _)) if (*x - k).abs() < half => {
-                            filled.push(it.next().unwrap_or((k, Bucket::default())))
-                        }
+                        Some((x, _)) if (*x - k).abs() < half => filled.extend(it.next()),
                         _ => filled.push((
                             k,
                             Bucket {
@@ -1597,12 +1714,8 @@ fn render(d: &AggDef, s: St, types: &HashMap<String, FType>) -> EsResult<J> {
                             },
                         )),
                     }
-                    k = if *months > 0 {
-                        crate::util_fmt::add_months(k as i64, *months) as f64
-                    } else {
-                        k + interval
-                    };
                 }
+                filled.extend(it);
                 entries = filled;
             }
             let _ = is_date(d, None);
@@ -1611,6 +1724,7 @@ fn render(d: &AggDef, s: St, types: &HashMap<String, FType>) -> EsResult<J> {
                 if b.count < *min_doc_count {
                     continue;
                 }
+                cx.budget.add(1)?;
                 let mut o = Map::new();
                 if as_date {
                     o.insert(
@@ -1622,7 +1736,7 @@ fn render(d: &AggDef, s: St, types: &HashMap<String, FType>) -> EsResult<J> {
                     o.insert("key".into(), json!(k));
                 }
                 o.insert("doc_count".into(), json!(b.count));
-                render_subs(&d.subs, b.subs, types, &mut o)?;
+                render_subs(&d.subs, b.subs, cx, &mut o)?;
                 out.push(o);
             }
             apply_pipelines(&d.subs, &mut out)?;
@@ -1662,17 +1776,12 @@ fn fmt_num(v: f64) -> String {
     }
 }
 
-fn render_subs(
-    subs: &[AggDef],
-    states: Vec<St>,
-    types: &HashMap<String, FType>,
-    o: &mut Map<String, J>,
-) -> EsResult<()> {
+fn render_subs(subs: &[AggDef], states: Vec<St>, cx: &RenderCx<'_>, o: &mut Map<String, J>) -> EsResult<()> {
     for (d, s) in subs.iter().zip(states) {
         if matches!(d.kind, Kind::BucketScript { .. } | Kind::BucketSort { .. }) {
             continue;
         }
-        o.insert(d.name.clone(), render(d, s, types)?);
+        o.insert(d.name.clone(), render(d, s, cx)?);
     }
     Ok(())
 }
@@ -1749,9 +1858,10 @@ fn apply_pipelines(subs: &[AggDef], buckets: &mut Vec<Map<String, J>>) -> EsResu
                     });
                     *buckets = keyed.into_iter().map(|x| x.1).collect();
                 }
-                let end = size.map_or(buckets.len(), |s| (*from + s).min(buckets.len()));
                 let start = (*from).min(buckets.len());
-                *buckets = buckets.drain(start..end).collect();
+                let end = size.map_or(buckets.len(), |s| from.saturating_add(s).min(buckets.len()));
+                buckets.truncate(end);
+                buckets.drain(..start);
             }
             _ => {}
         }
@@ -1778,12 +1888,16 @@ pub fn reduce(spec: &J, mut shards: Vec<ShardAggs>) -> EsResult<J> {
         }
     }
     finalize_subs(&defs, &mut states);
+    let cx = RenderCx {
+        types: &types,
+        budget: BucketBudget::new(limits::MAX_BUCKETS),
+    };
     let mut out = Map::new();
     for (d, s) in defs.iter().zip(states) {
         if matches!(d.kind, Kind::BucketScript { .. } | Kind::BucketSort { .. }) {
             return Err(EsError::new(400, "action_request_validation_exception", format!("Validation Failed: 1: bucket_script aggregation [{}] must be declared inside of another aggregation;", d.name)));
         }
-        out.insert(d.name.clone(), render(d, s, &types)?);
+        out.insert(d.name.clone(), render(d, s, &cx)?);
     }
     Ok(J::Object(out))
 }
@@ -1834,5 +1948,156 @@ impl ShardAggs {
     pub fn attach_defs(&mut self, spec: &J) -> EsResult<()> {
         self.defs = parse(spec)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+
+    #[test]
+    fn bucket_budget_counts_the_whole_response() {
+        let b = BucketBudget::new(10);
+        b.add(4).unwrap();
+        b.fits(6.0).unwrap();
+        assert!(b.fits(7.0).is_err());
+        b.add(6).unwrap();
+        let e = b.add(1).unwrap_err();
+        assert_eq!((e.status, e.typ.as_str()), (400, "too_many_buckets_exception"));
+        assert!(e.reason.contains("[search.max_buckets]"));
+        assert!(e.extra.iter().any(|(k, v)| k == "max_buckets" && v == &json!(10)));
+    }
+
+    #[test]
+    fn gap_keys_are_bounded_and_always_advance() {
+        let big = BucketBudget::new(limits::MAX_BUCKETS);
+        assert_eq!(
+            gap_keys(0.0, 10.0, 2.5, 0, &big).unwrap(),
+            vec![0.0, 2.5, 5.0, 7.5, 10.0]
+        );
+        // keys are computed from the first one: no accumulated drift
+        let k = gap_keys(0.0, 1.0, 0.1, 0, &big).unwrap();
+        assert_eq!(k.len(), 11);
+        assert_eq!(k[10], 1.0);
+        // a range that needs more buckets than allowed is rejected before anything is allocated
+        let e = gap_keys(0.0, 1e12, 1.0, 0, &big).unwrap_err();
+        assert_eq!(e.typ, "too_many_buckets_exception");
+        assert!(gap_keys(0.0, f64::MAX, f64::MIN_POSITIVE, 0, &big).is_err());
+        // interval below the float resolution of the keys (k + interval == k): terminates, no duplicate keys
+        let k = gap_keys(1e17, 1e17 + 1024.0, 1.0, 0, &big).unwrap();
+        assert!(k.len() <= 1025 && k.windows(2).all(|w| w[0] < w[1]));
+        // calendar months
+        let jan = crate::util_fmt::month_floor(0, 1);
+        let dec = crate::util_fmt::add_months(jan, 11);
+        let k = gap_keys(jan as f64, dec as f64, 1.0, 1, &big).unwrap();
+        assert_eq!(k.len(), 12);
+        assert_eq!(k[11], dec as f64);
+        let far = crate::util_fmt::add_months(jan, 12 * 9000);
+        assert!(gap_keys(jan as f64, far as f64, 1.0, 1, &big).is_err());
+    }
+
+    #[test]
+    fn histogram_gap_filling_respects_max_buckets() {
+        let defs = parse(&json!({"h": {"histogram": {"field": "v", "interval": 1.0}}})).unwrap();
+        let mut h = BTreeMap::new();
+        for v in [0.0, 3.0] {
+            h.insert(f2key(v), Bucket { count: 1, subs: vec![] });
+        }
+        let types = HashMap::new();
+        let cx = RenderCx {
+            types: &types,
+            budget: BucketBudget::new(limits::MAX_BUCKETS),
+        };
+        let out = render(&defs[0], St::Hist(h, vec![]), &cx).unwrap();
+        let keys: Vec<f64> = out["buckets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["key"].as_f64().unwrap())
+            .collect();
+        assert_eq!(keys, vec![0.0, 1.0, 2.0, 3.0]);
+        assert_eq!(out["buckets"][1]["doc_count"], json!(0));
+
+        // two far-apart values with a tiny interval: an error, not an endless loop or a huge allocation
+        let mut h = BTreeMap::new();
+        for v in [0.0, 1e15] {
+            h.insert(f2key(v), Bucket { count: 1, subs: vec![] });
+        }
+        let cx = RenderCx {
+            types: &types,
+            budget: BucketBudget::new(limits::MAX_BUCKETS),
+        };
+        let e = render(&defs[0], St::Hist(h, vec![]), &cx).unwrap_err();
+        assert_eq!((e.status, e.typ.as_str()), (400, "too_many_buckets_exception"));
+    }
+
+    #[test]
+    fn nested_buckets_share_one_budget() {
+        // filters(3) x filters(3): 3 + 9 buckets
+        let spec = json!({"a": {"filters": {"filters": [{"match_all": {}}, {"match_all": {}}, {"match_all": {}}]},
+            "aggs": {"b": {"filters": {"filters": [{"match_all": {}}, {"match_all": {}}, {"match_all": {}}]}}}}});
+        let defs = parse(&spec).unwrap();
+        let types = HashMap::new();
+        for (max, ok) in [(12, true), (11, false)] {
+            let cx = RenderCx {
+                types: &types,
+                budget: BucketBudget::new(max),
+            };
+            assert_eq!(
+                render(&defs[0], new_state(&defs[0]), &cx).is_ok(),
+                ok,
+                "max_buckets = {max}"
+            );
+        }
+    }
+
+    #[test]
+    fn bucket_sort_window_never_panics() {
+        let bucket = |i: u64| {
+            let mut m = Map::new();
+            m.insert("key".into(), json!(i));
+            m.insert("doc_count".into(), json!(i));
+            m
+        };
+        let run = |from: usize, size: Option<usize>| {
+            let subs = vec![AggDef {
+                name: "s".into(),
+                kind: Kind::BucketSort {
+                    sort: vec![],
+                    from,
+                    size,
+                },
+                subs: vec![],
+            }];
+            let mut buckets: Vec<_> = (0..5).map(bucket).collect();
+            apply_pipelines(&subs, &mut buckets).unwrap();
+            buckets.iter().map(|b| b["key"].as_u64().unwrap()).collect::<Vec<_>>()
+        };
+        assert_eq!(run(1, Some(2)), vec![1, 2]);
+        assert_eq!(run(3, None), vec![3, 4]);
+        assert_eq!(run(4, Some(usize::MAX)), vec![4]);
+        assert_eq!(run(usize::MAX, Some(usize::MAX)), Vec::<u64>::new());
+        assert_eq!(run(9, Some(1)), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn pipeline_and_top_hits_parameters_are_validated() {
+        let sort = |body: J| parse(&json!({"t": {"terms": {"field": "k"}, "aggs": {"s": {"bucket_sort": body}}}}));
+        assert!(sort(json!({"from": 2, "size": 3})).is_ok());
+        for bad in [
+            json!({"from": -1}),
+            json!({"size": 0}),
+            json!({"size": -5}),
+            json!({"from": "x"}),
+        ] {
+            let e = sort(bad.clone()).unwrap_err();
+            assert_eq!(e.status, 400, "{bad}");
+        }
+        let top = |body: J| parse(&json!({"h": {"top_hits": body}}));
+        assert!(top(json!({"size": 100})).is_ok());
+        assert!(top(json!({"size": 90, "from": 10})).is_ok());
+        let e = top(json!({"size": 101})).unwrap_err();
+        assert!(e.reason.contains("[index.max_inner_result_window]"));
+        assert!(top(json!({"size": u64::MAX, "from": u64::MAX})).is_err());
     }
 }

@@ -1,6 +1,7 @@
 #!/bin/bash
 # Sanitizers and miri (requires nightly: rustup toolchain install nightly --component miri,rust-src).
 # Usage: scripts/sanitizers.sh [miri|asan|tsan|all]   (logs go to $SAN_LOG_DIR, default target/san-logs)
+# Exit status: 0 only if every step built and passed; non-zero if any step failed (CI relies on it).
 set -u
 cd "$(dirname "$0")/.."
 WHAT="${1:-all}"
@@ -11,10 +12,17 @@ export PROPTEST_CASES="${PROPTEST_CASES:-16}"
 export CDB_FUZZ_ITERS="${CDB_FUZZ_ITERS:-300}"
 export CDB_SOAK_CYCLES="${CDB_SOAK_CYCLES:-60}"
 export CDB_STRESS_ROUNDS="${CDB_STRESS_ROUNDS:-8}"
+FAILED=0
 run() { # name, command...
   local name=$1; shift
   echo "== $name"
-  if "$@" > "$LOG/$name.log" 2>&1; then echo "   OK"; else echo "   FAILED (see $LOG/$name.log)"; fi
+  if "$@" > "$LOG/$name.log" 2>&1; then
+    echo "   OK"
+  else
+    echo "   FAILED (see $LOG/$name.log)"
+    tail -n 40 "$LOG/$name.log" | sed 's/^/   | /'
+    FAILED=$((FAILED + 1))
+  fi
   grep -E "^test result" "$LOG/$name.log" | awk '{p+=$4; f+=$6} END {print "   passed:", p+0, "failed:", f+0}'
 }
 if [ "$WHAT" = miri ] || [ "$WHAT" = all ]; then
@@ -29,4 +37,12 @@ if [ "$WHAT" = asan ] || [ "$WHAT" = all ]; then
 fi
 if [ "$WHAT" = tsan ] || [ "$WHAT" = all ]; then
   RUSTFLAGS="-Zsanitizer=thread" CARGO_TARGET_DIR=target/tsan run tsan cargo +nightly test -Zbuild-std --target "$HOST" -p cdb-common -p cdb-format -p cdb-engine --lib --tests
+fi
+case "$WHAT" in
+  miri | asan | tsan | all) ;;
+  *) echo "unknown mode: $WHAT (expected miri|asan|tsan|all)" >&2; exit 2 ;;
+esac
+if [ "$FAILED" -gt 0 ]; then
+  echo "== $FAILED step(s) FAILED"
+  exit 1
 fi

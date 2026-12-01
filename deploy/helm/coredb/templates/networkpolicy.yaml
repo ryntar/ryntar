@@ -1,0 +1,32 @@
+{{- if .Values.networkPolicy.enabled }}
+# The database port is reachable from: other coredb pods (Raft, replication, shard search), the configured
+# clients, and — for an empty client list — pods of the release namespace. Everything else is denied.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: {{ .Release.Name }}, labels: {app: coredb}}
+spec:
+  podSelector: {matchLabels: {app: coredb}}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector: {matchLabels: {app: coredb}}
+        {{- if .Values.networkPolicy.clients }}
+        {{- toYaml .Values.networkPolicy.clients | nindent 8 }}
+        {{- else }}
+        - podSelector: {}
+        {{- end }}
+      ports: [{port: 9200, protocol: TCP}]
+{{- if .Values.gcsEmulator.enabled }}
+---
+# the storage emulator holds all segments and snapshots: only database pods talk to it
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: {{ .Release.Name }}-gcs, labels: {app: coredb}}
+spec:
+  podSelector: {matchLabels: {app: coredb-gcs}}
+  policyTypes: [Ingress]
+  ingress:
+    - from: [{podSelector: {matchLabels: {app: coredb}}}]
+      ports: [{port: 4443, protocol: TCP}]
+{{- end }}
+{{- end }}

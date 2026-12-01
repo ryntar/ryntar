@@ -42,11 +42,24 @@ pub struct Cand {
     pub code: u32,
 }
 
+/// How many unresolved tie / null rows are buffered before they are resolved by document key
+/// (see [`TopK::compact`], [`NullSet`]). Bounds memory regardless of how many rows share a value.
+const TIE_BUF: usize = 4096;
+
+/// Fills `code` of `(code, row)` pairs with the document-key codes of the rows (may reorder the slice).
+pub type FillCodes<'a> = dyn FnMut(&mut [(u32, u32)]) -> Result<()> + 'a;
+
 /// Heap of the k best + a list of rows equal to the current threshold that did not make it into the heap.
+///
+/// Rows tied at the threshold compete by (document-key code, row). The heap holds an arbitrary subset
+/// of them, the rest wait in `ties`; [`TopK::compact`] resolves the wait list so that it stays bounded.
 pub struct TopK {
     k: usize,
     heap: BinaryHeap<Reverse<(u64, u32)>>,
     ties: Vec<u32>,
+    /// (code, row) of the worst threshold row kept by the last compaction at the current threshold:
+    /// a tied row that is not smaller can never enter the result.
+    cut: Option<(u32, u32)>,
 }
 
 impl TopK {
@@ -55,7 +68,53 @@ impl TopK {
             k,
             heap: BinaryHeap::with_capacity(k + 1),
             ties: Vec::new(),
+            cut: None,
         }
+    }
+    /// Whether the wait list has outgrown its buffer and [`TopK::compact`] should be called.
+    #[inline]
+    pub fn needs_compact(&self) -> bool {
+        self.ties.len() > TIE_BUF.max(self.k)
+    }
+    /// Resolve the wait list: of all rows tied at the threshold keep only those that can still be in
+    /// the top-k (the smallest by (code, row)), move them into the heap and drop the rest.
+    /// The result of [`TopK::finish`] is unaffected; only memory and later work are bounded.
+    pub fn compact(&mut self, fill: &mut FillCodes<'_>) -> Result<()> {
+        let Some(thr) = self.threshold() else {
+            return Ok(());
+        };
+        if self.ties.is_empty() {
+            return Ok(());
+        }
+        let mut pending: Vec<(u32, u32)> = self.ties.drain(..).map(|row| (NO_CODE, row)).collect();
+        fill(&mut pending)?;
+        if let Some(cut) = self.cut {
+            pending.retain(|c| *c < cut);
+            if pending.is_empty() {
+                return Ok(()); // nobody beats the kept rows: the heap stays as is
+            }
+        }
+        // the threshold group = tied rows currently in the heap + the surviving wait list
+        let mut entries = std::mem::take(&mut self.heap).into_vec();
+        let mut group: Vec<(u32, u32)> = Vec::with_capacity(pending.len() + self.k);
+        entries.retain(|Reverse((ord, row))| {
+            if *ord == thr {
+                group.push((NO_CODE, *row));
+                false
+            } else {
+                true
+            }
+        });
+        let need = self.k - entries.len();
+        fill(&mut group)?;
+        group.extend(pending);
+        group.sort_unstable();
+        group.dedup();
+        group.truncate(need);
+        self.cut = group.last().copied();
+        entries.extend(group.iter().map(|(_, row)| Reverse((thr, *row))));
+        self.heap = BinaryHeap::from(entries);
+        Ok(())
     }
     /// Current k-th value (threshold), if k candidates have been collected.
     #[inline]
@@ -82,6 +141,7 @@ impl TopK {
             let new_worst = self.heap.peek().map_or(0, |r| r.0 .0);
             if new_worst > worst {
                 self.ties.clear(); // threshold grew: the former "equal to threshold" rows became strictly worse
+                self.cut = None;
             } else if let Some(Reverse((_, r))) = evicted {
                 self.ties.push(r);
             }
@@ -123,11 +183,106 @@ struct DocKey<'a> {
     meta: Option<std::sync::Arc<ColumnMeta>>,
 }
 impl DocKey<'_> {
-    fn code(&self, row: u32) -> Result<u32> {
-        let Some(meta) = &self.meta else { return Ok(row) };
+    /// Codes of many rows at once: rows are grouped by block, and a block with many requested rows
+    /// is decoded once instead of a point read per row. Reorders `cands` (by row).
+    fn fill(&self, cands: &mut [(u32, u32)]) -> Result<()> {
+        let Some(meta) = &self.meta else {
+            for c in cands.iter_mut() {
+                c.0 = c.1;
+            }
+            return Ok(());
+        };
+        cands.sort_unstable_by_key(|c| c.1);
         let br = self.view.reader.block_rows();
-        let blk = self.view.reader.block(meta, row as usize / br)?;
-        Ok(blk.get_i64(row as usize % br)?.map_or(NO_CODE - 1, |c| c as u32))
+        let mut codes: Vec<i64> = Vec::new();
+        let mut i = 0;
+        while i < cands.len() {
+            let b = cands[i].1 as usize / br;
+            let mut j = i + 1;
+            while j < cands.len() && cands[j].1 as usize / br == b {
+                j += 1;
+            }
+            let blk = self.view.reader.block(meta, b)?;
+            if (j - i) * 16 <= self.view.reader.rows_in_block(b) {
+                for c in &mut cands[i..j] {
+                    c.0 = blk.get_i64(c.1 as usize % br)?.map_or(NO_CODE - 1, |v| v as u32);
+                }
+            } else {
+                let valid = blk.validity();
+                blk.decode_i64(&mut codes)?;
+                for c in &mut cands[i..j] {
+                    let r = c.1 as usize % br;
+                    c.0 = if valid.as_ref().is_none_or(|v| v.get(r)) {
+                        codes[r] as u32
+                    } else {
+                        NO_CODE - 1
+                    };
+                }
+            }
+            i = j;
+        }
+        Ok(())
+    }
+}
+
+/// Rows whose sort value is null. All of them are equal, so only the `k` smallest by
+/// (document-key code, row) can ever be returned: the set keeps those plus a bounded buffer of
+/// rows not yet resolved.
+struct NullSet {
+    k: usize,
+    best: Vec<(u32, u32)>,
+    pending: Vec<u32>,
+}
+
+impl NullSet {
+    fn new(k: usize) -> Self {
+        NullSet {
+            k,
+            best: Vec::new(),
+            pending: Vec::new(),
+        }
+    }
+    #[inline]
+    fn push(&mut self, row: u32) {
+        self.pending.push(row);
+    }
+    #[inline]
+    fn needs_compact(&self) -> bool {
+        self.pending.len() > TIE_BUF.max(self.k)
+    }
+    fn compact(&mut self, dk: &DocKey<'_>) -> Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let mut fresh: Vec<(u32, u32)> = self.pending.drain(..).map(|row| (NO_CODE, row)).collect();
+        dk.fill(&mut fresh)?;
+        self.best.extend(fresh);
+        self.best.sort_unstable();
+        self.best.dedup();
+        self.best.truncate(self.k);
+        Ok(())
+    }
+    fn merge_from(&mut self, other: NullSet, dk: &DocKey<'_>) -> Result<()> {
+        self.pending.extend(other.pending);
+        if !other.best.is_empty() {
+            self.best.extend(other.best);
+            self.best.sort_unstable();
+            self.best.dedup();
+            self.best.truncate(self.k);
+        }
+        if self.needs_compact() {
+            self.compact(dk)?;
+        }
+        Ok(())
+    }
+    /// The best nulls in output order (at most `k`).
+    fn finish(mut self, dk: &DocKey<'_>) -> Result<Vec<(u32, u32)>> {
+        if self.best.is_empty() && self.pending.len() == 1 {
+            // a single null row has nobody to be compared with: its code is not needed
+            return Ok(vec![(NO_CODE, self.pending[0])]);
+        }
+        self.compact(dk)?;
+        Ok(self.best)
     }
 }
 
@@ -152,14 +307,20 @@ pub fn segment_topn(
     let br = view.reader.block_rows() as u32;
     let block_range = |b: usize| (b as u32 * br)..(b as u32 * br + view.reader.rows_in_block(b) as u32);
 
-    let mut null_rows: Vec<u32> = Vec::new();
+    let mut null_rows = NullSet::new(k);
 
     let top: TopK = match &sort.by {
         SortBy::Col(col) => {
             let meta = view.reader.column(*col)?;
             let Some(meta) = meta else {
                 // the column is absent from the segment: all values are null
-                return finish(view, &dk, TopK::new(k), sel.iter().collect(), sort, k);
+                for row in sel.iter() {
+                    null_rows.push(row);
+                    if null_rows.needs_compact() {
+                        null_rows.compact(&dk)?;
+                    }
+                }
+                return finish(&dk, TopK::new(k), null_rows, sort, k);
             };
             if meta.ty == ColType::Keyword {
                 return Err(Error::Unsupported(
@@ -225,9 +386,9 @@ pub fn segment_topn(
             // the best block is processed first and alone: it sets the threshold by which the other
             // blocks are pruned entirely or almost entirely
             let (head, tail) = blocks.split_at(blocks.len().min(1));
-            let process = |part: &[(usize, u64, u64, usize)]| -> Result<(TopK, Vec<u32>)> {
+            let process = |part: &[(usize, u64, u64, usize)]| -> Result<(TopK, NullSet)> {
                 let mut tk = TopK::new(k);
-                let mut nulls = Vec::new();
+                let mut nulls = NullSet::new(k);
                 let (mut fv, mut iv) = (Vec::new(), Vec::new());
                 let mut idx: Vec<u32> = Vec::new();
                 for &(b, cnt, bound, start) in part {
@@ -247,7 +408,12 @@ pub fn segment_topn(
                     if prunable || valueless {
                         // block values are not needed, but null rows may be needed
                         if let Some(v) = blk.validity() {
-                            nulls.extend(sel.range(r.clone()).filter(|row| !v.get((row - r.start) as usize)));
+                            for row in sel.range(r.clone()).filter(|row| !v.get((row - r.start) as usize)) {
+                                nulls.push(row);
+                            }
+                            if nulls.needs_compact() {
+                                nulls.compact(&dk)?;
+                            }
                         }
                         continue;
                     }
@@ -353,18 +519,28 @@ pub fn segment_topn(
                     if let Some(t) = tk.threshold() {
                         shared.fetch_max(t, Ordering::Relaxed);
                     }
+                    // rows sharing a value / nulls are resolved by document key in bounded portions
+                    if tk.needs_compact() {
+                        tk.compact(&mut |c| dk.fill(c))?;
+                    }
+                    if nulls.needs_compact() {
+                        nulls.compact(&dk)?;
+                    }
                 }
                 Ok((tk, nulls))
             };
             let first = view.scope(|| process(head));
-            let mut parts: Vec<Result<(TopK, Vec<u32>)>> =
+            let mut parts: Vec<Result<(TopK, NullSet)>> =
                 crate::par::map_chunks(view.par, tail, chunk, |p| view.scope(|| process(p)));
             parts.insert(0, first);
             let mut acc = TopK::new(k);
             for p in parts {
                 let (tk, nulls) = p?;
                 acc.merge_from(tk);
-                null_rows.extend(nulls);
+                if acc.needs_compact() {
+                    acc.compact(&mut |c| dk.fill(c))?;
+                }
+                null_rows.merge_from(nulls, &dk)?;
             }
             acc
         }
@@ -377,11 +553,11 @@ pub fn segment_topn(
                 .filter(|b| sel.range_cardinality(block_range(*b)) > 0)
                 .collect();
             let chunk = (blocks.len() / (rayon::current_num_threads() * 2).max(1)).clamp(1, 8);
-            let parts: Vec<Result<(TopK, Vec<u32>)>> = crate::par::map_chunks(view.par, &blocks, chunk, |part| {
+            let parts: Vec<Result<(TopK, NullSet)>> = crate::par::map_chunks(view.par, &blocks, chunk, |part| {
                 view.scope(|| {
                     let mut ev = ce.evaluator();
                     let mut tk = TopK::new(k);
-                    let mut nulls = Vec::new();
+                    let mut nulls = NullSet::new(k);
                     let mut rows_in: Vec<u32> = Vec::new();
                     for &b in part {
                         let r = block_range(b);
@@ -398,6 +574,12 @@ pub fn segment_topn(
                                     nulls.push(r.start + ri);
                                 }
                             }
+                            if tk.needs_compact() {
+                                tk.compact(&mut |c| dk.fill(c))?;
+                            }
+                            if nulls.needs_compact() {
+                                nulls.compact(&dk)?;
+                            }
                             continue;
                         }
                         let (vals, valid) = ev.eval_num_block(view, b)?;
@@ -409,6 +591,12 @@ pub fn segment_topn(
                                 nulls.push(row);
                             }
                         }
+                        if tk.needs_compact() {
+                            tk.compact(&mut |c| dk.fill(c))?;
+                        }
+                        if nulls.needs_compact() {
+                            nulls.compact(&dk)?;
+                        }
                     }
                     Ok((tk, nulls))
                 })
@@ -417,24 +605,22 @@ pub fn segment_topn(
             for p in parts {
                 let (tk, nulls) = p?;
                 acc.merge_from(tk);
-                null_rows.extend(nulls);
+                if acc.needs_compact() {
+                    acc.compact(&mut |c| dk.fill(c))?;
+                }
+                null_rows.merge_from(nulls, &dk)?;
             }
             acc
         }
     };
-    finish(view, &dk, top, null_rows, sort, k)
+    finish(&dk, top, null_rows, sort, k)
 }
 
 /// Resolve ties by document key and assemble the segment result in output order.
-fn finish(
-    _view: &SegmentView,
-    dk: &DocKey<'_>,
-    top: TopK,
-    mut null_rows: Vec<u32>,
-    sort: &SortSpec,
-    k: usize,
-) -> Result<Vec<Cand>> {
-    let (entries, ties, thr) = top.finish();
+fn finish(dk: &DocKey<'_>, mut top: TopK, null_rows: NullSet, sort: &SortSpec, k: usize) -> Result<Vec<Cand>> {
+    // the wait list of threshold ties is resolved in bulk: afterwards the heap holds exactly the top-k
+    top.compact(&mut |c| dk.fill(c))?;
+    let (entries, _ties, _thr) = top.finish();
     let mut nonnull: Vec<Cand> = entries
         .iter()
         .map(|(ord, row)| Cand {
@@ -444,16 +630,8 @@ fn finish(
             code: NO_CODE,
         })
         .collect();
-    if let (Some(t), false) = (thr, ties.is_empty()) {
-        nonnull.extend(ties.iter().map(|row| Cand {
-            null: false,
-            ord: t,
-            row: *row,
-            code: NO_CODE,
-        }));
-    }
-    // codes are needed only for rows whose value occurs more than once
-    nonnull.sort_unstable_by(|a, b| b.ord.cmp(&a.ord).then(a.row.cmp(&b.row)));
+    // codes are needed only for rows whose value occurs more than once (at most k rows here)
+    let mut group: Vec<(u32, u32)> = Vec::new();
     let mut i = 0;
     while i < nonnull.len() {
         let mut j = i + 1;
@@ -461,10 +639,14 @@ fn finish(
             j += 1;
         }
         if j - i > 1 {
-            for c in &mut nonnull[i..j] {
-                c.code = dk.code(c.row)?;
+            group.clear();
+            group.extend(nonnull[i..j].iter().map(|c| (NO_CODE, c.row)));
+            dk.fill(&mut group)?;
+            group.sort_unstable();
+            for (c, (code, row)) in nonnull[i..j].iter_mut().zip(&group) {
+                c.code = *code;
+                c.row = *row;
             }
-            nonnull[i..j].sort_unstable_by_key(|c| (c.code, c.row));
         }
         i = j;
     }
@@ -472,26 +654,18 @@ fn finish(
 
     let want_nulls = if sort.nulls_first { k } else { k - nonnull.len() };
     let mut nulls: Vec<Cand> = Vec::new();
-    if want_nulls > 0 && !null_rows.is_empty() {
-        null_rows.sort_unstable();
-        null_rows.dedup();
+    if want_nulls > 0 {
         nulls = null_rows
-            .iter()
-            .map(|row| Cand {
+            .finish(dk)?
+            .into_iter()
+            .take(want_nulls)
+            .map(|(code, row)| Cand {
                 null: true,
                 ord: 0,
-                row: *row,
-                code: NO_CODE,
+                row,
+                code,
             })
             .collect();
-        if nulls.len() > 1 {
-            // all nulls are equal to each other → order by document key
-            for c in &mut nulls {
-                c.code = dk.code(c.row)?;
-            }
-            nulls.sort_unstable_by_key(|c| (c.code, c.row));
-        }
-        nulls.truncate(want_nulls);
     }
     let mut out;
     if sort.nulls_first {
@@ -551,5 +725,54 @@ mod tests {
             rows
         };
         assert_eq!(norm(whole), norm(merged));
+    }
+
+    /// Compacting the tie wait list at arbitrary moments does not change the final top-k under the
+    /// (ord desc, code, row) order, and keeps the wait list bounded.
+    #[test]
+    fn compaction_preserves_exact_topk() {
+        let code_of = |row: u32| (cdb_common::hash::hash_u64(row as u64 ^ 0xabc) % 1000) as u32;
+        let mut fill = |c: &mut [(u32, u32)]| -> Result<()> {
+            c.iter_mut().for_each(|x| x.0 = code_of(x.1));
+            c.reverse(); // the resolver is free to reorder
+            Ok(())
+        };
+        for (k, n, values) in [
+            (10usize, 20_000u32, 3u64),
+            (50, 30_000, 1),
+            (1, 9000, 2),
+            (300, 50_000, 5),
+        ] {
+            let data: Vec<(u64, u32)> = (0..n)
+                .map(|i| (cdb_common::hash::hash_u64(i as u64) % values, i))
+                .collect();
+            let mut want: Vec<(u64, u32, u32)> = data.iter().map(|(o, r)| (*o, code_of(*r), *r)).collect();
+            want.sort_unstable_by(|a, b| b.0.cmp(&a.0).then((a.1, a.2).cmp(&(b.1, b.2))));
+            want.truncate(k);
+
+            let mut merged = TopK::new(k);
+            let mut max_wait = 0;
+            for part in data.chunks(7001) {
+                let mut tk = TopK::new(k);
+                for (o, r) in part {
+                    tk.offer(*o, *r);
+                    if tk.needs_compact() {
+                        tk.compact(&mut fill).unwrap();
+                    }
+                    max_wait = max_wait.max(tk.ties.len());
+                }
+                merged.merge_from(tk);
+                if merged.needs_compact() {
+                    merged.compact(&mut fill).unwrap();
+                }
+            }
+            assert!(max_wait <= TIE_BUF.max(k) + 1, "wait list is bounded: {max_wait}");
+            merged.compact(&mut fill).unwrap();
+            let (entries, ties, _) = merged.finish();
+            assert!(ties.is_empty());
+            let mut got: Vec<(u64, u32, u32)> = entries.iter().map(|(o, r)| (*o, code_of(*r), *r)).collect();
+            got.sort_unstable_by(|a, b| b.0.cmp(&a.0).then((a.1, a.2).cmp(&(b.1, b.2))));
+            assert_eq!(got, want, "k={k} n={n} values={values}");
+        }
     }
 }

@@ -791,3 +791,126 @@ fn result_cache_never_serves_stale_versions() {
     table.set_result_cache(0);
     check(&table, &model, "result cache disabled");
 }
+
+/// Storage that can (a) report a failure of the CURRENT rename although it took effect — the
+/// ambiguous outcome of a lost acknowledgement — and (b) fail reads of one manifest version.
+struct TrickyStorage {
+    inner: Arc<MemStorage>,
+    lie_about_current: std::sync::atomic::AtomicBool,
+    unreadable: std::sync::Mutex<Option<String>>,
+}
+impl TrickyStorage {
+    fn check(&self, path: &str) -> cdb_common::Result<()> {
+        match &*self.unreadable.lock().unwrap() {
+            Some(p) if path.contains(p.as_str()) => Err(cdb_common::Error::io(
+                path,
+                std::io::Error::other("injected read error (EIO)"),
+            )),
+            _ => Ok(()),
+        }
+    }
+}
+impl Storage for TrickyStorage {
+    fn open_read(&self, path: &str) -> cdb_common::Result<Option<Arc<dyn cdb_format::storage::ReadAt>>> {
+        self.check(path)?;
+        self.inner.open_read(path)
+    }
+    fn read_at(&self, path: &str, offset: u64, len: usize) -> cdb_common::Result<Vec<u8>> {
+        self.check(path)?;
+        self.inner.read_at(path, offset, len)
+    }
+    fn read_all(&self, path: &str) -> cdb_common::Result<Vec<u8>> {
+        self.check(path)?;
+        self.inner.read_all(path)
+    }
+    fn size(&self, path: &str) -> cdb_common::Result<u64> {
+        self.check(path)?;
+        self.inner.size(path)
+    }
+    fn exists(&self, path: &str) -> cdb_common::Result<bool> {
+        self.inner.exists(path)
+    }
+    fn create(&self, path: &str) -> cdb_common::Result<Box<dyn cdb_format::storage::StorageWrite>> {
+        self.inner.create(path)
+    }
+    fn rename(&self, from: &str, to: &str) -> cdb_common::Result<()> {
+        self.inner.rename(from, to)?;
+        if to.ends_with("/CURRENT") && self.lie_about_current.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(cdb_common::Error::io(
+                to,
+                std::io::Error::other("injected: rename applied, acknowledgement lost"),
+            ));
+        }
+        Ok(())
+    }
+    fn delete(&self, path: &str) -> cdb_common::Result<()> {
+        self.inner.delete(path)
+    }
+    fn list(&self, dir: &str) -> cdb_common::Result<Vec<String>> {
+        self.inner.list(dir)
+    }
+}
+
+/// The in-memory version never diverges from the durable CURRENT pointer, whatever fails around the
+/// commit point, so a published manifest version is never written twice.
+#[test]
+fn publish_failures_never_desync_memory_from_current() {
+    use cdb_format::manifest;
+    use std::sync::atomic::Ordering;
+    let st = Arc::new(TrickyStorage {
+        inner: Arc::new(MemStorage::new()),
+        lie_about_current: Default::default(),
+        unreadable: Default::default(),
+    });
+    let rows = gen_rows(900, 21, "k-");
+    let t = new_table(st.clone(), 2);
+    let mut model = Model::default();
+    t.write(&batch(&rows[..300])).unwrap();
+    model.upsert(&rows[..300]);
+    let current = |st: &TrickyStorage| manifest::read_current(st, "t").unwrap().unwrap();
+    assert_eq!(t.version(), current(&st));
+
+    // 1) the new version cannot be loaded (its shard manifests are unreadable): the commit must not
+    //    happen at all — CURRENT stays, the table keeps answering from the old version
+    let v = t.version();
+    *st.unreadable.lock().unwrap() = Some(format!("manifest-{:08}.json", v + 1));
+    assert!(t.write(&batch(&rows[300..600])).is_err());
+    *st.unreadable.lock().unwrap() = None;
+    assert_eq!(
+        (t.version(), current(&st)),
+        (v, v),
+        "a failed load must not move CURRENT"
+    );
+    check(&t, &model, "after a failed load of the new version");
+    // the retry reuses the unpublished version number and succeeds
+    t.write(&batch(&rows[300..600])).unwrap();
+    model.upsert(&rows[300..600]);
+    assert_eq!((t.version(), current(&st)), (v + 1, v + 1));
+    check(&t, &model, "after the retry");
+
+    // 2) the CURRENT write reports an error although it took effect: the durable pointer wins,
+    //    memory follows it, and the next commit gets a fresh version instead of rewriting this one
+    st.lie_about_current.store(true, Ordering::SeqCst);
+    t.write(&batch(&rows[600..750]))
+        .expect("the commit took effect durably, so it is reported as committed");
+    st.lie_about_current.store(false, Ordering::SeqCst);
+    model.upsert(&rows[600..750]);
+    assert_eq!(
+        (t.version(), current(&st)),
+        (v + 2, v + 2),
+        "memory must follow the durable CURRENT"
+    );
+    check(&t, &model, "after an ambiguous CURRENT write");
+    let published = st.inner.read_all(&manifest::table_manifest_path("t", v + 2)).unwrap();
+    t.write(&batch(&rows[750..])).unwrap();
+    model.upsert(&rows[750..]);
+    assert_eq!((t.version(), current(&st)), (v + 3, v + 3));
+    check(&t, &model, "after the next commit");
+    // the previous table manifest is cleaned up after the next commit, never rewritten in place
+    if let Ok(now) = st.inner.read_all(&manifest::table_manifest_path("t", v + 2)) {
+        assert_eq!(now, published, "a published manifest version was rewritten");
+    }
+    drop(t);
+    let t = reopen(st.clone());
+    check(&t, &model, "after reopen");
+}

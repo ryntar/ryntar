@@ -1,6 +1,7 @@
 //! A subset of painless: arithmetic, comparisons, logic, ternary operator, `params.x` / `params['x']`,
 //! `doc['f'].value`, `Math.*`. Everything else is a "not supported" error.
 use crate::error::{EsError, EsResult};
+use crate::query::limits;
 use std::collections::HashMap;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -102,6 +103,28 @@ fn lex(s: &str) -> EsResult<Vec<T>> {
 struct Parser {
     t: Vec<T>,
     i: usize,
+    /// current recursion depth of the parser (parentheses, unary operators, casts, ternaries, call arguments)
+    depth: usize,
+}
+
+/// An expression together with the height of its tree. The height bounds the recursion of everything that
+/// walks the tree afterwards (`ev`, `Drop`), including long left-deep chains such as `a + b + c + ...`
+/// that the parser itself builds in a loop.
+type Parsed = (E, usize);
+
+fn too_deep() -> EsError {
+    EsError::new(
+        400,
+        "script_exception",
+        "compile error: the expression is nested too deeply",
+    )
+}
+
+fn node(e: E, height: usize) -> EsResult<Parsed> {
+    if height > limits::MAX_SCRIPT_TREE_HEIGHT {
+        return Err(too_deep());
+    }
+    Ok((e, height))
 }
 
 fn unsupported(what: &str) -> EsError {
@@ -124,16 +147,30 @@ impl Parser {
             ))
         }
     }
-    fn expr(&mut self) -> EsResult<E> {
-        let c = self.bin(0)?;
+    /// Run a recursive production one level deeper; the depth limit turns pathological nesting
+    /// (`((((...`, `----...`, `(int)(int)...`) into a compile error instead of a stack overflow.
+    fn nested(&mut self, f: fn(&mut Self) -> EsResult<Parsed>) -> EsResult<Parsed> {
+        if self.depth >= limits::MAX_SCRIPT_NESTING {
+            return Err(too_deep());
+        }
+        self.depth += 1;
+        let r = f(self);
+        self.depth -= 1;
+        r
+    }
+    fn expr(&mut self) -> EsResult<Parsed> {
+        self.nested(Self::expr_inner)
+    }
+    fn expr_inner(&mut self) -> EsResult<Parsed> {
+        let (c, hc) = self.bin(0)?;
         if self.peek_op("?") {
             self.i += 1;
-            let a = self.expr()?;
+            let (a, ha) = self.expr()?;
             self.expect(":")?;
-            let b = self.expr()?;
-            return Ok(E::Tern(Box::new(c), Box::new(a), Box::new(b)));
+            let (b, hb) = self.expr()?;
+            return node(E::Tern(Box::new(c), Box::new(a), Box::new(b)), 1 + hc.max(ha).max(hb));
         }
-        Ok(c)
+        Ok((c, hc))
     }
     fn prec(o: &str) -> Option<u8> {
         Some(match o {
@@ -146,8 +183,8 @@ impl Parser {
             _ => return None,
         })
     }
-    fn bin(&mut self, min: u8) -> EsResult<E> {
-        let mut lhs = self.unary()?;
+    fn bin(&mut self, min: u8) -> EsResult<Parsed> {
+        let (mut lhs, mut h) = self.unary()?;
         while let Some(T::Op(o)) = self.t.get(self.i) {
             let op = o.clone();
             let Some(p) = Self::prec(&op) else { break };
@@ -156,19 +193,21 @@ impl Parser {
                 break;
             }
             self.i += 1;
-            let rhs = self.bin(p)?;
-            lhs = E::Bin(op, Box::new(lhs), Box::new(rhs));
+            let (rhs, hr) = self.bin(p)?;
+            (lhs, h) = node(E::Bin(op, Box::new(lhs), Box::new(rhs)), 1 + h.max(hr))?;
         }
-        Ok(lhs)
+        Ok((lhs, h))
     }
-    fn unary(&mut self) -> EsResult<E> {
-        if self.peek_op("-") {
-            self.i += 1;
-            return Ok(E::Un('-', Box::new(self.unary()?)));
-        }
-        if self.peek_op("!") {
-            self.i += 1;
-            return Ok(E::Un('!', Box::new(self.unary()?)));
+    fn unary(&mut self) -> EsResult<Parsed> {
+        self.nested(Self::unary_inner)
+    }
+    fn unary_inner(&mut self) -> EsResult<Parsed> {
+        for op in ['-', '!'] {
+            if self.peek_op(op.encode_utf8(&mut [0; 4])) {
+                self.i += 1;
+                let (x, h) = self.unary()?;
+                return node(E::Un(op, Box::new(x)), h + 1);
+            }
         }
         if self.peek_op("(") {
             self.i += 1;
@@ -189,7 +228,7 @@ impl Parser {
             .cloned()
             .ok_or_else(|| EsError::new(400, "script_exception", "compile error: unexpected end of script"))?;
         self.i += 1;
-        match tok {
+        let leaf = match tok {
             T::Num(n) => Ok(E::Num(n)),
             T::Str(s) => Ok(E::Str(s)),
             T::Id(id) => match id.as_str() {
@@ -245,9 +284,12 @@ impl Parser {
                     self.i += 1;
                     self.expect("(")?;
                     let mut args = Vec::new();
+                    let mut h = 0;
                     if !self.peek_op(")") {
                         loop {
-                            args.push(self.expr()?);
+                            let (a, ha) = self.expr()?;
+                            h = h.max(ha);
+                            args.push(a);
                             if self.peek_op(",") {
                                 self.i += 1;
                                 continue;
@@ -256,9 +298,9 @@ impl Parser {
                         }
                     }
                     self.expect(")")?;
-                    Ok(E::Call(f, args))
+                    return node(E::Call(f, args), h + 1);
                 }
-                "return" => self.expr(),
+                "return" => return self.expr(),
                 other => Err(unsupported(&format!("identifier [{other}]"))),
             },
             T::Op(o) => Err(EsError::new(
@@ -266,17 +308,25 @@ impl Parser {
                 "script_exception",
                 format!("compile error: unexpected [{o}]"),
             )),
-        }
+        };
+        leaf.map(|e| (e, 1))
     }
 }
 
 pub fn compile(src: &str) -> EsResult<Program> {
+    if src.len() > limits::MAX_SCRIPT_SIZE {
+        return Err(EsError::illegal(format!(
+            "exceeded max allowed inline script size in bytes [{}] with size [{}]",
+            limits::MAX_SCRIPT_SIZE,
+            src.len()
+        )));
+    }
     let mut t = lex(src)?;
     while matches!(t.last(), Some(T::Op(o)) if o == ";") {
         t.pop();
     }
-    let mut p = Parser { t, i: 0 };
-    let e = p.expr()?;
+    let mut p = Parser { t, i: 0, depth: 0 };
+    let (e, _) = p.expr()?;
     if p.i != p.t.len() {
         return Err(unsupported("statements other than a single expression"));
     }
@@ -422,5 +472,62 @@ mod tests {
         );
         assert!(compile("for (int i = 0; i < 3; i++) {}").is_err());
         assert!(compile("params.x.size()").is_err());
+    }
+
+    fn compile_err(src: &str) -> EsError {
+        match compile(src) {
+            Ok(_) => panic!("must not compile"),
+            Err(e) => e,
+        }
+    }
+
+    /// Pathological nesting is a 400, not a stack overflow (run on a small stack to prove the bound).
+    #[test]
+    fn deep_nesting_is_a_compile_error() {
+        let run = || {
+            let none = |_: &str| None;
+            let p = HashMap::new();
+            for src in [
+                format!("{}1{}", "(".repeat(100_000), ")".repeat(100_000)),
+                format!("{}1", "-".repeat(100_000)),
+                format!("{}true", "!".repeat(100_000)),
+                format!("{}1", "(int)".repeat(100_000)),
+                format!("{}1{}", "Math.abs(".repeat(100_000), ")".repeat(100_000)),
+                format!("{}1{}", "true ? ".repeat(50_000), " : 0".repeat(50_000)),
+            ] {
+                if src.len() <= limits::MAX_SCRIPT_SIZE {
+                    let e = compile_err(&src);
+                    assert_eq!((e.status, e.typ.as_str()), (400, "script_exception"));
+                } else {
+                    assert_eq!(compile_err(&src).typ, "illegal_argument_exception");
+                }
+            }
+            // the same shapes just under the size limit
+            let deep = format!("{}1{}", "(".repeat(30_000), ")".repeat(30_000));
+            assert_eq!(compile_err(&deep).typ, "script_exception");
+            assert_eq!(compile_err(&format!("{}1", "-".repeat(60_000))).typ, "script_exception");
+            // a long left-deep chain is built in a loop: its height is bounded too, and what is accepted
+            // evaluates and drops without deep recursion problems
+            let chain = |n: usize| format!("1{}", " + 1".repeat(n));
+            assert_eq!(
+                compile_err(&chain(limits::MAX_SCRIPT_TREE_HEIGHT + 1)).typ,
+                "script_exception"
+            );
+            let ok = compile(&chain(limits::MAX_SCRIPT_TREE_HEIGHT - 1)).unwrap();
+            assert_eq!(
+                ok.eval(&p, &none).unwrap(),
+                Val::Num(limits::MAX_SCRIPT_TREE_HEIGHT as f64)
+            );
+            // moderate nesting still works
+            let fine = format!("{}2{} * 3", "(".repeat(40), ")".repeat(40));
+            assert_eq!(compile(&fine).unwrap().eval(&p, &none).unwrap(), Val::Num(6.0));
+            assert_eq!(compile("--2").unwrap().eval(&p, &none).unwrap(), Val::Num(2.0));
+        };
+        std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(run)
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

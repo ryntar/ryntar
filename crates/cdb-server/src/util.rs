@@ -134,12 +134,84 @@ pub fn parse_duration(s: &str) -> Option<std::time::Duration> {
     Some(std::time::Duration::from_millis(ms))
 }
 
-/// "Raw JSON" marker: a string under the `_source` key with this prefix is written into the response without quotes or parsing.
-pub const RAW_MARK: &str = "\u{1}\u{2}RAW\u{3}";
+/// Longest life of a scroll or point-in-time context (ES `search.max_keep_alive`).
+pub const MAX_KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+/// Open scroll contexts per node (ES `search.max_open_scroll_context`).
+pub const MAX_OPEN_SCROLLS: usize = 500;
+/// Open point-in-time contexts per node. Each pins the segments of its shards, like a scroll.
+pub const MAX_OPEN_PITS: usize = 500;
+/// Shard-level search contexts a data node keeps for coordinators (fetch phase, scrolls and PITs of all
+/// coordinators together).
+pub const MAX_SHARD_CONTEXTS: usize = 20_000;
 
-/// Response serialization: like serde_json, but `_source` carrying the RAW_MARK marker is inserted as the original bytes.
+/// Parses a `keep_alive` / `scroll` duration and enforces [`MAX_KEEP_ALIVE`].
+pub fn parse_keep_alive(s: &str) -> crate::error::EsResult<std::time::Duration> {
+    let d = parse_duration(s).filter(|d| !d.is_zero()).ok_or_else(|| {
+        crate::error::EsError::illegal(format!(
+            "failed to parse setting [keep_alive] with value [{s}] as a time value: unit is missing or unrecognized"
+        ))
+    })?;
+    if d > MAX_KEEP_ALIVE {
+        return Err(crate::error::EsError::illegal(format!(
+            "Keep alive for request ({s}) is too large. It must be less than (1d). This limit can be set by \
+             changing the [search.max_keep_alive] cluster level setting."
+        )));
+    }
+    Ok(d)
+}
+
+/// The error for a full scroll / point-in-time table.
+pub fn too_many_contexts(kind: &str, max: usize) -> crate::error::EsError {
+    crate::error::EsError::new(
+        429,
+        "too_many_scroll_contexts_exception",
+        format!(
+            "Trying to create too many {kind} contexts. Must be less than or equal to: [{max}]. \
+             Close contexts that are no longer needed or use a shorter keep_alive."
+        ),
+    )
+}
+
+/// `action.destructive_requires_name` (default true, as in Elasticsearch 8+): deleting indices by wildcard
+/// or `_all` is refused. Set COREDB_DESTRUCTIVE_REQUIRES_NAME=false to allow it.
+pub fn destructive_requires_name() -> bool {
+    static V: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("COREDB_DESTRUCTIVE_REQUIRES_NAME").as_deref() != Ok("false"));
+    *V
+}
+
+/// Refuses a destructive index expression that does not name its targets explicitly.
+pub fn check_destructive(expr: &str) -> crate::error::EsResult<()> {
+    let wild = expr
+        .split(',')
+        .any(|p| p == "_all" || p.contains('*') || p.starts_with('-'));
+    if wild && destructive_requires_name() {
+        return Err(crate::error::EsError::illegal(
+            "Wildcard expressions or all indices are not allowed",
+        ));
+    }
+    Ok(())
+}
+
+/// "Raw JSON" marker: a string under the `_source` key with this prefix is written into the response as is,
+/// without quotes or re-parsing (the stored document bytes are already valid JSON).
+///
+/// The marker is an in-band capability, so it must be impossible to forge from user data: besides control
+/// characters it carries 128 random bits drawn at process start. It never leaves the process — serialization
+/// strips it — so a document cannot contain it, and a string that merely looks similar is serialized as a string.
+pub fn raw_mark() -> &'static str {
+    static MARK: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        use std::hash::{BuildHasher, Hasher};
+        // RandomState is seeded from the OS entropy source; each instance yields independent keys
+        let word = || std::collections::hash_map::RandomState::new().build_hasher().finish();
+        format!("\u{1}\u{2}RAW{:016x}{:016x}\u{3}", word(), word())
+    });
+    &MARK
+}
+
+/// Response serialization: like serde_json, but `_source` carrying the [`raw_mark`] marker is inserted as the original bytes.
 pub fn to_json_bytes(v: &serde_json::Value) -> Vec<u8> {
-    fn walk(v: &serde_json::Value, out: &mut Vec<u8>) {
+    fn walk(v: &serde_json::Value, mark: &str, out: &mut Vec<u8>) {
         use serde_json::Value as J;
         match v {
             J::Object(m) => {
@@ -151,10 +223,10 @@ pub fn to_json_bytes(v: &serde_json::Value) -> Vec<u8> {
                     let _ = serde_json::to_writer(&mut *out, k);
                     out.push(b':');
                     match x {
-                        J::String(s) if k == "_source" && s.starts_with(RAW_MARK) => {
-                            out.extend_from_slice(&s.as_bytes()[RAW_MARK.len()..])
+                        J::String(s) if k == "_source" && s.starts_with(mark) => {
+                            out.extend_from_slice(&s.as_bytes()[mark.len()..])
                         }
-                        other => walk(other, out),
+                        other => walk(other, mark, out),
                     }
                 }
                 out.push(b'}');
@@ -165,7 +237,7 @@ pub fn to_json_bytes(v: &serde_json::Value) -> Vec<u8> {
                     if i > 0 {
                         out.push(b',');
                     }
-                    walk(x, out);
+                    walk(x, mark, out);
                 }
                 out.push(b']');
             }
@@ -175,7 +247,7 @@ pub fn to_json_bytes(v: &serde_json::Value) -> Vec<u8> {
         }
     }
     let mut out = Vec::with_capacity(1024);
-    walk(v, &mut out);
+    walk(v, raw_mark(), &mut out);
     out
 }
 

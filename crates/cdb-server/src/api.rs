@@ -10,7 +10,7 @@ use cdb_format::BlockCache;
 use serde_json::{json, Map, Value as J};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 pub struct ServerConf {
     pub version: String,
@@ -26,7 +26,8 @@ struct Pit {
 struct Scroll {
     targets: Vec<Target>,
     req: SearchReq,
-    offset: usize,
+    /// the last hit returned so far; `None` until a page has returned a hit
+    cursor: Option<search::Cursor>,
     expires: Instant,
 }
 
@@ -56,18 +57,45 @@ fn body_json(req: &Request) -> EsResult<J> {
         .map_err(|e| EsError::x_content(format!("[1:{}] Failed to parse request body: {e}", e.column())))
 }
 
-fn parse_keep_alive(s: &str) -> Duration {
-    let (n, u) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
-    let n: u64 = n.parse().unwrap_or(1);
-    Duration::from_millis(match u {
-        "ms" => n,
-        "s" | "" => n * 1000,
-        "m" => n * 60_000,
-        "h" => n * 3_600_000,
-        "d" => n * 86_400_000,
-        _ => n * 60_000,
-    })
+use crate::util::parse_keep_alive;
+
+/// `index.max_result_window` of the strictest target (Elasticsearch checks it per index).
+pub(crate) fn check_result_window(targets: &[Target], req: &SearchReq, scroll: bool) -> EsResult<()> {
+    let mut max = usize::MAX;
+    let mut last: Option<&Arc<Index>> = None;
+    for t in targets {
+        // shards of one index are adjacent: its settings are read once
+        if last.is_some_and(|i| Arc::ptr_eq(i, &t.index)) {
+            continue;
+        }
+        last = Some(&t.index);
+        max = max.min(t.index.settings.read().map(|s| s.max_result_window).unwrap_or(10_000));
+    }
+    enforce_result_window(if max == usize::MAX { 10_000 } else { max }, req, scroll)
 }
+
+/// The window rule: `from + size` for a plain or `search_after` request, the batch size for a scroll
+/// (a scroll does not page with `from`).
+pub(crate) fn enforce_result_window(max: usize, req: &SearchReq, scroll: bool) -> EsResult<()> {
+    if scroll {
+        if req.from > 0 {
+            return Err(EsError::new(
+                400,
+                "action_request_validation_exception",
+                "Validation Failed: 1: using [from] is not allowed in a scroll context;",
+            ));
+        }
+        if req.size > max {
+            return Err(EsError::illegal(format!("Batch size is too large, size must be less than or equal to: [{max}] but was [{}]. Scroll batch sizes cost as much memory as result windows so they are controlled by the [index.max_result_window] index level setting.", req.size)));
+        }
+    } else if req.from.saturating_add(req.size) > max {
+        return Err(EsError::illegal(format!("Result window is too large, from + size must be less than or equal to: [{max}] but was [{}]. See the scroll api for a more efficient way to request large data sets. This limit can be set by changing the [index.max_result_window] index level setting.", req.from.saturating_add(req.size))));
+    }
+    Ok(())
+}
+
+/// Shards a single node may hold (ES `cluster.max_shards_per_node`).
+const MAX_SHARDS: u64 = 1000;
 
 pub fn valid_index_name(n: &str) -> EsResult<()> {
     let bad = n.is_empty()
@@ -810,6 +838,23 @@ impl Server {
                 format!("Invalid index name [{name}], already exists as alias"),
             ));
         }
+        let settings_probe = body.get("settings").and_then(|s| {
+            s.get("number_of_shards")
+                .or_else(|| s.get("index.number_of_shards"))
+                .or_else(|| s.get("index").and_then(|i| i.get("number_of_shards")))
+        });
+        let add = settings_probe
+            .and_then(|x| x.as_u64().or_else(|| x.as_str().and_then(|s| s.parse().ok())))
+            .unwrap_or(1);
+        // the Elasticsearch shard limit (cluster.max_shards_per_node): it bounds index auto-creation by writes
+        let open: u64 = cat.indices.values().map(|i| i.shard_count() as u64).sum();
+        if open + add > MAX_SHARDS {
+            return Err(EsError::new(
+                400,
+                "validation_exception",
+                format!("Validation Failed: 1: this action would add [{add}] shards, but this cluster currently has [{open}]/[{MAX_SHARDS}] maximum normal shards open;"),
+            ));
+        }
         let settings = Settings::parse(body.get("settings").unwrap_or(&J::Null), util::uuid(), util::now_ms())?;
         let mapping = match body.get("mappings") {
             Some(m) => Mapping::from_json(m)?,
@@ -850,6 +895,7 @@ impl Server {
     }
 
     fn delete_index(&self, expr: &str) -> EsResult<Response> {
+        util::check_destructive(expr)?;
         let mut cat = self.cat_mut();
         let list = cat.resolve(expr, true)?;
         if list.is_empty() && !expr.contains('*') {
@@ -1030,7 +1076,26 @@ impl Server {
         Ok((id, o))
     }
 
-    pub(crate) fn do_update(&self, index: &Index, id: &str, body: &J) -> EsResult<crate::index::OpOutcome> {
+    /// Partial update. Read–merge–write is made atomic by compare-and-set on the sequence number the merge was
+    /// based on (a concurrent creation is caught by `create`), exactly like Elasticsearch: a concurrent change
+    /// yields 409 version_conflict_engine_exception, retried up to `retry_on_conflict` times.
+    pub(crate) fn do_update(
+        &self,
+        index: &Index,
+        id: &str,
+        body: &J,
+        retry_on_conflict: u32,
+    ) -> EsResult<crate::index::OpOutcome> {
+        let mut attempt = 0;
+        loop {
+            match self.update_once(index, id, body) {
+                Err(e) if e.status == 409 && attempt < retry_on_conflict => attempt += 1,
+                r => return r,
+            }
+        }
+    }
+
+    fn update_once(&self, index: &Index, id: &str, body: &J) -> EsResult<crate::index::OpOutcome> {
         if body.get("script").is_some() {
             return Err(EsError::unsupported("scripted updates"));
         }
@@ -1038,20 +1103,20 @@ impl Server {
         let upsert = body.get("upsert");
         let doc_as_upsert = body.get("doc_as_upsert").and_then(|x| x.as_bool()).unwrap_or(false);
         let current = index.get_doc(id, true)?;
+        // what the write must still find in the index: the version that was merged, or no document at all
+        let based_on = current.as_ref().map(|(_, seq, _)| (*seq, 0));
         let merged = match (current, doc) {
-            (Some((src, _, _)), Some(d)) => {
+            (Some((src, seq, ver)), Some(d)) => {
                 let mut cur: J =
                     serde_json::from_slice(&src).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
                 let before = cur.clone();
                 merge_json(&mut cur, d);
                 if cur == before && body.get("detect_noop").and_then(|x| x.as_bool()).unwrap_or(true) {
-                    let sh = util::shard_for_id(id, index.shard_count());
-                    let (_, seq, ver) = index.get_doc(id, true)?.unwrap_or((Arc::from(&b""[..]), 0, 1));
                     return Ok(crate::index::OpOutcome {
                         result: OpResult::Noop,
                         version: ver,
                         seq_no: seq,
-                        shard: sh,
+                        shard: util::shard_for_id(id, index.shard_count()),
                     });
                 }
                 cur
@@ -1078,7 +1143,7 @@ impl Server {
         };
         let bytes = serde_json::to_vec(&merged).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
         let parsed = index.parse_doc(&merged)?;
-        let mut o = index.index_doc(id.to_string(), Arc::from(bytes), parsed, false, None)?;
+        let mut o = index.index_doc(id.to_string(), Arc::from(bytes), parsed, based_on.is_none(), based_on)?;
         if o.version > 1 {
             o.result = OpResult::Updated;
         }
@@ -1105,7 +1170,8 @@ impl Server {
         let mut errors = false;
         let mut touched: Vec<Arc<Index>> = Vec::new();
         // parse lines: (action, index, id, source)
-        let mut ops: Vec<(String, String, Option<String>, Option<&[u8]>)> = Vec::new();
+        // (action, index, id, source, retry_on_conflict)
+        let mut ops: Vec<(String, String, Option<String>, Option<&[u8]>, u32)> = Vec::new();
         while let Some(line) = lines.next() {
             let meta: J = serde_json::from_slice(line).map_err(|e| {
                 EsError::illegal(format!(
@@ -1137,14 +1203,15 @@ impl Server {
                 "delete" => None,
                 other => return Err(EsError::illegal(format!("Malformed action/metadata line [{}], expected one of [create, delete, index, update] but found [{other}]", ops.len() + 1))),
             };
-            ops.push((action.clone(), idx, id, src));
+            let retry = m.get("retry_on_conflict").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+            ops.push((action.clone(), idx, id, src, retry));
         }
         // parse documents in parallel; apply in order
         type Prepared = EsResult<(Arc<Index>, Option<crate::index::ParsedDoc>)>;
         let prepared: Vec<Prepared> = self.pool.install(|| {
             use rayon::prelude::*;
             ops.par_iter()
-                .map(|(action, idx, _, src)| {
+                .map(|(action, idx, _, src, _)| {
                     let index = self.write_target(idx)?;
                     let parsed = match (action.as_str(), src) {
                         ("index" | "create", Some(s)) => {
@@ -1164,7 +1231,7 @@ impl Server {
                 })
                 .collect()
         });
-        for ((action, idx, id, src), prep) in ops.iter().zip(prepared) {
+        for ((action, idx, id, src, retry), prep) in ops.iter().zip(prepared) {
             let res: EsResult<(Arc<Index>, String, crate::index::OpOutcome, u16)> = (|| {
                 let (index, parsed) = prep?;
                 match action.as_str() {
@@ -1211,7 +1278,7 @@ impl Server {
                         })?;
                         let body: J = serde_json::from_slice(src.unwrap_or(b"{}"))
                             .map_err(|e| EsError::x_content(e.to_string()))?;
-                        let o = self.do_update(&index, &id, &body)?;
+                        let o = self.do_update(&index, &id, &body, *retry)?;
                         let st = if matches!(o.result, OpResult::Created) {
                             201
                         } else {
@@ -1279,7 +1346,8 @@ impl Server {
     fn update_one(&self, req: &Request, idx: &str, id: &str) -> EsResult<Response> {
         let index = self.write_target(idx)?;
         let body = body_json(req)?;
-        let o = self.do_update(&index, id, &body)?;
+        let retry = req.param("retry_on_conflict").and_then(|x| x.parse().ok()).unwrap_or(0);
+        let o = self.do_update(&index, id, &body, retry)?;
         self.after_write(req, std::slice::from_ref(&index))?;
         let mut b = Self::item_ok(&index, id, &o, 0, Self::forced(req));
         if let Some(x) = b.as_object_mut() {
@@ -1469,22 +1537,14 @@ impl Server {
                     )
                 })?;
                 if let Some(ka) = p.get("keep_alive").and_then(|x| x.as_str()) {
-                    entry.expires = Instant::now() + parse_keep_alive(ka);
+                    entry.expires = Instant::now() + parse_keep_alive(ka)?;
                 }
                 entry.targets.clone()
             }
             None => self.targets(idx.copied().unwrap_or("_all"), req)?,
         };
-        if sreq.from + sreq.size > 10_000 && sreq.search_after.is_none() && req.param("scroll").is_none() {
-            let max = targets
-                .first()
-                .and_then(|t| t.index.settings.read().ok().map(|s| s.max_result_window))
-                .unwrap_or(10_000);
-            if sreq.from + sreq.size > max {
-                return Err(EsError::new(400, "search_phase_execution_exception", format!("Result window is too large, from + size must be less than or equal to: [{max}] but was [{}]. See the scroll api for a more efficient way to request large data sets.", sreq.from + sreq.size)));
-            }
-        }
-        let scroll = req.param("scroll").map(parse_keep_alive);
+        let scroll = req.param("scroll").map(parse_keep_alive).transpose()?;
+        check_result_window(&targets, &sreq, scroll.is_some())?;
         // results cache: request_cache=true|false; by default — only size 0 (as in ES) and if enabled on the index
         let cache_on = match req.param("request_cache") {
             Some("true") => true,
@@ -1519,7 +1579,7 @@ impl Server {
                 return Ok(Response::json(200, body));
             }
         }
-        let (mut out, _page) = search::search_cached(&targets, &sreq, &self.pool, cache_key).map_err(|e| {
+        let (mut out, page) = search::search_cached(&targets, &sreq, &self.pool, cache_key).map_err(|e| {
             // ES wraps shard execution errors in search_phase_execution_exception
             if matches!(
                 e.typ.as_str(),
@@ -1532,19 +1592,23 @@ impl Server {
         })?;
         if let Some(ka) = scroll {
             let id = util::new_id();
-            let next = sreq.from + sreq.size;
-            self.scrolls
+            let mut scrolls = self
+                .scrolls
                 .lock()
-                .map_err(|_| EsError::new(500, "exception", "scroll lock"))?
-                .insert(
-                    id.clone(),
-                    Scroll {
-                        targets: targets.clone(),
-                        req: sreq,
-                        offset: next,
-                        expires: Instant::now() + ka,
-                    },
-                );
+                .map_err(|_| EsError::new(500, "exception", "scroll lock"))?;
+            self.expire(&mut scrolls);
+            if scrolls.len() >= util::MAX_OPEN_SCROLLS {
+                return Err(util::too_many_contexts("scroll", util::MAX_OPEN_SCROLLS));
+            }
+            scrolls.insert(
+                id.clone(),
+                Scroll {
+                    targets: targets.clone(),
+                    req: sreq,
+                    cursor: page.last().map(search::Cursor::of),
+                    expires: Instant::now() + ka,
+                },
+            );
             out["_scroll_id"] = J::String(scroll_id_encode(&id));
         }
         if let Some(p) = pit {
@@ -1563,6 +1627,17 @@ impl Server {
             }
         }
         ok(with_took_first(out, t0))
+    }
+
+    /// Drops expired scroll and point-in-time contexts, releasing the segments they pin. Called periodically,
+    /// so an abandoned context does not live until the next request happens to touch the table.
+    pub fn expire_contexts(&self) {
+        if let Ok(mut m) = self.pits.lock() {
+            self.expire(&mut m);
+        }
+        if let Ok(mut m) = self.scrolls.lock() {
+            self.expire(&mut m);
+        }
     }
 
     fn expire<T>(&self, m: &mut HashMap<String, T>)
@@ -1609,16 +1684,21 @@ impl Server {
                 )
             })?;
             if let Some(k) = &ka {
-                s.expires = Instant::now() + parse_keep_alive(k);
+                s.expires = Instant::now() + parse_keep_alive(k)?;
             }
             let mut r = s.req.clone();
-            r.from = s.offset;
-            s.offset += r.size;
+            r.cursor = s.cursor.clone();
             r.aggs = None;
             (s.targets.clone(), r)
         };
         sreq.track_total = sreq.track_total.or(Some(10_000));
-        let (mut out, _) = search::search(&targets, &sreq, &self.pool)?;
+        let (mut out, page) = search::search(&targets, &sreq, &self.pool)?;
+        if let Some(last) = page.last() {
+            // a scroll is consumed by one client at a time; if the context expired meanwhile, there is nothing to advance
+            if let Some(s) = self.scrolls.lock().ok().as_mut().and_then(|sc| sc.get_mut(&id)) {
+                s.cursor = Some(search::Cursor::of(last));
+            }
+        }
         out["_scroll_id"] = J::String(raw_id);
         ok(with_took_first(out, t0))
     }
@@ -1660,20 +1740,27 @@ impl Server {
                 "Validation Failed: 1: [keep_alive] is not specified;",
             )
         })?;
+        let keep_alive = parse_keep_alive(ka)?;
         let targets = self.targets(idx, req)?;
         let id = util::new_id();
         let pit_id = scroll_id_encode(&id);
         let n = targets.len();
-        self.pits
+        let mut pits = self
+            .pits
             .lock()
-            .map_err(|_| EsError::new(500, "exception", "pit lock"))?
-            .insert(
-                pit_id.clone(),
-                Pit {
-                    targets,
-                    expires: Instant::now() + parse_keep_alive(ka),
-                },
-            );
+            .map_err(|_| EsError::new(500, "exception", "pit lock"))?;
+        self.expire(&mut pits);
+        if pits.len() >= util::MAX_OPEN_PITS {
+            return Err(util::too_many_contexts("point in time", util::MAX_OPEN_PITS));
+        }
+        pits.insert(
+            pit_id.clone(),
+            Pit {
+                targets,
+                expires: Instant::now() + keep_alive,
+            },
+        );
+        drop(pits);
         ok(json!({"id": pit_id, "_shards": {"total": n, "successful": n, "skipped": 0, "failed": 0}}))
     }
 
@@ -1699,6 +1786,10 @@ impl Server {
     }
 
     fn count(&self, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
+        // the same rule as in _search: a parameter that changes the result set is never silently dropped
+        if req.param("q").is_some() {
+            return Err(EsError::unsupported("query string search (?q=)"));
+        }
         let body = body_json(req)?;
         if let Some(o) = body.as_object() {
             if o.keys().any(|k| k != "query") {
@@ -2278,6 +2369,229 @@ mod server_tests {
             call(&s, "POST", "/x/_search", "{bad").1["error"]["type"],
             json!("x_content_parse_exception")
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn partial_updates_are_not_lost_under_concurrency() {
+        let (s, dir) = server();
+        call(&s, "PUT", "/u/_doc/1", r#"{"n0":0}"#);
+        let s = Arc::new(s);
+        let threads = 8;
+        let per = 25;
+        std::thread::scope(|sc| {
+            for t in 0..threads {
+                let s = s.clone();
+                sc.spawn(move || {
+                    for i in 0..per {
+                        let body = format!(r#"{{"doc":{{"f{t}_{i}":1}}}}"#);
+                        // each update adds its own field: a lost update is a missing field
+                        let (st, v) = call(&s, "POST", "/u/_update/1?retry_on_conflict=1000", &body);
+                        assert_eq!(st, 200, "{v}");
+                    }
+                });
+            }
+        });
+        let (_, v) = call(&s, "GET", "/u/_doc/1", "");
+        assert_eq!(v["_source"].as_object().map(|o| o.len()), Some(threads * per + 1));
+        assert_eq!(v["_version"], json!(threads * per + 1));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn update_conflict_without_retries_is_reported() {
+        let (s, dir) = server();
+        let index = s.create_index_inner("c", &J::Null).unwrap();
+        call(&s, "PUT", "/c/_doc/1", r#"{"a":1}"#);
+        // the document changes between the read and the write of an update based on the old version
+        let (_, seq, _) = index.get_doc("1", true).unwrap().unwrap();
+        call(&s, "PUT", "/c/_doc/1", r#"{"a":2}"#);
+        let stale = index.index_doc(
+            "1".into(),
+            Arc::from(&b"{\"a\":3}"[..]),
+            index.parse_doc(&json!({"a": 3})).unwrap(),
+            false,
+            Some((seq, 0)),
+        );
+        assert_eq!(stale.err().map(|e| e.status), Some(409));
+        // an upsert racing with a creation is a conflict too, not a silent overwrite
+        let (st, _) = call(&s, "POST", "/c/_update/1", r#"{"doc":{"b":1}}"#);
+        assert_eq!(st, 200);
+        assert_eq!(call(&s, "GET", "/c/_doc/1", "").1["_source"], json!({"a": 2, "b": 1}));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn destructive_wildcards_and_window_limits() {
+        let (s, dir) = server();
+        call(&s, "POST", "/_bulk?refresh=true", &bulk_body("w1", 30));
+        call(&s, "PUT", "/w2", r#"{"settings":{"index":{"max_result_window":20}}}"#);
+        for expr in ["/*", "/_all", "/w*", "/w1,-w2"] {
+            let (st, v) = call(&s, "DELETE", expr, "");
+            assert_eq!(
+                (st, &v["error"]["type"]),
+                (400, &json!("illegal_argument_exception")),
+                "{expr}"
+            );
+        }
+        assert_eq!(call(&s, "HEAD", "/w1", "").0, 200);
+        // the window of the strictest index applies, also below the default of 10000
+        assert_eq!(call(&s, "POST", "/w1,w2/_search", r#"{"from":15,"size":10}"#).0, 400);
+        assert_eq!(call(&s, "POST", "/w1/_search", r#"{"from":15,"size":10}"#).0, 200);
+        // a scroll batch is bounded by the same setting and does not take `from`
+        let (st, v) = call(&s, "POST", "/w1/_search?scroll=1m", r#"{"size":20000}"#);
+        assert_eq!(st, 400);
+        assert!(v["error"]["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("Batch size is too large"));
+        assert_eq!(
+            call(&s, "POST", "/w1/_search?scroll=1m", r#"{"from":5,"size":5}"#).0,
+            400
+        );
+        assert_eq!(call(&s, "DELETE", "/w1", "").0, 200);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn search_contexts_are_bounded() {
+        let (s, dir) = server();
+        call(&s, "POST", "/_bulk?refresh=true", &bulk_body("sc", 10));
+        // keep-alive: must parse and stay under search.max_keep_alive
+        for bad in ["2d", "25h", "soon", "0s"] {
+            assert_eq!(
+                call(&s, "POST", &format!("/sc/_search?scroll={bad}"), "").0,
+                400,
+                "{bad}"
+            );
+            assert_eq!(
+                call(&s, "POST", &format!("/sc/_pit?keep_alive={bad}"), "").0,
+                400,
+                "{bad}"
+            );
+        }
+        for _ in 0..util::MAX_OPEN_SCROLLS {
+            assert_eq!(call(&s, "POST", "/sc/_search?scroll=1m", r#"{"size":1}"#).0, 200);
+        }
+        let (st, v) = call(&s, "POST", "/sc/_search?scroll=1m", r#"{"size":1}"#);
+        assert_eq!(
+            (st, &v["error"]["type"]),
+            (429, &json!("too_many_scroll_contexts_exception"))
+        );
+        assert_eq!(call(&s, "DELETE", "/_search/scroll/_all", "").0, 200);
+        assert_eq!(call(&s, "POST", "/sc/_search?scroll=1m", r#"{"size":1}"#).0, 200);
+        // expired contexts are reaped without anyone touching them
+        let (_, v) = call(&s, "POST", "/sc/_search?scroll=1ms", r#"{"size":1}"#);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        s.expire_contexts();
+        let id = v["_scroll_id"].as_str().unwrap();
+        assert_eq!(
+            call(&s, "POST", "/_search/scroll", &json!({"scroll_id": id}).to_string()).0,
+            404
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn count_rejects_query_string_like_search() {
+        let (s, dir) = server();
+        call(&s, "POST", "/_bulk?refresh=true", &bulk_body("cq", 5));
+        assert_eq!(
+            call(&s, "GET", "/cq/_count?q=k:g1", "").0,
+            call(&s, "GET", "/cq/_search?q=k:g1", "").0
+        );
+        assert_eq!(call(&s, "GET", "/cq/_count?q=k:g1", "").0, 400);
+        assert_eq!(call(&s, "GET", "/cq/_count", "").1["count"], json!(5));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stored_documents_cannot_inject_raw_json() {
+        let (s, dir) = server();
+        // a string that imitates the raw-source marker (its fixed, visible part) under a nested `_source` key
+        let evil = r#"\u0001\u0002RAW\u0003}],\"evil\":1,\"a\":[{"#;
+        let doc = format!(r#"{{"x":{{"_source":"{evil}"}}}}"#);
+        assert_eq!(call(&s, "PUT", "/inj/_doc/1?refresh=true", &doc).0, 201);
+        for (m, p, b) in [
+            ("GET", "/inj/_doc/1", ""),
+            ("POST", "/inj/_search", r#"{"_source":["x"]}"#),
+        ] {
+            let (st, v) = call(&s, m, p, b);
+            assert_eq!(st, 200);
+            let text = v.to_string();
+            assert!(!v.to_string().contains("\"evil\":1"), "{text}");
+            assert!(v.pointer("/evil").is_none() && v.pointer("/hits/evil").is_none());
+        }
+        let (_, v) = call(&s, "GET", "/inj/_doc/1", "");
+        assert!(v["_source"]["x"]["_source"].as_str().unwrap().contains("evil"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn shard_limit_bounds_index_creation() {
+        let (s, dir) = server();
+        assert_eq!(
+            call(&s, "PUT", "/big", r#"{"settings":{"number_of_shards":1001}}"#).0,
+            400
+        );
+        assert_eq!(call(&s, "PUT", "/ok", r#"{"settings":{"number_of_shards":2}}"#).0, 200);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn scroll_pages_by_cursor_and_returns_every_hit_once() {
+        let (s, dir) = server();
+        // several segments, heavy ties on the sort key (7 distinct values over 500 documents)
+        for part in 0..5 {
+            let mut b = String::new();
+            for i in part * 100..(part + 1) * 100 {
+                b.push_str(&format!("{{\"index\":{{\"_index\":\"sc\",\"_id\":\"d{i}\"}}}}\n"));
+                b.push_str(&format!(
+                    "{{\"k\":\"g{}\",\"v\":{i},\"t\":\"common word{}\"}}\n",
+                    i % 7,
+                    i % 3
+                ));
+            }
+            assert_eq!(call(&s, "POST", "/_bulk?refresh=true", &b).0, 200);
+        }
+        for body in [
+            json!({"size": 37, "sort": [{"k.keyword": "asc"}]}),
+            json!({"size": 37, "sort": [{"k.keyword": "desc"}, {"v": "asc"}]}),
+            json!({"size": 37, "query": {"match": {"t": "common"}}}),
+            json!({"size": 37, "sort": ["_doc"]}),
+        ] {
+            // the reference order: one request for everything
+            let mut all = body.clone();
+            all["size"] = json!(500);
+            let (st, full) = call(&s, "POST", "/sc/_search", &all.to_string());
+            assert_eq!(st, 200, "{full}");
+            let want: Vec<String> = full["hits"]["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|h| h["_id"].as_str().unwrap().to_string())
+                .collect();
+            assert_eq!(want.len(), 500);
+            let (st, mut page) = call(&s, "POST", "/sc/_search?scroll=1m", &body.to_string());
+            assert_eq!(st, 200, "{page}");
+            let mut got: Vec<String> = Vec::new();
+            loop {
+                let hits = page["hits"]["hits"].as_array().unwrap();
+                if hits.is_empty() {
+                    break;
+                }
+                got.extend(hits.iter().map(|h| h["_id"].as_str().unwrap().to_string()));
+                let id = page["_scroll_id"].as_str().unwrap().to_string();
+                page = call(
+                    &s,
+                    "POST",
+                    "/_search/scroll",
+                    &json!({"scroll": "1m", "scroll_id": id}).to_string(),
+                )
+                .1;
+            }
+            assert_eq!(got, want, "{body}");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 }

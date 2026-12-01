@@ -14,6 +14,65 @@ use serde_json::Value as J;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// Request limits with the Elasticsearch defaults. Everything a client can scale a single request with
+/// (clauses, nesting, terms, buckets) is bounded here, in one place.
+pub mod limits {
+    use crate::error::EsError;
+    use serde_json::json;
+
+    /// `indices.query.bool.max_clause_count`: leaf clauses of one query, counted over the whole tree;
+    /// every analyzed term of a full-text query is a clause, as in Lucene.
+    pub const MAX_CLAUSE_COUNT: usize = 4096;
+    /// `indices.query.bool.max_nested_depth`: nesting of compound queries.
+    pub const MAX_NESTED_DEPTH: usize = 30;
+    /// `index.max_terms_count`: values of one `terms` query (also applied to `ids`).
+    pub const MAX_TERMS_COUNT: usize = 65_536;
+    /// `search.max_buckets`: aggregation buckets in one response.
+    pub const MAX_BUCKETS: usize = 65_536;
+    /// Buckets one histogram may hold on a shard while collecting. ES bounds this with the request
+    /// circuit breaker; buckets below `min_doc_count` are dropped only at the final reduce, so the
+    /// shard-side cap is deliberately above `MAX_BUCKETS`.
+    pub const MAX_SHARD_HISTOGRAM_BUCKETS: usize = 16 * MAX_BUCKETS;
+    /// `index.max_inner_result_window`: `from + size` of top_hits.
+    pub const MAX_INNER_RESULT_WINDOW: usize = 100;
+    /// `script.max_size_in_bytes`: source of an inline script.
+    pub const MAX_SCRIPT_SIZE: usize = 65_535;
+    /// Recursion depth of the script parser: unary operators, casts, ternaries and call arguments take one
+    /// level each, a parenthesised group two (so 100 nested groups are accepted).
+    pub const MAX_SCRIPT_NESTING: usize = 200;
+    /// Height of a compiled expression tree (bounds evaluation recursion; covers long operator chains).
+    pub const MAX_SCRIPT_TREE_HEIGHT: usize = 256;
+    /// Maximum edit distance of a fuzzy term (Lucene's Levenshtein automata go no further).
+    pub const MAX_FUZZY_EDITS: u32 = 2;
+
+    pub fn too_many_clauses() -> EsError {
+        EsError::new(
+            400,
+            "too_many_nested_clauses",
+            format!("Query contains too many nested clauses; maxClauseCount is set to {MAX_CLAUSE_COUNT}"),
+        )
+    }
+
+    pub fn check_clauses(n: usize) -> Result<(), EsError> {
+        if n > MAX_CLAUSE_COUNT {
+            return Err(too_many_clauses());
+        }
+        Ok(())
+    }
+
+    pub fn too_many_buckets(max: usize) -> EsError {
+        let mut e = EsError::new(
+            400,
+            "too_many_buckets_exception",
+            format!(
+                "Trying to create too many buckets. Must be less than or equal to: [{max}] but this number of buckets was exceeded. This limit can be set by changing the [search.max_buckets] cluster level setting."
+            ),
+        );
+        e.extra = vec![("max_buckets".into(), json!(max))];
+        e
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Fuzz {
     None,
@@ -145,22 +204,88 @@ fn single_field<'a>(name: &str, v: &'a J) -> EsResult<(String, &'a J)> {
     Ok((f.clone(), p))
 }
 
+/// `fuzziness`: `AUTO` (optionally `AUTO:low,high`) or an edit distance 0..=2 given as a number or a string.
+/// Anything above 2 is rejected like in ES (`Fuzziness.fromEdits`), not silently clamped.
 fn parse_fuzz(v: Option<&J>) -> EsResult<Fuzz> {
-    Ok(match v {
-        None => Fuzz::None,
-        Some(J::String(s)) if s.eq_ignore_ascii_case("auto") || s.to_ascii_uppercase().starts_with("AUTO") => {
-            Fuzz::Auto
+    let edits = |x: f64, shown: &dyn std::fmt::Display| -> EsResult<Fuzz> {
+        // ES truncates the float form ("1.5" → 1)
+        let n = x.trunc();
+        if !(0.0..=limits::MAX_FUZZY_EDITS as f64).contains(&n) {
+            return Err(EsError::illegal(format!(
+                "Valid edit distances are [0, 1, 2] but was [{shown}]"
+            )));
         }
-        Some(J::String(s)) => Fuzz::Fixed(
-            s.parse()
-                .map_err(|_| EsError::illegal(format!("failed to parse fuzziness [{s}]")))?,
-        ),
-        Some(J::Number(n)) => Fuzz::Fixed(n.as_u64().unwrap_or(0).min(2) as u32),
-        Some(other) => return Err(EsError::illegal(format!("failed to parse fuzziness [{other}]"))),
-    })
+        Ok(Fuzz::Fixed(n as u32))
+    };
+    match v {
+        None => Ok(Fuzz::None),
+        Some(J::String(s)) if s.to_ascii_uppercase().starts_with("AUTO") => Ok(Fuzz::Auto),
+        Some(J::String(s)) => {
+            let x: f64 = s
+                .trim()
+                .parse()
+                .map_err(|_| EsError::illegal(format!("failed to parse fuzziness [{s}]")))?;
+            edits(x, s)
+        }
+        Some(J::Number(n)) => edits(n.as_f64().unwrap_or(f64::NAN), n),
+        Some(other) => Err(EsError::illegal(format!("failed to parse fuzziness [{other}]"))),
+    }
 }
 
+/// Parse a query and validate it against the request limits (clause count, nesting depth, terms count).
 pub fn parse(v: &J) -> EsResult<Q> {
+    let q = parse_q(v)?;
+    let mut clauses = 0usize;
+    check_limits(&q, 0, &mut clauses)?;
+    Ok(q)
+}
+
+/// Limits over the parsed tree. Depth counts compound queries (bool, dis_max, constant_score); the JSON
+/// itself cannot nest deeper than serde_json's recursion limit, so the walk is bounded.
+fn check_limits(q: &Q, depth: usize, clauses: &mut usize) -> EsResult<()> {
+    let nested = |list: &[&[Q]], clauses: &mut usize| -> EsResult<()> {
+        if depth + 1 > limits::MAX_NESTED_DEPTH {
+            return Err(EsError::illegal(format!(
+                "The nested depth of the query exceeds the maximum nested depth for bool queries set in [indices.query.bool.max_nested_depth] which is [{}]",
+                limits::MAX_NESTED_DEPTH
+            )));
+        }
+        for qs in list {
+            for q in *qs {
+                check_limits(q, depth + 1, clauses)?;
+            }
+        }
+        Ok(())
+    };
+    match q {
+        Q::Bool {
+            must,
+            filter,
+            should,
+            must_not,
+            ..
+        } => nested(&[must, filter, should, must_not], clauses),
+        Q::DisMax { queries, .. } => nested(&[queries], clauses),
+        Q::ConstantScore { filter, .. } => nested(&[std::slice::from_ref(&**filter)], clauses),
+        leaf => {
+            let n = match leaf {
+                Q::Terms { values, .. } => values.len(),
+                Q::Ids(ids) => ids.len(),
+                _ => 0,
+            };
+            if n > limits::MAX_TERMS_COUNT {
+                return Err(EsError::illegal(format!(
+                    "The number of terms [{n}] used in the Terms Query request has exceeded the allowed maximum of [{}]. This maximum can be set by changing the [index.max_terms_count] index level setting.",
+                    limits::MAX_TERMS_COUNT
+                )));
+            }
+            *clauses += 1;
+            limits::check_clauses(*clauses)
+        }
+    }
+}
+
+fn parse_q(v: &J) -> EsResult<Q> {
     let o = v
         .as_object()
         .ok_or_else(|| EsError::parsing("query malformed, must start with start_object"))?;
@@ -174,8 +299,8 @@ pub fn parse(v: &J) -> EsResult<Q> {
     let list = |x: Option<&J>| -> EsResult<Vec<Q>> {
         match x {
             None => Ok(vec![]),
-            Some(J::Array(a)) => a.iter().map(parse).collect(),
-            Some(q) => Ok(vec![parse(q)?]),
+            Some(J::Array(a)) => a.iter().map(parse_q).collect(),
+            Some(q) => Ok(vec![parse_q(q)?]),
         }
     };
     Ok(match name.as_str() {
@@ -300,7 +425,7 @@ pub fn parse(v: &J) -> EsResult<Q> {
             }
         }
         "constant_score" => Q::ConstantScore {
-            filter: Box::new(parse(
+            filter: Box::new(parse_q(
                 body.get("filter")
                     .ok_or_else(|| EsError::parsing("[constant_score] requires a 'filter' element"))?,
             )?),
@@ -524,6 +649,9 @@ pub struct ShardCtx<'a> {
     pub snap: &'a ShardSnapshot,
     pub mapping: &'a Mapping,
     pub scores: bool,
+    /// (column, value) → (doc frequency, docs with the field) of a keyword term over the whole shard:
+    /// computed once per request, not once per segment
+    kw_stats: std::sync::Mutex<HashMap<(u32, Box<str>), (u64, u64)>>,
 }
 
 /// The number ES expects in a field: f64 for numeric fields.
@@ -610,6 +738,16 @@ fn const_scores(docs: &RoaringBitmap, rows: u32, v: f32) -> Vec<f32> {
 }
 
 impl<'a> ShardCtx<'a> {
+    pub fn new(index: &'a Index, snap: &'a ShardSnapshot, mapping: &'a Mapping, scores: bool) -> Self {
+        ShardCtx {
+            index,
+            snap,
+            mapping,
+            scores,
+            kw_stats: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
     fn field(&self, name: &str) -> Option<&'a FieldDef> {
         self.mapping.get(name)
     }
@@ -622,6 +760,9 @@ impl<'a> ShardCtx<'a> {
             let scores = need.then(|| const_scores(&docs, rows, boost));
             Res { docs, scores }
         };
+        if let Some((docs, boost)) = self.id_query(q, st)? {
+            return Ok(filt(docs, boost));
+        }
         Ok(match q {
             Q::MatchAll(b) => filt(all_rows(st), *b),
             Q::MatchNone => Res {
@@ -797,27 +938,25 @@ impl<'a> ShardCtx<'a> {
             }
             Q::DisMax { queries, tie, boost } => {
                 let mut docs = RoaringBitmap::new();
-                let parts: Vec<Res> = queries
-                    .iter()
-                    .map(|q| self.eval(q, st, true))
-                    .collect::<EsResult<_>>()?;
-                for p in &parts {
-                    docs |= &p.docs;
-                }
-                let scores = need.then(|| {
-                    let mut s = vec![0f32; rows as usize];
-                    for d in &docs {
-                        let (mut max, mut sum) = (0f32, 0f32);
-                        for p in &parts {
-                            if p.docs.contains(d) {
-                                let v = p.scores.as_ref().map_or(0.0, |x| x[d as usize]);
-                                max = max.max(v);
-                                sum += v;
-                            }
+                // running maximum and sum per row: one clause's scores are alive at a time
+                let mut acc = need.then(|| (vec![0f32; rows as usize], vec![0f32; rows as usize]));
+                for q in queries {
+                    let p = self.eval(q, st, true)?;
+                    if let (Some((max, sum)), Some(ps)) = (acc.as_mut(), p.scores.as_ref()) {
+                        for d in &p.docs {
+                            let v = ps[d as usize];
+                            max[d as usize] = max[d as usize].max(v);
+                            sum[d as usize] += v;
                         }
-                        s[d as usize] = (max + (sum - max) * tie) * boost;
                     }
-                    s
+                    docs |= p.docs;
+                }
+                let scores = acc.map(|(mut max, sum)| {
+                    for d in &docs {
+                        let (m, s) = (max[d as usize], sum[d as usize]);
+                        max[d as usize] = (m + (s - m) * tie) * boost;
+                    }
+                    max
                 });
                 Res { docs, scores }
             }
@@ -1009,13 +1148,61 @@ impl<'a> ShardCtx<'a> {
         let Some(f) = self.field(field) else {
             return Ok(RoaringBitmap::new());
         };
-        if field == "_id" {
-            return Ok(RoaringBitmap::new());
-        }
         match mk(f)? {
             Some(p) => st.view().filter(&p).map_err(EsError::from),
             None => Ok(RoaringBitmap::new()),
         }
+    }
+
+    /// Queries over the `_id` metafield, answered from the segment's id map (no column is involved).
+    /// As in ES: term/terms/match are exact lookups, exists matches everything, prefix walks the ids,
+    /// and range is rejected. Returns `None` for queries that do not address `_id`.
+    fn id_query(&self, q: &Q, st: &SegState) -> EsResult<Option<(RoaringBitmap, f32)>> {
+        const ID: &str = "_id";
+        let lookup = |ids: &mut dyn Iterator<Item = String>| {
+            let mut docs = RoaringBitmap::new();
+            for id in ids {
+                if let Some(&r) = st.seg.id_map.get(id.as_str()) {
+                    if st.live(r) {
+                        docs.insert(r);
+                    }
+                }
+            }
+            docs
+        };
+        Ok(match q {
+            Q::Term { field, value, boost } if field == ID => {
+                Some((lookup(&mut std::iter::once(value_text(value))), *boost))
+            }
+            Q::Terms { field, values, boost } if field == ID => {
+                Some((lookup(&mut values.iter().map(value_text)), *boost))
+            }
+            Q::Match {
+                field, query, boost, ..
+            }
+            | Q::MatchPhrase {
+                field, query, boost, ..
+            } if field == ID => Some((lookup(&mut std::iter::once(query.clone())), *boost)),
+            Q::Exists { field, boost } if field == ID => Some((all_rows(st), *boost)),
+            Q::Prefix { field, value, boost } if field == ID => {
+                let docs = RoaringBitmap::from_sorted_iter(
+                    st.seg
+                        .ids
+                        .iter()
+                        .enumerate()
+                        .filter(|(r, id)| id.starts_with(value.as_str()) && st.live(*r as u32))
+                        .map(|(r, _)| r as u32),
+                )
+                .unwrap_or_default();
+                Some((docs, *boost))
+            }
+            Q::Range { field, .. } if field == ID => {
+                return Err(EsError::illegal(
+                    "Field [_id] of type [_id] does not support range queries",
+                ))
+            }
+            _ => None,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1081,14 +1268,27 @@ impl<'a> ShardCtx<'a> {
             let r = self.eval(q, st, false)?;
             and(&mut docs, &r.docs);
         }
-        let mut must_res = Vec::new();
+        // clause scores go straight into the accumulator (must first, then should, in request order);
+        // only the row sets of the optional clauses are kept, never one score vector per clause
+        let add = |scores: &mut Option<Vec<f64>>, r: &Res| {
+            if let (Some(s), Some(rs)) = (scores.as_mut(), r.scores.as_ref()) {
+                for d in &r.docs {
+                    s[d as usize] += rs[d as usize] as f64;
+                }
+            }
+        };
         for q in must {
             let r = self.eval(q, st, true)?;
             and(&mut docs, &r.docs);
-            must_res.push(r);
+            add(&mut scores, &r);
         }
         let required = !must.is_empty() || !filter.is_empty();
-        let should_res: Vec<Res> = should.iter().map(|q| self.eval(q, st, true)).collect::<EsResult<_>>()?;
+        let mut should_res: Vec<RoaringBitmap> = Vec::with_capacity(should.len());
+        for q in should {
+            let r = self.eval(q, st, true)?;
+            add(&mut scores, &r);
+            should_res.push(r.docs);
+        }
         let n_should = should.len() as i64;
         let min_should = match msm {
             Some(v) => parse_msm(v, n_should)?,
@@ -1099,7 +1299,7 @@ impl<'a> ShardCtx<'a> {
             // rows where at least min_should of the optional conditions matched
             let mut counts: HashMap<u32, i64> = HashMap::new();
             for r in &should_res {
-                for d in &r.docs {
+                for d in r {
                     *counts.entry(d).or_default() += 1;
                 }
             }
@@ -1121,36 +1321,55 @@ impl<'a> ShardCtx<'a> {
         if let Some(d) = &st.deletes {
             docs -= &**d;
         }
-        if let Some(s) = scores.as_mut() {
-            for r in must_res.iter().chain(should_res.iter()) {
-                if let Some(rs) = &r.scores {
-                    for d in &r.docs {
-                        s[d as usize] += rs[d as usize] as f64;
-                    }
-                }
-            }
-        }
         let scores = scores.map(|s| s.into_iter().map(|x| (x as f32) * boost).collect());
         Ok(Res { docs, scores })
     }
 
+    /// BM25 of a keyword term (freq = 1, no norms). Statistics cover the whole shard, deleted rows included
+    /// (as in Lucene until a merge), and are cached per request: with the dictionary code of the value known,
+    /// one segment costs a pass over its u32 codes instead of a string comparison per row.
     fn keyword_term_score(&self, field: &str, value: &J, boost: f32) -> EsResult<f32> {
         let Some(f) = self.field(field) else { return Ok(0.0) };
+        let v = value_text(value);
+        let key = (f.col, Box::<str>::from(v.as_str()));
+        let cached = self.kw_stats.lock().ok().and_then(|m| m.get(&key).copied());
+        let (df, dc) = match cached {
+            Some(s) => s,
+            None => {
+                let s = self.keyword_term_stats(f, &v)?;
+                if let Ok(mut m) = self.kw_stats.lock() {
+                    m.insert(key, s);
+                }
+                s
+            }
+        };
+        let sim = Bm25::new(boost, idf(df, dc), dc, dc);
+        Ok(sim.score(1.0, 1))
+    }
+
+    fn keyword_term_stats(&self, f: &FieldDef, v: &str) -> EsResult<(u64, u64)> {
+        use crate::index::Dv;
         let (mut df, mut dc) = (0u64, 0u64);
         for st in &self.snap.segs {
             let dv = st.seg.dv(f.col)?;
-            let v = value_text(value);
-            for r in 0..st.seg.rows as usize {
-                if let Some(s) = dv.str(r) {
-                    dc += 1;
-                    if s == v {
-                        df += 1;
+            let Dv::K { codes, valid, dict } = &*dv else { continue };
+            let code = dict.iter().position(|s| &**s == v).map(|c| c as u32);
+            match valid {
+                None => {
+                    dc += codes.len() as u64;
+                    if let Some(code) = code {
+                        df += codes.iter().filter(|c| **c == code).count() as u64;
+                    }
+                }
+                Some(valid) => {
+                    dc += valid.count_ones() as u64;
+                    if let Some(code) = code {
+                        df += valid.iter_ones().filter(|r| codes[*r] == code).count() as u64;
                     }
                 }
             }
         }
-        let sim = Bm25::new(boost, idf(df, dc), dc, dc);
-        Ok(sim.score(1.0, 1))
+        Ok((df, dc))
     }
 
     /// Search analyzer for a field.
@@ -1257,9 +1476,11 @@ impl<'a> ShardCtx<'a> {
         need: bool,
     ) -> EsResult<Res> {
         let rows = st.seg.rows;
+        // every alternative of every position is a clause (TermQuery / SynonymQuery member / phrase)
+        limits::check_clauses(segs.iter().map(|alts| alts.len()).sum())?;
         let tf = st.seg.text_field(f, &self.index.analyzers)?;
         let (dc, ttf) = if need { self.field_stats(f)? } else { (0, 0) };
-        let mut parts: Vec<Res> = Vec::new();
+        let mut parts = Combiner::new(rows, need);
         for alts in segs {
             let res = if alts.len() == 1 && alts[0].len() == 1 {
                 self.term_res(st, &tf, f, &alts[0][0], boost, dc, ttf, need)?
@@ -1299,7 +1520,7 @@ impl<'a> ShardCtx<'a> {
             };
             parts.push(res);
         }
-        combine(parts, and, msm, rows, need, st)
+        parts.finish(and, msm)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1544,9 +1765,10 @@ impl<'a> ShardCtx<'a> {
         if graph.is_empty() {
             return Ok(none());
         }
+        limits::check_clauses(graph.iter().map(|alts| alts.len()).sum())?;
         let tf = st.seg.text_field(f, &self.index.analyzers)?;
         let (dc, ttf) = if need { self.field_stats(f)? } else { (0, 0) };
-        let mut parts = Vec::new();
+        let mut parts = Combiner::new(rows, need);
         for seg in &graph {
             if !(seg.len() == 1 && seg[0].len() == 1) {
                 parts.push(self.text_graph(st, f, std::slice::from_ref(seg), false, None, boost, need)?);
@@ -1589,7 +1811,7 @@ impl<'a> ShardCtx<'a> {
                 scores: sc.map(|s| s.into_iter().map(|x| x as f32).collect()),
             });
         }
-        combine(parts, and, msm, rows, need, st)
+        parts.finish(and, msm)
     }
 
     /// Expansion of a fuzzy term using the shard dictionary: (term, weight), at most `max` best by weight.
@@ -1697,7 +1919,7 @@ impl<'a> ShardCtx<'a> {
         let last = terms.pop().map(|t| t.term).unwrap_or_default();
         let tf = st.seg.text_field(f, &self.index.analyzers)?;
         let (dc, ttf) = if need { self.field_stats(f)? } else { (0, 0) };
-        let mut parts = Vec::new();
+        let mut parts = Combiner::new(rows, need);
         for t in &terms {
             parts.push(self.term_res(st, &tf, f, &t.term, boost, dc, ttf, need)?);
         }
@@ -1735,7 +1957,7 @@ impl<'a> ShardCtx<'a> {
             }
         };
         parts.push(last_res);
-        combine(parts, false, None, rows, need, st)
+        parts.finish(false, None)
     }
 }
 
@@ -1773,65 +1995,103 @@ fn parse_msm(v: &J, n: i64) -> EsResult<i64> {
     Ok(r.clamp(0, n))
 }
 
-/// Combine parts (OR with minimum_should_match, or AND); scores are summed.
-fn combine(parts: Vec<Res>, and: bool, msm: Option<&J>, rows: u32, need: bool, st: &SegState) -> EsResult<Res> {
-    let n = parts.len() as i64;
-    let min = if and {
-        n
-    } else {
-        msm.map(|v| parse_msm(v, n)).transpose()?.unwrap_or(1).max(1)
-    };
-    let _ = st;
-    if n == 1 && min <= 1 {
-        // a single part: the result without recomputation
-        return Ok(parts.into_iter().next().unwrap_or(Res {
-            docs: RoaringBitmap::new(),
-            scores: None,
-        }));
+/// Combines the parts of a full-text query (OR with minimum_should_match, or AND); scores are summed
+/// in the order the parts arrive (f64). Scores are folded into one accumulator as each part is pushed,
+/// so the number of rows-sized buffers alive does not grow with the number of terms.
+struct Combiner {
+    rows: u32,
+    need: bool,
+    /// the only part so far, kept whole: a single-part query returns it untouched
+    first: Option<Res>,
+    docs: Vec<RoaringBitmap>,
+    acc: Option<Vec<f64>>,
+}
+
+impl Combiner {
+    fn new(rows: u32, need: bool) -> Self {
+        Combiner {
+            rows,
+            need,
+            first: None,
+            docs: Vec::new(),
+            acc: None,
+        }
     }
-    // documents: bitmap operations (the parts are already without deleted rows)
-    let docs = if min <= 1 {
-        let mut u = RoaringBitmap::new();
-        for p in &parts {
-            u |= &p.docs;
-        }
-        u
-    } else if min >= n {
-        let mut it = parts.iter();
-        let mut x = it.next().map(|p| p.docs.clone()).unwrap_or_default();
-        for p in it {
-            x &= &p.docs;
-        }
-        x
-    } else {
-        let mut counts = vec![0u16; rows as usize];
-        for p in &parts {
-            for d in &p.docs {
-                counts[d as usize] += 1;
-            }
-        }
-        RoaringBitmap::from_sorted_iter(
-            counts
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| **c as i64 >= min)
-                .map(|(d, _)| d as u32),
-        )
-        .unwrap_or_default()
-    };
-    // score: sum of parts in their order (f64), as before
-    let scores = need.then(|| {
-        let mut s = vec![0f64; rows as usize];
-        for p in &parts {
-            if let Some(ps) = &p.scores {
-                for d in &p.docs {
-                    s[d as usize] += ps[d as usize] as f64;
+
+    fn absorb(&mut self, r: Res) {
+        if self.need {
+            if let Some(rs) = &r.scores {
+                let acc = self.acc.get_or_insert_with(|| vec![0f64; self.rows as usize]);
+                for d in &r.docs {
+                    acc[d as usize] += rs[d as usize] as f64;
                 }
             }
         }
-        s.into_iter().map(|x| x as f32).collect()
-    });
-    Ok(Res { docs, scores })
+        self.docs.push(r.docs);
+    }
+
+    fn push(&mut self, r: Res) {
+        if self.first.is_none() && self.docs.is_empty() {
+            self.first = Some(r);
+            return;
+        }
+        if let Some(f) = self.first.take() {
+            self.absorb(f);
+        }
+        self.absorb(r);
+    }
+
+    fn finish(mut self, and: bool, msm: Option<&J>) -> EsResult<Res> {
+        let n = (self.docs.len() + self.first.is_some() as usize) as i64;
+        let min = if and {
+            n
+        } else {
+            msm.map(|v| parse_msm(v, n)).transpose()?.unwrap_or(1).max(1)
+        };
+        if let Some(f) = self.first.take() {
+            if min <= 1 {
+                // a single part: the result without recomputation
+                return Ok(f);
+            }
+            self.absorb(f);
+        }
+        // documents: bitmap operations (the parts are already without deleted rows)
+        let docs = if min <= 1 {
+            let mut u = RoaringBitmap::new();
+            for p in &self.docs {
+                u |= p;
+            }
+            u
+        } else if min >= n {
+            let mut it = self.docs.iter();
+            let mut x = it.next().cloned().unwrap_or_default();
+            for p in it {
+                x &= p;
+            }
+            x
+        } else {
+            let mut counts = vec![0u16; self.rows as usize];
+            for p in &self.docs {
+                for d in p {
+                    counts[d as usize] += 1;
+                }
+            }
+            RoaringBitmap::from_sorted_iter(
+                counts
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| **c as i64 >= min)
+                    .map(|(d, _)| d as u32),
+            )
+            .unwrap_or_default()
+        };
+        let rows = self.rows as usize;
+        let scores = self.need.then(|| match self.acc {
+            Some(s) => s.into_iter().map(|x| x as f32).collect(),
+            None => vec![0f32; rows],
+        });
+        Ok(Res { docs, scores })
+    }
 }
 
 /// Phrase frequency: exact (slop = 0) — number of occurrences; with slop — sum of 1/(1+distance) (SloppyPhraseMatcher).
@@ -2063,4 +2323,135 @@ pub fn highlight_terms(q: &Q, field: &str, ctx: &ShardCtx<'_>, out: &mut Vec<Str
         _ => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn err(v: J) -> EsError {
+        match parse(&v) {
+            Ok(_) => panic!("must be rejected: {v}"),
+            Err(e) => e,
+        }
+    }
+
+    #[test]
+    fn fuzziness_is_auto_or_at_most_two_edits() {
+        let fuzz = |v: J| parse_fuzz(Some(&v));
+        assert!(matches!(fuzz(json!("AUTO")), Ok(Fuzz::Auto)));
+        assert!(matches!(fuzz(json!("auto:3,6")), Ok(Fuzz::Auto)));
+        assert!(matches!(fuzz(json!(0)), Ok(Fuzz::Fixed(0))));
+        assert!(matches!(fuzz(json!(2)), Ok(Fuzz::Fixed(2))));
+        assert!(matches!(fuzz(json!("2")), Ok(Fuzz::Fixed(2))));
+        assert!(matches!(fuzz(json!("1.0")), Ok(Fuzz::Fixed(1))));
+        assert!(matches!(fuzz(json!(1.5)), Ok(Fuzz::Fixed(1))));
+        assert!(matches!(parse_fuzz(None), Ok(Fuzz::None)));
+        for bad in [
+            json!(3),
+            json!("3"),
+            json!("4000000000"),
+            json!(-1),
+            json!("x"),
+            json!(true),
+            json!(1e300),
+        ] {
+            let e = fuzz(bad.clone()).unwrap_err();
+            assert_eq!((e.status, e.typ.as_str()), (400, "illegal_argument_exception"), "{bad}");
+        }
+        assert!(fuzz(json!(3))
+            .unwrap_err()
+            .reason
+            .contains("Valid edit distances are [0, 1, 2]"));
+        let e = err(json!({"match": {"t": {"query": "abc", "fuzziness": "50"}}}));
+        assert_eq!(e.status, 400);
+    }
+
+    #[test]
+    fn clause_count_is_limited_over_the_whole_tree() {
+        let terms = |n: usize| -> Vec<J> { (0..n).map(|i| json!({"term": {"k": i}})).collect() };
+        assert!(parse(&json!({"bool": {"should": terms(limits::MAX_CLAUSE_COUNT)}})).is_ok());
+        let e = err(json!({"bool": {"should": terms(limits::MAX_CLAUSE_COUNT + 1)}}));
+        assert_eq!((e.status, e.typ.as_str()), (400, "too_many_nested_clauses"));
+        // spread over nested bools and dis_max: still counted together
+        let half = limits::MAX_CLAUSE_COUNT / 2 + 1;
+        let e =
+            err(json!({"bool": {"must": [{"bool": {"filter": terms(half)}}, {"dis_max": {"queries": terms(half)}}]}}));
+        assert_eq!(e.typ, "too_many_nested_clauses");
+    }
+
+    #[test]
+    fn nesting_depth_is_limited() {
+        let nest = |depth: usize| {
+            let mut q = json!({"match_all": {}});
+            for _ in 0..depth {
+                q = json!({"bool": {"must": [q]}});
+            }
+            q
+        };
+        assert!(parse(&nest(limits::MAX_NESTED_DEPTH)).is_ok());
+        let e = err(nest(limits::MAX_NESTED_DEPTH + 1));
+        assert_eq!((e.status, e.typ.as_str()), (400, "illegal_argument_exception"));
+        assert!(e.reason.contains("[indices.query.bool.max_nested_depth]"));
+    }
+
+    #[test]
+    fn terms_count_is_limited() {
+        let vals = |n: usize| -> Vec<J> { (0..n).map(|i| json!(i)).collect() };
+        assert!(parse(&json!({"terms": {"k": vals(limits::MAX_TERMS_COUNT)}})).is_ok());
+        let e = err(json!({"terms": {"k": vals(limits::MAX_TERMS_COUNT + 1)}}));
+        assert!(e.reason.contains("[index.max_terms_count]"));
+    }
+
+    fn res(rows: &[u32], scores: Option<Vec<f32>>) -> Res {
+        Res {
+            docs: rows.iter().copied().collect(),
+            scores,
+        }
+    }
+
+    #[test]
+    fn combiner_matches_the_reference_semantics() {
+        let rows = 4;
+        let parts = || {
+            vec![
+                res(&[0, 1], Some(vec![1.0, 2.0, 0.0, 0.0])),
+                res(&[1, 2], Some(vec![0.0, 0.5, 0.25, 0.0])),
+                res(&[1, 3], Some(vec![0.0, 4.0, 0.0, 8.0])),
+            ]
+        };
+        let run = |and: bool, msm: Option<J>| {
+            let mut c = Combiner::new(rows, true);
+            for p in parts() {
+                c.push(p);
+            }
+            c.finish(and, msm.as_ref()).unwrap()
+        };
+        let or = run(false, None);
+        assert_eq!(or.docs.iter().collect::<Vec<_>>(), vec![0, 1, 2, 3]);
+        assert_eq!(or.scores.unwrap(), vec![1.0, 6.5, 0.25, 8.0]);
+        let and = run(true, None);
+        assert_eq!(and.docs.iter().collect::<Vec<_>>(), vec![1]);
+        assert_eq!(and.scores.unwrap()[1], 6.5);
+        let two = run(false, Some(json!(2)));
+        assert_eq!(two.docs.iter().collect::<Vec<_>>(), vec![1]);
+
+        // a single part is returned untouched; no parts — an empty result with a zero score vector
+        let mut c = Combiner::new(rows, true);
+        c.push(res(&[2], Some(vec![0.0, 0.0, 3.0, 0.0])));
+        let one = c.finish(false, None).unwrap();
+        assert_eq!(one.docs.iter().collect::<Vec<_>>(), vec![2]);
+        assert_eq!(one.scores.unwrap(), vec![0.0, 0.0, 3.0, 0.0]);
+        let none = Combiner::new(rows, true).finish(false, None).unwrap();
+        assert!(none.docs.is_empty());
+        assert_eq!(none.scores.unwrap(), vec![0.0; 4]);
+        // filter context: no score buffers at all
+        let mut c = Combiner::new(rows, false);
+        c.push(res(&[0], None));
+        c.push(res(&[1], None));
+        let f = c.finish(false, None).unwrap();
+        assert_eq!(f.docs.len(), 2);
+        assert!(f.scores.is_none());
+    }
 }

@@ -42,13 +42,50 @@ coordinator:
     limits: {cpu: "1", memory: 512Mi}
 
 service:
-  type: NodePort
+  # ClusterIP by default: the client API is reachable only from inside the cluster. NodePort / LoadBalancer
+  # publish it outside — do that only together with auth.existingSecret (or a trusted network).
+  type: ClusterIP
   nodePort: 30920
+
+# Node-to-node authentication. Every node must share one secret; without `existingSecret` the chart
+# generates a random one on first install and keeps it across upgrades.
+clusterSecret:
+  # name of an existing Secret with the key `secret` (at least 16 characters)
+  existingSecret: ""
+
+# Client authentication (optional). A Secret with the key `credentials`: one `name:role:secret` per line,
+# role is read | write | admin. Clients then use Basic auth or `Authorization: ApiKey base64(name:secret)`.
+auth:
+  existingSecret: ""
+
+# Which pods may reach the database. Node-to-node traffic and the kubelet probes are always allowed.
+networkPolicy:
+  enabled: true
+  # NetworkPolicy peers allowed to call the client API (port 9200), e.g.
+  #   - podSelector: {matchLabels: {app: my-service}}
+  #   - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}
+  # An empty list admits pods of the release namespace only.
+  clients: []
+
+# Applied to every coredb pod: non-root, no privilege escalation, read-only root filesystem.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  seccompProfile: {type: RuntimeDefault}
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities: {drop: [ALL]}
 
 http:
   maxInflight: 64
   queue: 1000
   maxBody: 100MB
+
+# action.destructive_requires_name: deleting indices by wildcard or _all is refused unless set to false
+destructiveRequiresName: true
 
 logLevel: info
 # slow log: queries slower than the threshold (ms) are written as a JSON line to stderr, broken down by stage/shard

@@ -23,6 +23,12 @@ Check on the test bench: `ES_URL=http://localhost:9201 make seed compare` → 46
 CJK/Thai analyzers. What is supported and how it differs: [docs/compatibility.md](docs/compatibility.md);
 report and speed comparison with ES: [docs/server-report.md](docs/server-report.md).
 
+## Security
+
+The server binds to `127.0.0.1` by default. Cluster nodes authenticate each other with a shared secret
+(`COREDB_CLUSTER_SECRET_FILE`, mandatory in cluster mode); client authentication with roles is optional
+(`COREDB_AUTH_FILE`, `COREDB_PASSWORD`). Details and limits: [docs/security.md](docs/security.md).
+
 ## Local production-like stand (Kubernetes)
 
 Everything runs locally: kind (1 control-plane + 3 workers), fake-gcs-server instead of GCS, no cloud access.
