@@ -119,6 +119,11 @@ impl NaiveTable {
                         _ => Value::Null,
                     },
                 };
+                // значение сортировки NaN возвращается в каноническом виде (как и в движке)
+                let sort_value = match sort_value {
+                    Value::F64(v) if v.is_nan() => Value::F64(f64::NAN),
+                    v => v,
+                };
                 Row {
                     key,
                     sort_value,
@@ -186,7 +191,15 @@ impl NaiveTable {
                     Value::Str(s) => s.clone(),
                     v => {
                         let f = v.as_f64().unwrap_or(0.0);
-                        (if f == 0.0 { 0u64 } else { f.to_bits() }).to_le_bytes().to_vec()
+                        (if f == 0.0 {
+                            0u64
+                        } else if f.is_nan() {
+                            0x7ff8_0000_0000_0000
+                        } else {
+                            f.to_bits()
+                        })
+                        .to_le_bytes()
+                        .to_vec()
                     }
                 })
                 .collect();

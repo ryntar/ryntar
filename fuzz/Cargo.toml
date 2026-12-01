@@ -12,6 +12,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 cdb-codec = { path = "../crates/cdb-codec" }
 cdb-format = { path = "../crates/cdb-format" }
+cdb-engine = { path = "../crates/cdb-engine" }
 
 [workspace]
 
@@ -24,5 +25,17 @@ doc = false
 [[bin]]
 name = "block_decode"
 path = "fuzz_targets/block_decode.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "codec_decode"
+path = "fuzz_targets/codec_decode.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "expr_eval"
+path = "fuzz_targets/expr_eval.rs"
 test = false
 doc = false

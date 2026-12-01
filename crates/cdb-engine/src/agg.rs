@@ -130,7 +130,13 @@ pub enum AggOut {
 /// Хеш числового значения для HLL: −0 и +0 считаются одним значением.
 #[inline]
 pub fn num_hash(v: f64) -> u64 {
-    hash_u64(if v == 0.0 { 0 } else { v.to_bits() })
+    hash_u64(if v == 0.0 {
+        0
+    } else if v.is_nan() {
+        0x7ff8_0000_0000_0000 // все NaN — одно значение
+    } else {
+        v.to_bits()
+    })
 }
 
 pub fn finalize(spec: &AggSpec, st: &AggState, int_col: bool) -> AggOut {

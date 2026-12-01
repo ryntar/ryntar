@@ -67,6 +67,7 @@ pub fn gen_rows(n: usize, seed: u64, key_prefix: &str) -> Vec<Vec<Value>> {
                     5 => Value::F64(f64::NAN),
                     6 => Value::F64(f64::INFINITY),
                     7 => Value::F64(f64::NEG_INFINITY),
+                    8 => Value::F64(f64::from_bits(0xfff8_0000_0000_0001)), // «отрицательный» NaN с нагрузкой
                     _ => Value::F64((h(i, 8) % 2_000_001) as f64 / 100.0 - 10_000.0),
                 },
                 if null(9, 3) {
