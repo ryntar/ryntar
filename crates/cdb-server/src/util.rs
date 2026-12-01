@@ -61,14 +61,9 @@ pub fn murmur3_x86_32(data: &[u8], seed: u32) -> i32 {
 
 /// Число «шардов маршрутизации» по умолчанию (как `MetadataCreateIndexService.calculateNumRoutingShards`).
 pub fn routing_num_shards(shards: u32) -> u32 {
-    let log2_max = 10u32; // 1024
-    let log2_n = 32 - (shards.max(1) - 1).leading_zeros();
-    let splits = log2_max.saturating_sub(log2_n);
-    if splits == 0 {
-        shards
-    } else {
-        shards << splits
-    }
+    // ES 9.5.7 (эталон стенда): index.number_of_routing_shards по умолчанию равно number_of_shards
+    // (проверено через _settings?include_defaults=true), а не 2^k-кратному значению 7.x/8.x.
+    shards.max(1)
 }
 
 /// Шард документа по `_id`: murmur3 от UTF-16 строки (младший байт первым), как в ES.
@@ -125,9 +120,10 @@ mod tests {
         // эталон: Lucene StringHelper.murmurhash3_x86_32 для "hello" (seed 0) = 0x248bfa47
         assert_eq!(murmur3_x86_32(b"hello", 0) as u32, 0x248bfa47);
         assert_eq!(murmur3_x86_32(b"", 0), 0);
-        assert_eq!(routing_num_shards(1), 1024);
-        assert_eq!(routing_num_shards(3), 768);
-        assert_eq!(routing_num_shards(5), 640);
+        // размещение, наблюдаемое в ES 9.5.7 (preference=_shards:N) для индекса с 3 шардами
+        for (id, shard) in [("qo24-000000", 2), ("qo24-000001", 1), ("qo24-000002", 1), ("qo24-000004", 2), ("qo24-000007", 0), ("qo24-000013", 0)] {
+            assert_eq!(shard_for_id(id, 3), shard, "{id}");
+        }
         assert!(wildcard("hedis_*", "hedis_scorecard_2024"));
         assert!(wildcard("*_2024", "hedis_scorecard_2024"));
         assert!(!wildcard("*_2024", "hedis_scorecard_2024_x"));
