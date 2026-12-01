@@ -1,11 +1,11 @@
-//! Кодеки double.
+//! Double codecs.
 //!
-//! * `10 ALP`     — «ALP-lite»: v = i / 10^e, целые `i` кодируются кодеком целых (FOR/delta/RLE),
-//!   значения, не восстанавливающиеся бит-в-бит, хранятся как исключения;
-//! * `11 BSS`     — byte-stream-split (8 потоков байтов), рассчитан на общее сжатие сверху;
-//! * `12 XOR`     — XOR с предыдущим значением, побайтная запись значащей части (вариант Gorilla/Chimp);
-//! * `13 RAW`     — как есть;
-//! * `14 INTBITS` — битовое представление через кодек целых (константы, серии повторов).
+//! * `10 ALP`     — "ALP-lite": v = i / 10^e, the integers `i` are encoded with the integer codec (FOR/delta/RLE),
+//!   values that do not restore bit-for-bit are stored as exceptions;
+//! * `11 BSS`     — byte-stream-split (8 byte streams), designed for common compression on top;
+//! * `12 XOR`     — XOR with the previous value, byte-wise storage of the significant part (a Gorilla/Chimp variant);
+//! * `13 RAW`     — as is;
+//! * `14 INTBITS` — bit representation via the integer codec (constants, runs of repeats).
 use crate::compress::{self, Compression};
 use crate::int::{self, IntView};
 use crate::Rd;
@@ -49,7 +49,7 @@ fn alp_try(v: f64, p: f64) -> Option<i64> {
     None
 }
 
-/// Подобрать показатель степени по выборке; None, если ALP не подходит.
+/// Pick the power-of-ten exponent from a sample; None if ALP does not fit.
 fn alp_exponent(values: &[f64]) -> Option<usize> {
     let step = (values.len() / 64).max(1);
     let sample: Vec<f64> = values.iter().step_by(step).copied().collect();
@@ -141,8 +141,8 @@ fn encode_intbits(values: &[f64], out: &mut Vec<u8>) {
     int::encode(&bits, out);
 }
 
-/// Закодировать вектор. `comp` — общее сжатие, которое будет применено сверху: от него зависит,
-/// выгоден ли byte-stream-split.
+/// Encode a vector. `comp` — the common compression that will be applied on top: whether
+/// byte-stream-split is worthwhile depends on it.
 pub fn encode(values: &[f64], scheme: F64Scheme, comp: Compression, out: &mut Vec<u8>) {
     match scheme {
         F64Scheme::Alp => {
@@ -174,7 +174,7 @@ pub fn encode(values: &[f64], scheme: F64Scheme, comp: Compression, out: &mut Ve
                 consider(c, &mut best);
             }
             if best.is_none() {
-                // «настоящие» double: XOR против BSS (+ общее сжатие) против RAW — по фактическому размеру
+                // "real" doubles: XOR vs BSS (+ common compression) vs RAW — by actual size
                 let mut x = Vec::with_capacity(n * 9);
                 encode_xor(values, &mut x);
                 let mut pick = x;
@@ -257,7 +257,7 @@ impl<'a> F64View<'a> {
             T_BSS => F64View::Bss(r.take(n.checked_mul(8).ok_or_else(|| Error::corrupt("overflow"))?)?),
             T_RAW => F64View::Raw(r.take(n.checked_mul(8).ok_or_else(|| Error::corrupt("overflow"))?)?),
             T_XOR => {
-                // длина заранее неизвестна: проходим управляющие байты
+                // length is not known in advance: walk the control bytes
                 let start = r.pos;
                 for _ in 0..n {
                     let c = r.u8()?;
@@ -281,7 +281,7 @@ impl<'a> F64View<'a> {
         Ok((view, r.pos))
     }
 
-    /// Точечный доступ; `None`, если нужна полная распаковка.
+    /// Random access; `None` if full unpacking is needed.
     #[inline]
     pub fn get(&self, i: usize, n: usize) -> Option<f64> {
         match self {
@@ -323,11 +323,11 @@ impl<'a> F64View<'a> {
                 exc_pos,
                 exc_bits,
             } => {
-                // один проход: распаковка бит + смещение FOR + i64 → f64 + деление на 10^e
+                // one pass: bit unpacking + FOR offset + i64 → f64 + division by 10^e
                 let p = *pow;
                 ints.decode_map(n, out, move |i| i as f64 / p)?;
                 for (p, b) in exc_pos.iter().zip(exc_bits) {
-                    out[*p as usize] = f64::from_bits(*b); // позиции проверены в parse
+                    out[*p as usize] = f64::from_bits(*b); // positions checked in parse
                 }
             }
             F64View::Raw(b) => {
@@ -353,7 +353,7 @@ impl<'a> F64View<'a> {
                 let mut pos = 0usize;
                 let mut prev = 0u64;
                 for o in out.iter_mut() {
-                    let c = b[pos]; // структура проверена в parse
+                    let c = b[pos]; // structure checked in parse
                     pos += 1;
                     if c != 0x80 {
                         let (lz, tz) = ((c >> 4) as usize, (c & 15) as usize);
@@ -455,7 +455,7 @@ mod tests {
             rt(&[], s);
             rt(&[1.5], s);
         }
-        // ALP с исключениями
+        // ALP with exceptions
         let mut mixed = decimals.clone();
         mixed[7] = f64::NAN;
         mixed[100] = 1.0 / 3.0;
@@ -472,7 +472,7 @@ mod tests {
         encode(&decimals, F64Scheme::Auto, Compression::None, &mut buf);
         assert!(
             buf.len() < 65536 * 17 / 8 + 64,
-            "ожидается ~17 бит на значение, получено {} байт",
+            "expected ~17 bits per value, got {} bytes",
             buf.len()
         );
     }

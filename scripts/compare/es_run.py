@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Те же сценарии для Elasticsearch: scripts/compare/es_run.py <index> [--rows N] [--doubles 30] [--url ...]
-Время — на стороне клиента по keep-alive соединению (HTTP + JSON включены: это и есть цена запроса к ES).
-Холодный: перед запросом POST /<index>/_cache/clear (кэши запросов, fielddata; страничный кэш ОС не трогается)."""
+"""The same scenarios for Elasticsearch: scripts/compare/es_run.py <index> [--rows N] [--doubles 30] [--url ...]
+Timing is measured client-side over a keep-alive connection (HTTP + JSON included: that is the real cost of a request to ES).
+Cold: POST /<index>/_cache/clear before the request (query caches, fielddata; the OS page cache is left untouched)."""
 import sys, json, time, http.client, threading, urllib.parse
 index = sys.argv[1]
 arg = lambda n, d: sys.argv[sys.argv.index(n) + 1] if n in sys.argv else d
@@ -23,14 +23,14 @@ def topn(filt, i):
     return ("POST", f"/{index}/_search", q)
 SC = [
     ("topn: owner = X → sort double → 50", lambda i: topn({"term": {"data_owner_id": owner(i)}}, i), 1),
-    ("topn: group = X (ключ сортировки) → sort → 50", lambda i: topn({"term": {"group_id": group(i)}}, i), 1),
-    ("topn: без фильтра → sort double → 50", lambda i: topn(None, i), 2),
-    ("agg: stats(double), все строки", lambda i: ("POST", f"/{index}/_search", {"size": 0, "aggs": {"s": {"stats": {"field": m(i)}}}}), 2),
+    ("topn: group = X (sort key) → sort → 50", lambda i: topn({"term": {"group_id": group(i)}}, i), 1),
+    ("topn: no filter → sort double → 50", lambda i: topn(None, i), 2),
+    ("agg: stats(double), all rows", lambda i: ("POST", f"/{index}/_search", {"size": 0, "aggs": {"s": {"stats": {"field": m(i)}}}}), 2),
     ("agg: stats × 4, owner = X", lambda i: ("POST", f"/{index}/_search", {"size": 0, "query": {"bool": {"filter": [{"term": {"data_owner_id": owner(i)}}]}}, "aggs": {f"s{k}": {"stats": {"field": m(i+k)}} for k in range(4)}}), 1),
     ("agg: group by owner (200), sum × 2", lambda i: ("POST", f"/{index}/_search", {"size": 0, "aggs": {"g": {"terms": {"field": "data_owner_id", "size": 300}, "aggs": {"a": {"sum": {"field": m(i)}}, "b": {"sum": {"field": m(i+1)}}}}}}), 8),
     ("agg: count_distinct(pcp_id), group = X", lambda i: ("POST", f"/{index}/_search", {"size": 0, "query": {"bool": {"filter": [{"term": {"group_id": group(i)}}]}}, "aggs": {"c": {"cardinality": {"field": "pcp_id"}}}}), 2),
-    (f"expr: sum по {pairs} отношениям a/b ({DOUBLES} колонок), все строки", lambda i: ("POST", f"/{index}/_search", {"size": 0, "aggs": {"s": {"sum": {"script": {"source": script}}}}}), 200),
-    ("row: get(key), вся строка", lambda i: ("GET", f"/{index}/_doc/doc-{h(i * 13) % ROWS:010d}", None), 2),
+    (f"expr: sum over {pairs} a/b ratios ({DOUBLES} columns), all rows", lambda i: ("POST", f"/{index}/_search", {"size": 0, "aggs": {"s": {"sum": {"script": {"source": script}}}}}), 200),
+    ("row: get(key), whole row", lambda i: ("GET", f"/{index}/_doc/doc-{h(i * 13) % ROWS:010d}", None), 2),
 ]
 def conn():
     return http.client.HTTPConnection(u.hostname, u.port, timeout=600)
@@ -44,7 +44,7 @@ def call(c, req):
 def q(v, p):
     v = sorted(v); return v[min(int(len(v) * p), len(v) - 1)] if v else float("nan")
 only = arg("--only", None)
-if "--no-request-cache" in sys.argv:  # вычислять каждый раз, не брать готовый ответ из кэша результатов
+if "--no-request-cache" in sys.argv:  # compute every time, do not take a ready answer from the results cache
     SC = [(n, (lambda f: lambda i: (f(i)[0], f(i)[1] + ("?request_cache=false" if f(i)[1].endswith("_search") else ""), f(i)[2]))(f), w) for n, f, w in SC]
 for name, mk, weight in SC:
     if only and only not in name: continue

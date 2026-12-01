@@ -1,4 +1,4 @@
-//! Команды `gen` (генерация и загрузка тестовой таблицы) и `bench` (сквозные замеры на таблице).
+//! Commands `gen` (generate and load a test table) and `bench` (end-to-end measurements on a table).
 use cdb_common::config::{Config, IoMode};
 use cdb_common::hash::hash_u64;
 use cdb_common::mem::MemoryBudget;
@@ -31,7 +31,7 @@ impl Flags {
             Some(v) => v
                 .replace('_', "")
                 .parse()
-                .map_err(|_| Error::invalid(format!("--{name}: ожидается число, получено '{v}'"))),
+                .map_err(|_| Error::invalid(format!("--{name}: expected a number, got '{v}'"))),
         }
     }
     pub fn has(&self, name: &str) -> bool {
@@ -67,7 +67,7 @@ impl Engine {
     pub fn cache(&self) -> Arc<BlockCache> {
         BlockCache::new(self.cfg.block_cache_size, self.budget.clone())
     }
-    /// Открыть таблицу «с нуля»: новые файловые дескрипторы, пустой кэш блоков, метаданные не загружены.
+    /// Open the table "from scratch": new file descriptors, empty block cache, metadata not loaded.
     pub fn open_cold(&self, table: &str) -> Result<Arc<Table>> {
         let storage: Arc<dyn Storage> = Arc::new(LocalFs::with_options(
             &self.cfg.data_dir,
@@ -130,7 +130,7 @@ pub fn gen(cfg: &Config, f: &Flags) -> Result<()> {
     let mut start = 0u64;
     let mut gen_time = Duration::ZERO;
     while start < rows {
-        // раунд: `loaders` потоков готовят батчи одной транзакции, затем одна атомарная публикация
+        // round: `loaders` threads prepare batches of one transaction, then one atomic publish
         let txn = table.begin();
         let tg = Instant::now();
         let ranges: Vec<(u64, usize)> = (0..loaders as u64)
@@ -160,7 +160,7 @@ pub fn gen(cfg: &Config, f: &Flags) -> Result<()> {
         txn.commit()?;
         start += loaders as u64 * batch_rows;
         eprintln!(
-            "  загружено {} / {rows} строк ({:.0} с)",
+            "  loaded {} / {rows} rows ({:.0} s)",
             start.min(rows),
             t0.elapsed().as_secs_f64()
         );
@@ -168,19 +168,24 @@ pub fn gen(cfg: &Config, f: &Flags) -> Result<()> {
     let load = t0.elapsed();
     let snap = table.snapshot();
     println!(
-        "таблица '{name}': {} строк, {} колонок, {} шард(ов), {} сегментов",
+        "table '{name}': {} rows, {} columns, {} shard(s), {} segments",
         snap.live_rows(),
         table.schema().columns.len(),
         snap.manifest.num_shards,
         snap.segment_count()
     );
     println!(
-        "диск: {:.1} МБ = {:.1} байт/строку = {:.3} байт/значение",
+        "disk: {:.1} MB = {:.1} bytes/row = {:.3} bytes/value",
         snap.disk_bytes() as f64 / 1e6,
         snap.disk_bytes() as f64 / rows as f64,
         snap.disk_bytes() as f64 / (rows as f64 * table.schema().columns.len() as f64)
     );
-    println!("загрузка (генерация + кодирование + запись + fsync, {loaders} потока): {:.1} с = {:.0} строк/с = {:.1} млн значений/с", load.as_secs_f64(), rows as f64 / load.as_secs_f64(), rows as f64 * table.schema().columns.len() as f64 / load.as_secs_f64() / 1e6);
+    println!(
+        "load (generation + encoding + write + fsync, {loaders} threads): {:.1} s = {:.0} rows/s = {:.1} M values/s",
+        load.as_secs_f64(),
+        rows as f64 / load.as_secs_f64(),
+        rows as f64 * table.schema().columns.len() as f64 / load.as_secs_f64() / 1e6
+    );
     let _ = gen_time;
     if f.has("compact") {
         let t = Instant::now();
@@ -188,7 +193,7 @@ pub fn gen(cfg: &Config, f: &Flags) -> Result<()> {
         table.gc();
         let snap = table.snapshot();
         println!(
-            "слияние в {} сегмент(ов): {:.1} с; диск {:.1} МБ = {:.1} байт/строку",
+            "merge into {} segment(s): {:.1} s; disk {:.1} MB = {:.1} bytes/row",
             snap.segment_count(),
             t.elapsed().as_secs_f64(),
             snap.disk_bytes() as f64 / 1e6,
@@ -208,7 +213,7 @@ pub fn compact(cfg: &Config, f: &Flags) -> Result<()> {
     table.gc();
     let snap = table.snapshot();
     println!(
-        "слияние: {before} → {} сегмент(ов) за {:.1} с; диск {:.1} МБ = {:.1} байт/строку",
+        "merge: {before} → {} segment(s) in {:.1} s; disk {:.1} MB = {:.1} bytes/row",
         snap.segment_count(),
         t.elapsed().as_secs_f64(),
         snap.disk_bytes() as f64 / 1e6,
@@ -234,9 +239,9 @@ fn time_ms<T>(f: impl FnOnce() -> Result<T>) -> Result<(f64, T)> {
     Ok((t.elapsed().as_secs_f64() * 1e3, r))
 }
 
-/// Пиковый RSS процесса, МБ.
+/// Peak RSS of the process, MB.
 pub fn peak_rss_mb() -> f64 {
-    // SAFETY: getrusage заполняет переданную структуру; указатель валиден на время вызова.
+    // SAFETY: getrusage fills the passed structure; the pointer is valid for the duration of the call.
     let ru = unsafe {
         let mut ru: libc::rusage = std::mem::zeroed();
         libc::getrusage(libc::RUSAGE_SELF, &mut ru);
@@ -262,7 +267,7 @@ struct ScenarioResult {
     conc_p99: f64,
 }
 
-/// Сценарии бенчмарка: имя → запрос по номеру итерации (возвращает число совпавших строк).
+/// Benchmark scenarios: name → query by iteration number (returns the number of matched rows).
 type Scenario<'a> = (String, Box<dyn Fn(&Table, u64) -> Result<u64> + Sync + 'a>, usize);
 
 fn scenarios<'a>(spec: &'a GenSpec, rows: u64, ncols: usize, all_cols: &'a [u32]) -> Vec<Scenario<'a>> {
@@ -318,7 +323,7 @@ fn scenarios<'a>(spec: &'a GenSpec, rows: u64, ncols: usize, all_cols: &'a [u32]
             1,
         ),
         (
-            "topn: group = X (ключ сортировки) → sort → 50".into(),
+            "topn: group = X (sort key) → sort → 50".into(),
             Box::new(move |t: &Table, i| {
                 Ok(t.topn(&TopNQuery {
                     filter: Pred::Eq(COL_GROUP, group(i)),
@@ -377,7 +382,7 @@ fn scenarios<'a>(spec: &'a GenSpec, rows: u64, ncols: usize, all_cols: &'a [u32]
             1,
         ),
         (
-            "topn: без фильтра → sort double → 50".into(),
+            "topn: no filter → sort double → 50".into(),
             Box::new(move |t: &Table, i| {
                 Ok(t.topn(&TopNQuery {
                     filter: Pred::All,
@@ -391,7 +396,7 @@ fn scenarios<'a>(spec: &'a GenSpec, rows: u64, ncols: usize, all_cols: &'a [u32]
             1,
         ),
         (
-            "topn: owner = X → sort по выражению a / b → 50".into(),
+            "topn: owner = X → sort by expression a / b → 50".into(),
             Box::new(move |t: &Table, i| {
                 Ok(t.topn(&TopNQuery {
                     filter: Pred::Eq(COL_OWNER, owner(i)),
@@ -409,7 +414,7 @@ fn scenarios<'a>(spec: &'a GenSpec, rows: u64, ncols: usize, all_cols: &'a [u32]
             1,
         ),
         (
-            "agg: stats(double), все строки".into(),
+            "agg: stats(double), all rows".into(),
             Box::new(move |t: &Table, i| {
                 Ok(t.agg(&AggQuery {
                     filter: Pred::All,
@@ -461,7 +466,7 @@ fn scenarios<'a>(spec: &'a GenSpec, rows: u64, ncols: usize, all_cols: &'a [u32]
         ),
         (
             format!(
-                "expr: sum по {} отношениям a/b ({} колонок), все строки",
+                "expr: sum over {} ratios a/b ({} columns), all rows",
                 pairs, spec.doubles
             ),
             Box::new(move |t: &Table, _| {
@@ -475,7 +480,7 @@ fn scenarios<'a>(spec: &'a GenSpec, rows: u64, ncols: usize, all_cols: &'a [u32]
             heavy,
         ),
         (
-            format!("expr: sum по {} отношениям a/b, owner = X", pairs),
+            format!("expr: sum over {} ratios a/b, owner = X", pairs),
             Box::new(move |t: &Table, i| {
                 Ok(t.agg(&AggQuery {
                     filter: Pred::Eq(COL_OWNER, owner(i)),
@@ -487,7 +492,7 @@ fn scenarios<'a>(spec: &'a GenSpec, rows: u64, ncols: usize, all_cols: &'a [u32]
             heavy,
         ),
         (
-            format!("row: вся строка ({ncols} колонок) первой в top-N по owner"),
+            format!("row: full row ({ncols} columns) of the first in top-N by owner"),
             Box::new(move |t: &Table, i| {
                 Ok(t.topn(&TopNQuery {
                     filter: Pred::Eq(COL_OWNER, owner(i)),
@@ -501,7 +506,7 @@ fn scenarios<'a>(spec: &'a GenSpec, rows: u64, ncols: usize, all_cols: &'a [u32]
             if ncols > 500 { 4 } else { 1 },
         ),
         (
-            format!("row: get(key), вся строка ({ncols} колонок)"),
+            format!("row: get(key), full row ({ncols} columns)"),
             Box::new(move |t: &Table, i| {
                 Ok(t.get(GenSpec::doc_key(hash_u64(i * 13) % rows.max(1)).as_bytes())?
                     .map_or(0, |_| 1))
@@ -516,30 +521,30 @@ pub fn bench(cfg: &Config, f: &Flags) -> Result<()> {
     let name = f.get("table").unwrap_or("bench");
     let iters = f.num("iters", 2000)? as usize;
     let cold_iters = f.num("cold-iters", 100)? as usize;
-    let params = f.num("params", 200)?; // сколько разных наборов параметров крутится в тёплом режиме
+    let params = f.num("params", 200)?; // how many distinct parameter sets cycle in warm mode
     let conc_secs = f.num("conc-secs", 2)?;
     let only = f.get("only");
     let t_open = Instant::now();
     let table = Table::open(eng.storage.clone(), name, eng.cache(), eng.ctx.clone())?;
     let open_ms = t_open.elapsed().as_secs_f64() * 1e3;
-    // --result-cache N: кэш результатов (по умолчанию выключен, чтобы замеры показывали сам движок)
+    // --result-cache N: result cache (off by default so that measurements show the engine itself)
     table.set_result_cache(f.num("result-cache", 0)? as usize);
     let spec = spec_of(&table);
     let snap = table.snapshot();
     let rows = snap.live_rows();
     let ncols = table.schema().columns.len();
-    println!("### Таблица `{name}`: {rows} строк × {ncols} колонок ({} double), {} шард(ов), {} сегментов, {:.1} МБ, {:.1} байт/строку\n", spec.doubles, snap.manifest.num_shards, snap.segment_count(), snap.disk_bytes() as f64 / 1e6, snap.disk_bytes() as f64 / rows.max(1) as f64);
+    println!("### Table `{name}`: {rows} rows × {ncols} columns ({} double), {} shard(s), {} segments, {:.1} MB, {:.1} bytes/row\n", spec.doubles, snap.manifest.num_shards, snap.segment_count(), snap.disk_bytes() as f64 / 1e6, snap.disk_bytes() as f64 / rows.max(1) as f64);
     println!(
-        "Потоков: {}, кэш блоков: {} МБ, ввод-вывод: {:?}. Открытие таблицы: {open_ms:.2} мс.",
+        "Threads: {}, block cache: {} MB, I/O: {:?}. Table open: {open_ms:.2} ms.",
         cfg.threads,
         cfg.block_cache_size >> 20,
         cfg.io_mode
     );
-    println!("Холодный = заново открытая таблица с пустым кэшем блоков (время открытия включено). Тёплый = {iters} запросов по кругу из {params} наборов параметров после прогрева. Параллельно = {} клиентов {conc_secs} с.\n", cfg.threads);
+    println!("Cold = freshly opened table with an empty block cache (open time included). Warm = {iters} queries in a loop over {params} parameter sets after warm-up. Concurrent = {} clients for {conc_secs} s.\n", cfg.threads);
     drop(snap);
     let all_cols: Vec<u32> = table.schema().columns.iter().map(|c| c.id).collect();
     let scs = scenarios(&spec, rows, ncols, &all_cols);
-    println!("| сценарий | холодный p50 | p99 | тёплый p50 | p99 | p99.9 | QPS, 1 клиент | QPS, {} клиентов | p99 при них |\n|---|---|---|---|---|---|---|---|---|", cfg.threads);
+    println!("| scenario | cold p50 | p99 | warm p50 | p99 | p99.9 | QPS, 1 client | QPS, {} clients | p99 under them |\n|---|---|---|---|---|---|---|---|---|", cfg.threads);
     let mut results = Vec::new();
     for (label, run, weight) in &scs {
         if only.is_some_and(|o| !label.contains(o)) {
@@ -560,7 +565,7 @@ pub fn bench(cfg: &Config, f: &Flags) -> Result<()> {
             cold.0.push(t0.elapsed().as_secs_f64() * 1e3);
         }
         for i in 0..np {
-            run(&table, i)?; // прогрев: все блоки, которые понадобятся, уже в кэше
+            run(&table, i)?; // warm-up: all blocks that will be needed are already in the cache
         }
         let mut warm = Lat(Vec::new());
         let t_all = Instant::now();
@@ -568,7 +573,7 @@ pub fn bench(cfg: &Config, f: &Flags) -> Result<()> {
             warm.0.push(time_ms(|| run(&table, i % np))?.0);
         }
         let qps_1 = n_warm as f64 / t_all.elapsed().as_secs_f64();
-        // параллельные клиенты
+        // parallel clients
         let clients = cfg.threads.max(1);
         let stop = std::sync::atomic::AtomicBool::new(false);
         let conc: Vec<Result<Vec<f64>>> = std::thread::scope(|s| {
@@ -618,7 +623,7 @@ pub fn bench(cfg: &Config, f: &Flags) -> Result<()> {
         results.push(r);
     }
     println!(
-        "\nПамять: учтено трекером {} МБ из лимита {} МБ (кэш блоков {} МБ); пиковый RSS процесса {:.0} МБ.",
+        "\nMemory: tracker accounts for {} MB of the {} MB limit (block cache {} MB); peak process RSS {:.0} MB.",
         eng.budget.used() >> 20,
         eng.budget.limit() >> 20,
         eng.budget.pool_used(cdb_common::mem::Pool::Cache) >> 20,
@@ -635,7 +640,7 @@ pub fn bench(cfg: &Config, f: &Flags) -> Result<()> {
     Ok(())
 }
 
-/// Сквозной сценарий в одном процессе: загрузка → публикация → холодный запрос → тёплый запрос.
+/// End-to-end scenario in one process: load → publish → cold query → warm query.
 pub fn e2e(cfg: &Config, f: &Flags) -> Result<()> {
     let eng = Engine::new(cfg)?;
     let name = f.get("table").unwrap_or("e2e");
@@ -697,7 +702,7 @@ pub fn e2e(cfg: &Config, f: &Flags) -> Result<()> {
         columns: vec![COL_GROUP, COL_OWNER, spec.double_col(0), spec.double_col(1)],
     };
     drop(table);
-    // первый запрос после публикации: новый процесс моделируется заново открытой таблицей
+    // first query after publishing: a new process is modeled by a freshly opened table
     let (first_ms, _) = time_ms(|| eng.open_cold(name)?.topn(&q(1)))?;
     let table = eng.open_cold(name)?;
     let mut cold = Lat(Vec::new());
@@ -708,37 +713,40 @@ pub fn e2e(cfg: &Config, f: &Flags) -> Result<()> {
     for i in 0..2000 {
         warm.0.push(time_ms(|| table.topn(&q(i % 10)))?.0);
     }
-    println!("| сквозной сценарий: {rows} строк × {ncols} колонок | значение |\n|---|---|");
-    println!("| генерация данных (не входит в загрузку) | {gen_s:.2} с |");
+    println!("| end-to-end scenario: {rows} rows × {ncols} columns | value |\n|---|---|");
+    println!("| data generation (not part of the load) | {gen_s:.2} s |");
     println!(
-        "| загрузка: кодирование + запись сегментов | {stage_s:.2} с = {:.0} тыс. строк/с = {:.1} млн значений/с |",
+        "| load: encoding + writing segments | {stage_s:.2} s = {:.0} K rows/s = {:.1} M values/s |",
         rows as f64 / stage_s / 1e3,
         rows as f64 * ncols as f64 / stage_s / 1e6
     );
     println!(
-        "| публикация (манифесты + fsync + CURRENT), {} версий | {commit_s:.2} с |",
+        "| publish (manifests + fsync + CURRENT), {} versions | {commit_s:.2} s |",
         snap.version() - 1
     );
-    println!("| всего от создания таблицы до опубликованных данных | {total:.2} с |");
+    println!("| total from table creation to published data | {total:.2} s |");
     println!(
-        "| на диске | {:.1} МБ = {:.1} байт/строку |",
+        "| on disk | {:.1} MB = {:.1} bytes/row |",
         snap.disk_bytes() as f64 / 1e6,
         snap.disk_bytes() as f64 / rows as f64
     );
-    println!("| первый запрос после публикации (открытие + холодный top-N) | {first_ms:.2} мс |");
-    println!("| первые 10 запросов (разные параметры), p50 | {:.2} мс |", cold.q(0.5));
+    println!("| first query after publishing (open + cold top-N) | {first_ms:.2} ms |");
     println!(
-        "| тёплый top-N: p50 / p99 / p99.9 | {:.3} / {:.3} / {:.3} мс |",
+        "| first 10 queries (different parameters), p50 | {:.2} ms |",
+        cold.q(0.5)
+    );
+    println!(
+        "| warm top-N: p50 / p99 / p99.9 | {:.3} / {:.3} / {:.3} ms |",
         warm.q(0.5),
         warm.q(0.99),
         warm.q(0.999)
     );
-    println!("| пиковый RSS процесса | {:.0} МБ |", peak_rss_mb());
+    println!("| peak process RSS | {:.0} MB |", peak_rss_mb());
     Ok(())
 }
 
-/// `coredb export`: те же сгенерированные данные (тот же seed) в CSV на stdout — для загрузки в другие движки.
-/// null пишется как `\N`, строки — в кавычках.
+/// `coredb export`: the same generated data (same seed) as CSV on stdout — for loading into other engines.
+/// null is written as `\N`, strings are quoted.
 pub fn export(_cfg: &Config, f: &Flags) -> Result<()> {
     use std::io::Write;
     let rows = f.num("rows", 1_000_000)?;

@@ -1,27 +1,27 @@
-# ADR-0021. Точное воспроизведение внутренних правил ES, выведенных из эталона
+# ADR-0021. Exact reproduction of ES internal rules derived from the reference
 
-**Контекст.** Сравнение строгое: числа должны совпадать до последнего бита (кроме `_score`, допуск 1e-5).
-Документация ES не описывает многие детали, от которых зависят ответы.
+**Context.** The comparison is strict: numbers must match to the last bit (except `_score`, tolerance 1e-5).
+The ES documentation does not describe many details on which the responses depend.
 
-**Решение.** Каждое правило выводится из наблюдений над живым ES 9.5.7 стенда (запросы с
-`preference=_shards:N`, `explain`, `_analyze`, `include_defaults`) и закрепляется тестом:
-* `index.number_of_routing_shards` по умолчанию = `number_of_shards` (а не 2^k-кратное, как в 7.x/8.x):
-  шард = murmur3(UTF-16LE `_id`) mod N; тест — фактическое размещение `qo24-*` в ES;
-* BM25: вес содержит множитель (k1 + 1) = 2,2 (виден в `explain` как `boost 2.2`), нормы — SmallFloat Lucene;
-* cardinality — HyperLogLog++ ES: MurmurHash3 x64_128 (h1) строк / BitMixer.mix64 чисел, линейный подсчёт
-  25-битных кодов до (2^p/4)·0,75, затем регистры и `m·ln(m/V)`;
-* редукция метрик: верхний уровень — компенсированная сумма в порядке шардов, без компенсации шарда;
-  корзины terms/histogram сливаются через двоичную кучу Lucene `PriorityQueue` (как `reduceMergeSort`), и порядок
-  извлечения равных ключей задаёт порядок суммирования подметрик — это единственное правило, которое
-  объяснило все 13 расхождений в последнем бите (простые перестановки порядка шардов не объясняли);
-* `doc_count_error_upper_bound` = 0 при одном шарде;
-* подсветка — пассажи UnifiedHighlighter (BoundedBreakIteratorScanner + PassageScorer, k1 1,2, b 0,75, pivot 87),
-  фразы и многословные синонимы — одним фрагментом (weight matches);
-* `icu_folding` — набор замен, сверенный через `_analyze` на 13 письменностях; `icu_analyzer` включает folding;
-* sloppy-фразы — порт `SloppyPhraseMatcher.nextMatch` (вес 1/(1+длина)).
+**Decision.** Each rule is derived from observations of the test bench's live ES 9.5.7 (requests with
+`preference=_shards:N`, `explain`, `_analyze`, `include_defaults`) and pinned by a test:
+* `index.number_of_routing_shards` defaults to `number_of_shards` (not a 2^k multiple as in 7.x/8.x):
+  shard = murmur3(UTF-16LE `_id`) mod N; the test is the actual placement of `qo24-*` in ES;
+* BM25: the weight contains a multiplier (k1 + 1) = 2.2 (visible in `explain` as `boost 2.2`), norms are Lucene's SmallFloat;
+* cardinality is ES's HyperLogLog++: MurmurHash3 x64_128 (h1) for strings / BitMixer.mix64 for numbers, linear counting of
+  25-bit codes up to (2^p/4)·0.75, then registers and `m·ln(m/V)`;
+* metric reduction: the top level is a compensated sum in shard order, with no per-shard compensation;
+  terms/histogram buckets are merged through Lucene's binary heap `PriorityQueue` (like `reduceMergeSort`), and the order
+  in which equal keys are extracted determines the summation order of sub-metrics — this is the only rule that
+  explained all 13 last-bit discrepancies (simple permutations of shard order did not);
+* `doc_count_error_upper_bound` = 0 with a single shard;
+* highlighting — UnifiedHighlighter passages (BoundedBreakIteratorScanner + PassageScorer, k1 1.2, b 0.75, pivot 87),
+  phrases and multi-word synonyms as a single fragment (weight matches);
+* `icu_folding` — a set of replacements verified via `_analyze` on 13 scripts; `icu_analyzer` includes folding;
+* sloppy phrases — a port of `SloppyPhraseMatcher.nextMatch` (weight 1/(1+length)).
 
-**Отвергнуто.** «Похоже на ES» с допусками на агрегации: стенд требует точного совпадения, а клиент может
-сравнивать числа напрямую.
+**Rejected.** "Similar to ES" with tolerances on aggregations: the test bench requires an exact match, and the client may
+compare numbers directly.
 
-**Риск.** Правила проверены на версии 9.5.7; при смене версии эталона их нужно перепроверить тем же способом
-(скрипты в `scripts/server/`).
+**Risk.** The rules were verified on version 9.5.7; if the reference version changes, they must be re-verified the same way
+(scripts in `scripts/server/`).

@@ -1,5 +1,5 @@
-//! Эталонная «наивная» реализация операторов: построчно, без индексов, кодеков и параллелизма.
-//! Используется тестами для сверки результатов движка.
+//! Reference "naive" implementation of operators: row by row, with no indexes, codecs or parallelism.
+//! Used by tests to cross-check engine results.
 use crate::agg::{AggArg, AggFunc, AggOut, AggSpec, GroupKey};
 use crate::expr::{eval_scalar, ScalarVal};
 use crate::query::{AggQuery, AggResult, Row, TopNQuery, TopNResult};
@@ -10,7 +10,7 @@ use crate::topn::SortBy;
 use cdb_format::ColType;
 use std::collections::{BTreeMap, HashSet};
 
-/// Таблица в памяти: строки со значениями в порядке колонок схемы.
+/// In-memory table: rows with values in schema column order.
 #[derive(Clone, Debug)]
 pub struct NaiveTable {
     pub schema: TableSchema,
@@ -81,7 +81,7 @@ impl NaiveTable {
     pub fn topn(&self, q: &TopNQuery) -> TopNResult {
         let dk = self.schema.doc_key;
         let int_sort = matches!(&q.sort.by, SortBy::Col(c) if self.schema.ty(*c).ok() == Some(ColType::I64));
-        // (ранг null-группы, ключ порядка, ключ документа, индекс строки)
+        // (null-group rank, sort key, document key, row index)
         let mut items: Vec<(u8, u64, Vec<u8>, usize)> = Vec::new();
         for (i, row) in self.rows.iter().enumerate() {
             if !self.matches(row, &q.filter) {
@@ -119,7 +119,7 @@ impl NaiveTable {
                         _ => Value::Null,
                     },
                 };
-                // значение сортировки NaN возвращается в каноническом виде (как и в движке)
+                // the NaN sort value is returned in canonical form (as in the engine)
                 let sort_value = match sort_value {
                     Value::F64(v) if v.is_nan() => Value::F64(f64::NAN),
                     v => v,
@@ -134,7 +134,7 @@ impl NaiveTable {
         TopNResult { total, rows }
     }
 
-    /// Агрегации; число уникальных считается точно (движок — приблизительно, HLL).
+    /// Aggregations; distinct count is exact (the engine's is approximate, HLL).
     pub fn agg(&self, q: &AggQuery) -> AggResult {
         let mut groups: BTreeMap<GroupKey, Vec<&Vec<Value>>> = BTreeMap::new();
         let mut total = 0;

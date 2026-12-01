@@ -1,16 +1,16 @@
-# ADR-0007. Аллокатор: mimalloc
+# ADR-0007. Allocator: mimalloc
 
-Измерено (`cargo bench -p cdb-engine --bench alloc`, шаблон запроса: 4 больших буфера + 1000 объектов по 64 байта):
+Measured (`cargo bench -p cdb-engine --bench alloc`, query pattern: 4 large buffers + 1000 objects of 64 bytes):
 
-| | системный (macOS) | mimalloc |
+| | system (macOS) | mimalloc |
 |---|---|---|
-| 4 × 64 КиБ + 1000 × 64 Б, 1 поток | 14,0 мкс | **4,9 мкс** |
-| 4 × 512 КиБ + 1000 × 64 Б, 1 поток | 14,2 мкс | **6,2 мкс** |
-| то же, 8 потоков × 20 повторов | 1,17 мс | **0,26 мс** |
+| 4 × 64 KiB + 1000 × 64 B, 1 thread | 14.0 µs | **4.9 µs** |
+| 4 × 512 KiB + 1000 × 64 B, 1 thread | 14.2 µs | **6.2 µs** |
+| same, 8 threads × 20 repeats | 1.17 ms | **0.26 ms** |
 
-Сквозной замер на 10 млн строк (фильтр + сортировка + страница): тёплый p50 0,89 против 1,17 мс, холодный p99
-13,0 против 30,0 мс. mimalloc включён в бинарнике по умолчанию (feature `mimalloc`), библиотека аллокатор не навязывает.
-jemalloc не измерялся (долгая сборка, на macOS даёт меньше); на Linux/glibc сравнение стоит повторить.
+End-to-end measurement on 10M rows (filter + sort + page): warm p50 0.89 vs 1.17 ms, cold p99
+13.0 vs 30.0 ms. mimalloc is enabled in the binary by default (feature `mimalloc`); the library does not impose an allocator.
+jemalloc was not measured (long build, gives less on macOS); on Linux/glibc the comparison should be repeated.
 
-Горячий путь при этом почти не выделяет память: регистры выражений и буферы распаковки переиспользуются между блоками,
-логгер не выделяет вовсе (тест `log_noalloc`).
+The hot path hardly allocates at all: expression registers and unpacking buffers are reused between blocks,
+and the logger does not allocate at all (test `log_noalloc`).

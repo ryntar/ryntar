@@ -1,11 +1,11 @@
-# ADR-0013. Шардинг и слияние результатов
+# ADR-0013. Sharding and result merging
 
-Шард = hash(ключ документа) mod N, N задаётся при создании таблицы. У шарда свой каталог, свои сегменты и свой
-манифест. Запрос исполняется над плоским списком сегментов всех шардов: фильтр и top-N/агрегация по сегменту — в
-параллельных задачах, затем слияние: top-N по (значение, ключ документа), агрегаты — слиянием частичных состояний
-(count, sum, точная сумма long в i128, min/max, регистры HLL), общий счётчик — сумма точных счётчиков.
+Shard = hash(document key) mod N, with N set at table creation. A shard has its own directory, its own segments and its own
+manifest. A query runs over a flat list of segments of all shards: filter and top-N/aggregation per segment run in
+parallel tasks, then a merge: top-N by (value, document key), aggregates by merging partial states
+(count, sum, exact long sum in i128, min/max, HLL registers), the total count is the sum of exact counts.
 
-В распределённом варианте по сети поедут те же частичные результаты (кандидаты top-N с ключами, состояния агрегатов);
-алгоритм слияния не меняется. Суммы double на 1 и N шардах отличаются порядком сложения (допуск 1e-9 в тестах).
+In a distributed variant the same partial results travel over the network (top-N candidates with keys, aggregate states);
+the merge algorithm does not change. Double sums on 1 and N shards differ in addition order (1e-9 tolerance in tests).
 
-**Не сделано.** Перешардирование (изменение N), маршрутизация по отдельной колонке, отсечение шардов по фильтру.
+**Not done.** Resharding (changing N), routing by a separate column, shard pruning by filter.

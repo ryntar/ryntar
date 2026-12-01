@@ -1,6 +1,6 @@
-//! Мелкие помощники: маски имён, murmur3 (маршрутизация как в ES), время, идентификаторы.
+//! Small helpers: name patterns, murmur3 (routing as in ES), time, identifiers.
 
-/// Маска с `*` (и `?`), как в именах индексов и полей ES.
+/// Pattern with `*` (and `?`), as in ES index and field names.
 pub fn wildcard(pattern: &str, s: &str) -> bool {
     let (p, t) = (pattern.as_bytes(), s.as_bytes());
     let (mut pi, mut ti, mut star, mut mark) = (0usize, 0usize, usize::MAX, 0usize);
@@ -26,7 +26,7 @@ pub fn wildcard(pattern: &str, s: &str) -> bool {
     pi == p.len()
 }
 
-/// MurmurHash3 x86 32-bit (seed 0), как `StringHelper.murmurhash3_x86_32` в Lucene.
+/// MurmurHash3 x86 32-bit (seed 0), like `StringHelper.murmurhash3_x86_32` in Lucene.
 pub fn murmur3_x86_32(data: &[u8], seed: u32) -> i32 {
     let (c1, c2) = (0xcc9e2d51u32, 0x1b873593u32);
     let mut h = seed;
@@ -59,14 +59,14 @@ pub fn murmur3_x86_32(data: &[u8], seed: u32) -> i32 {
     h as i32
 }
 
-/// Число «шардов маршрутизации» по умолчанию (как `MetadataCreateIndexService.calculateNumRoutingShards`).
+/// Default number of "routing shards" (like `MetadataCreateIndexService.calculateNumRoutingShards`).
 pub fn routing_num_shards(shards: u32) -> u32 {
-    // ES 9.5.7 (эталон стенда): index.number_of_routing_shards по умолчанию равно number_of_shards
-    // (проверено через _settings?include_defaults=true), а не 2^k-кратному значению 7.x/8.x.
+    // ES 9.5.7 (the test bench reference): index.number_of_routing_shards defaults to number_of_shards
+    // (checked via _settings?include_defaults=true), not to the 2^k multiple of 7.x/8.x.
     shards.max(1)
 }
 
-/// Шард документа по `_id`: murmur3 от UTF-16 строки (младший байт первым), как в ES.
+/// Shard of a document by `_id`: murmur3 of the UTF-16 string (low byte first), as in ES.
 pub fn shard_for_id(id: &str, shards: u32) -> u32 {
     if shards <= 1 {
         return 0;
@@ -89,7 +89,7 @@ pub fn now_ms() -> u128 {
         .unwrap_or(0)
 }
 
-/// Идентификатор в стиле ES (20 символов base64url).
+/// ES-style identifier (20 base64url characters).
 pub fn new_id() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -115,7 +115,7 @@ pub fn uuid() -> String {
     new_id().chars().take(22).collect()
 }
 
-/// Разбор длительности ES («1s», «500ms», «1m»); «-1» и мусор → None.
+/// Parse an ES duration ("1s", "500ms", "1m"); "-1" and garbage → None.
 pub fn parse_duration(s: &str) -> Option<std::time::Duration> {
     let s = s.trim();
     let pos = s.find(|c: char| !c.is_ascii_digit())?;
@@ -134,10 +134,10 @@ pub fn parse_duration(s: &str) -> Option<std::time::Duration> {
     Some(std::time::Duration::from_millis(ms))
 }
 
-/// Метка «сырой JSON»: строка под ключом `_source` с этим префиксом пишется в ответ без кавычек и разбора.
+/// "Raw JSON" marker: a string under the `_source` key with this prefix is written into the response without quotes or parsing.
 pub const RAW_MARK: &str = "\u{1}\u{2}RAW\u{3}";
 
-/// Сериализация ответа: как serde_json, но `_source` с меткой RAW_MARK вставляется исходными байтами.
+/// Response serialization: like serde_json, but `_source` carrying the RAW_MARK marker is inserted as the original bytes.
 pub fn to_json_bytes(v: &serde_json::Value) -> Vec<u8> {
     fn walk(v: &serde_json::Value, out: &mut Vec<u8>) {
         use serde_json::Value as J;
@@ -179,9 +179,9 @@ pub fn to_json_bytes(v: &serde_json::Value) -> Vec<u8> {
     out
 }
 
-/// Ограничение памяти под одновременную индексацию (аналог indexing pressure ES): байты запросов `_bulk`
-/// в обработке. Запрос сверх бюджета ждёт освобождения до 30 с, затем — 429 es_rejected_execution_exception.
-/// Одиночный запрос больше бюджета допускается, если других в обработке нет.
+/// Memory limit for concurrent indexing (analogous to ES indexing pressure): bytes of `_bulk` requests
+/// in flight. A request over the budget waits up to 30 s for room, then — 429 es_rejected_execution_exception.
+/// A single request larger than the budget is admitted if there are no others in flight.
 pub struct Pressure {
     used: std::sync::Mutex<usize>,
     cv: std::sync::Condvar,
@@ -240,10 +240,10 @@ mod tests {
     use super::*;
     #[test]
     fn murmur_matches_reference() {
-        // эталон: Lucene StringHelper.murmurhash3_x86_32 для "hello" (seed 0) = 0x248bfa47
+        // reference: Lucene StringHelper.murmurhash3_x86_32 for "hello" (seed 0) = 0x248bfa47
         assert_eq!(murmur3_x86_32(b"hello", 0) as u32, 0x248bfa47);
         assert_eq!(murmur3_x86_32(b"", 0), 0);
-        // размещение, наблюдаемое в ES 9.5.7 (preference=_shards:N) для индекса с 3 шардами
+        // placement observed in ES 9.5.7 (preference=_shards:N) for an index with 3 shards
         for (id, shard) in [
             ("qo24-000000", 2),
             ("qo24-000001", 1),

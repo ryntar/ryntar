@@ -1,5 +1,5 @@
-//! Плотная упаковка целых фиксированной ширины (0..=64 бит), младшие биты первыми.
-//! После данных пишется 8 байт заполнения, чтобы распаковка читала по 8 байт без ветвлений.
+//! Dense packing of fixed-width integers (0..=64 bits), least significant bits first.
+//! After the data, 8 bytes of padding are written so that unpacking can read 8 bytes at a time without branches.
 use cdb_common::{Error, Result};
 
 pub const PAD: usize = 8;
@@ -9,7 +9,7 @@ pub fn width_of(max: u64) -> u32 {
     64 - max.leading_zeros()
 }
 
-/// Размер упакованных данных вместе с заполнением.
+/// Size of the packed data including padding.
 #[inline]
 pub fn packed_len(n: usize, width: u32) -> usize {
     if width == 0 {
@@ -70,7 +70,7 @@ fn check(buf: &[u8], n: usize, width: u32) -> Result<()> {
     Ok(())
 }
 
-/// Распаковать `out.len()` значений, прибавляя `base` (frame of reference) на лету.
+/// Unpack `out.len()` values, adding `base` (frame of reference) on the fly.
 pub fn unpack_add(buf: &[u8], width: u32, base: u64, out: &mut [u64]) -> Result<()> {
     check(buf, out.len(), width)?;
     if width == 0 {
@@ -101,10 +101,10 @@ pub fn unpack_add(buf: &[u8], width: u32, base: u64, out: &mut [u64]) -> Result<
     Ok(())
 }
 
-/// Распаковка с известной на этапе компиляции шириной `W` (1..=56): 8 значений занимают ровно `W` байт,
-/// смещения и сдвиги внутри восьмёрки — константы, поэтому цикл разворачивается в прямолинейный код
-/// без ветвлений и проверок границ на каждое значение. `f` применяется к значению сразу (один проход:
-/// распаковка + смещение FOR + преобразование типа).
+/// Unpacking with a width `W` known at compile time (1..=56): 8 values occupy exactly `W` bytes,
+/// offsets and shifts within a group of eight are constants, so the loop unrolls into straight-line code
+/// without branches or bounds checks per value. `f` is applied to the value immediately (one pass:
+/// unpack + FOR offset + type conversion).
 #[inline(always)]
 fn unpack_const<const W: usize, T: Copy>(buf: &[u8], out: &mut [T], f: impl Fn(u64) -> T) {
     let mask = (1u64 << W) - 1;
@@ -132,8 +132,8 @@ fn unpack_const<const W: usize, T: Copy>(buf: &[u8], out: &mut [T], f: impl Fn(u
     }
 }
 
-/// Распаковать `out.len()` значений ширины `width`, применяя `f` к каждому (смещение, приведение типа,
-/// деление на степень десяти и т.п.). Длина буфера проверяется один раз.
+/// Unpack `out.len()` values of width `width`, applying `f` to each (offset, type conversion,
+/// division by a power of ten, etc.). The buffer length is checked once.
 pub fn unpack_map<T: Copy>(buf: &[u8], width: u32, out: &mut [T], f: impl Fn(u64) -> T + Copy) -> Result<()> {
     check(buf, out.len(), width)?;
     match width {
@@ -203,7 +203,7 @@ pub fn unpack_map<T: Copy>(buf: &[u8], width: u32, out: &mut [T], f: impl Fn(u64
     Ok(())
 }
 
-/// Точечный доступ к i-му значению без распаковки блока. Вызывающий проверил длину через [`validate`].
+/// Random access to the i-th value without unpacking the block. The caller has checked the length via [`validate`].
 #[inline]
 pub fn get(buf: &[u8], width: u32, i: usize) -> u64 {
     if width == 0 {
@@ -245,7 +245,7 @@ mod tests {
             for (i, v) in vals.iter().enumerate() {
                 assert_eq!(get(&buf, width, i), *v, "width {width} i {i}");
             }
-            // специализированная распаковка: все длины хвоста 0..=17 и преобразование на лету
+            // specialized unpacking: all tail lengths 0..=17 and on-the-fly conversion
             for n in (0..=17).chain([64, 299, 300]) {
                 let mut m = vec![0i64; n];
                 unpack_map(&buf, width, &mut m, |x| (x as i64).wrapping_add(7)).unwrap();

@@ -1,7 +1,7 @@
 # prod-test 2026-12-01 16:07
 
-Нагрузка: смесь стенда 8 потоков, клиент с 3 повторами (как go/php-клиенты); запись _bulk по 200 в prodtest_writes.
+Load: bench query mix with 8 threads, client with 3 retries (like the go/php clients); _bulk writes of 200 into prodtest_writes.
 
-| сценарий | QPS | ошибки после повторов | повторов | виды ошибок | до green, с | записано / потеряно | compare | итог |
+| scenario | QPS | errors after retries | retries | error types | time to green, s | written / lost | compare | result |
 |---|---|---|---|---|---|---|---|---|
 | drain_data | 1299 | 0 | 2 | — | 0 | 687000 / 0 | 462/462 | OK |

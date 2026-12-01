@@ -1,23 +1,23 @@
-# ADR-0002. Кодирование double: ALP-lite с автовыбором, BSS как запасной путь
+# ADR-0002. Double encoding: ALP-lite with auto-selection, BSS as a fallback
 
-**Решение.** Для каждого блока кодировщик пробует «ALP-lite» (v = i / 10^e, показатель подбирается по выборке, целые
-идут в кодек целых, не восстановившиеся бит-в-бит значения — исключения). Если исключений > 1/8 — выбирается меньшее
-из XOR и byte-stream-split + общее сжатие (или raw); серии повторов идут через RLE по битовому представлению.
+**Decision.** For each block the encoder tries "ALP-lite" (v = i / 10^e, the exponent is chosen from a sample, the integers
+go to the integer codec, values that do not round-trip bit-for-bit are exceptions). If exceptions > 1/8, the smaller of
+XOR and byte-stream-split + general compression (or raw) is chosen; runs of repeats go through RLE on the bit representation.
 
-**Измерения** (`cargo bench -p cdb-codec`, байт на значение / нс на значение при чтении):
+**Measurements** (`cargo bench -p cdb-codec`, bytes per value / ns per value on read):
 
-| набор | ALP-lite | BSS+lz4 | BSS+zstd | XOR | raw |
+| dataset | ALP-lite | BSS+lz4 | BSS+zstd | XOR | raw |
 |---|---|---|---|---|---|
-| суммы, 2 знака | **2,50 / 0,73** | 7,04 / 1,97 | 5,11 / 4,36 | 7,80 / 5,26 | 8 / 0,13 |
-| доли, 4 знака | **1,75** | 7,03 | 6,75 | 7,97 | 8 |
-| целые в double | **1,63** | 2,04 | 1,66 | 2,97 | 8 |
-| «настоящие» double (a/b) | 11,92 | **7,48** / 2,05 | 7,07 / 2,98 | 8,36 / 5,88 | 8 |
+| amounts, 2 decimals | **2.50 / 0.73** | 7.04 / 1.97 | 5.11 / 4.36 | 7.80 / 5.26 | 8 / 0.13 |
+| ratios, 4 decimals | **1.75** | 7.03 | 6.75 | 7.97 | 8 |
+| integers in double | **1.63** | 2.04 | 1.66 | 2.97 | 8 |
+| "real" doubles (a/b) | 11.92 | **7.48** / 2.05 | 7.07 / 2.98 | 8.36 / 5.88 | 8 |
 
-ALP-lite в 2–4 раза компактнее и в 3–7 раз быстрее альтернатив на десятичных данных; XOR-схема не выиграла нигде и
-оставлена только для сравнения. Важное свойство: ALP поверх FOR допускает **точечный доступ** к значению без распаковки
-блока (2,7 нс), на этом построены top-N по редкой выборке и чтение строки.
+ALP-lite is 2–4 times more compact and 3–7 times faster than the alternatives on decimal data; the XOR scheme won nowhere and
+is kept only for comparison. An important property: ALP on top of FOR allows **point access** to a value without unpacking
+the block (2.7 ns); top-N over a sparse sample and row fetch are built on this.
 
-**Отличие от «настоящего» ALP.** Нет второго множителя (f) и векторизованной схемы ALP-RD для «настоящих» double —
-для них используется BSS + общее сжатие. Декодирование — деление на 10^e (точность проверяется при кодировании).
+**Difference from "real" ALP.** There is no second multiplier (f) and no vectorized ALP-RD scheme for "real" doubles —
+they use BSS + general compression. Decoding is a division by 10^e (precision is checked at encoding time).
 
-**Не сделано.** Кодирование медленное: 6–7,5 нс на значение (автовыбор кодирует блок несколькими способами).
+**Not done.** Encoding is slow: 6–7.5 ns per value (auto-selection encodes a block in several ways).

@@ -1,5 +1,5 @@
-//! Стеммеры и нормализаторы Lucene, которых нет в rust-stemmers: Porter (английский анализатор Lucene
-//! использует исходный алгоритм Портера, а не Porter2), лёгкие немецкий и испанский, арабский и хинди.
+//! Lucene stemmers and normalizers that rust-stemmers lacks: Porter (Lucene's English analyzer
+//! uses the original Porter algorithm, not Porter2), light German and Spanish, Arabic and Hindi.
 use std::collections::HashSet;
 
 pub fn english_stop() -> HashSet<String> {
@@ -13,7 +13,7 @@ pub fn english_stop() -> HashSet<String> {
     .collect()
 }
 
-// ------------------------------------------------------------------ Porter (1980), как org.tartarus PorterStemmer в Lucene
+// ------------------------------------------------------------------ Porter (1980), like org.tartarus PorterStemmer in Lucene
 
 struct P {
     b: Vec<char>,
@@ -29,7 +29,7 @@ impl P {
             _ => true,
         }
     }
-    /// m() — число последовательностей VC в b[0..=j]
+    /// m() — number of VC sequences in b[0..=j]
     fn m(&self) -> usize {
         let mut n = 0;
         let mut i = 0;
@@ -96,7 +96,7 @@ impl P {
         self.b.truncate(start);
         self.b.extend(s.chars());
         self.k = self.b.len() - 1;
-        // хвост после k не нужен
+        // the tail after k is not needed
     }
     fn r(&mut self, s: &str) {
         if self.j != usize::MAX && self.m() > 0 {
@@ -275,7 +275,7 @@ pub fn porter(w: &str) -> String {
     p.b.into_iter().collect()
 }
 
-// ------------------------------------------------------------------ немецкий
+// ------------------------------------------------------------------ German
 
 pub fn german_normalize(w: &str) -> String {
     let (n, v, u) = (0, 1, 2);
@@ -364,7 +364,7 @@ pub fn german_light(w: &str) -> String {
     s.into_iter().collect()
 }
 
-// ------------------------------------------------------------------ испанский
+// ------------------------------------------------------------------ Spanish
 
 pub fn spanish_light(w: &str) -> String {
     let mut s: Vec<char> = w.chars().collect();
@@ -402,7 +402,7 @@ pub fn spanish_light(w: &str) -> String {
     s.into_iter().collect()
 }
 
-// ------------------------------------------------------------------ арабский
+// ------------------------------------------------------------------ Arabic
 
 pub fn arabic_normalize(w: &str) -> String {
     w.chars()
@@ -459,7 +459,7 @@ pub fn arabic_stem(w: &str) -> String {
     s.into_iter().collect()
 }
 
-// ------------------------------------------------------------------ хинди
+// ------------------------------------------------------------------ Hindi
 
 pub fn hindi_normalize(w: &str) -> String {
     let mut out: Vec<char> = Vec::with_capacity(w.len());

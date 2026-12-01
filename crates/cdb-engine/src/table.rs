@@ -1,9 +1,9 @@
-//! Таблица: шарды, атомарная публикация версий, пакетная загрузка, удаления, слияния, восстановление.
+//! Table: shards, atomic version publication, batch loading, deletes, merges, recovery.
 //!
-//! Запись: батч → проверка текста → маршрутизация по хешу ключа документа → сортировка → сегменты на диске
-//! (ещё не видны читателям) → `commit`: старые версии строк с теми же ключами помечаются удалёнными,
-//! пишутся манифесты, и одна атомарная замена `CURRENT` публикует всё сразу. Читатели работают со снимком
-//! (`Arc<TableState>`) и всегда видят целую версию.
+//! Write path: batch → text check → routing by document key hash → sorting → segments on disk
+//! (not yet visible to readers) → `commit`: old row versions with the same keys are marked deleted,
+//! manifests are written, and a single atomic `CURRENT` replacement publishes everything at once. Readers work on a snapshot
+//! (`Arc<TableState>`) and always see a whole version.
 use crate::batch::{Array, Batch};
 use crate::query::{exec_agg, exec_topn, AggQuery, AggResult, ExecCtx, TopNQuery, TopNResult};
 use crate::scan::{Pred, SegmentView};
@@ -38,9 +38,9 @@ pub struct TableOptions {
     pub compression: String,
     #[serde(default)]
     pub utf8: Utf8Policy,
-    /// Порог фонового слияния: больше сегментов в шарде → сливаем меньшие.
+    /// Background merge threshold: more segments in a shard → merge the smaller ones.
     pub max_segments_per_shard: usize,
-    /// Ограничение записи при слиянии, байт/с (0 — без ограничения).
+    /// Write limit during merges, bytes/s (0 — unlimited).
     #[serde(default)]
     pub merge_max_bytes_per_sec: u64,
 }
@@ -74,10 +74,10 @@ pub struct ShardState {
     pub segments: Vec<SegmentView>,
 }
 
-/// Неизменяемый снимок версии таблицы.
+/// Immutable snapshot of a table version.
 pub struct TableState {
     pub manifest: TableManifest,
-    /// `None` — шард не размещён на этом узле.
+    /// `None` — the shard is not placed on this node.
     pub shards: Vec<Option<ShardState>>,
 }
 
@@ -85,7 +85,7 @@ impl TableState {
     pub fn version(&self) -> u64 {
         self.manifest.version
     }
-    /// Сегменты указанных шардов (или всех размещённых).
+    /// Segments of the given shards (or all placed ones).
     pub fn segments(&self, shards: Option<&[u32]>) -> Result<Vec<SegmentView>> {
         let mut out = Vec::new();
         match shards {
@@ -140,13 +140,13 @@ pub struct Table {
     commit_lock: Mutex<()>,
     next_seg: AtomicU64,
     retired: Mutex<Vec<(String, u64, Weak<SegmentReader>)>>,
-    /// Кэш результатов запросов: (вместимость, ключ → результат).
+    /// Query result cache: (capacity, key → result).
     results: Mutex<ResultCache>,
 }
 
 type ResultCache = (usize, HashMap<String, Box<dyn std::any::Any + Send + Sync>>);
 
-/// Маршрутизация: номер шарда по ключу документа.
+/// Routing: shard number by document key.
 #[inline]
 pub fn route(key: &[u8], shards: u32) -> u32 {
     (hash_bytes(key) % shards as u64) as u32
@@ -168,11 +168,11 @@ fn load_deletes(storage: &dyn Storage, d: &DeleteFile, rows: u64) -> Result<Roar
     Ok(bm)
 }
 
-/// Черновик сегмента при подготовке новой версии шарда.
+/// Segment draft while preparing a new shard version.
 struct Draft {
     entry: SegmentEntry,
     view: SegmentView,
-    /// Новая карта удалений, если она изменилась.
+    /// New deletion map, if it changed.
     new_deletes: Option<RoaringBitmap>,
 }
 
@@ -183,7 +183,7 @@ struct Staged {
     keys: StrVec,
 }
 
-/// Транзакция загрузки: несколько батчей (в том числе из разных потоков) публикуются одной версией.
+/// Load transaction: several batches (including from different threads) are published as one version.
 pub struct Txn<'a> {
     table: &'a Table,
     staged: Mutex<Vec<Staged>>,
@@ -192,7 +192,7 @@ pub struct Txn<'a> {
 }
 
 impl Table {
-    /// Создать таблицу (публикует пустую версию 1).
+    /// Create a table (publishes an empty version 1).
     pub fn create(
         storage: Arc<dyn Storage>,
         dir: &str,
@@ -242,8 +242,8 @@ impl Table {
         Self::open_impl(storage, dir, cache, ctx, None, false)
     }
 
-    /// Открыть таблицу только для чтения: без блокировки каталога и без восстановления (ничего не удаляет),
-    /// запись через такой объект запрещена. Так открываются читающие процессы рядом с пишущим.
+    /// Open a table read-only: without locking the directory and without recovery (deletes nothing),
+    /// writing through such an object is forbidden. This is how reader processes open it alongside a writer.
     pub fn open_read_only(
         storage: Arc<dyn Storage>,
         dir: &str,
@@ -253,8 +253,8 @@ impl Table {
         Self::open_impl(storage, dir, cache, ctx, None, true)
     }
 
-    /// Открыть таблицу, загрузив только перечисленные шарды (узел кластера с частью шардов).
-    /// При открытии выполняется восстановление: всё, на что не ссылается текущая версия, удаляется.
+    /// Open a table, loading only the listed shards (a cluster node with a subset of shards).
+    /// Opening performs recovery: everything not referenced by the current version is deleted.
     pub fn open_shards(
         storage: Arc<dyn Storage>,
         dir: &str,
@@ -273,8 +273,8 @@ impl Table {
         hosted: Option<Vec<u32>>,
         read_only: bool,
     ) -> Result<Arc<Table>> {
-        // пишущий владелец каталога один: второй процесс (или второй объект таблицы) получит понятную ошибку,
-        // а не удалит чужие подготовленные файлы при «восстановлении»
+        // there is a single writing owner of the directory: a second process (or a second table object) gets a clear error,
+        // and does not delete foreign prepared files during "recovery"
         let lock = if read_only {
             None
         } else {
@@ -379,8 +379,8 @@ impl Table {
         r
     }
 
-    /// Восстановление после сбоя: удалить всё, на что не ссылается текущая версия
-    /// (недописанные сегменты, манифесты неопубликованных версий, временные файлы).
+    /// Crash recovery: delete everything not referenced by the current version
+    /// (partially written segments, manifests of unpublished versions, temporary files).
     fn recover(&self, st: &TableState) -> Result<usize> {
         let keep = self.referenced(st);
         let mut removed = 0;
@@ -388,7 +388,7 @@ impl Table {
             if keep.contains(&f) {
                 continue;
             }
-            // чужие шарды (не размещённые на узле) не трогаем
+            // foreign shards (not placed on this node) are left alone
             let foreign = (0..st.manifest.num_shards)
                 .any(|s| !self.is_hosted(s) && f.starts_with(&format!("{}/", manifest::shard_dir(&self.dir, s))));
             if foreign {
@@ -415,7 +415,7 @@ impl Table {
     pub fn ctx(&self) -> &ExecCtx {
         &self.ctx
     }
-    /// Текущий снимок: читатель видит эту версию целиком, пока держит `Arc`.
+    /// Current snapshot: a reader sees this version in full as long as it holds the `Arc`.
     pub fn snapshot(&self) -> Arc<TableState> {
         match self.state.read() {
             Ok(s) => s.clone(),
@@ -455,10 +455,10 @@ impl Table {
         Ok(r)
     }
 
-    /// Включить кэш результатов запросов на `entries` записей (0 — выключить; по умолчанию выключен).
-    /// Данные версии неизменяемы, поэтому повторный запрос с теми же параметрами к той же версии таблицы
-    /// может вернуть готовый ответ. Ключ — версия таблицы и полный текст запроса; при публикации новой
-    /// версии старые записи перестают находиться и вытесняются.
+    /// Enable the query result cache with `entries` entries (0 — disable; disabled by default).
+    /// Version data is immutable, so a repeated query with the same parameters against the same table version
+    /// can return a ready answer. The key is the table version and the full query text; when a new
+    /// version is published, old entries are no longer found and get evicted.
     pub fn set_result_cache(&self, entries: usize) {
         if let Ok(mut c) = self.results.lock() {
             c.0 = entries;
@@ -478,13 +478,13 @@ impl Table {
     fn result_put<T: Send + Sync + 'static>(&self, key: String, value: T) {
         if let Ok(mut c) = self.results.lock() {
             if c.1.len() >= c.0 {
-                c.1.clear(); // простое вытеснение: кэш маленький и дешёвый в наполнении
+                c.1.clear(); // simple eviction: the cache is small and cheap to fill
             }
             c.1.insert(key, Box::new(value));
         }
     }
 
-    /// Документ целиком по ключу: все колонки схемы (точечный доступ, параллельно по колонкам).
+    /// Whole document by key: all schema columns (point access, parallel by column).
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<Value>>> {
         let snap = self.snapshot();
         let shard = route(key, snap.manifest.num_shards);
@@ -498,7 +498,7 @@ impl Table {
         Ok(None)
     }
 
-    // ------------------------------------------------------------------ запись
+    // ------------------------------------------------------------------ write
 
     pub fn begin(&self) -> Txn<'_> {
         Txn {
@@ -509,14 +509,14 @@ impl Table {
         }
     }
 
-    /// Загрузить один батч отдельной версией.
+    /// Load a single batch as its own version.
     pub fn write(&self, batch: &Batch) -> Result<u64> {
         let txn = self.begin();
         txn.stage(batch)?;
         txn.commit()
     }
 
-    /// Проверка и нормализация строковых колонок.
+    /// Validation and normalization of string columns.
     fn sanitize_batch<'b>(&self, batch: &'b Batch) -> Result<Cow<'b, Batch>> {
         let mut out: Option<Batch> = None;
         for (ci, (id, a)) in batch.columns.iter().enumerate() {
@@ -577,7 +577,7 @@ impl Table {
         )?))
     }
 
-    /// Опубликовать новые списки сегментов шардов одной версией таблицы. Вызывается под `commit_lock`.
+    /// Publish new shard segment lists as one table version. Called under `commit_lock`.
     fn publish(&self, cur: &TableState, lists: HashMap<u32, Vec<Draft>>) -> Result<u64> {
         let started = Instant::now();
         let new_version = cur.manifest.version + 1;
@@ -591,7 +591,7 @@ impl Table {
                 let mut e = d.entry;
                 if let Some(bm) = d.new_deletes {
                     if bm.len() >= e.rows {
-                        continue; // удалены все строки — сегмент уходит из манифеста
+                        continue; // all rows deleted — the segment leaves the manifest
                     }
                     if bm.is_empty() {
                         e.deletes = None;
@@ -630,7 +630,7 @@ impl Table {
             &manifest::table_manifest_path(&self.dir, new_version),
             &tm,
         )?;
-        // ---- точка фиксации: до неё читатели видят старую версию, после — новую целиком
+        // ---- commit point: before it readers see the old version, after it — the new one in full
         manifest::publish_current(&*self.storage, &self.dir, new_version)?;
 
         for sh in cur.shards.iter().flatten() {
@@ -645,7 +645,7 @@ impl Table {
             .state
             .write()
             .map_err(|_| Error::Unavailable("state lock poisoned".into()))? = new_state;
-        // уборка: манифесты и карты удалений прежней версии — сразу; сегменты — когда их отпустят читатели
+        // cleanup: manifests and deletion maps of the previous version — immediately; segments — when readers release them
         let mut retired = self
             .retired
             .lock()
@@ -671,14 +671,14 @@ impl Table {
         Ok(new_version)
     }
 
-    /// Удалить файлы сегментов, которые больше не нужны ни одной версии и ни одному читателю.
+    /// Delete segment files that are no longer needed by any version or any reader.
     pub fn gc(&self) -> usize {
         let Ok(mut retired) = self.retired.lock() else { return 0 };
         let before = retired.len();
         retired.retain(|(file, file_id, weak)| {
             if weak.strong_count() == 0 {
                 let _ = self.storage.delete(file);
-                // блоки удалённого сегмента больше никому не нужны — освобождаем кэш сразу, не дожидаясь вытеснения
+                // blocks of the deleted segment are no longer needed by anyone — free the cache right away, without waiting for eviction
                 self.cache.purge_file(*file_id);
                 false
             } else {
@@ -701,7 +701,7 @@ impl Table {
             .collect()
     }
 
-    /// Пометить удалёнными строки, подходящие под предикат. Возвращает число удалённых строк.
+    /// Mark rows matching the predicate as deleted. Returns the number of deleted rows.
     pub fn delete(&self, pred: &Pred) -> Result<u64> {
         if self.read_only {
             return Err(Error::invalid("table is opened read-only"));
@@ -737,10 +737,10 @@ impl Table {
         Ok(total)
     }
 
-    // ------------------------------------------------------------------ слияния
+    // ------------------------------------------------------------------ merges
 
-    /// Слить сегменты шарда с перечисленными id в один (удалённые строки отбрасываются).
-    /// Колонки переносятся по одной — в памяти одновременно одна колонка.
+    /// Merge the shard segments with the listed ids into one (deleted rows are dropped).
+    /// Columns are moved one at a time — one column in memory at once.
     pub fn compact(&self, shard: u32, ids: &[u64]) -> Result<bool> {
         if self.read_only {
             return Err(Error::invalid("table is opened read-only"));
@@ -763,7 +763,7 @@ impl Table {
             return Ok(false);
         }
         let started = Instant::now();
-        // живые строки входов в порядке (сегмент, строка)
+        // live rows of the inputs in (segment, row) order
         let live: Vec<Vec<u32>> = inputs.iter().map(|(_, v)| v.live().iter().collect()).collect();
         let total: usize = live.iter().map(|l| l.len()).sum();
         let mem = self.ctx.budget.reserve(Pool::Ingest, total * 24 + (1 << 16))?;
@@ -836,7 +836,7 @@ impl Table {
                 ColType::Keyword => Array::Str { values: s, validity },
             }))
         };
-        // порядок строк результата — по ключу сортировки
+        // result row order — by sort key
         let mut key_batch = Batch::new(total);
         for k in &self.schema.sort_key {
             if let Some(a) = materialize(*k)? {
@@ -857,7 +857,7 @@ impl Table {
             self.opts.write_opts()?,
             &mut |def| Ok(materialize(def.id)?.map(Cow::Owned)),
             &mut |written| {
-                // ограничение ввода-вывода: не быстрее `rate` байт/с
+                // I/O limit: not faster than `rate` bytes/s
                 if rate > 0 {
                     let due = Duration::from_secs_f64(written as f64 / rate as f64);
                     if let Some(wait) = due.checked_sub(t0.elapsed()) {
@@ -883,7 +883,7 @@ impl Table {
             deletes: None,
         };
 
-        // публикация: входы могли получить новые удаления, пока шло слияние, — переносим их
+        // publication: inputs may have received new deletions while the merge ran — carry them over
         let _g = self
             .commit_lock
             .lock()
@@ -895,7 +895,7 @@ impl Table {
         };
         let mut late = RoaringBitmap::new();
         let mut offset = 0u32;
-        // позиция строки (сегмент, строка) в слитом сегменте
+        // row position (segment, row) in the merged segment
         let inv: Option<Vec<u32>> = perm.as_ref().map(|p| {
             let mut inv = vec![0u32; p.len()];
             for (new, old) in p.iter().enumerate() {
@@ -905,7 +905,7 @@ impl Table {
         });
         for ((e, old_view), rows) in inputs.iter().zip(&live) {
             let Some(pos) = csh.manifest.segments.iter().position(|x| x.id == e.id) else {
-                // вход исчез (его слил или целиком удалил кто-то другой) — отменяем слияние
+                // an input disappeared (someone else merged or fully deleted it) — cancel the merge
                 let _ = self.storage.delete(&path);
                 return Ok(false);
             };
@@ -941,8 +941,8 @@ impl Table {
         Ok(true)
     }
 
-    /// Политика слияния: если сегментов в шарде больше порога — слить меньшую половину.
-    /// Возвращает число выполненных слияний.
+    /// Merge policy: if a shard has more segments than the threshold — merge the smaller half.
+    /// Returns the number of merges performed.
     pub fn maybe_compact(&self) -> Result<usize> {
         let snap = self.snapshot();
         let mut done = 0;
@@ -961,7 +961,7 @@ impl Table {
         Ok(done)
     }
 
-    /// Слить все сегменты каждого шарда в один.
+    /// Merge all segments of each shard into one.
     pub fn compact_all(&self) -> Result<usize> {
         let snap = self.snapshot();
         let mut done = 0;
@@ -976,7 +976,7 @@ impl Table {
         Ok(done)
     }
 
-    /// Фоновое слияние в отдельном потоке (ограничение CPU — один поток; ввода-вывода — `merge_max_bytes_per_sec`).
+    /// Background merge in a separate thread (CPU limit — one thread; I/O limit — `merge_max_bytes_per_sec`).
     pub fn spawn_merger(self: &Arc<Self>, interval: Duration) -> MergerHandle {
         let stop = Arc::new(AtomicBool::new(false));
         let (table, flag) = (Arc::downgrade(self), stop.clone());
@@ -1000,7 +1000,7 @@ impl Table {
     }
 }
 
-/// Останавливает фоновое слияние при уничтожении.
+/// Stops the background merge on drop.
 pub struct MergerHandle {
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -1015,8 +1015,8 @@ impl Drop for MergerHandle {
 }
 
 impl Txn<'_> {
-    /// Подготовить батч: записать его сегменты на диск. Читатели их не видят до `commit`.
-    /// Можно вызывать из нескольких потоков одновременно.
+    /// Prepare a batch: write its segments to disk. Readers do not see them until `commit`.
+    /// Can be called from several threads at once.
     pub fn stage(&self, batch: &Batch) -> Result<()> {
         let t = self.table;
         if t.read_only {
@@ -1026,7 +1026,7 @@ impl Txn<'_> {
             return Ok(());
         }
         let seq = self.seq.fetch_add(1, Ordering::SeqCst);
-        // память загрузки: копии при маршрутизации и сортировке; при нехватке — отказ, а не падение
+        // load memory: copies during routing and sorting; on shortage — refuse, do not crash
         let _mem = t
             .ctx
             .budget
@@ -1038,7 +1038,7 @@ impl Txn<'_> {
         if !matches!(keys, Array::Str { .. } | Array::Dict { .. }) {
             return Err(Error::invalid("document key column must contain strings"));
         }
-        // внутри батча побеждает последняя строка с данным ключом
+        // within a batch the last row with a given key wins
         let mut last: HashMap<&[u8], u32> = HashMap::with_capacity(batch.rows);
         for i in 0..batch.rows {
             let k = keys
@@ -1113,7 +1113,7 @@ impl Txn<'_> {
         }
     }
 
-    /// Опубликовать все подготовленные батчи одной атомарной версией. Возвращает номер версии.
+    /// Publish all prepared batches as one atomic version. Returns the version number.
     pub fn commit(self) -> Result<u64> {
         let t = self.table;
         let mut staged = std::mem::take(
@@ -1142,7 +1142,7 @@ impl Txn<'_> {
                     .and_then(|s| s.as_ref())
                     .ok_or_else(|| Error::Unavailable(format!("shard {} is not hosted here", st.shard)))?;
                 let drafts = lists.entry(st.shard).or_insert_with(|| Table::drafts_of(sh));
-                // идемпотентность: прежние версии строк с теми же ключами помечаются удалёнными
+                // idempotency: previous versions of rows with the same keys are marked deleted
                 let dk = t.schema.doc_key;
                 let hits: Vec<Result<Option<RoaringBitmap>>> = t.ctx.pool.install(|| {
                     drafts
@@ -1196,8 +1196,8 @@ impl Txn<'_> {
                 Ok(v)
             }
             Err(e) => {
-                // неудачная публикация: подготовленные файлы — мусор; убираем, что получится
-                // (остальное удалит восстановление при следующем открытии)
+                // failed publication: prepared files are garbage; clean up what we can
+                // (recovery will remove the rest on the next open)
                 if manifest::read_current(&*t.storage, &t.dir).ok().flatten() == Some(t.version()) {
                     for f in files {
                         let _ = t.storage.delete(&f);
@@ -1212,7 +1212,7 @@ impl Txn<'_> {
 impl Drop for Txn<'_> {
     fn drop(&mut self) {
         if !self.done.load(Ordering::SeqCst) {
-            // отмена: подготовленные сегменты никому не видны — удаляем
+            // cancel: prepared segments are visible to no one — delete them
             if let Ok(staged) = self.staged.lock() {
                 for s in staged.iter() {
                     let _ = self.table.storage.delete(&s.entry.file);

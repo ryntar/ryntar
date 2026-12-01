@@ -1,15 +1,15 @@
-//! Выбор аллокатора: системный (macOS libmalloc / glibc) против mimalloc на характерных для ядра шаблонах.
+//! Allocator choice: system (macOS libmalloc / glibc) vs mimalloc on patterns typical for the engine.
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::time::Duration;
 
 fn pattern(a: &(dyn GlobalAlloc + Sync), small: usize, big: usize) -> usize {
-    // запрос: несколько больших буферов (вектор блока) и много мелких объектов (ключи групп, кандидаты)
+    // query: a few large buffers (block vector) and many small objects (group keys, candidates)
     let lb = Layout::from_size_align(big, 8).unwrap();
     let ls = Layout::from_size_align(64, 8).unwrap();
     let mut acc = 0usize;
-    // SAFETY: каждый указатель получен от того же аллокатора с тем же Layout и освобождается ровно один раз;
-    // запись идёт в пределах выделенного размера.
+    // SAFETY: every pointer comes from the same allocator with the same Layout and is freed exactly once;
+    // writes stay within the allocated size.
     unsafe {
         let bufs: Vec<*mut u8> = (0..4).map(|_| a.alloc(lb)).collect();
         for b in &bufs {

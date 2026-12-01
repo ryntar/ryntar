@@ -1,7 +1,7 @@
-//! Снапшоты (ADR-0026): API `_snapshot` как в ES. Репозиторий — объектное хранилище (fs или gcs).
-//! Сегменты неизменяемы, поэтому блоб сегмента копируется в репозиторий один раз и переиспользуется
-//! следующими снапшотами (инкрементальность); удаление снапшота удаляет только блобы без ссылок.
-//! `max_snapshots` в настройках репозитория — хранение N последних.
+//! Snapshots (ADR-0026): the `_snapshot` API as in ES. The repository is an object store (fs or gcs).
+//! Segments are immutable, so a segment blob is copied into the repository once and reused
+//! by later snapshots (incrementality); deleting a snapshot deletes only unreferenced blobs.
+//! `max_snapshots` in the repository settings — keep the last N.
 use crate::cluster::{IndexMeta, Node, Routing};
 use crate::error::{EsError, EsResult};
 use crate::http::{Request, Response};
@@ -27,7 +27,7 @@ fn snap_missing(r: &str, s: &str) -> EsError {
     EsError::new(404, "snapshot_missing_exception", format!("[{r}:{s}] is missing"))
 }
 
-/// Хранилище репозитория по его настройкам.
+/// Repository storage from its settings.
 fn repo_store(n: &Node, repo: &str) -> EsResult<(Arc<dyn ObjectStore>, J)> {
     let s = n.sm.get();
     let r = s.repos.get(repo).cloned().ok_or_else(|| repo_missing(repo))?;
@@ -84,7 +84,7 @@ fn put_repo(n: &Node, repo: &str, b: &J) -> EsResult<Response> {
         ));
     }
     n.propose_sync(json!({"op": "repo_put", "name": repo, "body": b}))?;
-    // проверка доступности, как verify в ES
+    // availability check, like verify in ES
     let (st, _) = repo_store(n, repo)?;
     st.put("tests-verify", b"ok").map_err(|e| {
         EsError::new(
@@ -146,7 +146,7 @@ fn create(n: &Node, repo: &str, snap: &str, b: &J) -> EsResult<Response> {
         _ => "_all".into(),
     };
     let list = n.server.cat().resolve(&expr, true)?;
-    // сначала опубликовать текущее состояние всех первичных копий
+    // first publish the current state of all primary copies
     let names: Vec<String> = list.iter().map(|i| i.name.clone()).collect();
     if !names.is_empty() {
         let fake = Request {
@@ -174,7 +174,7 @@ fn create(n: &Node, repo: &str, snap: &str, b: &J) -> EsResult<Response> {
                         reused += 1;
                         continue;
                     }
-                    // потоком: память координатора не зависит от размера сегмента; crc проверяется по ходу копирования
+                    // as a stream: coordinator memory does not depend on segment size; crc is checked while copying
                     let (len, c) = objstore::copy_object(&*n.store, &format!("idx/{}.{ext}", f.base), &*st, &bn)?
                         .ok_or_else(|| {
                             EsError::new(500, "snapshot_exception", format!("segment blob missing: {}", f.base))
@@ -219,7 +219,7 @@ fn create(n: &Node, repo: &str, snap: &str, b: &J) -> EsResult<Response> {
     });
     st.put(&format!("snap-{snap}.json"), info.to_string().as_bytes())?;
     cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Info, "snapshot created"; snapshot = snap, files_copied = copied, files_reused = reused);
-    // хранение N последних
+    // keep the last N
     if let Some(max) = r["settings"]["max_snapshots"]
         .as_u64()
         .or_else(|| r["settings"]["max_snapshots"].as_str().and_then(|x| x.parse().ok()))
@@ -276,7 +276,7 @@ fn list(n: &Node, repo: &str, snap: &str) -> EsResult<Response> {
 
 fn delete_inner(st: &dyn ObjectStore, snap: &str) -> EsResult<()> {
     st.delete(&format!("snap-{snap}.json"))?;
-    // блобы без ссылок из оставшихся снапшотов
+    // blobs not referenced by the remaining snapshots
     let mut used = HashSet::new();
     for v in read_snaps(st)? {
         for idx in v["payload"].as_object().into_iter().flat_map(|o| o.values()) {
@@ -356,7 +356,7 @@ fn restore(n: &Node, repo: &str, snap: &str, b: &J) -> EsResult<Response> {
         if let Some(o) = meta.body.as_object_mut() {
             o.remove("aliases");
         }
-        // манифесты и сегменты нового индекса — до его создания: первичные копии восстановятся из них
+        // manifests and segments of the new index — before it is created: primary copies will be restored from them
         for (sh, man) in v["shards"].as_array().into_iter().flatten().enumerate() {
             let segs: Vec<SegFile> = serde_json::from_value(man["segs"].clone()).unwrap_or_default();
             for f in &segs {
@@ -403,7 +403,7 @@ fn restore(n: &Node, repo: &str, snap: &str, b: &J) -> EsResult<Response> {
         }
         n.propose_sync(json!({"op": "set_aliases", "aliases": s}))?;
     }
-    // wait_for_completion: дождаться запуска первичных копий
+    // wait_for_completion: wait for the primary copies to start
     if b.get("wait_for_completion").and_then(|x| x.as_bool()).unwrap_or(true) {
         let end = std::time::Instant::now() + Duration::from_secs(600);
         while std::time::Instant::now() < end {
@@ -429,7 +429,7 @@ fn restore(n: &Node, repo: &str, snap: &str, b: &J) -> EsResult<Response> {
     )
 }
 
-/// rename_pattern — регулярное выражение Java; поддерживаются `(.+)` и `$1`, иначе — замена подстроки.
+/// rename_pattern — a Java regular expression; `(.+)` and `$1` are supported, otherwise — substring replacement.
 fn rename_index(name: &str, pattern: &str, repl: &str) -> String {
     if pattern == "(.+)" {
         return repl.replace("$1", name);

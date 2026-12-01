@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Сравнение ответов ES и coredb-server на набор вызовов REST API, не покрытых запросами стенда.
+"""Compare ES and coredb-server responses on a set of REST API calls not covered by the test-bench queries.
 
-Использование: python3 scripts/server/api_conformance.py [ES_URL] [OUR_URL]
-Работает только с индексами cdbtest_* (создаёт и удаляет). Сравниваются HTTP-статус, заголовки
-X-Elastic-Product / content-type и тело (без полей, зависящих от времени и идентификаторов)."""
+Usage: python3 scripts/server/api_conformance.py [ES_URL] [OUR_URL]
+Works only with cdbtest_* indices (creates and deletes them). Compared: HTTP status, the
+X-Elastic-Product / content-type headers, and the body (excluding fields that depend on time and identifiers)."""
 import gzip, json, sys, urllib.request
 
 ES = sys.argv[1] if len(sys.argv) > 1 else "http://localhost:9200"
@@ -34,7 +34,7 @@ def call(base, method, path, body=None, headers=None, raw=False):
 
 def norm(v):
     if isinstance(v, dict):
-        if "type" in v and "reason" in v:  # объект ошибки: формулировка reason не входит в контракт
+        if "type" in v and "reason" in v:  # error object: the wording of reason is not part of the contract
             v = {k: x for k, x in v.items() if k != "reason"}
         return {k: norm(x) for k, x in v.items() if k not in VOLATILE}
     if isinstance(v, list):
@@ -42,7 +42,7 @@ def norm(v):
     return v
 
 def err_shape(j):
-    # для ошибок сравниваем тип и статус; текст reason у нас может отличаться формулировкой
+    # for errors we compare type and status; our reason text may be worded differently
     if isinstance(j, dict) and "error" in j and isinstance(j["error"], dict):
         return {"error.type": j["error"].get("type"), "status": j.get("status")}
     return j
@@ -115,7 +115,7 @@ def main():
         rows.append((name, a[0], b[0], good, "" if same_body else f"\n      ES: {json.dumps(ja, ensure_ascii=False)[:300]}\n      us: {json.dumps(jb, ensure_ascii=False)[:300]}"))
     for r in rows:
         print(f"{'OK  ' if r[3] else 'DIFF'} {r[0]:<26} ES {r[1]} / us {r[2]}{r[4] if not r[3] else ''}")
-    print(f"\n{ok}/{len(CASES)} совпало")
+    print(f"\n{ok}/{len(CASES)} matched")
     for b in (ES, US):
         call(b, "DELETE", "/cdbtest_*")
 

@@ -1,4 +1,4 @@
-# Локальный кластер: 1 управляющий узел + 3 рабочих в разных «зонах» (метка topology.kubernetes.io/zone)
+# Local cluster: 1 control-plane node + 3 workers in different "zones" (topology.kubernetes.io/zone label)
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
 name: coredb

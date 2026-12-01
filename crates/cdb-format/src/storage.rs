@@ -1,6 +1,6 @@
-//! Хранилище за trait: локальный диск (pread или mmap), память (тесты), обёртка со сбоями.
-//! Объектное хранилище (S3/GCS) реализует тот же trait: все операции — чтение диапазона,
-//! запись целого объекта, атомарная замена указателя.
+//! Storage behind a trait: local disk (pread or mmap), memory (tests), a failure-injecting wrapper.
+//! Object storage (S3/GCS) implements the same trait: all operations are range reads,
+//! whole-object writes, atomic pointer replacement.
 use cdb_common::metrics::METRICS;
 use cdb_common::{io_ctx, Error, Result};
 use std::collections::{BTreeMap, HashMap};
@@ -12,18 +12,18 @@ use std::sync::{Arc, Mutex, RwLock};
 
 pub trait StorageWrite: Send {
     fn write_all(&mut self, buf: &[u8]) -> Result<()>;
-    /// Завершить запись (с fsync, если хранилище долговечное); возвращает размер.
+    /// Finish writing (with fsync if the storage is durable); returns the size.
     fn finish(self: Box<Self>) -> Result<u64>;
 }
 
-/// Открытый на чтение файл: позиционное чтение без поиска по пути и без общих блокировок.
+/// A file opened for reading: positional reads without path lookup and without shared locks.
 pub trait ReadAt: Send + Sync {
     fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>>;
 }
 
 pub trait Storage: Send + Sync + 'static {
-    /// Открыть неизменяемый файл для многократного чтения. `None` — хранилище не даёт отдельного описателя,
-    /// читатель будет вызывать `read_at(path, ..)`.
+    /// Open an immutable file for repeated reads. `None` — the storage provides no separate handle,
+    /// the reader will call `read_at(path, ..)`.
     fn open_read(&self, _path: &str) -> Result<Option<Arc<dyn ReadAt>>> {
         Ok(None)
     }
@@ -34,28 +34,28 @@ pub trait Storage: Send + Sync + 'static {
     }
     fn size(&self, path: &str) -> Result<u64>;
     fn exists(&self, path: &str) -> Result<bool>;
-    /// Создать (перезаписать) файл.
+    /// Create (overwrite) a file.
     fn create(&self, path: &str) -> Result<Box<dyn StorageWrite>>;
-    /// Атомарно переименовать с заменой.
+    /// Atomically rename with replacement.
     fn rename(&self, from: &str, to: &str) -> Result<()>;
     fn delete(&self, path: &str) -> Result<()>;
-    /// Все файлы под префиксом-каталогом (рекурсивно), пути относительно корня хранилища.
+    /// All files under a directory prefix (recursively), paths relative to the storage root.
     fn list(&self, dir: &str) -> Result<Vec<String>>;
 
-    /// Эксклюзивная блокировка (файл-замок): защищает каталог таблицы от второго пишущего процесса.
-    /// Возвращённый объект держит блокировку до уничтожения. По умолчанию — пустая операция.
+    /// Exclusive lock (lock file): protects the table directory from a second writing process.
+    /// The returned object holds the lock until it is dropped. The default is a no-op.
     fn lock_exclusive(&self, _path: &str) -> Result<Box<dyn std::any::Any + Send + Sync>> {
         Ok(Box::new(()))
     }
 
-    /// Записать файл целиком.
+    /// Write a whole file.
     fn put(&self, path: &str, data: &[u8]) -> Result<()> {
         let mut w = self.create(path)?;
         w.write_all(data)?;
         w.finish()?;
         Ok(())
     }
-    /// Атомарная запись: во временный файл + rename.
+    /// Atomic write: into a temporary file + rename.
     fn put_atomic(&self, path: &str, data: &[u8]) -> Result<()> {
         let tmp = format!("{path}.tmp");
         self.put(&tmp, data)?;
@@ -63,20 +63,20 @@ pub trait Storage: Send + Sync + 'static {
     }
 }
 
-// ---------------------------------------------------------------- локальный диск
+// ---------------------------------------------------------------- local disk
 
 struct Mapping {
     ptr: *mut libc::c_void,
     len: usize,
 }
-// SAFETY: отображение только для чтения (PROT_READ), указатель не изменяется после создания,
-// доступ из разных потоков — только чтение.
+// SAFETY: the mapping is read-only (PROT_READ), the pointer does not change after creation,
+// access from different threads is read-only.
 unsafe impl Send for Mapping {}
 unsafe impl Sync for Mapping {}
 impl Drop for Mapping {
     fn drop(&mut self) {
         if self.len > 0 {
-            // SAFETY: ptr/len получены от успешного mmap и больше нигде не освобождаются.
+            // SAFETY: ptr/len come from a successful mmap and are not freed anywhere else.
             unsafe { libc::munmap(self.ptr, self.len) };
         }
     }
@@ -98,7 +98,7 @@ impl LocalFs {
     pub fn new(root: impl Into<PathBuf>) -> Result<Self> {
         Self::with_options(root, false, true)
     }
-    /// `mmap` — читать через отображение файла; `durable` — fsync при завершении записи и rename.
+    /// `mmap` — read through a file mapping; `durable` — fsync when finishing a write and on rename.
     pub fn with_options(root: impl Into<PathBuf>, mmap: bool, durable: bool) -> Result<Self> {
         let root = root.into();
         io_ctx!(std::fs::create_dir_all(&root), "create data dir {}", root.display())?;
@@ -152,8 +152,8 @@ impl LocalFs {
                 })
             } else {
                 use std::os::fd::AsRawFd;
-                // SAFETY: fd валиден на время вызова; отображаем len байт существующего файла только для чтения.
-                // Файлы сегментов неизменяемы после публикации, поэтому содержимое под отображением не меняется.
+                // SAFETY: fd is valid for the duration of the call; we map len bytes of an existing file read-only.
+                // Segment files are immutable after publication, so the content under the mapping does not change.
                 let ptr = unsafe {
                     libc::mmap(
                         std::ptr::null_mut(),
@@ -226,8 +226,8 @@ impl LocalFile {
                     return Err(Error::corrupt(format!("{path}: read past end ({offset}+{len})")));
                 };
                 if len > 0 {
-                    // SAFETY: [offset, offset+len) проверен на принадлежность отображению длиной m.len;
-                    // отображение живо, пока жив Arc<Handle>.
+                    // SAFETY: [offset, offset+len) is checked to lie within the mapping of length m.len;
+                    // the mapping is alive as long as the Arc<Handle> is alive.
                     let src = unsafe { std::slice::from_raw_parts((m.ptr as *const u8).add(offset as usize), len) };
                     buf.copy_from_slice(src);
                 }
@@ -251,11 +251,11 @@ impl Storage for LocalFs {
         }
         .read(offset, len)
     }
-    /// Собственный дескриптор (или отображение) для читателя сегмента: закрывается вместе с читателем,
-    /// в общую карту дескрипторов не попадает.
+    /// Own descriptor (or mapping) for the segment reader: closed together with the reader,
+    /// does not go into the shared descriptor map.
     fn open_read(&self, path: &str) -> Result<Option<Arc<dyn ReadAt>>> {
-        // отображение файла в память дорого создавать (сотни микросекунд на большой файл) — оно общее и
-        // кэшируется; обычный дескриптор дёшев и у каждого читателя свой
+        // a file mapping is expensive to create (hundreds of microseconds for a large file) — it is shared and
+        // cached; an ordinary descriptor is cheap and each reader has its own
         let handle = if self.mmap {
             self.handle(path)?
         } else {
@@ -266,9 +266,9 @@ impl Storage for LocalFs {
             path: path.to_string(),
         })))
     }
-    /// Файлы, которые читаются целиком (CURRENT, манифесты, карты удалений), могут быть заменены переименованием —
-    /// в том числе другим процессом. Поэтому они читаются свежим открытием, мимо кэша дескрипторов:
-    /// кэшируются только неизменяемые сегменты, которые читаются через `read_at`.
+    /// Files read whole (CURRENT, manifests, deletion maps) may be replaced by rename —
+    /// including by another process. So they are read by a fresh open, bypassing the descriptor cache:
+    /// only immutable segments read via `read_at` are cached.
     fn read_all(&self, path: &str) -> Result<Vec<u8>> {
         let full = self.full(path)?;
         match std::fs::read(&full) {
@@ -346,7 +346,7 @@ impl Storage for LocalFs {
             "open lock file {}",
             full.display()
         )?;
-        // SAFETY: flock вызывается с валидным открытым дескриптором и не работает с памятью процесса.
+        // SAFETY: flock is called with a valid open descriptor and does not touch process memory.
         let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         if rc != 0 {
             return Err(Error::Unavailable(format!(
@@ -354,7 +354,7 @@ impl Storage for LocalFs {
                 full.display()
             )));
         }
-        Ok(Box::new(f)) // блокировка снимается при закрытии файла
+        Ok(Box::new(f)) // the lock is released when the file is closed
     }
     fn list(&self, dir: &str) -> Result<Vec<String>> {
         let base = self.full(dir)?;
@@ -381,7 +381,7 @@ impl Storage for LocalFs {
     }
 }
 
-// ---------------------------------------------------------------- память (тесты, бенчмарки кодеков)
+// ---------------------------------------------------------------- memory (tests, codec benchmarks)
 
 #[derive(Default)]
 pub struct MemStorage {
@@ -476,23 +476,23 @@ impl Storage for MemStorage {
     }
 }
 
-// ---------------------------------------------------------------- сбои (тесты восстановления)
+// ---------------------------------------------------------------- failures (recovery tests)
 
-/// Обёртка: после исчерпания «бюджета» байт записи обрывает текущую запись на середине
-/// и отказывает во всех следующих изменяющих операциях — имитация падения процесса.
+/// Wrapper: once the write "budget" of bytes is exhausted, it cuts the current write in the middle
+/// and refuses all subsequent mutating operations — simulating a process crash.
 pub struct FaultyStorage {
     inner: Arc<dyn Storage>,
     budget: Arc<AtomicI64>,
     crashed: Arc<AtomicBool>,
     ops: Mutex<u64>,
-    /// Сколько чтений ещё пройдёт успешно (отрицательное — без ограничения).
+    /// How many reads will still succeed (negative — unlimited).
     reads_left: AtomicI64,
-    /// Портить каждое N-е чтение (0 — не портить): переворачивается один бит.
+    /// Corrupt every N-th read (0 — do not corrupt): one bit is flipped.
     corrupt_every: AtomicI64,
     read_counter: AtomicI64,
-    /// Задержка каждого чтения, микросекунды («медленный диск»).
+    /// Delay of each read, microseconds ("slow disk").
     read_delay_us: AtomicI64,
-    /// Вместо «падения» возвращать ошибку «диск полон» и продолжать работать.
+    /// Instead of a "crash", return a "disk full" error and keep working.
     disk_full: AtomicBool,
 }
 impl FaultyStorage {
@@ -512,25 +512,25 @@ impl FaultyStorage {
     pub fn crashed(&self) -> bool {
         self.crashed.load(Ordering::SeqCst)
     }
-    /// После `n` успешных чтений каждое следующее возвращает ошибку ввода-вывода (-1 — снять ограничение).
+    /// After `n` successful reads every following one returns an I/O error (-1 — remove the limit).
     pub fn fail_reads_after(&self, n: i64) {
         self.reads_left.store(n, Ordering::SeqCst);
     }
-    /// Портить каждое `n`-е чтение (0 — выключить).
+    /// Corrupt every `n`-th read (0 — turn off).
     pub fn corrupt_every(&self, n: i64) {
         self.corrupt_every.store(n, Ordering::SeqCst);
     }
     pub fn set_read_delay(&self, d: std::time::Duration) {
         self.read_delay_us.store(d.as_micros() as i64, Ordering::SeqCst);
     }
-    /// Режим «диск полон»: запись сверх бюджета даёт ошибку ENOSPC, но хранилище остаётся рабочим
-    /// (чтение, удаление и запись после освобождения места продолжают работать).
+    /// "Disk full" mode: writing beyond the budget gives an ENOSPC error, but the storage stays usable
+    /// (reads, deletes and writes after space is freed keep working).
     pub fn set_disk_full_mode(&self, on: bool, budget: i64) {
         self.disk_full.store(on, Ordering::SeqCst);
         self.budget.store(budget, Ordering::SeqCst);
         self.crashed.store(false, Ordering::SeqCst);
     }
-    /// Остаток «бюджета» записи (для измерения объёма записи операции).
+    /// Remainder of the write "budget" (for measuring the write volume of an operation).
     pub fn remaining(&self) -> i64 {
         self.budget.load(Ordering::SeqCst)
     }
@@ -560,7 +560,7 @@ impl StorageWrite for FaultyWriter {
             return Err(Error::Injected("writer closed".into()));
         };
         if left < buf.len() as i64 {
-            // частичная запись и «падение»: данные остаются на диске недописанными
+            // partial write and "crash": data stays on disk incompletely written
             let keep = left.max(0) as usize;
             let _ = w.write_all(&buf[..keep.min(buf.len())]);
             self.crashed.store(true, Ordering::SeqCst);
@@ -581,7 +581,7 @@ impl StorageWrite for FaultyWriter {
         }
     }
 }
-/// Писатель режима «диск полон»: при нехватке места — ошибка ENOSPC, недописанный файл удаляется.
+/// "Disk full" mode writer: on lack of space — ENOSPC error, the partially written file is deleted.
 struct FullWriter {
     inner: Option<Box<dyn StorageWrite>>,
     budget: Arc<AtomicI64>,
@@ -702,7 +702,7 @@ mod tests {
         assert_eq!(s.read_all("a/cur").unwrap(), b"22");
         assert_eq!(s.list("a").unwrap(), vec!["a/b/x.bin".to_string(), "a/cur".to_string()]);
         s.delete("a/b/x.bin").unwrap();
-        s.delete("a/b/x.bin").unwrap(); // повторное удаление — не ошибка
+        s.delete("a/b/x.bin").unwrap(); // repeated delete is not an error
         assert!(!s.exists("a/b/x.bin").unwrap());
         assert_eq!(s.list("zzz").unwrap(), Vec::<String>::new());
     }
@@ -738,6 +738,10 @@ mod tests {
         assert!(f.put("later", b"x").is_err());
         assert!(f.rename("ok", "ok2").is_err());
         assert_eq!(mem.read_all("ok").unwrap(), b"12345");
-        assert_eq!(mem.read_all("partial").unwrap(), b"012", "недописанный файл остался");
+        assert_eq!(
+            mem.read_all("partial").unwrap(),
+            b"012",
+            "the partially written file remained"
+        );
     }
 }

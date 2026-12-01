@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Бенчмарк coredb-server против Elasticsearch на запросах стенда.
+"""Benchmark of coredb-server against Elasticsearch on test-bench queries.
 
   python3 scripts/server/bench_vs_es.py --stand .. --es http://localhost:9200 --ours http://localhost:9201 \
       --reps 5 --conc 1,4,16,32 --secs 15 --out docs/server-bench.json
 
-Латентность: каждый запрос стенда (kind search/count) — 1 прогрев и N замеров, серверы чередуются.
-Параллельность: C потоков с keep-alive гоняют смесь запросов D секунд: QPS, p50/p99, доля ошибок.
-Память: ES — `docker stats` контейнера, coredb-server — physical footprint (vmmap) процесса.
-Диск: ES — сумма pri.store.size, coredb-server — размер каталога данных."""
+Latency: each test-bench query (kind search/count) gets 1 warm-up and N measurements, alternating between servers.
+Concurrency: C keep-alive threads run a mix of queries for D seconds: QPS, p50/p99, error rate.
+Memory: ES via the container's `docker stats`, coredb-server via the process's physical footprint (vmmap).
+Disk: ES is the sum of pri.store.size, coredb-server is the size of the data directory."""
 import argparse, glob, http.client, json, os, statistics, subprocess, threading, time, urllib.parse
 
 
@@ -71,7 +71,7 @@ def latency(queries, urls, reps):
     res = {n: {"all": [], "text": [], "aggs": [], "filter": []} for n in urls}
     clients = {n: Client(u) for n, u in urls.items()}
     for name, path, body, cat in queries:
-        for n in urls:  # прогрев
+        for n in urls:  # warm-up
             clients[n].post(path, body)
         for _ in range(reps):
             for n in urls:
@@ -150,7 +150,7 @@ def main():
     ap.add_argument("--container", default="esbench-es")
     ap.add_argument("--data-dir", default="/tmp/cdbs/server")
     ap.add_argument("--out", default="docs/server-bench.json")
-    ap.add_argument("--es-no-request-cache", action="store_true", help="добавлять request_cache=false к запросам ES")
+    ap.add_argument("--es-no-request-cache", action="store_true", help="add request_cache=false to ES requests")
     a = ap.parse_args()
     global ES_SUFFIX, ES_PORT
     ES_PORT = urllib.parse.urlparse(a.es).port
@@ -158,7 +158,7 @@ def main():
     qs = load_queries(a.stand)
     urls = {"es": a.es, "coredb": a.ours}
     report = {"queries": len(qs), "reps": a.reps, "es_request_cache": not a.es_no_request_cache}
-    print(f"латентность: {len(qs)} запросов × {a.reps}")
+    print(f"latency: {len(qs)} queries × {a.reps}")
     report["latency"] = latency(qs, urls, a.reps)
     report["memory_after_latency"] = {"es": mem_es(a.container), "coredb": mem_ours()}
     report["concurrency"] = {}

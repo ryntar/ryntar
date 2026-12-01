@@ -1,4 +1,4 @@
-//! HyperLogLog (p = 12, 4096 регистров, стандартная ошибка ≈ 1,6%) с поправкой малых значений.
+//! HyperLogLog (p = 12, 4096 registers, standard error ≈ 1.6%) with small-range correction.
 
 const P: u32 = 12;
 const M: usize = 1 << P;
@@ -20,11 +20,11 @@ impl Hll {
     }
     pub const BYTES: usize = M;
 
-    /// Добавить 64-битный хеш значения.
+    /// Add a 64-bit hash of a value.
     #[inline]
     pub fn add_hash(&mut self, h: u64) {
         let idx = (h >> (64 - P)) as usize;
-        let rest = (h << P) | (1 << (P - 1)); // страж, чтобы leading_zeros был ограничен
+        let rest = (h << P) | (1 << (P - 1)); // sentinel so that leading_zeros is bounded
         let rank = rest.leading_zeros() as u8 + 1;
         if rank > self.reg[idx] {
             self.reg[idx] = rank;
@@ -42,7 +42,7 @@ impl Hll {
         let raw = alpha * m * m / sum;
         let zeros = self.reg.iter().filter(|r| **r == 0).count();
         if raw <= 2.5 * m && zeros > 0 {
-            m * (m / zeros as f64).ln() // линейный счёт на малых кардинальностях
+            m * (m / zeros as f64).ln() // linear counting at small cardinalities
         } else {
             raw
         }
@@ -60,13 +60,13 @@ mod tests {
             let mut h = Hll::new();
             for i in 0..n {
                 h.add_hash(hash_u64(i));
-                h.add_hash(hash_u64(i)); // повторы не влияют
+                h.add_hash(hash_u64(i)); // repeats have no effect
             }
             let est = h.estimate();
             let err = if n == 0 { est } else { (est - n as f64).abs() / n as f64 };
             assert!(err < 0.05, "n={n} est={est}");
         }
-        // слияние = объединение множеств, независимо от разбиения
+        // merge = set union, independent of the partitioning
         let (mut a, mut b, mut all) = (Hll::new(), Hll::new(), Hll::new());
         for i in 0..50_000u64 {
             if i % 3 == 0 {

@@ -1,6 +1,6 @@
-//! Память и ядра с учётом cgroup (Linux) / sysctl (macOS).
+//! Memory and cores accounting for cgroups (Linux) / sysctl (macOS).
 
-/// Объём памяти, доступный процессу: min(RAM, лимит cgroup).
+/// Amount of memory available to the process: min(RAM, cgroup limit).
 pub fn total_memory() -> u64 {
     let phys = physical_memory();
     match cgroup_memory_limit() {
@@ -28,7 +28,7 @@ fn physical_memory() -> u64 {
 fn physical_memory() -> u64 {
     let mut size: u64 = 0;
     let mut len = std::mem::size_of::<u64>();
-    // SAFETY: sysctlbyname пишет не более `len` байт в `size`; имя — корректная C-строка с завершающим нулём.
+    // SAFETY: sysctlbyname writes at most `len` bytes into `size`; the name is a valid NUL-terminated C string.
     let rc = unsafe {
         libc::sysctlbyname(
             c"hw.memsize".as_ptr(),
@@ -64,7 +64,7 @@ fn cgroup_memory_limit() -> Option<u64> {
     None
 }
 
-/// Число ядер с учётом cgroup cpu.max и affinity.
+/// Number of cores accounting for cgroup cpu.max and affinity.
 pub fn available_cpus() -> usize {
     let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
     if let Ok(s) = std::fs::read_to_string("/sys/fs/cgroup/cpu.max") {

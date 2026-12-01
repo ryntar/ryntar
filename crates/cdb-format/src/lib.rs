@@ -1,4 +1,4 @@
-//! Формат на диске: хранилище, сегменты, словари, индексы, кэш блоков, манифесты.
+//! On-disk format: storage, segments, dictionaries, indexes, block cache, manifests.
 pub mod cache;
 pub mod manifest;
 pub mod segment;

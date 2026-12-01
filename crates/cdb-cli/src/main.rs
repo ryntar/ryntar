@@ -1,4 +1,4 @@
-//! `coredb` — запуск ядра и служебные команды.
+//! `coredb` — node launcher and utility commands.
 use cdb_common::config::{self, Config};
 use cdb_common::log::{Level, Module};
 use cdb_common::metrics::METRICS;
@@ -9,18 +9,18 @@ use std::sync::Arc;
 mod hw;
 mod tools;
 
-// Аллокатор выбран по бенчмарку (docs/adr/0007): mimalloc; отключается сборкой без feature `mimalloc`.
+// Allocator chosen by benchmark (docs/adr/0007): mimalloc; disabled by building without the `mimalloc` feature.
 #[cfg(feature = "mimalloc")]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn usage() -> String {
     let mut s = String::from(
-        "coredb <команда> [--config файл.toml] [опции]\n\nКоманды:\n  config   вывести итоговую конфигурацию (TOML)\n  serve    запустить узел и ждать SIGTERM/SIGINT\n  gen      сгенерировать и загрузить тестовую таблицу: --table T --rows N --doubles K [--shards S] [--batch-rows B] [--loaders L] [--compact]\n  compact  слить сегменты таблицы: --table T\n  bench    сквозные замеры на таблице: --table T [--iters N] [--cold-iters N]\n  help     эта справка\n\nОпции (флаг --имя, переменная COREDB_ИМЯ, ключ TOML):\n",
+        "coredb <command> [--config file.toml] [options]\n\nCommands:\n  config   print the effective configuration (TOML)\n  serve    start the node and wait for SIGTERM/SIGINT\n  gen      generate and load a test table: --table T --rows N --doubles K [--shards S] [--batch-rows B] [--loaders L] [--compact]\n  compact  merge the segments of a table: --table T\n  bench    end-to-end measurements on a table: --table T [--iters N] [--cold-iters N]\n  help     this help\n\nOptions (flag --name, variable COREDB_NAME, TOML key):\n",
     );
     for (k, d, h) in config::OPTIONS {
         s.push_str(&format!(
-            "  --{:<26} {h} [по умолчанию: {}]\n",
+            "  --{:<26} {h} [default: {}]\n",
             k.replace('_', "-"),
             if d.is_empty() { "—" } else { d }
         ));
@@ -37,7 +37,7 @@ fn write_metrics(cfg: &Config) {
             .and_then(|_| std::fs::rename(&tmp, p))
             .is_err()
         {
-            log!(Module::Core, Level::Warn, "не удалось записать метрики"; path = &p.display().to_string());
+            log!(Module::Core, Level::Warn, "failed to write metrics"; path = &p.display().to_string());
         }
     }
 }
@@ -46,7 +46,7 @@ fn serve(cli: &config::Cli, env: &[(String, String)], mut cfg: Config) -> Result
     use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM, SIGUSR2};
     let started = std::time::Instant::now();
     std::fs::create_dir_all(&cfg.data_dir)
-        .map_err(|e| Error::io(format!("создание каталога данных {}", cfg.data_dir.display()), e))?;
+        .map_err(|e| Error::io(format!("creating data directory {}", cfg.data_dir.display()), e))?;
     METRICS.memory_limit_bytes.set(cfg.memory_limit as i64);
     let (stop, reload, dump) = (
         Arc::new(AtomicBool::new(false)),
@@ -54,9 +54,9 @@ fn serve(cli: &config::Cli, env: &[(String, String)], mut cfg: Config) -> Result
         Arc::new(AtomicBool::new(false)),
     );
     for (sig, flag) in [(SIGTERM, &stop), (SIGINT, &stop), (SIGHUP, &reload), (SIGUSR2, &dump)] {
-        signal_hook::flag::register(sig, flag.clone()).map_err(|e| Error::io("регистрация обработчика сигнала", e))?;
+        signal_hook::flag::register(sig, flag.clone()).map_err(|e| Error::io("registering signal handler", e))?;
     }
-    log!(Module::Core, Level::Info, "узел запущен";
+    log!(Module::Core, Level::Info, "node started";
         data_dir = &cfg.data_dir.display().to_string(), threads = cfg.threads,
         memory_limit = cfg.memory_limit, role = cfg.node_role.as_str(),
         startup_ms = started.elapsed().as_secs_f64() * 1e3);
@@ -70,11 +70,11 @@ fn serve(cli: &config::Cli, env: &[(String, String)], mut cfg: Config) -> Result
                     log!(
                         Module::Config,
                         Level::Info,
-                        "конфигурация перечитана (уровни логов применены)"
+                        "configuration reloaded (log levels applied)"
                     );
                 }
                 Err(e) => {
-                    log!(Module::Config, Level::Error, "ошибка перечитывания конфигурации"; error = &e.to_string())
+                    log!(Module::Config, Level::Error, "error reloading configuration"; error = &e.to_string())
                 }
             }
         }
@@ -82,9 +82,9 @@ fn serve(cli: &config::Cli, env: &[(String, String)], mut cfg: Config) -> Result
             write_metrics(&cfg);
         }
     }
-    log!(Module::Core, Level::Info, "получен сигнал завершения, останавливаемся");
+    log!(Module::Core, Level::Info, "termination signal received, shutting down");
     write_metrics(&cfg);
-    log!(Module::Core, Level::Info, "узел остановлен");
+    log!(Module::Core, Level::Info, "node stopped");
     Ok(())
 }
 
@@ -112,14 +112,14 @@ fn run() -> Result<()> {
         "hwprobe" => hw::probe(&cfg.data_dir),
         "compact" => tools::compact(&cfg, &tools::Flags(cli.rest.clone())),
         other => Err(Error::InvalidArgument(format!(
-            "неизвестная команда '{other}'; см. coredb help"
+            "unknown command '{other}'; see coredb help"
         ))),
     }
 }
 
 fn main() {
     if let Err(e) = run() {
-        eprintln!("ошибка: {e}");
+        eprintln!("error: {e}");
         std::process::exit(2);
     }
 }

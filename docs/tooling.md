@@ -1,22 +1,22 @@
-# Инструменты локального стенда
+# Local bench tooling
 
-Проверено командами на этой машине (Apple M4, 16 ГБ, macOS) 2026-12-01. Ничего не ставилось через sudo.
+Verified with commands on this machine (Apple M4, 16 GB, macOS) on 2026-12-01. Nothing was installed via sudo.
 
-| инструмент | версия | откуда | зачем |
+| tool | version | source | purpose |
 |---|---|---|---|
-| OrbStack (Docker-движок) | см. `docker version` | уже был | контейнеры, сборка образов, узлы kind |
-| docker buildx | в составе | уже был | многоархитектурный образ (amd64 + arm64, кросс-компиляция) |
-| kind | v0.33.0 | Homebrew | локальный Kubernetes из 4 узлов |
-| kubectl | v1.33.9 | уже был (/usr/local/bin) | управление кластером |
-| helm | v4.3.2 | Homebrew | чарт coredb, Prometheus, Grafana |
-| Go | 1.27.4 | уже был | стенд: seed, difftest, loadtest |
-| Python | 3.15.2 | уже был | writer.py (журнал подтверждённых записей), сводки |
-| Rust / cargo | 1.100.0 | уже был | сервер |
-| fake-gcs-server | 1.52 (образ) | Docker Hub | эмулятор GCS в кластере |
-| Prometheus | чарт prometheus-community/prometheus | helm repo | метрики и алерты |
-| Grafana | чарт grafana/grafana | helm repo | дашборды |
-| Jaeger all-in-one | 1.62.0 (образ) | Docker Hub | приём трасс OTLP/HTTP |
-| Elasticsearch | 9.5.7 (образ) | Docker Hub | эталон стенда |
+| OrbStack (Docker engine) | see `docker version` | already present | containers, image builds, kind nodes |
+| docker buildx | bundled | already present | multi-arch image (amd64 + arm64, cross-compilation) |
+| kind | v0.33.0 | Homebrew | local 4-node Kubernetes |
+| kubectl | v1.33.9 | already present (/usr/local/bin) | cluster management |
+| helm | v4.3.2 | Homebrew | coredb chart, Prometheus, Grafana |
+| Go | 1.27.4 | already present | bench: seed, difftest, loadtest |
+| Python | 3.15.2 | already present | writer.py (log of acknowledged writes), summaries |
+| Rust / cargo | 1.100.0 | already present | server |
+| fake-gcs-server | 1.52 (image) | Docker Hub | GCS emulator in the cluster |
+| Prometheus | chart prometheus-community/prometheus | helm repo | metrics and alerts |
+| Grafana | chart grafana/grafana | helm repo | dashboards |
+| Jaeger all-in-one | 1.62.0 (image) | Docker Hub | OTLP/HTTP trace ingestion |
+| Elasticsearch | 9.5.7 (image) | Docker Hub | bench reference |
 
-Chaos Mesh не ставился: те же сбои (убийство пода, раздел сети, задержки) делаются средствами kind/Docker
-(`kubectl delete --force`, `docker network disconnect`, `tc netem`) без дополнительного оператора в памяти кластера.
+Chaos Mesh was not installed: the same failures (pod kill, network partition, delays) are produced with kind/Docker tools
+(`kubectl delete --force`, `docker network disconnect`, `tc netem`) without an extra operator holding cluster memory.

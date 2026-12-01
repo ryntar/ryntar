@@ -1,11 +1,11 @@
-//! Полнотекстовый индекс сегмента: словарь термов, постинги с частотами и позициями, нормы длины (как в Lucene)
-//! и BM25 с той же арифметикой во float, что у Lucene (`BM25Similarity`, k1 = 1.2, b = 0.75).
+//! Segment full-text index: term dictionary, postings with frequencies and positions, length norms (as in Lucene)
+//! and BM25 with the same float arithmetic as Lucene (`BM25Similarity`, k1 = 1.2, b = 0.75).
 use crate::analysis::Registry;
 use crate::error::EsResult;
 use crate::mapping::{FType, FieldDef};
 use std::collections::HashMap;
 
-/// Текстовые значения поля по строкам сегмента.
+/// Text values of a field by segment rows.
 pub struct TextVals {
     pub rows: Vec<Option<Box<[String]>>>,
 }
@@ -25,14 +25,14 @@ impl TextVals {
 pub struct Postings {
     pub docs: Vec<u32>,
     pub freqs: Vec<u32>,
-    /// позиции документа i: positions[pos_start[i]..pos_start[i+1]]
+    /// positions of document i: positions[pos_start[i]..pos_start[i+1]]
     pub pos_start: Vec<u32>,
     pub positions: Vec<u32>,
-    /// по блокам из BLOCK документов: (максимальная частота, минимальная норма длины) — верхняя граница счёта
+    /// per block of BLOCK documents: (maximum frequency, minimum length norm) — upper bound of the score
     pub bmax: Vec<(u32, u8)>,
 }
 
-/// Размер блока постингов для отсечения по верхней границе счёта.
+/// Postings block size for upper-bound score pruning.
 pub const BLOCK: usize = 128;
 
 impl Postings {
@@ -41,7 +41,7 @@ impl Postings {
     }
 }
 
-/// Источник ленивой загрузки постингов: файл индекса и (смещение, длина) постингов каждого терма.
+/// Lazy postings loading source: the index file and (offset, length) of each term's postings.
 struct Lazy {
     storage: std::sync::Arc<dyn cdb_format::storage::Storage>,
     path: String,
@@ -50,24 +50,24 @@ struct Lazy {
 }
 
 pub struct TextField {
-    /// отсортированные термы
+    /// sorted terms
     pub terms: Vec<String>,
-    /// постинги по термам: в памяти сразу (после сборки) или лениво с диска при первом обращении к терму
+    /// postings per term: in memory right away (after build) or lazily from disk on first access to the term
     postings: Vec<std::sync::OnceLock<Postings>>,
     lazy: Option<Lazy>,
     lookup: HashMap<String, u32>,
-    /// закодированная норма длины по строке (0 — поля нет)
+    /// encoded length norm per row (0 — no field)
     pub norms: Vec<u8>,
     pub doc_count: u64,
     pub sum_ttf: u64,
-    /// анализатор приближённый (словарные письменности), см. compatibility.md
+    /// the analyzer is approximate (dictionary-based scripts), see compatibility.md
     #[allow(dead_code)]
     pub approximate: bool,
-    /// строки, где у поля есть значение (для exists)
+    /// rows where the field has a value (for exists)
     pub present: roaring::RoaringBitmap,
 }
 
-/// Позиционный промежуток между значениями массива (position_increment_gap по умолчанию).
+/// Position gap between array values (default position_increment_gap).
 const POSITION_GAP: u32 = 100;
 
 impl TextField {
@@ -93,7 +93,7 @@ impl TextField {
                     let mut last = 0u32;
                     let mut prev_pos: Option<u32> = None;
                     for t in toks {
-                        // перекрывающиеся токены (та же позиция) в длину не входят (discountOverlaps)
+                        // overlapping tokens (same position) do not count towards length (discountOverlaps)
                         if prev_pos != Some(t.pos) {
                             len += 1;
                         }
@@ -160,7 +160,7 @@ impl TextField {
         })
     }
 
-    /// Оценка памяти индекса (вес в кэше): загруженные постинги либо размер файла для ленивого индекса.
+    /// Index memory estimate (cache weight): loaded postings or the file size for a lazy index.
     pub fn bytes(&self) -> usize {
         let t: usize = self.terms.iter().map(|s| s.len() * 2 + 64).sum();
         let p: usize = match &self.lazy {
@@ -175,8 +175,8 @@ impl TextField {
         p + t + self.norms.len() + self.present.serialized_size()
     }
 
-    /// Файл индекса: [длина заголовка u64][заголовок: термы, смещения постингов, нормы, статистика, present]
-    /// [постинги термов подряд]. Читается по частям: заголовок сразу, постинги терма — при обращении.
+    /// Index file: [header length u64][header: terms, postings offsets, norms, statistics, present]
+    /// [term postings back to back]. Read in parts: the header at once, a term's postings — on access.
     pub fn to_bytes(&self) -> EsResult<Vec<u8>> {
         let e = |x: Box<bincode::ErrorKind>| crate::error::EsError::new(500, "exception", x.to_string());
         let mut present = Vec::new();
@@ -207,7 +207,7 @@ impl TextField {
         Ok(out)
     }
 
-    /// Открыть индекс с диска: читается только заголовок.
+    /// Open an index from disk: only the header is read.
     pub fn open(storage: std::sync::Arc<dyn cdb_format::storage::Storage>, path: &str) -> EsResult<TextField> {
         let bad = |m: String| crate::error::EsError::new(500, "corrupt_index_exception", m);
         let h = storage.read_at(path, 0, 8)?;
@@ -237,7 +237,7 @@ impl TextField {
         })
     }
 
-    /// Постинги терма по номеру (ленивая загрузка с диска).
+    /// Postings of a term by number (lazy loading from disk).
     pub fn posting(&self, i: usize) -> &Postings {
         self.postings[i].get_or_init(|| match &self.lazy {
             Some(l) => l
@@ -253,7 +253,7 @@ impl TextField {
     pub fn term(&self, t: &str) -> Option<&Postings> {
         self.lookup.get(t).map(|i| self.posting(*i as usize))
     }
-    /// Термы с префиксом (в порядке словаря).
+    /// Terms with a prefix (in dictionary order).
     pub fn prefix<'a>(&'a self, p: &'a str) -> impl Iterator<Item = (usize, &'a str)> + 'a {
         let start = self.terms.partition_point(|t| t.as_bytes() < p.as_bytes());
         self.terms[start..]
@@ -264,13 +264,13 @@ impl TextField {
     }
 }
 
-/// Шинглы для подполей search_as_you_type (._2gram, ._3gram) и префиксного поля.
+/// Shingles for search_as_you_type subfields (._2gram, ._3gram) and the prefix field.
 pub fn shingle_for(shingle: u8, toks: Vec<crate::analysis::Token>) -> Vec<crate::analysis::Token> {
     use crate::analysis::Token;
     match shingle {
         0 => toks,
         255 => {
-            // _index_prefix: шинглы 1..=3 слов, затем edge n-gram 1..=20 символов каждого шингла
+            // _index_prefix: shingles of 1..=3 words, then edge n-grams of 1..=20 characters of each shingle
             let mut out = Vec::new();
             for i in 0..toks.len() {
                 for n in 1..=3usize.min(toks.len() - i) {
@@ -304,7 +304,7 @@ pub fn shingle_for(shingle: u8, toks: Vec<crate::analysis::Token>) -> Vec<crate:
     }
 }
 
-// ------------------------------------------------------------------ нормы и BM25 (Lucene SmallFloat / BM25Similarity)
+// ------------------------------------------------------------------ norms and BM25 (Lucene SmallFloat / BM25Similarity)
 
 fn long_to_int4(i: u64) -> u32 {
     let bits = 64 - i.leading_zeros();
@@ -350,7 +350,7 @@ pub fn idf(doc_freq: u64, doc_count: u64) -> f32 {
     (1.0 + (doc_count as f64 - doc_freq as f64 + 0.5) / (doc_freq as f64 + 0.5)).ln() as f32
 }
 
-/// Оценщик BM25 одного терма (или фразы): вес и таблица обратных норм.
+/// BM25 scorer for a single term (or phrase): weight and the table of inverse norms.
 pub struct Bm25 {
     weight: f32,
     cache: [f32; 256],
@@ -367,7 +367,7 @@ impl Bm25 {
         for (i, c) in cache.iter_mut().enumerate() {
             *c = 1.0 / (K1 * ((1.0 - B) + B * byte4_to_int(i as u8) as f32 / avgdl));
         }
-        // как в ES 9 (Lucene BM25Similarity с множителем k1 + 1 в весе)
+        // as in ES 9 (Lucene BM25Similarity with the k1 + 1 multiplier in the weight)
         Bm25 {
             weight: boost * idf * (K1 + 1.0),
             cache,
@@ -389,9 +389,9 @@ mod tests {
             assert_eq!(byte4_to_int(int_to_byte4(i)), i);
         }
         assert_eq!(int_to_byte4(24), 24);
-        // значения из Lucene: длины после 24 квантуются
+        // values from Lucene: lengths after 24 are quantized
         assert!(byte4_to_int(int_to_byte4(100)) <= 100);
-        // монотонность декодирования
+        // decoding monotonicity
         for b in 1..=255u8 {
             assert!(byte4_to_int(b) > byte4_to_int(b - 1));
         }

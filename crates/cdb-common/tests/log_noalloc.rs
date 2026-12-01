@@ -1,4 +1,4 @@
-//! Логирование не выделяет память на горячем пути: считаем выделения глобальным аллокатором.
+//! Logging does not allocate on the hot path: we count allocations with a global allocator.
 use cdb_common::log::{self, Level, Module};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -7,7 +7,7 @@ struct Counting;
 static ALLOCS: AtomicU64 = AtomicU64::new(0);
 thread_local!(static TRACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
 
-// SAFETY: делегируем System без изменений, только считаем вызовы.
+// SAFETY: we delegate to System unchanged, only counting calls.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         if TRACK.try_with(|t| t.get()).unwrap_or(false) {
@@ -44,8 +44,8 @@ fn hot_path_does_not_allocate() {
     for fmt in [log::Format::Json, log::Format::Text] {
         log::set_format(fmt);
         log::set_level(Module::Exec, Level::Info);
-        let name = String::from("таблица-с-длинным-именем");
-        // прогрев: thread-local буфер создаётся один раз
+        let name = String::from("table-with-a-long-name");
+        // warm-up: the thread-local buffer is created once
         cdb_common::log!(Module::Exec, Level::Info, "warmup"; table = &name, rows = 1u64);
         TRACK.with(|t| t.set(true));
         let before = ALLOCS.load(Ordering::Relaxed);
@@ -55,7 +55,7 @@ fn hot_path_does_not_allocate() {
         }
         let after = ALLOCS.load(Ordering::Relaxed);
         TRACK.with(|t| t.set(false));
-        assert_eq!(after - before, 0, "логирование выделило память ({fmt:?})");
+        assert_eq!(after - before, 0, "logging allocated memory ({fmt:?})");
     }
     log::set_sink(None);
 }

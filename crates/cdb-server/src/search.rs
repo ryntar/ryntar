@@ -1,5 +1,5 @@
-//! Поиск: разбор тела `_search`, выполнение по шардам (параллельно), сортировка с семантикой ES,
-//! пагинация (from/size, search_after), выборка `_source`, подсветка, подсчёт total, агрегации.
+//! Search: parsing the `_search` body, per-shard execution (in parallel), sorting with ES semantics,
+//! pagination (from/size, search_after), `_source` fetching, highlighting, total counting, aggregations.
 use crate::aggs;
 use crate::error::{EsError, EsResult};
 use crate::index::{Dv, Index, SegState, ShardSnapshot};
@@ -10,7 +10,7 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
-/// Цель поиска: шард конкретного индекса в зафиксированном снимке.
+/// Search target: a shard of a specific index in a fixed snapshot.
 #[derive(Clone)]
 pub struct Target {
     pub index: Arc<Index>,
@@ -81,7 +81,7 @@ pub struct SearchReq {
     pub sort: Vec<SortSpec>,
     pub explicit_sort: bool,
     pub source: SourceFilter,
-    pub track_total: Option<u64>, // None — не считать; Some(u64::MAX) — точно
+    pub track_total: Option<u64>, // None — do not count; Some(u64::MAX) — exact
     pub search_after: Option<Vec<J>>,
     pub highlight: Option<Highlight>,
     pub aggs: Option<J>,
@@ -291,7 +291,7 @@ impl SearchReq {
     }
 
     fn needs_scores(&self) -> bool {
-        // без выдачи (size 0) счёт нужен только агрегациям, которые его читают (top_hits)
+        // without hits (size 0) the score is needed only by aggregations that read it (top_hits)
         let hits = self.size > 0
             || self
                 .aggs
@@ -307,7 +307,7 @@ fn cmp_f64(a: f64, b: f64) -> Ordering {
     a.partial_cmp(&b).unwrap_or_else(|| a.is_nan().cmp(&b.is_nan()))
 }
 
-/// Сравнение ключей сортировки по спецификации (с учётом порядка и места отсутствующих значений).
+/// Comparison of sort keys by spec (taking into account the order and the placement of missing values).
 pub fn cmp_keys(specs: &[SortSpec], a: &[SK], b: &[SK]) -> Ordering {
     for (i, s) in specs.iter().enumerate() {
         let o = match (&a[i], &b[i]) {
@@ -317,7 +317,7 @@ pub fn cmp_keys(specs: &[SortSpec], a: &[SK], b: &[SK]) -> Ordering {
             (SK::S(x), SK::S(y)) => match (x, y) {
                 (Some(x), Some(y)) => x.as_bytes().cmp(y.as_bytes()),
                 (None, None) => Ordering::Equal,
-                // отсутствующие: _last по умолчанию независимо от порядка
+                // missing: _last by default regardless of the order
                 (None, Some(_)) => {
                     return if s.missing_first {
                         Ordering::Less
@@ -333,7 +333,7 @@ pub fn cmp_keys(specs: &[SortSpec], a: &[SK], b: &[SK]) -> Ordering {
                     }
                 }
             },
-            // разные типы (поле по-разному отображено в индексах): числа раньше строк
+            // different types (the field is mapped differently across indices): numbers before strings
             (SK::F(x), SK::I(y)) => cmp_f64(*x, *y as f64),
             (SK::I(x), SK::F(y)) => cmp_f64(*x as f64, *y),
             (x, y) => key_rank(x).cmp(&key_rank(y)),
@@ -354,7 +354,7 @@ fn key_rank(k: &SK) -> u8 {
     }
 }
 
-/// Значение «отсутствует» для числовых полей, как в ES.
+/// The "missing" value for numeric fields, as in ES.
 fn missing_num(s: &SortSpec, is_long: bool) -> EsResult<SK> {
     if let Some(v) = &s.missing_value {
         let f = match v {
@@ -365,7 +365,7 @@ fn missing_num(s: &SortSpec, is_long: bool) -> EsResult<SK> {
         .ok_or_else(|| EsError::illegal(format!("Invalid missing value [{v}]")))?;
         return Ok(if is_long { SK::I(f as i64) } else { SK::F(f) });
     }
-    // _last при asc → максимум; при desc → минимум; _first — наоборот
+    // _last with asc → maximum; with desc → minimum; _first — the opposite
     let high = s.missing_first == s.desc;
     Ok(if is_long {
         SK::I(if high { i64::MAX } else { i64::MIN })
@@ -374,7 +374,7 @@ fn missing_num(s: &SortSpec, is_long: bool) -> EsResult<SK> {
     })
 }
 
-/// Источник ключа сортировки на сегменте.
+/// Source of a sort key on a segment.
 enum KeySrc {
     Score,
     Doc,
@@ -404,7 +404,7 @@ fn key_sources(specs: &[SortSpec], ctx: &ShardCtx<'_>, st: &SegState) -> EsResul
                     match &f.ty {
                         FType::Keyword { .. } => {
                             let m = s.missing_value.as_ref().map(|v| Arc::from(v.as_str().map(String::from).unwrap_or_else(|| v.to_string())));
-                            // словарь сегмента уже хранит Arc<str>: ключ — это клон указателя, без копий на запрос
+                            // the segment dictionary already stores Arc<str>: the key is a pointer clone, no per-request copies
                             KeySrc::S(dv, m)
                         }
                         t if t.is_float() => KeySrc::F(dv, missing_num(s, false)?),
@@ -433,7 +433,7 @@ fn make_keys(srcs: &[KeySrc], row: u32, score: f32, doc: i64, shard_doc: i64) ->
     srcs.iter().map(|k| make_key(k, row, score, doc, shard_doc)).collect()
 }
 
-/// Значения search_after → ключи (по типам спецификации).
+/// search_after values → keys (by spec types).
 pub fn after_keys(specs: &[SortSpec], vals: &[J]) -> EsResult<Vec<SK>> {
     if vals.len() != specs.len() {
         return Err(EsError::illegal(format!(
@@ -462,7 +462,7 @@ pub fn after_keys(specs: &[SortSpec], vals: &[J]) -> EsResult<Vec<SK>> {
 }
 
 fn normalize_after(a: &SK, k: &SK) -> SK {
-    // числовой ключ search_after может прийти целым, а поле — double (и наоборот)
+    // a numeric search_after key may arrive as an integer while the field is double (and vice versa)
     match (a, k) {
         (SK::I(x), SK::F(_)) => SK::F(*x as f64),
         (SK::F(x), SK::I(_)) => SK::I(*x as i64),
@@ -478,7 +478,7 @@ pub struct ShardResult {
     pub max_score: f32,
 }
 
-/// Выполнить запрос на одном шарде.
+/// Execute the query on a single shard.
 pub fn run_shard(
     t: &Target,
     shard_idx: usize,
@@ -502,7 +502,7 @@ pub fn run_shard(
         Some(a) => Some(aggs::ShardAggs::new(a, &ctx)?),
         None => None,
     };
-    // top-N по одному терму с отсечением блоков постингов по верхней границе счёта (без плотных векторов)
+    // top-N by a single term with postings block pruning by the score upper bound (no dense vectors)
     if agg.is_none()
         && req.post_filter.is_none()
         && after.is_none()
@@ -515,7 +515,7 @@ pub fn run_shard(
         if let Some((f, term, boost)) = ctx.single_term(&req.query)? {
             let sim = ctx.term_sim(f, &term, boost)?;
             let mut heap: std::collections::BinaryHeap<(std::cmp::Reverse<u32>, i64, usize, u32)> =
-                std::collections::BinaryHeap::new(); // (счёт↑ первым худший, doc↓)
+                std::collections::BinaryHeap::new(); // (score↑ worst first, doc↓)
             let mut doc_base = 0i64;
             for (si, st) in t.snap.segs.iter().enumerate() {
                 let tf = st.seg.text_field(f, &t.index.analyzers)?;
@@ -528,7 +528,7 @@ pub fn run_shard(
                             None
                         };
                         if let (Some(th), Some(&(mf, mn)), true) = (thr, p.bmax.get(b), no_del) {
-                            // позже идущие документы с равным счётом проигрывают: блок с границей <= порога пропускаем
+                            // later documents with an equal score lose: skip a block whose bound is <= the threshold
                             if sim.score(mf as f32, mn) <= th {
                                 total += chunk.len() as u64;
                                 continue;
@@ -544,7 +544,7 @@ pub fn run_shard(
                                 max_score = s;
                             }
                             let doc = doc_base + d as i64;
-                            // счёт BM25 неотрицателен: порядок битов f32 совпадает с порядком значений
+                            // the BM25 score is non-negative: f32 bit order matches value order
                             let key = (std::cmp::Reverse(s.to_bits()), doc, si, d);
                             if heap.len() < k {
                                 heap.push(key);
@@ -581,8 +581,8 @@ pub fn run_shard(
     }
     let mut doc_base = 0i64;
     let mut worst: Option<Vec<SK>> = None;
-    // строки сегмента уже упорядочены по index.sort: если запрос сортирует по первому полю индексной
-    // сортировки в том же направлении, лучшие k строк сегмента — первые k подходящих
+    // segment rows are already ordered by index.sort: if the query sorts by the first field of the index
+    // sort in the same direction, the best k segment rows are the first k matching ones
     let presorted = match (
         specs.first(),
         t.index.settings.read().ok().and_then(|s| s.sort.first().cloned()),
@@ -615,8 +615,8 @@ pub fn run_shard(
             let srcs = key_sources(specs, &ctx, st)?;
             let mut taken = 0usize;
             if after.is_none() && !presorted {
-                // отбор top-k по строкам: сравнение напрямую по колонкам (ключ за ключом, без вектора ключей
-                // на каждую строку); ключи создаются только для отобранных k строк сегмента
+                // top-k selection by rows: compare directly by columns (key by key, without a key vector
+                // per row); keys are created only for the k selected segment rows
                 let sd = |row: u32| ((shard_idx as i64) << 32) | (doc_base + row as i64);
                 let cmp_rows = |a: &(u32, f32), b: &(u32, f32)| -> Ordering {
                     for i in 0..specs.len() {
@@ -678,7 +678,7 @@ pub fn run_shard(
                     max_score = score;
                 }
                 let doc = doc_base + row as i64;
-                // дешёвый отсев: первый ключ строго хуже худшего из лучших k — строка не нужна, ключи не строим
+                // cheap rejection: the first key is strictly worse than the worst of the best k — the row is not needed, keys are not built
                 if let (Some(w), None) = (&worst, after) {
                     let k0 = make_key(&srcs[0], row, score, doc, ((shard_idx as i64) << 32) | doc);
                     if cmp_keys(&specs[..1], std::slice::from_ref(&k0), &w[..1]) == Ordering::Greater {
@@ -692,7 +692,7 @@ pub fn run_shard(
                         continue;
                     }
                 }
-                // строки шарда идут по возрастанию doc: при равных ключах новая строка хуже худшей из лучших k
+                // shard rows go in increasing doc order: with equal keys a new row is worse than the worst of the best k
                 if let Some(w) = &worst {
                     if cmp_keys(specs, &keys, w) != Ordering::Less {
                         continue;
@@ -707,7 +707,7 @@ pub fn run_shard(
                     doc,
                 });
                 taken += 1;
-                // держим только лучшие k
+                // keep only the best k
                 if cands.len() > 4 * k + 1024 {
                     trim(&mut cands, specs, k);
                     worst = cands.last().map(|c| c.keys.clone());
@@ -747,7 +747,7 @@ fn trim(c: &mut Vec<Cand>, specs: &[SortSpec], k: usize) {
     c.sort_by(|a, b| cand_cmp(specs, a, b));
 }
 
-/// Фильтрация `_source` по маскам includes/excludes.
+/// Filtering `_source` by includes/excludes masks.
 pub fn filter_source(src: &J, f: &SourceFilter) -> Option<J> {
     match f {
         SourceFilter::All => Some(src.clone()),
@@ -808,7 +808,7 @@ fn sort_value_json(k: &SK) -> J {
     }
 }
 
-/// Оценка как в ES: float32, напечатанный кратчайшим представлением float.
+/// Score as in ES: float32 printed with the shortest float representation.
 pub fn score_json(s: f32) -> J {
     if s.is_nan() {
         return J::Null;
@@ -817,8 +817,8 @@ pub fn score_json(s: f32) -> J {
     serde_json::from_str(&txt).unwrap_or(J::Null)
 }
 
-/// Полный поиск по целям. Возвращает тело ответа (без took).
-/// Исполнитель запросов к шардам: локальные снимки или удалённые копии (кластер).
+/// Full search over targets. Returns the response body (without took).
+/// Executor of shard queries: local snapshots or remote copies (cluster).
 pub trait ShardExec: Sync {
     fn shards(&self) -> usize;
     fn query(
@@ -829,16 +829,16 @@ pub trait ShardExec: Sync {
         k: usize,
         after: Option<&Vec<SK>>,
     ) -> EsResult<ShardResult>;
-    /// Выборка документов страницы (кандидаты в итоговом порядке).
+    /// Fetch of the page documents (candidates in final order).
     fn fetch(&self, page: &[Cand], req: &SearchReq, specs: &[SortSpec]) -> EsResult<Vec<J>>;
-    /// (индекс, номер шарда, узел) — для описания сбоев
+    /// (index, shard number, node) — for describing failures
     fn describe(&self, i: usize) -> (String, u32, String);
 }
 
 pub struct Local<'a>(pub &'a [Target], pub Option<String>);
 
-/// Кэш результатов шардов (аналог shard request cache ES). Ключ включает версию снимка шарда: публикация
-/// новых данных даёт новый ключ, устаревшие записи не отдаются и вытесняются по LRU.
+/// Shard results cache (analogous to the ES shard request cache). The key includes the shard snapshot version: publishing
+/// new data yields a new key, stale entries are not served and are evicted by LRU.
 pub struct ReqCache {
     map: std::collections::HashMap<String, (Arc<Vec<u8>>, u64)>,
     bytes: usize,
@@ -943,7 +943,7 @@ impl ShardExec for Local<'_> {
     }
 }
 
-/// Порядок сортировки запроса (по умолчанию — _score desc).
+/// Sort order of the request (by default — _score desc).
 pub fn effective_specs(req: &SearchReq) -> Vec<SortSpec> {
     let mut specs = req.sort.clone();
     if specs.is_empty() {
@@ -961,7 +961,7 @@ pub fn search(targets: &[Target], req: &SearchReq, pool: &rayon::ThreadPool) -> 
     search_with(&Local(targets, None), req, pool, true)
 }
 
-/// Поиск с кэшем результатов шардов (`cache_key` — нормализованный запрос; None — без кэша).
+/// Search with the shard results cache (`cache_key` — normalized query; None — no cache).
 pub fn search_cached(
     targets: &[Target],
     req: &SearchReq,
@@ -971,8 +971,8 @@ pub fn search_cached(
     search_with(&Local(targets, cache_key), req, pool, true)
 }
 
-/// Поиск через исполнитель. `allow_partial` — как allow_partial_search_results в ES: при сбое части шардов
-/// ответ с `_shards.failed` и `failures`, иначе ошибка.
+/// Search via an executor. `allow_partial` — like allow_partial_search_results in ES: if some shards fail,
+/// a response with `_shards.failed` and `failures`, otherwise an error.
 pub fn search_with(
     exec: &dyn ShardExec,
     req: &SearchReq,
@@ -991,14 +991,14 @@ pub fn search_with(
     let k = req.from + req.size;
     let after = req.search_after.as_ref().map(|a| after_keys(&specs, a)).transpose()?;
     let n = exec.shards();
-    // шарды — задачами в порядке поступления (FIFO): задачи более ранних запросов не вытесняются новыми
+    // shards — as tasks in arrival order (FIFO): tasks of earlier requests are not displaced by new ones
     let slots: Vec<std::sync::Mutex<Option<EsResult<ShardResult>>>> =
         (0..n).map(|_| std::sync::Mutex::new(None)).collect();
     let trace = crate::obs::current();
-    // стадия query по шарду: метрика по индексу/шарду и спан трассы
+    // query stage per shard: index/shard metric and a trace span
     let timed = |i: usize, specs: &[SortSpec], after: Option<&Vec<SK>>| -> EsResult<ShardResult> {
         let t0 = Instant::now();
-        // трасса видна в потоке пула (удалённый исполнитель передаёт traceparent узлу шарда)
+        // the trace is visible in the pool thread (the remote executor passes traceparent to the shard's node)
         let prev = crate::obs::current();
         crate::obs::set_current(trace.clone());
         let r = exec.query(i, req, specs, k, after);
@@ -1051,7 +1051,7 @@ pub fn search_with(
             Err(e) => {
                 let (index, shard, node) = exec.describe(i);
                 failures.push(json!({"shard": shard, "index": index, "node": node, "reason": {"type": e.typ, "reason": e.reason}}));
-                // ошибки запроса (неверный запрос) одинаковы на всех шардах — отдаются сразу
+                // query errors (an invalid query) are the same on all shards — returned immediately
                 if e.status == 400 {
                     return Err(e);
                 }
@@ -1094,7 +1094,7 @@ pub fn search_with(
         let (v, rel) = if total > cap { (cap, "gte") } else { (total, "eq") };
         hits_obj.insert("total".into(), json!({"value": v, "relation": rel}));
     }
-    // при size = 0 ES не собирает top docs, и max_score = null
+    // with size = 0 ES does not collect top docs, and max_score = null
     let show_max = req.size > 0 && (!req.explicit_sort || req.track_scores);
     hits_obj.insert(
         "max_score".into(),
@@ -1127,7 +1127,7 @@ pub fn search_with(
     Ok((J::Object(out), page))
 }
 
-/// Фаза выборки: `_source`, сортировочные значения, подсветка.
+/// Fetch phase: `_source`, sort values, highlighting.
 pub fn fetch(targets: &[Target], page: &[Cand], req: &SearchReq, specs: &[SortSpec]) -> EsResult<Vec<J>> {
     let mut hits = Vec::with_capacity(page.len());
     for c in page {
@@ -1147,7 +1147,7 @@ pub fn fetch(targets: &[Target], page: &[Cand], req: &SearchReq, specs: &[SortSp
             let raw = st.seg.source(c.row)?;
             match &req.source {
                 SourceFilter::All => {
-                    // _source без разбора: исходные байты вставляются в ответ как есть (util::to_json_bytes)
+                    // _source without parsing: the original bytes are inserted into the response as is (util::to_json_bytes)
                     let mut t = String::with_capacity(raw.len() + crate::util::RAW_MARK.len());
                     t.push_str(crate::util::RAW_MARK);
                     t.push_str(
@@ -1229,7 +1229,7 @@ fn highlight_field(
         .and_then(|x| x.as_u64())
         .map(|x| x as usize)
         .unwrap_or(hl.fragments);
-    // содержимое: значения через U+2029 (как MULTIVAL_SEP_CHAR в ES), совпадения в байтовых смещениях
+    // content: values joined via U+2029 (like MULTIVAL_SEP_CHAR in ES), matches in byte offsets
     let mut content = String::new();
     let mut matches: Vec<(usize, usize, String)> = Vec::new();
     let mut value_bounds: Vec<(usize, usize)> = Vec::new();
@@ -1279,7 +1279,7 @@ fn highlight_field(
     if matches.is_empty() {
         return Ok(None);
     }
-    // перекрывающиеся совпадения сливаются в одно (weight matches)
+    // overlapping matches merge into one (weight matches)
     matches.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
     let mut merged: Vec<(usize, usize, String)> = Vec::new();
     for m in matches {
@@ -1289,7 +1289,7 @@ fn highlight_field(
         }
     }
     let passages: Vec<(usize, usize, Vec<(usize, usize)>)> = if nfrags == 0 {
-        // без фрагментации: каждое значение целиком
+        // without fragmentation: each value whole
         value_bounds
             .iter()
             .filter_map(|&(s0, e0)| {
@@ -1322,7 +1322,7 @@ fn highlight_field(
         if pos < pe {
             sn.push_str(&content[pos..pe]);
         }
-        // String.trim() в Java: снимаются символы <= U+0020
+        // String.trim() in Java: characters <= U+0020 are removed
         let t = sn.trim_matches(|c: char| c <= ' ' || c == MULTIVAL_SEP);
         if !t.is_empty() {
             out.push(t.to_string());
@@ -1333,11 +1333,11 @@ fn highlight_field(
 
 const MULTIVAL_SEP: char = '\u{2029}';
 
-/// Границы для BreakIterator: позиции в единицах UTF-16 (как в Java), с переводом обратно в байты.
+/// Boundaries for BreakIterator: positions in UTF-16 units (as in Java), converted back to bytes.
 struct Units {
-    /// байтовое смещение каждого символа и его класс
+    /// byte offset of each character and its class
     chars: Vec<(usize, char)>,
-    /// utf16-позиция начала каждого символа (+ конец)
+    /// utf16 position of the start of each character (+ the end)
     u16pos: Vec<usize>,
     len_bytes: usize,
 }
@@ -1371,8 +1371,8 @@ impl Units {
     }
 }
 
-/// Границы предложений (приближение java.text.BreakIterator.getSentenceInstance для ROOT):
-/// после [.!?。！？] и следующих пробелов, а также вокруг разделителя значений.
+/// Sentence boundaries (approximation of java.text.BreakIterator.getSentenceInstance for ROOT):
+/// after [.!?。！？] and the following spaces, and also around the value separator.
 fn sentence_bounds(u: &Units) -> Vec<usize> {
     let mut b = vec![0];
     let n = u.chars.len();
@@ -1404,7 +1404,7 @@ fn sentence_bounds(u: &Units) -> Vec<usize> {
     b
 }
 
-/// Границы слов (приближение getWordInstance): смена класса «буквы/цифры», «пробелы», прочие символы — по одному.
+/// Word boundaries (approximation of getWordInstance): change of the class "letters/digits", "spaces", other characters — one at a time.
 fn word_bounds(u: &Units) -> Vec<usize> {
     let class = |c: char| -> u8 {
         use unicode_general_category::{get_general_category as gc, GeneralCategory as G};
@@ -1441,7 +1441,7 @@ fn following(b: &[usize], off: usize, len: usize) -> usize {
     b.get(i).copied().unwrap_or(len)
 }
 
-/// ES BoundedBreakIteratorScanner (boundary_scanner = sentence): окно предложения, урезанное по словам до fragment_size.
+/// ES BoundedBreakIteratorScanner (boundary_scanner = sentence): sentence window trimmed by words to fragment_size.
 struct Bounded<'a> {
     sent: &'a [usize],
     word: &'a [usize],
@@ -1482,8 +1482,8 @@ impl Bounded<'_> {
     }
 }
 
-/// Пассажи UnifiedHighlighter (Lucene FieldHighlighter + PassageScorer, k1 = 1.2, b = 0.75, pivot = 87):
-/// лучшие `n` по счёту, затем по порядку в тексте. Возвращает (начало, конец, совпадения) в байтах.
+/// UnifiedHighlighter passages (Lucene FieldHighlighter + PassageScorer, k1 = 1.2, b = 0.75, pivot = 87):
+/// best `n` by score, then by order in the text. Returns (start, end, matches) in bytes.
 fn unified_passages(
     content: &str,
     matches: &[(usize, usize, String)],
@@ -1520,7 +1520,7 @@ fn unified_passages(
         for (_, f) in &freq {
             let norm = k1 * ((1.0 - b) + b * (plen / pivot));
             let tf = *f as f32 / (*f as f32 + norm);
-            // freq в документе = 1 (OffsetsEnum.OfMatchesIterator)
+            // freq in the document = 1 (OffsetsEnum.OfMatchesIterator)
             let w = (k1 + 1.0) * ((1.0 + (num_docs as f64 + 0.5) / 1.5).ln() as f32);
             s += tf * w;
         }
@@ -1559,7 +1559,7 @@ fn unified_passages(
         }
     }
     finish!();
-    // очередь Lucene: при равном счёте вытесняется более ранний пассаж
+    // Lucene queue: with an equal score the earlier passage is evicted
     done.sort_by(|a, b| {
         b.0.partial_cmp(&a.0)
             .unwrap_or(std::cmp::Ordering::Equal)

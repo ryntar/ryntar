@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Загрузка CSV-потока (coredb export --header) в Elasticsearch: scripts/compare/es_load.py <index> [url]
-Индекс: 1 шард, без реплик, сортировка индекса по (group_id, data_owner_id), keyword-измерения, double-метрики."""
+"""Load a CSV stream (coredb export --header) into Elasticsearch: scripts/compare/es_load.py <index> [url]
+Index: 1 shard, no replicas, index sorted by (group_id, data_owner_id), keyword dimensions, double metrics."""
 import sys, csv, json, urllib.request, concurrent.futures as cf, time
 index, url = sys.argv[1], (sys.argv[2] if len(sys.argv) > 2 else "http://localhost:9200")
 

@@ -1,4 +1,4 @@
-//! Кодеки колонок: bit-packing, целые, double, битовые карты, блоки с пропусками, SIMD-ядра.
+//! Column codecs: bit-packing, integers, double, bitmaps, blocks with nulls, SIMD kernels.
 pub mod bitmap;
 pub mod bitpack;
 pub mod block;
@@ -12,7 +12,7 @@ pub use block::{encode_block_f64, encode_block_i64, BlockStats, EncodedBlock, Ki
 
 use cdb_common::{Error, Result};
 
-/// Курсор по байтам с проверкой границ: любая нехватка данных → `Error::Corrupt`, не panic.
+/// Byte cursor with bounds checking: any shortage of data → `Error::Corrupt`, never a panic.
 pub struct Rd<'a> {
     pub buf: &'a [u8],
     pub pos: usize,

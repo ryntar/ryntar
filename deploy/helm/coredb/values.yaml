@@ -5,11 +5,11 @@ image:
 
 clusterName: coredb
 
-# Хранилище сегментов и снапшотов. gcs://<bucket>/<prefix>; endpoint — эмулятор (пусто — настоящий GCS)
+# Segment and snapshot storage. gcs://<bucket>/<prefix>; endpoint is an emulator (empty means real GCS)
 storage:
   url: gcs://coredb/cluster
   endpoint: http://coredb-gcs:4443
-  # для настоящего GCS: Workload Identity (сервер метаданных) или секрет с токеном
+  # for real GCS: Workload Identity (metadata server) or a secret with a token
   tokenSecret: ""
 
 master:
@@ -21,21 +21,21 @@ master:
 
 data:
   replicas: 3
-  # роли узлов данных: данные + координатор (клиентский Service ходит только сюда)
+  # data node roles: data + coordinator (the client Service routes only here)
   roles: data,coordinator
   resources:
     requests: {cpu: 500m, memory: 1Gi}
     limits: {cpu: "2", memory: 2Gi}
   persistence: {size: 5Gi}
-  # доля лимита контейнера для сервера (остальное — стек, файловый кэш)
+  # fraction of the container limit for the server (the rest is for stacks and the file cache)
   memoryFraction: "70%"
   terminationGracePeriodSeconds: 180
   drainTimeoutSeconds: 150
-  # обязательный разнос копий по узлам Kubernetes
+  # mandatory spreading of copies across Kubernetes nodes
   podAntiAffinity: required
 
 coordinator:
-  # отдельные координаторы без данных (0 — роль на узлах данных)
+  # dedicated coordinators without data (0 means the role runs on data nodes)
   replicas: 0
   resources:
     requests: {cpu: 250m, memory: 256Mi}
@@ -51,7 +51,7 @@ http:
   maxBody: 100MB
 
 logLevel: info
-# slow log: запросы дольше порога (мс) пишутся JSON-строкой в stderr с разбивкой по стадиям/шардам
+# slow log: queries slower than the threshold (ms) are written as a JSON line to stderr, broken down by stage/shard
 slowlogMs: 1000
 logFormat: json
 
@@ -61,12 +61,12 @@ gcsEmulator:
   persistence: {size: 6Gi}
 
 otel:
-  # OTLP/HTTP (JSON) — например jaeger: http://jaeger:4318
+  # OTLP/HTTP (JSON) — e.g. jaeger: http://jaeger:4318
   endpoint: ""
   sampleRatio: "0.01"
 
 metrics:
   serviceMonitor: false
 
-# дополнительные аннотации подов данных (например, для принудительного плавного перезапуска)
+# extra annotations for data pods (e.g. to force a rolling restart)
 podAnnotations: {}

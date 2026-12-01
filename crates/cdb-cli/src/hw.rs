@@ -1,5 +1,5 @@
-//! `coredb hwprobe` — что физически может эта машина: пропускная способность памяти, диска, CRC, декодирования.
-//! От этих чисел считаются теоретические пределы сценариев в docs/bench.md.
+//! `coredb hwprobe` — what this machine can physically do: memory, disk, CRC and decoding throughput.
+//! These numbers give the theoretical limits for the scenarios in docs/bench.md.
 use cdb_common::Result;
 use std::io::{Read, Write};
 use std::time::Instant;
@@ -27,7 +27,7 @@ fn par(threads: usize, f: impl Fn(usize) + Sync) -> f64 {
 
 pub fn probe(dir: &std::path::Path) -> Result<()> {
     let cpus = cdb_common::sysinfo::available_cpus();
-    println!("| проба | 1 поток | {cpus} потоков |\n|---|---|---|");
+    println!("| probe | 1 thread | {cpus} threads |\n|---|---|---|");
     const MB: usize = 256;
     let n = MB << 20;
     let src: Vec<u8> = (0..n).map(|i| (i * 31) as u8).collect();
@@ -48,7 +48,7 @@ pub fn probe(dir: &std::path::Path) -> Result<()> {
         })
         .fold(f64::MAX, f64::min);
     println!(
-        "| memcpy (чтение + запись) | {:.1} ГБ/с | {:.1} ГБ/с |",
+        "| memcpy (read + write) | {:.1} GB/s | {:.1} GB/s |",
         MB as f64 / 1024.0 / one,
         (cpus * 64 * 4) as f64 / 1024.0 / many
     );
@@ -66,7 +66,7 @@ pub fn probe(dir: &std::path::Path) -> Result<()> {
         })
         .fold(f64::MAX, f64::min);
     println!(
-        "| сумма f64 из памяти (чтение) | {:.1} ГБ/с = {:.2} млрд знач./с | {:.1} ГБ/с = {:.2} млрд знач./с |",
+        "| f64 sum from memory (read) | {:.1} GB/s = {:.2} G values/s | {:.1} GB/s = {:.2} G values/s |",
         MB as f64 / 1024.0 / one,
         (n / 8) as f64 / 1e9 / one,
         (cpus * 64 * 4) as f64 / 1024.0 / many,
@@ -74,8 +74,8 @@ pub fn probe(dir: &std::path::Path) -> Result<()> {
     );
     drop(parts);
     let one = best(5, || crc32fast::hash(&src));
-    println!("| CRC32 | {:.1} ГБ/с | — |", MB as f64 / 1024.0 / one);
-    // декодирование ALP: блок 8192 значений с 2 знаками
+    println!("| CRC32 | {:.1} GB/s | — |", MB as f64 / 1024.0 / one);
+    // ALP decoding: a block of 8192 values with 2 decimal places
     let vals: Vec<f64> = (0..8192u64)
         .map(|i| (cdb_common::hash::hash_u64(i) % 1_000_000) as f64 / 100.0)
         .collect();
@@ -85,12 +85,12 @@ pub fn probe(dir: &std::path::Path) -> Result<()> {
     let mut out = Vec::new();
     let one = best(2000, || blk.decode_f64(&mut out).map(|_| out[5]).unwrap_or(0.0));
     println!(
-        "| распаковка ALP (блок 8192, {:.2} байт/знач.) | {:.2} млрд знач./с = {:.1} ГБ/с распакованных | — |",
+        "| ALP unpack (block of 8192, {:.2} bytes/value) | {:.2} G values/s = {:.1} GB/s unpacked | — |",
         enc.len() as f64 / 8192.0,
         8192.0 / 1e9 / one,
         8192.0 * 8.0 / 1e9 / one
     );
-    // диск
+    // disk
     std::fs::create_dir_all(dir).map_err(|e| cdb_common::Error::io("mkdir", e))?;
     let path = dir.join("hwprobe.bin");
     let io = |e| cdb_common::Error::io("hwprobe file", e);
@@ -108,7 +108,7 @@ pub fn probe(dir: &std::path::Path) -> Result<()> {
         #[cfg(target_os = "macos")]
         if nocache {
             use std::os::fd::AsRawFd;
-            // SAFETY: fcntl с валидным дескриптором и целочисленным аргументом; на память не влияет.
+            // SAFETY: fcntl with a valid descriptor and an integer argument; does not affect memory.
             unsafe { libc::fcntl(f.as_raw_fd(), libc::F_NOCACHE, 1) };
         }
         let _ = nocache;
@@ -127,12 +127,12 @@ pub fn probe(dir: &std::path::Path) -> Result<()> {
     let cached = read(false)?.max(read(false)?);
     let direct = read(true)?;
     println!(
-        "| запись файла 1 ГиБ + fsync | {:.2} ГБ/с | — |",
+        "| write a 1 GiB file + fsync | {:.2} GB/s | — |",
         4.0 * MB as f64 / 1024.0 / wr
     );
-    println!("| чтение файла из страничного кэша ОС | {cached:.1} ГБ/с | — |");
-    println!("| чтение файла мимо кэша (F_NOCACHE) | {direct:.1} ГБ/с | — |");
-    // случайные чтения по 16 КБ
+    println!("| read a file from the OS page cache | {cached:.1} GB/s | — |");
+    println!("| read a file bypassing the cache (F_NOCACHE) | {direct:.1} GB/s | — |");
+    // random 16 KB reads
     {
         use std::os::unix::fs::FileExt;
         let f = std::fs::File::open(&path).map_err(io)?;
@@ -144,7 +144,7 @@ pub fn probe(dir: &std::path::Path) -> Result<()> {
         }
         let per = t.elapsed().as_secs_f64() / 20_000.0;
         println!(
-            "| случайное чтение 16 КБ из страничного кэша (pread) | {:.2} мкс = {:.1} ГБ/с | — |",
+            "| random 16 KB read from the page cache (pread) | {:.2} us = {:.1} GB/s | — |",
             per * 1e6,
             16.0 / 1024.0 / 1024.0 / per
         );

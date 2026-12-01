@@ -1,12 +1,12 @@
-# ADR-0031. Текстовые индексы строятся при слиянии и хранятся на диске
+# ADR-0031. Text indexes are built at merge time and stored on disk
 
-**Было.** Полнотекстовый индекс поля сегмента строился при первом запросе к полю из `_source` (разбор JSON
-каждого документа). На large первый полнотекстовый запрос после перезапуска занимал 4,9 с; при вытеснении из кэша
-сборка повторялась.
+**Before.** A segment field's full-text index was built on the first query to the field from `_source` (parsing the JSON
+of every document). On large, the first full-text query after a restart took 4.9 s; after eviction from the cache
+the build was repeated.
 
-**Стало.** Индекс сохраняется рядом с сегментом (`{сегмент}.tx{колонка}`, bincode) и читается с диска при
-промахе кэша. При `_forcemerge` индексы всех текстовых полей слитого сегмента строятся сразу, параллельно по полям —
-эта работа входит во время загрузки, как индексация у ES. Файлы удаляются вместе с сегментом.
+**Now.** The index is saved next to the segment (`{segment}.tx{column}`, bincode) and read from disk on a
+cache miss. On `_forcemerge` the indexes of all text fields of the merged segment are built immediately, in parallel across fields —
+this work counts toward load time, like indexing in ES. The files are deleted together with the segment.
 
-**Замер (small, нативно):** первый полнотекстовый запрос после перезапуска 7,9 мс (на large было 4 854 мс);
-загрузка стенда 67 → 81 с; диск 1,0 → 1,5 ГБ (ES на тех же данных — 1,88 ГБ). compare 462/498.
+**Measurement (small, native):** first full-text query after a restart 7.9 ms (on large it was 4,854 ms);
+test bench load 67 → 81 s; disk 1.0 → 1.5 GB (ES on the same data — 1.88 GB). compare 462/498.

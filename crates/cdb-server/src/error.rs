@@ -1,4 +1,4 @@
-//! Ошибки в формате Elasticsearch: `{"error": {"root_cause": [...], "type", "reason"}, "status"}`.
+//! Errors in the Elasticsearch format: `{"error": {"root_cause": [...], "type", "reason"}, "status"}`.
 use serde_json::{json, Value as J};
 
 #[derive(Debug, Clone)]
@@ -7,7 +7,7 @@ pub struct EsError {
     pub typ: String,
     pub reason: String,
     pub extra: Vec<(String, J)>,
-    /// исходная ошибка шарда (для search_phase_execution_exception: идёт в root_cause и caused_by)
+    /// original shard error (for search_phase_execution_exception: goes into root_cause and caused_by)
     pub inner: Option<Box<EsError>>,
 }
 
@@ -64,7 +64,7 @@ impl EsError {
         e.extra = vec![("index_uuid".into(), json!(uuid)), ("index".into(), json!(index))];
         e
     }
-    /// Ошибка выполнения на шардах, как её отдаёт ES: search_phase_execution_exception «all shards failed».
+    /// Shard execution error as ES returns it: search_phase_execution_exception "all shards failed".
     pub fn shard_failure(inner: EsError, index: &str) -> EsError {
         let status = inner.status;
         let mut e = EsError::new(status, "search_phase_execution_exception", "all shards failed");

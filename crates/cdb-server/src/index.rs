@@ -1,9 +1,9 @@
-//! Индексы, шарды и сегменты сервера.
+//! Server indices, shards and segments.
 //!
-//! Индекс ES = N шардов (маршрутизация по `_id` как в ES: murmur3). Шард = буфер записей + опубликованный
-//! снимок (список неизменяемых сегментов с картами удалённых строк). `_refresh` строит из буфера новый
-//! сегмент ядра (колонки doc values) и атомарно подменяет снимок — читатели видят либо старую версию целиком,
-//! либо новую. `_source` хранится рядом с сегментом блоками lz4; текстовые индексы строятся лениво.
+//! An ES index = N shards (routing by `_id` as in ES: murmur3). A shard = a write buffer + a published
+//! snapshot (a list of immutable segments with deleted-row maps). `_refresh` builds a new core
+//! segment (doc values columns) from the buffer and atomically swaps the snapshot — readers see either the old version entirely
+//! or the new one. `_source` is stored next to the segment in lz4 blocks; text indices are built lazily.
 use crate::analysis::Registry;
 use crate::error::{EsError, EsResult};
 use crate::mapping::{FType, FieldDef, Mapping, Settings};
@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-/// Значение поля документа (после приведения к типу маппинга).
+/// Document field value (after coercion to the mapping type).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Val {
     I(i64),
@@ -30,12 +30,12 @@ pub enum Val {
     S(String),
     /// geo_point (lat, lon)
     Geo(f64, f64),
-    /// geo_shape: ограничивающий прямоугольник (min_lat, max_lat, min_lon, max_lon) и сами кольца (lon, lat)
+    /// geo_shape: bounding rectangle (min_lat, max_lat, min_lon, max_lon) and the rings themselves (lon, lat)
     Shape([f64; 4], Arc<Vec<Vec<Vec<(f64, f64)>>>>),
 }
 
-/// Разобранный документ: значения doc-values по колонкам и проигнорированные поля
-/// (текст индексируется лениво из `_source`, см. `Seg::text_field`).
+/// Parsed document: doc-values by column and ignored fields
+/// (text is indexed lazily from `_source`, see `Seg::text_field`).
 #[derive(Clone, Debug, Default)]
 pub struct ParsedDoc {
     pub vals: Vec<(u32, Val)>,
@@ -60,17 +60,17 @@ pub enum Loc {
 pub struct IdEntry {
     pub version: u64,
     pub seq_no: u64,
-    /// None — удалён (запись хранится ради версии).
+    /// None — deleted (the record is kept for the version).
     pub loc: Option<Loc>,
 }
 
-/// Блок `_source`: несколько документов подряд.
+/// `_source` block: several consecutive documents.
 pub struct SrcBlock {
     offs: Vec<u32>,
     data: Vec<u8>,
 }
 
-/// Декодированная колонка doc values (лениво, по запросу).
+/// Decoded doc values column (lazily, on demand).
 pub enum Dv {
     F {
         vals: Vec<f64>,
@@ -114,7 +114,7 @@ impl Dv {
         }
     }
     #[inline]
-    /// Оценка занимаемой памяти (для веса в кэше).
+    /// Estimate of occupied memory (for the weight in the cache).
     pub fn bytes(&self) -> usize {
         let bm = |v: &Option<Bitmap>| v.as_ref().map_or(0, |b| b.len() / 8);
         match self {
@@ -127,7 +127,7 @@ impl Dv {
         }
     }
 
-    /// Значение keyword как общий указатель (без копирования строки).
+    /// Keyword value as a shared pointer (without copying the string).
     #[inline]
     pub fn str_arc(&self, row: usize) -> Option<Arc<str>> {
         match self {
@@ -152,27 +152,27 @@ impl Dv {
 
 pub struct Seg {
     pub id: u64,
-    /// путь файлов сегмента без расширения: `{uuid}/{shard}/seg-{id}` (.seg, .src, .meta)
+    /// segment file path without extension: `{uuid}/{shard}/seg-{id}` (.seg, .src, .meta)
     pub base: String,
     pub rows: u32,
-    /// (версия, seq_no) по строкам — для восстановления карты _id на репликах
+    /// (version, seq_no) per row — for restoring the _id map on replicas
     pub vers: Vec<(u64, u64)>,
     pub reader: Arc<SegmentReader>,
     pub ids: Vec<Box<str>>,
     pub id_map: HashMap<Box<str>, u32>,
-    /// (смещение, длина, первая строка) блоков `_source` в файле `src_path`
+    /// (offset, length, first row) of `_source` blocks in the `src_path` file
     src_blocks: Vec<(u64, u32, u32)>,
     src_path: String,
     pub ignored: HashMap<u32, Vec<String>>,
-    /// geo_shape: кольца по строке, по пути поля.
+    /// geo_shape: rings per row, by field path.
     pub shapes: HashMap<String, Arc<Vec<Option<Arc<Vec<Vec<Vec<(f64, f64)>>>>>>>>,
     storage: Arc<dyn Storage>,
     cache: Arc<BlockCache>,
 }
 
-/// Сколько объектов `Seg` в процессе открыто над файлами каждого сегмента. Файлы удаляются, когда
-/// закрывается последний: копия шарда, снятая с узла и вернувшаяся на него, открывает те же файлы, а старые
-/// объекты ещё живут в запросах и закреплённых контекстах (ADR-0032).
+/// How many `Seg` objects in the process are open over the files of each segment. Files are deleted when
+/// the last one is closed: a shard copy removed from the node and returned to it opens the same files, while the old
+/// objects are still alive in queries and pinned contexts (ADR-0032).
 static OPEN_SEGS: std::sync::LazyLock<Mutex<HashMap<String, usize>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -236,8 +236,8 @@ impl Seg {
         }
     }
 
-    /// Колонка doc values (кэшируется в сегменте).
-    /// Декодированная колонка: кэш структур (своя квота памяти, LRU, одна сборка на ключ; ADR-0030).
+    /// Doc values column (cached in the segment).
+    /// Decoded column: structure cache (own memory quota, LRU, one build per key; ADR-0030).
     pub fn dv(&self, col: u32) -> EsResult<Arc<Dv>> {
         STRUCTS.get_or_build((self.reader.file_id(), 10, col), || {
             let d = self.decode_col(col)?;
@@ -246,7 +246,7 @@ impl Seg {
         })
     }
 
-    /// Колонка без помещения в кэш (слияние: каждая колонка нужна один раз).
+    /// Column without putting it into the cache (merge: each column is needed once).
     pub fn dv_uncached(&self, col: u32) -> EsResult<Arc<Dv>> {
         match STRUCTS.get::<Dv>((self.reader.file_id(), 10, col)) {
             Some(d) => Ok(d),
@@ -325,7 +325,7 @@ impl Seg {
         Ok(out)
     }
 
-    /// `_source` строки (сырые байты JSON).
+    /// `_source` of a row (raw JSON bytes).
     pub fn source(&self, row: u32) -> EsResult<Arc<[u8]>> {
         let bi = self.src_blocks.partition_point(|b| b.2 <= row).saturating_sub(1);
         let (off, len, first) = *self
@@ -364,7 +364,7 @@ impl Seg {
         Ok(Arc::from(blk.data.get(s..e).unwrap_or(&[])))
     }
 
-    /// Строковые значения поля `path` строки `row` из `_source` (None — поля нет).
+    /// String values of field `path` of row `row` from `_source` (None — no such field).
     pub fn text_values(&self, path: &str, row: u32) -> EsResult<Option<Vec<String>>> {
         let src = self.source(row)?;
         let v: J = serde_json::from_slice(&src).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
@@ -374,7 +374,7 @@ impl Seg {
         Ok(if out.is_empty() { None } else { Some(out) })
     }
 
-    /// Текстовый индекс поля (строится при первом обращении).
+    /// Text index of a field (built on first access).
     pub fn text_field(&self, f: &FieldDef, reg: &Registry) -> EsResult<Arc<TextField>> {
         STRUCTS.get_or_build((self.reader.file_id(), 11, f.col), || {
             let t = match self.load_text(f.col)? {
@@ -394,13 +394,13 @@ impl Seg {
         format!("{}.tx{col}c", self.base)
     }
 
-    /// Текстовый индекс с диска (построенный при слиянии или при первом запросе).
+    /// Text index from disk (built during a merge or on the first query).
     fn load_text(&self, col: u32) -> EsResult<Option<TextField>> {
         let p = self.text_path(col);
         if self.storage.size(&p).is_err() {
             return Ok(None);
         }
-        // нечитаемый файл (другая версия формата) — индекс будет построен заново
+        // unreadable file (another format version) — the index will be rebuilt
         Ok(TextField::open(self.storage.clone(), &p).ok())
     }
 
@@ -415,7 +415,7 @@ impl Seg {
         Ok(())
     }
 
-    /// Построить текстовый индекс из `_source` (значения читаются с диска, в памяти — только индекс).
+    /// Build a text index from `_source` (values are read from disk, only the index stays in memory).
     fn build_text(&self, f: &FieldDef, reg: &Registry) -> EsResult<TextField> {
         let mut rows = Vec::with_capacity(self.rows as usize);
         for r in 0..self.rows {
@@ -425,7 +425,7 @@ impl Seg {
         TextField::build(f, reg, Some(&vals), self.rows)
     }
 
-    /// Заранее построить и сохранить текстовые индексы полей (без помещения в кэш).
+    /// Build and save field text indices ahead of time (without putting them into the cache).
     pub fn prebuild_text(&self, fields: &[FieldDef], reg: &Registry) -> EsResult<()> {
         for f in fields {
             if self.storage.size(&self.text_path(f.col)).is_err() {
@@ -467,16 +467,16 @@ impl ShardSnapshot {
     }
 }
 
-/// Порог буфера индексации шарда, после которого он сбрасывается в неопубликованный сегмент.
+/// Shard indexing buffer threshold after which it is flushed into an unpublished segment.
 const FLUSH_BYTES: usize = 48 << 20;
 
 pub struct ShardWrite {
-    /// seq_no, до которого включительно операции опубликованы последним refresh
+    /// seq_no up to which operations were published by the last refresh, inclusive
     published_seq: u64,
     pending: Vec<PendingDoc>,
-    /// оценка памяти буфера
+    /// buffer memory estimate
     pending_bytes: usize,
-    /// сегменты, сброшенные из буфера, но ещё не опубликованные (станут видимы при refresh)
+    /// segments flushed from the buffer but not yet published (become visible on refresh)
     flushed: Vec<SegState>,
     pending_deletes: Vec<(u64, u32)>,
     ids: HashMap<Box<str>, IdEntry>,
@@ -509,7 +509,7 @@ pub struct Index {
     next_seg: AtomicU64,
     storage: Arc<dyn Storage>,
     cache: Arc<BlockCache>,
-    /// Время последнего refresh (для refresh_interval).
+    /// Time of the last refresh (for refresh_interval).
     pub last_refresh: Mutex<std::time::Instant>,
 }
 
@@ -537,7 +537,7 @@ pub struct OpOutcome {
     pub result: OpResult,
     pub version: u64,
     pub seq_no: u64,
-    /// шард операции (для отладки и будущей репликации)
+    /// operation shard (for debugging and future replication)
     #[allow(dead_code)]
     pub shard: u32,
 }
@@ -550,7 +550,7 @@ fn json_f64(v: &J) -> Option<f64> {
     }
 }
 
-/// Дата → миллисекунды эпохи. Поддерживаются ISO-8601 (дата, дата-время, зона) и epoch_millis.
+/// Date → epoch milliseconds. ISO-8601 (date, date-time, zone) and epoch_millis are supported.
 pub fn parse_date(v: &J) -> Option<i64> {
     match v {
         J::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
@@ -597,7 +597,7 @@ pub fn parse_date_str(s: &str) -> Option<i64> {
             off = sign * (oh * 60 + om);
         }
     }
-    // дни от эпохи (алгоритм days_from_civil)
+    // days since the epoch (days_from_civil algorithm)
     let y = if month <= 2 { year - 1 } else { year };
     let era = y.div_euclid(400);
     let yoe = y.rem_euclid(400);
@@ -660,7 +660,7 @@ impl Index {
         cache: Arc<BlockCache>,
     ) -> EsResult<Index> {
         let analyzers = Registry::from_settings(&settings.analysis)?;
-        // все анализаторы маппинга должны существовать
+        // all mapping analyzers must exist
         for f in mapping.fields.values() {
             if let FType::Text {
                 analyzer,
@@ -696,7 +696,7 @@ impl Index {
             mapping: RwLock::new(mapping),
             analyzers,
             shards,
-            // уникально между узлами и перезапусками: сегменты шарда после смены первичной копии не пересекаются
+            // unique across nodes and restarts: segments of a shard do not overlap after the primary copy changes
             next_seg: AtomicU64::new((util::now_ms() as u64) << 10),
             storage,
             cache,
@@ -719,7 +719,7 @@ impl Index {
         self.shards.iter().map(|s| s.snapshot().docs()).sum()
     }
 
-    /// Разобрать `_source` по маппингу (при необходимости расширяя его динамически).
+    /// Parse `_source` according to the mapping (extending it dynamically if needed).
     pub fn parse_doc(&self, src: &J) -> EsResult<ParsedDoc> {
         let J::Object(root) = src else {
             return Err(EsError::document_parsing(
@@ -782,7 +782,7 @@ impl Index {
                     }
                 }
                 if let J::Object(o) = v {
-                    // объект на месте объявленного поля (geo_point/geo_shape разбираются ниже)
+                    // an object in place of a declared field (geo_point/geo_shape are parsed below)
                     let ty = self.mapping().get(&path).map(|f| f.ty.clone());
                     if !matches!(ty, Some(FType::GeoPoint | FType::GeoShape)) {
                         stack.push((path, o));
@@ -798,7 +798,7 @@ impl Index {
     fn index_value(&self, path: &str, v: &J, out: &mut ParsedDoc) -> EsResult<()> {
         let mapping = self.mapping();
         let Some(f) = mapping.get(path) else { return Ok(()) };
-        // подполя (multi-fields) лежат в BTreeMap сразу за «path.»
+        // subfields (multi-fields) are in the BTreeMap right after "path."
         let prefix = format!("{path}.");
         let subs: Vec<FieldDef> = mapping
             .fields
@@ -822,7 +822,7 @@ impl Index {
         }
         for def in std::iter::once(&f).chain(subs.iter()) {
             if def.ty.is_text() {
-                // текст индексируется лениво из _source (см. Seg::text_field)
+                // text is indexed lazily from _source (see Seg::text_field)
                 continue;
             }
             let doc_valued = !matches!(def.ty, FType::GeoShape);
@@ -907,7 +907,7 @@ impl Index {
         Ok(())
     }
 
-    /// Индексировать (создать или заменить) документ. `create` — ошибка 409, если документ уже есть.
+    /// Index (create or replace) a document. `create` — error 409 if the document already exists.
     pub fn index_doc(
         &self,
         id: String,
@@ -963,7 +963,7 @@ impl Index {
             ..
         }) = prev
         {
-            // предыдущая версия ещё в буфере: она будет пропущена при refresh (проверка по ids)
+            // the previous version is still in the buffer: it will be skipped on refresh (checked by ids)
             let _ = old;
         }
         w.pending_bytes += source.len()
@@ -1049,7 +1049,7 @@ impl Index {
         }
     }
 
-    /// Текущая (в т.ч. ещё не опубликованная) версия документа: (source, seq_no, version) — для update и GET.
+    /// Current (including not yet published) document version: (source, seq_no, version) — for update and GET.
     pub fn get_doc(&self, id: &str, realtime: bool) -> EsResult<Option<(Arc<[u8]>, u64, u64)>> {
         let sh = util::shard_for_id(id, self.shard_count());
         let shard = &self.shards[sh as usize];
@@ -1095,7 +1095,7 @@ impl Index {
         Ok(None)
     }
 
-    /// Опубликовать буферизованные изменения всех шардов (refresh).
+    /// Publish buffered changes of all shards (refresh).
     pub fn refresh(&self) -> EsResult<()> {
         let results: Vec<EsResult<()>> = self.shards.iter().map(|s| self.refresh_shard(s)).collect();
         if let Ok(mut t) = self.last_refresh.lock() {
@@ -1104,11 +1104,11 @@ impl Index {
         results.into_iter().collect()
     }
 
-    /// Сбросить буфер шарда в неопубликованный сегмент (ограничивает память при refresh_interval = -1).
+    /// Flush the shard buffer into an unpublished segment (bounds memory when refresh_interval = -1).
     fn flush_locked(&self, w: &mut ShardWrite, shard_id: u32) -> EsResult<()> {
         let pending = std::mem::take(&mut w.pending);
         w.pending_bytes = 0;
-        // живые версии из буфера (последняя запись по _id)
+        // live versions from the buffer (last write per _id)
         let mut keep: Vec<PendingDoc> = Vec::with_capacity(pending.len());
         for (i, p) in pending.into_iter().enumerate() {
             if matches!(w.ids.get(p.id.as_str()), Some(IdEntry { loc: Some(Loc::Pending(j)), .. }) if *j as usize == i)
@@ -1139,7 +1139,7 @@ impl Index {
         Ok(())
     }
 
-    /// Refresh одного шарда; возвращает seq_no, до которого включительно операции вошли в сегменты.
+    /// Refresh of a single shard; returns the seq_no up to which operations went into segments, inclusive.
     pub fn refresh_shard_id(&self, id: u32) -> EsResult<u64> {
         let sh = &self.shards[id as usize];
         self.refresh_shard(sh)?;
@@ -1160,7 +1160,7 @@ impl Index {
         let cur = shard.snapshot();
         let mut segs = cur.segs.clone();
         segs.extend(std::mem::take(&mut w.flushed));
-        // удаления в опубликованных сегментах
+        // deletes in published segments
         let mut by_seg: HashMap<u64, Vec<u32>> = HashMap::new();
         for (s, r) in deletes {
             by_seg.entry(s).or_default().push(r);
@@ -1174,7 +1174,7 @@ impl Index {
         }
         segs.retain(|s| s.live_count() > 0);
         w.dirty = false;
-        // манифест — до подмены снимка: удаление старых файлов (Drop сегмента) не опережает его
+        // manifest — before swapping the snapshot: deleting old files (segment Drop) does not get ahead of it
         self.write_local_manifest(shard.id, &segs, w.published_seq)?;
         let snap = Arc::new(ShardSnapshot {
             segs,
@@ -1187,7 +1187,7 @@ impl Index {
         Ok(())
     }
 
-    /// Порядок строк сегмента: индексная сортировка (index.sort.*) или порядок индексации.
+    /// Segment row order: index sort (index.sort.*) or indexing order.
     fn sort_order(&self, docs: &[&PendingDoc]) -> Vec<usize> {
         let mut order: Vec<usize> = (0..docs.len()).collect();
         let sort = self.settings.read().map(|s| s.sort.clone()).unwrap_or_default();
@@ -1206,7 +1206,7 @@ impl Index {
                 let (x, y) = (get(docs[a], *col), get(docs[b], *col));
                 let o = match (x, y) {
                     (None, None) => std::cmp::Ordering::Equal,
-                    (None, Some(_)) => std::cmp::Ordering::Greater, // отсутствующие — в конце
+                    (None, Some(_)) => std::cmp::Ordering::Greater, // missing ones — at the end
                     (Some(_), None) => std::cmp::Ordering::Less,
                     (Some(x), Some(y)) => {
                         let o = match (&x, &y) {
@@ -1231,8 +1231,8 @@ impl Index {
         order
     }
 
-    /// Слить живые строки сегментов в один: порядок — конкатенация сегментов, затем стабильная сортировка по
-    /// index.sort (как при сборке из документов). Колонки переносятся из doc values по одной, `_source` — блоками.
+    /// Merge the live rows of segments into one: order — concatenation of segments, then a stable sort by
+    /// index.sort (as when building from documents). Columns are carried over from doc values one at a time, `_source` — in blocks.
     fn merge_streaming(&self, shard: u32, seg_id: u64, segs: &[SegState]) -> EsResult<Option<Seg>> {
         let mut rows: Vec<(u32, u32)> = Vec::new();
         for (si, st) in segs.iter().enumerate() {
@@ -1369,7 +1369,7 @@ impl Index {
             }
         }
         w.finish()?;
-        // _source: блоки по 32 документа / 32 КБ, как при сборке
+        // _source: blocks of 32 documents / 32 KB, as when building
         let src_path = format!("{base}.src");
         let mut sw = self.storage.create(&src_path)?;
         let mut src_blocks = Vec::new();
@@ -1450,7 +1450,7 @@ impl Index {
         }))
     }
 
-    /// Построить сегмент из документов. Возвращает сегмент и порядок строк (номер документа во входе).
+    /// Build a segment from documents. Returns the segment and the row order (document number in the input).
     fn build_segment(&self, shard: u32, seg_id: u64, docs: Vec<&PendingDoc>) -> EsResult<(Seg, Vec<usize>)> {
         let order = self.sort_order(&docs);
         let n = docs.len();
@@ -1474,7 +1474,7 @@ impl Index {
                 bloom: false,
             },
         )?;
-        // колонки по полям маппинга
+        // columns by mapping fields
         let mapping = self.mapping();
         let defs: Vec<FieldDef> = mapping.fields.values().filter(|f| !f.ty.is_text()).cloned().collect();
         drop(mapping);
@@ -1549,7 +1549,7 @@ impl Index {
             }
         }
         w.finish()?;
-        // _source блоками
+        // _source in blocks
         let src_path = format!("{base}.src");
         let mut sw = self.storage.create(&src_path)?;
         let mut src_blocks = Vec::new();
@@ -1627,12 +1627,12 @@ impl Index {
         Ok((seg, order))
     }
 
-    /// Слить сегменты каждого шарда не больше чем в `max` (документы пересобираются из `_source`).
+    /// Merge the segments of each shard into at most `max` (documents are rebuilt from `_source`).
     pub fn force_merge(&self, max: usize) -> EsResult<()> {
         self.force_merge_shards(max, &|_| true)
     }
 
-    /// Слияние только выбранных шардов (в кластере — первичных копий этого узла).
+    /// Merge of selected shards only (in a cluster — the primary copies of this node).
     pub fn force_merge_shards(&self, max: usize, only: &dyn Fn(u32) -> bool) -> EsResult<()> {
         for shard in &self.shards {
             if only(shard.id) {
@@ -1652,10 +1652,10 @@ impl Index {
             if !need || cur.segs.is_empty() {
                 continue;
             }
-            // потоковое слияние по колонкам: память — одна колонка, а не весь шард (ADR-0029)
+            // streaming merge by columns: memory — one column, not the whole shard (ADR-0029)
             let seg_id = self.next_seg.fetch_add(1, Ordering::SeqCst);
             let merged = self.merge_streaming(shard.id, seg_id, &cur.segs)?;
-            // текстовые индексы слитого сегмента строятся сразу (ADR-0031): первый запрос не платит за сборку
+            // text indices of the merged segment are built immediately (ADR-0031): the first query does not pay for the build
             if let Some(seg) = merged.as_ref() {
                 let fields: Vec<FieldDef> = self
                     .mapping()
@@ -1704,11 +1704,11 @@ impl Index {
     }
 }
 
-/// Реестр индексов и алиасов.
+/// Registry of indices and aliases.
 #[derive(Default)]
 pub struct Catalog {
     pub indices: BTreeMap<String, Arc<Index>>,
-    /// алиас → индексы (и признак is_write_index)
+    /// alias → indices (and the is_write_index flag)
     pub aliases: BTreeMap<String, BTreeMap<String, AliasMeta>>,
 }
 
@@ -1719,7 +1719,7 @@ pub struct AliasMeta {
 }
 
 impl Catalog {
-    /// Разрешить выражение имён (`a,b`, маски, алиасы) в список индексов. `allow_missing` — как ignore_unavailable.
+    /// Resolve a name expression (`a,b`, wildcards, aliases) into a list of indices. `allow_missing` — like ignore_unavailable.
     pub fn resolve(&self, expr: &str, allow_no_indices: bool) -> EsResult<Vec<Arc<Index>>> {
         let mut out: Vec<Arc<Index>> = Vec::new();
         let push = |i: &Arc<Index>, out: &mut Vec<Arc<Index>>| {
@@ -1771,7 +1771,7 @@ impl Catalog {
         Ok(out)
     }
 
-    /// Индекс для записи по имени или алиасу.
+    /// Index for writing by name or alias.
     pub fn write_index(&self, name: &str) -> EsResult<Option<Arc<Index>>> {
         if let Some(i) = self.indices.get(name) {
             return Ok(Some(i.clone()));
@@ -1797,7 +1797,7 @@ impl Catalog {
     }
 }
 
-/// Значения по пути с точками; ключи в источнике могут быть как вложенными объектами, так и «a.b».
+/// Values by dotted path; keys in the source can be either nested objects or "a.b".
 fn collect_path(v: &J, parts: &[&str], out: &mut Vec<String>) {
     if parts.is_empty() {
         match v {
@@ -1843,8 +1843,8 @@ mod tests {
     }
 }
 
-/// Кэш построенных структур сегментов (декодированные колонки, текстовые индексы): своя квота памяти,
-/// вытеснение LRU, одна сборка на ключ — остальные потоки ждут готовый результат (ADR-0030).
+/// Cache of built segment structures (decoded columns, text indices): own memory quota,
+/// LRU eviction, one build per key — other threads wait for the finished result (ADR-0030).
 pub struct StructCache {
     map: Mutex<(
         HashMap<(u64, u8, u32), (Arc<dyn std::any::Any + Send + Sync>, usize, u64)>,
@@ -1946,26 +1946,26 @@ impl StructCache {
     }
 }
 
-/// Сведения сегмента, которых нет в колоночном файле: индекс блоков `_source`, `_id`, версии, `_ignored`, фигуры.
+/// Segment information not present in the columnar file: `_source` block index, `_id`, versions, `_ignored`, shapes.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct SegMeta {
     pub rows: u32,
     pub ids: Vec<Box<str>>,
-    /// (версия, seq_no) по строкам
+    /// (version, seq_no) per row
     pub vers: Vec<(u64, u64)>,
     pub src_blocks: Vec<(u64, u32, u32)>,
     pub ignored: HashMap<u32, Vec<String>>,
     pub shapes: HashMap<String, Arc<Vec<Option<Arc<Vec<Rings>>>>>>,
 }
 
-/// Описание сегмента в манифесте шарда.
+/// Segment description in the shard manifest.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct SegFile {
     pub id: u64,
     pub base: String,
-    /// (суффикс файла, размер, crc32)
+    /// (file suffix, size, crc32)
     pub files: Vec<(String, u64, u32)>,
-    /// удалённые строки (сериализованная RoaringBitmap)
+    /// deleted rows (serialized RoaringBitmap)
     pub deletes: Option<Vec<u8>>,
 }
 
@@ -1974,7 +1974,7 @@ impl Index {
         &self.storage
     }
 
-    /// Открыть сегмент из файлов в локальном хранилище (после скачивания).
+    /// Open a segment from files in local storage (after download).
     pub fn open_segment(&self, id: u64, base: &str) -> EsResult<(Seg, Vec<(u64, u64)>)> {
         let raw = self.storage.read_at(
             &format!("{base}.meta"),
@@ -2005,7 +2005,7 @@ impl Index {
         Ok((seg, vers))
     }
 
-    /// Опубликованные сегменты шарда (для выгрузки в хранилище и манифеста).
+    /// Published segments of a shard (for upload to storage and the manifest).
     pub fn shard_segments(&self, shard: u32) -> Vec<(Arc<Seg>, Option<Arc<RoaringBitmap>>)> {
         self.shards[shard as usize]
             .snapshot()
@@ -2015,7 +2015,7 @@ impl Index {
             .collect()
     }
 
-    /// Последний выданный seq_no шарда.
+    /// Last issued seq_no of the shard.
     #[allow(dead_code)]
     pub fn shard_seq(&self, shard: u32) -> u64 {
         self.shards[shard as usize]
@@ -2025,9 +2025,9 @@ impl Index {
             .unwrap_or(0)
     }
 
-    /// Заменить содержимое шарда опубликованным набором сегментов (реплика, восстановление).
-    /// Буфер сохраняет операции с seq_no больше `upto` (они ещё не вошли в сегменты).
-    /// Документов в буфере шарда (ещё не в сегментах).
+    /// Replace the shard contents with a published set of segments (replica, recovery).
+    /// The buffer keeps operations with seq_no greater than `upto` (they have not yet gone into segments).
+    /// Documents in the shard buffer (not yet in segments).
     pub fn pending_docs(&self, shard: u32) -> usize {
         self.shards[shard as usize]
             .write
@@ -2049,7 +2049,7 @@ impl Index {
         )
     }
 
-    /// То же для уже открытых сегментов (повторно используются при применении нового манифеста).
+    /// Same for already open segments (reused when applying a new manifest).
     pub fn install_shared_segments(
         &self,
         shard: u32,
@@ -2085,14 +2085,14 @@ impl Index {
                 deletes: del.map(Arc::new),
             });
         }
-        // операции буфера новее манифеста остаются (их повторит промоутированная копия)
+        // buffer operations newer than the manifest remain (the promoted copy will replay them)
         let keep: Vec<PendingDoc> = std::mem::take(&mut w.pending)
             .into_iter()
             .filter(|p| p.seq_no > upto)
             .collect();
-        // то же для операций, уже сброшенных в локальные сегменты (реплика сбрасывает буфер по объёму) и для
-        // локальных сегментов снимка, которых нет в манифесте: живые строки новее манифеста возвращаются в буфер,
-        // иначе подтверждённые записи терялись бы при промоушене этой копии (ADR-0032)
+        // same for operations already flushed into local segments (a replica flushes the buffer by size) and for
+        // local snapshot segments that are not in the manifest: live rows newer than the manifest are returned to the buffer,
+        // otherwise acknowledged writes would be lost on promotion of this copy (ADR-0032)
         let incoming: std::collections::HashSet<u64> = states.iter().map(|s| s.seg.id).collect();
         let mut local: Vec<Arc<Seg>> = w.flushed.iter().map(|s| s.seg.clone()).collect();
         local.extend(
@@ -2123,7 +2123,7 @@ impl Index {
                 });
             }
         }
-        // удаления новее манифеста (документ удалён после него) тоже сохраняются
+        // deletes newer than the manifest (a document deleted after it) are kept too
         let tomb: Vec<(Box<str>, IdEntry)> = w
             .ids
             .iter()
@@ -2181,7 +2181,7 @@ impl Index {
         Ok(())
     }
 
-    /// Применить операцию с заданными seq_no/версией (реплика и повтор журнала после промоушена).
+    /// Apply an operation with the given seq_no/version (replica and journal replay after promotion).
     pub fn apply_replica_op(&self, shard: u32, op: &ReplicaOp) -> EsResult<()> {
         let sh = &self.shards[shard as usize];
         match op {
@@ -2256,7 +2256,7 @@ impl Index {
 }
 
 impl Index {
-    /// Локальный манифест шарда (`{uuid}/{shard}/manifest.json`): по нему узел открывает сегменты после перезапуска.
+    /// Local shard manifest (`{uuid}/{shard}/manifest.json`): the node uses it to open segments after a restart.
     pub fn write_local_manifest(&self, shard: u32, segs: &[SegState], seq: u64) -> EsResult<()> {
         let mut list = Vec::new();
         for s in segs {
@@ -2287,7 +2287,7 @@ impl Index {
         Ok(())
     }
 
-    /// Открыть шарды по локальным манифестам (одиночный режим после перезапуска).
+    /// Open shards from local manifests (single-node mode after a restart).
     pub fn load_local(&self) -> EsResult<()> {
         for sh in 0..self.shard_count() {
             let path = format!("{}/{sh}/manifest.json", self.uuid);
@@ -2313,7 +2313,7 @@ impl Index {
     }
 }
 
-/// Операция журнала для реплик.
+/// Journal operation for replicas.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub enum ReplicaOp {
     Index {

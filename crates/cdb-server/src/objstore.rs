@@ -1,5 +1,5 @@
-//! Объектное хранилище за трейтом: локальный каталог и GCS (JSON API; локально — fake-gcs-server).
-//! Сбои: таймауты, повторы с экспоненциальной паузой; ошибки — `EsError` 503 `storage_exception`.
+//! Object storage behind a trait: a local directory and GCS (JSON API; locally — fake-gcs-server).
+//! Failures: timeouts, retries with exponential backoff; errors — `EsError` 503 `storage_exception`.
 use crate::error::{EsError, EsResult};
 use std::io::Read;
 use std::path::PathBuf;
@@ -14,7 +14,7 @@ pub trait ObjectStore: Send + Sync {
     fn delete(&self, name: &str) -> EsResult<()>;
     #[allow(dead_code)]
     fn describe(&self) -> String;
-    /// Потоковое чтение объекта (размер, поток); None — нет объекта. По умолчанию — через `get`.
+    /// Streaming object read (size, stream); None — no such object. By default — via `get`.
     fn open(&self, name: &str) -> EsResult<Option<(u64, Box<dyn Read + Send>)>> {
         Ok(self.get(name)?.map(|b| {
             (
@@ -23,7 +23,7 @@ pub trait ObjectStore: Send + Sync {
             )
         }))
     }
-    /// Потоковая запись `len` байт из `r` (одна попытка: поток не перематывается; повторяет `copy_object`).
+    /// Streaming write of `len` bytes from `r` (a single attempt: the stream cannot be rewound; `copy_object` retries).
     fn put_stream(&self, name: &str, r: &mut dyn Read, len: u64) -> EsResult<()> {
         let mut b = Vec::with_capacity(len as usize);
         r.read_to_end(&mut b).map_err(|e| unavailable(e.to_string()))?;
@@ -31,7 +31,7 @@ pub trait ObjectStore: Send + Sync {
     }
 }
 
-/// Поток с подсчётом crc32 и длины прочитанного.
+/// Stream that counts crc32 and the length of what was read.
 pub struct CrcReader<R> {
     pub inner: R,
     pub hasher: crc32fast::Hasher,
@@ -47,8 +47,8 @@ impl<R: Read> Read for CrcReader<R> {
     }
 }
 
-/// Копирование объекта между хранилищами потоком (память — буфер, а не весь файл); повторы с паузой.
-/// Возвращает (длина, crc32) скопированных данных; None — исходного объекта нет.
+/// Copying an object between storages as a stream (memory — a buffer, not the whole file); retries with backoff.
+/// Returns (length, crc32) of the copied data; None — the source object does not exist.
 pub fn copy_object(
     src: &dyn ObjectStore,
     sname: &str,
@@ -75,7 +75,7 @@ pub fn copy_object(
     Err(last.unwrap_or_else(|| unavailable("copy failed")))
 }
 
-/// Статистика для метрик.
+/// Statistics for metrics.
 #[derive(Default)]
 pub struct StoreStats {
     pub puts: AtomicU64,
@@ -97,7 +97,7 @@ fn unavailable(msg: impl Into<String>) -> EsError {
     EsError::new(503, "storage_exception", msg)
 }
 
-// ------------------------------------------------------------------ локальный каталог
+// ------------------------------------------------------------------ local directory
 
 pub struct FsStore {
     root: PathBuf,
@@ -117,7 +117,7 @@ impl ObjectStore for FsStore {
         if let Some(d) = p.parent() {
             std::fs::create_dir_all(d).map_err(|e| unavailable(e.to_string()))?;
         }
-        // атомарно: во временный файл и rename
+        // atomic: into a temp file and rename
         let tmp = p.with_extension(format!("tmp{}", crate::util::new_id()));
         std::fs::write(&tmp, data).map_err(|e| unavailable(e.to_string()))?;
         std::fs::rename(&tmp, &p).map_err(|e| unavailable(e.to_string()))?;
@@ -195,7 +195,7 @@ impl ObjectStore for FsStore {
 
 // ------------------------------------------------------------------ GCS (JSON API)
 
-/// Исход попытки: повторять (сеть, 429, 5xx) или нет.
+/// Outcome of an attempt: retry (network, 429, 5xx) or not.
 enum Fail {
     Retry(String),
     Fatal(String),
@@ -241,7 +241,7 @@ fn enc(s: &str) -> String {
 }
 
 impl GcsStore {
-    /// `base` — `https://storage.googleapis.com` или адрес эмулятора (`http://fake-gcs:4443`).
+    /// `base` — `https://storage.googleapis.com` or an emulator address (`http://fake-gcs:4443`).
     pub fn new(base: &str, bucket: &str, prefix: &str) -> EsResult<Self> {
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(2))
@@ -263,7 +263,7 @@ impl GcsStore {
         Ok(s)
     }
 
-    /// Эмулятору бакет создаётся явно и лениво (эмулятор может подняться позже узлов); 409 — уже есть.
+    /// For the emulator the bucket is created explicitly and lazily (the emulator may come up later than the nodes); 409 — already exists.
     fn ensure_bucket(&self) {
         if self.bucket_ok.load(Ordering::Relaxed) {
             return;
@@ -286,7 +286,7 @@ impl GcsStore {
         }
     }
 
-    /// Токен: GCS_TOKEN или сервер метаданных GKE (Workload Identity). Для эмулятора не нужен.
+    /// Token: GCS_TOKEN or the GKE metadata server (Workload Identity). Not needed for the emulator.
     fn auth(&self, r: ureq::Request) -> ureq::Request {
         if self.emulator {
             return r;
@@ -311,7 +311,7 @@ impl GcsStore {
         }
     }
 
-    /// Повторы: сетевые ошибки, 429 и 5xx; пауза 100 мс × 2^n (до 3,2 с).
+    /// Retries: network errors, 429 and 5xx; backoff 100 ms × 2^n (up to 3.2 s).
     fn retry<T>(&self, what: &'static str, mut f: impl FnMut() -> Result<T, Fail>) -> EsResult<T> {
         let mut last = String::new();
         let t0 = std::time::Instant::now();
@@ -484,7 +484,7 @@ impl ObjectStore for GcsStore {
     }
 }
 
-/// Хранилище по URL: `file:///path`, `gcs://bucket/prefix?endpoint=http://host:4443`.
+/// Storage by URL: `file:///path`, `gcs://bucket/prefix?endpoint=http://host:4443`.
 pub fn open(url: &str) -> EsResult<Arc<dyn ObjectStore>> {
     if let Some(p) = url.strip_prefix("file://") {
         return Ok(Arc::new(FsStore::new(p)?));

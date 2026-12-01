@@ -1,4 +1,4 @@
-//! Таблица: атомарная публикация, идемпотентная загрузка, удаления, слияния, восстановление после сбоя, шардинг.
+//! Table: atomic publication, idempotent loading, deletes, merges, crash recovery, sharding.
 mod common;
 use cdb_common::hash::hash_u64;
 use cdb_common::mem::MemoryBudget;
@@ -42,7 +42,7 @@ fn reopen(st: Arc<dyn Storage>) -> Arc<Table> {
     Table::open(st, "t", BlockCache::unbounded(64 << 20), ExecCtx::for_tests(4)).unwrap()
 }
 
-/// Модель таблицы: ключ документа → строка (повторная загрузка заменяет строку).
+/// Table model: document key → row (reloading replaces the row).
 #[derive(Default, Clone)]
 struct Model {
     rows: HashMap<Vec<u8>, Vec<Value>>,
@@ -119,11 +119,11 @@ fn queries() -> (Vec<TopNQuery>, Vec<AggQuery>) {
     (t, a)
 }
 
-/// Таблица отвечает так же, как наивная модель.
+/// The table answers the same as the naive model.
 fn check(table: &Table, model: &Model, ctx: &str) {
     let naive = model.naive();
     let snap = table.snapshot();
-    assert_eq!(snap.live_rows(), model.rows.len() as u64, "{ctx}: число живых строк");
+    assert_eq!(snap.live_rows(), model.rows.len() as u64, "{ctx}: live row count");
     let (topn, aggs) = queries();
     for (i, q) in topn.iter().enumerate() {
         assert_eq!(table.topn(q).unwrap(), naive.topn(q), "{ctx}: topn #{i} {:?}", q.filter);
@@ -143,43 +143,43 @@ fn atomic_publish_idempotent_load_and_updates() {
     let table = new_table(st.clone(), 3);
     let mut model = Model::default();
     assert_eq!(table.version(), 1);
-    check(&table, &model, "пустая таблица");
+    check(&table, &model, "empty table");
 
     let rows = gen_rows(3000, 1, "doc-");
     let v = table.write(&batch(&rows)).unwrap();
     assert_eq!(v, 2);
     model.upsert(&rows);
-    check(&table, &model, "первая загрузка");
+    check(&table, &model, "first load");
 
-    // читатель со старым снимком видит прежнюю версию целиком
+    // a reader with an old snapshot sees the previous version in full
     let old = table.snapshot();
-    // повторная загрузка того же батча ничего не дублирует
+    // reloading the same batch duplicates nothing
     table.write(&batch(&rows)).unwrap();
-    check(&table, &model, "повторная загрузка (идемпотентность)");
+    check(&table, &model, "reload (idempotency)");
     assert_eq!(old.version(), 2);
     assert_eq!(old.live_rows(), model.rows.len() as u64);
 
-    // обновление: те же ключи, другие значения + новые строки, несколькими батчами в одной транзакции
+    // update: the same keys, different values + new rows, in several batches within one transaction
     let mut upd = gen_rows(1500, 2, "doc-");
     for (i, r) in upd.iter_mut().enumerate().take(700) {
-        r[0] = rows[i * 3][0].clone(); // существующий ключ
+        r[0] = rows[i * 3][0].clone(); // existing key
     }
     let more = gen_rows(800, 3, "new-");
     let before = table.version();
     let txn = table.begin();
     txn.stage(&batch(&upd[..900])).unwrap();
     txn.stage(&batch(&upd[900..])).unwrap();
-    // до commit читатели ничего не видят
+    // before commit readers see nothing
     assert_eq!(table.version(), before);
     assert_eq!(table.snapshot().live_rows(), model.rows.len() as u64);
     txn.stage(&batch(&more)).unwrap();
     let v = txn.commit().unwrap();
-    assert_eq!(v, before + 1, "три батча — одна версия");
+    assert_eq!(v, before + 1, "three batches — one version");
     model.upsert(&upd);
     model.upsert(&more);
-    check(&table, &model, "обновление + новые строки одной транзакцией");
+    check(&table, &model, "update + new rows in one transaction");
 
-    // дубликаты ключа внутри одного батча: побеждает последняя строка
+    // duplicate keys within a single batch: the last row wins
     let mut dup = gen_rows(50, 4, "dup-");
     let key = dup[0][0].clone();
     for r in dup.iter_mut().take(10) {
@@ -187,27 +187,31 @@ fn atomic_publish_idempotent_load_and_updates() {
     }
     table.write(&batch(&dup)).unwrap();
     model.upsert(&dup);
-    check(&table, &model, "дубликаты внутри батча");
+    check(&table, &model, "duplicates within a batch");
 
-    // отменённая транзакция не оставляет следов
+    // a cancelled transaction leaves no traces
     let files = st.list("t").unwrap().len();
     let txn = table.begin();
     txn.stage(&batch(&gen_rows(500, 9, "abort-"))).unwrap();
     assert!(st.list("t").unwrap().len() > files);
     drop(txn);
-    assert_eq!(st.list("t").unwrap().len(), files, "файлы отменённой загрузки удалены");
-    check(&table, &model, "после отмены");
+    assert_eq!(
+        st.list("t").unwrap().len(),
+        files,
+        "files of the cancelled load are deleted"
+    );
+    check(&table, &model, "after cancel");
 
-    // переоткрытие читает ту же версию
+    // reopening reads the same version
     let v = table.version();
     drop(table);
     let table = reopen(st);
     assert_eq!(table.version(), v);
-    check(&table, &model, "после переоткрытия");
+    check(&table, &model, "after reopen");
     assert!(table.get(key.as_bytes().unwrap()).unwrap().is_some());
     assert!(table.get(b"no-such-key").unwrap().is_none());
     let got = table.get(key.as_bytes().unwrap()).unwrap().unwrap();
-    assert_eq!(got, model.rows[key.as_bytes().unwrap()], "документ целиком");
+    assert_eq!(got, model.rows[key.as_bytes().unwrap()], "whole document");
 }
 
 #[test]
@@ -226,7 +230,7 @@ fn parallel_loading_from_several_threads() {
     let mut model = Model::default();
     parts.iter().for_each(|p| model.upsert(p));
     assert_eq!(table.version(), 2);
-    check(&table, &model, "параллельная загрузка");
+    check(&table, &model, "concurrent load");
 }
 
 #[test]
@@ -241,23 +245,23 @@ fn deletes_and_compaction() {
     }
     assert_eq!(table.snapshot().segment_count(), 14);
 
-    // удаление по предикату
-    let pred = Pred::Eq(1, Value::str("бета"));
+    // delete by predicate
+    let pred = Pred::Eq(1, Value::str("beta"));
     let n = table.delete(&pred).unwrap();
     let naive = model.naive();
     let expect = naive.rows.iter().filter(|r| naive.matches(r, &pred)).count() as u64;
     assert_eq!(n, expect);
-    model.rows.retain(|_, r| r[1] != Value::str("бета"));
-    check(&table, &model, "после удаления");
-    assert_eq!(table.delete(&pred).unwrap(), 0, "повторное удаление ничего не меняет");
+    model.rows.retain(|_, r| r[1] != Value::str("beta"));
+    check(&table, &model, "after delete");
+    assert_eq!(table.delete(&pred).unwrap(), 0, "repeated delete changes nothing");
 
-    // читатель держит снимок, пока идёт слияние
+    // a reader holds a snapshot while a merge runs
     let snap = table.snapshot();
     let before_files = st.list("t").unwrap().len();
     assert_eq!(table.maybe_compact().unwrap(), 2);
     assert!(table.snapshot().segment_count() < 14);
-    check(&table, &model, "после частичного слияния");
-    // старый снимок по-прежнему читается: его сегменты не удалены, пока он жив
+    check(&table, &model, "after partial merge");
+    // the old snapshot is still readable: its segments are not deleted while it is alive
     let q = TopNQuery {
         filter: Pred::All,
         sort: SortSpec {
@@ -272,16 +276,19 @@ fn deletes_and_compaction() {
     let via_old = cdb_engine::query::exec_topn(table.ctx(), table.schema(), &snap.segments(None).unwrap(), &q).unwrap();
     assert_eq!(via_old, model.naive().topn(&q));
     drop(snap);
-    assert!(table.gc() > 0, "после освобождения снимка старые сегменты удаляются");
+    assert!(
+        table.gc() > 0,
+        "after the snapshot is released old segments are deleted"
+    );
 
     assert_eq!(table.compact_all().unwrap(), 2);
-    assert_eq!(table.snapshot().segment_count(), 2, "по одному сегменту на шард");
-    check(&table, &model, "после полного слияния");
+    assert_eq!(table.snapshot().segment_count(), 2, "one segment per shard");
+    check(&table, &model, "after full merge");
     table.gc();
-    // на диске только то, на что ссылается текущая версия: CURRENT + манифест таблицы + (манифест + сегмент) × 2
+    // on disk only what the current version references: CURRENT + table manifest + (manifest + segment) × 2
     let files = st.list("t").unwrap();
-    assert_eq!(files.len(), 6, "{files:?} (до слияния было {before_files})");
-    // удалённые строки физически отброшены
+    assert_eq!(files.len(), 6, "{files:?} (before the merge there were {before_files})");
+    // deleted rows are physically dropped
     assert_eq!(
         table
             .snapshot()
@@ -294,22 +301,22 @@ fn deletes_and_compaction() {
         model.rows.len() as u64
     );
 
-    // удаление всех строк убирает сегменты из манифеста
+    // deleting all rows removes segments from the manifest
     table.delete(&Pred::All).unwrap();
     model.rows.clear();
     assert_eq!(table.snapshot().segment_count(), 0);
-    check(&table, &model, "после удаления всего");
+    check(&table, &model, "after deleting everything");
     let rows = gen_rows(100, 77, "again-");
     table.write(&batch(&rows)).unwrap();
     model.upsert(&rows);
-    check(&table, &model, "загрузка после удаления всего");
+    check(&table, &model, "load after deleting everything");
 }
 
 #[test]
 fn merge_concurrent_with_deletes_and_writes() {
     let st: Arc<dyn Storage> = Arc::new(MemStorage::new());
     let mut o = opts(1);
-    o.merge_max_bytes_per_sec = 400_000; // замедляем слияние, чтобы изменения попали в его середину
+    o.merge_max_bytes_per_sec = 400_000; // slow the merge down so that changes land in its middle
     let table = Table::create(
         st,
         "t",
@@ -337,7 +344,7 @@ fn merge_concurrent_with_deletes_and_writes() {
         let t = &table;
         let h = s.spawn(move || t.compact(0, &ids).unwrap());
         std::thread::sleep(std::time::Duration::from_millis(60));
-        // пока идёт слияние: удаление по предикату и обновление существующих ключей
+        // while the merge runs: delete by predicate and update of existing keys
         t.delete(&Pred::Eq(1, Value::str("alpha"))).unwrap();
         let mut upd = gen_rows(300, 555, "m1-");
         let existing: Vec<Value> = model
@@ -353,9 +360,9 @@ fn merge_concurrent_with_deletes_and_writes() {
         t.write(&batch(&upd)).unwrap();
         model.rows.retain(|_, r| r[1] != Value::str("alpha"));
         model.upsert(&upd);
-        assert!(h.join().unwrap(), "слияние состоялось");
+        assert!(h.join().unwrap(), "the merge took place");
     });
-    check(&table, &model, "слияние одновременно с удалениями и обновлениями");
+    check(&table, &model, "merge concurrent with deletes and updates");
 }
 
 #[test]
@@ -376,25 +383,25 @@ fn background_merger_reduces_segments() {
     drop(merger);
     assert!(
         table.snapshot().segment_count() <= 4,
-        "осталось {} сегментов",
+        "{} segments remained",
         table.snapshot().segment_count()
     );
-    check(&table, &model, "после фонового слияния");
+    check(&table, &model, "after background merge");
 }
 
-/// Обрыв записи в случайной точке: после переоткрытия видна либо старая версия целиком, либо новая
-/// целиком, и на диске нет мусора.
+/// Write interrupted at a random point: after reopening either the old version in full or the new one
+/// in full is visible, and there is no garbage on disk.
 #[test]
 fn crash_at_random_point_leaves_no_trace() {
     let base_rows = gen_rows(1200, 5, "base-");
     let new_rows = {
         let mut r = gen_rows(900, 6, "new-");
         for (i, row) in r.iter_mut().enumerate().take(300) {
-            row[0] = base_rows[i * 2][0].clone(); // часть строк — обновления
+            row[0] = base_rows[i * 2][0].clone(); // some rows are updates
         }
         r
     };
-    // сколько «единиц записи» (байты + операции) тратит успешная операция — точки обрыва покрывают её всю
+    // how many "write units" (bytes + operations) a successful operation spends — crash points cover all of it
     let measure = |op: &dyn Fn(&Table)| -> u64 {
         let mem = Arc::new(MemStorage::new());
         {
@@ -423,17 +430,17 @@ fn crash_at_random_point_leaves_no_trace() {
     let nr2 = new_rows.clone();
     let ops: Vec<Op> = vec![
         (
-            "загрузка",
+            "load",
             Box::new(move |t: &Table| t.write(&batch(&nr)).map(|_| ())),
             Box::new(move |m: &mut Model| m.upsert(&nr2)),
         ),
         (
-            "удаление",
+            "delete",
             Box::new(|t: &Table| t.delete(&Pred::Eq(1, Value::str("alpha"))).map(|_| ())),
             Box::new(|m: &mut Model| m.rows.retain(|_, r| r[1] != Value::str("alpha"))),
         ),
         (
-            "слияние",
+            "merge",
             Box::new(|t: &Table| t.compact_all().map(|_| ())),
             Box::new(|_m: &mut Model| {}),
         ),
@@ -454,7 +461,7 @@ fn crash_at_random_point_leaves_no_trace() {
                 reopen(mem.clone());
                 mem.list("t").unwrap()
             };
-            // точка обрыва: случайное число байт записи, включая самые ранние и самые поздние
+            // crash point: a random number of written bytes, including the earliest and the latest
             let budget = match it {
                 0 => 0,
                 1 => 1,
@@ -473,33 +480,33 @@ fn crash_at_random_point_leaves_no_trace() {
                 .unwrap();
                 op(&t)
             };
-            // «перезапуск процесса»: открываем таблицу заново на исправном хранилище
+            // "process restart": reopen the table on a healthy storage
             let t = reopen(mem.clone());
             match result {
                 Ok(()) => {
-                    // Ok означает, что версия опубликована; сбой мог случиться позже, при уборке старых файлов —
-                    // тогда мусор убирает восстановление (проверяется ниже)
+                    // Ok means the version was published; a failure could have happened later, while cleaning old files —
+                    // then recovery removes the garbage (checked below)
                     apply(&mut model);
                     completed += 1;
                 }
                 Err(e) => {
-                    assert!(matches!(e, Error::Injected(_)), "{name}: неожиданная ошибка {e}");
+                    assert!(matches!(e, Error::Injected(_)), "{name}: unexpected error {e}");
                     crashed += 1;
                     if t.version() == 3 {
-                        // точка фиксации не пройдена: видна прежняя версия, мусора нет
+                        // commit point not passed: the previous version is visible, no garbage
                         assert_eq!(
                             mem.list("t").unwrap(),
                             clean_files,
-                            "{name}, обрыв на {budget} байт: остался мусор"
+                            "{name}, crash at {budget} bytes: garbage remained"
                         );
                     } else {
-                        // сбой случился уже после атомарной публикации (во время уборки) — версия новая целиком
+                        // the failure happened after atomic publication (during cleanup) — the version is new in full
                         apply(&mut model);
                     }
                 }
             }
-            check(&t, &model, &format!("{name}, обрыв на {budget} из ~{total} байт"));
-            // после восстановления на диске ровно те файлы, на которые ссылается текущая версия
+            check(&t, &model, &format!("{name}, crash at {budget} of ~{total} bytes"));
+            // after recovery on disk there are exactly the files the current version references
             let files = mem.list("t").unwrap();
             let snap = t.snapshot();
             let expected = 2 + snap
@@ -515,13 +522,13 @@ fn crash_at_random_point_leaves_no_trace() {
                         .sum::<usize>()
                 })
                 .sum::<usize>();
-            assert_eq!(files.len(), expected, "{name}, обрыв на {budget}: {files:?}");
+            assert_eq!(files.len(), expected, "{name}, crash at {budget}: {files:?}");
             assert!(!files.iter().any(|f| f.ends_with(".tmp")));
         }
     }
     assert!(
         crashed >= 100 && completed >= 3,
-        "обрывов {crashed}, успешных {completed}"
+        "crashes {crashed}, successes {completed}"
     );
 }
 
@@ -548,9 +555,9 @@ fn crash_recovery_on_local_disk() {
         assert_eq!(
             fs.list("t").unwrap(),
             files_before,
-            "недописанные файлы удалены при открытии"
+            "partially written files removed on open"
         );
-        check(&t, &model, "локальный диск после сбоя");
+        check(&t, &model, "local disk after failure");
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -596,7 +603,7 @@ fn text_policies_and_ingest_errors() {
         .with(
             1,
             Array::Str {
-                values: StrVec::from_iter(["cafe\u{301}".as_bytes(), &[0xff, b'x'], "Клиника".as_bytes()]),
+                values: StrVec::from_iter(["cafe\u{301}".as_bytes(), &[0xff, b'x'], "Κλινική".as_bytes()]),
                 validity: None,
             },
         )
@@ -613,11 +620,11 @@ fn text_policies_and_ingest_errors() {
         err.contains("column 'name', row 1") && err.contains("invalid UTF-8"),
         "{err}"
     );
-    assert_eq!(strict.version(), 1, "неудачная загрузка не публикуется");
+    assert_eq!(strict.version(), 1, "a failed load is not published");
     let lenient = mk(Utf8Policy::Replace);
     lenient.write(&b).unwrap();
     assert_eq!(lenient.get(b"b").unwrap().unwrap()[1], Value::str("\u{fffd}x"));
-    // NFC: «e + ́» хранится как «é», поиск по нормализованной форме находит строку
+    // NFC: "e + ́" is stored as "é", search by the normalized form finds the row
     assert_eq!(lenient.get(b"a").unwrap().unwrap()[1], Value::str("café"));
     let q = AggQuery {
         filter: Pred::Eq(1, Value::str("café")),
@@ -629,7 +636,7 @@ fn text_policies_and_ingest_errors() {
     };
     assert_eq!(lenient.agg(&q).unwrap().total, 1);
 
-    // ошибки загрузки: нет ключа, null в ключе, неизвестная колонка, неверный тип
+    // load errors: no key, null in key, unknown column, wrong type
     let t = mk(Utf8Policy::Reject);
     let no_key = Batch::new(1).with(
         2,
@@ -656,7 +663,7 @@ fn text_policies_and_ingest_errors() {
     assert_eq!(t.version(), 1);
     assert_eq!(t.snapshot().live_rows(), 0);
 
-    // бюджет памяти загрузки: отказ с понятной ошибкой, таблица не меняется
+    // load memory budget: refusal with a clear error, the table does not change
     let st: Arc<dyn Storage> = Arc::new(MemStorage::new());
     let tight = ExecCtx::new(2, MemoryBudget::new(8 << 20, 4 << 20, 4 << 20, 1024), 1_000_000, false).unwrap();
     let t = Table::create(
@@ -673,7 +680,7 @@ fn text_policies_and_ingest_errors() {
     assert_eq!(t.version(), 1);
 }
 
-/// Этап 6: результат на 1 шарде и на N шардах совпадает (top-N, агрегации, точный общий счётчик).
+/// Stage 6: the result on 1 shard and on N shards matches (top-N, aggregations, exact total count).
 #[test]
 fn one_shard_and_many_shards_give_identical_results() {
     let rows = gen_rows(5000, 11, "doc-");
@@ -692,14 +699,14 @@ fn one_shard_and_many_shards_give_identical_results() {
     for shards in [1u32, 2, 5, 16] {
         let st: Arc<dyn Storage> = Arc::new(MemStorage::new());
         let t = new_table(st, shards);
-        // загрузка порциями разного размера: раскладка по сегментам у таблиц разная
+        // loading in portions of different sizes: segment layout differs between tables
         for chunk in rows.chunks(700 + shards as usize * 100) {
             t.write(&batch(chunk)).unwrap();
         }
         t.write(&batch(&upd)).unwrap();
         t.delete(&Pred::Eq(2, Value::str("owner-007"))).unwrap();
-        check(&t, &model, &format!("{shards} шардов"));
-        // строки действительно разложены по шардам по хешу ключа
+        check(&t, &model, &format!("{shards} shards"));
+        // rows are indeed distributed across shards by key hash
         let snap = t.snapshot();
         let per: Vec<u64> = snap
             .shards
@@ -719,7 +726,7 @@ fn one_shard_and_many_shards_give_identical_results() {
             let avg = model.rows.len() as f64 / shards as f64;
             assert!(
                 per.iter().all(|c| (*c as f64) > avg * 0.6 && (*c as f64) < avg * 1.4),
-                "перекос по шардам: {per:?}"
+                "shard skew: {per:?}"
             );
             let key = rows[17][0].as_bytes().unwrap();
             let sh = route(key, shards);
@@ -732,12 +739,12 @@ fn one_shard_and_many_shards_give_identical_results() {
                     .iter()
                     .map(|v| v.filter(&pred).unwrap().len())
                     .sum();
-                assert_eq!(found, (s as u32 == sh) as u64, "ключ лежит только в своём шарде");
+                assert_eq!(found, (s as u32 == sh) as u64, "the key lies only in its own shard");
             }
         }
         tables.push(t);
     }
-    // прямое сравнение таблиц между собой: страницы совпадают бит-в-бит, включая порядок при равных значениях
+    // direct comparison of tables with each other: pages match bit for bit, including order on equal values
     let (topn, aggs) = queries();
     for q in &topn {
         let first = tables[0].topn(q).unwrap();
@@ -748,43 +755,39 @@ fn one_shard_and_many_shards_give_identical_results() {
     for q in &aggs {
         let first = tables[0].agg(q).unwrap();
         for t in &tables[1..] {
-            assert_agg_eq(&t.agg(q).unwrap(), &first, "1 шард против N");
+            assert_agg_eq(&t.agg(q).unwrap(), &first, "1 shard vs N");
         }
     }
 }
 
-/// Кэш результатов: повторный запрос отдаётся из кэша, а после публикации новой версии (загрузка, удаление,
-/// слияние) ответ всегда соответствует новым данным.
+/// Result cache: a repeated query is served from the cache, and after a new version is published (load, delete,
+/// merge) the answer always corresponds to the new data.
 #[test]
 fn result_cache_never_serves_stale_versions() {
     let st: Arc<dyn Storage> = Arc::new(MemStorage::new());
     let table = new_table(st, 2);
-    table.set_result_cache(8); // маленькая вместимость: проверяем и вытеснение
+    table.set_result_cache(8); // small capacity: eviction is tested too
     let mut model = Model::default();
     for round in 0..4u64 {
         let rows = gen_rows(600, 900 + round, &format!("rc{round}-"));
         table.write(&batch(&rows)).unwrap();
         model.upsert(&rows);
+        check(&table, &model, &format!("result cache, round {round}: first pass"));
         check(
             &table,
             &model,
-            &format!("кэш результатов, раунд {round}: первый проход"),
-        );
-        check(
-            &table,
-            &model,
-            &format!("кэш результатов, раунд {round}: второй проход (из кэша)"),
+            &format!("result cache, round {round}: second pass (from cache)"),
         );
         if round == 1 {
             table.delete(&Pred::Eq(1, Value::str("alpha"))).unwrap();
             model.rows.retain(|_, r| r[1] != Value::str("alpha"));
-            check(&table, &model, "кэш результатов: после удаления");
+            check(&table, &model, "result cache: after delete");
         }
         if round == 2 {
             table.compact_all().unwrap();
-            check(&table, &model, "кэш результатов: после слияния");
+            check(&table, &model, "result cache: after merge");
         }
     }
     table.set_result_cache(0);
-    check(&table, &model, "кэш результатов выключен");
+    check(&table, &model, "result cache disabled");
 }

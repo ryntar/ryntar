@@ -52,6 +52,6 @@ apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata: {name: {{ .Release.Name }}-master}
 spec:
-  # кворум Raft: недоступным может быть только меньшинство
+  # Raft quorum: only a minority may be unavailable
   minAvailable: {{ add1 (div (int .Values.master.replicas) 2) }}
   selector: {matchLabels: {app: coredb, role: master}}

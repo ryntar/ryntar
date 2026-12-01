@@ -1,5 +1,5 @@
 {
- "title": "coredb — кластер",
+ "title": "coredb — cluster",
  "uid": "coredb-cluster",
  "schemaVersion": 39,
  "version": 1,
@@ -21,7 +21,7 @@
  "panels": [
   {
    "type": "row",
-   "title": "Кластер",
+   "title": "Cluster",
    "id": 1,
    "gridPos": {
     "h": 1,
@@ -33,7 +33,7 @@
   },
   {
    "type": "stat",
-   "title": "Статус",
+   "title": "Status",
    "id": 2,
    "datasource": {
     "type": "prometheus",
@@ -101,7 +101,7 @@
   },
   {
    "type": "stat",
-   "title": "Узлы живые",
+   "title": "Nodes alive",
    "id": 3,
    "datasource": {
     "type": "prometheus",
@@ -154,7 +154,7 @@
   },
   {
    "type": "stat",
-   "title": "Узлы мёртвые",
+   "title": "Nodes dead",
    "id": 4,
    "datasource": {
     "type": "prometheus",
@@ -207,7 +207,7 @@
   },
   {
    "type": "stat",
-   "title": "Шарды активные",
+   "title": "Active shards",
    "id": 5,
    "datasource": {
     "type": "prometheus",
@@ -260,7 +260,7 @@
   },
   {
    "type": "stat",
-   "title": "Шарды init/unassigned",
+   "title": "Shards init/unassigned",
    "id": 6,
    "datasource": {
     "type": "prometheus",
@@ -313,7 +313,7 @@
   },
   {
    "type": "stat",
-   "title": "Лидер Raft",
+   "title": "Raft leader",
    "id": 7,
    "datasource": {
     "type": "prometheus",
@@ -333,10 +333,10 @@
        "type": "value",
        "options": {
         "0": {
-         "text": "нет"
+         "text": "none"
         },
         "1": {
-         "text": "есть"
+         "text": "present"
         }
        }
       }
@@ -378,7 +378,7 @@
   },
   {
    "type": "timeseries",
-   "title": "Копии шардов по узлам",
+   "title": "Shard copies per node",
    "id": 8,
    "datasource": {
     "type": "prometheus",
@@ -416,7 +416,7 @@
   },
   {
    "type": "timeseries",
-   "title": "Срок Raft / версия состояния",
+   "title": "Raft term / state version",
    "id": 9,
    "datasource": {
     "type": "prometheus",
@@ -464,7 +464,7 @@
   },
   {
    "type": "row",
-   "title": "Запросы",
+   "title": "Requests",
    "id": 10,
    "gridPos": {
     "h": 1,
@@ -476,7 +476,7 @@
   },
   {
    "type": "timeseries",
-   "title": "Запросы/с по видам",
+   "title": "Requests/s by kind",
    "id": 11,
    "datasource": {
     "type": "prometheus",
@@ -514,7 +514,7 @@
   },
   {
    "type": "timeseries",
-   "title": "Ошибки/с по типу",
+   "title": "Errors/s by type",
    "id": 12,
    "datasource": {
     "type": "prometheus",
@@ -557,7 +557,7 @@
   },
   {
    "type": "timeseries",
-   "title": "Задержка p50 по видам",
+   "title": "Latency p50 by kind",
    "id": 13,
    "datasource": {
     "type": "prometheus",
@@ -595,7 +595,7 @@
   },
   {
    "type": "timeseries",
-   "title": "Задержка p95 по видам",
+   "title": "Latency p95 by kind",
    "id": 14,
    "datasource": {
     "type": "prometheus",
@@ -633,7 +633,7 @@
   },
   {
    "type": "timeseries",
-   "title": "Задержка p99 по видам",
+   "title": "Latency p99 by kind",
    "id": 15,
    "datasource": {
     "type": "prometheus",
@@ -671,7 +671,7 @@
   },
   {
    "type": "timeseries",
-   "title": "Стадия query по индексам (p95)",
+   "title": "Query stage by index (p95)",
    "id": 16,
    "datasource": {
     "type": "prometheus",
@@ -709,7 +709,7 @@
   },
   {
    "type": "timeseries",
-   "title": "Самые медленные шарды (p99)",
+   "title": "Slowest shards (p99)",
    "id": 17,
    "datasource": {
     "type": "prometheus",
@@ -785,7 +785,7 @@
   },
   {
    "type": "timeseries",
-   "title": "Медленные запросы/с (slow log)",
+   "title": "Slow queries/s (slow log)",
    "id": 19,
    "datasource": {
     "type": "prometheus",
@@ -823,7 +823,7 @@
   },
   {
    "type": "row",
-   "title": "Запись и репликация",
+   "title": "Writes and replication",
    "id": 20,
    "gridPos": {
     "h": 1,
@@ -835,7 +835,7 @@
   },
   {
    "type": "timeseries",
-   "title": "Документы в индексах",
+   "title": "Documents in indices",
    "id": 21,
    "datasource": {
     "type": "prometheus",
@@ -873,7 +873,7 @@
   },
   {
    "type": "timeseries",
-   "title": "Буфер записи / давление индексации",
+   "title": "Write buffer / indexing pressure",
    "id": 22,
    "datasource": {
     "type": "prometheus",
@@ -904,24 +904,24 @@
    "targets": [
     {
      "expr": "sum by (pod) (coredb_indexing_pressure_bytes)",
-     "legendFormat": "{{pod}} в работе",
+     "legendFormat": "{{pod}} in flight",
      "refId": "A"
     },
     {
      "expr": "max(coredb_indexing_pressure_limit_bytes)",
-     "legendFormat": "лимит",
+     "legendFormat": "limit",
      "refId": "B"
     },
     {
      "expr": "sum(rate(coredb_indexing_pressure_rejections[5m]))",
-     "legendFormat": "отказы/с",
+     "legendFormat": "rejections/s",
      "refId": "C"
     }
    ]
   },
   {
    "type": "timeseries",
-   "title": "Задержка реплик (p95)",
+   "title": "Replica lag (p95)",
    "id": 23,
    "datasource": {
     "type": "prometheus",
@@ -959,7 +959,7 @@
   },
   {
    "type": "timeseries",
-   "title": "Публикации, сбои репликации, восстановления",
+   "title": "Publishes, replication failures, recoveries",
    "id": 24,
    "datasource": {
     "type": "prometheus",
@@ -990,24 +990,24 @@
    "targets": [
     {
      "expr": "sum(rate(coredb_publishes_total[5m]))",
-     "legendFormat": "публикаций/с",
+     "legendFormat": "publishes/s",
      "refId": "A"
     },
     {
      "expr": "sum by (kind) (rate(coredb_replication_failures_total[5m]))",
-     "legendFormat": "сбои {{kind}}",
+     "legendFormat": "failures {{kind}}",
      "refId": "B"
     },
     {
      "expr": "sum by (result) (rate(coredb_shard_recoveries_total[5m]))",
-     "legendFormat": "восстановления {{result}}",
+     "legendFormat": "recoveries {{result}}",
      "refId": "C"
     }
    ]
   },
   {
    "type": "timeseries",
-   "title": "Сегменты по индексам",
+   "title": "Segments by index",
    "id": 25,
    "datasource": {
     "type": "prometheus",
@@ -1045,7 +1045,7 @@
   },
   {
    "type": "timeseries",
-   "title": "Документы в буфере (не в сегментах)",
+   "title": "Documents in buffer (not in segments)",
    "id": 26,
    "datasource": {
     "type": "prometheus",
@@ -1083,7 +1083,7 @@
   },
   {
    "type": "row",
-   "title": "Ресурсы, кэш, хранилище",
+   "title": "Resources, cache, storage",
    "id": 27,
    "gridPos": {
     "h": 1,
@@ -1095,7 +1095,7 @@
   },
   {
    "type": "timeseries",
-   "title": "Память",
+   "title": "Memory",
    "id": 28,
    "datasource": {
     "type": "prometheus",
@@ -1131,19 +1131,19 @@
     },
     {
      "expr": "max by (pod) (coredb_memory_tracked_bytes)",
-     "legendFormat": "{{pod}} учтено",
+     "legendFormat": "{{pod}} accounted",
      "refId": "B"
     },
     {
      "expr": "max by (pod) (coredb_memory_limit_bytes)",
-     "legendFormat": "{{pod}} лимит",
+     "legendFormat": "{{pod}} limit",
      "refId": "C"
     }
    ]
   },
   {
    "type": "timeseries",
-   "title": "Диск и дескрипторы",
+   "title": "Disk and descriptors",
    "id": 29,
    "datasource": {
     "type": "prometheus",
@@ -1174,14 +1174,14 @@
    "targets": [
     {
      "expr": "max by (pod) (coredb_disk_used_bytes)",
-     "legendFormat": "{{pod}} диск",
+     "legendFormat": "{{pod}} disk",
      "refId": "A"
     }
    ]
   },
   {
    "type": "timeseries",
-   "title": "Кэши: доля попаданий",
+   "title": "Caches: hit ratio",
    "id": 30,
    "datasource": {
     "type": "prometheus",
@@ -1219,7 +1219,7 @@
   },
   {
    "type": "timeseries",
-   "title": "Кэши: объём",
+   "title": "Caches: size",
    "id": 31,
    "datasource": {
     "type": "prometheus",
@@ -1255,14 +1255,14 @@
     },
     {
      "expr": "sum(coredb_cache_bytes)",
-     "legendFormat": "блочный",
+     "legendFormat": "block",
      "refId": "B"
     }
    ]
   },
   {
    "type": "timeseries",
-   "title": "Хранилище: операции/с",
+   "title": "Storage: operations/s",
    "id": 32,
    "datasource": {
     "type": "prometheus",
@@ -1298,14 +1298,14 @@
     },
     {
      "expr": "sum by (op) (rate(coredb_storage_retries_total[1m]))",
-     "legendFormat": "повторы {{op}}",
+     "legendFormat": "retries {{op}}",
      "refId": "B"
     }
    ]
   },
   {
    "type": "timeseries",
-   "title": "Хранилище: задержка p95",
+   "title": "Storage: latency p95",
    "id": 33,
    "datasource": {
     "type": "prometheus",
@@ -1343,7 +1343,7 @@
   },
   {
    "type": "timeseries",
-   "title": "Открытые файлы",
+   "title": "Open files",
    "id": 34,
    "datasource": {
     "type": "prometheus",
@@ -1381,7 +1381,7 @@
   },
   {
    "type": "timeseries",
-   "title": "Доступность хранилища",
+   "title": "Storage availability",
    "id": 35,
    "datasource": {
     "type": "prometheus",

@@ -1,4 +1,4 @@
-//! Репликация: доставка сегментов, проверка контрольных сумм, атомарное переключение, отказ узла.
+//! Replication: segment delivery, checksum verification, atomic switch, node failure.
 mod common;
 use cdb_common::{Error, Result};
 use cdb_engine::agg::{AggArg, AggFunc, AggSpec};
@@ -72,7 +72,7 @@ fn upsert(m: &mut HashMap<Vec<u8>, Vec<Value>>, rows: &[Vec<Value>]) {
     }
 }
 
-/// Несколько «узлов» в одном процессе; один выключается — чтение продолжается с реплики.
+/// Several "nodes" in one process; one is shut down — reads continue from a replica.
 #[test]
 fn reads_survive_node_failure() {
     let c = InProcessCluster::create(3, "t", schema(), opts(4), 1, ExecCtx::for_tests(4)).unwrap();
@@ -80,21 +80,21 @@ fn reads_survive_node_failure() {
     let rows = gen_rows(4000, 1, "doc-");
     c.write(&to_batch(&schema(), &rows)).unwrap();
     upsert(&mut model, &rows);
-    check(&c, &model, "все узлы живы");
+    check(&c, &model, "all nodes alive");
 
-    // каждый шард лежит на двух узлах, каждый узел хранит только свои шарды
+    // each shard lives on two nodes, each node holds only its own shards
     let placement = c.catalog.placement("t").unwrap();
     assert!(placement.shards.iter().all(|r| r.len() == 2));
     for n in &c.nodes {
         assert!(
             n.hosted().len() < 4,
-            "узел {} хранит не все шарды: {:?}",
+            "node {} does not hold all shards: {:?}",
             n.id,
             n.hosted()
         );
         for s in 0..4u32 {
             let has = !n.storage.list(&manifest::shard_dir("t", s)).unwrap().is_empty();
-            assert_eq!(has, n.hosted().contains(&s), "узел {} шард {s}", n.id);
+            assert_eq!(has, n.hosted().contains(&s), "node {} shard {s}", n.id);
         }
         assert_eq!(n.version(), Some(2));
     }
@@ -105,18 +105,18 @@ fn reads_survive_node_failure() {
         let (_, served) = c.route().unwrap();
         assert!(
             !served.contains(&dead),
-            "выключенный узел {dead} не обслуживает чтение: {served:?}"
+            "shut-down node {dead} does not serve reads: {served:?}"
         );
-        check(&c, &model, &format!("узел {dead} выключен"));
+        check(&c, &model, &format!("node {dead} shut down"));
         c.revive(dead).unwrap();
     }
     assert_eq!(
         c.route().unwrap().1,
         served_before,
-        "после возврата узлов маршрутизация прежняя"
+        "after nodes return, routing is the same as before"
     );
 
-    // два узла из трёх при RF=2: часть шардов недоступна — понятная ошибка, не паника
+    // two of three nodes with RF=2: some shards are unavailable — a clear error, not a panic
     c.kill(0);
     c.kill(1);
     let q = TopNQuery {
@@ -135,10 +135,10 @@ fn reads_survive_node_failure() {
     assert!(e.to_string().contains("no live replica"));
     c.revive(0).unwrap();
     c.revive(1).unwrap();
-    check(&c, &model, "все узлы снова в строю");
+    check(&c, &model, "all nodes back in service");
 }
 
-/// Запись при выключенном узле: после возвращения он докачивает только недостающее и атомарно переключается.
+/// Write while a node is shut down: after it returns it downloads only what is missing and switches atomically.
 #[test]
 fn lagging_replica_catches_up_incrementally() {
     let c = InProcessCluster::create(3, "t", schema(), opts(3), 1, ExecCtx::for_tests(4)).unwrap();
@@ -148,7 +148,7 @@ fn lagging_replica_catches_up_incrementally() {
     upsert(&mut model, &a);
 
     c.kill(2);
-    // пока узел 2 выключен: новая загрузка (с обновлениями) и удаление
+    // while node 2 is shut down: a new load (with updates) and a deletion
     let mut b = gen_rows(1500, 11, "b-");
     for (i, r) in b.iter_mut().enumerate().take(400) {
         r[0] = a[i * 2][0].clone();
@@ -157,12 +157,12 @@ fn lagging_replica_catches_up_incrementally() {
     upsert(&mut model, &b);
     c.delete(&Pred::Eq(1, Value::str("alpha"))).unwrap();
     model.retain(|_, r| r[1] != Value::str("alpha"));
-    check(&c, &model, "узел 2 выключен, записи продолжаются");
+    check(&c, &model, "node 2 shut down, writes continue");
     let lagging = c.nodes[2].version().unwrap();
-    assert_eq!(lagging, 2, "выключенный узел остался на старой версии");
+    assert_eq!(lagging, 2, "the shut-down node stayed on the old version");
     assert_eq!(c.catalog.table_version("t").unwrap(), 4);
 
-    // вернувшийся, но ещё не догнавший узел не участвует в чтении
+    // a node that has returned but not yet caught up does not take part in reads
     c.detector.mark_up(2);
     assert!(!c.route().unwrap().1.contains(&2) || c.nodes[2].version() == Some(4));
     let files_before = c.nodes[2].storage.list("t").unwrap().len();
@@ -170,21 +170,21 @@ fn lagging_replica_catches_up_incrementally() {
     assert_eq!(stats.version, 4);
     assert!(
         stats.files_copied > 0 && stats.files_present > 0,
-        "докачано только недостающее: {stats:?}"
+        "only what was missing was downloaded: {stats:?}"
     );
     assert_eq!(c.nodes[2].version(), Some(4));
     assert!(c.nodes[2].storage.list("t").unwrap().len() >= files_before);
-    // повторная синхронизация ничего не копирует
+    // repeated synchronization copies nothing
     assert_eq!(c.sync_node(&c.nodes[2]).unwrap().files_copied, 0);
-    // теперь выключаем остальных по очереди — узел 2 отдаёт свои шарды с актуальными данными
+    // now shut down the others one by one — node 2 serves its shards with up-to-date data
     for dead in [0u32, 1] {
         c.kill(dead);
-        check(&c, &model, &format!("узел {dead} выключен, узел 2 догнал"));
+        check(&c, &model, &format!("node {dead} shut down, node 2 caught up"));
         c.revive(dead).unwrap();
     }
-    // слияние на первичной копии тоже доезжает до реплик; старые файлы на узлах убираются при переоткрытии
+    // a merge on the primary copy also reaches the replicas; old files on the nodes are cleaned up on reopen
     c.compact_all().unwrap();
-    check(&c, &model, "после слияния");
+    check(&c, &model, "after merge");
     for n in &c.nodes {
         let segs: usize = n
             .storage
@@ -193,16 +193,11 @@ fn lagging_replica_catches_up_incrementally() {
             .iter()
             .filter(|f| f.ends_with(".seg"))
             .count();
-        assert_eq!(
-            segs,
-            n.hosted().len(),
-            "узел {}: по одному сегменту на размещённый шард",
-            n.id
-        );
+        assert_eq!(segs, n.hosted().len(), "node {}: one segment per placed shard", n.id);
     }
 }
 
-/// Источник, портящий данные при передаче.
+/// A source that corrupts data in transit.
 struct Corrupting {
     inner: Arc<dyn Storage>,
     on: AtomicBool,
@@ -212,7 +207,7 @@ impl Storage for Corrupting {
         let mut b = self.inner.read_at(p, o, l)?;
         if self.on.load(Ordering::Relaxed) && p.ends_with(".seg") && o == 0 && b.len() > 100 {
             let mid = b.len() / 2;
-            b[mid] ^= 0x40; // один перевёрнутый бит в середине сегмента
+            b[mid] ^= 0x40; // one flipped bit in the middle of the segment
         }
         Ok(b)
     }
@@ -269,13 +264,13 @@ fn corrupted_transfer_is_rejected_and_replica_keeps_old_version() {
         matches!(e, Error::Corrupt(_)) && e.to_string().contains("checksum"),
         "{e}"
     );
-    // реплика осталась на прежней версии целиком; повреждённый файл не появился
+    // the replica stayed on the previous version in full; no corrupted file appeared
     assert_eq!(manifest::read_current(&*dst, "t").unwrap(), Some(2));
     assert_eq!(dst.list("t").unwrap(), files_before);
     let replica = Table::open(dst.clone(), "t", BlockCache::unbounded(8 << 20), ctx.clone()).unwrap();
     assert_eq!((replica.version(), replica.snapshot().live_rows()), (2, 1000));
 
-    // исправный канал: реплика переключается на новую версию
+    // healthy channel: the replica switches to the new version
     bad.on.store(false, Ordering::Relaxed);
     let s = replicate_shards(&bad, &*dst, "t", &[0, 1]).unwrap();
     assert_eq!(s.version, 3);
@@ -298,7 +293,7 @@ fn corrupted_transfer_is_rejected_and_replica_keeps_old_version() {
     assert!(replicate_shards(&*src, &*dst, "t", &[9]).is_err());
 }
 
-/// Обрыв доставки на середине: реплика остаётся на старой версии, после повторной синхронизации догоняет.
+/// Delivery interrupted midway: the replica stays on the old version and catches up after a repeated sync.
 #[test]
 fn interrupted_replication_is_invisible() {
     use cdb_format::storage::FaultyStorage;
@@ -322,16 +317,16 @@ fn interrupted_replication_is_invisible() {
         if replicate_shards(&*src, &faulty, "t", &[0, 1]).is_ok() {
             break;
         }
-        // недокачанная версия не видна: CURRENT прежний, таблица открывается и отдаёт старые данные
+        // the partially downloaded version is not visible: CURRENT is unchanged, the table opens and serves the old data
         let t = Table::open(dst.clone(), "t", BlockCache::unbounded(8 << 20), ctx.clone()).unwrap();
         assert_eq!(
             (t.version(), t.snapshot().live_rows()),
             (2, 600),
-            "обрыв на {budget} байт"
+            "interrupted at {budget} bytes"
         );
         assert!(
             !dst.list("t").unwrap().iter().any(|f| f.ends_with(".tmp")),
-            "восстановление убрало недокачанные файлы"
+            "recovery removed the partially downloaded files"
         );
     }
     replicate_shards(&*src, &*dst, "t", &[0, 1]).unwrap();

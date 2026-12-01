@@ -1,4 +1,4 @@
-ES_URL=http://localhost:9201 SIZE=large seed=20251201: 10 индексов, 2965800 документов
+ES_URL=http://localhost:9201 SIZE=large seed=20251201: 10 indices, 2965800 documents
   hedis_scorecard_2024_20240115083000                      1200000 docs  1 shard(s)  23.688s
   hedis_scorecard_2025_20250115083000                      1200000 docs  3 shard(s)  27.44s
   medical_expense_2024_20240115083000                       240000 docs  3 shard(s)  5.433s
@@ -9,8 +9,8 @@ ES_URL=http://localhost:9201 SIZE=large seed=20251201: 10 индексов, 2965
   provider_polygon_shape_2025_20250115083000                   900 docs  3 shard(s)  20ms
   entities_search_20250301000000                             15000 docs  1 shard(s)  154ms
   report_metrics_index_20250301000000                         9000 docs  3 shard(s)  105ms
-refresh + forcemerge(1 сегмент) + алиасы...
-готово за 3m2s
+refresh + forcemerge(1 segment) + aliases...
+done in 3m2s
 real 182.18
 user 102.05
 sys 3.20

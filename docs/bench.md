@@ -1,39 +1,39 @@
-# Бенчмарки
+# Benchmarks
 
-Машина: Apple Silicon (10 ядер, 16 ГБ RAM), macOS, rustc 1.100, профиль `bench` (release, thin LTO).
-Все цифры получены запуском `cargo bench` / `coredb bench` в этой рабочей копии; дата — 2026-12-01.
+Machine: Apple Silicon (10 cores, 16 GB RAM), macOS, rustc 1.100, `bench` profile (release, thin LTO).
+All figures were obtained by running `cargo bench` / `coredb bench` in this working copy; date — 2026-12-01.
 
-## Этап 1 — основа (`cargo bench -p cdb-common`)
+## Stage 1 — foundation (`cargo bench -p cdb-common`)
 
-| бенчмарк | время |
+| benchmark | time |
 |---|---|
-| `log!` при выключенном уровне | 0,23 нс |
-| `log!` JSON, 3 поля, запись в sink | 178 нс, 0 выделений (тест `log_noalloc`) |
-| `Histogram::observe` | 2,2 нс |
-| `MemoryBudget::reserve` + release | 6,8 нс |
-| `hash_bytes` (17 байт) | 7,0 нс |
-| старт `coredb serve` до готовности | 0,17 мс (поле `startup_ms` в логе) |
+| `log!` with the level disabled | 0,23 ns |
+| `log!` JSON, 3 fields, write to sink | 178 ns, 0 allocations (test `log_noalloc`) |
+| `Histogram::observe` | 2,2 ns |
+| `MemoryBudget::reserve` + release | 6,8 ns |
+| `hash_bytes` (17 bytes) | 7,0 ns |
+| `coredb serve` start until ready | 0,17 ms (the `startup_ms` field in the log) |
 
-## Этап 2 — кодеки и формат сегмента
+## Stage 2 — codecs and segment format
 
-### Размер: байт на значение double (блок 65 536 значений), `cargo bench -p cdb-codec`
+### Size: bytes per double value (block of 65,536 values), `cargo bench -p cdb-codec`
 
-| набор данных | auto | ALP-lite | BSS+lz4 | BSS+zstd | XOR | XOR+lz4 | raw+zstd | raw |
+| dataset | auto | ALP-lite | BSS+lz4 | BSS+zstd | XOR | XOR+lz4 | raw+zstd | raw |
 |---|---|---|---|---|---|---|---|---|
-| decimal2 (цены, 2 знака) | **2,50** | 2,50 | 7,04 | 5,11 | 7,80 | 6,15 | 4,09 | 8,00 |
-| rate4 (доли, 4 знака) | **1,75** | 1,75 | 7,03 | 6,75 | 7,97 | 7,97 | 2,69 | 8,00 |
-| int_as_f64 (целые в double) | **1,63** | 1,63 | 2,04 | 1,66 | 2,97 | 2,97 | 2,21 | 8,00 |
-| ratio_noise (a/b, «настоящие» double) | 7,48 | 11,92 | 7,48 | 7,07 | 8,36 | 8,36 | **6,02** | 8,00 |
-| runs (серии повторов) | **0,00** | 0,01 | 0,04 | 0,01 | 1,01 | 0,01 | 0,01 | 8,00 |
+| decimal2 (prices, 2 decimals) | **2,50** | 2,50 | 7,04 | 5,11 | 7,80 | 6,15 | 4,09 | 8,00 |
+| rate4 (rates, 4 decimals) | **1,75** | 1,75 | 7,03 | 6,75 | 7,97 | 7,97 | 2,69 | 8,00 |
+| int_as_f64 (integers in double) | **1,63** | 1,63 | 2,04 | 1,66 | 2,97 | 2,97 | 2,21 | 8,00 |
+| ratio_noise (a/b, "real" doubles) | 7,48 | 11,92 | 7,48 | 7,07 | 8,36 | 8,36 | **6,02** | 8,00 |
+| runs (runs of repeats) | **0,00** | 0,01 | 0,04 | 0,01 | 1,01 | 0,01 | 0,01 | 8,00 |
 
-Вывод (ADR-0002): ALP-lite в 2–4 раза компактнее BSS и XOR на десятичных данных и при этом самый быстрый при
-чтении; на «настоящих» double автовыбор уходит в BSS + общее сжатие. XOR не выиграл ни на одном наборе.
+Conclusion (ADR-0002): ALP-lite is 2–4 times more compact than BSS and XOR on decimal data and is also the fastest at
+reading; on "real" doubles auto-selection falls back to BSS + general-purpose compression. XOR did not win on any dataset.
 
-### Скорость кодеков (нс на значение, одно ядро)
+### Codec speed (ns per value, one core)
 
-| операция | decimal2 | ratio_noise |
+| operation | decimal2 | ratio_noise |
 |---|---|---|
-| ALP-lite decode | 0,73 | 3,57 (36% исключений; автовыбор его здесь не берёт) |
+| ALP-lite decode | 0,73 | 3,57 (36% exceptions; auto-selection does not pick it here) |
 | BSS+lz4 decode | 1,97 | 2,05 |
 | BSS+zstd decode | 4,36 | 2,98 |
 | XOR decode | 5,26 | 5,88 |
@@ -41,276 +41,276 @@
 | ALP-lite encode | 6,09 | 4,03 |
 | BSS+lz4 encode | 0,91 | 1,88 |
 
-| операция (65 536 значений) | время | на значение |
+| operation (65,536 values) | time | per value |
 |---|---|---|
-| блок: автовыбор + кодирование (decimal2) | 490 мкс | 7,5 нс |
-| блок: разбор заголовка (parse) | 2,4 мкс | — |
-| блок: полная распаковка | 48 мкс | 0,73 нс |
-| блок: точечный доступ без распаковки | — | 2,7 нс |
-| целые FOR decode (диапазон 1000) | 35,6 мкс | 0,54 нс |
-| целые delta decode (отсортированные метки времени, 0,375 байт/знач.) | 54,3 мкс | 0,83 нс |
-| целые RLE decode (0,005 байт/знач.) | 8,3 мкс | 0,13 нс |
-| bit-unpack, ширина 13 (безопасный код) | 25,6 мкс | 0,39 нс |
-| сумма f64, ядро с 8 аккумуляторами (NEON) | 5,8 мкс | 0,09 нс |
-| сумма f64, наивный цикл | 32,0 мкс | 0,49 нс |
-| min+max f64 | 17,7 мкс | 0,27 нс |
-| фильтр диапазона f64 → битовая карта | 16,8 мкс | 0,26 нс |
+| block: auto-selection + encoding (decimal2) | 490 µs | 7,5 ns |
+| block: header parse | 2,4 µs | — |
+| block: full decompression | 48 µs | 0,73 ns |
+| block: point access without decompression | — | 2,7 ns |
+| integers FOR decode (range 1000) | 35,6 µs | 0,54 ns |
+| integers delta decode (sorted timestamps, 0,375 bytes/value) | 54,3 µs | 0,83 ns |
+| integers RLE decode (0,005 bytes/value) | 8,3 µs | 0,13 ns |
+| bit-unpack, width 13 (safe code) | 25,6 µs | 0,39 ns |
+| f64 sum, kernel with 8 accumulators (NEON) | 5,8 µs | 0,09 ns |
+| f64 sum, naive loop | 32,0 µs | 0,49 ns |
+| min+max f64 | 17,7 µs | 0,27 ns |
+| f64 range filter → bitmap | 16,8 µs | 0,26 ns |
 
-### Сегмент (`cargo bench -p cdb-format`), файл 65 536 строк × 2000 колонок = 327,9 МБ (2,50 байт/значение)
+### Segment (`cargo bench -p cdb-format`), file of 65,536 rows × 2000 columns = 327,9 MB (2,50 bytes/value)
 
-| операция | pread | mmap |
+| operation | pread | mmap |
 |---|---|---|
-| открыть сегмент с 2000 колонок (футер + каталог) | 21,6 мкс | 20,9 мкс |
-| открыть + метаданные одной колонки + её блок, пустой кэш | 37,1 мкс | 29,6 мкс |
-| чтение блока мимо кэша (чтение + CRC + разбор) | 12,3 мкс | 10,7 мкс |
-| блок из кэша | 20,8 нс | 20,9 нс |
-| блок из кэша + распаковка 64 тыс. значений | 47,1 мкс | 47,3 мкс |
+| open a segment with 2000 columns (footer + catalog) | 21,6 µs | 20,9 µs |
+| open + metadata of one column + its block, empty cache | 37,1 µs | 29,6 µs |
+| block read bypassing the cache (read + CRC + parse) | 12,3 µs | 10,7 µs |
+| block from cache | 20,8 ns | 20,9 ns |
+| block from cache + decompression of 64K values | 47,1 µs | 47,3 µs |
 
-Тест `one_column_of_2000_costs_three_reads`: открытие = 1 чтение, колонка = ещё 2 чтения, всего < 120 КБ из 100 МБ.
+Test `one_column_of_2000_costs_three_reads`: open = 1 read, a column = 2 more reads, in total < 120 KB out of 100 MB.
 
-Запись сегмента (8 double + 1 keyword, 262 144 строки, одно ядро): 42,5 мс = 18 нс на значение (~55 млн значений/с);
-от выбора none/lz4/zstd почти не зависит (ALP-блоки общим сжатием не сжимаются, оно отбрасывается).
+Segment write (8 doubles + 1 keyword, 262,144 rows, one core): 42,5 ms = 18 ns per value (~55M values/s);
+it hardly depends on the none/lz4/zstd choice (ALP blocks are not compressed by general-purpose compression, which is discarded).
 
-## Этапы 3–4 — сканирование, выражения, top-N, агрегации (`cargo bench -p cdb-engine`)
+## Stages 3–4 — scanning, expressions, top-N, aggregations (`cargo bench -p cdb-engine`)
 
-Один сегмент в памяти: 1 000 000 строк × (ключ + 11 keyword + 2 long + 24 double), 109,3 байт/строку, блоки по 65 536,
-кэш блоков тёплый, 10 потоков (если не указано иное). Сегмент строится за 2,2 с на одном ядре.
+One in-memory segment: 1,000,000 rows × (key + 11 keyword + 2 long + 24 double), 109,3 bytes/row, blocks of 65,536,
+block cache warm, 10 threads (unless stated otherwise). The segment is built in 2,2 s on one core.
 
-| операция | время |
+| operation | time |
 |---|---|
-| фильтр `owner = X` (обратный индекс) | 0,92 мкс |
-| фильтр `group = X` (ключ сортировки → диапазон строк) | 0,45 мкс |
-| фильтр `owner IN (3 значения)` | 36 мкс |
-| фильтр диапазона по double, проходит 10% | 0,72 мс |
-| фильтр `owner = X AND m >= 0.5 AND exists(m2)` (точечная проверка кандидатов) | 0,22 мс (до оптимизации 4,16 мс) |
-| фильтр-выражение `a / b > 10` по всем строкам | 2,44 мс |
-| **фильтр `owner = X` + сортировка по double + страница 50 строк × 6 колонок** | **0,16 мс** (1 поток: 0,14 мс) |
-| фильтр `group = X` + сортировка + страница | 0,14 мс |
-| без фильтра, сортировка по double + страница | 0,61 мс |
-| без фильтра, сортировка по колонке с массой равных значений | 0,63 мс |
-| без фильтра, сортировка по наполовину пустой колонке | 0,62 мс |
-| без фильтра, сортировка по выражению `a / b` | 1,30 мс |
-| фильтр диапазона 10% + сортировка по другой колонке | 1,27 мс (1 поток: 2,72 мс) |
-| sum по double, все строки | 0,45 мс (1 поток: 1,77 мс) |
-| min + max + count по всем строкам (только метаданные блоков) | 54 мкс |
-| stats × 4 колонки с фильтром по owner | 0,81 мс |
-| group by owner (200 групп), 2 суммы | 2,39 мс (1 поток: 10,3 мс; до оптимизации 7,0 / 35,4 мс) |
-| group by (group, owner) → ~60 тыс. групп, count | 24,7 мс (в основном сборка строковых ключей групп) |
-| count_distinct (HLL) по pcp с фильтром | 0,45 мс |
-| sum выражения `a / b`, все строки | 0,82 мс |
-| выражение из 12 отношений над 24 колонками, один блок 65 536 строк, 1 поток | 1,34 мс (~56 мкс на колонку) |
+| filter `owner = X` (inverted index) | 0,92 µs |
+| filter `group = X` (sort key → row range) | 0,45 µs |
+| filter `owner IN (3 values)` | 36 µs |
+| double range filter, 10% pass | 0,72 ms |
+| filter `owner = X AND m >= 0.5 AND exists(m2)` (point-checking candidates) | 0,22 ms (4,16 ms before optimization) |
+| expression filter `a / b > 10` over all rows | 2,44 ms |
+| **filter `owner = X` + sort by double + page of 50 rows × 6 columns** | **0,16 ms** (1 thread: 0,14 ms) |
+| filter `group = X` + sort + page | 0,14 ms |
+| no filter, sort by double + page | 0,61 ms |
+| no filter, sort by a column with a mass of equal values | 0,63 ms |
+| no filter, sort by a half-empty column | 0,62 ms |
+| no filter, sort by expression `a / b` | 1,30 ms |
+| 10% range filter + sort by another column | 1,27 ms (1 thread: 2,72 ms) |
+| sum over double, all rows | 0,45 ms (1 thread: 1,77 ms) |
+| min + max + count over all rows (block metadata only) | 54 µs |
+| stats × 4 columns with an owner filter | 0,81 ms |
+| group by owner (200 groups), 2 sums | 2,39 ms (1 thread: 10,3 ms; before optimization 7,0 / 35,4 ms) |
+| group by (group, owner) → ~60K groups, count | 24,7 ms (mostly assembling group string keys) |
+| count_distinct (HLL) over pcp with a filter | 0,45 ms |
+| sum of expression `a / b`, all rows | 0,82 ms |
+| expression of 12 ratios over 24 columns, one block of 65,536 rows, 1 thread | 1,34 ms (~56 µs per column) |
 
-## Этапы 5–7 и итог — сквозные замеры (`coredb gen` + `coredb bench`)
+## Stages 5–7 and summary — end-to-end measurements (`coredb gen` + `coredb bench`)
 
-Полные таблицы: [bench-10m-1seg.md](bench-10m-1seg.md), [bench-10m-20seg.md](bench-10m-20seg.md),
-[bench-wide-10seg.md](bench-wide-10seg.md). Локальный диск (APFS, fsync включён), 10 потоков, блок 8192 строки, lz4, mimalloc.
+Full tables: [bench-10m-1seg.md](bench-10m-1seg.md), [bench-10m-20seg.md](bench-10m-20seg.md),
+[bench-wide-10seg.md](bench-wide-10seg.md). Local disk (APFS, fsync on), 10 threads, block of 8192 rows, lz4, mimalloc.
 
-«Холодный» = каждый запрос выполняется на **заново открытой таблице с пустым кэшем блоков** (новые дескрипторы,
-метаданные не загружены); страничный кэш ОС при этом тёплый — сбросить его на macOS без root нельзя (допущение 3).
-«Тёплый» = один процесс, 300 запросов с разными параметрами (значение фильтра и колонка сортировки меняются).
+"Cold" = each query runs on a **freshly reopened table with an empty block cache** (new descriptors,
+metadata not loaded); the OS page cache is warm — it cannot be dropped on macOS without root (assumption 3).
+"Warm" = one process, 300 queries with different parameters (the filter value and sort column vary).
 
-### Главная цель: фильтр → сортировка по числовой колонке → страница 50 строк, 10 млн строк, один узел
+### Main goal: filter → sort by a numeric column → page of 50 rows, 10M rows, single node
 
-Цель: p50 < 5 мс, p99 < 50 мс, в том числе на холодных данных. Таблица: 10 млн строк × 44 колонки (30 double, 2 long,
-12 keyword), 1,3 ГБ.
+Goal: p50 < 5 ms, p99 < 50 ms, including cold data. Table: 10M rows × 44 columns (30 double, 2 long,
+12 keyword), 1,3 GB.
 
-| сценарий | сегментов | тёплый p50 / p99, мс | холодный p50 / p99, мс (открытие + запрос) | цель |
+| scenario | segments | warm p50 / p99, ms | cold p50 / p99, ms (open + query) | goal |
 |---|---|---|---|---|
-| `owner = X` → сортировка по double → 50 строк × 6 колонок | 1 | 0,89 / 3,73 | **2,21 / 12,17** | выполнена |
-| то же | 20 | 0,82 / 10,73 | **3,47 / 13,20** | выполнена |
-| `group = X` (ключ сортировки сегмента) → сортировка → 50 строк | 1 | 0,37 / 0,63 | 0,91 / 1,56 | выполнена |
-| то же | 20 | 0,40 / 0,65 | 1,41 / 2,28 | выполнена |
-| `owner = X AND диапазон по double` → сортировка asc → страница 3 | 1 | 0,97 / 2,53 | 3,42 / 6,56 | выполнена |
-| то же | 20 | 1,16 / 1,70 | 5,28 / 13,57 | p50 холодный на 0,3 мс выше цели |
-| `owner IN (3) AND lob = Y AND exists(m)` → сортировка → 50 строк | 1 | 1,47 / 3,76 | 5,88 / 23,18 | p50 холодный на 0,9 мс выше цели |
-| то же | 20 | 1,05 / 1,59 | 5,32 / 13,18 | p50 холодный на 0,3 мс выше цели |
-| `owner = X` → сортировка по выражению `a / b` → 50 строк | 1 | 1,45 / 5,68 | 3,05 / 4,69 | выполнена |
-| то же | 20 | 4,13 / 6,61 | 7,16 / 14,04 | p50 холодный выше цели |
-| **без фильтра** → сортировка по double → 50 строк | 1 | 3,01 / 4,75 | 6,96 / 9,44 | p50 холодный выше цели |
-| то же | 20 | 2,68 / 4,01 | 8,53 / 18,83 | p50 холодный выше цели |
+| `owner = X` → sort by double → 50 rows × 6 columns | 1 | 0,89 / 3,73 | **2,21 / 12,17** | met |
+| same | 20 | 0,82 / 10,73 | **3,47 / 13,20** | met |
+| `group = X` (segment sort key) → sort → 50 rows | 1 | 0,37 / 0,63 | 0,91 / 1,56 | met |
+| same | 20 | 0,40 / 0,65 | 1,41 / 2,28 | met |
+| `owner = X AND double range` → sort asc → page 3 | 1 | 0,97 / 2,53 | 3,42 / 6,56 | met |
+| same | 20 | 1,16 / 1,70 | 5,28 / 13,57 | cold p50 is 0.3 ms above the goal |
+| `owner IN (3) AND lob = Y AND exists(m)` → sort → 50 rows | 1 | 1,47 / 3,76 | 5,88 / 23,18 | cold p50 is 0.9 ms above the goal |
+| same | 20 | 1,05 / 1,59 | 5,32 / 13,18 | cold p50 is 0.3 ms above the goal |
+| `owner = X` → sort by expression `a / b` → 50 rows | 1 | 1,45 / 5,68 | 3,05 / 4,69 | met |
+| same | 20 | 4,13 / 6,61 | 7,16 / 14,04 | cold p50 above the goal |
+| **no filter** → sort by double → 50 rows | 1 | 3,01 / 4,75 | 6,96 / 9,44 | cold p50 above the goal |
+| same | 20 | 2,68 / 4,01 | 8,53 / 18,83 | cold p50 above the goal |
 
-Итог: p99 < 50 мс выполняется во всех сценариях и режимах (худшее значение — 23,2 мс). p50 < 5 мс выполняется во всех
-тёплых сценариях и в основном холодном сценарии (фильтр по измерению + сортировка + страница: 0,9–3,5 мс);
-не выполняется на холодных данных для запроса без фильтра (7,0–8,5 мс: нужно прочитать всю колонку сортировки, 25 МБ),
-для составного фильтра с тремя предикатами (5,3–5,9 мс) и для сортировки по выражению на 20 сегментах (7,2 мс).
+Summary: p99 < 50 ms is met in all scenarios and modes (the worst value is 23.2 ms). p50 < 5 ms is met in all
+warm scenarios and in the main cold scenario (filter on a dimension + sort + page: 0.9–3.5 ms);
+it is not met on cold data for the query with no filter (7.0–8.5 ms: the whole sort column, 25 MB, must be read),
+for the compound filter with three predicates (5.3–5.9 ms) and for sorting by expression on 20 segments (7.2 ms).
 
-Как шли к цели (тот же главный сценарий, 20 сегментов, холодный p50): 16,3 мс → 6,3 мс (параллельная выборка страницы)
-→ 3,4 мс (блок 8192 вместо 65 536 строк; при 16 384 — 4,0 мс).
+How we reached the goal (same main scenario, 20 segments, cold p50): 16,3 ms → 6,3 ms (parallel page fetch)
+→ 3,4 ms (block of 8192 instead of 65,536 rows; with 16,384 — 4,0 ms).
 
-### Прочее на 10 млн строк
+### Other measurements at 10M rows
 
-| операция | 1 сегмент | 20 сегментов |
+| operation | 1 segment | 20 segments |
 |---|---|---|
-| открытие таблицы (манифесты, футеры сегментов, восстановление) | 0,20 мс | 0,90 мс |
-| stats по double, все строки (тёплый p50 / первый холодный) | 3,50 / 4,33 мс | 3,35 / 4,05 мс |
-| stats × 4 колонки, фильтр `owner = X` | 0,43 / 2,88 мс | 1,06 / 14,61 мс |
-| group by owner (200 групп), 2 суммы | 16,4 / 20,8 мс | 17,7 / 22,8 мс |
-| count_distinct(pcp_id) HLL, фильтр `group = X` | 5,16 / 7,52 мс | 5,33 / 6,45 мс |
-| sum выражения из 15 отношений над 30 колонками, все строки | 134 / 300 мс | 129 / 506 мс |
-| то же с фильтром `owner = X` | 28,7 / 42,5 мс | 115 / 225 мс |
-| вся строка (44 колонки) из страницы, тёплый | 0,02 мс | 0,02 мс |
-| вся строка, холодный | 0,88 мс | 0,35 мс |
-| `get(key)` + вся строка, тёплый | 1,80 мс | 0,44 мс |
+| table open (manifests, segment footers, recovery) | 0,20 ms | 0,90 ms |
+| stats over double, all rows (warm p50 / first cold) | 3,50 / 4,33 ms | 3,35 / 4,05 ms |
+| stats × 4 columns, filter `owner = X` | 0,43 / 2,88 ms | 1,06 / 14,61 ms |
+| group by owner (200 groups), 2 sums | 16,4 / 20,8 ms | 17,7 / 22,8 ms |
+| count_distinct(pcp_id) HLL, filter `group = X` | 5,16 / 7,52 ms | 5,33 / 6,45 ms |
+| sum of an expression of 15 ratios over 30 columns, all rows | 134 / 300 ms | 129 / 506 ms |
+| same with filter `owner = X` | 28,7 / 42,5 ms | 115 / 225 ms |
+| whole row (44 columns) from a page, warm | 0,02 ms | 0,02 ms |
+| whole row, cold | 0,88 ms | 0,35 ms |
+| `get(key)` + whole row, warm | 1,80 ms | 0,44 ms |
 
-Загрузка 10 млн строк: 16,9–20,1 с (500–590 тыс. строк/с = 22–26 млн значений/с; 2 потока загрузки, генерация данных
-и fsync включены). На диске: 130,1 байт/строку (2,96 байта на значение); после слияния в один сегмент — 128,4.
-Слияние 20 сегментов в один: 19,9–20,1 с.
+Loading 10M rows: 16,9–20,1 s (500–590K rows/s = 22–26M values/s; 2 load threads, data generation
+and fsync included). On disk: 130,1 bytes/row (2,96 bytes per value); after merging into one segment — 128,4.
+Merging 20 segments into one: 19,9–20,1 s.
 
-### Широкая таблица: 200 000 строк × 2014 колонок (2000 double), 10 сегментов
+### Wide table: 200,000 rows × 2014 columns (2000 double), 10 segments
 
-| показатель | значение |
+| metric | value |
 |---|---|
-| на диске | 975,5 МБ = **4877 байт/строку = 2,42 байта на ячейку** (8 байт в сыром виде) |
-| загрузка | 5,0 с = 40 тыс. строк/с = 81 млн значений/с |
-| открытие таблицы | 8,2 мс первое в процессе; 1,6 мс в составе холодного запроса (манифест 2014 колонок + 10 футеров) |
-| `owner = X` → сортировка → 50 строк × 6 колонок | тёплый 0,31 / 0,54 мс; холодный 2,27 / 3,17 мс (p50 / p99) |
-| **sum выражения над всеми 2000 колонками (1000 отношений a/b), все строки** | тёплый 250–282 мс; первый холодный 329–349 мс |
-| то же с фильтром `owner = X` | тёплый 250–257 мс; первый холодный 558–580 мс |
-| **вся строка, 2014 колонок**, из страницы top-N, тёплый | 0,77 мс на строку |
-| вся строка, холодный кэш | 7,9 мс (p99 10,0) |
-| `get(key)` + вся строка, тёплый | 1,39 мс |
+| on disk | 975,5 MB = **4877 bytes/row = 2,42 bytes per cell** (8 bytes raw) |
+| load | 5,0 s = 40K rows/s = 81M values/s |
+| table open | 8,2 ms first in the process; 1,6 ms as part of a cold query (manifest of 2014 columns + 10 footers) |
+| `owner = X` → sort → 50 rows × 6 columns | warm 0,31 / 0,54 ms; cold 2,27 / 3,17 ms (p50 / p99) |
+| **sum of an expression over all 2000 columns (1000 ratios a/b), all rows** | warm 250–282 ms; first cold 329–349 ms |
+| same with filter `owner = X` | warm 250–257 ms; first cold 558–580 ms |
+| **whole row, 2014 columns**, from a top-N page, warm | 0,77 ms per row |
+| whole row, cold cache | 7,9 ms (p99 10,0) |
+| `get(key)` + whole row, warm | 1,39 ms |
 
-Выражение с фильтром не быстрее выражения без фильтра: оно вычисляется по блокам целиком, даже если в блоке выбрано
-несколько строк (точечное вычисление выражений по редкой выборке не сделано).
+The expression with a filter is not faster than the expression without one: it is evaluated over whole blocks, even if only a
+few rows of a block are selected (point evaluation of expressions over a sparse selection is not implemented).
 
-### Аллокатор и Parquet
+### Allocator and Parquet
 
-См. [ADR-0007](adr/0007-allocator.md) (mimalloc в 2,3–4,6 раза быстрее системного на шаблоне запроса) и
-[ADR-0001](adr/0001-segment-format.md) (метаданные Parquet на 2000 колонок: 3,9 мс против 0,04 мс у нашего сегмента).
+See [ADR-0007](adr/0007-allocator.md) (mimalloc is 2.3–4.6 times faster than the system one on the query pattern) and
+[ADR-0001](adr/0001-segment-format.md) (Parquet metadata for 2000 columns: 3,9 ms vs 0,04 ms for our segment).
 
-### Чего в замерах нет
+### What the measurements do not include
 
-* 10 млн строк × 2000 колонок и 100 млн строк — не помещаются на диск машины разработки (допущение 2).
-* Холодный диск (сброшенный страничный кэш ОС), сетевые и объектные хранилища.
-* x86-64 и Linux: все цифры получены на Apple Silicon / macOS.
-* Параллельная нагрузка (много запросов одновременно) и её влияние на p99.
+* 10M rows × 2000 columns and 100M rows — they do not fit on the development machine's disk (assumption 2).
+* Cold disk (a dropped OS page cache), network and object storage.
+* x86-64 and Linux: all figures were obtained on Apple Silicon / macOS.
+* Concurrent load (many queries at once) and its effect on p99.
 
 ---
 
-# Этап «ужесточение»: пределы железа, разрывы и сравнение с другими движками
+# "Hardening" stage: hardware limits, gaps and comparison with other engines
 
-Дата: 2026-12-01. Машина: Apple M4 (4 производительных + 6 энергоэффективных ядер), 16 ГБ, macOS.
-Базовая точка — [baseline.md](baseline.md). Полные таблицы «после»: [bench-10m-20seg.md](bench-10m-20seg.md),
-[bench-wide-10seg.md](bench-wide-10seg.md), [bench-2m.md](bench-2m.md); микробенчмарки «было → стало» —
-[criterion-before-after.md](criterion-before-after.md) (33 быстрее на 10%+, 3 медленнее на 10%+ — см. ниже).
+Date: 2026-12-01. Machine: Apple M4 (4 performance + 6 efficiency cores), 16 GB, macOS.
+The starting point is [baseline.md](baseline.md). Full "after" tables: [bench-10m-20seg.md](bench-10m-20seg.md),
+[bench-wide-10seg.md](bench-wide-10seg.md), [bench-2m.md](bench-2m.md); "before → after" microbenchmarks —
+[criterion-before-after.md](criterion-before-after.md) (33 faster by 10%+, 3 slower by 10%+ — see below).
 
-## Что может железо (`coredb hwprobe`)
+## What the hardware can do (`coredb hwprobe`)
 
-| проба | 1 поток | 10 потоков |
+| probe | 1 thread | 10 threads |
 |---|---|---|
-| сумма f64 из памяти (чтение) | 65,6 ГБ/с = 8,8 млрд знач./с | 101,7 ГБ/с = 13,7 млрд знач./с |
-| memcpy | 39,4 ГБ/с | 43,3 ГБ/с |
-| CRC32 | 65,1 ГБ/с | — |
-| распаковка ALP (2,5 байта/знач.) | было 1,42 → **стало 3,07 млрд знач./с** | — |
-| чтение файла из страничного кэша | 15,4 ГБ/с; случайное чтение 16 КБ — 1,5 мкс | — |
-| запись + fsync | 1,38 ГБ/с | — |
+| f64 sum from memory (read) | 65,6 GB/s = 8,8 B values/s | 101,7 GB/s = 13,7 B values/s |
+| memcpy | 39,4 GB/s | 43,3 GB/s |
+| CRC32 | 65,1 GB/s | — |
+| ALP decompression (2,5 bytes/value) | was 1,42 → **now 3,07 B values/s** | — |
+| file read from the page cache | 15,4 GB/s; random 16 KB read — 1,5 µs | — |
+| write + fsync | 1,38 GB/s | — |
 
-Суммарная вычислительная мощность 10 ядер ≈ 6,4 производительных ядра (энергоэффективное ≈ 0,4 производительного):
-одиночный запрос на 10 потоках ускоряется не больше чем в ~6 раз.
+The total compute power of 10 cores ≈ 6.4 performance cores (an efficiency core ≈ 0.4 of a performance one):
+a single query on 10 threads speeds up by no more than ~6x.
 
-## Теоретический предел и разрыв по сценариям (10 млн строк × 44 колонки, 20 сегментов; тёплый p50)
+## Theoretical limit and gap by scenario (10M rows × 44 columns, 20 segments; warm p50)
 
-| сценарий | что физически нужно сделать | предел | было | стало | разрыв | на что уходит остаток |
+| scenario | what physically must be done | limit | was | now | gap | where the remainder goes |
 |---|---|---|---|---|---|---|
-| фильтр `owner = X` + top-N + страница | ~50 тыс. значений в случайных местах 25 МБ колонки: 50 тыс. промахов кэша ≈ 90 нс каждый, до ~40 одновременно на 4 ядрах | ≈ 0,1 мс | 0,68 мс | **0,55 мс** | ×5 | пакетное чтение — ~55% (упирается в задержку памяти); обход 1220 блоков с обращением к кэшу блоков; разветвление и сбор задач rayon ≈ 0,1 мс; страница 50 × 6 ячеек. В один поток — 0,83 мс |
-| top-N по ключу сортировки сегмента | ~33 тыс. значений подряд в 4–5 блоках | ≈ 0,02 мс | 0,36 мс | **0,30 мс** | ×15 | постоянные издержки запроса на 20 сегментах: по сегменту — поиск в словаре, чтение битмапа, задача пула; сами данные почти бесплатны |
-| top-N без фильтра | распаковать колонку: 10 млн знач. / (3,07 млрд × 6,4) | ≈ 0,5 мс | 2,79 мс | **1,73 мс** | ×3,5 | на равномерных данных min/max блоков не отсекают ничего; сравнение с порогом и работа с кучей на первом блоке каждого сегмента |
-| stats по колонке, все строки | прочитать 1220 записей метаданных (65 КБ) | ≈ 5 мкс | 3,36 мс | **0,30 мс** | ×60 от нового предела (×11 лучше прежнего) | обход блоков с проверкой выборки Roaring и запуск задач по 20 сегментам; данные не читаются вовсе |
-| group by owner, 2 суммы | распаковать 3 колонки (30 млн знач.) + сложение | ≈ 1,6 мс | 18,2 мс | **9,3 мс** | ×6 | ≈ 6 нс на строку на ядро: распаковка трёх колонок, раскладка по сериям, маскирование 2% пропусков; параллелится по блокам неидеально |
-| count_distinct с фильтром по ключу сортировки | ~33 тыс. кодов + хеши ≤ 5000 значений словаря | ≈ 0,02 мс | 4,88 мс | **0,13 мс** | ×6 | издержки запроса на 20 сегментах |
-| сумма 15 отношений над 30 колонками | распаковать 300 млн знач. + 150 млн делений | ≈ 17 мс | 115,7 мс | **54,7 мс** | ×3,2 | деление double (не векторизуется лучше 2 значений за раз), карты пропусков на каждую операцию, разбор заголовка блока при каждой распаковке |
-| то же с фильтром `owner = X` | 50 тыс. строк × 30 колонок точечно | ≈ 1,5 мс | 113,3 мс | **7,2 мс** | ×5 | точечные чтения 1,5 млн значений из 30 колонок |
-| `get(key)` + вся строка (44 колонки) | поиск ключа + 44 значения | ≈ 5 мкс | 0,162 мс | **0,104 мс** | ×20 | нет индекса «ключ → строка»: проход по кодам ключа сегмента (см. риски) |
-| холодный запрос (главный сценарий) | 25 МБ из страничного кэша: 1,7 мс в один поток, ~0,3 мс параллельно + открытие 20 сегментов | ≈ 0,5 мс | 3,6–6,5 мс (зависит от состояния страничного кэша ОС) | **3,0 мс** | ×6 | чтение блоков целиком ради ~40 значений из 8192, CRC, выделение памяти под 25 МБ, 20 открытий файлов |
-| загрузка | кодирование ограничено CPU; диск — 1,38 ГБ/с, то есть 1,3 ГБ ≈ 1 с | ≈ 1–2 с | 17,2 с | **13,3 с** | ×7–13 | генерация данных (~4,7 с из них), подбор показателя ALP и пробное кодирование блока несколькими способами (~6 нс на значение), хеш-таблицы словарей, сортировка, fsync. Загрузка в этом проходе целенаправленно не ускорялась |
+| filter `owner = X` + top-N + page | ~50K values at random places of a 25 MB column: 50K cache misses ≈ 90 ns each, up to ~40 concurrent on 4 cores | ≈ 0,1 ms | 0,68 ms | **0,55 ms** | 5x | batch reads — ~55% (bound by memory latency); a walk over 1220 blocks with block-cache accesses; rayon task fan-out and collection ≈ 0,1 ms; page of 50 × 6 cells. On a single thread — 0,83 ms |
+| top-N by segment sort key | ~33K consecutive values in 4–5 blocks | ≈ 0,02 ms | 0,36 ms | **0,30 ms** | 15x | fixed query overhead across 20 segments: per segment — a dictionary lookup, a bitmap read, a pool task; the data itself is almost free |
+| top-N with no filter | decompress a column: 10M values / (3,07 B × 6,4) | ≈ 0,5 ms | 2,79 ms | **1,73 ms** | 3.5x | on uniform data block min/max prune nothing; comparison with the threshold and heap work on the first block of each segment |
+| stats on a column, all rows | read 1220 metadata records (65 KB) | ≈ 5 µs | 3,36 ms | **0,30 ms** | 60x from the new limit (11x better than before) | walking blocks with a Roaring selection check and launching tasks across 20 segments; the data is not read at all |
+| group by owner, 2 sums | decompress 3 columns (30M values) + addition | ≈ 1,6 ms | 18,2 ms | **9,3 ms** | 6x | ≈ 6 ns per row per core: decompressing three columns, distributing by runs, masking 2% nulls; parallelizes over blocks imperfectly |
+| count_distinct with a sort-key filter | ~33K codes + hashes of ≤ 5000 dictionary values | ≈ 0,02 ms | 4,88 ms | **0,13 ms** | 6x | query overhead across 20 segments |
+| sum of 15 ratios over 30 columns | decompress 300M values + 150M divisions | ≈ 17 ms | 115,7 ms | **54,7 ms** | 3.2x | double division (does not vectorize better than 2 values at a time), null maps for each operation, parsing the block header on each decompression |
+| same with filter `owner = X` | 50K rows × 30 columns by point reads | ≈ 1,5 ms | 113,3 ms | **7,2 ms** | 5x | point reads of 1.5M values from 30 columns |
+| `get(key)` + whole row (44 columns) | key lookup + 44 values | ≈ 5 µs | 0,162 ms | **0,104 ms** | 20x | no "key → row" index: a pass over the segment's key codes (see risks) |
+| cold query (main scenario) | 25 MB from the page cache: 1,7 ms on one thread, ~0,3 ms in parallel + opening 20 segments | ≈ 0,5 ms | 3,6–6,5 ms (depends on the OS page cache state) | **3,0 ms** | 6x | reading whole blocks for ~40 values out of 8192, CRC, allocating memory for 25 MB, 20 file opens |
+| load | encoding is CPU-bound; disk — 1,38 GB/s, so 1,3 GB ≈ 1 s | ≈ 1–2 s | 17,2 s | **13,3 s** | 7–13x | data generation (~4,7 s of it), choosing the ALP exponent and trial-encoding a block several ways (~6 ns per value), dictionary hash tables, sorting, fsync. Load was deliberately not sped up in this pass |
 
-Широкая таблица (200 тыс. × 2014 колонок):
+Wide table (200K × 2014 columns):
 
-| сценарий | предел | было | стало | разрыв | остаток |
+| scenario | limit | was | now | gap | remainder |
 |---|---|---|---|---|---|
-| сумма 1000 отношений над 2000 колонками | 400 млн знач. / 19,6 млрд/с + арифметика ≈ 30 мс | 228 мс | **70,8 мс** | ×2,4 | раскладка компактных блоков по карте пропусков (30% колонок наполовину пусты), деление, разбор 50 тыс. заголовков блоков |
-| то же с фильтром | — | 229 мс | **13,2 мс** | — | точечные чтения по 2000 колонкам |
-| вся строка, 2014 колонок | 2014 промахов кэша ≈ 20–50 мкс | 0,71 мс | **0,30 мс** | ×6–15 | на ячейку: обращение к кэшу блоков под мьютексом (~60 нс), создание значения, для keyword — копия строки |
-| вся строка, холодная | 2014 чтений по 1,5 мкс / 10 потоков ≈ 0,5 мс | 7,8 мс | **5,3 мс** | ×10 | 2014 чтений метаданных + 2014 чтений блоков, каждое со своим выделением памяти и CRC |
-| байт на ячейку | — | 2,42 | **2,32** | — | — |
-| загрузка | — | 5,0 с | **4,0 с** (100 млн знач./с) | — | — |
+| sum of 1000 ratios over 2000 columns | 400M values / 19,6 B/s + arithmetic ≈ 30 ms | 228 ms | **70,8 ms** | 2.4x | distributing compact blocks via the null map (30% of columns are half empty), division, parsing 50K block headers |
+| same with a filter | — | 229 ms | **13,2 ms** | — | point reads across 2000 columns |
+| whole row, 2014 columns | 2014 cache misses ≈ 20–50 µs | 0,71 ms | **0,30 ms** | 6–15x | per cell: a block-cache access under a mutex (~60 ns), value creation, for keyword — a string copy |
+| whole row, cold | 2014 reads of 1,5 µs / 10 threads ≈ 0,5 ms | 7,8 ms | **5,3 ms** | 10x | 2014 metadata reads + 2014 block reads, each with its own memory allocation and CRC |
+| bytes per cell | — | 2,42 | **2,32** | — | — |
+| load | — | 5,0 s | **4,0 s** (100M values/s) | — | — |
 
-## Сравнение на тех же данных (10 млн строк; тёплый p50, мс / QPS при 10 клиентах)
+## Comparison on the same data (10M rows; warm p50, ms / QPS at 10 clients)
 
-ClickHouse 26.11 (MergeTree, тот же ключ сортировки, LowCardinality, bloom-индекс по ключу) и DuckDB 2.0.1 (таблица
-отсортирована по тому же ключу, ART-индекс по ключу) — нативные сборки, настройки по умолчанию, 10 потоков.
-Их инструменты измеряют с разрешением 1 мс. Подробности — [cmp-clickhouse-10m.md](cmp-clickhouse-10m.md),
+ClickHouse 26.11 (MergeTree, the same sort key, LowCardinality, a bloom index on the key) and DuckDB 2.0.1 (the table
+sorted by the same key, an ART index on the key) — native builds, default settings, 10 threads.
+Their tools measure with 1 ms resolution. Details — [cmp-clickhouse-10m.md](cmp-clickhouse-10m.md),
 [cmp-duckdb-10m.md](cmp-duckdb-10m.md).
 
-| сценарий | coredb | ClickHouse | DuckDB | во сколько раз мы быстрее ближайшего |
+| scenario | coredb | ClickHouse | DuckDB | how many times faster than the nearest |
 |---|---|---|---|---|
-| top-N, `owner = X` | **0,55** / 4361 | 15 / 144 | 7 / 138 | ×13 |
-| top-N, `group = X` (ключ сортировки) | **0,30** / 10 398 | 3 / 1180 | 2 / 2035 | ×6,6 |
-| top-N без фильтра | **1,73** / 364 | 17 / 72 | 21 / 45 | ×10 |
-| stats по колонке | **0,30** / 25 032 | 16 / 70 | 7 / 162 | ×23 |
-| stats × 4, `owner = X` | **0,89** / 1350 | 26 / 44 | 4 / 255 | ×4,5 |
-| group by owner, 2 суммы | **9,3** / 114 | 33 / 32 | 11 / 91 | ×1,2 |
-| count_distinct, `group = X` | **0,13** / 24 399 | 1 / 2738 | < 1 / 6552 | ≥ ×4 по QPS |
-| сумма 15 отношений | **54,7** / 21 | 481 / 2 | 200 / 5 | ×3,7 |
-| `get(key)`, вся строка | **0,10** / 16 148 | 8 / 456 | 1 / 3356 | ×10 |
-| холодный top-N, `owner = X` (p50 / p99) | **3,0 / 12,9** | 23 / 40 | 24 / 121 | ×8 |
-| на диске, байт/строку | **130,2** | 132,2 | ~155 (с индексом по ключу) | — |
+| top-N, `owner = X` | **0,55** / 4361 | 15 / 144 | 7 / 138 | 13x |
+| top-N, `group = X` (sort key) | **0,30** / 10 398 | 3 / 1180 | 2 / 2035 | 6.6x |
+| top-N with no filter | **1,73** / 364 | 17 / 72 | 21 / 45 | 10x |
+| stats on a column | **0,30** / 25 032 | 16 / 70 | 7 / 162 | 23x |
+| stats × 4, `owner = X` | **0,89** / 1350 | 26 / 44 | 4 / 255 | 4.5x |
+| group by owner, 2 sums | **9,3** / 114 | 33 / 32 | 11 / 91 | 1.2x |
+| count_distinct, `group = X` | **0,13** / 24 399 | 1 / 2738 | < 1 / 6552 | ≥ 4x by QPS |
+| sum of 15 ratios | **54,7** / 21 | 481 / 2 | 200 / 5 | 3.7x |
+| `get(key)`, whole row | **0,10** / 16 148 | 8 / 456 | 1 / 3356 | 10x |
+| cold top-N, `owner = X` (p50 / p99) | **3,0 / 12,9** | 23 / 40 | 24 / 121 | 8x |
+| on disk, bytes/row | **130,2** | 132,2 | ~155 (with a key index) | — |
 
-Оговорки. (1) Самый тонкий выигрыш — group by: ×1,2 к DuckDB; в базовой точке мы проигрывали (18,2 против 11 мс).
-(2) Запросы к ClickHouse и DuckDB не возвращают точный общий счётчик совпадений — у них меньше работы.
-(3) Загрузка напрямую не сравнима: им данные шли CSV-потоком (23,8 с из 26,9 с у ClickHouse — это печать CSV нашей
-же утилитой), нам — батчами в памяти. (4) Параллельные клиенты DuckDB — 10 процессов с лимитом памяти 800 МБ каждый.
+Caveats. (1) The thinnest win is group by: 1.2x against DuckDB; at the baseline we lost (18.2 vs 11 ms).
+(2) Queries to ClickHouse and DuckDB do not return an exact total match count — they have less work.
+(3) Load is not directly comparable: they were fed a CSV stream (23.8 s of ClickHouse's 26.9 s is CSV printing by our own
+tool), we were fed in-memory batches. (4) DuckDB's parallel clients are 10 processes with an 800 MB memory limit each.
 
-### Elasticsearch 9.5.7 (исходная точка), 2 млн строк
+### Elasticsearch 9.5.7 (starting point), 2M rows
 
-10 млн документов не поместились на диск (6,9 ГБ уже на 6,7 млн), поэтому сравнение на 2 млн строк с нашей таблицей
-того же размера ([cmp-elasticsearch-2m.md](cmp-elasticsearch-2m.md), [bench-2m.md](bench-2m.md)). Elasticsearch работает
-в Docker (виртуальная машина Linux, heap 2 ГБ) и отвечает по HTTP — это его штатный способ работы.
+10M documents did not fit on disk (6.9 GB already at 6.7M), so the comparison is at 2M rows against our table
+of the same size ([cmp-elasticsearch-2m.md](cmp-elasticsearch-2m.md), [bench-2m.md](bench-2m.md)). Elasticsearch runs
+in Docker (a Linux virtual machine, heap 2 GB) and answers over HTTP — that is its standard way of working.
 
-| сценарий (тёплый p50, мс) | coredb | Elasticsearch |
+| scenario (warm p50, ms) | coredb | Elasticsearch |
 |---|---|---|
 | top-N, `owner = X` | **0,23** | 4,04 |
 | top-N, `group = X` | **0,18** | 3,45 |
-| top-N без фильтра | **0,53** | 3,94 |
-| stats по колонке | **0,11** | 16,3 (вычисление) / 0,34 (ответ из кэша результатов) |
+| top-N with no filter | **0,53** | 3,94 |
+| stats on a column | **0,11** | 16,3 (computation) / 0,34 (answer from the result cache) |
 | stats × 4, `owner = X` | **0,21** | 1,12 / 0,21 |
-| group by owner, 2 суммы | 2,03 (с кэшем результатов: **0,004**) | 56,9 / 0,51 |
+| group by owner, 2 sums | 2,03 (with result cache: **0,004**) | 56,9 / 0,51 |
 | count_distinct, `group = X` | **0,075** | 0,56 / 0,35 |
-| сумма 15 отношений (у ES — скрипт) | 10,8 (с кэшем результатов: **0,003**) | ~2859 (холодный) / 0,47 из кэша |
+| sum of 15 ratios (for ES — a script) | 10,8 (with result cache: **0,003**) | ~2859 (cold) / 0,47 from cache |
 | `get(key)` | **0,084** | 0,20 |
-| на диске | **130 байт/строку** | 845 байт/документ |
-| загрузка 2 млн строк | **2,4 с** | 82,6 с |
+| on disk | **130 bytes/row** | 845 bytes/document |
+| load of 2M rows | **2,4 s** | 82,6 s |
 
-Без кэша результатов Elasticsearch отдавал повторные агрегаты быстрее, чем мы их вычисляли (0,5 мс против 2,0 мс на
-group by). Это единственное, что он делал лучше, и это применено: опциональный кэш результатов по версии таблицы.
+Without a result cache, Elasticsearch returned repeated aggregates faster than we computed them (0.5 ms vs 2.0 ms on
+group by). This is the only thing it did better, and it has been applied: an optional result cache keyed by table version.
 
-## Параллельная нагрузка и хвосты (10 млн строк)
+## Concurrent load and tails (10M rows)
 
-| сценарий | QPS при 10 клиентах: было → стало | p99 при 10 клиентах: было → стало | p99.9 (один клиент): было → стало |
+| scenario | QPS at 10 clients: before → after | p99 at 10 clients: before → after | p99.9 (one client): before → after |
 |---|---|---|---|
-| top-N, `owner = X` | 1750 → 4361 | 73,6 → 3,5 мс | 2,06 → 0,77 мс |
-| top-N, `group = X` | 4047 → 10 398 | 15,1 → 2,0 мс | 0,54 → 0,47 мс |
-| stats по колонке | 299 → 25 032 | 388 → 0,8 мс | 6,0 → 0,45 мс |
-| group by | 56 → 114 | 2013 → 116 мс | 26,4 → 13,3 мс |
-| count_distinct | 210 → 24 399 | 351 → 0,9 мс | 10,5 → 0,27 мс |
-| сумма выражения | 10 → 21 | 2231 → 654 мс | 153 → 59 мс |
-| `get(key)` | 9600 → 16 148 | 6,7 → 4,9 мс | 0,26 → 0,19 мс |
-| top-N без фильтра | 418 → 364 | 328 → 44,5 мс | 5,3 → 3,8 мс |
+| top-N, `owner = X` | 1750 → 4361 | 73,6 → 3,5 ms | 2,06 → 0,77 ms |
+| top-N, `group = X` | 4047 → 10 398 | 15,1 → 2,0 ms | 0,54 → 0,47 ms |
+| stats on a column | 299 → 25 032 | 388 → 0,8 ms | 6,0 → 0,45 ms |
+| group by | 56 → 114 | 2013 → 116 ms | 26,4 → 13,3 ms |
+| count_distinct | 210 → 24 399 | 351 → 0,9 ms | 10,5 → 0,27 ms |
+| expression sum | 10 → 21 | 2231 → 654 ms | 153 → 59 ms |
+| `get(key)` | 9600 → 16 148 | 6,7 → 4,9 ms | 0,26 → 0,19 ms |
+| top-N with no filter | 418 → 364 | 328 → 44,5 ms | 5,3 → 3,8 ms |
 
-Последняя строка — осознанная потеря 13% пропускной способности ради p99 (328 → 44,5 мс): под нагрузкой запрос больше
-не дробится на задачи пула (ADR-0017).
+The last row is a deliberate loss of 13% throughput in exchange for p99 (328 → 44.5 ms): under load a query is no longer
+split into pool tasks (ADR-0017).
 
-## Память
+## Memory
 
-Учёт кэша блоков теперь оценивает блок сверху. При кэше, вмещающем все данные: трекер 1277 МБ, RSS 1369 МБ в один
-поток (+7%) и 1577 МБ на 10 потоках (+23%). При вытеснении (кэш меньше данных) каждый рабочий поток держит ещё
-35–60 МБ в аллокаторе: кэш 256 МБ → RSS 307 / 501 / 609 МБ на 1 / 4 / 10 потоках. Это не учитывается трекером
-(см. риски в [hardening-report.md](hardening-report.md)).
+Block-cache accounting now estimates a block from above. With a cache that holds all the data: tracker 1277 MB, RSS 1369 MB on one
+thread (+7%) and 1577 MB on 10 threads (+23%). Under eviction (cache smaller than the data) each worker thread holds another
+35–60 MB in the allocator: a 256 MB cache → RSS 307 / 501 / 609 MB on 1 / 4 / 10 threads. The tracker does not account for this
+(see the risks in [hardening-report.md](hardening-report.md)).
 
-## Осознанные ухудшения
+## Deliberate regressions
 
-| что | было → стало | почему принято |
+| what | before → after | why accepted |
 |---|---|---|
-| открытие сегмента (2000 колонок), pread | 22,0 → 33,1 мкс | у читателя теперь собственный дескриптор файла (+1 `open` на сегмент): чтения больше не ходят через общую карту под блокировкой, число открытых файлов равно числу живых сегментов |
-| min/max/count из метаданных (1 млн строк) | 53,7 → 62,2 мкс | учёт активных запросов и двухфазное исполнение добавили ~8 мкс на запрос |
-| top-N без фильтра, QPS при 10 клиентах | 418 → 364 | см. выше: p99 328 → 44,5 мс |
+| segment open (2000 columns), pread | 22,0 → 33,1 µs | the reader now has its own file descriptor (+1 `open` per segment): reads no longer go through a shared map under a lock, the number of open files equals the number of live segments |
+| min/max/count from metadata (1M rows) | 53,7 → 62,2 µs | active-query accounting and two-phase execution added ~8 µs per query |
+| top-N with no filter, QPS at 10 clients | 418 → 364 | see above: p99 328 → 44.5 ms |

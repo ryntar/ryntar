@@ -1,4 +1,4 @@
-# grafana/grafana: анонимный просмотр, источник Prometheus, дашборды из ConfigMap coredb-dashboards
+# grafana/grafana: anonymous viewing, Prometheus data source, dashboards from the coredb-dashboards ConfigMap
 adminPassword: admin-local-only
 service: {type: NodePort, nodePort: 30300}
 resources:

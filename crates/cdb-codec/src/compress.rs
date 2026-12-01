@@ -1,11 +1,11 @@
-//! Общее сжатие поверх кодеков: none / lz4 / zstd.
+//! Common compression on top of the codecs: none / lz4 / zstd.
 pub use cdb_common::config::Compression;
 use cdb_common::{Error, Result};
 
-/// Максимальный размер распакованного блока (защита от «бомб» в повреждённых файлах).
+/// Maximum size of a decompressed block (protection against "bombs" in corrupted files).
 pub const MAX_RAW: usize = 256 << 20;
 
-/// Обернуть `raw`: `[codec u8][raw_len u32, если сжато][данные]`. Сжатие применяется, только если даёт ≥ 5%.
+/// Wrap `raw`: `[codec u8][raw_len u32 if compressed][data]`. Compression is applied only if it saves at least 5%.
 pub fn wrap(codec: Compression, raw: &[u8], out: &mut Vec<u8>) {
     let compressed: Option<Vec<u8>> = match codec {
         Compression::None => None,
@@ -25,13 +25,13 @@ pub fn wrap(codec: Compression, raw: &[u8], out: &mut Vec<u8>) {
     }
 }
 
-/// Развернуть; для несжатых данных возвращает срез без копирования.
+/// Unwrap; for uncompressed data returns a slice without copying.
 pub fn unwrap(stored: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>> {
     unwrap_bounded(stored, MAX_RAW)
 }
 
-/// То же с явным пределом распакованного размера: вызывающий знает, сколько данных может быть в блоке,
-/// и повреждённый заголовок не заставит выделить сотни мегабайт.
+/// Same with an explicit limit on the decompressed size: the caller knows how much data a block can hold,
+/// and a corrupted header will not make us allocate hundreds of megabytes.
 pub fn unwrap_bounded(stored: &[u8], max_raw: usize) -> Result<std::borrow::Cow<'_, [u8]>> {
     let (&tag, rest) = stored.split_first().ok_or_else(|| Error::corrupt("empty block"))?;
     if tag == 0 {
@@ -72,7 +72,7 @@ mod tests {
             }
         }
         let mut out = Vec::new();
-        wrap(Compression::Lz4, &[1, 2, 3], &mut out); // не сжимается → хранится как есть
+        wrap(Compression::Lz4, &[1, 2, 3], &mut out); // does not compress → stored as is
         assert_eq!(out, vec![0, 1, 2, 3]);
         assert!(unwrap(&[]).is_err());
         assert!(unwrap(&[9, 0, 0, 0, 0]).is_err());

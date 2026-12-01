@@ -32,7 +32,7 @@ fn main() {
     }
     w.close().unwrap();
     let size = std::fs::metadata(&path).unwrap().len();
-    // размер футера: последние 8 байт = длина метаданных + "PAR1"
+    // footer size: last 8 bytes = metadata length + "PAR1"
     let bytes = std::fs::read(&path).unwrap();
     let n = bytes.len();
     let footer_len = u32::from_le_bytes([bytes[n - 8], bytes[n - 7], bytes[n - 6], bytes[n - 5]]);
@@ -45,7 +45,7 @@ fn main() {
         let md = r.metadata();
         assert_eq!(md.num_row_groups(), groups);
         best_open = best_open.min(t.elapsed().as_secs_f64() * 1e6);
-        // одна колонка из одной группы строк
+        // one column from one row group
         let rg = r.get_row_group(0).unwrap();
         let mut cr = rg.get_column_reader(cols * 3 / 5).unwrap();
         let mut out = Vec::with_capacity(rows);
@@ -55,8 +55,8 @@ fn main() {
         assert_eq!(out.len(), rows);
         best_col = best_col.min(t.elapsed().as_secs_f64() * 1e6);
     }
-    println!("parquet: {cols} колонок × {rows} строк × {groups} групп строк, файл {:.1} МБ, футер (Thrift) {} байт", size as f64 / 1e6, footer_len);
-    println!("parquet: открыть файл и разобрать метаданные: {best_open:.0} мкс (лучшее из 30)");
-    println!("parquet: открыть + прочитать одну колонку одной группы строк: {best_col:.0} мкс (лучшее из 30)");
+    println!("parquet: {cols} columns × {rows} rows × {groups} row groups, file {:.1} MB, footer (Thrift) {} bytes", size as f64 / 1e6, footer_len);
+    println!("parquet: open the file and parse metadata: {best_open:.0} us (best of 30)");
+    println!("parquet: open + read one column of one row group: {best_col:.0} us (best of 30)");
     let _ = std::fs::remove_file(&path);
 }

@@ -1,5 +1,5 @@
 #![allow(dead_code, unused_imports)]
-//! Общие помощники тестов: схема, генератор строк, наборы предикатов и сортировок, сравнение агрегатов.
+//! Shared test helpers: schema, row generator, sets of predicates and sort orders, aggregate comparison.
 use cdb_codec::compress::Compression;
 use cdb_common::hash::hash_u64;
 use cdb_engine::agg::{AggArg, AggFunc, AggOut, AggSpec};
@@ -15,11 +15,11 @@ use cdb_format::storage::MemStorage;
 use cdb_format::{BlockCache, ColType, SegmentReader};
 use std::sync::Arc;
 
-pub const GROUPS: [&str; 6] = ["alpha", "бета", "γάμμα", "デルタ", "", "ε 🏥"];
+pub const GROUPS: [&str; 6] = ["alpha", "beta", "γάμμα", "デルタ", "", "ε 🏥"];
 pub const OWNERS: usize = 40;
 
-// колонки: 0 doc_key, 1 group, 2 owner, 3 rate(f64, много равных), 4 amount(f64), 5 qty(i64), 6 den(f64, бывают нули),
-// 7 sparse(f64), 8 always_null(f64), 9 tag(keyword, высокая кардинальность)
+// columns: 0 doc_key, 1 group, 2 owner, 3 rate(f64, many equal), 4 amount(f64), 5 qty(i64), 6 den(f64, has zeros),
+// 7 sparse(f64), 8 always_null(f64), 9 tag(keyword, high cardinality)
 pub fn schema() -> TableSchema {
     TableSchema::new(
         vec![
@@ -67,7 +67,7 @@ pub fn gen_rows(n: usize, seed: u64, key_prefix: &str) -> Vec<Vec<Value>> {
                     5 => Value::F64(f64::NAN),
                     6 => Value::F64(f64::INFINITY),
                     7 => Value::F64(f64::NEG_INFINITY),
-                    8 => Value::F64(f64::from_bits(0xfff8_0000_0000_0001)), // «отрицательный» NaN с нагрузкой
+                    8 => Value::F64(f64::from_bits(0xfff8_0000_0000_0001)), // "negative" NaN with payload
                     _ => Value::F64((h(i, 8) % 2_000_001) as f64 / 100.0 - 10_000.0),
                 },
                 if null(9, 3) {
@@ -93,7 +93,7 @@ pub fn to_batch(schema: &TableSchema, rows: &[Vec<Value>]) -> Batch {
     for (ci, def) in schema.columns.iter().enumerate() {
         let vals: Vec<Value> = rows.iter().map(|r| r[ci].clone()).collect();
         if vals.iter().all(|v| v.is_null()) {
-            continue; // колонки нет в батче
+            continue; // the column is absent from the batch
         }
         b = b.with(def.id, Array::from_values(&vals));
     }
@@ -104,9 +104,9 @@ pub fn preds(seed: u64) -> Vec<Pred> {
     let owner = |i: u64| Value::Str(format!("owner-{:03}", i % OWNERS as u64).into_bytes());
     vec![
         Pred::All,
-        Pred::Eq(1, Value::str("бета")),
+        Pred::Eq(1, Value::str("beta")),
         Pred::Eq(1, Value::str("")),
-        Pred::Eq(1, Value::str("нет такого")),
+        Pred::Eq(1, Value::str("no such value")),
         Pred::Eq(2, owner(seed)),
         Pred::In(
             2,
@@ -159,7 +159,7 @@ pub fn sorts() -> Vec<SortSpec> {
                 by: SortBy::Col(3),
                 desc,
                 nulls_first,
-            }); // много равных значений
+            }); // many equal values
             v.push(SortSpec {
                 by: SortBy::Col(4),
                 desc,
@@ -175,12 +175,12 @@ pub fn sorts() -> Vec<SortSpec> {
             by: SortBy::Col(8),
             desc,
             nulls_first: false,
-        }); // колонки нет: всё null
+        }); // the column is absent: all null
         v.push(SortSpec {
             by: SortBy::Col(7),
             desc,
             nulls_first: desc,
-        }); // разреженная
+        }); // sparse
         v.push(SortSpec {
             by: SortBy::Expr(Expr::col(4).div(Expr::col(6))),
             desc,
@@ -206,7 +206,7 @@ pub fn close(a: f64, b: f64) -> bool {
 
 pub fn assert_agg_eq(got: &AggResult, want: &AggResult, ctx: &str) {
     assert_eq!(got.total, want.total, "{ctx}");
-    assert_eq!(got.groups.len(), want.groups.len(), "{ctx}: число групп");
+    assert_eq!(got.groups.len(), want.groups.len(), "{ctx}: group count");
     for ((gk, gv), (wk, wv)) in got.groups.iter().zip(&want.groups) {
         assert_eq!(gk, wk, "{ctx}");
         for (i, (g, w)) in gv.iter().zip(wv).enumerate() {
@@ -240,11 +240,11 @@ pub fn assert_agg_eq(got: &AggResult, want: &AggResult, ctx: &str) {
                         && a1.zip(*a2).is_none_or(|(x, y)| close(x, y))
                         && a1.is_some() == a2.is_some()
                 }
-                // HLL: стандартная ошибка 1,6% → допускаем 6% (или ±2 на малых значениях)
+                // HLL: standard error 1.6% → allow 6% (or ±2 at small values)
                 (AggOut::Distinct(a), AggOut::Distinct(b)) => (a - b).abs() <= (0.06 * b).max(2.0),
                 _ => false,
             };
-            assert!(ok, "{ctx}: группа {gk:?} агрегат #{i}: получено {g:?}, ожидалось {w:?}");
+            assert!(ok, "{ctx}: group {gk:?} aggregate #{i}: got {g:?}, expected {w:?}");
         }
     }
 }

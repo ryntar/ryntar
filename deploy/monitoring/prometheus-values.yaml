@@ -1,4 +1,4 @@
-# prometheus-community/prometheus: только сервер (без alertmanager/pushgateway), сбор по аннотациям prometheus.io/*
+# prometheus-community/prometheus: server only (no alertmanager/pushgateway), scraping via prometheus.io/* annotations
 alertmanager: {enabled: false}
 prometheus-pushgateway: {enabled: false}
 kube-state-metrics: {enabled: false}
@@ -12,5 +12,5 @@ server:
   global: {scrape_interval: 10s, evaluation_interval: 15s}
   service: {type: NodePort, nodePort: 30900}
 serverFiles:
-  # правила алертов — копия deploy/alerts/coredb-rules.yaml (вставляется скриптом установки)
+  # alert rules: a copy of deploy/alerts/coredb-rules.yaml (inserted by the install script)
   alerting_rules.yml: {}

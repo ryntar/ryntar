@@ -1,21 +1,21 @@
-# ADR-0006. Кэш блоков против mmap; что лежит в кэше
+# ADR-0006. Block cache vs mmap; what lives in the cache
 
-**Решение.** Собственный кэш (CLOCK, 16 шардов, учёт байтов в общем бюджете памяти). В кэше лежат **закодированные**
-блоки (общее сжатие снято), чанки словарей, метаданные колонок, bloom-фильтры и битмапы обратного индекса.
-Распакованные векторы не кэшируются: распаковка 0,5–0,7 нс/значение дешевле памяти (8 байт против ~2,5 на значение).
+**Decision.** A custom cache (CLOCK, 16 shards, bytes accounted in a shared memory budget). The cache holds **encoded**
+blocks (general compression removed), dictionary chunks, column metadata, bloom filters and inverted-index bitmaps.
+Decompressed vectors are not cached: unpacking at 0.5–0.7 ns/value is cheaper than the memory (8 bytes vs ~2.5 per value).
 
-**Измерения** (`cargo bench -p cdb-format`): попадание в кэш — 21 нс; чтение блока мимо кэша: pread 12,3 мкс,
-mmap 10,7 мкс; открытие сегмента: 21,6 против 20,9 мкс. mmap даёт ~13% на холодном чтении, но память страничного кэша
-не подчиняется бюджету процесса, а ошибки ввода-вывода превращаются в SIGBUS. Поэтому pread — по умолчанию, mmap —
-опция `io_mode = "mmap"`.
+**Measurements** (`cargo bench -p cdb-format`): a cache hit — 21 ns; a block read bypassing the cache: pread 12.3 µs,
+mmap 10.7 µs; segment open: 21.6 vs 20.9 µs. mmap gives ~13% on a cold read, but page-cache memory
+is not subject to the process budget, and I/O errors turn into SIGBUS. Therefore pread is the default and mmap is an
+option, `io_mode = "mmap"`.
 
-**Размер блока.** 8192 строки по умолчанию (а не 64 тыс. из отправной точки) — по измерению на 10 млн строк:
-холодный p50 «фильтр + сортировка + страница» 6,3 мс при 65 536, 4,0 мс при 16 384, 3,4 мс при 8192 (точечное чтение
-тянет с диска 20 КБ вместо 165 КБ); сканирование и агрегации при этом не замедлились, размер на диске тот же.
+**Block size.** 8192 rows by default (rather than the 64K of the starting point) — by measurement on 10M rows:
+cold p50 of "filter + sort + page" is 6.3 ms at 65,536, 4.0 ms at 16,384, 3.4 ms at 8192 (a point read
+pulls 20 KB from disk instead of 165 KB); scans and aggregations did not slow down, and the on-disk size is the same.
 
-**Не сделано.** Чтение части блока (только нужных байтов bit-packed данных) — следующий шаг для холодных запросов без
-фильтра; потребует подблочных контрольных сумм.
+**Not done.** Reading part of a block (only the needed bytes of bit-packed data) is the next step for cold queries without
+a filter; it will require sub-block checksums.
 
-**Обновление (этап «ужесточение»).** Метаданные колонок и индекс словаря больше не лежат в кэше под мьютексом: они
-живут в `SegmentReader` (ADR-0017). Вес блока в кэше оценивается сверху (включая распакованный вектор для кодировок без
-точечного доступа). Хеш ключа — без SipHash. Записи удалённых сегментов вычищаются сразу после удаления файла.
+**Update (the "hardening" stage).** Column metadata and the dictionary index no longer sit in the cache under a mutex: they
+live in `SegmentReader` (ADR-0017). A block's weight in the cache is estimated from above (including the decompressed vector for encodings without
+point access). The key hash is without SipHash. Entries of deleted segments are purged right after the file is deleted.

@@ -1,6 +1,6 @@
-//! Агрегации с семантикой Elasticsearch: состояние собирается на каждом шарде (с теми же ограничениями,
-//! что у ES: shard_size у terms, компенсированное суммирование Кэхэна в порядке документов), затем сводится
-//! в порядке шардов. Пайплайны (bucket_script, bucket_sort) выполняются после сведения.
+//! Aggregations with Elasticsearch semantics: state is collected on each shard (with the same limits
+//! as ES: shard_size for terms, Kahan compensated summation in document order), then reduced
+//! in shard order. Pipelines (bucket_script, bucket_sort) run after the reduce.
 use crate::error::{EsError, EsResult};
 use crate::index::{Dv, SegState};
 use crate::mapping::{FType, FieldDef};
@@ -11,7 +11,7 @@ use serde_json::{json, Map, Value as J};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-/// Компенсированная сумма как `CompensatedSum` в ES.
+/// Compensated sum like `CompensatedSum` in ES.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default)]
 pub struct Kahan {
     pub value: f64,
@@ -76,7 +76,7 @@ pub enum Kind {
         named: Vec<(String, Q)>,
         keyed: bool,
     },
-    /// `months` > 0 — календарный интервал в месяцах (месяц, квартал, год), иначе фиксированный `interval`
+    /// `months` > 0 — calendar interval in months (month, quarter, year), otherwise a fixed `interval`
     Histogram {
         field: String,
         interval: f64,
@@ -257,7 +257,7 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                                 "1m" | "minute" => 60_000.0,
                                 "1h" | "hour" => 3_600_000.0,
                                 "1d" | "day" => 86_400_000.0,
-                                // календарная неделя начинается с понедельника (эпоха — четверг)
+                                // a calendar week starts on Monday (the epoch is a Thursday)
                                 "1w" | "week" => {
                                     cal_offset = 4.0 * 86_400_000.0;
                                     604_800_000.0
@@ -389,7 +389,7 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
     Ok(out)
 }
 
-/// Ключ корзины гистограммы → i64 с тем же порядком, что у f64 (для BTreeMap и слияния кучей).
+/// Histogram bucket key → i64 with the same order as f64 (for BTreeMap and heap merging).
 fn f2key(f: f64) -> i64 {
     let b = f.to_bits() as i64;
     if b < 0 {
@@ -436,7 +436,7 @@ fn parse_interval(s: &str) -> EsResult<f64> {
     Ok(n * ms)
 }
 
-// ------------------------------------------------------------------ состояние на шарде
+// ------------------------------------------------------------------ per-shard state
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct Met {
@@ -469,7 +469,7 @@ pub struct Bucket {
     pub subs: Vec<St>,
 }
 
-/// Корзины terms: порядок вставки стабилен (индексы корзин можно кэшировать по ординалам).
+/// Terms buckets: insertion order is stable (bucket indices can be cached by ordinals).
 pub type BMap = indexmap::IndexMap<TKey, Bucket, rustc_hash::FxBuildHasher>;
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
@@ -531,18 +531,18 @@ fn new_state(d: &AggDef) -> St {
     }
 }
 
-/// Подготовленный к сегменту узел: колонки и предвычисленные фильтры.
+/// Node prepared for a segment: columns and precomputed filters.
 struct Prep {
     dv: Option<Arc<Dv>>,
     field: Option<FieldDef>,
     docs: Vec<RoaringBitmap>,
-    /// корневая агрегация (одно состояние на запрос): можно кэшировать слоты корзин по ординалам
+    /// root aggregation (one state per request): bucket slots can be cached by ordinals
     root: bool,
-    /// код словаря сегмента → индекс корзины в BMap (u32::MAX — ещё нет); только для корневых terms
+    /// segment dictionary code → bucket index in BMap (u32::MAX — not yet); only for root terms
     slots: Vec<u32>,
-    /// корневая cardinality по keyword: встреченные коды словаря сегмента (битовый набор)
+    /// root cardinality over keyword: segment dictionary codes seen (bit set)
     seen: Vec<u64>,
-    /// метаполе _index: один ключ на весь шард
+    /// _index metafield: one key for the whole shard
     const_key: Option<TKey>,
     subs: Vec<Prep>,
 }
@@ -613,7 +613,7 @@ fn key_of(p: &mut Prep, row: usize) -> Option<TKey> {
     }
 }
 
-/// Числовая колонка как срезы (без разбора варианта на каждой строке).
+/// Numeric column as slices (without matching on the variant for every row).
 enum NumCol<'a> {
     F(&'a [f64], Option<&'a cdb_codec::Bitmap>),
     I(&'a [i64], Option<&'a cdb_codec::Bitmap>),
@@ -640,7 +640,7 @@ impl NumCol<'_> {
 
 #[inline(always)]
 fn met_add(m: &mut Met, kind: MetricKind, v: Option<f64>) {
-    // то же, что ветка Metric в collect_one (без параметра missing)
+    // same as the Metric branch in collect_one (without the missing parameter)
     if let Some(v) = v {
         m.count += 1;
         if kind != MetricKind::ValueCount {
@@ -651,10 +651,10 @@ fn met_add(m: &mut Met, kind: MetricKind, v: Option<f64>) {
     }
 }
 
-/// Плотный цикл для корневой агрегации, если её форма поддержана; иначе false (общий построчный путь).
+/// Dense loop for a root aggregation if its shape is supported; otherwise false (general row-by-row path).
 fn fast_collect(d: &AggDef, p: &mut Prep, s: &mut St, docs: &RoaringBitmap, rows: u32) -> bool {
-    // запрос покрывает весь сегмент: идём по диапазону строк, без итератора битовой карты
-    // (две статически скомпилированные версии цикла, без виртуального вызова на строку)
+    // the query covers the whole segment: iterate over a row range, without a bitmap iterator
+    // (two statically compiled versions of the loop, no virtual call per row)
     if docs.len() == rows as u64 {
         fast_inner(d, p, s, 0..rows)
     } else {
@@ -701,7 +701,7 @@ fn fast_inner<I: Iterator<Item = u32>>(d: &AggDef, p: &mut Prep, s: &mut St, it:
             let Some(Dv::K { codes, valid, dict }) = p.dv.as_deref() else {
                 return false;
             };
-            // подагрегации: только простые метрики по числовым колонкам без missing
+            // sub-aggregations: only simple metrics over numeric columns without missing
             let mut subs: Vec<(MetricKind, NumCol<'_>)> = Vec::with_capacity(d.subs.len());
             for (sd, sp) in d.subs.iter().zip(p.subs.iter()) {
                 match &sd.kind {
@@ -781,11 +781,11 @@ fn collect_one(
             }
         }
         (Kind::Cardinality { .. }, St::Card(set)) => {
-            // keyword: ключ — общий указатель словаря сегмента; клон только для нового значения
+            // keyword: the key is a shared pointer to the segment dictionary; clone only for a new value
             if let Some(dv) = p.dv.as_deref() {
                 if let (Dv::K { dict, .. }, Some(c)) = (dv, dv.code(r)) {
                     if p.root {
-                        // корневая: только отметка кода; строки — один раз на сегмент (flush_seen)
+                        // root: only mark the code; strings — once per segment (flush_seen)
                         if p.seen.is_empty() {
                             p.seen = vec![0u64; dict.len().div_ceil(64)];
                         }
@@ -802,13 +802,13 @@ fn collect_one(
                 }
             }
             if let Some(k) = key_of(p, r) {
-                // -0.0 и +0.0 — одно значение (как при хешировании long-битов sortable double в ES — нет, различны)
+                // -0.0 and +0.0 are the same value (unlike hashing the long bits of a sortable double in ES — there they differ)
                 set.insert(k);
             }
         }
         (Kind::Terms { missing, .. }, St::Terms { buckets, .. }) => {
-            // быстрый путь: keyword по ординалу словаря сегмента. Для корневой агрегации — массив слотов
-            // «код → индекс корзины» (без хеширования строки на каждой строке), иначе — поиск по ключу.
+            // fast path: keyword by segment dictionary ordinal. For a root aggregation — an array of slots
+            // "code → bucket index" (no string hashing on every row), otherwise — lookup by key.
             if p.const_key.is_none() {
                 let Prep {
                     dv, root, slots, subs, ..
@@ -1013,8 +1013,8 @@ impl ShardAggs {
         for p in preps.iter_mut() {
             p.root = true;
         }
-        // колоночные сборщики для частых корневых форм (terms по keyword с метриками, метрики, cardinality):
-        // один плотный цикл по строкам на агрегацию, без разбора вариантов на каждой строке
+        // columnar collectors for frequent root shapes (terms over keyword with metrics, metrics, cardinality):
+        // one dense loop over rows per aggregation, without matching on variants for every row
         let mut generic: Vec<usize> = Vec::new();
         for (i, d) in self.defs.iter().enumerate() {
             if !fast_collect(d, &mut preps[i], &mut self.states[i], docs, st.seg.rows) {
@@ -1029,7 +1029,7 @@ impl ShardAggs {
                 }
             }
         }
-        // встреченные коды корневых cardinality → значения
+        // codes seen by root cardinalities → values
         for (p, s) in preps.iter().zip(self.states.iter_mut()) {
             if let (St::Card(set), Some(Dv::K { dict, .. })) = (s, p.dv.as_deref()) {
                 for (w, bits) in p.seen.iter().enumerate() {
@@ -1045,7 +1045,7 @@ impl ShardAggs {
         Ok(())
     }
 
-    /// Обрезка terms до shard_size на шарде (как в ES перед отправкой на координатор).
+    /// Trimming terms to shard_size on the shard (as in ES before sending to the coordinator).
     pub fn finish_shard(&mut self, num_shards: usize) {
         self.single_shard = num_shards == 1;
         fn walk(defs: &[AggDef], states: &mut [St], single: bool) {
@@ -1088,13 +1088,13 @@ impl ShardAggs {
                         *other = total - kept;
                         let key_order = matches!(order.first(), Some((OrderKey::Key, _)));
                         let count_desc = matches!(order.first(), Some((OrderKey::Count, true)));
-                        // запрос к единственному шарду: ES сообщает ошибку 0 (счётчики точные)
+                        // request to a single shard: ES reports error 0 (counts are exact)
                         *error = if single || list.is_empty() || list.len() < ssz || key_order {
                             0
                         } else if count_desc {
                             list.iter().map(|(_, b)| b.count).min().unwrap_or(0)
                         } else {
-                            u64::MAX // -1: неизвестна
+                            u64::MAX // -1: unknown
                         };
                         *buckets = list.into_iter().collect();
                     }
@@ -1109,7 +1109,7 @@ impl ShardAggs {
                             walk(&d.subs, &mut b.subs, single);
                         }
                     }
-                    // на координатор уходит только значение суммы, без компенсации
+                    // only the sum value goes to the coordinator, without compensation
                     (_, St::Met(m)) => m.sum.delta = 0.0,
                     _ => {}
                 }
@@ -1120,7 +1120,7 @@ impl ShardAggs {
     }
 }
 
-/// Значение одиночной метрики подагрегации (для сортировки и путей).
+/// Value of a single sub-aggregation metric (for sorting and paths).
 fn metric_value(d: &AggDef, s: &St, sub: Option<&str>) -> Option<f64> {
     match (&d.kind, s) {
         (Kind::Metric { kind, .. }, St::Met(m)) => {
@@ -1173,7 +1173,7 @@ fn sort_buckets(list: &mut [(TKey, Bucket)], order: &[(OrderKey, bool)], subs: &
     list.sort_by(|a, b| bucket_cmp(a, b, order, subs));
 }
 
-/// Лучшие `n` корзин в порядке `order` (линейный отбор + сортировка только отобранных).
+/// Best `n` buckets in `order` (linear selection + sorting only the selected ones).
 fn top_buckets(list: &mut Vec<(TKey, Bucket)>, n: usize, order: &[(OrderKey, bool)], subs: &[AggDef]) {
     if n > 0 && list.len() > n {
         list.select_nth_unstable_by(n - 1, |a, b| bucket_cmp(a, b, order, subs));
@@ -1207,16 +1207,16 @@ fn bucket_cmp(
                 return o;
             }
         }
-        // ES всегда добавляет _key asc как последний критерий
+        // ES always appends _key asc as the last criterion
         cmp_key(&a.0, &b.0)
     }
 }
 
-// ------------------------------------------------------------------ сведение шардов
+// ------------------------------------------------------------------ shard reduce
 
-/// `plain`: метрика внутри многокорзинной агрегации. По эталону ES 9.5.7 (сверка с суммами отдельных шардов
-/// через preference=_shards:N) такие метрики сводятся компенсированной суммой в обратном порядке шардов,
-/// а метрики верхнего уровня и одиночных корзин — в прямом. Суммы шардов копятся в `parts` и сводятся в `finalize`.
+/// `plain`: a metric inside a multi-bucket aggregation. Per the ES 9.5.7 reference (checked against per-shard sums
+/// via preference=_shards:N) such metrics are reduced by compensated sum in reverse shard order,
+/// while top-level and single-bucket metrics go in forward order. Shard sums accumulate in `parts` and are reduced in `finalize`.
 fn merge_state(d: &AggDef, into: &mut St, from: St, plain: bool) {
     match (into, from) {
         (St::Met(a), St::Met(b)) => {
@@ -1244,7 +1244,7 @@ fn merge_state(d: &AggDef, into: &mut St, from: St, plain: bool) {
             } else {
                 *error + e2
             };
-            // корзины шарда копятся; слияние — в finalize, через очередь по ключу (как reduceMergeSort в ES)
+            // shard buckets accumulate; merging happens in finalize, via a queue by key (like reduceMergeSort in ES)
             let mut list: Vec<(TKey, Bucket)> = b2.into_iter().collect();
             list.sort_by(|a, b| cmp_key(&a.0, &b.0));
             pending.push(list);
@@ -1261,7 +1261,7 @@ fn merge_state(d: &AggDef, into: &mut St, from: St, plain: bool) {
     }
 }
 
-/// Значение cardinality, как его оценивает ES (HyperLogLog++), по точному множеству ключей.
+/// Cardinality value as ES estimates it (HyperLogLog++), from the exact key set.
 fn card_estimate(set: &rustc_hash::FxHashSet<TKey>, precision: u32) -> u64 {
     let hashes: Vec<u64> = set
         .iter()
@@ -1274,9 +1274,9 @@ fn card_estimate(set: &rustc_hash::FxHashSet<TKey>, precision: u32) -> u64 {
     crate::hll::estimate(&hashes, precision)
 }
 
-/// Слияние корзин шардов через Lucene PriorityQueue (двоичная куча, строгий lessThan), как
-/// `AbstractInternalTerms.reduceMergeSort` / `InternalHistogram.reduceBuckets` в ES: корзины с равным ключом
-/// сводятся в порядке извлечения из кучи — от него зависит порядок компенсированного суммирования подметрик.
+/// Merging shard buckets via a Lucene PriorityQueue (binary heap, strict lessThan), as in
+/// `AbstractInternalTerms.reduceMergeSort` / `InternalHistogram.reduceBuckets` in ES: buckets with equal keys
+/// are reduced in heap extraction order — the order of compensated summation of sub-metrics depends on it.
 fn heap_merge<K: Clone>(
     lists: Vec<Vec<(K, Bucket)>>,
     less: impl Fn(&K, &K) -> bool,
@@ -1284,7 +1284,7 @@ fn heap_merge<K: Clone>(
 ) -> Vec<(K, Vec<Bucket>)> {
     let mut lists: Vec<std::collections::VecDeque<(K, Bucket)>> =
         lists.into_iter().filter(|l| !l.is_empty()).map(Into::into).collect();
-    // куча индексов списков, 1-based
+    // heap of list indices, 1-based
     let mut heap: Vec<usize> = vec![usize::MAX];
     let lt =
         |lists: &Vec<std::collections::VecDeque<(K, Bucket)>>, a: usize, b: usize| less(&lists[a][0].0, &lists[b][0].0);
@@ -1333,7 +1333,7 @@ fn heap_merge<K: Clone>(
             _ => out.push((k, vec![b])),
         }
         if lists[t].is_empty() {
-            // pop: последний элемент на вершину
+            // pop: last element to the top
             heap[1] = heap[size];
             size -= 1;
             heap.truncate(size + 1);
@@ -1424,7 +1424,7 @@ fn is_date(d: &AggDef, f: Option<&FieldDef>) -> bool {
     matches!(f.map(|f| &f.ty), Some(FType::Date { .. }))
 }
 
-/// Вывод одного узла после сведения. `fields` — типы полей для форматирования ключей.
+/// Output of one node after the reduce. `fields` — field types for formatting keys.
 fn render(d: &AggDef, s: St, types: &HashMap<String, FType>) -> EsResult<J> {
     let ty = |f: &str| types.get(f).cloned();
     Ok(match (&d.kind, s) {
@@ -1577,7 +1577,7 @@ fn render(d: &AggDef, s: St, types: &HashMap<String, FType>) -> EsResult<J> {
             let keys: Vec<f64> = h.keys().map(|k| key2f(*k)).collect();
             let mut entries: Vec<(f64, Bucket)> = keys.into_iter().zip(h.into_values()).collect();
             entries.sort_by(|a, b| a.0.total_cmp(&b.0));
-            // пустые корзины между первой и последней при min_doc_count = 0
+            // empty buckets between the first and last when min_doc_count = 0
             if *min_doc_count == 0 && entries.len() > 1 {
                 let (first, last) = (entries[0].0, entries[entries.len() - 1].0);
                 let mut filled = Vec::new();
@@ -1677,7 +1677,7 @@ fn render_subs(
     Ok(())
 }
 
-/// Значение по пути `buckets_path` внутри выведенной корзины.
+/// Value at the `buckets_path` path inside an emitted bucket.
 fn path_value(b: &Map<String, J>, path: &str) -> Option<f64> {
     if path == "_count" {
         return b.get("doc_count").and_then(|x| x.as_f64());
@@ -1696,7 +1696,7 @@ fn path_value(b: &Map<String, J>, path: &str) -> Option<f64> {
     }
 }
 
-/// bucket_script и bucket_sort над корзинами (после сведения).
+/// bucket_script and bucket_sort over buckets (after the reduce).
 fn apply_pipelines(subs: &[AggDef], buckets: &mut Vec<Map<String, J>>) -> EsResult<()> {
     for d in subs {
         match &d.kind {
@@ -1732,7 +1732,7 @@ fn apply_pipelines(subs: &[AggDef], buckets: &mut Vec<Map<String, J>>) -> EsResu
                         .into_iter()
                         .map(|b| (sort.iter().map(|(p, _)| path_value(&b, p)).collect(), b))
                         .collect();
-                    // gap_policy skip: корзины без значения сортировки отбрасываются
+                    // gap_policy skip: buckets without a sort value are dropped
                     keyed.retain(|(k, _)| k.iter().all(|x| x.is_some()));
                     keyed.sort_by(|a, b| {
                         for (i, (_, desc)) in sort.iter().enumerate() {
@@ -1759,7 +1759,7 @@ fn apply_pipelines(subs: &[AggDef], buckets: &mut Vec<Map<String, J>>) -> EsResu
     Ok(())
 }
 
-/// Свести результаты шардов (в порядке шардов) и вывести.
+/// Reduce shard results (in shard order) and emit the output.
 pub fn reduce(spec: &J, mut shards: Vec<ShardAggs>) -> EsResult<J> {
     let defs = parse(spec)?;
     let n = shards.len();
@@ -1789,7 +1789,7 @@ pub fn reduce(spec: &J, mut shards: Vec<ShardAggs>) -> EsResult<J> {
 }
 
 impl ShardAggs {
-    /// Типы полей агрегаций (для форматирования ключей дат и логических значений).
+    /// Aggregation field types (for formatting date and boolean keys).
     pub fn record_types(&mut self, ctx: &ShardCtx<'_>) {
         fn walk(defs: &[AggDef], ctx: &ShardCtx<'_>, out: &mut HashMap<String, FType>) {
             for d in defs {
@@ -1811,7 +1811,7 @@ impl ShardAggs {
     }
 }
 
-/// top_hits на проводе: `_source` как строка JSON (bincode не умеет serde_json::Value).
+/// top_hits on the wire: `_source` as a JSON string (bincode cannot handle serde_json::Value).
 mod top_wire {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use serde_json::Value as J;
@@ -1830,7 +1830,7 @@ mod top_wire {
 }
 
 impl ShardAggs {
-    /// Восстановить определения после передачи по сети (они не сериализуются).
+    /// Restore definitions after transfer over the network (they are not serialized).
     pub fn attach_defs(&mut self, spec: &J) -> EsResult<()> {
         self.defs = parse(spec)?;
         Ok(())

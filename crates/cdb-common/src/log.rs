@@ -1,8 +1,8 @@
-//! Структурный логгер без выделений памяти на горячем пути.
+//! Structured logger with no memory allocation on the hot path.
 //!
-//! * уровень хранится в атомике на каждый модуль → проверка `enabled` = одна загрузка атомика;
-//! * запись форматируется в переиспользуемый thread-local буфер и уходит одним `write_all`;
-//! * формат JSON или текст; уровни меняются во время работы (`set_level`).
+//! * the level is stored in an atomic per module → the `enabled` check = one atomic load;
+//! * the record is formatted into a reusable thread-local buffer and goes out in a single `write_all`;
+//! * JSON or text format; levels change at runtime (`set_level`).
 use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::io::Write;
@@ -113,14 +113,14 @@ pub fn level(m: Module) -> Level {
 pub fn set_format(f: Format) {
     FORMAT.store(f as u8, Ordering::Relaxed);
 }
-/// Перенаправить вывод (по умолчанию stderr). Используется тестами и бинарником.
+/// Redirect output (stderr by default). Used by tests and the binary.
 pub fn set_sink(w: Option<Box<dyn Write + Send>>) {
     if let Ok(mut s) = SINK.lock() {
         *s = w;
     }
 }
 
-/// Значение поля лога. Все варианты пишутся без выделения памяти.
+/// Log field value. All variants are written without allocating memory.
 #[derive(Clone, Copy)]
 pub enum V<'a> {
     S(&'a str),
@@ -167,14 +167,14 @@ fn json_str(out: &mut String, s: &str) {
     out.push('"');
 }
 
-/// RFC 3339 (UTC, миллисекунды) без выделений.
+/// RFC 3339 (UTC, milliseconds) without allocations.
 fn write_ts(out: &mut String) {
     let d = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
     let secs = d.as_secs() as i64;
     let (days, rem) = (secs.div_euclid(86400), secs.rem_euclid(86400));
-    // алгоритм civil_from_days (H. Hinnant)
+    // the civil_from_days algorithm (H. Hinnant)
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
@@ -194,7 +194,7 @@ fn write_ts(out: &mut String) {
     );
 }
 
-/// Записать событие. Вызывайте через макрос [`crate::log!`], он сначала проверяет уровень.
+/// Write an event. Call it through the [`crate::log!`] macro, which checks the level first.
 pub fn emit(m: Module, l: Level, msg: &str, fields: &[(&str, V<'_>)]) {
     BUF.with(|b| {
         let Ok(mut buf) = b.try_borrow_mut() else {
@@ -279,7 +279,7 @@ impl UpperFixed for str {
     }
 }
 
-/// `log!(Module::Exec, Level::Info, "сообщение"; rows = n, table = name)`.
+/// `log!(Module::Exec, Level::Info, "message"; rows = n, table = name)`.
 #[macro_export]
 macro_rules! log {
     ($m:expr, $l:expr, $msg:expr $(; $($k:ident = $v:expr),* $(,)?)?) => {
@@ -313,7 +313,7 @@ mod tests {
         set_level(Module::Merge, Level::Warn);
         crate::log!(Module::Merge, Level::Info, "hidden");
         crate::log!(Module::Merge, Level::Warn, "при\"вет\n"; rows = 5u64, name = "a\\b", ratio = 0.5, ok = true);
-        set_level(Module::Merge, Level::Debug); // смена уровня на лету
+        set_level(Module::Merge, Level::Debug); // change the level on the fly
         set_format(Format::Text);
         crate::log!(Module::Merge, Level::Debug, "now visible"; n = -3i64);
         set_sink(None);

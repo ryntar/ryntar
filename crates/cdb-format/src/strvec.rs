@@ -1,4 +1,4 @@
-//! Вектор строк в раскладке Arrow (offsets + data).
+//! String vector in the Arrow layout (offsets + data).
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StrVec {
@@ -59,7 +59,7 @@ impl StrVec {
     pub fn data_len(&self) -> usize {
         self.bytes.len()
     }
-    /// Буферы в раскладке Arrow Utf8: (offsets, data).
+    /// Buffers in the Arrow Utf8 layout: (offsets, data).
     pub fn arrow_buffers(&self) -> (&[u32], &[u8]) {
         (&self.offsets, &self.bytes)
     }

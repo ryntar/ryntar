@@ -1,10 +1,10 @@
-//! Top-N по числовой колонке или выражению внутри одного сегмента.
+//! Top-N over a numeric column or expression within a single segment.
 //!
-//! * блоки обходятся от «лучших» к «худшим» по min/max; как только набрано N кандидатов, блок, чья
-//!   граница строго хуже текущего N-го значения, пропускается без чтения;
-//! * при малой доле выбранных строк значения берутся точечным доступом без распаковки блока;
-//! * порядок при равных значениях — по ключу документа. Внутри сегмента это порядок кодов словаря
-//!   (словарь отсортирован), причём коды читаются только для строк, участвующих в равенствах.
+//! * blocks are visited from "best" to "worst" by min/max; once N candidates are collected, a block whose
+//!   bound is strictly worse than the current N-th value is skipped without reading;
+//! * when few rows are selected, values are taken by point access without decompressing the block;
+//! * order among equal values is by document key. Within a segment this is the dictionary code order
+//!   (the dictionary is sorted), and codes are read only for rows involved in ties.
 use crate::expr::CompiledExpr;
 use crate::scan::SegmentView;
 use crate::segbuild::{f64_key, i64_key};
@@ -32,17 +32,17 @@ pub struct SortSpec {
 
 pub const NO_CODE: u32 = u32::MAX;
 
-/// Кандидат в результат: `ord` — ключ «больше = лучше» (для asc ключ инвертирован).
+/// Result candidate: `ord` — "greater = better" key (inverted for asc).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cand {
     pub null: bool,
     pub ord: u64,
     pub row: u32,
-    /// Код ключа документа в словаре сегмента или `NO_CODE`, если не понадобился.
+    /// Document key code in the segment dictionary or `NO_CODE` if not needed.
     pub code: u32,
 }
 
-/// Куча из k лучших + список строк, равных текущему порогу и не попавших в кучу.
+/// Heap of the k best + a list of rows equal to the current threshold that did not make it into the heap.
 pub struct TopK {
     k: usize,
     heap: BinaryHeap<Reverse<(u64, u32)>>,
@@ -57,7 +57,7 @@ impl TopK {
             ties: Vec::new(),
         }
     }
-    /// Текущее k-е значение (порог), если набрано k кандидатов.
+    /// Current k-th value (threshold), if k candidates have been collected.
     #[inline]
     pub fn threshold(&self) -> Option<u64> {
         if self.heap.len() >= self.k {
@@ -81,7 +81,7 @@ impl TopK {
             self.heap.push(Reverse((ord, row)));
             let new_worst = self.heap.peek().map_or(0, |r| r.0 .0);
             if new_worst > worst {
-                self.ties.clear(); // порог вырос: прежние «равные порогу» стали строго хуже
+                self.ties.clear(); // threshold grew: the former "equal to threshold" rows became strictly worse
             } else if let Some(Reverse((_, r))) = evicted {
                 self.ties.push(r);
             }
@@ -100,7 +100,7 @@ impl TopK {
             }
         }
     }
-    /// (кандидаты по убыванию ord, строки-«ничьи» на пороге, порог).
+    /// (candidates by descending ord, "tie" rows at the threshold, threshold).
     pub fn finish(self) -> (Vec<(u64, u32)>, Vec<u32>, Option<u64>) {
         let thr = self.threshold();
         let mut v: Vec<(u64, u32)> = self.heap.into_iter().map(|r| r.0).collect();
@@ -131,8 +131,8 @@ impl DocKey<'_> {
     }
 }
 
-/// Top-k сегмента среди строк `sel`. `shared` — общий для запроса порог (ord k-го кандидата):
-/// позволяет отсекать блоки по результатам других сегментов и потоков.
+/// Top-k of a segment among rows `sel`. `shared` — the threshold shared by the query (ord of the k-th candidate):
+/// lets blocks be pruned based on results of other segments and threads.
 pub fn segment_topn(
     view: &SegmentView,
     sel: &RoaringBitmap,
@@ -158,7 +158,7 @@ pub fn segment_topn(
         SortBy::Col(col) => {
             let meta = view.reader.column(*col)?;
             let Some(meta) = meta else {
-                // колонки нет в сегменте: все значения null
+                // the column is absent from the segment: all values are null
                 return finish(view, &dk, TopK::new(k), sel.iter().collect(), sort, k);
             };
             if meta.ty == ColType::Keyword {
@@ -167,12 +167,12 @@ pub fn segment_topn(
                 ));
             }
             let is_f64 = meta.ty == ColType::F64;
-            // блоки с кандидатами и их лучшая возможная граница
-            // Редкая выборка: строки выписываются один раз одним проходом по битмапу и делятся по блокам,
-            // вместо отдельного итератора Roaring и подсчёта мощности диапазона на каждый блок.
+            // blocks with candidates and their best possible bound
+            // Sparse selection: rows are written out once in a single pass over the bitmap and split by block,
+            // instead of a separate Roaring iterator and range cardinality count per block.
             let sparse = sel.len() * 16 <= view.num_rows() as u64;
             let rows_all: Vec<u32> = if sparse { sel.iter().collect() } else { Vec::new() };
-            let mut per_block: Vec<(usize, u64, usize)> = Vec::new(); // (блок, число выбранных, начало в rows_all)
+            let mut per_block: Vec<(usize, u64, usize)> = Vec::new(); // (block, selected count, start in rows_all)
             if sparse {
                 let mut i = 0usize;
                 while i < rows_all.len() {
@@ -193,10 +193,10 @@ pub fn segment_topn(
                     }
                 }
             }
-            let mut blocks: Vec<(usize, u64, u64, usize)> = Vec::new(); // (блок, выбрано, лучшая граница ord, начало строк)
+            let mut blocks: Vec<(usize, u64, u64, usize)> = Vec::new(); // (block, selected, best ord bound, row start)
             for (b, cnt, start) in per_block {
                 let bm = &meta.blocks[b];
-                // NaN при сортировке — наибольшее значение, а в min/max блока не входит
+                // NaN is the greatest value when sorting, and is not included in block min/max
                 let nan_key = f64_key(f64::NAN);
                 let bound = if bm.has_nan && sort.desc {
                     nan_key
@@ -222,8 +222,8 @@ pub fn segment_topn(
             }
             blocks.sort_unstable_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
             let chunk = (blocks.len() / (rayon::current_num_threads() * 2).max(1)).clamp(1, 16);
-            // лучший блок обрабатывается первым и один: он задаёт порог, по которому остальные
-            // блоки отсекаются целиком или почти целиком
+            // the best block is processed first and alone: it sets the threshold by which the other
+            // blocks are pruned entirely or almost entirely
             let (head, tail) = blocks.split_at(blocks.len().min(1));
             let process = |part: &[(usize, u64, u64, usize)]| -> Result<(TopK, Vec<u32>)> {
                 let mut tk = TopK::new(k);
@@ -235,9 +235,9 @@ pub fn segment_topn(
                     let r = block_range(b);
                     let rows = r.len() as u64;
                     let has_nulls = bm.null_count > 0;
-                    // отсечение: граница блока строго хуже k-го кандидата (своего или чужого)
+                    // pruning: the block bound is strictly worse than the k-th candidate (own or foreign)
                     let thr = tk.threshold().unwrap_or(0).max(shared.load(Ordering::Relaxed));
-                    let valueless = !bm.has_minmax && !bm.has_nan; // в блоке только null
+                    let valueless = !bm.has_minmax && !bm.has_nan; // the block has only nulls
                     let prunable = !valueless && bound < thr;
                     if (prunable || valueless) && !has_nulls {
                         cdb_common::metrics::METRICS.blocks_pruned_total.inc();
@@ -245,15 +245,15 @@ pub fn segment_topn(
                     }
                     let blk = view.reader.block(&meta, b)?;
                     if prunable || valueless {
-                        // значения блока не нужны, но null-строки могут понадобиться
+                        // block values are not needed, but null rows may be needed
                         if let Some(v) = blk.validity() {
                             nulls.extend(sel.range(r.clone()).filter(|row| !v.get((row - r.start) as usize)));
                         }
                         continue;
                     }
                     if cnt * 16 <= rows {
-                        // мало выбранных строк: точечный доступ без распаковки; значения хуже текущего порога
-                        // отбрасываются одним сравнением, не доходя до кучи
+                        // few rows selected: point access without decompression; values worse than the current threshold
+                        // are discarded with a single comparison, without reaching the heap
                         let mut local_thr = tk.threshold().map_or(0, |t| t.max(thr));
                         let batched = start != usize::MAX && is_f64 && !sort.nulls_first && local_thr > 0 && {
                             idx.clear();
@@ -261,9 +261,9 @@ pub fn segment_topn(
                             blk.gather_f64_dense(&idx, &mut fv)
                         };
                         if batched {
-                            // пакетное чтение: значения всех выбранных строк блока одним плотным циклом, затем
-                            // сравнение с порогом; null (значение-заполнитель) отсеивается только у прошедших порог.
-                            // Куча уже полна (порог есть), а null идут последними — пропущенные null не нужны.
+                            // batch read: values of all selected rows of the block in one dense loop, then
+                            // comparison with the threshold; null (placeholder value) is filtered out only for those that passed the threshold.
+                            // The heap is already full (a threshold exists) and nulls go last — skipped nulls are not needed.
                             let t = crate::segbuild::key_f64(if sort.desc { local_thr } else { !local_thr });
                             for (k, v) in fv.iter().enumerate() {
                                 let pass = if sort.desc { !(*v < t) } else { !(*v > t) };
@@ -324,8 +324,8 @@ pub fn segment_topn(
                             }
                         };
                         if cnt == rows && is_f64 && !sort.nulls_first && thr > 0 {
-                            // плотный блок и уже есть порог: дешёвое сравнение в домене f64 отсекает
-                            // почти все строки до обращения к куче
+                            // dense block and a threshold exists: a cheap comparison in the f64 domain rejects
+                            // nearly all rows before touching the heap
                             let t = crate::segbuild::key_f64(if sort.desc { thr } else { !thr });
                             if sort.desc {
                                 for (i, v) in fv.iter().enumerate() {
@@ -387,7 +387,7 @@ pub fn segment_topn(
                         let r = block_range(b);
                         let cnt = sel.range_cardinality(r.clone()) as usize;
                         if cnt * 16 <= r.len() {
-                            // редкая выборка: выражение считается только по выбранным строкам
+                            // sparse selection: the expression is computed only over the selected rows
                             rows_in.clear();
                             rows_in.extend(sel.range(r.clone()).map(|row| row - r.start));
                             let (vals, valid) = ev.eval_num_rows(view, b, &rows_in)?;
@@ -425,7 +425,7 @@ pub fn segment_topn(
     finish(view, &dk, top, null_rows, sort, k)
 }
 
-/// Разрешить равенства по ключу документа и собрать итог сегмента в порядке выдачи.
+/// Resolve ties by document key and assemble the segment result in output order.
 fn finish(
     _view: &SegmentView,
     dk: &DocKey<'_>,
@@ -452,7 +452,7 @@ fn finish(
             code: NO_CODE,
         }));
     }
-    // коды нужны только строкам, чьё значение встречается больше одного раза
+    // codes are needed only for rows whose value occurs more than once
     nonnull.sort_unstable_by(|a, b| b.ord.cmp(&a.ord).then(a.row.cmp(&b.row)));
     let mut i = 0;
     while i < nonnull.len() {
@@ -485,7 +485,7 @@ fn finish(
             })
             .collect();
         if nulls.len() > 1 {
-            // все null равны между собой → порядок по ключу документа
+            // all nulls are equal to each other → order by document key
             for c in &mut nulls {
                 c.code = dk.code(c.row)?;
             }
@@ -519,9 +519,9 @@ mod tests {
         assert_eq!(thr, Some(5));
         let mut all: Vec<u32> = e.iter().filter(|x| x.0 == 5).map(|x| x.1).chain(ties).collect();
         all.sort_unstable();
-        assert_eq!(all, vec![0, 2, 3, 5], "все строки со значением порога сохранены");
+        assert_eq!(all, vec![0, 2, 3, 5], "all rows with the threshold value are kept");
         assert_eq!(e.iter().filter(|x| x.0 > 5).count(), 2);
-        // порог вырос → прежние ничьи отброшены
+        // threshold grew → former ties are dropped
         let mut t = TopK::new(2);
         for (ord, row) in [(5, 0), (5, 1), (5, 2), (8, 3), (9, 4)] {
             t.offer(ord, row);
@@ -529,7 +529,7 @@ mod tests {
         let (e, ties, thr) = t.finish();
         assert_eq!((thr, ties.len()), (Some(8), 0));
         assert_eq!(e, vec![(9, 4), (8, 3)]);
-        // слияние частичных результатов эквивалентно одному проходу
+        // merging partial results is equivalent to a single pass
         let data: Vec<(u64, u32)> = (0..500u32)
             .map(|i| (cdb_common::hash::hash_u64(i as u64) % 20, i))
             .collect();

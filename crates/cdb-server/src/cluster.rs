@@ -1,5 +1,5 @@
-//! Кластерный режим (ADR-0023..0025): метаданные через Raft, размещение копий шардов, репликация сегментов
-//! через объектное хранилище, журнал операций на репликах, распределённый поиск с повтором на другой копии.
+//! Cluster mode (ADR-0023..0025): metadata via Raft, shard copy placement, segment replication
+//! through the object store, operation journal on replicas, distributed search with retry on another copy.
 use crate::api::Server;
 use crate::error::{EsError, EsResult};
 use crate::http::{Request, Response};
@@ -16,11 +16,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-// ------------------------------------------------------------------ состояние кластера
+// ------------------------------------------------------------------ cluster state
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct NodeInfo {
-    /// идентификатор запуска процесса: перезапуск под тем же именем — новый узел для размещения копий
+    /// process launch identifier: a restart under the same name is a new node for copy placement
     #[serde(default)]
     pub incarnation: String,
     pub addr: String,
@@ -35,11 +35,11 @@ pub struct NodeInfo {
 pub struct Routing {
     pub primary: Option<String>,
     pub replicas: Vec<String>,
-    /// копии, завершившие восстановление
+    /// copies that have finished recovery
     pub started: Vec<String>,
-    /// срок первичной копии: растёт при каждой смене первичной
+    /// primary copy term: grows on every primary change
     pub term: u64,
-    /// шард хоть раз публиковался: отсутствие манифеста в хранилище — сбой, а не новый пустой шард
+    /// the shard has been published at least once: a missing manifest in the store is a failure, not a new empty shard
     #[serde(default)]
     pub published: bool,
 }
@@ -61,7 +61,7 @@ impl Routing {
 pub struct IndexMeta {
     pub uuid: String,
     pub created: u64,
-    /// тело создания (settings, aliases) без маппинга
+    /// creation body (settings, aliases) without the mapping
     pub body: J,
     pub settings_updates: Vec<J>,
     pub mapping: Mapping,
@@ -130,9 +130,9 @@ impl CState {
     }
 }
 
-/// Машина состояний Raft над `CState`.
+/// Raft state machine over `CState`.
 pub struct Sm {
-    /// неизменяемый снимок состояния за указателем: чтение — клон Arc, без копирования маппингов
+    /// immutable state snapshot behind a pointer: reading is an Arc clone, without copying mappings
     pub state: RwLock<Arc<CState>>,
     changed: (Mutex<u64>, std::sync::Condvar),
 }
@@ -155,7 +155,7 @@ impl Sm {
         *g = v;
         self.changed.1.notify_all();
     }
-    /// Дождаться версии состояния не меньше `v`.
+    /// Wait for a state version no lower than `v`.
     pub fn wait(&self, v: u64, timeout: Duration) -> bool {
         let end = Instant::now() + timeout;
         let mut g = self.changed.0.lock().unwrap_or_else(|p| p.into_inner());
@@ -186,8 +186,8 @@ fn apply_cmd(s: &mut CState, c: &J) -> J {
     let res = match op {
         "node_join" => {
             if let Ok(mut info) = serde_json::from_value::<NodeInfo>(c["info"].clone()) {
-                // новый процесс под прежним именем: его копии (и отметки «запущена») принадлежали старому
-                // процессу — снимаем их, как у умершего узла; реплики с журналом операций становятся первичными
+                // a new process under the same name: its copies (and "started" marks) belonged to the old
+                // process — remove them, as for a dead node; replicas with an operation journal become primaries
                 if s.nodes
                     .get(&name)
                     .is_some_and(|old| old.incarnation != info.incarnation)
@@ -261,7 +261,7 @@ fn apply_cmd(s: &mut CState, c: &J) -> J {
                 im.mapping.merge_new_fields(&m);
                 if let Some(dt) = c.get("replace") {
                     if let Ok(full) = serde_json::from_value::<Mapping>(dt.clone()) {
-                        // явное обновление маппинга (PUT _mapping): параметры полей; колонки уже совпадают
+                        // explicit mapping update (PUT _mapping): field parameters; columns already match
                         let mut merged = full;
                         merged.merge_new_fields(&im.mapping);
                         im.mapping = merged;
@@ -331,7 +331,7 @@ fn apply_cmd(s: &mut CState, c: &J) -> J {
             let node = c["node"].as_str().unwrap_or("").to_string();
             if let (Some(im), Some(sh)) = (s.indices.get_mut(&name), c["shard"].as_u64()) {
                 if let Some(r) = im.routing.get_mut(sh as usize) {
-                    // сообщение о сбое от первичной копии устаревшего срока не снимает копии
+                    // a failure report from the primary copy of a stale term does not remove the copy
                     if c["term"].as_u64().is_none_or(|t| t == r.term) {
                         remove_copy(r, &node);
                     }
@@ -357,7 +357,7 @@ fn remove_copy(r: &mut Routing, node: &str) {
     r.started.retain(|x| x != node);
     r.replicas.retain(|x| x != node);
     if r.primary.as_deref() == Some(node) {
-        // промоушен запущенной реплики; иначе первичная пуста (восстановится из хранилища)
+        // promotion of a started replica; otherwise the primary is empty (it will be restored from the store)
         let pos = r.replicas.iter().position(|x| r.started.iter().any(|s| s == x));
         r.primary = pos.map(|p| r.replicas.remove(p));
         r.term += 1;
@@ -416,10 +416,10 @@ impl StateMachine for Sm {
     }
 }
 
-// ------------------------------------------------------------------ размещение (только на лидере)
+// ------------------------------------------------------------------ placement (leader only)
 
-/// Желаемое размещение: живые копии, недостающие реплики (разные узлы, по возможности разные зоны),
-/// уход с выводимых узлов, выравнивание числа копий по узлам.
+/// Desired placement: live copies, missing replicas (different nodes, different zones where possible),
+/// moving off nodes being drained, balancing the number of copies across nodes.
 pub fn allocate(s: &CState) -> Vec<(String, String, u32, Routing)> {
     let data_nodes: Vec<(&String, &NodeInfo)> = s
         .nodes
@@ -464,14 +464,14 @@ pub fn allocate(s: &CState) -> Vec<(String, String, u32, Routing)> {
                     .map(|(id, _)| (*id).clone())
             };
             if r.primary.is_none() {
-                // шард без копий: новая первичная восстановится из хранилища
+                // a shard without copies: the new primary will be restored from the store
                 if let Some(n) = pick(&r, &load) {
                     *load.entry(n.clone()).or_default() += 1;
                     r.primary = Some(n);
                     r.term += 1;
                 }
             }
-            // уход с выводимых узлов: сначала новая копия, потом удаление старой
+            // moving off nodes being drained: first the new copy, then removal of the old one
             let leaving: Vec<String> = r.copies().into_iter().filter(|c| draining(c)).collect();
             let healthy_started = |r: &Routing| r.copies().iter().filter(|c| r.is_started(c) && !draining(c)).count();
             let want = im.replicas as usize + 1;
@@ -488,7 +488,7 @@ pub fn allocate(s: &CState) -> Vec<(String, String, u32, Routing)> {
             for l in &leaving {
                 if healthy_started(&r) >= want.min(data_nodes.len()).max(1) {
                     if r.primary.as_deref() == Some(l.as_str()) {
-                        // передать роль первичной запущенной копии на другом узле
+                        // hand the primary role to a started copy on another node
                         if let Some(p) = r.replicas.iter().position(|x| r.is_started(x) && !draining(x)) {
                             let np = r.replicas.remove(p);
                             r.replicas.push(l.clone());
@@ -502,7 +502,7 @@ pub fn allocate(s: &CState) -> Vec<(String, String, u32, Routing)> {
                     }
                 }
             }
-            // лишние реплики (уменьшили number_of_replicas)
+            // extra replicas (number_of_replicas was reduced)
             while r.replicas.len() > im.replicas as usize && leaving.is_empty() {
                 let drop = r
                     .replicas
@@ -512,7 +512,7 @@ pub fn allocate(s: &CState) -> Vec<(String, String, u32, Routing)> {
                 let x = r.replicas.remove(drop);
                 r.started.retain(|s| *s != x);
             }
-            // перебалансировка: копия с самого загруженного узла на самый свободный (через добавление копии)
+            // rebalancing: a copy from the most loaded node to the least loaded one (by adding a copy)
             if leaving.is_empty() && r.copies().len() == want && r.copies().iter().all(|c| r.is_started(c)) {
                 let (maxn, maxl) = load
                     .iter()
@@ -535,12 +535,12 @@ pub fn allocate(s: &CState) -> Vec<(String, String, u32, Routing)> {
                         r.replicas.push(minn.clone());
                         *load.entry(minn).or_default() += 1;
                         *load.entry(maxn.clone()).or_default() -= 1;
-                        // источник снимется, когда новая копия запустится: помечаем узел как временно лишний
+                        // the source will be removed once the new copy starts: mark the node as temporarily excess
                         r.started.retain(|_| true);
                     }
                 }
             }
-            // после запуска перенесённой копии убрать лишнюю с самого загруженного узла
+            // after the moved copy starts, remove the extra one from the most loaded node
             if r.copies().len() > want && leaving.is_empty() && r.copies().iter().all(|c| r.is_started(c)) {
                 let victim = r
                     .copies()
@@ -563,7 +563,7 @@ pub fn allocate(s: &CState) -> Vec<(String, String, u32, Routing)> {
     out
 }
 
-// ------------------------------------------------------------------ узел
+// ------------------------------------------------------------------ node
 
 #[derive(Clone)]
 pub struct NodeConf {
@@ -581,11 +581,11 @@ struct Copy {
     primary: bool,
     started: bool,
     term: u64,
-    /// манифест, от которого происходят локальные данные копии (установленный или опубликованный ею)
+    /// manifest from which the copy's local data originates (installed or published by it)
     base: Option<String>,
-    /// идёт поток восстановления
+    /// a recovery stream is running
     recovering: bool,
-    /// версия снимка шарда при последней публикации
+    /// shard snapshot version at the last publication
     published: u64,
 }
 
@@ -599,7 +599,7 @@ pub struct Node {
     copies: Mutex<HashMap<(String, u32), Copy>>,
     uploaded: Mutex<HashSet<String>>,
     shard_locks: Mutex<HashMap<(String, u32), Arc<Mutex<()>>>>,
-    /// закреплённые снимки шардов: PIT/scroll и фаза fetch
+    /// pinned shard snapshots: PIT/scroll and the fetch phase
     ctxs: Mutex<HashMap<String, (Arc<Index>, u32, Arc<crate::index::ShardSnapshot>, Instant)>>,
     pub stop: Arc<AtomicBool>,
     pub draining: AtomicBool,
@@ -613,7 +613,7 @@ fn err500(e: impl std::fmt::Display) -> EsError {
 }
 
 impl Node {
-    /// Мгновенные значения кластера для /_prometheus/metrics.
+    /// Instantaneous cluster values for /_prometheus/metrics.
     pub fn metric_gauges(&self) -> Vec<(&'static str, Vec<(&'static str, String)>, f64)> {
         let mut g: Vec<(&'static str, Vec<(&'static str, String)>, f64)> = Vec::new();
         let s = self.sm.get();
@@ -737,7 +737,7 @@ impl Node {
         Ok(node)
     }
 
-    /// Внутренний запрос; продолжает трассу текущего запроса (W3C traceparent).
+    /// Internal request; continues the trace of the current request (W3C traceparent).
     fn req(&self, addr: &str, path: &str) -> ureq::Request {
         let r = self
             .agent
@@ -833,14 +833,14 @@ impl Node {
         Ok(r)
     }
 
-    /// Предложить и дождаться, пока локальный каталог применит результат.
+    /// Propose and wait until the local catalog applies the result.
     pub fn propose_sync(&self, cmd: J) -> EsResult<J> {
         let r = self.propose(cmd)?;
         self.catch_up();
         Ok(r)
     }
 
-    /// Подтверждение как в ES (`acknowledged`): все живые узлы применили состояние не ниже текущего.
+    /// Acknowledgement as in ES (`acknowledged`): all live nodes have applied a state no lower than the current one.
     fn catch_up(&self) {
         let target = self.remote_version();
         let end = Instant::now() + Duration::from_secs(10);
@@ -867,14 +867,14 @@ impl Node {
                     .and_then(|s| s.trim().parse::<u64>().ok());
                 match v {
                     Some(v) if v >= target => break,
-                    None => break, // узел недоступен — его снимет лидер
+                    None => break, // node unavailable — the leader will remove it
                     _ => std::thread::sleep(Duration::from_millis(10)),
                 }
             }
         }
     }
 
-    /// Наибольшая версия состояния среди мастеров (лидер знает последнюю зафиксированную).
+    /// Highest state version among masters (the leader knows the last committed one).
     fn remote_version(&self) -> u64 {
         let mut best = self.sm.version();
         for (_, addr) in &self.conf.masters {
@@ -892,7 +892,7 @@ impl Node {
         best
     }
 
-    // ------------------------------------------------------------ фоновые циклы
+    // ------------------------------------------------------------ background loops
 
     fn join_loop(self: Arc<Self>) {
         let info = NodeInfo {
@@ -923,7 +923,7 @@ impl Node {
         let mut seen = 0u64;
         while !self.stop.load(Ordering::Relaxed) {
             if self.raft.is_none() {
-                // не-мастер: состояние с любого мастера (длинный опрос)
+                // non-master: state from any master (long poll)
                 for (_, addr) in &self.conf.masters {
                     let url = format!("http://{addr}/_internal/state?since={}", self.sm.version());
                     if let Ok(r) = self.agent.get(&url).timeout(Duration::from_secs(5)).call() {
@@ -962,7 +962,7 @@ impl Node {
                 continue;
             }
             let s = self.sm.get();
-            // живость: 3 пропуска подряд (~3 с) — узел недоступен
+            // liveness: 3 consecutive misses (~3 s) — the node is unavailable
             for (id, n) in &s.nodes {
                 let ok = id == &self.conf.id
                     || self
@@ -1030,7 +1030,7 @@ impl Node {
             .unwrap_or_default()
     }
 
-    // ------------------------------------------------------------ применение состояния
+    // ------------------------------------------------------------ applying state
 
     fn apply_local(self: &Arc<Self>, s: &CState) -> EsResult<()> {
         {
@@ -1070,7 +1070,7 @@ impl Node {
             }
             cat.aliases = s.aliases.clone();
         }
-        // копии шардов этого узла
+        // shard copies of this node
         let me = self.conf.id.clone();
         let mut want: HashMap<(String, u32), (bool, u64, String)> = HashMap::new();
         for (name, im) in &s.indices {
@@ -1101,7 +1101,7 @@ impl Node {
                             c.recovering = true;
                             start_recovery.push((name.clone(), k.0.clone(), k.1, primary));
                         }
-                        // копия могла быть снята и назначена заново: состояние говорит, что не запущена
+                        // the copy may have been removed and assigned again: the state says it is not started
                         let started_in_state = s
                             .indices
                             .get(&name)
@@ -1189,7 +1189,7 @@ impl Node {
         self.sm.get().nodes.get(id).map(|n| n.addr.clone())
     }
 
-    /// Восстановление копии: (реплика) просим первичную опубликовать свежий манифест, скачиваем сегменты.
+    /// Copy recovery: (replica) ask the primary to publish a fresh manifest, download segments.
     fn recover(&self, name: &str, uuid: &str, shard: u32, primary: bool) -> EsResult<()> {
         let index = self.index_by_uuid(uuid)?;
         if !primary {
@@ -1224,7 +1224,7 @@ impl Node {
                     .and_then(|im| im.routing.get(shard as usize))
                     .is_some_and(|r| r.published);
                 if published {
-                    // шард публиковался, а манифеста нет: хранилище недоступно или ответило неполно — не стартуем пустыми
+                    // the shard was published but there is no manifest: the store is unavailable or answered incompletely — do not start empty
                     return Err(EsError::new(
                         503,
                         "shard_recovery_exception",
@@ -1266,7 +1266,7 @@ impl Node {
         }
     }
 
-    /// Скачать недостающие файлы (с проверкой crc32), открыть сегменты и подменить снимок шарда.
+    /// Download missing files (with a crc32 check), open segments and swap in the shard snapshot.
     fn install_manifest(&self, index: &Index, shard: u32, m: &J) -> EsResult<()> {
         let segs: Vec<SegFile> = serde_json::from_value(m["segs"].clone()).map_err(err500)?;
         let upto = m["seq"].as_u64().unwrap_or(0);
@@ -1283,7 +1283,7 @@ impl Node {
                 if st.size(&path).ok() == Some(*size) {
                     continue;
                 }
-                // потоком в локальный файл с проверкой crc по ходу (память не зависит от размера сегмента)
+                // as a stream into a local file with crc checked on the fly (memory does not depend on segment size)
                 let (_, r) = self
                     .store
                     .open(&format!("idx/{path}"))?
@@ -1339,11 +1339,11 @@ impl Node {
         Ok(())
     }
 
-    /// Публикация шарда первичной копией: refresh, выгрузка новых сегментов, манифест, рассылка репликам.
+    /// Shard publication by the primary copy: refresh, upload of new segments, manifest, broadcast to replicas.
     pub fn publish(&self, index: &Arc<Index>, shard: u32) -> EsResult<u64> {
         let lock = self.shard_lock(&index.uuid, shard);
         let _g = lock.lock().map_err(err500)?;
-        // публикует только запущенная первичная копия (восстанавливающаяся или реплика — нет)
+        // only a started primary copy publishes (a recovering one or a replica does not)
         if !self.is_local_primary(&index.uuid, shard) {
             return Err(EsError::new(
                 503,
@@ -1396,8 +1396,8 @@ impl Node {
                 deletes,
             });
         }
-        // ограждение: локальные данные должны происходить от последнего манифеста в хранилище (его установили
-        // или опубликовали мы); иначе копия отстала или пуста — не публикуем, копия перестраивается (ADR-0032)
+        // fencing: local data must originate from the latest manifest in the store (installed by us
+        // or published by us); otherwise the copy is behind or empty — do not publish, the copy is rebuilt (ADR-0032)
         let base = self
             .copies
             .lock()
@@ -1405,8 +1405,8 @@ impl Node {
             .and_then(|c| c.get(&(index.uuid.clone(), shard)).and_then(|c| c.base.clone()));
         if let Some((lname, last)) = self.latest_manifest_named(&index.uuid, shard)? {
             let lt = last["term"].as_u64().unwrap_or(0);
-            // манифест более старого срока (бывшая первичная успела опубликовать после передачи роли) не ограждает:
-            // новая первичная была синхронной репликой и содержит все подтверждённые им операции
+            // a manifest of an older term (a former primary managed to publish after the role handover) does not fence:
+            // the new primary was a synchronous replica and contains all operations it acknowledged
             if lt > term || (lt == term && base.as_deref() != Some(lname.as_str())) {
                 if let Ok(mut c) = self.copies.lock() {
                     if let Some(x) = c.get_mut(&(index.uuid.clone(), shard)) {
@@ -1424,7 +1424,7 @@ impl Node {
         let name = format!("idx/{}/{shard}/manifest-{term:010}-{gen:016}.json", index.uuid);
         self.store.put(&name, manifest.to_string().as_bytes())?;
         self.set_base(&index.uuid, shard, Some(name.clone()));
-        // старые манифесты: оставить 3 последних (снимки ссылаются на свои копии манифестов)
+        // old manifests: keep the last 3 (snapshots reference their own manifest copies)
         if let Ok(all) = self.store.list(&format!("idx/{}/{shard}/manifest-", index.uuid)) {
             for old in all.iter().take(all.len().saturating_sub(3)) {
                 let _ = self.store.delete(old);
@@ -1442,7 +1442,7 @@ impl Node {
                     .propose(json!({"op": "shard_published", "name": index.name, "uuid": index.uuid, "shard": shard}));
             }
         }
-        // реплики применяют манифест синхронно: после ответа refresh данные видны на всех копиях
+        // replicas apply the manifest synchronously: after the refresh response the data is visible on all copies
         let s = self.sm.get();
         if let Some(im) = s.indices.values().find(|m| m.uuid == index.uuid) {
             let r = &im.routing[shard as usize];
@@ -1506,7 +1506,7 @@ impl Node {
         self.copies.lock().map(|c| c.len()).unwrap_or(0)
     }
 
-    /// Плавная остановка: вывести узел, дождаться переноса копий (или таймаута), затем выйти.
+    /// Graceful shutdown: drain the node, wait for copies to move (or a timeout), then exit.
     pub fn drain(&self, timeout: Duration) {
         self.draining.store(true, Ordering::Relaxed);
         let _ = self.propose(json!({"op": "node_drain", "name": self.conf.id}));
@@ -1540,14 +1540,14 @@ fn settings_for(im: &IndexMeta) -> EsResult<Settings> {
     Ok(s)
 }
 
-// ------------------------------------------------------------------ распределённый поиск
+// ------------------------------------------------------------------ distributed search
 
 struct RShard {
     index: String,
     uuid: String,
     shard: u32,
     copies: Vec<String>,
-    /// закреплённый контекст (PIT/scroll): (узел, id)
+    /// pinned context (PIT/scroll): (node, id)
     ctx: Option<(String, String)>,
 }
 
@@ -1556,7 +1556,7 @@ struct Remote<'a> {
     shards: Vec<RShard>,
     body: J,
     params: Vec<(String, String)>,
-    /// где выполнялась фаза запроса: (узел, токен снимка)
+    /// where the query phase ran: (node, snapshot token)
     used: Mutex<HashMap<usize, (String, String)>>,
 }
 
@@ -1567,7 +1567,7 @@ impl Remote<'_> {
             return vec![n.clone()];
         }
         let mut c = rs.copies.clone();
-        // своя копия первой, остальные — по кругу (распределение нагрузки)
+        // own copy first, the rest round-robin (load distribution)
         let k = self.node.rr.fetch_add(1, Ordering::Relaxed) as usize;
         let len = c.len();
         if len > 0 {
@@ -1677,7 +1677,7 @@ fn unhex(s: &str) -> Vec<u8> {
 }
 
 impl Node {
-    /// Фаза запроса на шарде этого узла: снимок (текущий или закреплённый) → результат шарда + токен снимка.
+    /// Query phase on a shard of this node: snapshot (current or pinned) → shard result + snapshot token.
     pub fn shard_query(&self, b: &J) -> EsResult<(ShardResult, String)> {
         let (index, shard, snap) = match b["ctx"].as_str() {
             Some(c) => {
@@ -1771,7 +1771,7 @@ impl Node {
         Ok(id)
     }
 
-    /// Шарды выражения в порядке ES (имя индекса, номер шарда) с запущенными копиями на живых узлах.
+    /// Shards of the expression in ES order (index name, shard number) with started copies on live nodes.
     fn rshards(&self, expr: &str, req: &Request) -> EsResult<Vec<RShard>> {
         let allow_none = req.param("allow_no_indices") != Some("false");
         let list = match self.server.cat().resolve(expr, allow_none) {
@@ -1816,7 +1816,7 @@ impl Node {
     }
 }
 
-// ------------------------------------------------------------------ HTTP: внутренние и клиентские маршруты
+// ------------------------------------------------------------------ HTTP: internal and client routes
 
 fn ok(v: J) -> EsResult<Response> {
     Ok(Response::json(200, util::to_json_bytes(&v)))
@@ -1826,7 +1826,7 @@ fn body(req: &Request) -> J {
     serde_json::from_slice(&req.body).unwrap_or(J::Null)
 }
 
-/// Маршруты кластерного режима. `None` — обработать как на одном узле.
+/// Cluster mode routes. `None` — handle as on a single node.
 pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Response>> {
     if parts.first() == Some(&"_snapshot") {
         return crate::snapshot::route(n, req, parts);
@@ -1879,8 +1879,8 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         ("POST", ["_internal", "shard", "replicate"]) => replica_ops(n, &body(req)).and_then(ok),
         ("POST", ["_internal", "shard", "publish"]) => {
             let b = body(req);
-            // восстанавливающаяся реплика передаёт версию состояния, в которой её назначили: первичная копия
-            // должна применить её до публикации, иначе следующие _bulk не отправят ей журнал (ADR-0032)
+            // a recovering replica passes the state version in which it was assigned: the primary copy
+            // must apply it before publishing, otherwise subsequent _bulk requests will not send it the journal (ADR-0032)
             if let Some(v) = b["version"].as_u64() {
                 let end = Instant::now() + Duration::from_secs(10);
                 while n.applied.load(Ordering::SeqCst) < v {
@@ -1972,7 +1972,7 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
                 .unwrap_or(false);
             ok(json!({"freed": removed}))
         }
-        // ---- клиентские API, которые в кластере работают иначе
+        // ---- client APIs that work differently in a cluster
         ("PUT", [idx]) if !idx.starts_with('_') => create_index(n, idx, req),
         ("DELETE", [idx]) if !idx.starts_with('_') => delete_index(n, idx),
         ("PUT" | "POST", [idx, "_mapping"]) => put_mapping(n, idx, req),
@@ -2011,7 +2011,7 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
     Some(r)
 }
 
-// ---- индексы и метаданные
+// ---- indices and metadata
 
 fn wait_primaries(n: &Node, name: &str, timeout: Duration) {
     let end = Instant::now() + timeout;
@@ -2029,7 +2029,7 @@ fn wait_primaries(n: &Node, name: &str, timeout: Duration) {
 }
 
 fn create_index_cmd(n: &Node, name: &str, b: &J) -> EsResult<J> {
-    // проверка и разбор как на одном узле
+    // validation and parsing as on a single node
     let settings = Settings::parse(b.get("settings").unwrap_or(&J::Null), util::uuid(), util::now_ms())?;
     let mapping = match b.get("mappings") {
         Some(m) => Mapping::from_json(m)?,
@@ -2099,7 +2099,7 @@ fn put_mapping(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
 fn put_settings(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
     let b = body(req);
     for i in n.server.cat().resolve(expr, false)? {
-        // проверка на локальной копии
+        // validation on the local copy
         let mut s = i.settings.read().map_err(err500)?.clone();
         s.update(b.get("settings").unwrap_or(&b))?;
         n.propose_sync(json!({"op": "settings_update", "name": i.name, "update": b}))?;
@@ -2108,7 +2108,7 @@ fn put_settings(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
 }
 
 fn aliases(n: &Node, req: &Request) -> EsResult<Response> {
-    // проверка и применение на локальном каталоге, затем — итог в Raft
+    // validation and application on the local catalog, then — the result into Raft
     let resp = n.server.route_local(req)?;
     if resp.status < 300 {
         let a = n.server.cat().aliases.clone();
@@ -2221,7 +2221,7 @@ fn cat_shards(n: &Node) -> EsResult<Response> {
     Ok(Response::text(200, out))
 }
 
-// ---- запись
+// ---- write
 
 struct WOp {
     pos: usize,
@@ -2235,7 +2235,7 @@ fn write_index(n: &Node, name: &str) -> EsResult<Arc<Index>> {
     if let Some(i) = n.server.cat().write_index(name)? {
         return Ok(i);
     }
-    // автосоздание, как action.auto_create_index
+    // auto-creation, as with action.auto_create_index
     crate::api::valid_index_name(name)?;
     let _ = create_index_cmd(n, name, &J::Null)?;
     wait_primaries(n, name, Duration::from_secs(30));
@@ -2245,7 +2245,7 @@ fn write_index(n: &Node, name: &str) -> EsResult<Arc<Index>> {
         .ok_or_else(|| EsError::index_not_found(name))
 }
 
-/// Отправить операции первичным копиям (параллельно по шардам), повторяя при смене первичной.
+/// Send operations to primary copies (in parallel by shard), retrying on primary change.
 fn send_ops(n: &Node, ops: Vec<WOp>, refresh: bool) -> EsResult<Vec<(usize, String, J)>> {
     let mut groups: BTreeMap<(String, u32), Vec<WOp>> = BTreeMap::new();
     for op in ops {
@@ -2314,7 +2314,7 @@ fn send_ops(n: &Node, ops: Vec<WOp>, refresh: bool) -> EsResult<Vec<(usize, Stri
     Ok(out)
 }
 
-/// Первичная копия: применить операции, разослать журнал репликам, при новых полях — согласовать маппинг.
+/// Primary copy: apply operations, send the journal to replicas, on new fields — agree the mapping.
 fn shard_bulk(n: &Node, b: &J) -> EsResult<J> {
     let uuid = b["uuid"].as_str().unwrap_or("").to_string();
     let sh = b["shard"].as_u64().unwrap_or(0) as u32;
@@ -2327,7 +2327,7 @@ fn shard_bulk(n: &Node, b: &J) -> EsResult<J> {
     }
     let index = n.index_by_uuid(&uuid)?;
     let ops = b["ops"].as_array().cloned().unwrap_or_default();
-    // динамические поля: пробный разбор на копии маппинга, слияние через мастер до индексации
+    // dynamic fields: trial parsing on a mapping copy, merge via the master before indexing
     let probe = Index::new(
         &index.name,
         index.settings.read().map_err(err500)?.clone(),
@@ -2416,7 +2416,7 @@ fn shard_bulk(n: &Node, b: &J) -> EsResult<J> {
             Err(e) => items.push(crate::api::Server::item_err(&index.name, &id, &e)),
         }
     }
-    // журнал репликам (синхронно, под блокировкой шарда — порядок сохраняется)
+    // journal to replicas (synchronously, under the shard lock — order is preserved)
     if !rops.is_empty() {
         let s = n.sm.get();
         if let Some(im) = s.indices.get(&index.name) {
@@ -2441,10 +2441,10 @@ fn shard_bulk(n: &Node, b: &J) -> EsResult<J> {
                     .collect();
                 hs.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
             });
-            // реплика не приняла журнал — до подтверждения клиенту она должна быть снята через мастер
-            // (иначе её могли бы промоутировать без этих операций); не удалось — клиент получает ошибку (ADR-0032)
+            // the replica did not accept the journal — before acknowledging the client it must be removed via the master
+            // (otherwise it could be promoted without these operations); on failure — the client gets an error (ADR-0032)
             if failed.iter().any(|f| f.1) {
-                // эта копия больше не первичная: операции не подтверждаются, клиент повторит на новой первичной
+                // this copy is no longer primary: operations are not acknowledged, the client will retry on the new primary
                 return Err(EsError::new(
                     503,
                     "shard_not_in_primary_mode_exception",
@@ -2492,7 +2492,7 @@ fn replica_ops(n: &Node, b: &J) -> EsResult<J> {
     let Some(local_term) = local_term else {
         return Err(EsError::new(503, "shard_not_found_exception", "no such copy"));
     };
-    // журнал от первичной копии устаревшего срока не принимается (роль первичной уже передана)
+    // the journal from the primary copy of a stale term is not accepted (the primary role has already been handed over)
     if b["term"].as_u64().unwrap_or(0) < local_term {
         return Err(EsError::new(
             409,
@@ -2587,7 +2587,7 @@ fn parse_bulk(n: &Node, req: &Request, default_index: Option<&&str>) -> EsResult
 
 fn bulk(n: &Node, req: &Request, default_index: Option<&&str>) -> EsResult<Response> {
     let t0 = Instant::now();
-    // разбор, копии источников и журнал реплик — примерно тройной объём тела
+    // parsing, source copies and the replica journal — roughly triple the body size
     let _press = util::PRESSURE.acquire(req.body.len() * 3)?;
     let refresh = matches!(req.param("refresh"), Some("" | "true" | "wait_for"));
     let (ops, errs) = parse_bulk(n, req, default_index)?;
@@ -2761,7 +2761,7 @@ fn forcemerge(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
     ok(json!({"_shards": {"total": k * 2, "successful": k, "failed": 0}}))
 }
 
-// ---- поиск
+// ---- search
 
 fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
     let t0 = Instant::now();
@@ -2791,7 +2791,7 @@ fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
     let allow_partial = req.param("allow_partial_search_results") != Some("false")
         && b.get("allow_partial_search_results") != Some(&J::Bool(false));
     let mut out = if let Some(ka) = req.param("scroll") {
-        // scroll: закрепить снимки шардов и вернуть первую страницу
+        // scroll: pin shard snapshots and return the first page
         let ms = util::parse_duration(ka).unwrap_or(Duration::from_secs(60)).as_millis() as u64;
         let pinned = pin(n, shards, ms)?;
         let exec = Remote {
@@ -2880,7 +2880,7 @@ fn decode_ctx_id(id: &str) -> EsResult<Vec<RShard>> {
     Ok(decode_rs(&v))
 }
 
-/// Открыть контекст на одной копии каждого шарда.
+/// Open a context on a single copy of each shard.
 fn pin(n: &Node, shards: Vec<RShard>, ms: u64) -> EsResult<Vec<RShard>> {
     let mut out = Vec::new();
     for mut rs in shards {

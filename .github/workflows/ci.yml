@@ -9,7 +9,7 @@ jobs:
   check:
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest] # x86-64 (AVX2-ветка SIMD, cgroup, affinity) и ARM64 (Apple Silicon)
+        os: [ubuntu-latest, macos-latest] # x86-64 (AVX2 SIMD branch, cgroup, affinity) and ARM64 (Apple Silicon)
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -21,7 +21,7 @@ jobs:
       - run: cargo test --workspace
       - run: cargo test --workspace --release
         env:
-          CDB_FUZZ_ITERS: 20000 # мутационный fuzz чтения сегмента, больше итераций в release
+          CDB_FUZZ_ITERS: 20000 # mutation fuzzing of segment reads, more iterations in release
 
   miri:
     runs-on: ubuntu-latest
@@ -30,7 +30,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: miri, rust-src
-      # весь unsafe, доступный интерпретатору; тесты с внешними функциями (zstd, sysctl, mmap) miri не исполняет
+      # all unsafe code reachable by the interpreter; miri does not run tests that call external functions (zstd, sysctl, mmap)
       - run: scripts/sanitizers.sh miri
       - run: "! grep -l 'Undefined Behavior' target/san-logs/*.log"
 
@@ -44,7 +44,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: rust-src
-      # AddressSanitizer (+LeakSanitizer на Linux) и ThreadSanitizer на всех тестах, включая soak и стресс
+      # AddressSanitizer (+LeakSanitizer on Linux) and ThreadSanitizer on all tests, including soak and stress
       - run: scripts/sanitizers.sh ${{ matrix.san }} | tee san.txt
       - run: "! grep -q FAILED san.txt"
 
@@ -65,15 +65,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      # длинный цикл загрузка → запросы → удаления → слияния: память, файлы и дескрипторы выходят на плато
+      # long loop of load → queries → deletes → merges: memory, files and descriptors reach a plateau
       - run: cargo test --release -p cdb-engine --test stability
         env:
           CDB_SOAK_CYCLES: 3000
           CDB_STRESS_ROUNDS: 200
 
   bench-regression:
-    # Сравнение с базовой веткой на том же раннере: абсолютные числа на общих машинах шумные,
-    # поэтому сравниваются два прогона подряд и допускается ухудшение до 1,5 раза.
+    # Comparison with the base branch on the same runner: absolute numbers on shared machines are noisy,
+    # so two consecutive runs are compared and a regression of up to 1.5x is allowed.
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:

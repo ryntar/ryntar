@@ -1,18 +1,18 @@
 use std::fmt;
 
-/// Единый тип ошибки ядра. На пути данных panic не используется.
+/// The single error type of the core. No panics on the data path.
 #[derive(Debug)]
 pub enum Error {
     Io {
         ctx: String,
         source: std::io::Error,
     },
-    /// Повреждённые или несовместимые данные на диске.
+    /// Corrupted or incompatible data on disk.
     Corrupt(String),
     Config(String),
     InvalidArgument(String),
     NotFound(String),
-    /// Запрос отклонён: не хватает бюджета памяти.
+    /// Query rejected: not enough memory budget.
     MemoryExceeded {
         pool: &'static str,
         requested: usize,
@@ -21,9 +21,9 @@ pub enum Error {
     },
     Unavailable(String),
     Unsupported(String),
-    /// Внутренняя ошибка (паника в рабочей задаче перехвачена на границе запроса).
+    /// Internal error (a panic in a worker task was caught at the query boundary).
     Internal(String),
-    /// Искусственный сбой (тесты восстановления).
+    /// Artificial failure (recovery tests).
     Injected(String),
 }
 
@@ -78,7 +78,7 @@ impl Error {
     }
 }
 
-/// `io_ctx!(expr, "open {}", path)` — добавляет контекст к io::Error.
+/// `io_ctx!(expr, "open {}", path)` — adds context to an io::Error.
 #[macro_export]
 macro_rules! io_ctx {
     ($e:expr, $($arg:tt)*) => {

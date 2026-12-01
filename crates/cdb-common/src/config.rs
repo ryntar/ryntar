@@ -1,4 +1,4 @@
-//! Конфигурация: флаги CLI → переменные окружения (`COREDB_*`) → файл TOML → значения по умолчанию.
+//! Configuration: CLI flags → environment variables (`COREDB_*`) → TOML file → defaults.
 use crate::log::{Format, Level, Module};
 use crate::{sysinfo, Error, Result};
 use std::collections::BTreeMap;
@@ -52,7 +52,7 @@ pub enum IoMode {
 #[derive(Clone, Debug)]
 pub struct Config {
     pub data_dir: PathBuf,
-    /// Общий лимит памяти, байты (после разбора «75%» / «8GB»).
+    /// Total memory limit, bytes (after parsing "75%" / "8GB").
     pub memory_limit: usize,
     pub threads: usize,
     pub block_cache_size: usize,
@@ -74,55 +74,47 @@ pub struct Config {
     pub metrics_path: Option<PathBuf>,
 }
 
-/// Описание опции: ключ TOML (он же `--ключ-с-дефисами` и `COREDB_КЛЮЧ`), значение по умолчанию, справка.
+/// Option description: TOML key (also `--key-with-dashes` and `COREDB_KEY`), default value, help text.
 pub const OPTIONS: &[(&str, &str, &str)] = &[
-    ("data_dir", "./data", "каталог данных"),
+    ("data_dir", "./data", "data directory"),
     (
         "memory_limit",
         "75%",
-        "лимит памяти: байты, 512MB, 8GB или N% от RAM/cgroup",
+        "memory limit: bytes, 512MB, 8GB or N% of RAM/cgroup",
     ),
     (
         "threads",
         "0",
-        "число потоков исполнения; 0 = число ядер с учётом cgroup",
+        "number of execution threads; 0 = number of cores accounting for cgroup",
     ),
     (
         "block_cache_size",
         "40%",
-        "кэш блоков: абсолютный размер или % от memory_limit",
+        "block cache: absolute size or % of memory_limit",
     ),
-    (
-        "query_memory",
-        "40%",
-        "квота памяти запросов: размер или % от memory_limit",
-    ),
-    (
-        "ingest_memory",
-        "30%",
-        "квота памяти загрузки: размер или % от memory_limit",
-    ),
-    ("default_shards", "1", "число шардов новой таблицы по умолчанию"),
-    ("default_replicas", "0", "число реплик по умолчанию"),
-    ("compression", "lz4", "общее сжатие блоков: none | lz4 | zstd"),
-    ("block_rows", "8192", "строк в блоке колонки"),
+    ("query_memory", "40%", "query memory quota: size or % of memory_limit"),
+    ("ingest_memory", "30%", "ingest memory quota: size or % of memory_limit"),
+    ("default_shards", "1", "default number of shards of a new table"),
+    ("default_replicas", "0", "default number of replicas"),
+    ("compression", "lz4", "common block compression: none | lz4 | zstd"),
+    ("block_rows", "8192", "rows per column block"),
     ("log_level", "info", "off | error | warn | info | debug | trace"),
     ("log_format", "text", "text | json"),
-    ("log_modules", "", "уровни по модулям: exec=debug,merge=warn"),
+    ("log_modules", "", "levels per module: exec=debug,merge=warn"),
     ("node_role", "all", "all | data | query | ingest"),
-    ("slow_query_ms", "100", "порог журнала медленных операций, мс"),
+    ("slow_query_ms", "100", "slow-operation log threshold, ms"),
     ("io_mode", "pread", "pread | mmap"),
-    ("pin_threads", "false", "привязка потоков к ядрам (Linux)"),
-    ("merge_threads", "1", "потоков фонового слияния"),
+    ("pin_threads", "false", "pin threads to cores (Linux)"),
+    ("merge_threads", "1", "background merge threads"),
     (
         "merge_max_bytes_per_sec",
         "0",
-        "ограничение записи при слиянии, байт/с; 0 = без ограничения",
+        "merge write rate limit, bytes/s; 0 = unlimited",
     ),
-    ("metrics_path", "", "файл для экспорта метрик Prometheus"),
+    ("metrics_path", "", "file for exporting Prometheus metrics"),
 ];
 
-/// Разбор «8GB», «512mb», «1048576».
+/// Parsing "8GB", "512mb", "1048576".
 pub fn parse_size(s: &str) -> Option<u64> {
     let t = s.trim().to_ascii_lowercase();
     let (num, mult) = [
@@ -144,22 +136,18 @@ fn size_or_percent(key: &str, s: &str, base: u64) -> Result<u64> {
         let p: f64 = p
             .trim()
             .parse()
-            .map_err(|_| Error::Config(format!("{key}: неверный процент '{s}'")))?;
+            .map_err(|_| Error::Config(format!("{key}: invalid percentage '{s}'")))?;
         if !(p > 0.0 && p <= 100.0) {
             return Err(Error::Config(format!(
-                "{key}: процент должен быть в (0, 100], получено '{s}'"
+                "{key}: percentage must be in (0, 100], got '{s}'"
             )));
         }
         return Ok((base as f64 * p / 100.0) as u64);
     }
-    parse_size(s).ok_or_else(|| {
-        Error::Config(format!(
-            "{key}: ожидается размер (например 8GB) или процент, получено '{s}'"
-        ))
-    })
+    parse_size(s).ok_or_else(|| Error::Config(format!("{key}: expected a size (e.g. 8GB) or a percentage, got '{s}'")))
 }
 
-/// Результат разбора командной строки.
+/// Result of parsing the command line.
 pub struct Cli {
     pub command: Option<String>,
     pub config_file: Option<PathBuf>,
@@ -167,7 +155,7 @@ pub struct Cli {
     pub rest: Vec<String>,
 }
 
-/// Разобрать аргументы: `[команда] [--config файл] [--ключ значение | --ключ=значение] [прочее]`.
+/// Parse arguments: `[command] [--config file] [--key value | --key=value] [rest]`.
 pub fn parse_cli(args: &[String]) -> Result<Cli> {
     let mut cli = Cli {
         command: None,
@@ -186,7 +174,7 @@ pub fn parse_cli(args: &[String]) -> Result<Cli> {
             let key = k.replace('-', "_");
             let known = key == "config" || OPTIONS.iter().any(|(n, _, _)| *n == key);
             if !known {
-                // неизвестные флаги отдаём команде (например --rows для gen)
+                // unknown flags are passed to the command (e.g. --rows for gen)
                 cli.rest.push(a.clone());
                 i += 1;
                 continue;
@@ -197,7 +185,7 @@ pub fn parse_cli(args: &[String]) -> Result<Cli> {
                     i += 1;
                     args.get(i)
                         .cloned()
-                        .ok_or_else(|| Error::Config(format!("флаг --{k} требует значение")))?
+                        .ok_or_else(|| Error::Config(format!("flag --{k} requires a value")))?
                 }
             };
             if key == "config" {
@@ -216,7 +204,7 @@ pub fn parse_cli(args: &[String]) -> Result<Cli> {
 }
 
 impl Config {
-    /// Собрать конфигурацию из всех источников. `env` — пары (имя, значение) окружения.
+    /// Build the configuration from all sources. `env` — (name, value) pairs of the environment.
     pub fn load(cli: &Cli, env: &[(String, String)]) -> Result<Config> {
         let mut raw: BTreeMap<String, String> =
             OPTIONS.iter().map(|(k, d, _)| (k.to_string(), d.to_string())).collect();
@@ -226,18 +214,14 @@ impl Config {
                 .map(|(_, v)| PathBuf::from(v))
         });
         if let Some(path) = file {
-            let text = std::fs::read_to_string(&path).map_err(|e| {
-                Error::Config(format!(
-                    "не удалось прочитать файл конфигурации {}: {e}",
-                    path.display()
-                ))
-            })?;
+            let text = std::fs::read_to_string(&path)
+                .map_err(|e| Error::Config(format!("failed to read configuration file {}: {e}", path.display())))?;
             let table: toml::Table = text
                 .parse()
-                .map_err(|e| Error::Config(format!("{}: ошибка TOML: {e}", path.display())))?;
+                .map_err(|e| Error::Config(format!("{}: TOML error: {e}", path.display())))?;
             for (k, v) in table {
                 if !raw.contains_key(&k) {
-                    return Err(Error::Config(format!("{}: неизвестная опция '{k}'", path.display())));
+                    return Err(Error::Config(format!("{}: unknown option '{k}'", path.display())));
                 }
                 let s = match v {
                     toml::Value::String(s) => s,
@@ -270,32 +254,32 @@ impl Config {
         let num = |k: &str| -> Result<u64> {
             get(k)
                 .parse::<u64>()
-                .map_err(|_| Error::Config(format!("{k}: ожидается целое число ≥ 0, получено '{}'", get(k))))
+                .map_err(|_| Error::Config(format!("{k}: expected an integer ≥ 0, got '{}'", get(k))))
         };
         let boolean = |k: &str| -> Result<bool> {
             match get(k) {
                 "true" | "1" | "yes" => Ok(true),
                 "false" | "0" | "no" | "" => Ok(false),
-                v => Err(Error::Config(format!("{k}: ожидается true/false, получено '{v}'"))),
+                v => Err(Error::Config(format!("{k}: expected true/false, got '{v}'"))),
             }
         };
         let total = sysinfo::total_memory();
         let memory_limit = size_or_percent("memory_limit", get("memory_limit"), total)?;
         if memory_limit < (16 << 20) {
             return Err(Error::Config(format!(
-                "memory_limit: минимум 16MB, получено {memory_limit} байт"
+                "memory_limit: minimum 16MB, got {memory_limit} bytes"
             )));
         }
         if memory_limit > total {
             return Err(Error::Config(format!(
-                "memory_limit ({memory_limit} байт) больше доступной памяти ({total} байт с учётом cgroup)"
+                "memory_limit ({memory_limit} bytes) exceeds available memory ({total} bytes accounting for cgroup)"
             )));
         }
         let sub = |k: &str| -> Result<usize> {
             let v = size_or_percent(k, get(k), memory_limit)?;
             if v > memory_limit {
                 return Err(Error::Config(format!(
-                    "{k} ({v} байт) больше memory_limit ({memory_limit} байт)"
+                    "{k} ({v} bytes) exceeds memory_limit ({memory_limit} bytes)"
                 )));
             }
             Ok(v as usize)
@@ -303,53 +287,49 @@ impl Config {
         let cpus = sysinfo::available_cpus();
         let threads = match num("threads")? {
             0 => cpus,
-            n if n > 1024 => return Err(Error::Config(format!("threads: слишком много ({n}), максимум 1024"))),
+            n if n > 1024 => return Err(Error::Config(format!("threads: too many ({n}), maximum 1024"))),
             n => n as usize,
         };
         let default_shards = num("default_shards")?;
         if !(1..=4096).contains(&default_shards) {
             return Err(Error::Config(format!(
-                "default_shards: допустимо 1..=4096, получено {default_shards}"
+                "default_shards: allowed 1..=4096, got {default_shards}"
             )));
         }
         let default_replicas = num("default_replicas")?;
         if default_replicas > 16 {
             return Err(Error::Config(format!(
-                "default_replicas: допустимо 0..=16, получено {default_replicas}"
+                "default_replicas: allowed 0..=16, got {default_replicas}"
             )));
         }
         let block_rows = num("block_rows")?;
         if !(256..=1 << 20).contains(&block_rows) {
             return Err(Error::Config(format!(
-                "block_rows: допустимо 256..=1048576, получено {block_rows}"
+                "block_rows: allowed 256..=1048576, got {block_rows}"
             )));
         }
         let compression = Compression::parse(get("compression")).ok_or_else(|| {
             Error::Config(format!(
-                "compression: ожидается none|lz4|zstd, получено '{}'",
+                "compression: expected none|lz4|zstd, got '{}'",
                 get("compression")
             ))
         })?;
         let log_level = Level::parse(get("log_level"))
-            .ok_or_else(|| Error::Config(format!("log_level: неизвестный уровень '{}'", get("log_level"))))?;
+            .ok_or_else(|| Error::Config(format!("log_level: unknown level '{}'", get("log_level"))))?;
         let log_format = match get("log_format") {
             "text" => Format::Text,
             "json" => Format::Json,
-            v => {
-                return Err(Error::Config(format!(
-                    "log_format: ожидается text|json, получено '{v}'"
-                )))
-            }
+            v => return Err(Error::Config(format!("log_format: expected text|json, got '{v}'"))),
         };
         let mut log_modules = Vec::new();
         for part in get("log_modules").split(',').map(str::trim).filter(|p| !p.is_empty()) {
             let (m, l) = part
                 .split_once('=')
-                .ok_or_else(|| Error::Config(format!("log_modules: ожидается модуль=уровень, получено '{part}'")))?;
-            let module = Module::parse(m.trim())
-                .ok_or_else(|| Error::Config(format!("log_modules: неизвестный модуль '{m}'")))?;
-            let level = Level::parse(l.trim())
-                .ok_or_else(|| Error::Config(format!("log_modules: неизвестный уровень '{l}'")))?;
+                .ok_or_else(|| Error::Config(format!("log_modules: expected module=level, got '{part}'")))?;
+            let module =
+                Module::parse(m.trim()).ok_or_else(|| Error::Config(format!("log_modules: unknown module '{m}'")))?;
+            let level =
+                Level::parse(l.trim()).ok_or_else(|| Error::Config(format!("log_modules: unknown level '{l}'")))?;
             log_modules.push((module, level));
         }
         let node_role = match get("node_role") {
@@ -359,22 +339,22 @@ impl Config {
             "ingest" => NodeRole::Ingest,
             v => {
                 return Err(Error::Config(format!(
-                    "node_role: ожидается all|data|query|ingest, получено '{v}'"
+                    "node_role: expected all|data|query|ingest, got '{v}'"
                 )))
             }
         };
         let io_mode = match get("io_mode") {
             "pread" => IoMode::Pread,
             "mmap" => IoMode::Mmap,
-            v => return Err(Error::Config(format!("io_mode: ожидается pread|mmap, получено '{v}'"))),
+            v => return Err(Error::Config(format!("io_mode: expected pread|mmap, got '{v}'"))),
         };
         if get("data_dir").is_empty() {
-            return Err(Error::Config("data_dir: путь не может быть пустым".into()));
+            return Err(Error::Config("data_dir: path must not be empty".into()));
         }
         let merge_threads = num("merge_threads")? as usize;
         if merge_threads == 0 || merge_threads > threads.max(1) * 4 {
             return Err(Error::Config(format!(
-                "merge_threads: допустимо 1..={}, получено {merge_threads}",
+                "merge_threads: allowed 1..={}, got {merge_threads}",
                 threads * 4
             )));
         }
@@ -406,7 +386,7 @@ impl Config {
         Self::load(&parse_cli(&[])?, &[])
     }
 
-    /// Применить настройки логирования (вызывается при старте и при перечитывании конфигурации).
+    /// Apply logging settings (called at startup and when the configuration is reloaded).
     pub fn apply_logging(&self) {
         crate::log::set_all_levels(self.log_level);
         crate::log::set_format(self.log_format);
@@ -415,7 +395,7 @@ impl Config {
         }
     }
 
-    /// Итоговая конфигурация в виде TOML (все размеры — в байтах).
+    /// Effective configuration as TOML (all sizes in bytes).
     pub fn to_toml(&self) -> String {
         let mut s = String::new();
         let _ = writeln!(s, "data_dir = {:?}", self.data_dir.display().to_string());
@@ -507,14 +487,14 @@ mod tests {
             ("UNRELATED".to_string(), "x".to_string()),
         ];
         let c = Config::load(&cli, &env).unwrap();
-        assert_eq!(c.default_shards, 9, "CLI важнее env");
-        assert_eq!(c.threads, 7, "env важнее файла");
-        assert_eq!(c.compression, Compression::Zstd, "файл важнее значения по умолчанию");
-        assert_eq!(c.default_replicas, 0, "значение по умолчанию");
+        assert_eq!(c.default_shards, 9, "CLI takes precedence over env");
+        assert_eq!(c.threads, 7, "env takes precedence over file");
+        assert_eq!(c.compression, Compression::Zstd, "file takes precedence over default");
+        assert_eq!(c.default_replicas, 0, "default value");
         assert_eq!(c.memory_limit, 64 << 20);
         assert_eq!(c.block_cache_size, (64usize << 20) * 40 / 100);
         assert_eq!(c.log_modules, vec![(Module::Exec, Level::Debug)]);
-        // вывод конфигурации разбирается обратно
+        // the configuration output is parsed back
         let f2 = dir.join("out.toml");
         std::fs::write(&f2, c.to_toml()).unwrap();
         let c2 = Config::load(&parse_cli(&args(&["--config", f2.to_str().unwrap()])).unwrap(), &[]).unwrap();
@@ -530,14 +510,14 @@ mod tests {
                 .to_string()
         };
         assert!(bad(&["--compression", "gzip"]).contains("none|lz4|zstd"));
-        assert!(bad(&["--memory-limit", "150%"]).contains("процент"));
-        assert!(bad(&["--memory-limit", "1MB"]).contains("минимум"));
+        assert!(bad(&["--memory-limit", "150%"]).contains("percentage"));
+        assert!(bad(&["--memory-limit", "1MB"]).contains("minimum"));
         assert!(bad(&["--default-shards", "0"]).contains("1..=4096"));
-        assert!(bad(&["--threads", "x"]).contains("целое"));
-        assert!(bad(&["--log-level", "loud"]).contains("уровень"));
-        assert!(bad(&["--log-modules", "nope=info"]).contains("неизвестный модуль"));
-        assert!(bad(&["--block-cache-size", "9999TB"]).contains("больше memory_limit"));
-        assert!(bad(&["--config", "/nonexistent/x.toml"]).contains("не удалось прочитать"));
+        assert!(bad(&["--threads", "x"]).contains("integer"));
+        assert!(bad(&["--log-level", "loud"]).contains("level"));
+        assert!(bad(&["--log-modules", "nope=info"]).contains("unknown module"));
+        assert!(bad(&["--block-cache-size", "9999TB"]).contains("exceeds memory_limit"));
+        assert!(bad(&["--config", "/nonexistent/x.toml"]).contains("failed to read"));
         assert!(parse_cli(&args(&["--threads"])).is_err());
         let d = Config::defaults().unwrap();
         assert!(d.threads >= 1 && d.memory_limit > 0);

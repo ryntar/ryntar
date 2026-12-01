@@ -1,5 +1,5 @@
-//! Подмножество painless: арифметика, сравнения, логика, тернарный оператор, `params.x` / `params['x']`,
-//! `doc['f'].value`, `Math.*`. Всё остальное — ошибка «не поддерживается».
+//! A subset of painless: arithmetic, comparisons, logic, ternary operator, `params.x` / `params['x']`,
+//! `doc['f'].value`, `Math.*`. Everything else is a "not supported" error.
 use crate::error::{EsError, EsResult};
 use std::collections::HashMap;
 
@@ -57,7 +57,7 @@ fn lex(s: &str) -> EsResult<Vec<T>> {
                 i += 1;
             }
             let txt: String = c[st..i].iter().collect();
-            // суффиксы типов (1L, 2.0d, 3f)
+            // type suffixes (1L, 2.0d, 3f)
             if i < c.len() && matches!(c[i], 'L' | 'l' | 'd' | 'D' | 'f' | 'F') {
                 i += 1;
             }
@@ -151,7 +151,7 @@ impl Parser {
         while let Some(T::Op(o)) = self.t.get(self.i) {
             let op = o.clone();
             let Some(p) = Self::prec(&op) else { break };
-            // левоассоциативно: правый операнд берёт только операторы строго старше
+            // left-associative: the right operand takes only strictly higher-precedence operators
             if p <= min {
                 break;
             }
@@ -172,7 +172,7 @@ impl Parser {
         }
         if self.peek_op("(") {
             self.i += 1;
-            // приведение типа: (double) x, (int) x
+            // type cast: (double) x, (int) x
             if let (Some(T::Id(t)), Some(T::Op(c))) = (self.t.get(self.i), self.t.get(self.i + 1)) {
                 if c == ")" && matches!(t.as_str(), "double" | "float" | "int" | "long" | "def") {
                     self.i += 2;

@@ -1,5 +1,5 @@
 #![no_main]
-//! Кодеки целых и double на произвольных байтах: ошибка допустима, паника и выход за границы — нет.
+//! Integer and double codecs on arbitrary bytes: an error is acceptable; a panic or out-of-bounds access is not.
 use cdb_codec::{double, int};
 use libfuzzer_sys::fuzz_target;
 

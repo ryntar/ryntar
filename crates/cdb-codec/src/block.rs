@@ -1,11 +1,11 @@
-//! Блок колонки: пропуски + вектор значений + общее сжатие.
+//! Column block: nulls + value vector + common compression.
 //!
-//! Раскладка (после снятия сжатия): `[presence u8] ...`
-//! * `0 ALL`    — все строки заданы: вектор из `rows` значений;
-//! * `1 NONE`   — все null: больше ничего (пустой блок занимает 2 байта);
-//! * `2 BITMAP` — битовая карта (`ceil(rows/8)` байт) + плотный вектор из `rows` значений
-//!   (на месте null — предыдущее значение, оно почти бесплатно для FOR/ALP/RLE и сохраняет точечный доступ);
-//! * `3 SPARSE` — `count u32`, позиции (вектор целых, delta), вектор из `count` значений.
+//! Layout (after decompression): `[presence u8] ...`
+//! * `0 ALL`    — all rows set: a vector of `rows` values;
+//! * `1 NONE`   — all null: nothing else (an empty block takes 2 bytes);
+//! * `2 BITMAP` — bitmap (`ceil(rows/8)` bytes) + dense vector of `rows` values
+//!   (a null slot holds the previous value, which is almost free for FOR/ALP/RLE and keeps random access);
+//! * `3 SPARSE` — `count u32`, positions (integer vector, delta), vector of `count` values.
 use crate::bitmap::Bitmap;
 use crate::compress::{self, Compression};
 use crate::double::{self, F64Scheme, F64View};
@@ -20,15 +20,15 @@ pub enum Kind {
     F64,
 }
 
-/// Статистика блока для индекса min/max. Для F64 min/max хранятся как биты f64 (NaN не учитываются).
+/// Block statistics for the min/max index. For F64, min/max are stored as f64 bits (NaN is not counted).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct BlockStats {
     pub null_count: u32,
     pub has_minmax: bool,
-    /// В блоке есть NaN (в min/max они не входят, но при сортировке NaN — наибольшее значение).
+    /// The block contains NaN (not part of min/max, but when sorting NaN is the largest value).
     pub has_nan: bool,
-    /// Сумма заданных значений блока: для F64 — биты f64 в `sum[0]`, для I64 — i128 (младшая и старшая половины).
-    /// Позволяет считать sum/avg по целиком выбранным блокам без чтения данных.
+    /// Sum of the set values of the block: for F64 — f64 bits in `sum[0]`, for I64 — i128 (low and high halves).
+    /// Allows computing sum/avg over fully selected blocks without reading data.
     pub sum: [u64; 2],
     pub min: u64,
     pub max: u64,
@@ -38,8 +38,8 @@ const P_ALL: u8 = 0;
 const P_NONE: u8 = 1;
 const P_BITMAP: u8 = 2;
 const P_SPARSE: u8 = 3;
-/// Битовая карта + только заданные значения (подряд). Применяется, когда пропусков ≥ 1/8: вектор значений
-/// короче, серий-заполнителей нет; номер значения строки — ранг бита (индекс рангов строится при разборе).
+/// Bitmap + only the set values (contiguous). Used when nulls make up ≥ 1/8: the value vector
+/// is shorter, there are no filler runs; the value index of a row is the rank of its bit (the rank index is built on parse).
 const P_COMPACT: u8 = 4;
 
 fn presence_header(rows: usize, validity: Option<&Bitmap>, raw: &mut Vec<u8>) -> (u8, Vec<u32>) {
@@ -79,7 +79,7 @@ fn presence_header(rows: usize, validity: Option<&Bitmap>, raw: &mut Vec<u8>) ->
 
 macro_rules! encode_block {
     ($name:ident, $t:ty, $zero:expr, $enc:expr, $stats:expr, $sum:expr) => {
-        /// Закодировать блок; `validity = None` — все значения заданы. Результат дописывается в `out`.
+        /// Encode a block; `validity = None` — all values set. The result is appended to `out`.
         pub fn $name(values: &[$t], validity: Option<&Bitmap>, comp: Compression, out: &mut Vec<u8>) -> BlockStats {
             let rows = values.len();
             let mut raw = Vec::with_capacity(rows * 2 + 16);
@@ -94,7 +94,7 @@ macro_rules! encode_block {
                 P_NONE => std::borrow::Cow::Owned(vec![]),
                 P_SPARSE | P_COMPACT => std::borrow::Cow::Owned(pos.iter().map(|i| values[*i as usize]).collect()),
                 _ => {
-                    // плотный вектор: null заменяем предыдущим заданным значением
+                    // dense vector: nulls are replaced with the previous set value
                     let b = validity.unwrap_or_else(|| unreachable_bitmap());
                     let mut last = b.iter_ones().next().map(|i| values[i]).unwrap_or($zero);
                     let mut v = Vec::with_capacity(rows);
@@ -178,11 +178,11 @@ encode_block!(
 );
 
 thread_local! {
-    /// Буфер плотных значений при распаковке компактного блока (переиспользуется между блоками).
+    /// Buffer of dense values when unpacking a compact block (reused between blocks).
     static COMPACT_F64: std::cell::RefCell<Vec<f64>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Разложить подряд идущие заданные значения по строкам согласно карте (на месте null — ноль).
+/// Spread the consecutive set values over the rows according to the map (null slots get zero).
 fn expand<T: Copy + Default>(bm: &Bitmap, vals: &[T], out: &mut Vec<T>) {
     out.clear();
     out.resize(bm.len(), T::default());
@@ -190,7 +190,7 @@ fn expand<T: Copy + Default>(bm: &Bitmap, vals: &[T], out: &mut Vec<T>) {
     for (wi, &word) in bm.words().iter().enumerate() {
         let base = wi * 64;
         if word == !0 {
-            // слово без пропусков — копирование куском
+            // a word without gaps — copy as a chunk
             if let (Some(dst), Some(src)) = (out.get_mut(base..base + 64), vals.get(k..k + 64)) {
                 dst.copy_from_slice(src);
             }
@@ -215,14 +215,14 @@ enum Presence {
     None,
     Bitmap(Bitmap),
     Sparse(Vec<u32>),
-    /// Карта заданности + префиксные суммы единиц по словам (ранг за O(1)).
+    /// Presence map + prefix sums of ones per word (rank in O(1)).
     Compact {
         bm: Bitmap,
         ranks: Vec<u32>,
     },
 }
 
-/// Описание быстрого точечного доступа (без разбора заголовков на каждое обращение).
+/// Description of fast random access (without parsing headers on every access).
 #[derive(Debug)]
 enum Fast {
     ConstI(i64),
@@ -248,8 +248,8 @@ enum Decoded {
     F(Vec<f64>),
 }
 
-/// Блок в закодированном виде (общее сжатие снято). Именно такие блоки лежат в кэше:
-/// точечный доступ и вычисления по возможности идут без распаковки.
+/// A block in encoded form (common compression removed). These are the blocks kept in the cache:
+/// random access and computations go without unpacking where possible.
 #[derive(Debug)]
 pub struct EncodedBlock {
     kind: Kind,
@@ -275,12 +275,12 @@ fn fast_int(v: &IntView<'_>, raw: &[u8]) -> Fast {
 }
 
 impl EncodedBlock {
-    /// Разобрать блок, прочитанный из хранилища. Вся проверка структуры происходит здесь.
+    /// Parse a block read from storage. All structure validation happens here.
     pub fn parse(kind: Kind, rows: usize, stored: &[u8]) -> Result<Self> {
         if rows > 1 << 24 {
             return Err(Error::corrupt(format!("block row count {rows} too large")));
         }
-        // верхняя оценка размера блока: карта присутствия + худший случай кодека (8 байт значение + 12 байт исключение)
+        // upper bound on the block size: presence map + worst case of the codec (8 bytes per value + 12 bytes per exception)
         let raw = compress::unwrap_bounded(stored, rows.saturating_mul(24) + 4096)?.into_owned();
         let mut r = Rd::new(&raw);
         let (presence, nvals) = match r.u8()? {
@@ -366,9 +366,9 @@ impl EncodedBlock {
     pub fn rows(&self) -> usize {
         self.rows
     }
-    /// Память блока для учёта в кэше. Оценка сверху: для кодировок без точечного доступа сюда заранее
-    /// входит распакованный вектор, который появится при первом точечном чтении (раньше он не учитывался,
-    /// и реальная память кэша превышала учтённую в разы на широких таблицах).
+    /// Block memory for cache accounting. Upper estimate: for encodings without random access this
+    /// already includes the unpacked vector that appears on the first random read (previously it was not counted,
+    /// and the real cache memory exceeded the accounted amount several times over on wide tables).
     pub fn heap_bytes(&self) -> usize {
         let presence = match &self.presence {
             Presence::Bitmap(b) => b.heap_bytes(),
@@ -387,7 +387,7 @@ impl EncodedBlock {
     pub fn all_null(&self) -> bool {
         matches!(self.presence, Presence::None)
     }
-    /// Блок-константа без пропусков (вычисления без распаковки).
+    /// Constant block without nulls (computation without unpacking).
     pub fn const_i64(&self) -> Option<i64> {
         match (&self.presence, &self.fast) {
             (Presence::All, Fast::ConstI(v)) => Some(*v),
@@ -395,7 +395,7 @@ impl EncodedBlock {
         }
     }
 
-    /// Битовая карта заданных значений; `None` — все заданы.
+    /// Bitmap of set values; `None` — all are set.
     pub fn validity(&self) -> Option<Bitmap> {
         match &self.presence {
             Presence::All => None,
@@ -464,17 +464,17 @@ impl EncodedBlock {
         }
     }
 
-    /// Задано ли значение строки.
+    /// Whether the row's value is set.
     #[inline]
     pub fn is_valid(&self, row: usize) -> bool {
         self.value_index(row).is_some()
     }
 
-    /// Пакетное точечное чтение double по номерам строк блока: плотный цикл без ветвлений на строку
-    /// (несколько инструкций на значение), поэтому процессор держит в полёте много независимых обращений
-    /// к памяти одновременно. Работает для ALP поверх FOR/CONST без исключений; на месте null возвращается
-    /// значение-заполнитель — вызывающий проверяет `is_valid` только для интересующих его строк.
-    /// Возвращает `false`, если кодировка блока не подходит (тогда `out` не заполнен).
+    /// Batched random read of doubles by block row numbers: a dense loop without per-row branches
+    /// (a few instructions per value), so the processor keeps many independent memory accesses
+    /// in flight at once. Works for ALP over FOR/CONST without exceptions; for a null a filler
+    /// value is returned — the caller checks `is_valid` only for the rows it cares about.
+    /// Returns `false` if the block's encoding is unsuitable (then `out` is not filled).
     pub fn gather_f64_dense(&self, idx: &[u32], out: &mut Vec<f64>) -> bool {
         if self.kind != Kind::F64 || !matches!(self.presence, Presence::All | Presence::Bitmap(_)) {
             return false;
@@ -504,7 +504,7 @@ impl EncodedBlock {
         true
     }
 
-    /// Значение строки без распаковки блока (если кодировка позволяет; иначе блок распаковывается один раз).
+    /// Value of a row without unpacking the block (if the encoding allows; otherwise the block is unpacked once).
     pub fn get_i64(&self, row: usize) -> Result<Option<i64>> {
         let Some(idx) = self.value_index(row) else {
             return Ok(None);
@@ -557,7 +557,7 @@ impl EncodedBlock {
         }
     }
 
-    /// Распаковать в плотный вектор из `rows` значений (на месте null — произвольное значение).
+    /// Unpack into a dense vector of `rows` values (a null slot holds an arbitrary value).
     pub fn decode_i64(&self, out: &mut Vec<i64>) -> Result<()> {
         if self.kind != Kind::I64 {
             return Err(Error::InvalidArgument("decode_i64 on a double block".into()));
@@ -588,8 +588,8 @@ impl EncodedBlock {
         Ok(())
     }
 
-    /// Распаковать целый блок как `u32` (коды словаря) — вдвое меньше памяти и пропускной способности
-    /// шины, чем `i64`. Значения вне диапазона u32 усекаются: вызывающий использует это только для кодов.
+    /// Unpack the whole block as `u32` (dictionary codes) — half the memory and bus bandwidth
+    /// of `i64`. Values outside the u32 range are truncated: the caller uses this only for codes.
     pub fn decode_u32(&self, out: &mut Vec<u32>) -> Result<()> {
         if self.kind != Kind::I64 {
             return Err(Error::InvalidArgument("decode_u32 on a double block".into()));
@@ -606,7 +606,7 @@ impl EncodedBlock {
         Ok(())
     }
 
-    /// Распаковать как double (целые блоки приводятся к f64).
+    /// Unpack as double (integer blocks are converted to f64).
     pub fn decode_f64(&self, out: &mut Vec<f64>) -> Result<()> {
         if self.kind == Kind::I64 {
             if matches!(self.presence, Presence::All | Presence::Bitmap(_)) {
@@ -732,10 +732,10 @@ mod tests {
             .collect();
         let all = vec![true; n];
         let none = vec![false; n];
-        assert_eq!(check_f64(&vals, &none, Compression::Lz4), 2, "пустой блок = 2 байта");
+        assert_eq!(check_f64(&vals, &none, Compression::Lz4), 2, "empty block = 2 bytes");
         let sparse: Vec<bool> = (0..n).map(|i| i % 1000 == 3).collect();
         let s = check_f64(&vals, &sparse, Compression::Lz4);
-        assert!(s < 400, "разреженный блок: {s} байт на 66 значений");
+        assert!(s < 400, "sparse block: {s} bytes for 66 values");
         let half: Vec<bool> = (0..n as u64)
             .map(|i| cdb_common::hash::hash_u64(i ^ 99).is_multiple_of(2))
             .collect();
@@ -747,7 +747,7 @@ mod tests {
             check_i64(&vals.iter().map(|v| *v as i64).collect::<Vec<_>>(), &half, comp);
         }
         check_f64(&[], &[], Compression::Lz4);
-        // константный блок целых — вычисления без распаковки
+        // constant integer block — computation without unpacking
         let mut stored = Vec::new();
         encode_block_i64(&[42; 1000], None, Compression::Lz4, &mut stored);
         assert_eq!(
@@ -772,7 +772,7 @@ mod tests {
         #![proptest_config(ProptestConfig::with_cases(200))]
         #[test]
         fn f64_roundtrip(rows in proptest::collection::vec((any::<u64>(), -5000i64..5000, 0u8..4), 0..700), density in 0u32..101, comp in 0u8..3) {
-            // zstd — внешняя C-библиотека, miri её вызвать не может
+            // zstd is an external C library, miri cannot call it
             let comp = [Compression::None, Compression::Lz4, if cfg!(miri) { Compression::Lz4 } else { Compression::Zstd }][comp as usize];
             let values: Vec<f64> = rows.iter().map(|(b, d, k)| if *k == 0 { f64::from_bits(*b) } else { *d as f64 / 100.0 }).collect();
             let valid: Vec<bool> = rows.iter().map(|(b, _, _)| (cdb_common::hash::hash_u64(*b) % 100) < density as u64).collect();

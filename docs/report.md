@@ -1,138 +1,138 @@
-# Итоговый отчёт: ядро аналитической БД (coredb)
+# Final report: analytical DB core (coredb)
 
-Дата: 2026-12-01. Машина: Apple Silicon, 10 ядер, 16 ГБ, macOS, rustc 1.100 (stable).
-Объём: 5 crate-ов, ~15,6 тыс. строк Rust (включая тесты и бенчмарки), 76 тестов, 7 этапов в 6 коммитах (этапы 3–4 и 5–6 закоммичены парами).
+Date: 2026-12-01. Machine: Apple Silicon, 10 cores, 16 GB, macOS, rustc 1.100 (stable).
+Size: 5 crates, ~15.6K lines of Rust (including tests and benchmarks), 76 tests, 7 stages in 6 commits (stages 3–4 and 5–6 were committed in pairs).
 
-Состояние на момент отчёта: `cargo fmt --check` чисто, `cargo clippy --workspace --all-targets -- -D warnings` чисто,
-`cargo test --workspace` — 76 из 76, мутационный fuzz чтения сегмента на 20 000 повреждённых файлов (release) — без паник.
+State at the time of the report: `cargo fmt --check` clean, `cargo clippy --workspace --all-targets -- -D warnings` clean,
+`cargo test --workspace` — 76 of 76, mutation fuzz of segment reading over 20,000 corrupted files (release) — no panics.
 
-## 1. Цель по скорости
+## 1. Speed goal
 
-Цель: p50 < 5 мс и p99 < 50 мс на «фильтр + сортировка + страница» при 10 млн строк на одном узле, включая холодные
-данные. Измерено на таблице 10 млн строк × 44 колонки (подробно — [bench.md](bench.md)):
+Goal: p50 < 5 ms and p99 < 50 ms for "filter + sort + page" at 10M rows on a single node, including cold
+data. Measured on a table of 10M rows × 44 columns (details in [bench.md](bench.md)):
 
-| сценарий | тёплый p50 / p99 | холодный p50 / p99 | итог |
+| scenario | warm p50 / p99 | cold p50 / p99 | result |
 |---|---|---|---|
-| фильтр по измерению (обратный индекс) → сортировка по double → 50 строк | 0,8–0,9 / 3,7–10,7 мс | **2,2–3,5 / 12,2–13,2 мс** | цель выполнена |
-| фильтр по ключу сортировки сегмента → сортировка → 50 строк | 0,4 / 0,65 мс | 0,9–1,4 / 1,6–2,3 мс | цель выполнена |
-| фильтр по измерению + диапазон → сортировка → страница 3 | 1,0–1,2 / 1,7–2,5 мс | 3,4–5,3 / 6,6–13,6 мс | p50 на 20 сегментах выше на 0,3 мс |
-| три предиката (IN + равенство + exists) → сортировка | 1,1–1,5 / 1,6–3,8 мс | 5,3–5,9 / 13,2–23,2 мс | холодный p50 выше на 0,3–0,9 мс |
-| без фильтра → сортировка → 50 строк | 2,7–3,0 / 4,0–4,8 мс | 7,0–8,5 / 9,4–18,8 мс | холодный p50 не выполнен |
+| filter on a dimension (inverted index) → sort by double → 50 rows | 0,8–0,9 / 3,7–10,7 ms | **2,2–3,5 / 12,2–13,2 ms** | goal met |
+| filter on the segment sort key → sort → 50 rows | 0,4 / 0,65 ms | 0,9–1,4 / 1,6–2,3 ms | goal met |
+| filter on a dimension + range → sort → page 3 | 1,0–1,2 / 1,7–2,5 ms | 3,4–5,3 / 6,6–13,6 ms | p50 on 20 segments is 0.3 ms above |
+| three predicates (IN + equality + exists) → sort | 1,1–1,5 / 1,6–3,8 ms | 5,3–5,9 / 13,2–23,2 ms | cold p50 is 0.3–0.9 ms above |
+| no filter → sort → 50 rows | 2,7–3,0 / 4,0–4,8 ms | 7,0–8,5 / 9,4–18,8 ms | cold p50 not met |
 
-p99 < 50 мс выполняется везде (худшее — 23,2 мс). p50 < 5 мс выполняется во всех тёплых сценариях и в основном
-холодном; не выполняется на холодных данных для запроса без фильтра и на 0,3–0,9 мс превышен для составного фильтра.
+p99 < 50 ms is met everywhere (worst is 23.2 ms). p50 < 5 ms is met in all warm scenarios and in most of the
+cold ones; it is not met on cold data for the query with no filter and is exceeded by 0.3–0.9 ms for the compound filter.
 
-**Оговорки к этим цифрам — они существенные:**
-* «холодный» означает заново открытую таблицу с пустым кэшем блоков; страничный кэш ОС тёплый (на macOS его не сбросить
-  без root). С по-настоящему холодным диском цифры будут хуже, и это не измерено;
-* таблица узкая (44 колонки): 10 млн × 2000 колонок не помещаются на диск этой машины. Для самого запроса ширина
-  таблицы почти не важна (читаются 2–8 колонок, каталог колонок фиксированного размера), что подтверждает замер на
-  2014 колонках × 200 тыс. строк (холодный 2,3 / 3,2 мс), но на 10 млн × 2000 это не проверено;
-* запросы шли по одному; под параллельной нагрузкой p99 не измерялся;
-* только ARM64 / macOS.
+**Caveats to these figures — they are significant:**
+* "cold" means a freshly reopened table with an empty block cache; the OS page cache is warm (on macOS it cannot be dropped
+  without root). With a truly cold disk the figures will be worse, and this was not measured;
+* the table is narrow (44 columns): 10M × 2000 columns do not fit on this machine's disk. For the query itself the table width
+  hardly matters (2–8 columns are read, the column catalog has a fixed size), which is confirmed by a measurement on
+  2014 columns × 200K rows (cold 2.3 / 3.2 ms), but at 10M × 2000 this was not verified;
+* queries ran one at a time; p99 under concurrent load was not measured;
+* ARM64 / macOS only.
 
-## 2. Что реализовано (по разделам задания)
+## 2. What is implemented (by assignment section)
 
-| раздел | состояние | где |
+| section | status | where |
 |---|---|---|
-| 1. Запуск и настройки | готово: CLI → env → TOML → default, проверка с понятными ошибками, все обязательные опции, `coredb config`, SIGTERM | `cdb-common/config.rs`, `cdb-cli` |
-| 2. Логи и наблюдаемость | готово: JSON/текст, уровни по модулям, смена на лету (API и SIGHUP), журнал медленных операций по 6 стадиям, метрики Prometheus, логирование без выделений (тест со считающим аллокатором) | `log.rs`, `metrics.rs`, `stage.rs` |
-| 3. Формат на диске | готово: сегмент, футер с каталогом, версии, CRC, сортировка по ключу, автовыбор кодеков, пропуски, общее сжатие, min/max, обратный индекс, bloom, манифест, `Storage` за trait | `cdb-codec`, `cdb-format` |
-| 4. Представление в памяти | готово: батчи в раскладке Arrow, словарные массивы, фильтры → Roaring-битмапы, поздняя материализация, точечный доступ к закодированным блокам | `batch.rs`, `scan.rs`, `block.rs` |
-| 5. Память | частично: единый бюджет с квотами, отказ запросу с понятной ошибкой, кэш блоков против mmap, аллокатор по бенчмарку, переиспользуемые буферы | `mem.rs`, `cache.rs` |
-| 6. Исполнение | частично: векторные операторы, выбор SIMD при старте, параллелизм по блокам и сегментам, все перечисленные операторы, выражения с CSE | `expr.rs`, `topn.rs`, `agg.rs`, `query.rs` |
-| 7. Текст | готово: UTF-8 (ошибка или замена), NFC опцией колонки, байтовый порядок, интерфейсы `Collation` / `Tokenizer`, тесты на 12 языках | `text.rs` |
-| 8. Шардинг | готово: хеш ключа, свой манифест на шард, слияние top-N / агрегатов / счётчика; тест «1 шард = N шардов» | `table.rs` |
-| 9. Репликация | готово в заданном объёме: доставка файлов с проверкой CRC и атомарным переключением, интерфейсы каталога / размещения / детектора, однопроцессный кластер, тест отказа узла; Raft — проект в ADR-0014 | `cluster.rs` |
-| 10. Запись | готово: пакетная загрузка, параллельная загрузка, идемпотентность по ключу, удаления и обновления битовыми картами, фоновое слияние с ограничениями, восстановление; тест с обрывом в случайной точке | `table.rs` |
-| Качество | частично: юнит- и property-тесты, fuzz (на stable), наивный эталон, генератор, бенчмарки, конфигурация CI | `tests/`, `benches/`, `naive.rs`, `datagen.rs` |
+| 1. Startup and settings | done: CLI → env → TOML → default, validation with clear errors, all required options, `coredb config`, SIGTERM | `cdb-common/config.rs`, `cdb-cli` |
+| 2. Logs and observability | done: JSON/text, per-module levels, live switching (API and SIGHUP), a slow-operation log over 6 stages, Prometheus metrics, allocation-free logging (a test with a counting allocator) | `log.rs`, `metrics.rs`, `stage.rs` |
+| 3. On-disk format | done: segment, footer with catalog, versions, CRC, sort-key ordering, codec auto-selection, nulls, general-purpose compression, min/max, inverted index, bloom, manifest, `Storage` behind a trait | `cdb-codec`, `cdb-format` |
+| 4. In-memory representation | done: batches in Arrow layout, dictionary arrays, filters → Roaring bitmaps, late materialization, point access to encoded blocks | `batch.rs`, `scan.rs`, `block.rs` |
+| 5. Memory | partial: a single budget with quotas, refusing a query with a clear error, block cache vs mmap, allocator chosen by benchmark, reusable buffers | `mem.rs`, `cache.rs` |
+| 6. Execution | partial: vector operators, SIMD selection at startup, parallelism over blocks and segments, all listed operators, expressions with CSE | `expr.rs`, `topn.rs`, `agg.rs`, `query.rs` |
+| 7. Text | done: UTF-8 (error or replacement), NFC as a column option, byte order, `Collation` / `Tokenizer` interfaces, tests in 12 languages | `text.rs` |
+| 8. Sharding | done: key hash, a manifest per shard, merging of top-N / aggregates / count; a "1 shard = N shards" test | `table.rs` |
+| 9. Replication | done to the specified extent: file delivery with CRC checks and an atomic switch, catalog / placement / detector interfaces, a single-process cluster, a node failure test; Raft is a design in ADR-0014 | `cluster.rs` |
+| 10. Writes | done: batch load, parallel load, idempotency by key, deletes and updates via bitmaps, background merge with limits, recovery; a test with interruption at a random point | `table.rs` |
+| Quality | partial: unit and property tests, fuzz (on stable), a naive reference, a generator, benchmarks, CI configuration | `tests/`, `benches/`, `naive.rs`, `datagen.rs` |
 
-## 3. Главные решения (подробности и измерения — в `docs/adr/`)
+## 3. Key decisions (details and measurements are in `docs/adr/`)
 
-1. **Свой формат сегмента.** Проверено измерением: Parquet на 2000 колонок разбирает футер 3,9 мс (1 МБ Thrift), наш
-   сегмент открывается за 21,6 мкс и отдаёт любую колонку за 37 мкс (ADR-0001).
-2. **ALP-lite для double**: 2,5 байта на значение против 5,1 (BSS + zstd) и 7,8 (XOR), распаковка 0,73 нс; на «настоящих»
-   double автовыбор уходит в BSS + сжатие (ADR-0002).
-3. **Точечный доступ к закодированным блокам** вместо построчного хранилища: 2,7 нс на значение, строка из 2014
-   колонок — 0,77 мс тёплая и 7,9 мс холодная (ADR-0010).
-4. **Блок 8192 строки, а не 64 тыс.** — отход от отправной точки по измерению: холодный p50 3,4 мс против 6,3 мс,
-   сканирование не пострадало (ADR-0006).
-5. **Свой движок вместо Arrow / DataFusion**, батчи в раскладке Arrow (ADR-0009).
-6. **Порядок при равных значениях — по ключу документа**: результат не зависит от числа шардов (ADR-0012).
-7. **Синхронный ввод-вывод на пуле потоков вместо async / io_uring** — отход от задания, обоснован в ADR-0008.
-8. **mimalloc** — в 2,3–4,6 раза быстрее системного аллокатора на шаблоне запроса (ADR-0007).
-9. **Атомарная публикация заменой `CURRENT`**, восстановление = удаление всего, на что не ссылается версия (ADR-0011, 0015).
+1. **Own segment format.** Verified by measurement: Parquet with 2000 columns parses its footer in 3.9 ms (1 MB of Thrift), our
+   segment opens in 21.6 µs and serves any column in 37 µs (ADR-0001).
+2. **ALP-lite for double**: 2.5 bytes per value against 5.1 (BSS + zstd) and 7.8 (XOR), decompression 0.73 ns; on "real"
+   doubles auto-selection falls back to BSS + compression (ADR-0002).
+3. **Point access to encoded blocks** instead of row storage: 2.7 ns per value, a row of 2014
+   columns takes 0.77 ms warm and 7.9 ms cold (ADR-0010).
+4. **Block of 8192 rows, not 64K** — a departure from the starting point, by measurement: cold p50 3.4 ms vs 6.3 ms,
+   scanning did not suffer (ADR-0006).
+5. **Own engine instead of Arrow / DataFusion**, batches in Arrow layout (ADR-0009).
+6. **Order on equal values is by document key**: the result does not depend on the number of shards (ADR-0012).
+7. **Synchronous I/O on a thread pool instead of async / io_uring** — a departure from the assignment, justified in ADR-0008.
+8. **mimalloc** — 2.3–4.6 times faster than the system allocator on the query pattern (ADR-0007).
+9. **Atomic publication by replacing `CURRENT`**, recovery = deleting everything a version does not reference (ADR-0011, 0015).
 
-## 4. Остальные цифры
+## 4. Other figures
 
-| показатель | значение |
+| metric | value |
 |---|---|
-| байт на строку, 44 колонки | 130,1 (2,96 байта на значение) |
-| байт на строку, 2014 колонок с пропусками | 4877 (2,42 байта на ячейку) |
-| загрузка, 10 млн × 44 колонки | 16,9–20,1 с, 500–590 тыс. строк/с, 22–26 млн значений/с |
-| загрузка, 200 тыс. × 2014 колонок | 5,0 с, 81 млн значений/с |
-| агрегация stats по колонке, 10 млн строк | 3,4–3,5 мс тёплая, 4,1–4,3 мс холодная |
-| group by (200 групп), 2 суммы, 10 млн строк | 16–18 мс |
-| выражение над 2000 колонками (1000 отношений a/b), 200 тыс. строк | 250–282 мс тёплое, 329–349 мс холодное |
-| чтение целой строки, 2014 колонок | 0,77 мс тёплое, 7,9 мс холодное |
-| открытие таблицы 10 млн строк | 0,2 мс (1 сегмент), 0,9 мс (20 сегментов) |
-| старт процесса `coredb serve` | 0,17 мс |
+| bytes per row, 44 columns | 130,1 (2,96 bytes per value) |
+| bytes per row, 2014 columns with nulls | 4877 (2,42 bytes per cell) |
+| load, 10M × 44 columns | 16,9–20,1 s, 500–590K rows/s, 22–26M values/s |
+| load, 200K × 2014 columns | 5,0 s, 81M values/s |
+| stats aggregation on a column, 10M rows | 3,4–3,5 ms warm, 4,1–4,3 ms cold |
+| group by (200 groups), 2 sums, 10M rows | 16–18 ms |
+| expression over 2000 columns (1000 ratios a/b), 200K rows | 250–282 ms warm, 329–349 ms cold |
+| whole-row read, 2014 columns | 0,77 ms warm, 7,9 ms cold |
+| opening a 10M-row table | 0,2 ms (1 segment), 0,9 ms (20 segments) |
+| `coredb serve` process start | 0,17 ms |
 
-## 5. Что не сделано или не доведено до конца
+## 5. What is not done or not finished
 
-**Не реализовано:**
-* асинхронный ввод-вывод, io_uring, прямой ввод-вывод (есть только синхронный pread и mmap);
-* NUMA-осведомлённость (есть только привязка потоков на Linux);
-* объектное хранилище (S3 / GCS) — только trait `Storage`;
-* согласование метаданных (Raft) и сетевой транспорт — по заданию только проект (ADR-0014);
-* сброс на диск для запросов: при нехватке памяти запрос отклоняется, а не продолжается на диске;
-* сортировка по keyword-колонке и group by по числовой колонке (возвращается `Unsupported`);
-* построчное хранилище для чтения строки и индекс «ключ → строка»: `get(key)` — это проход по кодам ключа (0,4–1,8 мс
-  на 10 млн строк, p99 до 4 мс);
-* чтение части блока: без него холодный запрос без фильтра не укладывается в p50 < 5 мс;
-* перешардирование, экспорт / импорт Parquet, журнал (WAL).
+**Not implemented:**
+* asynchronous I/O, io_uring, direct I/O (only synchronous pread and mmap exist);
+* NUMA awareness (only thread pinning on Linux exists);
+* object storage (S3 / GCS) — only the `Storage` trait;
+* metadata consensus (Raft) and network transport — design only per the assignment (ADR-0014);
+* spilling to disk for queries: when memory runs short a query is rejected rather than continued on disk;
+* sorting by a keyword column and group by on a numeric column (`Unsupported` is returned);
+* row storage for row reads and a "key → row" index: `get(key)` is a pass over the key codes (0.4–1.8 ms
+  at 10M rows, p99 up to 4 ms);
+* reading part of a block: without it, a cold query with no filter does not fit in p50 < 5 ms;
+* resharding, Parquet export / import, a log (WAL).
 
-**Не запускалось:**
-* **miri и cargo-fuzz** — на машине нет nightly. Есть конфигурация CI и fuzz-цели (`fuzz/`), на stable работает
-  детерминированный мутационный fuzz. Сам CI (`.github/workflows/ci.yml`) ни разу не выполнялся — репозиторий локальный;
-* **ветка AVX2 и весь код на x86-64 / Linux** (cgroup, `sched_setaffinity`) — собирались и проверялись только на ARM64 / macOS;
-* бенчмарки на 10 млн × 2000 колонок и на 100 млн строк; холодный диск; параллельная нагрузка;
-* перечитывание уровней логов по SIGHUP и выгрузка метрик по SIGUSR2 проверены не автотестом (смена уровня через API
-  и выгрузка при SIGTERM — проверены).
+**Not run:**
+* **miri and cargo-fuzz** — the machine has no nightly. There is a CI configuration and fuzz targets (`fuzz/`), and on stable a
+  deterministic mutation fuzz works. The CI itself (`.github/workflows/ci.yml`) has never run — the repository is local;
+* **the AVX2 branch and all code on x86-64 / Linux** (cgroup, `sched_setaffinity`) — built and checked only on ARM64 / macOS;
+* benchmarks at 10M × 2000 columns and 100M rows; cold disk; concurrent load;
+* re-reading log levels on SIGHUP and dumping metrics on SIGUSR2 were not verified by an automated test (changing the level via the API
+  and the dump on SIGTERM were verified).
 
-**Сделано упрощённо:**
-* арифметика выражений — только в f64 (long приводится; суммы / min / max по long-колонке напрямую — точные);
-* ALP — упрощённый вариант («ALP-lite»), кодирование медленное: 6–7,5 нс на значение;
-* бюджет памяти учитывает кэш блоков, оценку памяти запроса и буферы загрузки, но не каждое выделение (например,
-  Roaring-битмапы выборки и кандидаты top-N учитываются оценкой);
-* стадии в журнале медленных операций пересекаются (время фильтра включает его чтения и декодирование);
-* опции `default_replicas`, `node_role`, `merge_threads` разбираются, проверяются и печатаются, но бинарник их пока
-  не использует: `coredb serve` только стартует и ждёт сигнала (HTTP API по заданию нет), слияние идёт в один поток;
-* выражение с фильтром вычисляется по блокам целиком, даже если в блоке выбрано несколько строк;
-* group by с десятками тысяч групп упирается в сборку строковых ключей (24,7 мс на 60 тыс. групп при 1 млн строк);
-* «criterion-бенчмарк для каждого компонента»: есть для common, codec, format, engine и аллокатора; загрузка, слияние
-  и запросы на больших таблицах измеряются командой `coredb bench`, а не criterion.
+**Done in a simplified way:**
+* expression arithmetic is f64 only (long is converted; sum / min / max directly on a long column are exact);
+* ALP is a simplified variant ("ALP-lite"), encoding is slow: 6–7.5 ns per value;
+* the memory budget accounts for the block cache, the query memory estimate and load buffers, but not every allocation (for example,
+  Roaring selection bitmaps and top-N candidates are accounted by estimate);
+* stages in the slow-operation log overlap (filter time includes its reads and decoding);
+* the options `default_replicas`, `node_role`, `merge_threads` are parsed, validated and printed, but the binary does not
+  use them yet: `coredb serve` only starts and waits for a signal (no HTTP API per the assignment), merging runs on a single thread;
+* an expression with a filter is evaluated over whole blocks, even when only a few rows of a block are selected;
+* group by with tens of thousands of groups is limited by string key assembly (24.7 ms for 60K groups at 1M rows);
+* "a criterion benchmark for each component": there are some for common, codec, format, engine and the allocator; load, merge
+  and queries on large tables are measured by the `coredb bench` command, not criterion.
 
-**Ошибки в коде, найденные тестами по ходу работы (все исправлены):** подсчёт живых регистров для выражений вида
-`a + a` (property-тест), отсутствие проверки номера шарда в репликации при раннем выходе, нулевые времена чтения и
-декодирования в журнале медленных операций.
+**Bugs in the code found by tests along the way (all fixed):** live register counting for expressions like
+`a + a` (property test), a missing shard number check in replication on early exit, zero read and
+decode times in the slow-operation log.
 
-**Правки самих тестов.** Ни один тест не удалён. Шесть раз менялся код теста, а не ядра — перечисляю все, чтобы это
-можно было перепроверить:
-1. `faulty_storage_crashes_mid_write`: ожидаемый остаток файла `0123` → `012` (ошибка в арифметике теста);
-2. `evicts_and_respects_budget`: верхняя граница числа записей в кэше 64 → 65 (65 × 1000 байт помещаются в 65 536);
-3. `roundtrip_all_codecs…` / `verify`: тест ждал все 12 слов в словаре даже на маленькой выборке и падал на n = 1,
-   где колонка целиком null и по замыслу формата не хранится; ожидаемый словарь теперь считается по данным;
-4. `errors_not_panics`: квота памяти запроса в тесте отказа 4096 → 1024 байта (при блоках по 64 строки запросу честно
-   хватало 4 КБ); проверка «запрос отклоняется понятной ошибкой» осталась;
-5. `crash_at_random_point…`: диапазон точек обрыва теперь берётся из измеренного объёма записи операции (раньше
-   большинство точек лежало за её концом), порог числа обрывов поднят с 60 до 100;
-6. там же **убрано утверждение `assert!(!faulty.crashed())` для успешной операции** — это единственная правка, которую
-   можно счесть ослаблением. Причина: операция возвращает `Ok` после атомарной публикации, а обрыв может случиться
-   позже, при уборке старых файлов; основная проверка (после переоткрытия видна целая версия и на диске нет лишних
-   файлов) осталась и покрывает этот случай.
+**Changes to the tests themselves.** No test was removed. The test code, not the core, was changed six times — I list them all so this
+can be re-checked:
+1. `faulty_storage_crashes_mid_write`: expected remaining file `0123` → `012` (an arithmetic error in the test);
+2. `evicts_and_respects_budget`: the upper bound on the number of cache entries 64 → 65 (65 × 1000 bytes fit in 65,536);
+3. `roundtrip_all_codecs…` / `verify`: the test expected all 12 words in the dictionary even on a small sample and failed at n = 1,
+   where the column is entirely null and by the format's design is not stored; the expected dictionary is now computed from the data;
+4. `errors_not_panics`: the query memory quota in the failure test 4096 → 1024 bytes (with blocks of 64 rows, 4 KB was honestly
+   enough for the query); the check "the query is rejected with a clear error" remained;
+5. `crash_at_random_point…`: the range of interruption points is now taken from the measured write volume of the operation (previously
+   most points lay past its end), and the threshold for the number of interruptions was raised from 60 to 100;
+6. in the same place, **the assertion `assert!(!faulty.crashed())` was removed for a successful operation** — this is the only change that
+   could be considered a weakening. Reason: the operation returns `Ok` after atomic publication, while the interruption may happen
+   later, when cleaning up old files; the main check (after reopening a whole version is visible and there are no stray files on
+   disk) remained and covers this case.
 
-## 6. Как воспроизвести
+## 6. How to reproduce
 
 ```bash
 cargo test --workspace

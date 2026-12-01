@@ -1,14 +1,14 @@
-# ADR-0027. Данные одиночного узла переживают перезапуск
+# ADR-0027. Single-node data survives a restart
 
-**Было.** Каталог данных очищался при старте; после перезапуска индексы нужно было загружать заново.
-Это делало невозможным честный «холодный» замер (ES после перезапуска открывает свои файлы) и было риском продакшена.
+**Before.** The data directory was wiped at startup; after a restart the indexes had to be loaded again.
+This made a fair "cold" measurement impossible (ES opens its files after a restart) and was a production risk.
 
-**Стало.** Каждый шард пишет `{uuid}/{shard}/manifest.json` (список сегментов, удаления, seq_no) атомарно
-(временный файл + rename) **до** подмены снимка — файлы старых сегментов удаляются только после того, как манифест
-уже на них не ссылается. Каталог (настройки, маппинг со столбцами, алиасы) сохраняется каждые 0,5 с при изменении
-и при SIGTERM; при SIGTERM буферы сбрасываются в сегменты. При старте каталог и сегменты открываются заново.
+**Now.** Each shard writes `{uuid}/{shard}/manifest.json` (segment list, deletions, seq_no) atomically
+(temp file + rename) **before** the snapshot is swapped — the files of old segments are deleted only after the manifest
+no longer references them. The catalog (settings, mapping with columns, aliases) is saved every 0.5 s when changed
+and on SIGTERM; on SIGTERM the buffers are flushed into segments. At startup the catalog and segments are reopened.
 
-**Проверено.** small: SIGTERM → старт за 1 с (каталог 272 мс) → compare 462/498; `kill -9` → то же.
+**Verified.** small: SIGTERM → start in 1 s (catalog 272 ms) → compare 462/498; `kill -9` → the same.
 
-**Ограничение.** Нет журнала операций (translog): документы, принятые, но не попавшие в refresh, при `kill -9`
-теряются (у ES их спасает translog). В кластере их сохраняют реплики (журнал операций реплик, ADR-0024).
+**Limitation.** There is no operation log (translog): documents that were accepted but did not reach a refresh are
+lost on `kill -9` (in ES the translog saves them). In a cluster they are preserved by the replicas (the replicas' operation log, ADR-0024).

@@ -1,32 +1,32 @@
-# ADR-0001. Свой колоночный формат сегмента вместо Parquet
+# ADR-0001. A custom columnar segment format instead of Parquet
 
-**Контекст.** Таблицы до 2000+ числовых колонок; запрос трогает 2–10 из них и должен укладываться в миллисекунды на
-холодных данных. Отправная точка задания: «у Parquet метаданные плохо масштабируются на тысячи колонок — проверь».
+**Context.** Tables with 2000+ numeric columns; a query touches 2–10 of them and must finish in milliseconds on
+cold data. The starting point of the assignment: "Parquet metadata scales poorly to thousands of columns — verify".
 
-**Проверка (измерено, `tools/parquet-check`, crate `parquet` 55, 65 536 строк × 4 группы строк):**
+**Verification (measured, `tools/parquet-check`, crate `parquet` 55, 65,536 rows × 4 row groups):**
 
-| | 30 колонок | 2000 колонок |
+| | 30 columns | 2000 columns |
 |---|---|---|
-| Parquet: футер (Thrift) | 15 КБ | 1 030 КБ |
-| Parquet: открыть файл и разобрать метаданные | 70 мкс | **3 857 мкс** |
-| Parquet: открыть + одна колонка одной группы строк | 139 мкс | 3 959 мкс |
-| наш сегмент: открыть (футер + каталог 2000 колонок) | — | **21,6 мкс** |
-| наш сегмент: открыть + метаданные одной колонки + её блок | — | **37,1 мкс** |
+| Parquet: footer (Thrift) | 15 KB | 1,030 KB |
+| Parquet: open file and parse metadata | 70 µs | **3,857 µs** |
+| Parquet: open + one column of one row group | 139 µs | 3,959 µs |
+| our segment: open (footer + 2000-column catalog) | — | **21.6 µs** |
+| our segment: open + one column's metadata + its block | — | **37.1 µs** |
 
-Футер Parquet разбирается целиком и растёт как «колонки × группы строк»: при 10 млн строк и блоках по 8192 это
-~1200 групп, то есть сотни миллисекунд только на метаданные.
+The Parquet footer is parsed in full and grows as "columns × row groups": at 10M rows and 8192-row blocks that is
+~1200 groups, i.e. hundreds of milliseconds for metadata alone.
 
-**Решение.** Собственный формат (`cdb-format/src/segment.rs`): данные → блобы метаданных колонок → каталог из
-фиксированных записей по 24 байта → футер 48 байт. Открытие = одно чтение хвоста файла; колонка = прямое попадание по
-id (или двоичный поиск) + одно чтение её метаданных; остальные колонки не разбираются. CRC32 на каждый блок, блоб
-метаданных, каталог и футер; CRC всего файла — в манифесте (для репликации). Версия формата в футере, диспетчеризация по
-версии при открытии, эталонный файл v1 в `tests/data/` гарантирует чтение старых версий.
+**Decision.** A custom format (`cdb-format/src/segment.rs`): data → column metadata blobs → a catalog of
+fixed 24-byte records → a 48-byte footer. Opening = one read of the file tail; a column = direct hit by
+id (or binary search) + one read of its metadata; the other columns are not parsed. CRC32 on every block, metadata
+blob, catalog and footer; the CRC of the whole file is in the manifest (for replication). The format version is in the footer, dispatch by
+version on open, and a golden v1 file in `tests/data/` guarantees that old versions stay readable.
 
-**Альтернативы.** Parquet (отклонён измерением выше; к тому же нет точечного доступа внутрь страницы); Lance/Nimble
-(ближе по идее, но тянут зависимости и не дают контроля над кодеками и индексами); Arrow IPC (нет сжатия, нет индексов).
+**Alternatives.** Parquet (rejected by the measurement above; also no point access inside a page); Lance/Nimble
+(closer in spirit, but pull in dependencies and give no control over codecs and indexes); Arrow IPC (no compression, no indexes).
 
-**Цена.** Свой формат нужно сопровождать; экспорт/импорт в Parquet — отдельная задача (не сделана).
+**Cost.** A custom format has to be maintained; export/import to Parquet is a separate task (not done).
 
-**Обновление (этап «ужесточение»).** Формат поднят до версии 2: в записи блока добавлены сумма значений и флаг NaN
-(ADR-0018), добавлен вид присутствия `P_COMPACT` (ADR-0019). Версия 1 не выпускалась и не читается; эталонный файл —
-`tests/data/golden_v2.seg`. Открытие сегмента на 2000 колонок теперь 33 мкс (собственный дескриптор файла).
+**Update (the "hardening" stage).** The format was raised to version 2: the block record gained a value sum and a NaN
+flag (ADR-0018), and the presence kind `P_COMPACT` was added (ADR-0019). Version 1 was never released and is not read; the golden file is
+`tests/data/golden_v2.seg`. Opening a 2000-column segment now takes 33 µs (own file handle).

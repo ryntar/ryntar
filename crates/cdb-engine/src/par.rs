@@ -1,11 +1,11 @@
-//! Адаптивный параллелизм: один и тот же код идёт либо через пул rayon, либо на вызывающем потоке.
+//! Adaptive parallelism: the same code runs either through the rayon pool or on the calling thread.
 //!
-//! Когда одновременно выполняется много запросов, дробить каждый на задачи пула вредно: ядра уже заняты
-//! другими запросами, а пробуждения и кража задач только добавляют задержку. Тогда запрос выполняется
-//! целиком на потоке клиента, и пропускная способность растёт с числом клиентов.
+//! When many queries run at once, splitting each into pool tasks is harmful: the cores are already busy
+//! with other queries, and wakeups and task stealing only add latency. Then a query runs
+//! entirely on the client thread, and throughput grows with the number of clients.
 use rayon::prelude::*;
 
-/// `f(i)` для `i` в `0..n`; порядок результатов сохраняется.
+/// `f(i)` for `i` in `0..n`; result order is preserved.
 pub fn map_range<R: Send>(par: bool, n: usize, f: impl Fn(usize) -> R + Sync + Send) -> Vec<R> {
     if par && n > 1 {
         (0..n).into_par_iter().map(f).collect()
@@ -14,7 +14,7 @@ pub fn map_range<R: Send>(par: bool, n: usize, f: impl Fn(usize) -> R + Sync + S
     }
 }
 
-/// `f(часть)` для частей среза по `chunk` элементов (в последовательном режиме — одна часть).
+/// `f(part)` for slice parts of `chunk` elements (in sequential mode — a single part).
 pub fn map_chunks<T: Sync, R: Send>(
     par: bool,
     items: &[T],

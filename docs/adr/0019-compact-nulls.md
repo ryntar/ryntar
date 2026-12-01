@@ -1,16 +1,16 @@
-# ADR-0019. Компактное хранение пропусков с индексом рангов
+# ADR-0019. Compact null storage with a rank index
 
-**Было (ADR-0004).** Блок с пропусками хранил плотный вектор, где на месте null стояло предыдущее значение.
-Для наполовину пустых колонок кодировщик из-за повторов выбирал RLE с сериями длиной ~2, которое распаковывалось
-в 4–5 раз медленнее FOR: профиль выражения над 2000 колонок показал, что на это уходит большая часть времени.
+**Before (ADR-0004).** A block with nulls stored a dense vector with the previous value in place of each null.
+For half-empty columns, because of the repeats, the encoder chose RLE with runs of length ~2, which unpacked
+4–5 times slower than FOR: a profile of an expression over 2000 columns showed that most of the time went there.
 
-**Стало.** Если пропусков ≥ 1/8, блок хранит битовую карту и только заданные значения подряд (`P_COMPACT`).
-Номер значения строки — ранг её бита; префиксные суммы единиц по словам строятся при разборе блока, точечный доступ
-остаётся O(1). При распаковке значения раскладываются по карте. Блоки с редкими пропусками (< 1/8) хранятся
-по-прежнему плотно: их распаковка не требует раскладки. RLE теперь выбирается только при средней длине серии ≥ 4.
+**Now.** If nulls are ≥ 1/8, the block stores a bitmap and only the set values consecutively (`P_COMPACT`).
+A row's value index is the rank of its bit; prefix sums of ones per word are built when the block is parsed, so point access
+stays O(1). On unpacking, values are spread out according to the map. Blocks with rare nulls (< 1/8) are stored
+dense as before: unpacking them needs no spreading. RLE is now chosen only when the average run length is ≥ 4.
 
-**Измерение (200 тыс. строк × 2014 колонок):** диск 976,4 → 935,6 МБ (2,42 → 2,32 байта на ячейку); загрузка
-4,8 → 4,1 с; сумма 1000 отношений над 2000 колонок: 122,6 → 71,0 мс.
+**Measurement (200K rows × 2014 columns):** disk 976.4 → 935.6 MB (2.42 → 2.32 bytes per cell); loading
+4.8 → 4.1 s; sum of 1000 ratios over 2000 columns: 122.6 → 71.0 ms.
 
-**Отвергнутый вариант (измерен).** Оставить плотное хранение и просто запретить короткие серии RLE: 91,5 мс, но
-+8,7% к размеру файла — выигрыш в скорости за счёт диска.
+**Rejected variant (measured).** Keep dense storage and just forbid short RLE runs: 91.5 ms, but
++8.7% file size — a speed gain at the expense of disk.

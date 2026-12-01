@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Сравнение на тех же данных: scripts/compare/run.py clickhouse|duckdb [--doubles 30] [--rows 10000000]
-Печатает таблицу: холодный p50/p99, тёплый p50/p99/p99.9, QPS при 1 и 10 клиентах.
-ClickHouse: сервер на порту 9010, таблица t. DuckDB: файл cmp/duck.db, таблица t.
-Холодный: ClickHouse — перед каждым запросом сбрасываются кэши меток, несжатых блоков и запросов;
-DuckDB — новый процесс на каждый запрос. Страничный кэш ОС тёплый (как и в нашем замере)."""
+"""Comparison on the same data: scripts/compare/run.py clickhouse|duckdb [--doubles 30] [--rows 10000000]
+Prints a table: cold p50/p99, warm p50/p99/p99.9, QPS with 1 and 10 clients.
+ClickHouse: server on port 9010, table t. DuckDB: file cmp/duck.db, table t.
+Cold: ClickHouse: mark, uncompressed-block and query caches are dropped before each query;
+DuckDB: a new process per query. The OS page cache is warm (as in our own measurement)."""
 import subprocess, sys, re, time, os, tempfile, statistics, concurrent.futures as cf
 
 eng = sys.argv[1]
@@ -20,14 +20,14 @@ expr = " + ".join((f"m{2*p:04d}/nullIf(m{2*p+1:04d},0)" if p == 0 else f"coalesc
 page = lambda i: f"doc_key, group_id, data_owner_id, {m(i+1)}, {m(i+2)}, {m(i+3)}, {m(i+4)}"
 SC = [
     ("topn: owner = X → sort double → 50", lambda i: f"SELECT {page(i)} FROM t WHERE data_owner_id = '{owner(i)}' ORDER BY {m(i)} DESC NULLS LAST, doc_key LIMIT 50", 1),
-    ("topn: group = X (ключ сортировки) → sort → 50", lambda i: f"SELECT {page(i)} FROM t WHERE group_id = '{group(i)}' ORDER BY {m(i)} DESC NULLS LAST, doc_key LIMIT 50", 1),
-    ("topn: без фильтра → sort double → 50", lambda i: f"SELECT {page(i)} FROM t ORDER BY {m(i)} DESC NULLS LAST, doc_key LIMIT 50", 2),
-    ("agg: stats(double), все строки", lambda i: f"SELECT count({m(i)}), sum({m(i)}), min({m(i)}), max({m(i)}), avg({m(i)}) FROM t", 2),
+    ("topn: group = X (sort key) → sort → 50", lambda i: f"SELECT {page(i)} FROM t WHERE group_id = '{group(i)}' ORDER BY {m(i)} DESC NULLS LAST, doc_key LIMIT 50", 1),
+    ("topn: no filter → sort double → 50", lambda i: f"SELECT {page(i)} FROM t ORDER BY {m(i)} DESC NULLS LAST, doc_key LIMIT 50", 2),
+    ("agg: stats(double), all rows", lambda i: f"SELECT count({m(i)}), sum({m(i)}), min({m(i)}), max({m(i)}), avg({m(i)}) FROM t", 2),
     ("agg: stats × 4, owner = X", lambda i: "SELECT " + ", ".join(f"count({m(i+k)}), sum({m(i+k)}), min({m(i+k)}), max({m(i+k)})" for k in range(4)) + f" FROM t WHERE data_owner_id = '{owner(i)}'", 1),
     ("agg: group by owner (200), sum × 2", lambda i: f"SELECT data_owner_id, sum({m(i)}), sum({m(i+1)}) FROM t GROUP BY data_owner_id", 4),
     ("agg: count_distinct(pcp_id), group = X", lambda i: f"SELECT {uniq}(pcp_id) FROM t WHERE group_id = '{group(i)}'", 2),
-    (f"expr: sum по {pairs} отношениям a/b ({DOUBLES} колонок), все строки", lambda i: f"SELECT sum({expr}) FROM t", 20 if DOUBLES <= 100 else 100),
-    ("row: get(key), вся строка", lambda i: f"SELECT * FROM t WHERE doc_key = 'doc-{h(i * 13) % ROWS:010d}'", 2),
+    (f"expr: sum over {pairs} a/b ratios ({DOUBLES} columns), all rows", lambda i: f"SELECT sum({expr}) FROM t", 20 if DOUBLES <= 100 else 100),
+    ("row: get(key), whole row", lambda i: f"SELECT * FROM t WHERE doc_key = 'doc-{h(i * 13) % ROWS:010d}'", 2),
 ]
 
 def q(v, p):
@@ -35,7 +35,7 @@ def q(v, p):
     return v[min(int(len(v) * p), len(v) - 1)] if v else float("nan")
 
 def ch_times(queries, clients):
-    """clickhouse benchmark: возвращает (p50, p99, p99.9 в мс, QPS)."""
+    """clickhouse benchmark: returns (p50, p99, p99.9 in ms, QPS)."""
     with tempfile.NamedTemporaryFile("w", suffix=".sql", delete=False) as f:
         f.write("\n".join(queries) + "\n")
     out = subprocess.run(f"clickhouse benchmark --port {PORT} -c {clients} -i {len(queries)} --cumulative < {f.name}", shell=True, capture_output=True, text=True)
@@ -54,9 +54,9 @@ def ch_cold(queries):
     return t
 
 def duck_session(queries, mem="4GB"):
-    """Один процесс DuckDB: времена каждого запроса, мс."""
-    # лимит памяти обязателен: без него каждый процесс DuckDB берёт до 80% RAM, и 10 параллельных клиентов
-    # вешают машину (так и случилось: watchdog-паника macOS на 16 ГБ)
+    """One DuckDB process: per-query times, ms."""
+    # a memory limit is mandatory: without it each DuckDB process takes up to 80% of RAM, and 10 parallel clients
+    # hang the machine (this actually happened: a macOS watchdog panic on 16 GB)
     script = f"SET memory_limit='{mem}';\n.timer on\n" + "\n".join(s + ";" for s in queries) + "\n"
     r = subprocess.run(["duckdb", "-no-agent", "-readonly", DB], input=script, capture_output=True, text=True)
     return [float(x) * 1000 for x in re.findall(r"Run Time \(s\): real ([\d.]+)", r.stdout + r.stderr)]
@@ -72,7 +72,7 @@ for name, mk, weight in SC:
     coldq = [mk(i + 5000) for i in range(n_cold)]
     if eng == "clickhouse":
         cold = ch_cold(coldq)
-        ch_times(warmq[:params], 1)  # прогрев
+        ch_times(warmq[:params], 1)  # warm-up
         p50, p99, p999, qps1 = ch_times(warmq, 1)
         _, cp99, _, qpsn = ch_times(warmq * 2, CLIENTS)
     else:

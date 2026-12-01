@@ -1,7 +1,7 @@
-//! Сканирование сегмента: предикаты с pushdown в индексы (обратный индекс, min/max блоков, словарь).
+//! Segment scanning: predicates with pushdown into indexes (inverted index, block min/max, dictionary).
 //!
-//! Результат фильтра — Roaring-битмап номеров строк сегмента. Остальные колонки читаются позже и
-//! только для прошедших фильтр строк (поздняя материализация).
+//! The filter result is a Roaring bitmap of segment row numbers. The other columns are read later and
+//! only for rows that passed the filter (late materialization).
 use crate::expr::{CompiledExpr, Expr};
 use crate::schema::Value;
 use crate::segbuild::{f64_key, i64_key};
@@ -13,21 +13,21 @@ use cdb_format::ColType;
 use roaring::RoaringBitmap;
 use std::sync::Arc;
 
-/// Буферы распаковки потока.
+/// Per-thread decompression buffers.
 #[derive(Default)]
 pub struct Scratch {
     f: Vec<f64>,
     i: Vec<i64>,
 }
 
-/// Сегмент + битовая карта удалённых строк: то, что видит запрос.
+/// Segment + bitmap of deleted rows: what a query sees.
 #[derive(Clone, Debug)]
 pub struct SegmentView {
     pub reader: Arc<SegmentReader>,
     pub deletes: Option<Arc<RoaringBitmap>>,
-    /// Профиль текущего запроса: в него рабочие потоки складывают времена стадий.
+    /// Profile of the current query: worker threads add stage times into it.
     pub profile: Option<Arc<cdb_common::stage::Profile>>,
-    /// Разрешено ли дробить работу на задачи пула (см. `par.rs`); решает исполнитель запроса.
+    /// Whether work may be split into pool tasks (see `par.rs`); decided by the query executor.
     pub par: bool,
 }
 
@@ -37,7 +37,7 @@ pub struct Bound {
     pub inclusive: bool,
 }
 
-/// Предикат фильтра.
+/// Filter predicate.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Pred {
     All,
@@ -52,7 +52,7 @@ pub enum Pred {
     And(Vec<Pred>),
     Or(Vec<Pred>),
     Not(Box<Pred>),
-    /// Произвольное булево выражение над числовыми колонками.
+    /// Arbitrary boolean expression over numeric columns.
     Expr(Expr),
 }
 
@@ -64,7 +64,7 @@ impl Pred {
             hi: hi.map(|(value, inclusive)| Bound { value, inclusive }),
         }
     }
-    /// Оценка стоимости для порядка вычисления конъюнкции: сначала индексные предикаты.
+    /// Cost estimate for conjunction evaluation order: index predicates first.
     fn cost(&self) -> u32 {
         match self {
             Pred::All => 0,
@@ -98,7 +98,7 @@ impl SegmentView {
             par: true,
         }
     }
-    /// Представление сегмента для одного запроса: профиль стадий и режим параллелизма.
+    /// Segment view for a single query: stage profile and parallelism mode.
     pub fn for_query(&self, profile: Arc<cdb_common::stage::Profile>, par: bool) -> Self {
         SegmentView {
             reader: self.reader.clone(),
@@ -107,7 +107,7 @@ impl SegmentView {
             par,
         }
     }
-    /// Выполнить листовую задачу, отнеся её времена стадий к профилю запроса.
+    /// Run a leaf task, attributing its stage times to the query profile.
     #[inline]
     pub fn scope<T>(&self, f: impl FnOnce() -> T) -> T {
         match &self.profile {
@@ -118,7 +118,7 @@ impl SegmentView {
     pub fn num_rows(&self) -> u32 {
         self.reader.num_rows() as u32
     }
-    /// Живые строки (без удалённых).
+    /// Live rows (excluding deleted).
     pub fn live(&self) -> RoaringBitmap {
         let mut all = RoaringBitmap::new();
         all.insert_range(0..self.num_rows());
@@ -131,7 +131,7 @@ impl SegmentView {
         self.num_rows() as u64 - self.deletes.as_ref().map_or(0, |d| d.len())
     }
 
-    /// Вычислить предикат: строки сегмента, прошедшие фильтр (удалённые исключены).
+    /// Evaluate a predicate: segment rows that passed the filter (deleted ones excluded).
     pub fn filter(&self, pred: &Pred) -> Result<RoaringBitmap> {
         let mut sel = self.eval(pred, None)?;
         if let Some(d) = &self.deletes {
@@ -173,7 +173,7 @@ impl SegmentView {
                     if acc.is_empty() {
                         break;
                     }
-                    // следующие предикаты смотрят только блоки, где ещё есть кандидаты
+                    // subsequent predicates look only at blocks that still have candidates
                     acc &= self.eval(p, Some(&acc))?;
                 }
                 if let Some(r) = restrict {
@@ -232,9 +232,9 @@ impl SegmentView {
         Ok(sel)
     }
 
-    /// Сканирование блоков колонки с отсечением по min/max: `overlap(min, max)` говорит, может ли блок
-    /// содержать подходящие значения, `contains_all` — что подходят все; `test` проверяет распакованный
-    /// блок, `test_row` — одну строку точечным доступом. Блоки проверяются параллельно.
+    /// Column block scan with min/max pruning: `overlap(min, max)` says whether a block may
+    /// contain matching values, `contains_all` — whether all match; `test` checks a decompressed
+    /// block, `test_row` — a single row by point access. Blocks are checked in parallel.
     fn scan_blocks(
         &self,
         meta: &ColumnMeta,
@@ -257,12 +257,12 @@ impl SegmentView {
                 METRICS.blocks_pruned_total.inc();
                 return Ok(Out::Skip);
             }
-            // блок с NaN нельзя принять целиком по min/max: NaN не удовлетворяет ни одному сравнению
+            // a block with NaN cannot be accepted whole by min/max: NaN satisfies no comparison
             if bm.null_count == 0 && !bm.has_nan && contains_all(bm.min, bm.max) {
-                return Ok(Out::Full); // блок подходит целиком — не читаем его
+                return Ok(Out::Full); // the whole block matches — do not read it
             }
             let blk = self.reader.block(meta, b)?;
-            // кандидатов в блоке мало → проверяем только их точечным доступом, без распаковки блока
+            // few candidates in the block → check only them by point access, without decompressing the block
             if let Some(rs) = restrict.filter(|rs| rs.range_cardinality(r.clone()) * 16 <= r.len() as u64) {
                 let mut rows = Vec::new();
                 for row in rs.range(r.clone()) {
@@ -280,7 +280,7 @@ impl SegmentView {
         };
         let nb = meta.blocks.len();
         let outs: Vec<Result<Out>> = if nb >= 4 {
-            // блоки проверяются пачками: один буфер распаковки на пачку
+            // blocks are checked in batches: one decompression buffer per batch
             let chunk = if self.par {
                 (nb / (rayon::current_num_threads() * 4).max(1)).clamp(1, 64)
             } else {
@@ -377,7 +377,7 @@ impl SegmentView {
                     keys.iter().copied().min().unwrap_or(0),
                     keys.iter().copied().max().unwrap_or(0),
                 );
-                // −0.0 и +0.0 равны по значению, но различаются ключом — расширяем границы на них
+                // −0.0 and +0.0 are equal by value but differ by key — widen the bounds to cover them
                 let zero = want.contains(&0.0);
                 self.scan_blocks(
                     &meta,
@@ -397,7 +397,7 @@ impl SegmentView {
         }
     }
 
-    /// Строки, где целочисленное значение (или код словаря) входит в отсортированный список.
+    /// Rows where the integer value (or dictionary code) is in a sorted list.
     fn scan_codes(&self, meta: &ColumnMeta, want: &[i64], restrict: Option<&RoaringBitmap>) -> Result<RoaringBitmap> {
         let (lo, hi) = (want[0], want[want.len() - 1]);
         self.scan_blocks(
@@ -434,7 +434,7 @@ impl SegmentView {
         };
         match meta.ty {
             ColType::Keyword => {
-                // диапазон строк → диапазон кодов [a, b) отсортированного словаря
+                // row range → code range [a, b) of the sorted dictionary
                 let a = match lo {
                     Some(b) => self.reader.dict_rank(
                         &meta,
@@ -607,7 +607,7 @@ impl SegmentView {
         Ok(sel)
     }
 
-    /// Значение ячейки (точечный доступ) — поздняя материализация страницы результата.
+    /// Cell value (point access) — late materialization of the result page.
     pub fn cell(&self, col: u32, row: u32) -> Result<Value> {
         let Some(meta) = self.reader.column(col)? else {
             return Ok(Value::Null);
@@ -625,7 +625,7 @@ impl SegmentView {
         })
     }
 
-    /// Ключ сортировки ячейки числовой колонки: `None` для null.
+    /// Sort key of a numeric column cell: `None` for null.
     pub fn sort_key_at(&self, meta: &ColumnMeta, row: u32) -> Result<Option<u64>> {
         let br = self.reader.block_rows();
         let blk = self.reader.block(meta, row as usize / br)?;

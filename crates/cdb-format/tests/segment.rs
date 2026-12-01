@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 const WORDS: [&str; 12] = [
     "clinic",
-    "клиника",
+    "клиника", // multilingual test data; bytes are pinned by the golden file
     "医院",
     "病院",
     "병원",
@@ -70,15 +70,15 @@ fn write(st: &dyn Storage, path: &str, c: &Cols, opts: WriteOpts) -> Result<u64>
         },
     )?;
     w.write_f64(4, &c.sparse, Some(&c.sv))?;
-    w.write_f64(5, &vec![1.0; n], Some(&Bitmap::new(n, false)))?; // полностью пустая
-    w.write_i64(9, &c.i, Some(&c.fv))?; // «дырка» в id
+    w.write_f64(5, &vec![1.0; n], Some(&Bitmap::new(n, false)))?; // completely empty
+    w.write_i64(9, &c.i, Some(&c.fv))?; // "hole" in ids
     Ok(w.finish()?.bytes)
 }
 
 fn verify(seg: &SegmentReader, c: &Cols) -> Result<()> {
     let n = c.f.len();
     assert_eq!(seg.num_rows() as usize, n);
-    assert!(seg.column(5)?.is_none(), "пустая колонка не хранится");
+    assert!(seg.column(5)?.is_none(), "an empty column is not stored");
     assert!(seg.column(7)?.is_none());
     assert_eq!(seg.column_type(2), Some(ColType::Keyword));
     let (mf, mi, mk, mu, ms, m9) = (
@@ -131,7 +131,7 @@ fn verify(seg: &SegmentReader, c: &Cols) -> Result<()> {
             assert_eq!(b9.get_i64(r)?, c.fv.get(base + r).then(|| c.i[base + r]));
         }
     }
-    // словарь: поиск, ранги, обратный индекс
+    // dictionary: lookup, ranks, inverted index
     let kw = mk.kw.unwrap();
     let mut sorted: Vec<&[u8]> = (0..n).filter(|i| c.kv.get(*i)).map(|i| c.k.get(i)).collect();
     sorted.sort_unstable();
@@ -152,7 +152,7 @@ fn verify(seg: &SegmentReader, c: &Cols) -> Result<()> {
     assert_eq!(seg.dict_lookup(&mk, b"zzz-missing")?, None);
     assert_eq!(seg.dict_rank(&mk, b"", false)?, 0);
     assert_eq!(seg.dict_rank(&mk, &[0xff; 4], true)? as usize, sorted.len());
-    // уникальная колонка: словарь из многих чанков, bloom, без обратного индекса
+    // unique column: a dictionary of many chunks, bloom, no inverted index
     let ku = mu.kw.unwrap();
     assert_eq!(ku.dict_count as usize, n);
     assert!(ku.has_bloom());
@@ -167,7 +167,7 @@ fn verify(seg: &SegmentReader, c: &Cols) -> Result<()> {
     let fp = (0..2000)
         .filter(|i| seg.bloom_may_contain(&mu, format!("absent-{i}").as_bytes()).unwrap() == Some(true))
         .count();
-    assert!(fp < 100, "bloom: {fp} ложных срабатываний из 2000");
+    assert!(fp < 100, "bloom: {fp} false positives out of 2000");
     assert!(seg.dict_get(&mu, n as u32).is_err());
     Ok(())
 }
@@ -195,8 +195,8 @@ fn roundtrip_all_codecs_and_block_sizes() {
         let seg = SegmentReader::open(st.clone(), "t/seg", BlockCache::unbounded(64 << 20)).unwrap();
         assert_eq!(seg.version(), 2);
         verify(&seg, &c).unwrap();
-        verify(&seg, &c).unwrap(); // второй проход — из кэша
-                                   // без кэша
+        verify(&seg, &c).unwrap(); // second pass — from the cache
+                                   // without cache
         let seg = SegmentReader::open(st, "t/seg", BlockCache::unbounded(0)).unwrap();
         verify(&seg, &c).unwrap();
     }
@@ -211,8 +211,8 @@ fn empty_segment_and_writer_errors() {
     assert_eq!((seg.num_rows(), seg.num_blocks()), (0, 0));
     let mut w = SegmentWriter::create(&*st, "x", WriteOpts::default()).unwrap();
     w.write_f64(0, &[1.0, 2.0], None).unwrap();
-    assert!(w.write_f64(0, &[1.0, 2.0], None).is_err(), "повтор колонки");
-    assert!(w.write_i64(1, &[1], None).is_err(), "другое число строк");
+    assert!(w.write_f64(0, &[1.0, 2.0], None).is_err(), "repeated column");
+    assert!(w.write_i64(1, &[1], None).is_err(), "different number of rows");
     assert!(SegmentWriter::create(
         &*st,
         "y",
@@ -227,7 +227,7 @@ fn empty_segment_and_writer_errors() {
     assert!(SegmentReader::open(st, "short", BlockCache::unbounded(0)).is_err());
 }
 
-/// Хранилище, считающее операции чтения.
+/// Storage that counts read operations.
 struct Counting {
     inner: MemStorage,
     reads: AtomicU64,
@@ -281,7 +281,7 @@ fn one_column_of_2000_costs_three_reads() {
     assert_eq!(
         st.reads.load(Ordering::Relaxed),
         1,
-        "открытие = одно чтение (футер + каталог 2000 колонок)"
+        "open = one read (footer + catalog of 2000 columns)"
     );
     let m = seg.column(1234).unwrap().unwrap();
     let blk = seg.block(&m, 0).unwrap();
@@ -292,17 +292,17 @@ fn one_column_of_2000_costs_three_reads() {
     assert_eq!(
         st.reads.load(Ordering::Relaxed),
         3,
-        "колонка = +1 чтение метаданных +1 чтение блока"
+        "column = +1 metadata read +1 block read"
     );
     let read = st.bytes.load(Ordering::Relaxed);
-    assert!(read < 120_000, "прочитано {read} байт из {total}");
-    // повторно — всё из кэша
+    assert!(read < 120_000, "read {read} bytes out of {total}");
+    // again — everything from the cache
     let m = seg.column(1234).unwrap().unwrap();
     seg.block(&m, 0).unwrap();
     assert_eq!(st.reads.load(Ordering::Relaxed), 3);
 }
 
-/// Детерминированный мутационный fuzz: повреждённый файл даёт ошибку (или верные данные), но не падение.
+/// Deterministic mutation fuzz: a corrupted file gives an error (or correct data), but not a crash.
 #[test]
 fn fuzz_corrupted_files_never_panic() {
     let st = MemStorage::new();
@@ -333,7 +333,7 @@ fn fuzz_corrupted_files_never_panic() {
             }
             1 => bad.truncate((r(1) % bad.len() as u64) as usize),
             2 => {
-                // мусор в хвосте (футер/каталог/метаданные)
+                // garbage in the tail (footer/catalog/metadata)
                 let tail = (r(1) % 4000).min(bad.len() as u64 - 1) as usize;
                 let i = bad.len() - 1 - tail;
                 bad[i] = r(2) as u8;
@@ -344,8 +344,8 @@ fn fuzz_corrupted_files_never_panic() {
                 bad[i..i + l].fill(r(3) as u8);
             }
             4 => {
-                // правдоподобная порча: меняем байт в футере и пересчитываем его CRC,
-                // чтобы проверить защиту полей, а не только контрольную сумму
+                // plausible corruption: change a byte in the footer and recompute its CRC,
+                // to test the protection of fields, not just the checksum
                 let n = bad.len();
                 let i = n - 48 + (r(1) % 32) as usize;
                 bad[i] = r(2) as u8;
@@ -395,16 +395,16 @@ fn fuzz_corrupted_files_never_panic() {
         match res {
             Ok(Ok(())) => oks += 1,
             Ok(Err(_)) => errs += 1,
-            Err(_) => panic!("паника на итерации {it} (вид порчи {})", it % 6),
+            Err(_) => panic!("panic at iteration {it} (corruption kind {})", it % 6),
         }
     }
     assert!(
         errs > iterations / 2,
-        "повреждения обнаруживаются: ошибок {errs}, прошло {oks}"
+        "corruption is detected: {errs} errors, {oks} passed"
     );
 }
 
-/// Эталонный файл формата v1 лежит в репозитории: будущие версии кода обязаны его читать.
+/// Golden file of format v1 is kept in the repository: future versions of the code must be able to read it.
 #[test]
 fn reads_golden_v2_file() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/golden_v2.seg");
@@ -423,7 +423,7 @@ fn reads_golden_v2_file() {
         .unwrap();
         std::fs::write(&path, st.read_all("g").unwrap()).unwrap();
     }
-    let bytes = std::fs::read(&path).expect("tests/data/golden_v2.seg (CDB_REGENERATE_GOLDEN=1 чтобы создать)");
+    let bytes = std::fs::read(&path).expect("tests/data/golden_v2.seg (CDB_REGENERATE_GOLDEN=1 to create it)");
     let st = Arc::new(MemStorage::new());
     st.put("g", &bytes).unwrap();
     let seg = SegmentReader::open(st, "g", BlockCache::unbounded(1 << 20)).unwrap();

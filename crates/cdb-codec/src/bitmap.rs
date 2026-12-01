@@ -1,4 +1,4 @@
-//! Битовая карта: слова u64, младший бит первым — побайтно совпадает с validity-буфером Apache Arrow.
+//! Bitmap: u64 words, least significant bit first — byte-for-byte identical to the Apache Arrow validity buffer.
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Bitmap {
@@ -30,7 +30,7 @@ impl Bitmap {
         }
         b
     }
-    /// Из байтов (LSB-first); лишние биты обнуляются.
+    /// From bytes (LSB-first); extra bits are zeroed.
     pub fn from_bytes(bytes: &[u8], len: usize) -> Self {
         let mut words = vec![0u64; len.div_ceil(64)];
         for (i, c) in bytes.chunks(8).enumerate().take(words.len()) {
@@ -79,7 +79,7 @@ impl Bitmap {
             *w &= !(1 << (i & 63));
         }
     }
-    /// Установить биты диапазона [from, to).
+    /// Set the bits of the range [from, to).
     pub fn set_range(&mut self, from: usize, to: usize) {
         let to = to.min(self.len);
         let mut i = from;
@@ -128,7 +128,7 @@ impl Bitmap {
         }
         self.mask_tail();
     }
-    /// Индексы установленных битов по возрастанию.
+    /// Indices of the set bits in ascending order.
     pub fn iter_ones(&self) -> impl Iterator<Item = usize> + '_ {
         self.words.iter().enumerate().flat_map(|(wi, &w)| {
             let mut w = w;
@@ -143,7 +143,7 @@ impl Bitmap {
             })
         })
     }
-    /// Число установленных битов в [0, i).
+    /// Number of set bits in [0, i).
     pub fn rank(&self, i: usize) -> usize {
         let i = i.min(self.len);
         let full: usize = self.words[..i >> 6].iter().map(|w| w.count_ones() as usize).sum();
@@ -169,7 +169,7 @@ mod tests {
         b.set(0);
         b.set(64);
         b.set(129);
-        b.set(500); // вне диапазона — игнорируется
+        b.set(500); // out of range — ignored
         assert_eq!(b.iter_ones().collect::<Vec<_>>(), vec![0, 64, 129]);
         assert_eq!(b.rank(65), 2);
         assert_eq!(b.rank(1000), 3);
@@ -184,7 +184,7 @@ mod tests {
         assert_eq!(Bitmap::from_bytes(&bytes, 130), b);
         assert!(Bitmap::new(130, true).all());
         assert!(!b.get(100000));
-        // короткие/мусорные байты не ломают
+        // short/garbage bytes do not break it
         assert_eq!(Bitmap::from_bytes(&[0xff], 130).count_ones(), 8);
         assert_eq!(Bitmap::from_bytes(&[0xff; 64], 3).count_ones(), 3);
     }

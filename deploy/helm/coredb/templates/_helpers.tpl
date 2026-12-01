@@ -10,7 +10,7 @@
   valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
 - name: COREDB_NODE_ID
   value: "$(POD_NAME)"
-# зона = узел Kubernetes (аналог allocation awareness по хосту); для настоящих зон задайте COREDB_ZONE
+# zone = Kubernetes node (analogous to host-level allocation awareness); set COREDB_ZONE for real zones
 - name: COREDB_ZONE
   value: "$(NODE_NAME)"
 - name: COREDB_MASTERS
@@ -53,7 +53,7 @@ livenessProbe:
   timeoutSeconds: 3
   failureThreshold: 3
 readinessProbe:
-  # не готов, пока не скачал и не запустил свои копии шардов (и во время вывода из кластера)
+  # not ready until it has downloaded and started its shard copies (and while being drained from the cluster)
   httpGet: {path: /_internal/ready, port: http}
   periodSeconds: 2
   failureThreshold: 2

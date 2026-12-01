@@ -1,6 +1,6 @@
-//! Детерминированный генератор тестовых данных: широкие таблицы double (до 2000+ колонок), пропуски,
-//! многоязычные строки. Значение ячейки зависит только от (seed, номер строки, колонка), поэтому данные
-//! одинаковы при любом разбиении на батчи и любом числе потоков.
+//! Deterministic test data generator: wide double tables (up to 2000+ columns), gaps,
+//! multilingual strings. A cell value depends only on (seed, row number, column), so the data is
+//! identical for any split into batches and any number of threads.
 use crate::batch::{Array, Batch};
 use crate::schema::{col, TableSchema};
 use cdb_codec::Bitmap;
@@ -11,9 +11,9 @@ use cdb_format::{ColType, StrVec};
 #[derive(Clone, Debug)]
 pub struct GenSpec {
     pub seed: u64,
-    /// Число колонок double.
+    /// Number of double columns.
     pub doubles: u32,
-    /// Число колонок long.
+    /// Number of long columns.
     pub longs: u32,
 }
 
@@ -29,7 +29,7 @@ impl Default for GenSpec {
 
 pub const NAMES: [&str; 14] = [
     "Riverside Clinic",
-    "Северная клиника",
+    "Northern clinic",
     "第一医院",
     "東京病院",
     "서울 병원",
@@ -40,7 +40,7 @@ pub const NAMES: [&str; 14] = [
     "Größe Klinik",
     "Clínica Niño",
     "İstanbul Kliniği",
-    "Mixed клиника 医院 🏥",
+    "Mixed clinic 医院 🏥",
     "",
 ];
 const DIMS: [(&str, u64); 11] = [
@@ -73,8 +73,8 @@ impl GenSpec {
         self.first_double() + i
     }
 
-    /// Схема: ключ документа, 11 keyword-измерений, long-колонки, double-колонки `m0000…`.
-    /// Ключ сортировки — (group_id, data_owner_id).
+    /// Schema: document key, 11 keyword dimensions, long columns, double columns `m0000…`.
+    /// Sort key — (group_id, data_owner_id).
     pub fn schema(&self) -> Result<TableSchema> {
         let mut cols = vec![col(COL_DOC_KEY, "doc_key", ColType::Keyword)];
         for (i, (name, _)) in DIMS.iter().enumerate() {
@@ -98,11 +98,11 @@ impl GenSpec {
         format!("doc-{row:010}")
     }
 
-    /// Значение измерения; `None` — null (≈2% для name/region).
+    /// Dimension value; `None` — null (≈2% for name/region).
     pub fn dim_value(&self, row: u64, dim: usize) -> Option<String> {
         let (name, card) = DIMS[dim];
         let h = self.h(row, dim as u32, 1);
-        // перекошенное распределение: меньшие номера встречаются чаще
+        // skewed distribution: smaller numbers occur more often
         let v = (h % card).min((h >> 20) % card);
         Some(match name {
             "name" => {
@@ -125,8 +125,8 @@ impl GenSpec {
         })
     }
 
-    /// Доля пропусков колонки double: 60% колонок почти плотные, 30% наполовину пустые,
-    /// 9% разреженные, 1% полностью пустые.
+    /// Share of gaps in a double column: 60% of columns nearly dense, 30% half empty,
+    /// 9% sparse, 1% completely empty.
     fn null_per_mille(i: u32) -> u64 {
         match i % 100 {
             0..=59 => 20,
@@ -136,7 +136,7 @@ impl GenSpec {
         }
     }
 
-    /// Значение double-колонки `i` в строке `row`.
+    /// Value of double column `i` in row `row`.
     pub fn double_value(&self, row: u64, i: u32) -> Option<f64> {
         let h = self.h(row, 100 + i, 2);
         if h % 1000 < Self::null_per_mille(i) {
@@ -144,11 +144,11 @@ impl GenSpec {
         }
         let x = h >> 10;
         Some(match i % 10 {
-            0..=3 => (x % 1_000_000) as f64 / 100.0,               // суммы, 2 знака
-            4..=5 => (x % 10_001) as f64 / 10_000.0,               // доли, 4 знака
-            6..=7 => (x % 5000) as f64,                            // счётчики
-            8 => (x % 200_001) as f64 / 100.0 - 1000.0,            // со знаком
-            _ => (x % 1000) as f64 / ((x >> 20) % 997 + 1) as f64, // «настоящие» double
+            0..=3 => (x % 1_000_000) as f64 / 100.0,               // amounts, 2 decimals
+            4..=5 => (x % 10_001) as f64 / 10_000.0,               // ratios, 4 decimals
+            6..=7 => (x % 5000) as f64,                            // counters
+            8 => (x % 200_001) as f64 / 100.0 - 1000.0,            // signed
+            _ => (x % 1000) as f64 / ((x >> 20) % 997 + 1) as f64, // "real-looking" doubles
         })
     }
 
@@ -157,7 +157,7 @@ impl GenSpec {
         (h % 100 >= 3).then_some((h >> 8) as i64 % 100_000)
     }
 
-    /// Батч строк `[start, start + n)`.
+    /// Batch of rows `[start, start + n)`.
     pub fn batch(&self, start: u64, n: usize) -> Batch {
         let mut b = Batch::new(n);
         let mut keys = StrVec::with_capacity(n, n * 14);
@@ -211,7 +211,7 @@ impl GenSpec {
         }
         for i in 0..self.doubles {
             if Self::null_per_mille(i) == 1000 {
-                continue; // полностью пустая колонка — в батче её нет
+                continue; // fully empty column — absent from the batch
             }
             let mut valid = Bitmap::new(n, true);
             let values: Vec<f64> = (0..n)
@@ -261,11 +261,11 @@ mod tests {
             }
         }
         assert_eq!(whole.value(COL_DOC_KEY, 7), Value::str("doc-0000000007"));
-        // пропуски: плотные, полупустые, разреженные и полностью пустые колонки
+        // gaps: dense, half-empty, sparse and fully empty columns
         let nulls = |i: u32| (0..300).filter(|r| whole.value(g.double_col(i), *r).is_null()).count();
         assert!(nulls(0) < 30 && nulls(60) > 100 && nulls(60) < 200 && nulls(90) > 280);
         assert!(whole.column(g.double_col(99)).is_none());
-        // многоязычные строки присутствуют
+        // multilingual strings are present
         let names: std::collections::HashSet<Value> = std::collections::HashSet::new();
         drop(names);
         let name_col = FIRST_DIM + 7;
@@ -275,7 +275,7 @@ mod tests {
                 seen.insert(String::from_utf8(s).unwrap());
             }
         }
-        assert!(seen.contains("Северная клиника") && seen.contains("第一医院") && seen.contains("عيادة النور"));
+        assert!(seen.contains("Northern clinic") && seen.contains("第一医院") && seen.contains("عيادة النور"));
         assert_ne!(
             GenSpec { seed: 2, ..g.clone() }.batch(0, 10).value(g.double_col(0), 3),
             whole.value(g.double_col(0), 3)

@@ -1,4 +1,4 @@
-//! Сверка движка с наивной эталонной реализацией на случайных данных и запросах.
+//! Cross-check of the engine against the naive reference implementation on random data and queries.
 mod common;
 use cdb_codec::compress::Compression;
 use cdb_engine::agg::{AggArg, AggFunc, AggSpec};
@@ -21,7 +21,7 @@ struct Fixture {
     ctx: ExecCtx,
 }
 
-/// Данные раскладываются по `nsegs` сегментам (как по шардам) с маленькими блоками.
+/// Data is distributed across `nsegs` segments (like shards) with small blocks.
 fn fixture(n: usize, nsegs: usize, seed: u64, block_rows: u32) -> Fixture {
     let schema = schema();
     let rows = gen_rows(n, seed, "doc-");
@@ -66,7 +66,7 @@ fn topn_matches_naive() {
         for (pi, p) in preds(nsegs as u64).iter().enumerate() {
             for (si, s) in sorts().iter().enumerate() {
                 if (pi + si) % 3 != 0 && pi > 4 {
-                    continue; // прореживание комбинаций
+                    continue; // thinning of combinations
                 }
                 for (offset, limit) in [(0, 50), (37, 10), (0, 1), (n, 5), (0, 0)] {
                     let q = TopNQuery {
@@ -205,7 +205,7 @@ fn aggregations_match_naive() {
 #[test]
 fn deletes_are_invisible() {
     let mut f = fixture(3000, 2, 99, 256);
-    // удаляем каждую третью строку первого сегмента и всё со значением group = alpha во втором
+    // delete every third row of the first segment and everything with group = alpha in the second
     let mut del0 = roaring::RoaringBitmap::new();
     (0..f.segs[0].num_rows()).filter(|r| r % 3 == 0).for_each(|r| {
         del0.insert(r);
@@ -281,16 +281,16 @@ fn errors_not_panics() {
             },
         )
     };
-    assert!(topn(SortBy::Col(1), vec![]).is_err(), "сортировка по keyword");
-    assert!(topn(SortBy::Col(77), vec![]).is_err(), "нет колонки");
+    assert!(topn(SortBy::Col(1), vec![]).is_err(), "sort by keyword");
+    assert!(topn(SortBy::Col(77), vec![]).is_err(), "no such column");
     assert!(topn(SortBy::Col(3), vec![77]).is_err());
     assert!(
         topn(SortBy::Expr(Expr::col(3).cmp(CmpOp::Lt, Expr::lit(1.0))), vec![]).is_err(),
-        "булево выражение в сортировке"
+        "boolean expression in sort"
     );
     assert!(
         topn(SortBy::Expr(Expr::col(1).add(Expr::lit(1.0))), vec![]).is_err(),
-        "keyword в арифметике"
+        "keyword in arithmetic"
     );
     let agg = |g: Vec<u32>, a: AggSpec| {
         exec_agg(
@@ -313,7 +313,7 @@ fn errors_not_panics() {
             }
         )
         .is_err(),
-        "group by по числу"
+        "group by a number"
     );
     assert!(
         agg(
@@ -324,7 +324,7 @@ fn errors_not_panics() {
             }
         )
         .is_err(),
-        "sum по keyword"
+        "sum over keyword"
     );
     assert!(agg(
         vec![],
@@ -336,12 +336,12 @@ fn errors_not_panics() {
     .is_err());
     assert!(
         f.segs[0].filter(&Pred::Expr(Expr::col(3))).is_err(),
-        "небулево выражение в фильтре"
+        "non-boolean expression in filter"
     );
     assert!(f.segs[0]
         .filter(&Pred::range(1, Some((Value::F64(1.0), true)), None))
         .is_err());
-    // бюджет памяти: запрос отклоняется понятной ошибкой
+    // memory budget: the query is rejected with a clear error
     let tight = ExecCtx::new(
         2,
         cdb_common::mem::MemoryBudget::new(1 << 20, 1 << 20, 1024, 1 << 20),
@@ -370,7 +370,7 @@ fn errors_not_panics() {
     assert_eq!(tight.budget.used(), 0);
 }
 
-/// Журнал медленных операций: разбивка по стадиям, включая чтение и декодирование на рабочих потоках.
+/// Slow operation log: breakdown by stage, including reads and decoding on worker threads.
 #[test]
 fn slow_log_has_stage_breakdown() {
     use std::io::Write;
@@ -389,7 +389,7 @@ fn slow_log_has_stage_breakdown() {
     let buf = Arc::new(Mutex::new(Vec::new()));
     cdb_common::log::set_sink(Some(Box::new(Capture(buf.clone()))));
     cdb_common::log::set_format(cdb_common::log::Format::Json);
-    // порог 0 мс: любой запрос считается медленным
+    // threshold 0 ms: any query counts as slow
     let ctx = ExecCtx::new(4, cdb_common::mem::MemoryBudget::unlimited(), 0, false).unwrap();
     let before = cdb_common::metrics::METRICS.slow_queries_total.get();
     let q = TopNQuery {
@@ -421,7 +421,7 @@ fn slow_log_has_stage_breakdown() {
     assert!(cdb_common::metrics::METRICS.slow_queries_total.get() >= before + 2);
     let field = |line: &str, name: &str| -> f64 {
         let key = format!("\"{name}\":");
-        let rest = &line[line.find(&key).unwrap_or_else(|| panic!("нет поля {name}: {line}")) + key.len()..];
+        let rest = &line[line.find(&key).unwrap_or_else(|| panic!("no field {name}: {line}")) + key.len()..];
         rest[..rest.find([',', '}']).unwrap()].parse().unwrap()
     };
     let topn = lines.iter().find(|l| l.contains("\"kind\":\"topn\"")).unwrap();
@@ -436,7 +436,7 @@ fn slow_log_has_stage_breakdown() {
     ] {
         assert!(field(topn, name) >= 0.0);
     }
-    // первый запрос читает блоки с «диска» и декодирует их на рабочих потоках — времена ненулевые
+    // the first query reads blocks from "disk" and decodes them on worker threads — times are non-zero
     assert!(
         field(topn, "read_ms") > 0.0
             && field(topn, "decode_ms") > 0.0
@@ -451,7 +451,7 @@ fn slow_log_has_stage_breakdown() {
     );
 }
 
-/// Привязка потоков к ядрам (на Linux — sched_setaffinity, на прочих ОС — пустая операция): пул работает.
+/// Pinning threads to cores (on Linux — sched_setaffinity, on other OSes — a no-op): the pool works.
 #[test]
 fn pinned_thread_pool_executes_queries() {
     let f = fixture(2000, 2, 8, 128);

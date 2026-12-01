@@ -1,4 +1,4 @@
-# cargo-fuzz (нужен nightly): cargo +nightly fuzz run segment_read
+# cargo-fuzz (requires nightly): cargo +nightly fuzz run segment_read
 [package]
 name = "cdb-fuzz"
 version = "0.0.0"

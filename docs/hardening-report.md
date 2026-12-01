@@ -1,169 +1,169 @@
-# Отчёт этапа «ужесточение» ядра coredb
+# Report of the coredb core "hardening" stage
 
-Дата: 2026-12-01. Машина: Apple M4 (4 производительных + 6 энергоэффективных ядер), 16 ГБ, macOS, rustc 1.100 stable
-(+ nightly для miri, санитайзеров и libFuzzer). 14 коммитов поверх `cb3a965`.
+Date: 2026-12-01. Machine: Apple M4 (4 performance + 6 efficiency cores), 16 GB, macOS, rustc 1.100 stable
+(+ nightly for miri, sanitizers and libFuzzer). 14 commits on top of `cb3a965`.
 
-Состояние: `cargo fmt --check` и `cargo clippy --workspace --all-targets -- -D warnings` чисто; **86 тестов** проходят
-(было 76); miri — 27 тестов без неопределённого поведения; AddressSanitizer — 75 тестов чисто; ThreadSanitizer — 63
-теста, 0 сообщений о гонках; libFuzzer — 7,2 млн запусков по 4 целям без сбоев.
+State: `cargo fmt --check` and `cargo clippy --workspace --all-targets -- -D warnings` are clean; **86 tests** pass
+(was 76); miri — 27 tests with no undefined behavior; AddressSanitizer — 75 tests clean; ThreadSanitizer — 63
+tests, 0 race reports; libFuzzer — 7.2M runs over 4 targets with no failures.
 
-Документы этапа: [baseline.md](baseline.md) (исходная точка и расхождения с прошлым отчётом), [review.md](review.md)
-(критический разбор), [bench.md](bench.md) (пределы, разрывы, сравнения), ADR-0017…0019.
+Stage documents: [baseline.md](baseline.md) (starting point and discrepancies with the previous report), [review.md](review.md)
+(critical review), [bench.md](bench.md) (limits, gaps, comparisons), ADR-0017…0019.
 
-## 1. Главное
+## 1. Key points
 
-* Минимальный уровень (p50 < 5 мс, p99 < 50 мс на 10 млн строк) выполняется в тёплом режиме во всех сценариях
-  top-N и точечного чтения с большим запасом: p50 0,10–1,73 мс, p99 0,16–3,7 мс, p99.9 ≤ 3,8 мс.
-* На всех девяти сценариях, которые удалось выполнить эквивалентно, ядро быстрее ClickHouse и DuckDB на той же
-  машине и тех же данных: от ×1,2 (group by против DuckDB) до ×23 (stats по колонке). Elasticsearch медленнее в
-  7–19 раз на top-N и занимает на диске в 6,5 раза больше.
-* Пропускная способность под 10 параллельными клиентами выросла в 2–100 раз, p99 под нагрузкой упал с 74 мс – 2,2 с
-  до 0,8–116 мс (кроме сканирующих выражений — 654 мс).
-* Найдено и исправлено 5 ошибок, которых не ловил прежний набор тестов; две из них давали неверный результат
-  запроса (обе связаны с NaN).
+* The minimum level (p50 < 5 ms, p99 < 50 ms on 10M rows) is met in warm mode in all top-N and point-read scenarios
+  with a wide margin: p50 0.10–1.73 ms, p99 0.16–3.7 ms, p99.9 ≤ 3.8 ms.
+* On all nine scenarios that could be run equivalently, the core is faster than ClickHouse and DuckDB on the same
+  machine and data: from 1.2x (group by vs DuckDB) to 23x (stats on a column). Elasticsearch is 7–19 times
+  slower on top-N and takes 6.5 times more disk.
+* Throughput under 10 concurrent clients grew 2–100x, and p99 under load fell from 74 ms – 2.2 s
+  to 0.8–116 ms (except scanning expressions — 654 ms).
+* 5 bugs were found and fixed that the previous test suite did not catch; two of them produced a wrong query
+  result (both related to NaN).
 
-**Где минимальный уровень не выполнен:**
-* холодный p50 top-N без фильтра — 8,1 мс (выше 5 мс); составные фильтры и stats × 4 с фильтром — 4,8–5,0 мс,
-  то есть на самой границе; сканирующие агрегаты на холодных данных — 11,8 мс (group by) и 92,8 мс (выражение);
-* p99 под 10 клиентами для group by (116 мс) и сканирующего выражения (654 мс) — выше 50 мс: это запросы на 9–55 мс
-  процессорного времени каждый, 10 клиентов создают очередь;
-* «холодный» по-прежнему означает пустой кэш блоков при тёплом страничном кэше ОС; холодный диск измерить не удалось.
+**Where the minimum level is not met:**
+* cold p50 of top-N with no filter is 8.1 ms (above 5 ms); compound filters and stats × 4 with a filter are 4.8–5.0 ms,
+  i.e. right at the edge; scanning aggregates on cold data are 11.8 ms (group by) and 92.8 ms (expression);
+* p99 under 10 clients for group by (116 ms) and the scanning expression (654 ms) is above 50 ms: these are queries with 9–55 ms
+  of CPU time each, and 10 clients form a queue;
+* "cold" still means an empty block cache with a warm OS page cache; a cold disk could not be measured.
 
-## 2. Было → стало (10 млн строк × 44 колонки, 20 сегментов)
+## 2. Before → after (10M rows × 44 columns, 20 segments)
 
-| сценарий | тёплый p50, мс | p99, мс | p99.9, мс | холодный p50, мс | QPS, 10 клиентов |
+| scenario | warm p50, ms | p99, ms | p99.9, ms | cold p50, ms | QPS, 10 clients |
 |---|---|---|---|---|---|
 | top-N, `owner = X` | 0,68 → **0,55** | 0,97 → 0,72 | 2,06 → 0,77 | 3,6–6,5 → 3,0 | 1750 → **4361** |
 | top-N, `group = X` | 0,36 → **0,30** | 0,49 → 0,42 | 0,54 → 0,47 | 1,7 → 1,3 | 4047 → **10 398** |
-| top-N, IN + равенство + exists | 1,04 → **0,94** | 1,60 → 1,37 | 1,84 → 1,57 | 5,6 → 4,8 | 1048 → 1896 |
-| top-N, равенство + диапазон | 1,16 → **1,05** | 1,69 → 1,48 | 1,86 → 1,63 | 5,3 → 4,9 | 1046 → 2040 |
-| top-N без фильтра | 2,79 → **1,73** | 4,23 → 3,66 | 5,26 → 3,84 | 8,5 → 8,1 | 418 → 364 |
-| top-N по выражению `a / b` | 4,09 → **0,78** | 7,15 → 1,80 | 28,8 → 2,33 | 7,1 → 3,6 | 238 → 2077 |
-| stats по колонке, все строки | 3,36 → **0,30** | 5,06 → 0,37 | 6,03 → 0,45 | 4,6 → 0,65 | 299 → **25 032** |
+| top-N, IN + equality + exists | 1,04 → **0,94** | 1,60 → 1,37 | 1,84 → 1,57 | 5,6 → 4,8 | 1048 → 1896 |
+| top-N, equality + range | 1,16 → **1,05** | 1,69 → 1,48 | 1,86 → 1,63 | 5,3 → 4,9 | 1046 → 2040 |
+| top-N with no filter | 2,79 → **1,73** | 4,23 → 3,66 | 5,26 → 3,84 | 8,5 → 8,1 | 418 → 364 |
+| top-N by expression `a / b` | 4,09 → **0,78** | 7,15 → 1,80 | 28,8 → 2,33 | 7,1 → 3,6 | 238 → 2077 |
+| stats on a column, all rows | 3,36 → **0,30** | 5,06 → 0,37 | 6,03 → 0,45 | 4,6 → 0,65 | 299 → **25 032** |
 | stats × 4, `owner = X` | 1,03 → **0,89** | 1,33 → 1,12 | 1,84 → 1,19 | 6,3 → 5,0 | 958 → 1350 |
-| group by owner, 2 суммы | 18,2 → **9,3** | 22,7 → 12,7 | 26,4 → 13,3 | 20,5 → 11,8 | 56 → 114 |
+| group by owner, 2 sums | 18,2 → **9,3** | 22,7 → 12,7 | 26,4 → 13,3 | 20,5 → 11,8 | 56 → 114 |
 | count_distinct, `group = X` | 4,88 → **0,13** | 9,32 → 0,20 | 10,5 → 0,27 | 5,4 → 0,9 | 210 → **24 399** |
-| сумма 15 отношений, все строки | 115,7 → **54,7** | 149,7 → 57,2 | 153,2 → 58,9 | 164,9 → 92,8 | 10 → 21 |
-| то же, `owner = X` | 113,3 → **7,2** | 138,9 → 8,3 | 145,5 → 8,5 | 162,8 → 55,2 | 10 → 173 |
-| вся строка из top-N | 0,35 → **0,30** | 0,48 → 0,41 | 0,62 → 0,51 | 3,2 → 2,1 | 3411 → 6082 |
-| `get(key)` + вся строка | 0,16 → **0,10** | 0,23 → 0,16 | 0,26 → 0,19 | 2,1 → 1,4 | 9600 → **16 148** |
+| sum of 15 ratios, all rows | 115,7 → **54,7** | 149,7 → 57,2 | 153,2 → 58,9 | 164,9 → 92,8 | 10 → 21 |
+| same, `owner = X` | 113,3 → **7,2** | 138,9 → 8,3 | 145,5 → 8,5 | 162,8 → 55,2 | 10 → 173 |
+| whole row from top-N | 0,35 → **0,30** | 0,48 → 0,41 | 0,62 → 0,51 | 3,2 → 2,1 | 3411 → 6082 |
+| `get(key)` + whole row | 0,16 → **0,10** | 0,23 → 0,16 | 0,26 → 0,19 | 2,1 → 1,4 | 9600 → **16 148** |
 
-Широкая таблица (200 тыс. × 2014 колонок): сумма 1000 отношений 228 → **70,8 мс**, с фильтром 229 → **13,2 мс**;
-вся строка 0,71 → **0,30 мс** (холодная 7,8 → 5,3 мс); диск 2,42 → **2,32 байта на ячейку**; загрузка 5,0 → 4,0 с.
-Загрузка 10 млн строк: 17,2 → 13,3 с. Распаковка ALP: 1,42 → 3,07 млрд значений/с на ядро.
-Микробенчмарки: [criterion-before-after.md](criterion-before-after.md).
+Wide table (200K × 2014 columns): sum of 1000 ratios 228 → **70.8 ms**, with a filter 229 → **13.2 ms**;
+whole row 0.71 → **0.30 ms** (cold 7.8 → 5.3 ms); disk 2.42 → **2.32 bytes per cell**; load 5.0 → 4.0 s.
+Load of 10M rows: 17.2 → 13.3 s. ALP decompression: 1.42 → 3.07 billion values/s per core.
+Microbenchmarks: [criterion-before-after.md](criterion-before-after.md).
 
-## 3. Предел, наш результат и другие движки
+## 3. Limit, our result and other engines
 
-Полная таблица пределов с объяснением остатка — в [bench.md](bench.md). Коротко (10 млн строк, тёплый p50, мс):
+The full table of limits with an explanation of the remainder is in [bench.md](bench.md). In short (10M rows, warm p50, ms):
 
-| сценарий | предел железа | coredb | ClickHouse | DuckDB | Elasticsearch (2 млн строк; наш результат на 2 млн) | почему остался разрыв с пределом |
+| scenario | hardware limit | coredb | ClickHouse | DuckDB | Elasticsearch (2M rows; our result at 2M) | why a gap to the limit remains |
 |---|---|---|---|---|---|---|
-| фильтр + top-N | ≈ 0,1 | **0,55** | 15 | 7 | 4,04 (0,23) | задержка памяти на 50 тыс. случайных чтений, обход 1220 блоков, издержки пула |
-| top-N по ключу сортировки | ≈ 0,02 | **0,30** | 3 | 2 | 3,45 (0,18) | постоянные издержки на 20 сегментов |
-| top-N без фильтра | ≈ 0,5 | **1,73** | 17 | 21 | 3,94 (0,53) | отсечение по min/max не работает на равномерных данных |
-| stats по колонке | ≈ 0,005 | **0,30** | 16 | 7 | 16,3 / 0,34 из кэша (0,11) | обход метаданных 1220 блоков по 20 сегментам |
-| group by, 2 суммы | ≈ 1,6 | **9,3** | 33 | 11 | 56,9 / 0,51 из кэша (2,03; с кэшем 0,004) | ≈ 6 нс на строку: распаковка трёх колонок и раскладка по группам |
-| сумма 15 отношений | ≈ 17 | **54,7** | 481 | 200 | ~2859 / 0,47 из кэша (10,8; с кэшем 0,003) | деление, карты пропусков, разбор заголовков блоков |
-| выражение над 2000 колонок (200 тыс. строк) | ≈ 30 | **70,8** | не измерялось | не измерялось | не измерялось | раскладка наполовину пустых колонок, деление |
-| вся строка, 2014 колонок | ≈ 0,02–0,05 | **0,30** | не измерялось | не измерялось | не измерялось | мьютекс кэша и создание значения на каждую ячейку |
-| `get(key)` | ≈ 0,005 | **0,10** | 8 | 1 | 0,20 (0,084) | нет индекса «ключ → строка» |
-| холодный фильтр + top-N | ≈ 0,5 | **3,0** | 23 | 24 | 8,7 (1,4) | блоки читаются целиком ради ~40 значений, CRC, 20 открытий файлов |
-| загрузка 10 млн строк | ≈ 1–2 с | **13,3 с** | не сравнима (CSV) | не сравнима (CSV) | 82,6 с на 2 млн (2,4 с) | кодирование ~6 нс на значение; не ускорялось |
-| диск, байт/строку | — | **130,2** | 132,2 | ~155 | 845 | — |
+| filter + top-N | ≈ 0,1 | **0,55** | 15 | 7 | 4,04 (0,23) | memory latency on 50K random reads, a walk over 1220 blocks, pool overhead |
+| top-N by sort key | ≈ 0,02 | **0,30** | 3 | 2 | 3,45 (0,18) | fixed overhead across 20 segments |
+| top-N with no filter | ≈ 0,5 | **1,73** | 17 | 21 | 3,94 (0,53) | min/max pruning does not work on uniform data |
+| stats on a column | ≈ 0,005 | **0,30** | 16 | 7 | 16,3 / 0,34 from cache (0,11) | walking the metadata of 1220 blocks across 20 segments |
+| group by, 2 sums | ≈ 1,6 | **9,3** | 33 | 11 | 56,9 / 0,51 from cache (2,03; with cache 0,004) | ≈ 6 ns per row: decompressing three columns and distributing into groups |
+| sum of 15 ratios | ≈ 17 | **54,7** | 481 | 200 | ~2859 / 0,47 from cache (10,8; with cache 0,003) | division, null maps, parsing block headers |
+| expression over 2000 columns (200K rows) | ≈ 30 | **70,8** | not measured | not measured | not measured | layout of half-empty columns, division |
+| whole row, 2014 columns | ≈ 0,02–0,05 | **0,30** | not measured | not measured | not measured | cache mutex and value creation per cell |
+| `get(key)` | ≈ 0,005 | **0,10** | 8 | 1 | 0,20 (0,084) | no "key → row" index |
+| cold filter + top-N | ≈ 0,5 | **3,0** | 23 | 24 | 8,7 (1,4) | blocks are read whole for ~40 values, CRC, 20 file opens |
+| load of 10M rows | ≈ 1–2 s | **13,3 s** | not comparable (CSV) | not comparable (CSV) | 82,6 s for 2M (2,4 s) | encoding ~6 ns per value; not sped up |
+| disk, bytes/row | — | **130,2** | 132,2 | ~155 | 845 | — |
 
-Сравнение на широкой таблице (2000 колонок) с другими движками не проводилось: не хватило диска и времени.
+A comparison on the wide table (2000 columns) with other engines was not done: not enough disk and time.
 
-## 4. Найденные и исправленные ошибки
+## 4. Bugs found and fixed
 
-| № | ошибка | как найдена | последствие | исправление |
+| # | bug | how found | consequence | fix |
 |---|---|---|---|---|
-| 1 | min/max блока не учитывают NaN, а при сортировке NaN — наибольшее значение | в данные сверки добавлены NaN и бесконечности | top-N по убыванию **пропускал строки с NaN**; фильтр диапазона **принимал строки с NaN** | флаг `has_nan` в метаданных блока |
-| 2 | знак и нагрузка NaN попадали в ключ сортировки | новый fuzz выражений на специальных значениях | «отрицательный» NaN (обычный результат арифметики) сортировался ниже −inf, «положительный» — выше +inf | канонический NaN в ключах сортировки и хешах |
-| 3 | `LocalFs` кэшировал дескрипторы по пути | тест блокировки каталога | читающий процесс **не видел новые версии** после атомарной замены `CURRENT` | изменяемые файлы читаются свежим открытием |
-| 4 | рекурсивная компиляция и освобождение выражения | AddressSanitizer | переполнение стека на глубоких выражениях (сумма тысяч слагаемых) | явный стек; тест на 300 тыс. слагаемых при стеке 256 КиБ |
-| 5 | нет блокировки каталога таблицы | разбор кода | второй пишущий процесс при «восстановлении» удалил бы подготовленные файлы первого | файл-замок `LOCK` (flock), `Table::open_read_only` |
+| 1 | block min/max ignore NaN, while in sorting NaN is the largest value | NaN and infinities were added to the verification data | descending top-N **skipped rows with NaN**; the range filter **accepted rows with NaN** | a `has_nan` flag in block metadata |
+| 2 | the sign and payload of NaN leaked into the sort key | new expression fuzz on special values | a "negative" NaN (a normal arithmetic result) sorted below −inf, a "positive" one above +inf | canonical NaN in sort keys and hashes |
+| 3 | `LocalFs` cached descriptors by path | directory lock test | a reading process **did not see new versions** after an atomic replacement of `CURRENT` | mutable files are read via a fresh open |
+| 4 | recursive compilation and freeing of an expression | AddressSanitizer | stack overflow on deep expressions (a sum of thousands of terms) | explicit stack; a test with 300K terms at a 256 KiB stack |
+| 5 | no table directory lock | code review | a second writing process would, during "recovery", delete the first one's prepared files | `LOCK` lock file (flock), `Table::open_read_only` |
 
-Также закрыты риски без наблюдавшегося сбоя: паника в рабочей задаче теперь превращается в `Error::Internal`;
-размер распакованного блока ограничен числом строк; размер словаря сверяется с числом строк; кэш освобождается сразу
-после удаления сегмента.
+Risks with no observed failure were also closed: a panic in a worker task is now turned into `Error::Internal`;
+the decompressed block size is bounded by the row count; the dictionary size is checked against the row count; the cache is freed immediately
+after a segment is deleted.
 
-**Утечек и гонок не найдено.** Длительный тест (300 циклов по умолчанию; загрузка, запросы, удаления, слияния,
-удержание старых снимков): число файлов, открытых дескрипторов и учтённая память выходят на плато, после закрытия
-трекер памяти равен нулю, дескрипторы закрыты. ThreadSanitizer на стресс-тесте параллельной загрузки, запросов,
-удалений и слияний сообщений не дал.
+**No leaks or races were found.** The long-running test (300 cycles by default; load, queries, deletes, merges,
+holding old snapshots): the number of files, open descriptors and accounted memory reach a plateau; after closing,
+the memory tracker is zero and descriptors are closed. ThreadSanitizer on the stress test of concurrent load, queries,
+deletes and merges reported nothing.
 
-**Правки тестов (тест был неверен, ядро — нет):** property-тест сегмента делал `unwrap` на колонке, которая при
-одной строке законно отсутствует; сравнение `NaN == NaN` в результатах; условие «не меньше 8 точек» в длительном тесте
-при малом числе циклов; сбалансированное дерево выражения в тесте на 5000 колонок (рекурсивный эталон переполнял стек
-под ASan); неверные ожидания в моём новом тесте глубокого выражения. Ни один тест не удалён и не ослаблен.
+**Test fixes (the test was wrong, not the core):** the segment property test did `unwrap` on a column that is legitimately absent
+with a single row; the `NaN == NaN` comparison in results; the "at least 8 points" condition in the long-running test
+with few cycles; a balanced expression tree in the 5000-column test (the recursive reference overflowed the stack
+under ASan); wrong expectations in my new deep-expression test. No test was removed or weakened.
 
-## 5. Изменённые архитектурные решения
+## 5. Changed architectural decisions
 
-| решение | было | стало | почему |
+| decision | was | now | why |
 |---|---|---|---|
-| параллелизм запроса (ADR-0017) | всегда дробить на задачи пула | по числу одновременных запросов: пул или поток клиента | QPS ×1,0–1,5 при 10 клиентах и p99 до 2,2 с |
-| метаданные колонок (ADR-0017) | в вытесняемом кэше под мьютексом | в `SegmentReader` (`OnceLock`), собственный дескриптор файла | 2 захвата мьютекса на каждую ячейку |
-| формат сегмента v2 (ADR-0018) | min/max/число null на блок | + сумма и флаг NaN | агрегаты без чтения данных; ошибка № 1 |
-| пропуски (ADR-0019) | плотный вектор с заполнителями | компактно + индекс рангов при ≥ 1/8 пропусков | −4% диска, выражение 123 → 71 мс |
-| распаковка | общий цикл, три прохода | специализация по ширине, один проход | ×2,2 |
-| группировка | общая структура состояния на группу | плоские массивы по коду, накопление по сериям | 18,2 → 9,3 мс |
-| счётчики метрик | соседние атомики | 16 полос по кэш-линиям | ложное разделение под нагрузкой |
-| учёт памяти блока | фактический размер при вставке | оценка сверху | трекер занижал память кэша |
+| query parallelism (ADR-0017) | always split into pool tasks | by the number of concurrent queries: the pool or the client thread | QPS 1.0–1.5x with 10 clients and p99 up to 2.2 s |
+| column metadata (ADR-0017) | in the evictable cache under a mutex | in `SegmentReader` (`OnceLock`), own file descriptor | 2 mutex acquisitions per cell |
+| segment format v2 (ADR-0018) | min/max/null count per block | + sum and NaN flag | aggregates without reading data; bug #1 |
+| nulls (ADR-0019) | dense vector with fillers | compact + a rank index at ≥ 1/8 nulls | −4% disk, expression 123 → 71 ms |
+| decompression | generic loop, three passes | per-width specialization, one pass | 2.2x |
+| grouping | a generic state structure per group | flat arrays by code, accumulation by runs | 18.2 → 9.3 ms |
+| metric counters | adjacent atomics | 16 lanes by cache line | false sharing under load |
+| block memory accounting | actual size at insertion | an upper-bound estimate | the tracker understated cache memory |
 
-## 6. Идеи: принятые и отвергнутые
+## 6. Ideas: accepted and rejected
 
-| идея | результат | решение |
+| idea | result | decision |
 |---|---|---|
-| суммы блоков в метаданных | stats 2,66 → 0,30 мс; ×60 по QPS | принята |
-| компактное хранение пропусков | диск −4,2%, выражение −42%, загрузка −15% | принята |
-| хеши словаря, кэшируемые на сегмент | count_distinct 1,81 → 0,12 мс | принята |
-| вычисление выражения только по выбранным строкам | 52 → 5,3 мс; 229 → 13 мс на 2000 колонок | принята |
-| пакетное точечное чтение (gather) | top-N в один поток 1,11 → 0,83 мс | принята |
-| накопление group by по сериям кодов | 12,4 → 9,5 мс | принята |
-| кэш результатов по версии таблицы | повторный запрос 2–55 мс → 3–5 мкс | принята, по умолчанию выключена |
-| дробить тяжёлые запросы и под нагрузкой | QPS top-N без фильтра 318 → 638, но p99 54 → 166 мс; group by p99 → 2,1 с | отвергнута |
-| запретить короткие серии RLE, оставив плотные пропуски | выражение 123 → 91 мс, но диск +8,7% | отвергнута (заменена компактным хранением) |
-| `F_NOCACHE` для замера холодного диска | 15,6 ГБ/с — кэш ОС всё равно используется | отвергнута как метод измерения |
-| ускорение накопления group by масками без серий | 12,4 → 12,4 мс | отвергнута, в пределах шума |
-| не опробованы (нет прототипа) | группировка колонок одной «семьи» для чтения строки; дельта-кодирование между похожими колонками (метрика × bucket × CL) — на синтетических независимых данных его не проверить; чтение части блока; SIMD-раскладка FastLanes; ограниченная степень параллелизма | — |
+| block sums in metadata | stats 2.66 → 0.30 ms; 60x by QPS | accepted |
+| compact null storage | disk −4.2%, expression −42%, load −15% | accepted |
+| dictionary hashes cached per segment | count_distinct 1.81 → 0.12 ms | accepted |
+| evaluating the expression only over selected rows | 52 → 5.3 ms; 229 → 13 ms on 2000 columns | accepted |
+| batch point reads (gather) | single-thread top-N 1.11 → 0.83 ms | accepted |
+| group by accumulation by code runs | 12.4 → 9.5 ms | accepted |
+| result cache by table version | repeated query 2–55 ms → 3–5 µs | accepted, off by default |
+| split heavy queries even under load | top-N QPS with no filter 318 → 638, but p99 54 → 166 ms; group by p99 → 2.1 s | rejected |
+| forbid short RLE runs while keeping dense nulls | expression 123 → 91 ms, but disk +8.7% | rejected (replaced by compact storage) |
+| `F_NOCACHE` to measure a cold disk | 15.6 GB/s — the OS cache is still used | rejected as a measurement method |
+| speeding up group by accumulation with masks without runs | 12.4 → 12.4 ms | rejected, within noise |
+| not tried (no prototype) | grouping columns of one "family" for row reads; delta encoding between similar columns (metric × bucket × CL) — cannot be checked on synthetic independent data; reading part of a block; FastLanes SIMD layout; a bounded degree of parallelism | — |
 
-## 7. Что проверить не удалось
+## 7. What could not be verified
 
-* **LeakSanitizer** — на macOS arm64 не поддерживается. Утечки проверены косвенно: длительный тест и возврат трекера
-  к нулю. На Linux: `scripts/sanitizers.sh asan` (LSan включён в ASan).
-* **loom** для примитивов синхронизации — не делался: собственных примитивов нет (атомики, `Mutex`, `OnceLock`),
-  проверка — TSan и стресс-тест.
-* **Холодный диск** (без страничного кэша ОС) — нужен root (`purge`) или Linux (`echo 3 > /proc/sys/vm/drop_caches`).
-* **Обрыв процесса сигналом** в случайной точке — проверяется только имитацией (обрыв записи в хранилище, 120 точек).
-* **x86-64 и Linux** — весь код по-прежнему исполнялся только на ARM64 / macOS; ветка AVX2 не запускалась.
-* **CI** — задания написаны (`.github/workflows/ci.yml`: санитайзеры, miri, fuzz, длительный тест, сравнение
-  бенчмарков с базовой веткой), но ни разу не выполнялись: репозиторий локальный.
-* **Длинный soak** (тысячи циклов): запускался на 300 циклах (и 60 под санитайзерами); `CDB_SOAK_CYCLES=5000` не гонялся.
-* **100 млн строк, 10 млн × 2000 колонок, Elasticsearch на 10 млн, сравнение на широкой таблице** — не хватило диска.
-* Профилировщик кучи (dhat/heaptrack) не использовался; расхождение трекера и RSS разобрано замерами RSS.
+* **LeakSanitizer** — not supported on macOS arm64. Leaks were checked indirectly: the long-running test and the tracker returning
+  to zero. On Linux: `scripts/sanitizers.sh asan` (LSan is included in ASan).
+* **loom** for synchronization primitives — not done: there are no custom primitives (atomics, `Mutex`, `OnceLock`),
+  verification is TSan and the stress test.
+* **Cold disk** (without the OS page cache) — needs root (`purge`) or Linux (`echo 3 > /proc/sys/vm/drop_caches`).
+* **Killing the process with a signal** at a random point — checked only by simulation (aborting a storage write, 120 points).
+* **x86-64 and Linux** — all the code has still run only on ARM64 / macOS; the AVX2 branch was not run.
+* **CI** — jobs are written (`.github/workflows/ci.yml`: sanitizers, miri, fuzz, long-running test, benchmark comparison
+  against the base branch), but have never run: the repository is local.
+* **Long soak** (thousands of cycles): run at 300 cycles (and 60 under sanitizers); `CDB_SOAK_CYCLES=5000` was not run.
+* **100M rows, 10M × 2000 columns, Elasticsearch at 10M, comparison on the wide table** — not enough disk.
+* A heap profiler (dhat/heaptrack) was not used; the tracker-vs-RSS discrepancy was analyzed with RSS measurements.
 
-## 8. Оставшиеся риски и что мешает считать ядро готовым к следующему шагу
+## 8. Remaining risks and what prevents calling the core ready for the next step
 
-1. **Память сверх бюджета.** Учтённая память — это кэш и резервы запросов. Сверх неё рабочие потоки держат в
-   аллокаторе 35–60 МБ каждый при вытеснении из кэша (кэш 256 МБ → RSS 609 МБ на 10 потоках), а после сброса больших
-   кэшей аллокатор не сразу возвращает память ОС. Жёсткой гарантии «RSS ≤ лимит» нет; лимит нужно задавать с запасом
-   ~60 МБ на поток. Слияние по-прежнему материализует колонку целиком.
-2. **Инцидент на этой машине.** Во время работы машина перезагрузилась по watchdog-панике из-за нехватки памяти.
-   Причина — мой сравнительный прогон (10 процессов DuckDB без лимита памяти + ClickHouse + Docker), не ядро;
-   скрипты сравнения теперь задают лимиты. Сам случай показывает, что на 16 ГБ запас по памяти мал.
-3. **Нет индекса «ключ → строка».** `get(key)` и поиск обновляемых ключей при загрузке — это проход по кодам ключа
-   сегмента. На 10 млн строк это 0,1 мс, на 100 млн и при частых обновлениях станет узким местом.
-4. **Загрузка** в 7–13 раз медленнее предела и в этом проходе не ускорялась.
-5. **Под нагрузкой тяжёлые запросы идут в один поток** (в том числе на энергоэффективных ядрах): p99 group by — 116 мс,
-   сканирующего выражения — 654 мс при 10 клиентах. Нужна ограниченная степень параллелизма и очередь с приоритетами.
-6. **Сравнение с другими движками** сделано на одной синтетической таблице с равномерными независимыми значениями.
-   На реальных данных (корреляции, перекосы) соотношения могут быть другими — особенно отсечение блоков при top-N
-   без фильтра и сжатие.
-7. **Кэш результатов** не учитывается в бюджете памяти (ограничен только числом записей) и выключен по умолчанию.
-8. Не реализованы и остаются в силе пункты прошлого отчёта: async / io_uring, объектное хранилище, Raft, сброс
-   запросов на диск, сортировка по keyword, group by по числам.
+1. **Memory beyond the budget.** Accounted memory is the cache and query reservations. Beyond it, worker threads hold
+   35–60 MB each in the allocator on cache eviction (256 MB cache → 609 MB RSS on 10 threads), and after large
+   caches are dropped the allocator does not return memory to the OS immediately. There is no hard "RSS ≤ limit" guarantee; the limit must be set with a margin
+   of ~60 MB per thread. A merge still materializes a whole column.
+2. **Incident on this machine.** During the work the machine rebooted from a watchdog panic caused by lack of memory.
+   The cause was my comparison run (10 DuckDB processes with no memory limit + ClickHouse + Docker), not the core;
+   the comparison scripts now set limits. The incident itself shows that 16 GB leaves little memory headroom.
+3. **No "key → row" index.** `get(key)` and the search for updated keys during load are a pass over the segment's key codes.
+   At 10M rows that is 0.1 ms; at 100M and with frequent updates it will become a bottleneck.
+4. **Load** is 7–13 times slower than the limit and was not sped up in this pass.
+5. **Under load, heavy queries run on one thread** (including on efficiency cores): group by p99 is 116 ms,
+   the scanning expression 654 ms at 10 clients. A bounded degree of parallelism and a priority queue are needed.
+6. **The comparison with other engines** was done on one synthetic table with uniform independent values.
+   On real data (correlations, skew) the ratios may differ — especially block pruning in top-N
+   with no filter, and compression.
+7. **The result cache** is not counted in the memory budget (it is bounded only by entry count) and is off by default.
+8. Items from the previous report that remain open: async / io_uring, object storage, Raft, spilling
+   queries to disk, sorting by keyword, group by on numbers.
 
-Мой вывод: ядро заметно быстрее и устойчивее, чем в начале этапа, и на этой машине быстрее трёх сравниваемых движков
-на измеренных сценариях. До следующего шага (API и запросы поверх ядра) я бы закрыл пункты 1 и 3 и прогнал
-санитайзеры, длительный тест и бенчмарки на Linux / x86-64 — сейчас всё проверено только на одном Mac.
+My conclusion: the core is noticeably faster and more stable than at the start of the stage, and on this machine it is faster than the three compared engines
+on the measured scenarios. Before the next step (API and queries on top of the core) I would close items 1 and 3 and run
+the sanitizers, the long-running test and the benchmarks on Linux / x86-64 — at the moment everything has been verified on a single Mac only.

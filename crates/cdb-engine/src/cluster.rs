@@ -1,11 +1,11 @@
-//! Репликация и кластер.
+//! Replication and cluster.
 //!
-//! Сегменты неизменяемы, поэтому репликация — это доставка файлов: реплика скачивает недостающие сегменты и
-//! карты удалений, проверяет контрольные суммы, записывает манифесты и последним шагом атомарно переключает
-//! свой `CURRENT`. До переключения её читатели видят прежнюю версию целиком.
+//! Segments are immutable, so replication is file delivery: a replica downloads missing segments and
+//! deletion maps, verifies checksums, writes manifests and, as the last step, atomically switches
+//! its `CURRENT`. Until the switch, its readers see the previous version in full.
 //!
-//! Каталог кластера, размещение шардов и обнаружение сбоев — за интерфейсами; здесь однопроцессная реализация.
-//! Согласование метаданных между узлами (Raft) описано в ADR-0014 и не реализовано.
+//! Cluster catalog, shard placement and failure detection are behind interfaces; this is a single-process implementation.
+//! Metadata agreement between nodes (Raft) is described in ADR-0014 and is not implemented.
 use crate::batch::Batch;
 use crate::query::{exec_agg, exec_topn, AggQuery, AggResult, ExecCtx, TopNQuery, TopNResult};
 use crate::scan::{Pred, SegmentView};
@@ -22,36 +22,36 @@ use std::sync::{Arc, Mutex, RwLock};
 
 pub type NodeId = u32;
 
-/// Размещение: для каждого шарда — узлы-реплики в порядке предпочтения.
+/// Placement: for each shard — replica nodes in order of preference.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Placement {
     pub shards: Vec<Vec<NodeId>>,
 }
 
-/// Каталог кластера: состав узлов, размещение шардов и опубликованная версия таблицы.
-/// В распределённом варианте эти данные хранит согласованный журнал (Raft).
+/// Cluster catalog: node membership, shard placement and the published table version.
+/// In a distributed setup this data is held by a consensus log (Raft).
 pub trait ClusterCatalog: Send + Sync {
     fn nodes(&self) -> Vec<NodeId>;
     fn placement(&self, table: &str) -> Result<Placement>;
     fn set_placement(&self, table: &str, p: Placement) -> Result<()>;
-    /// Версия таблицы, которую должны отдавать читатели.
+    /// Table version that readers must serve.
     fn table_version(&self, table: &str) -> Result<u64>;
     fn publish_version(&self, table: &str, version: u64) -> Result<()>;
 }
 
-/// Стратегия размещения шардов по узлам.
+/// Shard-to-node placement strategy.
 pub trait PlacementStrategy: Send + Sync {
     fn place(&self, nodes: &[NodeId], shards: u32, replicas: u32) -> Result<Placement>;
 }
 
-/// Обнаружение сбоев узлов.
+/// Node failure detection.
 pub trait FailureDetector: Send + Sync {
     fn is_alive(&self, node: NodeId) -> bool;
     fn mark_down(&self, node: NodeId);
     fn mark_up(&self, node: NodeId);
 }
 
-/// Копии шарда раскладываются по кругу: копия r шарда s — на узле (s + r) mod N.
+/// Shard copies are laid out round-robin: copy r of shard s — on node (s + r) mod N.
 pub struct RoundRobinPlacement;
 impl PlacementStrategy for RoundRobinPlacement {
     fn place(&self, nodes: &[NodeId], shards: u32, replicas: u32) -> Result<Placement> {
@@ -121,7 +121,7 @@ impl ClusterCatalog for MemCatalog {
     }
 }
 
-/// Детектор сбоев с ручным управлением (в распределённом варианте — heartbeat/gossip).
+/// Manually controlled failure detector (in a distributed setup — heartbeat/gossip).
 #[derive(Default)]
 pub struct ManualFailureDetector {
     down: Mutex<HashSet<NodeId>>,
@@ -150,7 +150,7 @@ pub struct ReplicationStats {
     pub files_present: u64,
 }
 
-/// Скопировать файл с проверкой размера и CRC32; в приёмнике файл появляется только после проверки.
+/// Copy a file verifying size and CRC32; the file appears at the destination only after verification.
 fn copy_verified(
     src: &dyn Storage,
     dst: &dyn Storage,
@@ -161,7 +161,7 @@ fn copy_verified(
 ) -> Result<()> {
     if dst.exists(file)? && dst.size(file)? == bytes {
         stats.files_present += 1;
-        return Ok(()); // неизменяемый файл уже доставлен
+        return Ok(()); // the immutable file has already been delivered
     }
     let tmp = format!("{file}.tmp");
     let mut hasher = crc32fast::Hasher::new();
@@ -191,8 +191,8 @@ fn copy_verified(
     Ok(())
 }
 
-/// Довести реплику (`dst`) до текущей версии источника (`src`) для перечисленных шардов.
-/// Скачивается только недостающее; `CURRENT` реплики переключается атомарно и в самом конце.
+/// Bring a replica (`dst`) up to the source's (`src`) current version for the listed shards.
+/// Only what is missing is downloaded; the replica's `CURRENT` is switched atomically and at the very end.
 pub fn replicate_shards(src: &dyn Storage, dst: &dyn Storage, table: &str, shards: &[u32]) -> Result<ReplicationStats> {
     let version =
         manifest::read_current(src, table)?.ok_or_else(|| Error::NotFound(format!("table '{table}' on source")))?;
@@ -230,7 +230,7 @@ pub fn replicate_shards(src: &dyn Storage, dst: &dyn Storage, table: &str, shard
     Ok(stats)
 }
 
-/// Узел кластера: своё хранилище, свой кэш и набор размещённых шардов.
+/// Cluster node: its own storage, its own cache and a set of placed shards.
 pub struct Node {
     pub id: NodeId,
     pub storage: Arc<dyn Storage>,
@@ -251,8 +251,8 @@ impl Node {
     }
 }
 
-/// Однопроцессный кластер: несколько «узлов» со своими хранилищами в одном процессе.
-/// Загрузка идёт в первичную копию; узлы получают шарды репликацией; чтение — только с узлов-реплик.
+/// Single-process cluster: several "nodes" with their own storages in one process.
+/// Loading goes to the primary copy; nodes receive shards through replication; reads come only from replica nodes.
 pub struct InProcessCluster {
     pub table: String,
     pub catalog: Arc<dyn ClusterCatalog>,
@@ -319,12 +319,12 @@ impl InProcessCluster {
         Ok(c)
     }
 
-    /// Довести один узел до версии источника и переоткрыть на нём таблицу.
+    /// Bring one node up to the source version and reopen the table on it.
     pub fn sync_node(&self, node: &Node) -> Result<ReplicationStats> {
         self.sync_node_from(node, &*self.primary_storage)
     }
 
-    /// То же, но из произвольного источника (тесты повреждений при передаче).
+    /// Same, but from an arbitrary source (corruption-in-transfer tests).
     pub fn sync_node_from(&self, node: &Node, src: &dyn Storage) -> Result<ReplicationStats> {
         let stats = replicate_shards(src, &*node.storage, &self.table, &node.hosted)?;
         if node.version() != Some(stats.version) {
@@ -343,7 +343,7 @@ impl InProcessCluster {
         Ok(stats)
     }
 
-    /// Разослать текущую версию живым узлам и опубликовать её в каталоге.
+    /// Send the current version to live nodes and publish it in the catalog.
     fn publish(&self) -> Result<ReplicationStats> {
         let mut total = ReplicationStats::default();
         for n in &self.nodes {
@@ -355,7 +355,7 @@ impl InProcessCluster {
                 total.version = s.version;
             }
         }
-        // версия объявляется читателям только после того, как реплики её получили
+        // the version is announced to readers only after the replicas have received it
         self.catalog.publish_version(&self.table, self.primary.version())?;
         total.version = self.primary.version();
         Ok(total)
@@ -375,11 +375,11 @@ impl InProcessCluster {
         self.publish()
     }
 
-    /// «Выключить» узел: детектор сбоев перестаёт считать его живым.
+    /// "Shut down" a node: the failure detector stops considering it alive.
     pub fn kill(&self, node: NodeId) {
         self.detector.mark_down(node);
     }
-    /// Вернуть узел в строй: он докачивает пропущенное и снова обслуживает чтение.
+    /// Return a node to service: it catches up on what it missed and serves reads again.
     pub fn revive(&self, node: NodeId) -> Result<ReplicationStats> {
         self.detector.mark_up(node);
         let n = self
@@ -390,8 +390,8 @@ impl InProcessCluster {
         self.sync_node(n)
     }
 
-    /// Сегменты для запроса: для каждого шарда — первая живая реплика с опубликованной версией.
-    /// Возвращает также, какой узел обслужил каждый шард.
+    /// Segments for a query: for each shard — the first live replica with the published version.
+    /// Also returns which node served each shard.
     pub fn route(&self) -> Result<(Vec<SegmentView>, Vec<NodeId>)> {
         let version = self.catalog.table_version(&self.table)?;
         let placement = self.catalog.placement(&self.table)?;
@@ -409,7 +409,7 @@ impl InProcessCluster {
                 let Some(t) = node.table() else { continue };
                 let snap = t.snapshot();
                 if snap.version() != version {
-                    continue; // отставшая реплика не участвует в чтении
+                    continue; // a lagging replica does not take part in reads
                 }
                 segs.extend(snap.segments(Some(&[shard as u32]))?);
                 served.push(*id);
@@ -448,7 +448,7 @@ mod tests {
         assert_eq!(p.shards, vec![vec![10, 11], vec![11, 12], vec![12, 10], vec![10, 11]]);
         assert!(
             RoundRobinPlacement.place(&[1, 2], 4, 2).is_err(),
-            "реплик больше, чем узлов"
+            "more replicas than nodes"
         );
         assert!(RoundRobinPlacement.place(&[], 1, 0).is_err());
         let d = ManualFailureDetector::default();

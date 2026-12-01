@@ -1,5 +1,5 @@
-//! Маппинг индекса в стиле Elasticsearch: типы полей, multi-fields, вложенные объекты (пути через точку),
-//! динамический маппинг и dynamic_templates. Каждое индексируемое поле получает номер колонки ядра.
+//! Index mapping in the Elasticsearch style: field types, multi-fields, nested objects (dotted paths),
+//! dynamic mapping and dynamic_templates. Every indexable field gets a core column number.
 use crate::error::{EsError, EsResult};
 use serde_json::{json, Map, Value as J};
 use std::collections::BTreeMap;
@@ -13,7 +13,7 @@ pub enum FType {
         analyzer: String,
         search_analyzer: Option<String>,
     },
-    /// search_as_you_type: основное поле + подполя ._2gram, ._3gram, ._index_prefix (создаются отдельными полями).
+    /// search_as_you_type: main field + subfields ._2gram, ._3gram, ._index_prefix (created as separate fields).
     SearchAsYouType {
         analyzer: String,
     },
@@ -72,23 +72,23 @@ impl FType {
 pub struct FieldDef {
     pub path: String,
     pub ty: FType,
-    /// Колонка ядра (doc values). У geo_point две колонки: `col` (lat) и `col + 1` (lon);
-    /// у geo_shape — четыре (min_lat, max_lat, min_lon, max_lon).
+    /// Core column (doc values). geo_point has two columns: `col` (lat) and `col + 1` (lon);
+    /// geo_shape has four (min_lat, max_lat, min_lon, max_lon).
     pub col: u32,
-    /// Для multi-field: путь родительского поля (значения берутся из него).
+    /// For a multi-field: path of the parent field (values are taken from it).
     pub source_path: String,
-    /// Для подполей search_as_you_type: размер шингла (2, 3) или 0; 255 — поле префиксов.
+    /// For search_as_you_type subfields: shingle size (2, 3) or 0; 255 — the prefix field.
     pub shingle: u8,
-    /// `index: false` из маппинга (сохраняется для вывода; поиск по таким полям не ограничивается)
+    /// `index: false` from the mapping (kept for output; search over such fields is not restricted)
     #[allow(dead_code)]
     pub index: bool,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
 pub struct Mapping {
-    /// Плоский список полей по пути.
+    /// Flat list of fields by path.
     pub fields: BTreeMap<String, FieldDef>,
-    /// Пути объектов (для `_mapping` и поиска полей по маске).
+    /// Object paths (for `_mapping` and field lookup by pattern).
     pub objects: std::collections::BTreeSet<String>,
     pub dynamic: Dynamic,
     pub dynamic_templates: Vec<(String, J)>,
@@ -115,11 +115,11 @@ impl Mapping {
         Mapping {
             next_col: 1,
             ..Default::default()
-        } // колонка 0 — _id
+        } // column 0 — _id
     }
 
-    /// Добавить поля, которых нет (порядок — по колонкам `other`), выделив колонки здесь. Детерминировано:
-    /// так мастер сливает динамические поля из разных первичных копий в единый маппинг кластера.
+    /// Add fields that are missing (order — by columns of `other`), allocating columns here. Deterministic:
+    /// this is how the master merges dynamic fields from different primary copies into a single cluster mapping.
     pub fn merge_new_fields(&mut self, other: &Mapping) -> bool {
         let mut add: Vec<&FieldDef> = other
             .fields
@@ -189,7 +189,7 @@ impl Mapping {
         }
     }
 
-    /// Добавить (или проверить существующее) поле. Повторное объявление с другим типом — ошибка, как в ES.
+    /// Add a field (or check an existing one). Redeclaring with a different type is an error, as in ES.
     fn add_field(&mut self, path: &str, ty: FType, source_path: &str, shingle: u8) -> EsResult<()> {
         if let Some(old) = self.fields.get(path) {
             if old.ty.name() != ty.name() {
@@ -216,7 +216,7 @@ impl Mapping {
         Ok(())
     }
 
-    /// Разобрать `properties` (рекурсивно, с префиксом).
+    /// Parse `properties` (recursively, with a prefix).
     pub fn merge_properties(&mut self, prefix: &str, props: &Map<String, J>) -> EsResult<()> {
         for (name, v) in props {
             let path = if prefix.is_empty() {
@@ -300,7 +300,7 @@ impl Mapping {
         Ok(())
     }
 
-    /// Тип для нового поля по значению из документа (dynamic: true), с учётом dynamic_templates.
+    /// Type for a new field from a document value (dynamic: true), taking dynamic_templates into account.
     pub fn dynamic_field(&mut self, path: &str, v: &J) -> EsResult<Option<()>> {
         match self.dynamic {
             Dynamic::False => return Ok(None),
@@ -359,7 +359,7 @@ impl Mapping {
                     }
                     let mut props = Map::new();
                     props.insert(path.to_string(), m);
-                    // путь целиком как одно имя: объекты-предки уже зарегистрированы вызывающим
+                    // the whole path as a single name: ancestor objects are already registered by the caller
                     self.merge_flat(path, props.get(path).cloned().unwrap_or(J::Null))?;
                     return Ok(Some(()));
                 }
@@ -367,7 +367,7 @@ impl Mapping {
         }
         match mtype {
             "string" => {
-                // ES: text + подполе keyword с ignore_above 256
+                // ES: text + a keyword subfield with ignore_above 256
                 self.merge_flat(
                     path,
                     json!({"type": "text", "fields": {"keyword": {"type": "keyword", "ignore_above": 256}}}),
@@ -397,7 +397,7 @@ impl Mapping {
         self.fields.get(path)
     }
 
-    /// Поля, подходящие под маску (`desc_*`, `metric_name._2gram`).
+    /// Fields matching a pattern (`desc_*`, `metric_name._2gram`).
     pub fn matching(&self, pattern: &str) -> Vec<&FieldDef> {
         if !pattern.contains('*') {
             return self.fields.get(pattern).into_iter().collect();
@@ -408,7 +408,7 @@ impl Mapping {
             .collect()
     }
 
-    /// Представление для GET _mapping (близкое к тому, что хранит ES).
+    /// Representation for GET _mapping (close to what ES stores).
     pub fn to_json(&self) -> J {
         let mut root = Map::new();
         let top: Vec<&FieldDef> = self.fields.values().filter(|f| f.source_path == f.path).collect();
@@ -508,7 +508,7 @@ fn insert_path(root: &mut Map<String, J>, path: &str, def: J) {
     }
 }
 
-/// Настройки индекса, которые влияют на поведение.
+/// Index settings that affect behavior.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct Settings {
     pub shards: u32,
@@ -522,7 +522,7 @@ pub struct Settings {
     pub creation: String,
     pub uuid: String,
     pub raw: J,
-    /// index.requests.cache.enable (по умолчанию true)
+    /// index.requests.cache.enable (true by default)
     #[serde(default = "default_true")]
     pub request_cache: bool,
 }
@@ -610,7 +610,7 @@ impl Settings {
         })
     }
 
-    /// Изменить динамические настройки (PUT _settings).
+    /// Change dynamic settings (PUT _settings).
     pub fn update(&mut self, v: &J) -> EsResult<()> {
         let mut flat = BTreeMap::new();
         flatten_settings("", v, &mut flat);

@@ -1,5 +1,5 @@
-//! Исполнение запросов над набором сегментов (одного или многих шардов): параллельно по сегментам и
-//! блокам, с корректным слиянием top-N, агрегаций и точного общего счётчика.
+//! Query execution over a set of segments (of one or many shards): parallel across segments and
+//! blocks, with correct merging of top-N, aggregations and the exact total count.
 use crate::agg::{self, AggOut, AggSpec, AggState, GroupKey};
 use crate::scan::{Pred, SegmentView};
 use crate::schema::{TableSchema, Value};
@@ -17,20 +17,20 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Контекст исполнения: пул потоков, бюджет памяти, порог журнала медленных операций.
+/// Execution context: thread pool, memory budget, slow-operation log threshold.
 #[derive(Clone)]
 pub struct ExecCtx {
     pub pool: Arc<rayon::ThreadPool>,
     pub budget: Arc<MemoryBudget>,
     pub slow_threshold: Duration,
-    /// Число запросов, выполняющихся прямо сейчас (для выбора степени параллелизма).
+    /// Number of queries running right now (used to choose the degree of parallelism).
     active: Arc<std::sync::atomic::AtomicUsize>,
 }
 
-/// Отметка «запрос выполняется»; снимается при уничтожении.
+/// "Query is running" marker; released on drop.
 pub struct ActiveQuery {
     active: Arc<std::sync::atomic::AtomicUsize>,
-    /// Дробить ли этот запрос на задачи пула.
+    /// Whether to split this query into pool tasks.
     pub par: bool,
 }
 impl Drop for ActiveQuery {
@@ -59,9 +59,9 @@ impl ExecCtx {
         })
     }
 
-    /// Начать запрос и решить, параллелить ли его. Пока одновременных запросов мало (не больше четверти
-    /// потоков), каждый использует весь пул — минимальная задержка. Когда их много, ядра уже заняты, и запрос
-    /// выполняется целиком на потоке клиента — максимальная пропускная способность без очередей в пуле.
+    /// Start a query and decide whether to parallelize it. While concurrent queries are few (no more than a quarter
+    /// of the threads), each uses the whole pool — minimal latency. When there are many, the cores are already busy, and the query
+    /// runs entirely on the client thread — maximum throughput with no pool queues.
     pub fn enter(&self) -> ActiveQuery {
         let now = self.active.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let threads = self.pool.current_num_threads();
@@ -71,7 +71,7 @@ impl ExecCtx {
         }
     }
 
-    /// Выполнить замыкание в пуле (если запрос параллельный) или на текущем потоке.
+    /// Run a closure in the pool (if the query is parallel) or on the current thread.
     pub fn run<T: Send>(&self, par: bool, f: impl FnOnce() -> T + Send) -> T {
         if par {
             self.pool.install(f)
@@ -79,14 +79,14 @@ impl ExecCtx {
             f()
         }
     }
-    /// Контекст для тестов: без ограничений памяти.
+    /// Context for tests: no memory limits.
     pub fn for_tests(threads: usize) -> Self {
         Self::new(threads, MemoryBudget::unlimited(), u64::MAX / 2_000_000, false).unwrap_or_else(|_| unreachable_ctx())
     }
 }
 
 fn unreachable_ctx() -> ExecCtx {
-    // пул из одного потока создаётся всегда; ветка нужна только чтобы не паниковать
+    // a single-thread pool is always created; the branch exists only to avoid panicking
     ExecCtx {
         pool: Arc::new(
             rayon::ThreadPoolBuilder::new()
@@ -100,13 +100,13 @@ fn unreachable_ctx() -> ExecCtx {
     }
 }
 
-/// Привязка потока к ядру (Linux); на других ОС — ничего не делает.
+/// Pin a thread to a core (Linux); does nothing on other OSes.
 #[allow(unused_variables)]
 fn pin_current_thread(i: usize) {
     #[cfg(target_os = "linux")]
     {
-        // SAFETY: cpu_set_t — POD, обнуляется; CPU_SET пишет в пределах набора (индекс взят по модулю
-        // CPU_SETSIZE); sched_setaffinity читает набор размером size_of::<cpu_set_t>().
+        // SAFETY: cpu_set_t is POD, zeroed; CPU_SET writes within the set (the index is taken modulo
+        // CPU_SETSIZE); sched_setaffinity reads a set of size_of::<cpu_set_t>().
         unsafe {
             let mut set: libc::cpu_set_t = std::mem::zeroed();
             libc::CPU_SET(i % libc::CPU_SETSIZE as usize, &mut set);
@@ -121,22 +121,22 @@ pub struct TopNQuery {
     pub sort: SortSpec,
     pub offset: usize,
     pub limit: usize,
-    /// Колонки, возвращаемые для строк страницы.
+    /// Columns returned for the page rows.
     pub columns: Vec<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
-    /// Ключ документа.
+    /// Document key.
     pub key: Vec<u8>,
-    /// Значение сортировки (null → `Value::Null`).
+    /// Sort value (null → `Value::Null`).
     pub sort_value: Value,
     pub values: Vec<Value>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TopNResult {
-    /// Точное число строк, прошедших фильтр.
+    /// Exact number of rows that passed the filter.
     pub total: u64,
     pub rows: Vec<Row>,
 }
@@ -151,7 +151,7 @@ pub struct AggQuery {
 #[derive(Clone, Debug, PartialEq)]
 pub struct AggResult {
     pub total: u64,
-    /// Группы, отсортированные по ключу (null первым).
+    /// Groups sorted by key (null first).
     pub groups: Vec<(GroupKey, Vec<AggOut>)>,
 }
 
@@ -170,7 +170,7 @@ fn slow_log(kind: &'static str, started: Instant, profile: &Profile, ctx: &ExecC
     }
 }
 
-/// Граница запроса: паника в любой рабочей задаче превращается в ошибку запроса, процесс и пул потоков живут дальше.
+/// Query boundary: a panic in any worker task turns into a query error; the process and thread pool live on.
 fn no_panic<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
         Ok(r) => r,
@@ -196,12 +196,12 @@ fn fail<T>(r: Result<T>) -> Result<T> {
     r
 }
 
-/// Первая фаза запроса — фильтр по всем сегментам.
+/// First phase of a query — the filter over all segments.
 ///
-/// Проверялся вариант «тяжёлый запрос дробится на задачи пула даже под нагрузкой» (порог 400 тыс. выбранных
-/// строк). Измерение на 10 млн строк при 10 клиентах: top-N без фильтра 318 → 638 QPS, но p99 54 → 166 мс;
-/// group by: 72 → 64 QPS и p99 172 мс → 2,1 с (задачи пула раздаются нечестно, запросы голодают).
-/// Отвергнуто: под нагрузкой запрос выполняется на потоке клиента, справедливость обеспечивает планировщик ОС.
+/// The variant "a heavy query is split into pool tasks even under load" was tried (threshold 400K selected
+/// rows). Measurement on 10M rows with 10 clients: top-N without a filter 318 → 638 QPS, but p99 54 → 166 ms;
+/// group by: 72 → 64 QPS and p99 172 ms → 2.1 s (pool tasks are handed out unfairly, queries starve).
+/// Rejected: under load a query runs on the client thread, fairness is provided by the OS scheduler.
 fn filter_phase(
     ctx: &ExecCtx,
     par: bool,
@@ -217,7 +217,7 @@ fn filter_phase(
     Ok((sels.into_iter().collect::<Result<Vec<_>>>()?, par))
 }
 
-/// Фильтр → сортировка → страница.
+/// Filter → sort → page.
 pub fn exec_topn(ctx: &ExecCtx, schema: &TableSchema, segs: &[SegmentView], q: &TopNQuery) -> Result<TopNResult> {
     fail(no_panic(|| exec_topn_inner(ctx, schema, segs, q)))
 }
@@ -243,7 +243,7 @@ fn exec_topn_inner(ctx: &ExecCtx, schema: &TableSchema, segs: &[SegmentView], q:
     for c in &q.columns {
         schema.ty(*c)?;
     }
-    // память запроса: кандидаты + буферы распаковки на поток
+    // query memory: candidates + decompression buffers per thread
     let block_rows = segs.first().map_or(65536, |s| s.reader.block_rows());
     let est = k.saturating_mul(64).saturating_mul(segs.len().max(1)) + ctx.pool.current_num_threads() * block_rows * 24;
     let _res = ctx.budget.reserve(Pool::Query, est)?;
@@ -256,7 +256,7 @@ fn exec_topn_inner(ctx: &ExecCtx, schema: &TableSchema, segs: &[SegmentView], q:
             let sel = &sels[si];
             let t = Instant::now();
             let cands = segment_topn(view, sel, &q.sort, k, schema.doc_key, &shared)?;
-            // время сортировки учитываем целиком: внутри идёт параллельный обход блоков
+            // sort time is counted in full: a parallel block walk happens inside
             profile.scope(|| stage::add(Stage::Sort, t.elapsed().as_nanos() as u64));
             Ok((sel.len(), cands))
         })
@@ -271,7 +271,7 @@ fn exec_topn_inner(ctx: &ExecCtx, schema: &TableSchema, segs: &[SegmentView], q:
 
     let page = profile.scope(|| -> Result<Vec<Row>> {
         let t = Instant::now();
-        // глобальный порядок: null-группа, затем значение; равные значения — по строке ключа документа
+        // global order: null group, then value; equal values — by document key string
         let rank = |c: &Cand| (c.null != q.sort.nulls_first) as u8;
         all.sort_by(|a, b| {
             rank(&a.1)
@@ -331,8 +331,8 @@ fn exec_topn_inner(ctx: &ExecCtx, schema: &TableSchema, segs: &[SegmentView], q:
             SortBy::Col(c) => schema.ty(*c)?,
             SortBy::Expr(_) => ColType::F64,
         };
-        // поздняя материализация страницы: строки читаются параллельно (на холодных данных каждая ячейка —
-        // это чтение блока с диска)
+        // late materialization of the page: rows are read in parallel (on cold data each cell is
+        // a block read from disk)
         let start = q.offset.min(end);
         let page_keys: Vec<Option<Vec<u8>>> = (start..end).map(|i| keys[i].take()).collect();
         let build = |idx: usize, known: Option<Vec<u8>>| -> Result<Row> {
@@ -349,7 +349,7 @@ fn exec_topn_inner(ctx: &ExecCtx, schema: &TableSchema, segs: &[SegmentView], q:
             } else {
                 Value::F64(key_f64(raw))
             };
-            // широкая строка (сотни и тысячи колонок) читается параллельно по колонкам
+            // a wide row (hundreds and thousands of columns) is read in parallel by column
             let values = fetch_row_par(ctx, par, &segs[si], c.row, &q.columns)?;
             Ok(Row {
                 key,
@@ -379,7 +379,7 @@ fn exec_topn_inner(ctx: &ExecCtx, schema: &TableSchema, segs: &[SegmentView], q:
     Ok(TopNResult { total, rows: page })
 }
 
-/// Прочитать строку целиком (или набор колонок) точечным доступом, параллельно по колонкам.
+/// Read a whole row (or a set of columns) by point access, in parallel by column.
 pub fn fetch_row(ctx: &ExecCtx, view: &SegmentView, row: u32, cols: &[u32]) -> Result<Vec<Value>> {
     let aq = ctx.enter();
     fetch_row_par(ctx, aq.par, view, row, cols)
@@ -393,7 +393,7 @@ fn fetch_row_par(ctx: &ExecCtx, par: bool, view: &SegmentView, row: u32, cols: &
         .install(|| cols.par_iter().with_min_len(32).map(|c| view.cell(*c, row)).collect())
 }
 
-/// Агрегации с группировкой.
+/// Aggregations with grouping.
 pub fn exec_agg(ctx: &ExecCtx, schema: &TableSchema, segs: &[SegmentView], q: &AggQuery) -> Result<AggResult> {
     fail(no_panic(|| exec_agg_inner(ctx, schema, segs, q)))
 }
@@ -423,7 +423,7 @@ fn exec_agg_inner(ctx: &ExecCtx, schema: &TableSchema, segs: &[SegmentView], q: 
             agg::AggArg::Star => false,
         });
     }
-    // память: буферы распаковки и регистры выражений на каждый поток + таблица групп (растёт по мере появления)
+    // memory: decompression buffers and expression registers per thread + group table (grows as groups appear)
     let threads = ctx.pool.current_num_threads();
     let res = ctx
         .budget
@@ -456,7 +456,7 @@ fn exec_agg_inner(ctx: &ExecCtx, schema: &TableSchema, segs: &[SegmentView], q: 
             }
         }
     }
-    // без группировки результат всегда одна строка, даже если строк нет
+    // without grouping the result is always a single row, even if there are no rows
     if q.group_by.is_empty() && merged.is_empty() {
         merged.insert(Vec::new(), vec![AggState::default(); q.aggs.len()]);
     }
@@ -478,7 +478,7 @@ fn exec_agg_inner(ctx: &ExecCtx, schema: &TableSchema, segs: &[SegmentView], q: 
     Ok(AggResult { total, groups })
 }
 
-/// Слияние отсортированных потоков (k-way merge) с сохранением порядка источников при равенстве.
+/// Merge of sorted streams (k-way merge) preserving source order on ties.
 pub fn merge_sorted<T, I, F>(streams: Vec<I>, mut less: F) -> Vec<T>
 where
     I: Iterator<Item = T>,
@@ -492,7 +492,7 @@ where
         for i in 0..heads.len() {
             let Some(x) = &heads[i] else { continue };
             best = match best.and_then(|b| heads[b].as_ref().map(|y| (b, y))) {
-                // строго меньше → берём; при равенстве остаётся более ранний поток
+                // strictly less → take it; on ties the earlier stream stays
                 Some((b, y)) => Some(if less(x, y) { i } else { b }),
                 None => Some(i),
             };

@@ -1,4 +1,4 @@
-//! Построение сегмента из батча: сортировка по ключу сортировки и запись колонок.
+//! Building a segment from a batch: sorting by the sort key and writing columns.
 use crate::batch::{Array, Batch};
 use crate::schema::TableSchema;
 use cdb_codec::Bitmap;
@@ -8,11 +8,11 @@ use cdb_format::storage::Storage;
 use cdb_format::{ColType, StrVec};
 use std::collections::HashMap;
 
-/// Ключ с полным порядком для f64 (−inf < … < −0 < +0 < … < +inf < NaN).
+/// Totally ordered key for f64 (−inf < … < −0 < +0 < … < +inf < NaN).
 #[inline]
 pub fn f64_key(v: f64) -> u64 {
-    // все NaN (любой знак и полезная нагрузка) — одно и то же наибольшее значение: иначе «отрицательный» NaN,
-    // который легко получается в арифметике, сортировался бы ниже −inf, а «положительный» — выше +inf
+    // all NaNs (any sign and payload) are the same greatest value: otherwise a "negative" NaN,
+    // which is easily produced by arithmetic, would sort below −inf, and a "positive" one above +inf
     let b = if v.is_nan() { 0x7ff8_0000_0000_0000 } else { v.to_bits() };
     if b >> 63 == 0 {
         b ^ (1 << 63)
@@ -29,7 +29,7 @@ pub fn i64_key(v: i64) -> u64 {
     (v as u64) ^ (1 << 63)
 }
 
-/// Ранги значений колонки для сортировки: (задано, ключ); null идут первыми.
+/// Ranks of column values for sorting: (set, key); nulls come first.
 fn rank_keys(a: &Array) -> Vec<(bool, u64)> {
     let n = a.len();
     match a {
@@ -81,7 +81,7 @@ fn rank_keys(a: &Array) -> Vec<(bool, u64)> {
     }
 }
 
-/// Перестановка строк по ключу сортировки схемы (стабильная); `None`, если порядок менять не нужно.
+/// Row permutation by the schema sort key (stable); `None` if the order does not need to change.
 pub fn sort_permutation(schema: &TableSchema, batch: &Batch) -> Option<Vec<u32>> {
     let keys: Vec<Vec<(bool, u64)>> = schema
         .sort_key
@@ -116,7 +116,7 @@ fn gather_validity(v: Option<&Bitmap>, perm: &[u32]) -> Option<Bitmap> {
     v.map(|v| Bitmap::from_fn(perm.len(), |i| v.get(perm[i] as usize)))
 }
 
-/// Записать батч как сегмент. Колонки схемы, которых нет в батче, считаются пустыми.
+/// Write a batch as a segment. Schema columns that are absent from the batch are considered empty.
 pub fn write_segment(
     storage: &dyn Storage,
     path: &str,
@@ -151,8 +151,8 @@ pub fn write_segment(
     )
 }
 
-/// Потоковая запись сегмента: колонки запрашиваются по одной (в памяти одновременно одна колонка),
-/// `perm` — порядок строк, `progress(байт записано)` вызывается после каждой колонки (для ограничения скорости).
+/// Streaming segment write: columns are requested one at a time (one column in memory at once),
+/// `perm` — row order, `progress(bytes written)` is called after each column (for rate limiting).
 pub fn write_segment_with<'a>(
     storage: &dyn Storage,
     path: &str,

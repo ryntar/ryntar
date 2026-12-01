@@ -1,4 +1,4 @@
-# Образ coredb-server: сборка кросс-компиляцией на платформе сборщика (без эмуляции), рантайм distroless.
+# coredb-server image: cross-compiled on the builder platform (no emulation), distroless runtime.
 #   docker buildx build --platform linux/amd64,linux/arm64 -f deploy/docker/Dockerfile -t coredb-server:dev .
 FROM --platform=$BUILDPLATFORM rust:1-slim AS build
 ARG TARGETARCH

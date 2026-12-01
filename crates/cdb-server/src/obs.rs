@@ -1,8 +1,8 @@
-//! Наблюдаемость сервера: метрики Prometheus с метками, slow log, трассировка OpenTelemetry (OTLP/HTTP JSON).
+//! Server observability: Prometheus metrics with labels, slow log, OpenTelemetry tracing (OTLP/HTTP JSON).
 //!
-//! Метрики ядра без меток (`cdb_common::metrics::METRICS`) выводятся рядом; здесь — то, что требует меток:
-//! запросы по виду/статусу, ошибки по типу, задержки стадий по индексу и шарду, операции хранилища и т. п.
-//! Число серий ограничено: виды запросов — фиксированный список, индексы — имена из каталога, шарды — номера.
+//! Core metrics without labels (`cdb_common::metrics::METRICS`) are emitted alongside; here — what needs labels:
+//! requests by kind/status, errors by type, stage latencies by index and shard, storage operations, etc.
+//! The number of series is bounded: request kinds — a fixed list, indices — names from the catalog, shards — numbers.
 
 use cdb_common::metrics::Histogram;
 use serde_json::{json, Value as J};
@@ -29,7 +29,7 @@ fn key(name: &'static str, labels: &[(&'static str, &str)]) -> Key {
     (name, labels.iter().map(|(k, v)| (*k, v.to_string())).collect())
 }
 
-/// Увеличить счётчик `name{labels}` на `n`.
+/// Increase the counter `name{labels}` by `n`.
 pub fn count(name: &'static str, labels: &[(&'static str, &str)], n: u64) {
     let k = key(name, labels);
     if let Some(c) = reg().counters.read().ok().and_then(|m| m.get(&k).cloned()) {
@@ -41,7 +41,7 @@ pub fn count(name: &'static str, labels: &[(&'static str, &str)], n: u64) {
     }
 }
 
-/// Наблюдение задержки `name{labels}` (гистограмма, секунды).
+/// Latency observation `name{labels}` (histogram, seconds).
 pub fn observe(name: &'static str, labels: &[(&'static str, &str)], d: Duration) {
     let k = key(name, labels);
     if let Some(h) = reg().hists.read().ok().and_then(|m| m.get(&k).cloned()) {
@@ -69,7 +69,7 @@ fn labels_str(l: &[(&'static str, String)], extra: Option<(&str, &str)>) -> Stri
     }
 }
 
-/// Текст Prometheus для счётчиков и гистограмм с метками; `gauges` — мгновенные значения (имя, метки, число).
+/// Prometheus text for counters and histograms with labels; `gauges` — instantaneous values (name, labels, number).
 pub fn render(out: &mut String, gauges: &[(&'static str, Vec<(&'static str, String)>, f64)]) {
     let mut last = "";
     if let Ok(m) = reg().counters.read() {
@@ -97,7 +97,7 @@ pub fn render(out: &mut String, gauges: &[(&'static str, Vec<(&'static str, Stri
             let mut acc = 0;
             for (i, b) in buckets.iter().enumerate() {
                 acc += b;
-                // корзины реже: каждая вторая степень двойки (1 мкс … 134 с) — меньше серий
+                // buckets are sparser: every second power of two (1 µs … 134 s) — fewer series
                 if i % 2 == 0 || i + 1 == buckets.len() {
                     let le = format!("{}", (1u64 << i) as f64 / 1e6);
                     let _ = writeln!(out, "coredb_{name}_bucket{} {acc}", labels_str(l, Some(("le", &le))));
@@ -120,7 +120,7 @@ pub fn render(out: &mut String, gauges: &[(&'static str, Vec<(&'static str, Stri
     }
 }
 
-/// Вид запроса по пути (ограниченный набор значений метки `endpoint`).
+/// Request kind by path (a bounded set of values for the `endpoint` label).
 pub fn endpoint(method: &str, path: &str) -> &'static str {
     let p: Vec<&str> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
     match p.as_slice() {
@@ -153,7 +153,7 @@ pub fn endpoint(method: &str, path: &str) -> &'static str {
     }
 }
 
-// ------------------------------------------------------------------ процесс
+// ------------------------------------------------------------------ process
 
 static DATA_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
 
@@ -161,7 +161,7 @@ pub fn set_data_dir(p: std::path::PathBuf) {
     let _ = DATA_DIR.set(p);
 }
 
-/// Байты в каталоге данных (обход раз в 30 с, между обходами — запомненное значение).
+/// Bytes in the data directory (walked once every 30 s, between walks — the remembered value).
 pub fn disk_used() -> Option<u64> {
     static LAST: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
     let dir = DATA_DIR.get()?;
@@ -186,14 +186,14 @@ pub fn disk_used() -> Option<u64> {
     Some(v)
 }
 
-/// Резидентная память процесса (Linux: /proc/self/statm).
+/// Resident memory of the process (Linux: /proc/self/statm).
 pub fn process_rss() -> Option<u64> {
     let s = std::fs::read_to_string("/proc/self/statm").ok()?;
     let pages: u64 = s.split_whitespace().nth(1)?.parse().ok()?;
     Some(pages * 4096)
 }
 
-/// Открытые файловые дескрипторы (Linux: /proc/self/fd).
+/// Open file descriptors (Linux: /proc/self/fd).
 pub fn open_fds() -> Option<usize> {
     std::fs::read_dir("/proc/self/fd").ok().map(|d| d.count())
 }
@@ -202,12 +202,12 @@ pub fn open_fds() -> Option<usize> {
 
 static SLOW_MS: AtomicU64 = AtomicU64::new(u64::MAX);
 
-/// Порог slow log (мс); u64::MAX — выключен. Задаётся `--slowlog-ms` / `COREDB_SLOWLOG_MS`.
+/// Slow log threshold (ms); u64::MAX — disabled. Set by `--slowlog-ms` / `COREDB_SLOWLOG_MS`.
 pub fn set_slowlog_ms(ms: u64) {
     SLOW_MS.store(ms, Ordering::Relaxed);
 }
 
-/// Запись в slow log, если запрос медленнее порога: JSON-строка в stderr с разбивкой по стадиям.
+/// Write to the slow log if the request is slower than the threshold: a JSON line to stderr with a per-stage breakdown.
 pub fn slowlog(endpoint: &str, path: &str, body: &[u8], took: Duration, status: u16, trace: Option<&Trace>) {
     let thr = SLOW_MS.load(Ordering::Relaxed);
     if thr == u64::MAX || (took.as_millis() as u64) < thr {
@@ -226,7 +226,7 @@ pub fn slowlog(endpoint: &str, path: &str, body: &[u8], took: Duration, status: 
     eprintln!("{line}");
 }
 
-// ------------------------------------------------------------------ трассировка
+// ------------------------------------------------------------------ tracing
 
 pub struct Span {
     pub name: String,
@@ -237,7 +237,7 @@ pub struct Span {
     pub attrs: J,
 }
 
-/// Трасса одного запроса: спаны стадий (координатор, шарды, выборка, слияние).
+/// Trace of a single request: stage spans (coordinator, shards, fetch, merge).
 pub struct Trace {
     pub trace_id: String,
     pub root: String,
@@ -268,7 +268,7 @@ fn rand_hex(bytes: usize) -> String {
 static SAMPLE_PPM: AtomicU64 = AtomicU64::new(0);
 static EXPORTER: OnceLock<Mutex<Vec<J>>> = OnceLock::new();
 
-/// Включить экспорт: `endpoint` — OTLP/HTTP (`http://collector:4318/v1/traces`), `ratio` — доля трасс 0..1.
+/// Enable export: `endpoint` — OTLP/HTTP (`http://collector:4318/v1/traces`), `ratio` — fraction of traces 0..1.
 pub fn init_tracing(endpoint: Option<String>, ratio: f64, service: String) {
     SAMPLE_PPM.store((ratio.clamp(0.0, 1.0) * 1e6) as u64, Ordering::Relaxed);
     let Some(ep) = endpoint.filter(|e| !e.is_empty()) else {
@@ -305,7 +305,7 @@ pub fn init_tracing(endpoint: Option<String>, ratio: f64, service: String) {
 }
 
 impl Trace {
-    /// Начать трассу запроса: продолжает входящий `traceparent` (W3C) или начинает новую с вероятностью выборки.
+    /// Start a request trace: continues an incoming `traceparent` (W3C) or starts a new one with the sampling probability.
     pub fn start(traceparent: Option<&str>) -> Option<Arc<Trace>> {
         let ppm = SAMPLE_PPM.load(Ordering::Relaxed);
         let (trace_id, parent, sampled) = match traceparent.map(|t| t.split('-').collect::<Vec<_>>()) {
@@ -333,7 +333,7 @@ impl Trace {
         }))
     }
 
-    /// Записать завершившийся спан (дочерний к корневому).
+    /// Record a finished span (a child of the root).
     pub fn span(&self, name: &str, start: Instant, attrs: J) {
         let dur = start.elapsed().as_nanos() as u64;
         let end = now_ns();
@@ -349,7 +349,7 @@ impl Trace {
         }
     }
 
-    /// Заголовок для исходящих внутренних запросов (продолжение трассы на других узлах).
+    /// Header for outgoing internal requests (trace continuation on other nodes).
     pub fn traceparent(&self) -> String {
         format!(
             "00-{}-{}-{}",
@@ -359,7 +359,7 @@ impl Trace {
         )
     }
 
-    /// Завершить: корневой спан + дочерние в очередь экспорта (если трасса выбрана).
+    /// Finish: root span + children into the export queue (if the trace is sampled).
     pub fn finish(&self, name: &str, start: Instant, attrs: J) {
         if !self.sampled {
             return;
@@ -394,7 +394,7 @@ thread_local! {
     static CURRENT: std::cell::RefCell<Option<Arc<Trace>>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Трасса текущего запроса (поток HTTP-обработчика).
+/// Trace of the current request (HTTP handler thread).
 pub fn current() -> Option<Arc<Trace>> {
     CURRENT.with(|c| c.borrow().clone())
 }

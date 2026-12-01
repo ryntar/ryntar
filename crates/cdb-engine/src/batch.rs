@@ -1,10 +1,10 @@
-//! Колоночные батчи в раскладке Apache Arrow.
+//! Columnar batches in the Apache Arrow layout.
 //!
-//! * числовой массив: непрерывный буфер значений (`Vec<f64>`/`Vec<i64>`, выравнивание 8 байт) +
-//!   необязательная битовая карта validity (младший бит первым);
-//! * строки: `offsets` + `data` (Arrow Utf8) либо словарный массив: коды `u32` + общий словарь.
+//! * numeric array: a contiguous value buffer (`Vec<f64>`/`Vec<i64>`, 8-byte alignment) +
+//!   an optional validity bitmap (least significant bit first);
+//! * strings: `offsets` + `data` (Arrow Utf8) or a dictionary array: `u32` codes + a shared dictionary.
 //!
-//! Этого достаточно, чтобы позже отдавать буферы в Arrow C Data Interface без копирования.
+//! This is enough to later hand buffers to the Arrow C Data Interface without copying.
 use crate::schema::Value;
 use cdb_codec::Bitmap;
 use cdb_format::StrVec;
@@ -24,7 +24,7 @@ pub enum Array {
         values: StrVec,
         validity: Option<Bitmap>,
     },
-    /// Словарно закодированные строки: фильтры и группировка работают по кодам.
+    /// Dictionary-encoded strings: filters and grouping work on codes.
     Dict {
         codes: Vec<u32>,
         validity: Option<Bitmap>,
@@ -78,7 +78,7 @@ impl Array {
                 Array::Dict { codes, .. } => codes.capacity() * 4,
             }
     }
-    /// Выбрать строки по индексам (gather).
+    /// Select rows by indexes (gather).
     pub fn take(&self, idx: &[u32]) -> Array {
         let validity = self
             .validity()
@@ -106,7 +106,7 @@ impl Array {
             },
         }
     }
-    /// Байты строки `i` (для строковых массивов).
+    /// Bytes of string `i` (for string arrays).
     pub fn str_at(&self, i: usize) -> Option<&[u8]> {
         if !self.is_valid(i) {
             return None;
@@ -118,7 +118,7 @@ impl Array {
         }
     }
 
-    /// Собрать массив из значений (тип — по первому не-null; пустой/целиком null → F64).
+    /// Build an array from values (type — from the first non-null; empty / all null → F64).
     pub fn from_values(vals: &[Value]) -> Array {
         let n = vals.len();
         let validity = Bitmap::from_fn(n, |i| !vals[i].is_null());
@@ -146,7 +146,7 @@ impl Array {
     }
 }
 
-/// Батч: набор колонок одинаковой длины, адресуемых по id колонки схемы.
+/// Batch: a set of equal-length columns addressed by schema column id.
 #[derive(Clone, Debug, Default)]
 pub struct Batch {
     pub rows: usize,
@@ -186,26 +186,26 @@ impl Batch {
 mod tests {
     use super::*;
 
-    /// Раскладка буферов соответствует спецификации Arrow (columnar format).
+    /// The buffer layout follows the Arrow specification (columnar format).
     #[test]
     fn arrow_layout() {
         let a = Array::from_values(&[Value::F64(1.5), Value::Null, Value::F64(-2.0)]);
         let Array::F64 { values, validity } = &a else { panic!() };
-        // validity: LSB-first, 1 = значение задано → 0b101
+        // validity: LSB-first, 1 = value is set → 0b101
         let mut bytes = Vec::new();
         validity.as_ref().unwrap().to_bytes(&mut bytes);
         assert_eq!(bytes, vec![0b0000_0101]);
-        // буфер значений: непрерывные f64 native-endian, выровнен на 8
+        // value buffer: contiguous native-endian f64, aligned to 8
         assert_eq!(values.as_ptr() as usize % 8, 0);
         assert_eq!(values.len(), 3);
         assert_eq!(a.null_count(), 1);
 
-        let s = Array::from_values(&[Value::str("ab"), Value::Null, Value::str("привет")]);
+        let s = Array::from_values(&[Value::str("ab"), Value::Null, Value::str("αβγδεζ")]);
         let Array::Str { values, .. } = &s else { panic!() };
         let (offsets, data) = values.arrow_buffers();
-        assert_eq!(offsets, &[0, 2, 2, 14]); // n+1 смещений, null — пустой диапазон
-        assert_eq!(data, "abпривет".as_bytes());
-        assert_eq!(s.value(2), Value::str("привет"));
+        assert_eq!(offsets, &[0, 2, 2, 14]); // n+1 offsets, null — an empty range
+        assert_eq!(data, "abαβγδεζ".as_bytes());
+        assert_eq!(s.value(2), Value::str("αβγδεζ"));
         assert_eq!(s.value(1), Value::Null);
         assert_eq!(s.value(99), Value::Null);
 

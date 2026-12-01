@@ -1,4 +1,4 @@
-//! REST API в стиле Elasticsearch: маршрутизация и обработчики.
+//! REST API in the Elasticsearch style: routing and handlers.
 use crate::error::{EsError, EsResult};
 use crate::http::{Request, Response};
 use crate::index::{AliasMeta, Catalog, Index, OpResult};
@@ -39,7 +39,7 @@ pub struct Server {
     pub budget: Arc<cdb_common::mem::MemoryBudget>,
     pits: Mutex<HashMap<String, Pit>>,
     scrolls: Mutex<HashMap<String, Scroll>>,
-    /// узел кластера (кластерный режим)
+    /// cluster node (cluster mode)
     pub node: std::sync::OnceLock<Arc<crate::cluster::Node>>,
     pub cluster_uuid: String,
 }
@@ -141,7 +141,7 @@ impl Server {
         resp
     }
 
-    /// Мгновенные значения для /_prometheus/metrics: память, кэши, давление записи, индексы, кластер.
+    /// Instantaneous values for /_prometheus/metrics: memory, caches, write pressure, indices, cluster.
     pub fn metric_gauges(&self) -> Vec<(&'static str, Vec<(&'static str, String)>, f64)> {
         let mut g: Vec<(&'static str, Vec<(&'static str, String)>, f64)> = Vec::new();
         g.push(("memory_tracked_bytes", vec![], self.budget.used() as f64));
@@ -242,7 +242,7 @@ impl Server {
         self.route_local(req)
     }
 
-    /// Сериализованный каталог (индексы: uuid, настройки, маппинг; алиасы) для сохранения на диск.
+    /// Serialized catalog (indices: uuid, settings, mapping; aliases) for saving to disk.
     pub fn catalog_json(&self) -> J {
         let cat = self.cat();
         let mut idx = Map::new();
@@ -260,7 +260,7 @@ impl Server {
         json!({"indices": idx, "aliases": serde_json::to_value(&cat.aliases).unwrap_or(J::Null)})
     }
 
-    /// Записать каталог (атомарно: временный файл + rename), если он изменился с прошлой записи.
+    /// Write the catalog (atomically: temp file + rename) if it changed since the last write.
     pub fn save_catalog(&self, last: &mut String) -> EsResult<()> {
         let s = self.catalog_json().to_string();
         if s == *last {
@@ -274,7 +274,7 @@ impl Server {
         Ok(())
     }
 
-    /// Открыть индексы и их сегменты после перезапуска (одиночный режим).
+    /// Open indices and their segments after a restart (single-node mode).
     pub fn load_catalog(&self) -> EsResult<usize> {
         let Ok(size) = self.storage.size("catalog.json") else {
             return Ok(0);
@@ -304,7 +304,7 @@ impl Server {
         Ok(cat.indices.len())
     }
 
-    /// Маршрутизация с ошибкой как значением (внутренние вызовы).
+    /// Routing with the error as a value (internal calls).
     pub(crate) fn handle_checked(&self, req: &Request) -> EsResult<Response> {
         let r = self.route(req)?;
         if r.status >= 400 {
@@ -318,7 +318,7 @@ impl Server {
         Ok(r)
     }
 
-    /// Обработка без кластерного слоя (один узел; в кластере — проверки на локальном каталоге).
+    /// Handling without the cluster layer (single node; in a cluster — checks against the local catalog).
     pub(crate) fn route_local(&self, req: &Request) -> EsResult<Response> {
         let parts: Vec<&str> = req
             .path
@@ -665,7 +665,7 @@ impl Server {
                 "Validation Failed: 1: no actions specified;",
             )
         })?;
-        // атомарно: проверяем и применяем к копии, затем подменяем
+        // atomic: check and apply to a copy, then swap it in
         let mut cat = self.cat_mut();
         let mut aliases = cat.aliases.clone();
         let mut removed_indices: Vec<String> = Vec::new();
@@ -937,14 +937,14 @@ impl Server {
         let max: usize = req.param("max_num_segments").and_then(|x| x.parse().ok()).unwrap_or(1);
         let list = self.cat().resolve(expr.copied().unwrap_or("_all"), true)?;
         let n: usize = list.iter().map(|i| i.shard_count() as usize).sum();
-        // по одному индексу: слияние материализует шард целиком, параллельность умножила бы пик памяти
+        // one index at a time: a merge materializes the whole shard, parallelism would multiply peak memory
         for i in &list {
             i.force_merge(max)?;
         }
         ok(json!({"_shards": {"total": n * 2, "successful": n, "failed": 0}}))
     }
 
-    /// Индекс для записи (создаётся автоматически, как при action.auto_create_index = true).
+    /// Index for writing (created automatically, as with action.auto_create_index = true).
     fn write_target(&self, name: &str) -> EsResult<Arc<Index>> {
         if let Some(i) = self.cat().write_index(name)? {
             return Ok(i);
@@ -1092,7 +1092,7 @@ impl Server {
         let mut items = Vec::new();
         let mut errors = false;
         let mut touched: Vec<Arc<Index>> = Vec::new();
-        // разбор строк: (действие, индекс, id, источник)
+        // parse lines: (action, index, id, source)
         let mut ops: Vec<(String, String, Option<String>, Option<&[u8]>)> = Vec::new();
         while let Some(line) = lines.next() {
             let meta: J = serde_json::from_slice(line).map_err(|e| {
@@ -1127,7 +1127,7 @@ impl Server {
             };
             ops.push((action.clone(), idx, id, src));
         }
-        // разбор документов параллельно; применение — по порядку
+        // parse documents in parallel; apply in order
         type Prepared = EsResult<(Arc<Index>, Option<crate::index::ParsedDoc>)>;
         let prepared: Vec<Prepared> = self.pool.install(|| {
             use rayon::prelude::*;
@@ -1336,7 +1336,7 @@ impl Server {
         ))
     }
 
-    /// Цели поиска: все шарды индексов (в порядке имени индекса и номера шарда, как у ES).
+    /// Search targets: all shards of the indices (in order of index name and shard number, as in ES).
     fn targets(&self, expr: &str, req: &Request) -> EsResult<Vec<Target>> {
         let allow_none = req.param("allow_no_indices") != Some("false");
         let ignore = req.param("ignore_unavailable") == Some("true");
@@ -1348,7 +1348,7 @@ impl Server {
             }
             Err(e) => return Err(e),
         };
-        // preference=_shards:0,2 — только указанные шарды
+        // preference=_shards:0,2 — only the given shards
         let only: Option<Vec<u32>> = req
             .param("preference")
             .and_then(|p| p.strip_prefix("_shards:"))
@@ -1378,7 +1378,7 @@ impl Server {
 
     pub(crate) fn search_body(&self, req: &Request) -> EsResult<J> {
         let mut body = body_json(req)?;
-        // параметры URL, дублирующие тело
+        // URL parameters that duplicate the body
         for (k, v) in &req.query {
             match k.as_str() {
                 "q" => return Err(EsError::unsupported("query string search (?q=)")),
@@ -1473,7 +1473,7 @@ impl Server {
             }
         }
         let scroll = req.param("scroll").map(parse_keep_alive);
-        // кэш результатов: request_cache=true|false; по умолчанию — только size 0 (как в ES) и если включён в индексе
+        // results cache: request_cache=true|false; by default — only size 0 (as in ES) and if enabled on the index
         let cache_on = match req.param("request_cache") {
             Some("true") => true,
             Some("false") => false,
@@ -1490,7 +1490,7 @@ impl Server {
             params.sort();
             format!("{}?{:?}", body, params)
         });
-        // кэш готового ответа: ключ — версии снимков всех шардов запроса + запрос; попадание отдаётся без сведения
+        // cache of the finished response: key — snapshot versions of all shards of the request + the request; a hit is served without reduction
         let resp_key = cache_key.as_ref().map(|k| {
             let mut s = String::with_capacity(k.len() + targets.len() * 40 + 2);
             s.push_str("R/");
@@ -1508,7 +1508,7 @@ impl Server {
             }
         }
         let (mut out, _page) = search::search_cached(&targets, &sreq, &self.pool, cache_key).map_err(|e| {
-            // ошибки исполнения на шардах ES оборачивает в search_phase_execution_exception
+            // ES wraps shard execution errors in search_phase_execution_exception
             if matches!(
                 e.typ.as_str(),
                 "illegal_argument_exception" | "script_exception" | "query_shard_exception"
@@ -1750,7 +1750,7 @@ impl Server {
         ok(json!({"took": t0.elapsed().as_millis() as u64, "responses": responses}))
     }
 
-    /// Отладка: статистика текстового поля по шардам (doc_count, sum_ttf, df терма).
+    /// Debug: text field statistics per shard (doc_count, sum_ttf, term df).
     fn term_stats(&self, req: &Request, idx: &str) -> EsResult<Response> {
         let field = req.param("field").unwrap_or("");
         let term = req.param("term").unwrap_or("");
@@ -1867,7 +1867,7 @@ impl HasExpiry for Scroll {
     }
 }
 
-/// Порядок полей ответа поиска как у ES: `_scroll_id`/`pit_id`, затем `took`, затем остальное.
+/// Order of search response fields as in ES: `_scroll_id`/`pit_id`, then `took`, then the rest.
 pub fn with_took_first(out: J, t0: Instant) -> J {
     let mut m = Map::new();
     let J::Object(o) = out else { return out };
@@ -1917,8 +1917,8 @@ fn format_bytes(b: u64) -> String {
     }
 }
 
-/// Фильтрация ответа по `filter_path` (как XContent filtering в ES): пути через точку, `*` — любой ключ уровня,
-/// `**` — любое число уровней, `-путь` — исключение; массивы прозрачны; пустые объекты не выводятся.
+/// Filtering the response by `filter_path` (as XContent filtering in ES): dot-separated paths, `*` — any key at a level,
+/// `**` — any number of levels, `-path` — exclusion; arrays are transparent; empty objects are not emitted.
 pub fn filter_path(v: J, spec: &str) -> J {
     let (mut inc, mut exc): (Vec<Vec<String>>, Vec<Vec<String>>) = (Vec::new(), Vec::new());
     for p in spec.split(',').map(str::trim).filter(|p| !p.is_empty()) {
@@ -1938,7 +1938,7 @@ pub fn filter_path(v: J, spec: &str) -> J {
     out
 }
 
-/// Шаг пути по ключу: (полное совпадение, оставшиеся пути).
+/// Step of a path by key: (full match, remaining paths).
 fn fp_step(paths: &[Vec<String>], key: &str) -> (bool, Vec<Vec<String>>) {
     let mut full = false;
     let mut rest = Vec::new();
@@ -1947,7 +1947,7 @@ fn fp_step(paths: &[Vec<String>], key: &str) -> (bool, Vec<Vec<String>>) {
             continue;
         }
         if p[0] == "**" {
-            rest.push(p.clone()); // ** продолжает поглощать уровни
+            rest.push(p.clone()); // ** keeps absorbing levels
             let (f, r) = fp_step(&[p[1..].to_vec()], key);
             full |= f || p.len() == 1;
             rest.extend(r);
@@ -2101,12 +2101,12 @@ mod server_tests {
         assert_eq!(
             call(&s, "POST", "/a/_count", "").1["count"],
             json!(0),
-            "до refresh документы не видны поиску"
+            "documents are not visible to search until refresh"
         );
         assert_eq!(
             call(&s, "GET", "/a/_doc/d7", "").1["found"],
             json!(true),
-            "GET по _id видит буфер"
+            "GET by _id sees the buffer"
         );
         call(&s, "POST", "/a/_refresh", "");
         assert_eq!(call(&s, "POST", "/a/_count", "").1["count"], json!(50));
@@ -2151,7 +2151,7 @@ mod server_tests {
         );
         assert_eq!(st, 200);
         assert_eq!(call(&s, "POST", "/cur/_count", "").1["count"], json!(9));
-        // ошибка в любом действии — ничего не меняется
+        // an error in any action — nothing changes
         let (st, _) = call(
             &s,
             "POST",
@@ -2197,20 +2197,20 @@ mod server_tests {
         call(&s, "POST", "/_bulk?refresh=true", &bulk_body("rc", 30));
         let q = r#"{"size":0,"aggs":{"g":{"terms":{"field":"k.keyword"}},"s":{"sum":{"field":"v"}}}}"#;
         let a = call(&s, "POST", "/rc/_search", q).1;
-        assert_eq!(a, call(&s, "POST", "/rc/_search", q).1, "повтор из кэша совпадает");
-        // новые данные → публикация → новый результат
+        assert_eq!(a, call(&s, "POST", "/rc/_search", q).1, "repeat from cache matches");
+        // new data → publication → new result
         call(&s, "POST", "/_bulk?refresh=true", &bulk_body("rc", 60));
         let b = call(&s, "POST", "/rc/_search", q).1;
         assert_eq!(b["hits"]["total"]["value"], json!(60));
         assert_ne!(a["aggregations"], b["aggregations"]);
-        // удаление → публикация
+        // deletion → publication
         call(&s, "DELETE", "/rc/_doc/d0?refresh=true", "");
         let c = call(&s, "POST", "/rc/_search", q).1;
         assert_eq!(c["hits"]["total"]["value"], json!(59));
-        // без кэша — тот же ответ, что с кэшем
+        // without cache — the same response as with cache
         let d = call(&s, "POST", "/rc/_search?request_cache=false", q).1;
         assert_eq!(c["aggregations"], d["aggregations"]);
-        // выключение в настройках индекса
+        // disabling in index settings
         call(
             &s,
             "PUT",
@@ -2218,7 +2218,7 @@ mod server_tests {
             r#"{"index":{"requests.cache.enable":false}}"#,
         );
         call(&s, "POST", "/_bulk?refresh=true", &bulk_body("rc", 61));
-        // d0..d60: удалённый d0 возвращается — 61 документ
+        // d0..d60: the deleted d0 comes back — 61 documents
         assert_eq!(
             call(&s, "POST", "/rc/_search", q).1["hits"]["total"]["value"],
             json!(61)

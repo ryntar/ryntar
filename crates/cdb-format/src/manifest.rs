@@ -1,12 +1,12 @@
-//! Манифесты: список сегментов шарда и версия таблицы. Публикация новой версии — атомарная замена
-//! файла-указателя `CURRENT` (замена переключению алиаса в Elasticsearch).
+//! Manifests: the list of a shard's segments and the table version. Publishing a new version is an atomic replacement
+//! of the pointer file `CURRENT` (analogous to switching an alias in Elasticsearch).
 //!
 //! ```text
-//! <table>/CURRENT                         номер текущей версии таблицы
-//! <table>/manifest-<V>.json               манифест таблицы: схема (как JSON), версии манифестов шардов
-//! <table>/shard-<S>/manifest-<v>.json     манифест шарда: сегменты и их файлы удалений
-//! <table>/shard-<S>/seg-<id>.seg          неизменяемый сегмент
-//! <table>/shard-<S>/del-<id>-<v>.del      битовая карта удалённых строк сегмента (Roaring)
+//! <table>/CURRENT                         number of the current table version
+//! <table>/manifest-<V>.json               table manifest: schema (as JSON), shard manifest versions
+//! <table>/shard-<S>/manifest-<v>.json     shard manifest: segments and their deletion files
+//! <table>/shard-<S>/seg-<id>.seg          immutable segment
+//! <table>/shard-<S>/del-<id>-<v>.del      bitmap of deleted rows of the segment (Roaring)
 //! ```
 use crate::storage::Storage;
 use cdb_common::{Error, Result};
@@ -52,12 +52,12 @@ pub struct TableManifest {
     pub format: u32,
     pub version: u64,
     pub num_shards: u32,
-    /// Версия манифеста каждого шарда.
+    /// Manifest version of each shard.
     pub shard_versions: Vec<u64>,
     pub next_segment_id: u64,
-    /// Схема таблицы (непрозрачный для этого слоя JSON).
+    /// Table schema (JSON opaque to this layer).
     pub schema: serde_json::Value,
-    /// Настройки таблицы (block_rows, сжатие и т.п.).
+    /// Table settings (block_rows, compression, etc.).
     #[serde(default)]
     pub options: serde_json::Value,
 }
@@ -85,7 +85,7 @@ fn parse<T: for<'de> Deserialize<'de>>(bytes: &[u8], what: &str) -> Result<T> {
     serde_json::from_slice(bytes).map_err(|e| Error::corrupt(format!("{what}: {e}")))
 }
 
-/// Текущая версия таблицы; `None` — таблицы нет (ни разу не опубликована).
+/// Current table version; `None` — there is no table (never published).
 pub fn read_current(storage: &dyn Storage, table: &str) -> Result<Option<u64>> {
     let p = current_path(table);
     if !storage.exists(&p)? {
@@ -138,7 +138,7 @@ pub fn write_json<T: Serialize>(storage: &dyn Storage, path: &str, v: &T) -> Res
     storage.put(path, &b)
 }
 
-/// Атомарно переключить таблицу на версию `version` (точка фиксации).
+/// Atomically switch the table to version `version` (the commit point).
 pub fn publish_current(storage: &dyn Storage, table: &str, version: u64) -> Result<()> {
     storage.put_atomic(&current_path(table), format!("{version}\n").as_bytes())
 }

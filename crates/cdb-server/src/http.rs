@@ -1,8 +1,8 @@
-//! Минимальный HTTP/1.1-сервер на потоках: keep-alive, Content-Length и chunked, gzip запросов и ответов,
-//! ограничение размера тела, ограничение числа одновременно выполняемых запросов с очередью и отказом 429.
+//! Minimal thread-based HTTP/1.1 server: keep-alive, Content-Length and chunked, gzip for requests and responses,
+//! body size limit, a limit on concurrently executing requests with a queue and 429 rejection.
 //!
-//! Почему свой, а не hyper/tokio: обработчики запросов — синхронные вычисления на пуле ядра (rayon);
-//! асинхронный рантайм здесь только добавил бы переключения. Поток на соединение ограничен `max_connections`.
+//! Why a custom one rather than hyper/tokio: request handlers are synchronous computations on the core pool (rayon);
+//! an async runtime would only add context switches here. One thread per connection, bounded by `max_connections`.
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 #[derive(Debug)]
 pub struct Request {
     pub method: String,
-    /// Путь без строки запроса, с раскодированными %XX.
+    /// Path without the query string, with %XX decoded.
     pub path: String,
     pub query: Vec<(String, String)>,
     pub headers: Vec<(String, String)>,
@@ -74,9 +74,9 @@ pub struct Limits {
     pub max_connections: usize,
 }
 
-/// Семафор с очередью: не больше `max_inflight` выполняемых запросов, не больше `max_queue` ожидающих.
+/// Semaphore with a queue: at most `max_inflight` executing requests, at most `max_queue` waiting.
 pub struct Gate {
-    state: Mutex<(usize, usize)>, // (выполняется, ждёт)
+    state: Mutex<(usize, usize)>, // (executing, waiting)
     cv: Condvar,
     limits: Limits,
 }
@@ -215,7 +215,7 @@ fn read_request(r: &mut BufReader<TcpStream>, limits: &Limits) -> Result<Request
             let n = usize::from_str_radix(sz.trim().split(';').next().unwrap_or("0"), 16)
                 .map_err(|_| ReadErr::Bad(400, "bad chunk size".into()))?;
             if n == 0 {
-                // хвостовые заголовки до пустой строки
+                // trailing headers up to the empty line
                 loop {
                     let mut t = String::new();
                     if r.read_line(&mut t).unwrap_or(0) == 0 || t.trim().is_empty() {
@@ -239,7 +239,7 @@ fn read_request(r: &mut BufReader<TcpStream>, limits: &Limits) -> Result<Request
     } else if let Some(cl) = get("content-length") {
         let n: usize = cl.parse().map_err(|_| ReadErr::Bad(400, "bad content-length".into()))?;
         if n > limits.max_body {
-            // тело нужно дочитать или закрыть соединение; закрываем
+            // the body must be read to the end or the connection closed; we close
             return Err(ReadErr::Bad(
                 413,
                 format!("request body is larger than the limit of [{}] bytes", limits.max_body),
@@ -420,7 +420,7 @@ fn handle_conn(stream: TcpStream, handler: Handler, gate: Arc<Gate>, limits: Lim
     }
 }
 
-/// Запустить сервер; возвращается, когда `stop` становится истинным.
+/// Start the server; returns when `stop` becomes true.
 pub fn serve(addr: &str, handler: Handler, limits: Limits, stop: Arc<AtomicBool>) -> std::io::Result<()> {
     let listener = TcpListener::bind(addr)?;
     listener.set_nonblocking(true)?;

@@ -1,6 +1,6 @@
-//! Агрегации sum/min/max/avg/count/stats и приблизительное число уникальных, с группировкой по
-//! keyword-колонкам. Группировка идёт по кодам словаря сегмента; строки ключей восстанавливаются
-//! один раз на группу при слиянии сегментов. Частичные состояния сливаемы (шарды, реплики).
+//! Aggregations sum/min/max/avg/count/stats and approximate distinct count, grouped by
+//! keyword columns. Grouping works on segment dictionary codes; key strings are restored
+//! once per group when merging segments. Partial states are mergeable (shards, replicas).
 use crate::expr::{CompiledExpr, Expr};
 use crate::hll::Hll;
 use crate::scan::SegmentView;
@@ -23,13 +23,13 @@ pub enum AggFunc {
     Max,
     Avg,
     Stats,
-    /// Приблизительное число уникальных (HyperLogLog).
+    /// Approximate distinct count (HyperLogLog).
     CountDistinct,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum AggArg {
-    /// Все строки (только для Count).
+    /// All rows (Count only).
     Star,
     Col(u32),
     Expr(Expr),
@@ -41,12 +41,12 @@ pub struct AggSpec {
     pub arg: AggArg,
 }
 
-/// Сливаемое частичное состояние одной агрегации.
+/// Mergeable partial state of a single aggregation.
 #[derive(Clone, Debug)]
 pub struct AggState {
     pub count: u64,
     pub sum: f64,
-    /// Точная сумма для long-колонок.
+    /// Exact sum for long columns.
     pub isum: i128,
     pub min: f64,
     pub max: f64,
@@ -110,11 +110,11 @@ impl AggState {
     }
 }
 
-/// Итоговое значение агрегации.
+/// Final value of an aggregation.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AggOut {
     Count(u64),
-    /// `None` — не было ни одного значения.
+    /// `None` — there was not a single value.
     Float(Option<f64>),
     Int(Option<i64>),
     Stats {
@@ -127,13 +127,13 @@ pub enum AggOut {
     Distinct(f64),
 }
 
-/// Хеш числового значения для HLL: −0 и +0 считаются одним значением.
+/// Hash of a numeric value for HLL: −0 and +0 are treated as one value.
 #[inline]
 pub fn num_hash(v: f64) -> u64 {
     hash_u64(if v == 0.0 {
         0
     } else if v.is_nan() {
-        0x7ff8_0000_0000_0000 // все NaN — одно значение
+        0x7ff8_0000_0000_0000 // all NaNs are one value
     } else {
         v.to_bits()
     })
@@ -175,7 +175,7 @@ pub fn finalize(spec: &AggSpec, st: &AggState, int_col: bool) -> AggOut {
 
 pub type GroupKey = Vec<Option<Vec<u8>>>;
 
-/// Частичный результат сегмента: группы со строковыми ключами и состояниями.
+/// Partial result of a segment: groups with string keys and states.
 pub struct Partial {
     pub groups: HashMap<GroupKey, Vec<AggState>>,
 }
@@ -190,7 +190,7 @@ enum Arg {
 
 const NULL_GROUP_BYTES: usize = 96;
 
-/// Агрегировать строки `sel` сегмента. `budget` — резерв памяти запроса под таблицу групп.
+/// Aggregate the `sel` rows of a segment. `budget` — query memory reserve for the group table.
 pub fn segment_agg(
     view: &SegmentView,
     sel: &RoaringBitmap,
@@ -228,7 +228,7 @@ pub fn segment_agg(
             }
         });
     }
-    // колонки группировки: код null = dict_count (отдельная группа)
+    // grouping columns: null code = dict_count (a separate group)
     let mut gcols: Vec<(Option<Arc<ColumnMeta>>, u64)> = Vec::new();
     let mut radix: u128 = 1;
     for g in group_by {
@@ -254,9 +254,9 @@ pub fn segment_agg(
         .filter(|x| x.1 > 0)
         .collect();
 
-    // Быстрый путь группировки: одна keyword-колонка с небольшим словарём и агрегаты по double-колонкам.
-    // Состояния лежат плоскими массивами по коду группы (сумма, счётчик, min, max), без хеш-таблиц и без
-    // общей «толстой» структуры состояния — внутренний цикл сводится к `sum[code[i]] += v[i]`.
+    // Fast grouping path: one keyword column with a small dictionary and aggregates over double columns.
+    // States live in flat arrays indexed by group code (sum, count, min, max), without hash tables and without
+    // a common "fat" state struct — the inner loop boils down to `sum[code[i]] += v[i]`.
     let fast: Option<Vec<(u64, Vec<AggState>)>> = match gcols.as_slice() {
         [(Some(gm), card)]
             if *card <= 1 << 16
@@ -282,7 +282,7 @@ pub fn segment_agg(
     let all_blocks = blocks;
     let blocks: &[(usize, u64)] = if fast.is_some() { &[] } else { &all_blocks };
 
-    // быстрый путь count_distinct по keyword без фильтра: достаточно словаря, строки не читаем
+    // fast count_distinct path over a keyword with no filter: the dictionary is enough, rows are not read
     let dict_only: Vec<bool> = aggs
         .iter()
         .zip(&args)
@@ -295,7 +295,7 @@ pub fn segment_agg(
         })
         .collect();
 
-    // Таблица групп потока: ключ → плотный индекс; состояния лежат одним массивом (группа × агрегат).
+    // Per-thread group table: key → dense index; states are stored in one array (group × aggregate).
     struct Local {
         dense: Vec<u32>,
         hash: HashMap<u64, u32>,
@@ -367,7 +367,7 @@ pub fn segment_agg(
                 if !full {
                     rows_buf.extend(sel.range(r.clone()).map(|x| x - r.start));
                 }
-                // ключи групп для строк блока
+                // group keys for the block's rows
                 let single = gcols.is_empty();
                 if !single {
                     gkeys.clear();
@@ -394,7 +394,7 @@ pub fn segment_agg(
                     }
                 }
                 let before = local.keys.len();
-                // плотные индексы групп для выбранных строк; без группировки — единственная группа 0
+                // dense group indexes for the selected rows; without grouping — the single group 0
                 if single {
                     local.index(0, na);
                 } else {
@@ -422,7 +422,7 @@ pub fn segment_agg(
                     if dict_only[ai] {
                         continue;
                     }
-                    // обход выбранных строк: f(индекс в блоке)
+                    // walk over the selected rows: f(index within block)
                     macro_rules! for_rows {
                         (|$i:ident| $body:block) => {
                             if full {
@@ -452,8 +452,8 @@ pub fn segment_agg(
                         Arg::Num(m) => {
                             let bm = &m.blocks[b];
                             let is_int = m.ty == ColType::I64;
-                            // блок выбран целиком → count/sum/min/max/avg/stats берутся из метаданных блока,
-                            // сами данные не читаются и не распаковываются
+                            // block fully selected → count/sum/min/max/avg/stats come from block metadata,
+                            // the data itself is neither read nor decompressed
                             if single && full && !distinct {
                                 let s = state!(0);
                                 s.count += (n as u32 - bm.null_count) as u64;
@@ -478,7 +478,7 @@ pub fn segment_agg(
                             }
                             let blk = reader.block(m, b)?;
                             if !full && (cnt as usize) * 16 <= n && !distinct {
-                                // выбранных строк мало: точечный доступ без распаковки блока
+                                // few rows selected: point access without decompressing the block
                                 for &ri in &rows_buf {
                                     let i = ri as usize;
                                     if is_int {
@@ -508,7 +508,7 @@ pub fn segment_agg(
                                         }
                                     });
                                 } else if single && full {
-                                    // векторные ядра по целому блоку
+                                    // vector kernels over the whole block
                                     let (sum, c) = simd::sum_f64(&fv, valid.as_ref());
                                     let s = state!(0);
                                     s.sum += sum;
@@ -530,8 +530,8 @@ pub fn segment_agg(
                             let blk = reader.block(m, b)?;
                             let valid = blk.validity();
                             if distinct && single {
-                                // без группировки: отмечаем встреченные коды в битовой карте словаря, а строки
-                                // словаря хешируем один раз на код после прохода (а не на каждую строку)
+                                // without grouping: mark the codes seen in the dictionary bitmap, and hash the dictionary
+                                // strings once per code after the pass (not per row)
                                 stage::timed(Stage::Decode, || blk.decode_u32(&mut codes32))?;
                                 let card = m.kw.map_or(0, |k| k.dict_count) as usize;
                                 let seen = kw_seen[ai].get_or_insert_with(|| Bitmap::new(card, false));
@@ -575,7 +575,7 @@ pub fn segment_agg(
                                 return Err(Error::corrupt("evaluator missing"));
                             };
                             if !full && (cnt as usize) * 16 <= n {
-                                // в блоке выбрано мало строк: выражение считается только по ним (точечное чтение колонок)
+                                // few rows selected in the block: the expression is computed only over them (point column reads)
                                 let (vals, valid) = ev.eval_num_rows(view, b, &rows_buf)?;
                                 for (k, ri) in rows_buf.iter().enumerate() {
                                     if valid.is_none_or(|v| v.get(k)) {
@@ -639,7 +639,7 @@ pub fn segment_agg(
         })
     });
 
-    // слияние частей сегмента по коду группы — в ту же плоскую таблицу, без выделений на группу
+    // merge segment parts by group code — into the same flat table, with no per-group allocations
     let mut total = Local {
         dense: if dense_ok {
             vec![0u32; radix as usize]
@@ -659,7 +659,7 @@ pub fn segment_agg(
             }
         }
     }
-    // count_distinct по словарю целиком
+    // count_distinct over the whole dictionary
     for (ai, arg) in args.iter().enumerate() {
         if let (true, Arg::Kw(m)) = (dict_only[ai], arg) {
             if !sel.is_empty() {
@@ -679,7 +679,7 @@ pub fn segment_agg(
             .map(|k| (*k, it.by_ref().take(na).collect()))
             .collect(),
     };
-    // коды групп → строки (каждая строка словаря читается один раз)
+    // group codes → strings (each dictionary string is read once)
     let mut dict_cache: Vec<HashMap<u64, Vec<u8>>> = gcols.iter().map(|_| HashMap::new()).collect();
     let mut groups: HashMap<GroupKey, Vec<AggState>> = HashMap::with_capacity(merged.len());
     for (mut k, states) in merged {
@@ -704,7 +704,7 @@ pub fn segment_agg(
     Ok(Partial { groups })
 }
 
-/// Плоские аккумуляторы одного агрегата по коду группы.
+/// Flat accumulators of one aggregate indexed by group code.
 struct DenseAcc {
     cnt: Vec<u64>,
     sum: Vec<f64>,
@@ -712,8 +712,8 @@ struct DenseAcc {
     max: Vec<f64>,
 }
 
-/// Группировка по одной keyword-колонке с плотными массивами состояний (см. вызов).
-/// Группа `card - 1` — строки с null в колонке группировки.
+/// Grouping by a single keyword column with dense state arrays (see the call site).
+/// Group `card - 1` — rows with null in the grouping column.
 #[allow(clippy::too_many_arguments)]
 fn dense_group(
     view: &SegmentView,
@@ -779,14 +779,14 @@ fn dense_group(
                         }
                     }
                 }
-                // коды берутся из файла: защищаемся от значений вне словаря, чтобы индексация не паниковала
+                // codes are taken from the file: guard against values outside the dictionary so indexing does not panic
                 if gid.iter().any(|g| *g as usize >= card) {
                     return Err(Error::corrupt("dictionary code out of range in group column"));
                 }
                 hist.clear();
-                // серии одинаковых кодов (данные часто отсортированы по измерениям): если серий мало,
-                // агрегаты считаются по сериям — сумма серии в регистрах (векторное ядро), одно обновление
-                // состояния группы на серию вместо зависимости «запись → чтение» на каждой строке
+                // runs of equal codes (data is often sorted by dimensions): if there are few runs,
+                // aggregates are computed per run — the run sum in registers (vector kernel), one group state
+                // update per run instead of a "write → read" dependency on every row
                 runs.clear();
                 if full {
                     let mut st = 0usize;
@@ -856,7 +856,7 @@ fn dense_group(
                                     (simd::sum_f64(vals, None).0, vals.len() as u64, mn, mx)
                                 }
                                 Some(v) => {
-                                    // пропуски: выбор без ветвлений по биту карты, 4 независимых аккумулятора
+                                    // gaps: branch-free selection by the bitmap bit, 4 independent accumulators
                                     let w = v.words();
                                     let (mut acc4, mut c, mut mn, mut mx) =
                                         ([0.0f64; 4], 0u64, f64::INFINITY, f64::NEG_INFINITY);
@@ -889,8 +889,8 @@ fn dense_group(
                     }
                     match (&valid, full) {
                         (None, true) if !mm => {
-                            // без пропусков счётчик значений равен числу строк группы в блоке — его даёт
-                            // гистограмма блока, а в цикле остаётся одно сложение на строку
+                            // with no gaps the value count equals the number of group rows in the block — the block
+                            // histogram provides it, and the loop keeps just one addition per row
                             for (g, v) in gid.iter().zip(&fv) {
                                 acc.sum[*g as usize] += *v;
                             }
@@ -906,7 +906,7 @@ fn dense_group(
                             block_hist = true;
                         }
                         (Some(v), true) if !mm => {
-                            // пропуски: вклад null обнуляется маской, без ветвления на строку
+                            // gaps: the null contribution is zeroed by a mask, with no per-row branch
                             for (w, (gs, vs)) in gid.chunks(64).zip(fv.chunks(64)).enumerate() {
                                 let bits = v.words()[w];
                                 for (k, (g, x)) in gs.iter().zip(vs).enumerate() {
@@ -928,7 +928,7 @@ fn dense_group(
                     }
                     if block_hist {
                         if hist.is_empty() {
-                            // гистограмма групп блока считается один раз на блок
+                            // the block's group histogram is computed once per block
                             hist.resize(card, 0);
                             for g in &gid {
                                 hist[*g as usize] += 1;

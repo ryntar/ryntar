@@ -1,4 +1,4 @@
-# Отдельный от workspace стенд: проверка масштабируемости метаданных Parquet на 2000 колонок (ADR-0001).
+# Standalone bench outside the workspace: checks Parquet metadata scalability at 2000 columns (ADR-0001).
 [package]
 name = "parquet-check"
 version = "0.0.0"

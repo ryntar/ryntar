@@ -1,16 +1,16 @@
-# ADR-0003. Целые и keyword
+# ADR-0003. Integers and keyword
 
-**Целые.** CONST / FOR + bit-packing / DELTA / RLE, выбор по статистике блока (min, max, дельты, число серий).
-FOR предпочитается, пока альтернатива не меньше на 20%: только CONST и FOR дают точечный доступ за O(1).
-Измерено: FOR decode 0,54 нс/значение, DELTA 0,83, RLE 0,13; отсортированные метки времени — 0,375 байт/значение,
-серии — 0,005. Bit-packing написан безопасным кодом (0,39 нс/значение) — `unsafe` не понадобился.
+**Integers.** CONST / FOR + bit-packing / DELTA / RLE, chosen from block statistics (min, max, deltas, number of runs).
+FOR is preferred unless the alternative is at least 20% smaller: only CONST and FOR give O(1) point access.
+Measured: FOR decode 0.54 ns/value, DELTA 0.83, RLE 0.13; sorted timestamps — 0.375 bytes/value,
+runs — 0.005. Bit-packing is written in safe code (0.39 ns/value) — `unsafe` was not needed.
 
-**Keyword.** Словарь на сегмент, отсортированный по байтам: порядок кодов = порядок строк, поэтому диапазон строк
-превращается в диапазон кодов, а сортировка при равенстве — в сравнение кодов. Коды — колонка целых (bit-packing,
-RLE для колонок ключа сортировки). Словарь хранится чанками по 1024 строки с индексом первых ключей: строка по коду и
-код по строке находятся чтением одного чанка, словарь из 10 млн ключей не нужно грузить целиком.
-Обратный индекс (Roaring на значение) строится автоматически при кардинальности ≤ max(1024, rows/16);
-bloom-фильтр (10 бит/значение) — по флагу колонки и всегда для ключа документа.
+**Keyword.** A per-segment dictionary sorted by bytes: code order = string order, so a string range
+becomes a code range, and sorting on equality becomes a comparison of codes. Codes are an integer column (bit-packing,
+RLE for sort-key columns). The dictionary is stored in chunks of 1024 strings with an index of first keys: a string by code and a
+code by string are found by reading one chunk, so a dictionary of 10M keys need not be loaded entirely.
+The inverted index (Roaring per value) is built automatically when cardinality ≤ max(1024, rows/16);
+a bloom filter (10 bits/value) is built per the column flag and always for the document key.
 
-**Альтернативы.** FSST/фронт-кодирование словаря (лучше сжатие длинных строк, но сложнее точечный доступ) — отложено.
-Глобальный словарь таблицы — отклонён: ломает неизменяемость сегментов и атомарную публикацию.
+**Alternatives.** FSST/front-coding of the dictionary (better compression of long strings, but point access is harder) — deferred.
+A global table dictionary — rejected: it breaks segment immutability and atomic publication.

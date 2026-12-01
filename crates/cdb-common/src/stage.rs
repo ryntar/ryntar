@@ -1,5 +1,5 @@
-//! Учёт времени по стадиям запроса (чтение, декодирование, фильтр, сортировка, агрегация, выборка страницы).
-//! Счётчики потоко-локальные: рабочая задача снимает разницу «до/после» и добавляет её в профиль запроса.
+//! Time accounting by query stage (read, decode, filter, sort, aggregation, page fetch).
+//! Counters are thread-local: a worker task takes the "before/after" difference and adds it to the query profile.
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -29,7 +29,7 @@ pub fn add(stage: Stage, ns: u64) {
     });
 }
 
-/// Замерить замыкание и отнести время к стадии.
+/// Time a closure and attribute the time to a stage.
 #[inline]
 pub fn timed<T>(stage: Stage, f: impl FnOnce() -> T) -> T {
     let t = Instant::now();
@@ -42,7 +42,7 @@ pub fn snapshot() -> [u64; 6] {
     LOCAL.with(|l| l.get())
 }
 
-/// Профиль одного запроса: суммы по стадиям со всех рабочих потоков.
+/// Profile of a single query: sums by stage across all worker threads.
 #[derive(Default, Debug)]
 pub struct Profile {
     ns: [AtomicU64; 6],
@@ -51,7 +51,7 @@ impl Profile {
     pub fn new() -> Self {
         Self::default()
     }
-    /// Выполнить листовую задачу и добавить её времена в профиль.
+    /// Run a leaf task and add its times to the profile.
     pub fn scope<T>(&self, f: impl FnOnce() -> T) -> T {
         let before = snapshot();
         let r = f();

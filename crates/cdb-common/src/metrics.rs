@@ -1,4 +1,4 @@
-//! Метрики на атомиках и экспорт в текстовом формате Prometheus.
+//! Atomic-based metrics and export in the Prometheus text format.
 use std::fmt::Write;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
@@ -9,15 +9,15 @@ const STRIPES: usize = 16;
 struct Padded(AtomicU64);
 
 thread_local! {
-    /// Номер полосы потока: потоки пишут в разные кэш-линии, счётчик на горячем пути не становится
-    /// точкой ложного (и истинного) разделения кэш-линий между ядрами.
+    /// Thread lane number: threads write to different cache lines, so the counter on the hot path does not become
+    /// a point of false (and true) cache-line sharing between cores.
     static STRIPE: usize = {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         (NEXT.fetch_add(1, Ordering::Relaxed) as usize) % STRIPES
     };
 }
 
-/// Счётчик из 16 выровненных по кэш-линии полос; `get` суммирует полосы.
+/// Counter of 16 cache-line-aligned lanes; `get` sums the lanes.
 pub struct Counter([Padded; STRIPES]);
 impl Default for Counter {
     fn default() -> Self {
@@ -60,9 +60,9 @@ impl Gauge {
     }
 }
 
-const NB: usize = 28; // границы 2^i микросекунд: 1 мкс … ~134 с
+const NB: usize = 28; // bounds of 2^i microseconds: 1 us … ~134 s
 
-/// Гистограмма задержек с экспоненциальными корзинами.
+/// Latency histogram with exponential buckets.
 pub struct Histogram {
     buckets: [AtomicU64; NB],
     sum_ns: AtomicU64,
@@ -98,7 +98,7 @@ impl Histogram {
     pub fn count(&self) -> u64 {
         self.count.load(Ordering::Relaxed)
     }
-    /// Корзины (не накопленные), сумма в секундах, число наблюдений.
+    /// Buckets (not cumulative), sum in seconds, number of observations.
     pub fn snapshot(&self) -> ([u64; NB], f64, u64) {
         let mut b = [0u64; NB];
         for (i, x) in self.buckets.iter().enumerate() {
@@ -106,7 +106,7 @@ impl Histogram {
         }
         (b, self.sum_ns.load(Ordering::Relaxed) as f64 / 1e9, self.count())
     }
-    /// Оценка квантиля по верхней границе корзины, секунды.
+    /// Quantile estimate by the bucket's upper bound, seconds.
     pub fn quantile(&self, q: f64) -> f64 {
         let total = self.count();
         if total == 0 {
@@ -137,7 +137,7 @@ impl Histogram {
 
 macro_rules! metrics {
     ($( $kind:ident $name:ident $help:literal ),* $(,)?) => {
-        /// Все метрики процесса. Статические → обновление без блокировок и выделений.
+        /// All process metrics. Static → updates without locks or allocations.
         pub struct Metrics { $(pub $name: $kind),* }
         pub static METRICS: Metrics = Metrics { $($name: $kind::new()),* };
         impl Metrics {

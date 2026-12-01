@@ -1,5 +1,5 @@
-//! Стабильность: блокировка каталога, сбои чтения, «диск полон», бюджет памяти, длительный цикл (soak),
-//! стресс параллельной загрузки / запросов / слияний, крайние случаи сверки с эталоном.
+//! Stability: directory locking, read failures, "disk full", memory budget, long-running cycle (soak),
+//! stress of concurrent loading / queries / merges, edge cases of reference cross-checking.
 mod common;
 use cdb_common::mem::{MemoryBudget, Pool};
 use cdb_common::Error;
@@ -118,38 +118,38 @@ fn second_writer_is_rejected_readers_are_not() {
     .unwrap();
     let rows = gen_rows(300, 1, "a-");
     t.write(&batch(&rows)).unwrap();
-    // второй пишущий объект (в том числе из другого процесса — блокировка файловая) отвергается
+    // a second writing object (including from another process — the lock is file-based) is rejected
     let fs2: Arc<dyn Storage> = Arc::new(LocalFs::with_options(&dir, false, false).unwrap());
     let e = Table::open(fs2.clone(), "t", BlockCache::unbounded(1 << 20), ctx.clone())
         .err()
-        .expect("должен быть отказ");
+        .expect("a refusal was expected");
     assert!(
         matches!(e, Error::Unavailable(_)) && e.to_string().contains("locked"),
         "{e}"
     );
-    // читатель открывается, ничего не удаляет и не может писать
+    // a reader opens, deletes nothing and cannot write
     let files = fs.list("t").unwrap();
     let txn = t.begin();
-    txn.stage(&batch(&gen_rows(100, 2, "staged-"))).unwrap(); // подготовленные, но не опубликованные файлы
+    txn.stage(&batch(&gen_rows(100, 2, "staged-"))).unwrap(); // prepared but unpublished files
     let ro = Table::open_read_only(fs2.clone(), "t", BlockCache::unbounded(1 << 20), ctx.clone()).unwrap();
     assert!(
         fs.list("t").unwrap().len() > files.len(),
-        "читатель не тронул чужие подготовленные файлы"
+        "the reader did not touch foreign prepared files"
     );
     assert_eq!(ro.snapshot().live_rows(), 300);
     assert!(ro.write(&batch(&rows)).unwrap_err().to_string().contains("read-only"));
     assert!(ro.delete(&Pred::All).is_err() && ro.compact(0, &[1, 2]).is_err());
     txn.commit().unwrap();
     drop(t);
-    // после закрытия писателя каталог снова можно открыть на запись
+    // after the writer is closed the directory can be opened for writing again
     let t = Table::open(fs2, "t", BlockCache::unbounded(1 << 20), ctx).unwrap();
     assert_eq!(t.snapshot().live_rows(), 400);
     drop(t);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// Ошибки чтения, повреждённые блоки и медленный диск под живой таблицей: ошибка или верный ответ, никогда не паника
-/// и никогда не тихо неверные данные; после исчезновения сбоя таблица работает без переоткрытия.
+/// Read errors, corrupted blocks and a slow disk under a live table: an error or a correct answer, never a panic
+/// and never silently wrong data; once the failure disappears the table works without reopening.
 #[test]
 fn read_faults_give_errors_not_wrong_answers() {
     let mem = Arc::new(MemStorage::new());
@@ -176,7 +176,7 @@ fn read_faults_give_errors_not_wrong_answers() {
         rows: model.values().cloned().collect(),
     };
     let (topn, aggs) = sample_queries();
-    // 1. ошибки ввода-вывода после N чтений (кэш блоков отключён, чтобы каждое обращение шло в хранилище)
+    // 1. I/O errors after N reads (block cache disabled so that every access goes to storage)
     let t = Table::open(faulty.clone(), "t", BlockCache::unbounded(0), ctx.clone()).unwrap();
     let (mut failed, mut ok) = (0, 0);
     for n in [0i64, 1, 2, 5, 9, 17, 40, 90, 200] {
@@ -194,17 +194,17 @@ fn read_faults_give_errors_not_wrong_answers() {
             }
         }
         faulty.fail_reads_after(-1);
-        check(&t, &model, &format!("после сбоя чтения (n={n}) таблица работает"));
+        check(&t, &model, &format!("after a read failure (n={n}) the table works"));
     }
-    assert!(failed > 20, "сбоев {failed}, успешных {ok}");
-    // 2. повреждение данных при чтении: каждое k-е чтение портится
+    assert!(failed > 20, "failures {failed}, successes {ok}");
+    // 2. data corruption on read: every k-th read is corrupted
     let (mut corrupt, mut good) = (0, 0);
     for k in [1i64, 2, 3, 7, 50] {
         faulty.corrupt_every(k);
         for q in &topn {
             match t.topn(q) {
                 Ok(r) => {
-                    assert_eq!(r, naive.topn(q), "тихо неверный ответ при повреждении (k={k})");
+                    assert_eq!(r, naive.topn(q), "silently wrong answer under corruption (k={k})");
                     good += 1;
                 }
                 Err(e) => {
@@ -215,7 +215,7 @@ fn read_faults_give_errors_not_wrong_answers() {
         }
         for q in &aggs {
             match t.agg(q) {
-                Ok(r) => assert_agg_eq(&r, &naive.agg(q), "агрегат при повреждении"),
+                Ok(r) => assert_agg_eq(&r, &naive.agg(q), "aggregate under corruption"),
                 Err(e) => assert!(matches!(e, Error::Corrupt(_)), "{e}"),
             }
         }
@@ -223,16 +223,16 @@ fn read_faults_give_errors_not_wrong_answers() {
     faulty.corrupt_every(0);
     assert!(
         corrupt > 20 && good > 0,
-        "обнаружено повреждений {corrupt}, верных ответов {good}"
+        "corruptions detected {corrupt}, correct answers {good}"
     );
-    check(&t, &model, "после повреждений");
-    // открытие таблицы при повреждённом чтении — тоже ошибка, а не паника
+    check(&t, &model, "after corruptions");
+    // opening a table with corrupted reads is also an error, not a panic
     faulty.corrupt_every(1);
     assert!(Table::open_read_only(faulty.clone(), "t", BlockCache::unbounded(0), ctx.clone()).is_err());
     faulty.corrupt_every(0);
-    // 3. медленный диск: ответы верные
+    // 3. slow disk: answers are correct
     faulty.set_read_delay(Duration::from_micros(300));
-    check(&t, &model, "медленный диск");
+    check(&t, &model, "slow disk");
     faulty.set_read_delay(Duration::ZERO);
 }
 
@@ -266,24 +266,24 @@ fn disk_full_fails_cleanly_and_recovers() {
         assert_eq!(
             mem.list("t").unwrap(),
             files,
-            "при свободных {free} байт остались недописанные файлы"
+            "with {free} bytes free, partially written files remained"
         );
         assert_eq!(t.version(), 2);
-        check(&t, &model, "после «диск полон»");
-        // слияние и удаление при полном диске тоже завершаются ошибкой без вреда
+        check(&t, &model, "after \"disk full\"");
+        // merge and delete on a full disk also fail with an error, without harm
         if free < 5_000 {
             assert!(t.delete(&Pred::Eq(1, Value::str("alpha"))).is_err());
             assert_eq!(t.version(), 2);
         }
     }
-    // место появилось — та же загрузка проходит
+    // space has appeared — the same load succeeds
     faulty.set_disk_full_mode(true, i64::MAX / 4);
     t.write(&batch(&more)).unwrap();
     upsert(&mut model, &more);
-    check(&t, &model, "после освобождения места");
+    check(&t, &model, "after space was freed");
 }
 
-/// Бюджет памяти: трекер не превышает лимит ни в одном сценарии; при нехватке — ошибка MemoryExceeded.
+/// Memory budget: the tracker never exceeds the limit in any scenario; on shortage — a MemoryExceeded error.
 #[test]
 fn memory_budget_is_never_exceeded() {
     let limit = 24 << 20;
@@ -320,12 +320,12 @@ fn memory_budget_is_never_exceeded() {
             Err(e) => {
                 assert!(
                     matches!(e, Error::MemoryExceeded { .. }),
-                    "ожидалась ошибка бюджета, получено: {e}"
+                    "a budget error was expected, got: {e}"
                 );
                 rejected += 1;
             }
         };
-        // загрузка батчами от маленьких до заведомо не помещающихся в квоту загрузки
+        // loading in batches from small to ones certain not to fit into the ingest quota
         for (i, n) in [2_000usize, 8_000, 20_000, 60_000, 150_000, 5_000]
             .into_iter()
             .enumerate()
@@ -338,7 +338,7 @@ fn memory_budget_is_never_exceeded() {
         let (topn, aggs) = sample_queries();
         for round in 0..3 {
             for q in &topn {
-                // большие страницы и тяжёлые сортировки, в т.ч. заведомо слишком большой запрос
+                // large pages and heavy sorts, including a query certain to be too large
                 let mut q = q.clone();
                 q.limit = [50, 5_000, 2_000_000][round];
                 note(t.topn(&q).map(|_| ()));
@@ -346,7 +346,7 @@ fn memory_budget_is_never_exceeded() {
             for q in &aggs {
                 note(t.agg(q).map(|_| ()));
             }
-            // группировка с большим числом групп (по уникальному ключу документа)
+            // grouping with a large number of groups (by the unique document key)
             note(
                 t.agg(&AggQuery {
                     filter: Pred::All,
@@ -363,20 +363,24 @@ fn memory_budget_is_never_exceeded() {
         stop.store(true, Ordering::Relaxed);
     });
     let peak = peak.load(Ordering::Relaxed);
-    assert!(peak <= limit, "пик учтённой памяти {peak} > лимита {limit}");
+    assert!(peak <= limit, "peak tracked memory {peak} > limit {limit}");
     assert!(
         ok > 10 && rejected > 3,
-        "успешных {ok}, отклонённых по памяти {rejected}"
+        "successes {ok}, rejected for memory {rejected}"
     );
-    assert_eq!(budget.pool_used(Pool::Query), 0, "память запросов возвращена");
-    assert_eq!(budget.pool_used(Pool::Ingest), 0, "память загрузки возвращена");
+    assert_eq!(budget.pool_used(Pool::Query), 0, "query memory returned");
+    assert_eq!(budget.pool_used(Pool::Ingest), 0, "ingest memory returned");
     drop(t);
-    assert_eq!(budget.used(), 0, "после закрытия таблицы трекер возвращается к нулю");
+    assert_eq!(
+        budget.used(),
+        0,
+        "after the table is closed the tracker returns to zero"
+    );
 }
 
-/// Длительный цикл: загрузка → публикация → запросы → удаления → слияния → уборка старых версий.
-/// Учтённая память, число файлов и открытых дескрипторов выходят на плато; в конце трекер = 0.
-/// По умолчанию 300 циклов; `CDB_SOAK_CYCLES=5000` — длинный прогон.
+/// Long cycle: load → publish → queries → deletes → merges → cleanup of old versions.
+/// Tracked memory, file count and open descriptors reach a plateau; at the end the tracker = 0.
+/// 300 cycles by default; `CDB_SOAK_CYCLES=5000` — a long run.
 #[test]
 fn soak_resources_reach_plateau() {
     let cycles: usize = std::env::var("CDB_SOAK_CYCLES")
@@ -392,12 +396,12 @@ fn soak_resources_reach_plateau() {
     let t = Table::create(fs.clone(), "t", schema(), opts(2), cache, ctx).unwrap();
     let mut model: HashMap<Vec<u8>, Vec<Value>> = HashMap::new();
     let (topn, aggs) = sample_queries();
-    let mut samples: Vec<(usize, usize, usize, u64)> = Vec::new(); // (файлы, дескрипторы, учтённая память, строки)
+    let mut samples: Vec<(usize, usize, usize, u64)> = Vec::new(); // (files, descriptors, tracked memory, rows)
     let mut held = Vec::new();
-    // не меньше 8 точек измерения при любом числе циклов (под санитайзерами циклов меньше)
+    // at least 8 measurement points for any number of cycles (fewer cycles under sanitizers)
     let sample_every = (cycles / 12).max(1);
     for c in 0..cycles {
-        // данные «скользящим окном»: новые ключи приходят, старые удаляются — объём таблицы стабилен
+        // data as a "sliding window": new keys arrive, old ones are deleted — table size is stable
         let rows = gen_rows(200, 1000 + c as u64, &format!("w{:05}-", c));
         t.write(&batch(&rows)).unwrap();
         upsert(&mut model, &rows);
@@ -408,7 +412,7 @@ fn soak_resources_reach_plateau() {
             t.delete(&pred).unwrap();
             model.retain(|k, _| !k.starts_with(old.as_bytes()));
         }
-        // читатели, удерживающие старые версии на несколько циклов
+        // readers holding old versions for several cycles
         if c % 7 == 0 {
             held.push((c, t.snapshot()));
         }
@@ -419,7 +423,7 @@ fn soak_resources_reach_plateau() {
         t.maybe_compact().unwrap();
         t.gc();
         if c % sample_every == sample_every - 1 {
-            check(&t, &model, &format!("цикл {c}"));
+            check(&t, &model, &format!("cycle {c}"));
             samples.push((
                 fs.list("t").unwrap().len(),
                 open_fds(),
@@ -435,24 +439,24 @@ fn soak_resources_reach_plateau() {
     let (first, second) = samples.split_at(n / 2);
     let max =
         |s: &[(usize, usize, usize, u64)], f: fn(&(usize, usize, usize, u64)) -> usize| s.iter().map(f).max().unwrap();
-    // плато: вторая половина прогона не превышает первую больше чем на шум
+    // plateau: the second half of the run does not exceed the first by more than noise
     assert!(
         max(second, |x| x.0) <= max(first, |x| x.0) + 4,
-        "число файлов растёт: {samples:?}"
+        "file count is growing: {samples:?}"
     );
     assert!(
         max(second, |x| x.1) <= max(first, |x| x.1) + 4,
-        "число открытых дескрипторов растёт: {samples:?}"
+        "open descriptor count is growing: {samples:?}"
     );
     assert!(
         max(second, |x| x.2) <= max(first, |x| x.2) * 11 / 10 + (64 << 10),
-        "учтённая память растёт: {samples:?}"
+        "tracked memory is growing: {samples:?}"
     );
     assert!(
         samples.iter().all(|x| x.3 == samples[n - 1].3 || x.3 <= 2000 + 200),
         "{samples:?}"
     );
-    // на диске — только текущая версия
+    // on disk — only the current version
     let snap = t.snapshot();
     let expected = 3 + snap
         .shards
@@ -470,23 +474,23 @@ fn soak_resources_reach_plateau() {
     assert_eq!(
         fs.list("t").unwrap().len(),
         expected,
-        "лишние файлы после {cycles} циклов"
+        "extra files after {cycles} cycles"
     );
     assert!(!fs.list("t").unwrap().iter().any(|f| f.ends_with(".tmp")));
     drop(snap);
     drop(t);
-    assert_eq!(budget.used(), 0, "трекер памяти вернулся к нулю");
+    assert_eq!(budget.used(), 0, "memory tracker returned to zero");
     drop(fs);
     assert!(
         open_fds() <= fds_start + 2,
-        "дескрипторы не закрыты: было {fds_start}, стало {}",
+        "descriptors not closed: was {fds_start}, now {}",
         open_fds()
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// Стресс: параллельные загрузчики, читатели, удаления и фоновые слияния; каждый читатель проверяет
-/// согласованность внутри своего снимка, итог сверяется с моделью.
+/// Stress: concurrent loaders, readers, deletes and background merges; each reader checks
+/// consistency within its snapshot, the result is cross-checked against the model.
 #[test]
 fn concurrent_load_query_merge_delete() {
     let st: Arc<dyn Storage> = Arc::new(MemStorage::new());
@@ -512,7 +516,7 @@ fn concurrent_load_query_merge_delete() {
                 s.spawn(move || {
                     let mut all = Vec::new();
                     for r in 0..rounds as u64 {
-                        // половина строк раунда — обновления собственных прежних ключей
+                        // half of the round's rows are updates of its own earlier keys
                         let mut rows = gen_rows(150, l * 1000 + r, &format!("L{l}r{r:03}-"));
                         if r > 0 {
                             let prev = gen_rows(150, l * 1000 + r - 1, &format!("L{l}r{:03}-", r - 1));
@@ -550,7 +554,7 @@ fn concurrent_load_query_merge_delete() {
                     }],
                 };
                 while !stop.load(Ordering::Relaxed) {
-                    // один снимок — согласованные ответы: total top-N = сумма счётчиков групп; порядок страницы верный
+                    // one snapshot — consistent answers: total top-N = sum of group counts; page order is correct
                     let snap = t.snapshot();
                     let segs = snap.segments(None).unwrap();
                     let a = exec_topn(t.ctx(), t.schema(), &segs, &q).unwrap();
@@ -560,11 +564,11 @@ fn concurrent_load_query_merge_delete() {
                         .iter()
                         .map(|g| if let AggOut::Count(c) = g.1[0] { c } else { 0 })
                         .sum();
-                    assert_eq!(a.total, sum, "версия {}", snap.version());
+                    assert_eq!(a.total, sum, "version {}", snap.version());
                     assert_eq!(a.total, b.total);
                     for w in a.rows.windows(2) {
                         let (x, y) = (w[0].sort_value.as_f64().unwrap(), w[1].sort_value.as_f64().unwrap());
-                        assert!(x > y || (x == y && w[0].key < w[1].key), "порядок страницы нарушен");
+                        assert!(x > y || (x == y && w[0].key < w[1].key), "page order violated");
                     }
                 }
             });
@@ -587,24 +591,24 @@ fn concurrent_load_query_merge_delete() {
     t.delete(&Pred::Eq(2, Value::str("owner-013"))).unwrap();
     let mut model = HashMap::new();
     for rows in &loaded {
-        upsert(&mut model, rows); // ключи загрузчиков не пересекаются, внутри загрузчика порядок сохранён
+        upsert(&mut model, rows); // loaders' keys do not overlap, order is preserved within a loader
     }
     model.retain(|_, r| r[2] != Value::str("owner-013"));
     assert_eq!(t.snapshot().live_rows(), model.len() as u64);
-    check(&t, &model, "итог стресс-теста");
+    check(&t, &model, "stress test result");
     t.compact_all().unwrap();
-    check(&t, &model, "после полного слияния");
+    check(&t, &model, "after full merge");
 }
 
-/// Крайние случаи сверки: пустая таблица, одна строка, только null, 5000 колонок.
+/// Cross-check edge cases: empty table, one row, only null, 5000 columns.
 #[test]
 fn edge_shapes_match_naive() {
     let ctx = ExecCtx::for_tests(4);
     let (topn, aggs) = sample_queries();
     for (label, rows) in [
-        ("пустая таблица", vec![]),
-        ("одна строка", gen_rows(1, 7, "one-")),
-        ("две строки", gen_rows(2, 8, "two-")),
+        ("empty table", vec![]),
+        ("one row", gen_rows(1, 7, "one-")),
+        ("two rows", gen_rows(2, 8, "two-")),
     ] {
         let st: Arc<dyn Storage> = Arc::new(MemStorage::new());
         let t = Table::create(st, "t", schema(), opts(2), BlockCache::unbounded(1 << 20), ctx.clone()).unwrap();
@@ -624,7 +628,7 @@ fn edge_shapes_match_naive() {
         assert!(t.get(b"missing").unwrap().is_none());
         assert_eq!(t.compact_all().unwrap(), 0);
     }
-    // 5000 числовых колонок: значения с NaN, бесконечностями, null и переполнением суммы
+    // 5000 numeric columns: values with NaN, infinities, null and sum overflow
     let ncols = 5000u32;
     let mut cols = vec![col(0, "k", ColType::Keyword)];
     cols.extend((1..=ncols).map(|i| col(i, &format!("c{i}"), ColType::F64)));
@@ -672,10 +676,10 @@ fn edge_shapes_match_naive() {
         schema,
         rows: rows.clone(),
     };
-    // выражение над всеми 5000 колонками: сумма отношений соседних колонок (деление на ноль → null → 0)
-    // Дерево суммы сбалансированное (глубина ~12): эталонная реализация `eval_scalar` рекурсивна и на цепочке
-    // из 2500 слагаемых переполняет стек под AddressSanitizer. Глубокие цепочки в самом движке проверяет
-    // тест `very_deep_expression_does_not_overflow_the_stack`.
+    // expression over all 5000 columns: sum of ratios of adjacent columns (division by zero → null → 0)
+    // The sum tree is balanced (depth ~12): the reference `eval_scalar` is recursive and on a chain
+    // of 2500 terms overflows the stack under AddressSanitizer. Deep chains in the engine itself are checked by
+    // the test `very_deep_expression_does_not_overflow_the_stack`.
     let mut terms: Vec<Expr> = (0..ncols / 2)
         .map(|p| Expr::col(2 * p + 1).div(Expr::col(2 * p + 2)).coalesce(Expr::lit(0.0)))
         .collect();
@@ -709,7 +713,11 @@ fn edge_shapes_match_naive() {
             },
         ],
     };
-    assert_agg_eq(&t.agg(&q).unwrap(), &naive.agg(&q), "5000 колонок: агрегат выражения");
+    assert_agg_eq(
+        &t.agg(&q).unwrap(),
+        &naive.agg(&q),
+        "5000 columns: expression aggregate",
+    );
     let q = TopNQuery {
         filter: Pred::range(10, Some((Value::F64(-50.0), true)), None),
         sort: SortSpec {
@@ -724,11 +732,7 @@ fn edge_shapes_match_naive() {
     assert_eq!(
         t.topn(&q).unwrap(),
         naive.topn(&q),
-        "5000 колонок: сортировка по выражению и строки целиком"
+        "5000 columns: sort by expression and whole rows"
     );
-    assert_eq!(
-        t.get(b"r0042").unwrap().unwrap(),
-        rows[42],
-        "5000 колонок: строка целиком"
-    );
+    assert_eq!(t.get(b"r0042").unwrap().unwrap(), rows[42], "5000 columns: whole row");
 }

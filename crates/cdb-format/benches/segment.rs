@@ -22,7 +22,7 @@ fn write_wide(st: &dyn Storage, path: &str, rows: usize, cols: u32) -> u64 {
 }
 
 fn bench(c: &mut Criterion) {
-    // запись
+    // write
     let rows = 262_144;
     let cols: Vec<Vec<f64>> = (0..8).map(|i| col(rows, i)).collect();
     let dims = StrVec::from_iter((0..rows).map(|i| ["alpha", "beta", "gamma", "delta"][i % 4].as_bytes()));
@@ -52,7 +52,7 @@ fn bench(c: &mut Criterion) {
     }
     g.finish();
 
-    // открытие широкого сегмента и доступ к одной колонке из 2000
+    // open a wide segment and access one column out of 2000
     let dir = std::env::temp_dir().join(format!("cdb-bench-seg-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     for (label, mmap) in [("pread", false), ("mmap", true)] {
@@ -60,7 +60,7 @@ fn bench(c: &mut Criterion) {
         if !fs.exists("wide.seg").unwrap() {
             let bytes = write_wide(&*fs, "wide.seg", 65536, 2000);
             eprintln!(
-                "wide.seg: 65536 строк × 2000 колонок = {:.1} МБ ({:.2} байт/значение)",
+                "wide.seg: 65536 rows × 2000 columns = {:.1} MB ({:.2} bytes/value)",
                 bytes as f64 / 1e6,
                 bytes as f64 / (65536.0 * 2000.0)
             );

@@ -1,12 +1,12 @@
-# ADR-0029. Потоковое слияние сегментов
+# ADR-0029. Streaming segment merge
 
-**Было.** `_forcemerge` перечитывал `_source` всех живых документов шарда, разбирал JSON и собирал новый
-сегмент из документов в памяти. Пик памяти рос с размером шарда: small — 3,2 ГБ; на профиле large
-(≈3 млн док.) сервер в контейнере с лимитом 4 ГБ был убит ядром (OOM, код 137), ES в тех же 4 ГБ — нет.
+**Before.** `_forcemerge` re-read the `_source` of all live documents of a shard, parsed the JSON and built a new
+segment from documents in memory. Peak memory grew with shard size: small — 3.2 GB; on the large profile
+(≈3M docs) the server in a container with a 4 GB limit was killed by the kernel (OOM, code 137), while ES in the same 4 GB was not.
 
-**Стало.** Слияние переносит колонки из doc values исходных сегментов по одной (память — одна колонка),
-`_source` копируется блоками, `_id`/версии/`_ignored`/фигуры — из метаданных сегментов. Порядок строк тот же:
-конкатенация сегментов и стабильная сортировка по `index.sort`, поэтому результаты совпадают бит в бит.
+**Now.** The merge carries over columns from the source segments' doc values one at a time (memory — one column),
+`_source` is copied in blocks, `_id`/versions/`_ignored`/shapes come from segment metadata. The row order is the same:
+concatenation of segments and a stable sort by `index.sort`, so results match bit for bit.
 
-**Замер (small, нативно):** пик памяти 3,2 → 1,5 ГБ; полная загрузка стенда 1 мин 29 с → 1 мин 7 с;
-compare 462/498 без изменений.
+**Measurement (small, native):** peak memory 3.2 → 1.5 GB; full test bench load 1 min 29 s → 1 min 7 s;
+compare 462/498 unchanged.

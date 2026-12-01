@@ -1,6 +1,6 @@
-//! Форматирование значений как в ES.
+//! Value formatting as in ES.
 
-/// Миллисекунды эпохи → `strict_date_optional_time` (UTC, с миллисекундами), как key_as_string у ES.
+/// Epoch milliseconds → `strict_date_optional_time` (UTC, with milliseconds), like ES's key_as_string.
 pub fn date_string(ms: i64) -> String {
     let secs = ms.div_euclid(1000);
     let milli = ms.rem_euclid(1000);
@@ -23,7 +23,7 @@ pub fn date_string(ms: i64) -> String {
     )
 }
 
-/// Дни эпохи → (год, месяц 1..12, день).
+/// Epoch days → (year, month 1..12, day).
 pub fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -36,7 +36,7 @@ pub fn civil_from_days(days: i64) -> (i64, i64, i64) {
     (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
-/// (год, месяц, день) → дни эпохи.
+/// (year, month, day) → epoch days.
 pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
@@ -47,7 +47,7 @@ pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// Начало календарного периода из `months` месяцев (1 — месяц, 3 — квартал, 12 — год), UTC, в мс.
+/// Start of a calendar period of `months` months (1 — month, 3 — quarter, 12 — year), UTC, in ms.
 pub fn month_floor(ms: i64, months: u32) -> i64 {
     let (y, m, _) = civil_from_days(ms.div_euclid(86_400_000));
     let idx = y * 12 + (m - 1);
@@ -55,7 +55,7 @@ pub fn month_floor(ms: i64, months: u32) -> i64 {
     days_from_civil(idx.div_euclid(12), idx.rem_euclid(12) + 1, 1) * 86_400_000
 }
 
-/// Сдвиг на `months` месяцев от начала периода.
+/// Shift by `months` months from the period start.
 pub fn add_months(ms: i64, months: u32) -> i64 {
     let (y, m, _) = civil_from_days(ms.div_euclid(86_400_000));
     let idx = y * 12 + (m - 1) + months as i64;

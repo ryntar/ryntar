@@ -1,33 +1,33 @@
-# План
+# Plan
 
-Ядро аналитической БД: библиотека + бинарник `coredb`. Этапы — как в задании (1–7), после каждого: тесты,
-бенчмарки → `docs/bench.md`, `docs/progress.md`, git commit.
+Analytical DB core: a library plus the `coredb` binary. Stages follow the assignment (1–7); after each one: tests,
+benchmarks → `docs/bench.md`, `docs/progress.md`, git commit.
 
-## Crate-ы
+## Crates
 
-| crate | содержимое |
+| crate | contents |
 |---|---|
-| `cdb-common` | ошибки, конфигурация (CLI → env → TOML → default), логгер, метрики (Prometheus), бюджет памяти, хеши, sysinfo/cgroup |
-| `cdb-codec`  | bit-packing, кодеки целых (const/FOR/delta/RLE), double (ALP-lite/BSS/XOR/RLE/raw), битовые карты, SIMD-ядра с выбором при старте |
-| `cdb-format` | trait `Storage` (локальный диск, mmap, память, сбои), формат сегмента (writer/reader), словари, обратный индекс (Roaring), bloom, кэш блоков, манифесты |
-| `cdb-engine` | батчи (раскладка Arrow), выражения (CSE, регистры), scan/filter/top-N/агрегации/HLL/merge, наивный эталон, таблица, загрузка, слияния, шардинг, репликация/кластер, генератор данных, текст (UTF-8/NFC/collation) |
-| `cdb-cli`    | бинарник `coredb`: `config`, `serve`, `gen`, `bench`, `query` |
+| `cdb-common` | errors, configuration (CLI → env → TOML → default), logger, metrics (Prometheus), memory budget, hashes, sysinfo/cgroup |
+| `cdb-codec`  | bit-packing, integer codecs (const/FOR/delta/RLE), double (ALP-lite/BSS/XOR/RLE/raw), bitmaps, SIMD kernels selected at startup |
+| `cdb-format` | `Storage` trait (local disk, mmap, memory, failures), segment format (writer/reader), dictionaries, inverted index (Roaring), bloom, block cache, manifests |
+| `cdb-engine` | batches (Arrow layout), expressions (CSE, registers), scan/filter/top-N/aggregations/HLL/merge, naive reference, table, loading, merges, sharding, replication/cluster, data generator, text (UTF-8/NFC/collation) |
+| `cdb-cli`    | `coredb` binary: `config`, `serve`, `gen`, `bench`, `query` |
 
 ## ADR
 
-1. Свой формат сегмента вместо Parquet
-2. Кодеки double: ALP-lite против BSS и XOR
-3. Кодеки целых и keyword
-4. Пропуски: dense+bitmap / sparse / отсутствующая колонка
-5. Общее сжатие: lz4 по умолчанию, zstd опцией
-6. Кэш блоков (закодированные блоки) против mmap
-7. Аллокатор
-8. Модель потоков и ввод-вывод (rayon + pread; io_uring отложен)
-9. Свой векторный движок вместо Arrow/DataFusion; раскладка Arrow
-10. Чтение целой строки: точечный доступ к закодированным блокам
-11. Манифест и атомарная публикация
-12. Top-N: отсечение блоков и стабильный порядок по ключу документа
-13. Шардинг и слияние результатов
-14. Репликация файлами; согласование метаданных (Raft) — проект
-15. Запись: идемпотентность, удаления, слияния, восстановление
-16. unsafe и SIMD
+1. Own segment format instead of Parquet
+2. Double codecs: ALP-lite vs BSS and XOR
+3. Integer and keyword codecs
+4. Nulls: dense+bitmap / sparse / missing column
+5. General-purpose compression: lz4 by default, zstd optional
+6. Block cache (encoded blocks) vs mmap
+7. Allocator
+8. Threading and I/O model (rayon + pread; io_uring deferred)
+9. Own vector engine instead of Arrow/DataFusion; Arrow layout
+10. Whole-row reads: point access to encoded blocks
+11. Manifest and atomic publication
+12. Top-N: block pruning and stable order by document key
+13. Sharding and result merging
+14. File-based replication; metadata consensus (Raft) — design
+15. Writes: idempotency, deletes, merges, recovery
+16. unsafe and SIMD

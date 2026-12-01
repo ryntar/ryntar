@@ -1,15 +1,15 @@
-# ADR-0010. Чтение целой строки из 2000 колонок
+# ADR-0010. Reading a whole row of 2000 columns
 
-**Решение.** Отдельного построчного хранилища нет. Строка читается точечным доступом к закодированным блокам:
-для FOR/ALP значение достаётся по смещению бит без распаковки блока (2,7 нс), колонки читаются параллельно.
+**Decision.** There is no separate row-oriented store. A row is read by point access to encoded blocks:
+for FOR/ALP a value is fetched by bit offset without unpacking the block (2.7 ns), and columns are read in parallel.
 
-**Измерено** (200 тыс. строк × 2014 колонок, 10 сегментов): тёплый кэш — 0,77 мс на строку (50 строк страницы со всеми
-колонками ≈ 38 мс); холодный кэш — 7,9 мс на одну строку (до параллельного чтения колонок было 32 мс);
-`get(key)` с поиском по ключу — 1,4 мс тёплый. На узкой таблице (44 колонки) — 0,02 мс тёплый, 0,9 мс холодный.
+**Measured** (200K rows × 2014 columns, 10 segments): warm cache — 0.77 ms per row (a 50-row page with all
+columns ≈ 38 ms); cold cache — 7.9 ms for one row (before parallel column reads it was 32 ms);
+`get(key)` with a key lookup — 1.4 ms warm. On a narrow table (44 columns) — 0.02 ms warm, 0.9 ms cold.
 
-**Альтернатива — построчный «sidecar»** (группы по 16–32 строки, сжатые lz4): одно чтение на строку вместо 2 × 2000,
-но почти удваивает объём на диске (double в построчной раскладке сжимаются плохо) и усложняет слияния. Не реализован:
-текущие цифры укладываются в p99 < 50 мс. Если полная строка станет частым холодным запросом — это следующий шаг.
+**Alternative — a row-oriented "sidecar"** (groups of 16–32 rows, lz4-compressed): one read per row instead of 2 × 2000,
+but it almost doubles the on-disk size (doubles compress poorly in row layout) and complicates merges. Not implemented:
+the current numbers fit within p99 < 50 ms. If a full row becomes a frequent cold query, this is the next step.
 
-**Известное слабое место.** Поиск строки по ключу документа — это сканирование кодов колонки ключа (нет индекса
-«код → строка»): 1,4–6 мс на 10 млн строк.
+**Known weak spot.** Looking up a row by document key is a scan of the key column's codes (there is no
+"code → row" index): 1.4–6 ms on 10M rows.

@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Локальный прод-стенд одной командой: kind (1 control-plane + 3 worker, зоны a/b/c) → образ → Helm → данные стенда.
+# Local prod-like test bench in one command: kind (1 control-plane + 3 workers, zones a/b/c) → image → Helm → test-bench data.
 #   scripts/prodtest/up.sh            TAG=dev SIZE=small
 set -eu
 R=${0:A:h:h:h}

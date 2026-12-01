@@ -1,8 +1,8 @@
 #!/bin/zsh
-# make prod-test: сценарии отказов и обновлений на локальном Kubernetes (kind) под нагрузкой.
-#   scripts/prodtest/run.sh [сценарий ...]   (без аргументов — все)
-# Для каждого сценария: нагрузка (смесь запросов стенда, клиент с повторами как go/php-клиенты) +
-# параллельная запись с журналом подтверждённых _id → сбой → ожидание green → проверка записанного → compare.
+# make prod-test: failure and upgrade scenarios on a local Kubernetes (kind) under load.
+#   scripts/prodtest/run.sh [scenario ...]   (no arguments: all)
+# For each scenario: load (a mix of test-bench queries, a client with retries like the go/php clients) +
+# concurrent writes with a log of acknowledged _ids → failure → wait for green → verify written data → compare.
 set -u
 R=${0:A:h:h:h}            # coredb
 STAND=${STAND_DIR:-$R/..}
@@ -31,18 +31,35 @@ compare() {
 
 echo "# prod-test $(date '+%Y-%m-%d %H:%M')" > $SUM
 echo "" >> $SUM
-echo "Нагрузка: смесь стенда 8 потоков, клиент с 3 повторами (как go/php-клиенты); запись _bulk по 200 в prodtest_writes." >> $SUM
+echo "Load: test-bench mix with 8 threads, client with 3 retries (like the go/php clients); _bulk writes of 200 into prodtest_writes." >> $SUM
 echo "" >> $SUM
-echo "| сценарий | QPS | ошибки после повторов | повторов | виды ошибок | до green, с | записано / потеряно | compare | итог |" >> $SUM
+echo "| scenario | QPS | errors after retries | retries | error types | to green, s | written / lost | compare | result |" >> $SUM
 echo "|---|---|---|---|---|---|---|---|---|" >> $SUM
+
+# logs of all coredb pods (including those created during the scenario) go to $OUT/<scenario>-logs/
+logs_start() {
+  local dir=$OUT/$1-logs; mkdir -p $dir
+  ( typeset -A seen
+    while true; do
+      for p in $(kubectl -n $NS get pods -l app=coredb -o jsonpath='{range .items[*]}{.metadata.name}/{.metadata.uid}{"\n"}{end}' 2>/dev/null); do
+        [[ -n ${seen[$p]:-} ]] && continue
+        seen[$p]=1
+        kubectl -n $NS logs -f ${p%%/*} --timestamps > $dir/${p%%/*}-${p##*/}.log 2>&1 &
+      done
+      sleep 2
+    done ) &
+  LOGS_PID=$!
+}
+logs_stop() { kill $LOGS_PID 2>/dev/null; pkill -f "kubectl -n $NS logs -f" 2>/dev/null; true; }
 
 scenario() {
   local name=$1; shift
   local fault="$1"; shift
   local recover="${1:-}"
   echo "== $name"
-  [[ $(wait_green) == timeout ]] && { echo "| $name | — | — | — | кластер не green до начала | — | — | — | FAIL |" >> $SUM; return; }
+  [[ $(wait_green) == timeout ]] && { echo "| $name | — | — | — | cluster not green before start | — | — | — | FAIL |" >> $SUM; return; }
   curl -s -XDELETE "$URL/prodtest_writes" >/dev/null
+  logs_start $name
   (cd $STAND && ES_URL=$URL ./bin/loadtest -threads 8 -duration ${LOAD_SECS}s -warmup 0s -retries 3 -out $OUT/$name-load.json > $OUT/$name-load.txt 2>&1) &
   local lp=$!
   python3 $R/scripts/prodtest/writer.py run $URL $(( LOAD_SECS - 10 )) $OUT/$name-acked.txt > $OUT/$name-writer.txt 2>&1 &
@@ -54,7 +71,8 @@ scenario() {
   wait $wp; wait $lp
   local tg=$(wait_green)
   local ver=$(python3 $R/scripts/prodtest/writer.py verify $URL $OUT/$name-acked.txt 2>&1 | tail -1)
-  # индекс записи удаляется до compare: запросы стенда по _all не должны его видеть
+  logs_stop
+  # the write index is deleted before compare: test-bench queries over _all must not see it
   curl -s -XDELETE "$URL/prodtest_writes" >/dev/null
   local cmp=$(compare)
   python3 - "$name" "$OUT/$name-load.json" "$ver" "$tg" "$cmp" "$BASE" >> $SUM <<'EOF'
@@ -76,11 +94,11 @@ EOF
   tail -1 $SUM
 }
 
-# полное удаление кластера (поды, PVC, данные в хранилище кластера) → новый кластер → восстановление из снапшота
+# full cluster deletion (pods, PVCs, data in cluster storage) → new cluster → restore from snapshot
 full_restore() {
   echo "== full_restore"
   local repo='{"type":"gcs","settings":{"bucket":"coredb-snapshots","base_path":"prodtest","endpoint":"http://coredb-gcs:4443"}}'
-  [[ $(wait_green) == timeout ]] && { echo "| full_restore | — | — | — | кластер не green до начала | — | — | — | FAIL |" >> $SUM; return; }
+  [[ $(wait_green) == timeout ]] && { echo "| full_restore | — | — | — | cluster not green before start | — | — | — | FAIL |" >> $SUM; return; }
   curl -s -XDELETE "$URL/prodtest_writes" >/dev/null
   curl -s -XPUT "$URL/_snapshot/prod" -H 'content-type: application/json' -d "$repo" > $OUT/full_restore-fault.txt
   local before=$(curl -s "$URL/_cat/indices?h=index,docs.count" | grep -v '^\.' | sort)
@@ -91,7 +109,7 @@ full_restore() {
   helm -n $NS uninstall coredb --wait >> $OUT/full_restore-fault.txt 2>&1
   k delete pvc -l app.kubernetes.io/instance=coredb --ignore-not-found >> $OUT/full_restore-fault.txt 2>&1
   for p in $(k get pvc -o name | grep -E 'coredb-(data|master)-'); do k delete $p >> $OUT/full_restore-fault.txt 2>&1; done
-  # новый кластер с новым префиксом данных в хранилище (старые данные кластера ему не видны)
+  # new cluster with a new data prefix in storage (the old cluster's data is not visible to it)
   helm -n $NS install coredb $R/deploy/helm/coredb -f $OUT/values.yaml --set storage.url=gcs://coredb/cluster-$(date +%s) >> $OUT/full_restore-fault.txt 2>&1
   k rollout status statefulset/coredb-data --timeout=900s >> $OUT/full_restore-fault.txt 2>&1
   until curl -fs -m 3 "$URL/_cluster/health" >/dev/null; do sleep 2; done
@@ -105,7 +123,7 @@ full_restore() {
   local same=no; [[ "$before" == "$after" && -n "$before" ]] && same=yes
   local cmp=$(compare)
   local res=FAIL; [[ $same == yes && $cmp == $BASE && $n0 -eq 0 && $tg != timeout ]] && res=OK
-  echo "| full_restore | — | — | — | снапшот ${tsnap} с, индексов в новом кластере до restore: $n0, restore до green ${trest} с | $tg | индексы и docs.count совпали: $same | $cmp/$BASE | $res |" >> $SUM
+  echo "| full_restore | — | — | — | snapshot ${tsnap} s, indices in the new cluster before restore: $n0, restore to green ${trest} s | $tg | indices and docs.count match: $same | $cmp/$BASE | $res |" >> $SUM
   tail -1 $SUM
 }
 
@@ -119,9 +137,9 @@ for s in $SEL; do
     kill_master_leader) scenario kill_master_leader 'k delete pod $(leader) --grace-period=0 --force' ;;
     kill_coordinator) scenario kill_coordinator 'k delete pod $(k get pods -l role=coordinator -o name | head -1 | cut -d/ -f2) --grace-period=0 --force' ;;
     kill_two_nodes) scenario kill_two_nodes "k delete pod coredb-data-0 coredb-data-1 --grace-period=0 --force" ;;
-    # раздел сети: узел kind (все его поды) отрезан от остальных на 30 с
+    # network partition: a kind node (all its pods) is cut off from the others for 30 s
     partition_node) scenario partition_node "docker network disconnect kind coredb-worker2" "docker network connect kind coredb-worker2" ;;
-    # медленная сеть узла: +100 мс задержки на 30 с (tc netem в контейнере узла kind)
+    # slow node network: +100 ms delay for 30 s (tc netem in the kind node container)
     slow_network) scenario slow_network "docker exec coredb-worker3 tc qdisc add dev eth0 root netem delay 100ms" "docker exec coredb-worker3 tc qdisc del dev eth0 root" ;;
     storage_down) scenario storage_down "k scale statefulset coredb-gcs --replicas=0" "k scale statefulset coredb-gcs --replicas=1" ;;
     rolling_upgrade) scenario rolling_upgrade "helm upgrade coredb $R/deploy/helm/coredb -n $NS --reuse-values --set-string podAnnotations.rollout=$(date +%s) --set image.tag=${UPGRADE_TAG:-dev} && k rollout status statefulset/coredb-data --timeout=600s" ;;
@@ -131,5 +149,5 @@ for s in $SEL; do
     *) echo "unknown scenario $s" ;;
   esac
 done
-echo ""; echo "Итог: $SUM"; cat $SUM
+echo ""; echo "Result: $SUM"; cat $SUM
 grep -q "| FAIL |" $SUM && exit 1 || exit 0

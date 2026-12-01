@@ -1,25 +1,25 @@
-# ADR-0017. Адаптивная степень параллелизма запроса
+# ADR-0017. Adaptive query parallelism
 
-**Проблема (измерено в базовой точке).** Каждый запрос дробился на задачи пула rayon. 10 одновременных клиентов
-давали QPS 1,0–1,5× от одного клиента, а p99 вырастал до 74 мс (top-N с фильтром) и 2,2 с (выражение): мелкие запросы
-платили за пробуждения и кражу задач, ядра были заняты друг другом.
+**Problem (measured at the baseline).** Every query was split into rayon pool tasks. 10 concurrent clients
+gave QPS of 1.0–1.5× that of a single client, and p99 grew to 74 ms (top-N with a filter) and 2.2 s (expression): small queries
+paid for wake-ups and task stealing, and the cores were busy with each other.
 
-**Решение.** `ExecCtx::enter()` считает запросы, выполняющиеся прямо сейчас. Если их не больше четверти потоков пула —
-запрос параллелится как раньше (минимальная задержка одиночного запроса). Иначе он целиком выполняется на потоке
-клиента: `par::map_range` / `map_chunks` — один код для обоих режимов. Справедливость под нагрузкой обеспечивает
-планировщик ОС.
+**Decision.** `ExecCtx::enter()` counts the queries running right now. If there are no more than a quarter of the pool's threads,
+a query is parallelized as before (minimum latency for a single query). Otherwise it runs entirely on the
+client's thread: `par::map_range` / `map_chunks` — one code path for both modes. Fairness under load is provided by the OS
+scheduler.
 
-**Измерения (10 млн строк, 10 клиентов, до → после всех правок этапа):** top-N с фильтром: 1750 → 4314 QPS,
-p99 74 → 3,4 мс; top-N по ключу сортировки: 4047 → ~10 000 QPS, p99 15 → 1,9 мс; `get(key)`: 9600 → 14 760 QPS.
+**Measurements (10M rows, 10 clients, before → after all changes of the stage):** top-N with a filter: 1750 → 4314 QPS,
+p99 74 → 3.4 ms; top-N by sort key: 4047 → ~10,000 QPS, p99 15 → 1.9 ms; `get(key)`: 9600 → 14,760 QPS.
 
-**Отвергнутый вариант.** «Тяжёлый запрос (≥ 400 тыс. выбранных строк) дробить на задачи даже под нагрузкой»:
-top-N без фильтра 318 → 638 QPS, но p99 54 → 166 мс; group by: 72 → 64 QPS, p99 172 мс → 2,1 с (rayon раздаёт задачи
-нечестно). Хвост важнее.
+**Rejected variant.** "Split a heavy query (≥ 400K selected rows) into tasks even under load":
+top-N without a filter 318 → 638 QPS, but p99 54 → 166 ms; group by: 72 → 64 QPS, p99 172 ms → 2.1 s (rayon hands out tasks
+unfairly). The tail matters more.
 
-**Сопутствующие изменения.** Метаданные колонок и индекс словаря перенесены из кэша под мьютексом в `SegmentReader`
-(`OnceLock`, учтены в бюджете как закреплённая память); счётчики метрик разнесены по 16 кэш-линиям; читатель
-сегмента держит собственный дескриптор файла; хеш ключа кэша — без SipHash.
+**Accompanying changes.** Column metadata and the dictionary index were moved from the cache under a mutex into `SegmentReader`
+(`OnceLock`, accounted in the budget as pinned memory); metric counters are spread over 16 cache lines; the segment
+reader holds its own file handle; the cache key hash is without SipHash.
 
-**Остаток.** Степень параллелизма бинарная (всё или один поток). Тяжёлые запросы при 10 клиентах идут в один поток
-каждый и на энергоэффективных ядрах M4 выполняются в 2–3 раза дольше; ограниченная степень параллелизма (2–4 потока
-на запрос) не реализована.
+**Remainder.** The degree of parallelism is binary (everything or one thread). Heavy queries with 10 clients each run on a single thread
+and take 2–3 times longer on the M4's efficiency cores; a bounded degree of parallelism (2–4 threads
+per query) is not implemented.

@@ -1,4 +1,4 @@
-//! Стабильные (не зависящие от версии Rust) хеши: маршрутизация, bloom, HLL.
+//! Stable (independent of the Rust version) hashes: routing, bloom, HLL.
 
 #[inline]
 pub fn mix64(mut x: u64) -> u64 {
@@ -9,7 +9,7 @@ pub fn mix64(mut x: u64) -> u64 {
     x ^ (x >> 33)
 }
 
-/// 64-битный хеш байтов (читает по 8 байт, финализатор murmur3).
+/// 64-bit hash of bytes (reads 8 bytes at a time, murmur3 finalizer).
 #[inline]
 pub fn hash_bytes(b: &[u8]) -> u64 {
     let mut h: u64 = 0x9e37_79b9_7f4a_7c15 ^ (b.len() as u64).wrapping_mul(0xff51_afd7_ed55_8ccd);
@@ -39,7 +39,7 @@ mod tests {
     use super::*;
     #[test]
     fn stable_values() {
-        // значения зафиксированы: от них зависит раскладка по шардам на диске
+        // values are pinned: the on-disk shard layout depends on them
         assert_eq!(hash_bytes(b""), hash_bytes(b""));
         assert_ne!(hash_bytes(b"a"), hash_bytes(b"b"));
         assert_ne!(hash_bytes(b"abcdefgh"), hash_bytes(b"abcdefgh\0"));

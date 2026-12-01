@@ -11,7 +11,7 @@ apiVersion: v1
 kind: Service
 metadata: {name: {{ .Release.Name }}, labels: {app: coredb}}
 spec:
-  # клиентский сервис: только узлы с ролью координатора и только готовые (не мастера)
+  # client service: only nodes with the coordinator role and only ready ones (not masters)
   type: {{ .Values.service.type }}
   selector: {app: coredb, client: "true"}
   ports:

@@ -1,5 +1,5 @@
-//! Геометрия для geo_bounding_box и geo_shape (intersects). Точки квантуются как в Lucene (`GeoEncodingUtils`),
-//! чтобы границы прямоугольника совпадали с Elasticsearch.
+//! Geometry for geo_bounding_box and geo_shape (intersects). Points are quantized as in Lucene (`GeoEncodingUtils`),
+//! so that rectangle boundaries match Elasticsearch.
 type Rings = Vec<Vec<(f64, f64)>>;
 
 const LAT_DECODE: f64 = 180.0 / 4294967296.0;
@@ -30,7 +30,7 @@ fn enc_lon_ceil(lon: f64) -> i64 {
     (lon / LON_DECODE).ceil() as i64
 }
 
-/// Точка внутри прямоугольника (top_left, bottom_right), с переходом через линию перемены дат.
+/// Point inside a rectangle (top_left, bottom_right), handling the date line crossing.
 pub fn point_in_box(lat: f64, lon: f64, top: f64, left: f64, bottom: f64, right: f64) -> bool {
     let (la, lo) = (enc_lat(lat), enc_lon(lon));
     if la < enc_lat_ceil(bottom) || la > enc_lat(top) {
@@ -108,7 +108,7 @@ fn segs_intersect(p1: (f64, f64), p2: (f64, f64), q1: (f64, f64), q2: (f64, f64)
 fn polys_intersect(a: &[Rings], b: &[Rings]) -> bool {
     for pa in a {
         for pb in b {
-            // вершина одного внутри другого
+            // a vertex of one lies inside the other
             if pa.first().and_then(|r| r.first()).is_some_and(|&(x, y)| {
                 point_in_poly(x, y, pb) || pb.first().is_some_and(|r| r.len() == 1 && r[0] == (x, y))
             }) {

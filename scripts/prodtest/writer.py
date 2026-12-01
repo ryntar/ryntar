@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Писатель для тестов отказов: _bulk пачками с последовательными _id в индекс prodtest_writes.
-Каждый подтверждённый (2xx, без ошибки элемента) _id записывается в журнал. После теста verify проверяет,
-что все подтверждённые документы есть (нет потерь) и документов не больше, чем отправлено (нет дублей).
+"""Writer for failure tests: _bulk batches with sequential _ids into the prodtest_writes index.
+Each acknowledged _id (2xx, no item error) is recorded in a log. After the test, verify checks
+that all acknowledged documents are present (no losses) and that there are no more documents than were sent (no duplicates).
   writer.py run URL SECONDS LOG     | writer.py verify URL LOG"""
 import json, sys, time, urllib.request
 

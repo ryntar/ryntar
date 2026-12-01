@@ -1,6 +1,6 @@
-# ADR-0005. Общее сжатие: lz4 по умолчанию, zstd и none — опцией
+# ADR-0005. General compression: lz4 by default, zstd and none as options
 
-Общее сжатие применяется к блоку после кодека и только если даёт ≥ 5% выигрыша. Измерено: ALP/FOR-блоки общим сжатием
-практически не сжимаются (оно отбрасывается, блок остаётся доступным для точечного чтения), BSS-блоки сжимаются;
-lz4 распаковывает BSS за 2,0 нс/значение, zstd — за 3,0–4,4. Запись сегмента от выбора none/lz4/zstd почти не зависит
-(42,2–42,9 мс на 2,3 млн значений). По умолчанию lz4: zstd выигрывает 5–25% размера только на «настоящих» double.
+General compression is applied to a block after the codec and only if it gives a gain of ≥ 5%. Measured: ALP/FOR blocks are
+practically incompressible by general compression (it is discarded, and the block stays available for point reads), BSS blocks do compress;
+lz4 decompresses BSS at 2.0 ns/value, zstd at 3.0–4.4. Segment write time barely depends on the none/lz4/zstd choice
+(42.2–42.9 ms for 2.3M values). lz4 is the default: zstd wins 5–25% of size only on "real" doubles.

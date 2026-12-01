@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 fn bench(c: &mut Criterion) {
-    // 1 млн строк × (11 измерений + 2 long + 24 double), один сегмент в памяти, тёплый кэш
+    // 1M rows × (11 dimensions + 2 long + 24 double), one in-memory segment, warm cache
     let g = GenSpec {
         seed: 7,
         doubles: 24,
@@ -37,7 +37,7 @@ fn bench(c: &mut Criterion) {
     )
     .unwrap();
     eprintln!(
-        "сегмент: {rows} строк, {:.1} МБ, {:.1} байт/строку, построен за {:.1} с",
+        "segment: {rows} rows, {:.1} MB, {:.1} bytes/row, built in {:.1} s",
         sum.bytes as f64 / 1e6,
         sum.bytes as f64 / rows as f64,
         t.elapsed().as_secs_f64()
@@ -206,7 +206,7 @@ fn bench(c: &mut Criterion) {
     }
     grp.finish();
 
-    // выражение: один блок 65 536 строк, 12 пар a/b с общим подвыражением
+    // expression: one block of 65,536 rows, 12 a/b pairs with a common subexpression
     let mut e = Expr::col(d(0)).div(Expr::col(d(6)));
     for i in 1..12 {
         e = e.add(Expr::col(d(i)).div(Expr::col(d((i + 6) % 24))));

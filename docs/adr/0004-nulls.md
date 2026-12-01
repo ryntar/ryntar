@@ -1,13 +1,13 @@
-# ADR-0004. Пропуски
+# ADR-0004. Nulls
 
-Блок хранит один из четырёх видов присутствия: ALL (без карты), NONE (2 байта на блок), BITMAP (карта + **плотный**
-вектор значений, на месте null — предыдущее значение), SPARSE (позиции + значения при заполненности ≤ 1/32).
-Полностью пустая колонка в сегмент не пишется вообще (нет записи в каталоге).
+A block stores one of four presence kinds: ALL (no map), NONE (2 bytes per block), BITMAP (map + a **dense**
+value vector, with the previous value in place of null), SPARSE (positions + values when fill ≤ 1/32).
+A completely empty column is not written to the segment at all (no catalog entry).
 
-Плотный вектор под картой выбран вместо «только заданные значения» ради точечного доступа без rank по битовой карте;
-повтор предыдущего значения почти бесплатен для FOR/ALP/RLE. Измерено: блок 65 536 строк с 66 значениями — < 400 байт;
-наполовину пустой блок — не больше плотного + 8 КБ карты. В тестовой таблице 2000 колонок (60% плотных, 30% наполовину
-пустых, 9% разреженных, 1% пустых) выходит 2,42 байта на ячейку.
+A dense vector under the map was chosen over "only the set values" to allow point access without rank over the bitmap;
+repeating the previous value is almost free for FOR/ALP/RLE. Measured: a 65,536-row block with 66 values — < 400 bytes;
+a half-empty block — no more than the dense one + 8 KB of map. In the 2000-column test table (60% dense, 30% half
+empty, 9% sparse, 1% empty) this comes to 2.42 bytes per cell.
 
-**Обновление (этап «ужесточение»).** Для блоков с долей пропусков ≥ 1/8 плотный вектор с заполнителями заменён компактным
-хранением с индексом рангов — см. [ADR-0019](0019-compact-nulls.md).
+**Update (the "hardening" stage).** For blocks with a null share ≥ 1/8 the dense vector with fillers was replaced by compact
+storage with a rank index — see [ADR-0019](0019-compact-nulls.md).

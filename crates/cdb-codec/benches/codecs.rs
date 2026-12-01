@@ -37,10 +37,10 @@ fn datasets() -> Vec<(&'static str, Vec<f64>)> {
 }
 
 fn size_table() {
-    eprintln!("\n== байт на значение (блок {N} значений) ==");
+    eprintln!("\n== bytes per value (block of {N} values) ==");
     eprintln!(
         "{:<12} {:>7} {:>7} {:>8} {:>9} {:>7} {:>8} {:>9} {:>7}",
-        "набор", "auto", "ALP", "BSS+lz4", "BSS+zstd", "XOR", "XOR+lz4", "raw+zstd", "raw"
+        "dataset", "auto", "ALP", "BSS+lz4", "BSS+zstd", "XOR", "XOR+lz4", "raw+zstd", "raw"
     );
     for (name, v) in datasets() {
         let sz = |s: F64Scheme, c: Compression| {
@@ -158,7 +158,7 @@ fn bench(c: &mut Criterion) {
         let mut buf = Vec::new();
         int::encode(v, &mut buf);
         eprintln!(
-            "int/{name}: {:.3} байт/значение (тег {})",
+            "int/{name}: {:.3} bytes/value (tag {})",
             buf.len() as f64 / N as f64,
             buf[0]
         );

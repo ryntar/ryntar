@@ -1,6 +1,6 @@
-//! Кодеки целых: const, frame-of-reference + bit-packing, delta, RLE. Выбор — по статистике вектора.
+//! Integer codecs: const, frame-of-reference + bit-packing, delta, RLE. Chosen by vector statistics.
 //!
-//! Вектор самоограничен при известном числе значений `n`:
+//! The vector is self-delimiting given the known number of values `n`:
 //! * `0 CONST`  value:i64
 //! * `1 FOR`    min:i64 width:u8 packed[n]
 //! * `2 DELTA`  first:i64 min_delta:i64 width:u8 packed[n-1]
@@ -14,7 +14,7 @@ pub const T_FOR: u8 = 1;
 pub const T_DELTA: u8 = 2;
 pub const T_RLE: u8 = 3;
 
-/// Принудительный выбор схемы (для бенчмарков и тестов).
+/// Forced scheme choice (for benchmarks and tests).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IntScheme {
     Auto,
@@ -62,7 +62,7 @@ pub fn encode_with(values: &[i64], scheme: IntScheme, out: &mut Vec<u8>) {
     }
     let w_for = width_of(max.wrapping_sub(min) as u64);
     let for_size = 9 + packed_len(n, w_for);
-    // ширина дельт: при переполнении разности считаем честно по значениям
+    // delta width: if the difference overflows, compute honestly from the values
     let w_delta = if n >= 2 {
         let mut m = 0u64;
         if dmax.checked_sub(dmin).is_some() {
@@ -82,7 +82,7 @@ pub fn encode_with(values: &[i64], scheme: IntScheme, out: &mut Vec<u8>) {
         IntScheme::For => T_FOR,
         IntScheme::Delta => T_DELTA,
         IntScheme::Rle => T_RLE,
-        // FOR допускает точечный доступ, поэтому альтернатива должна быть заметно меньше
+        // FOR allows random access, so the alternative must be noticeably smaller
         IntScheme::Auto => {
             if runs * 4 <= n && rle_size * 10 < for_size * 8 && rle_size <= delta_size {
                 T_RLE
@@ -136,7 +136,7 @@ pub fn encode_with(values: &[i64], scheme: IntScheme, out: &mut Vec<u8>) {
     }
 }
 
-/// Разобранный вектор: точечный доступ для CONST/FOR, полная распаковка для остальных.
+/// Parsed vector: random access for CONST/FOR, full unpacking for the rest.
 #[derive(Debug)]
 pub enum IntView<'a> {
     Const(i64),
@@ -158,7 +158,7 @@ pub enum IntView<'a> {
 }
 
 impl<'a> IntView<'a> {
-    /// Разобрать вектор из `n` значений; возвращает вид и число потреблённых байт.
+    /// Parse a vector of `n` values; returns the kind and the number of bytes consumed.
     pub fn parse(buf: &'a [u8], n: usize) -> Result<(Self, usize)> {
         Self::parse_depth(buf, n, 0)
     }
@@ -227,7 +227,7 @@ impl<'a> IntView<'a> {
         Ok((view, r.pos))
     }
 
-    /// Точечный доступ; `None`, если схема требует полной распаковки.
+    /// Random access; `None` if the scheme requires full unpacking.
     #[inline]
     pub fn get(&self, i: usize) -> Option<i64> {
         match self {
@@ -244,7 +244,7 @@ impl<'a> IntView<'a> {
         }
     }
 
-    /// Серии (значение, длина), если вектор закодирован RLE — для вычислений без распаковки.
+    /// Runs (value, length) if the vector is RLE-encoded — for computing without unpacking.
     pub fn runs(&self) -> Option<(&[i64], &[i64])> {
         match self {
             IntView::Rle { values, lengths } => Some((values, lengths)),
@@ -252,8 +252,8 @@ impl<'a> IntView<'a> {
         }
     }
 
-    /// Распаковать с преобразованием на лету (один проход для CONST/FOR): `out[i] = f(значение)`.
-    /// Используется для ALP (`i64 → f64 / 10^e`), кодов словаря (`→ u32`) и приведения long к double.
+    /// Unpack with on-the-fly conversion (one pass for CONST/FOR): `out[i] = f(value)`.
+    /// Used for ALP (`i64 → f64 / 10^e`), dictionary codes (`→ u32`) and converting long to double.
     pub fn decode_map<T: Copy + Default>(&self, n: usize, out: &mut Vec<T>, f: impl Fn(i64) -> T + Copy) -> Result<()> {
         match self {
             IntView::Const(v) => {
@@ -267,12 +267,12 @@ impl<'a> IntView<'a> {
                 bitpack::unpack_map(data, *width, out, move |x| f((x as i64).wrapping_add(min)))?;
             }
             IntView::Rle { values, lengths } => {
-                // серии пишутся сразу в выходной тип, без промежуточного вектора i64
+                // runs are written directly into the output type, without an intermediate i64 vector
                 out.clear();
                 out.reserve(n);
                 for (v, l) in values.iter().zip(lengths) {
                     let x = f(*v);
-                    out.extend(std::iter::repeat_n(x, *l as usize)); // сумма длин проверена в parse
+                    out.extend(std::iter::repeat_n(x, *l as usize)); // sum of lengths checked in parse
                 }
             }
             IntView::Delta {
@@ -284,7 +284,7 @@ impl<'a> IntView<'a> {
                 out.clear();
                 if n > 0 {
                     out.resize(n, T::default());
-                    // дельты распаковываются во временный стековый буфер порциями и сразу суммируются
+                    // deltas are unpacked into a temporary stack buffer in portions and summed immediately
                     let (mut acc, md) = (*first, *min_delta);
                     out[0] = f(acc);
                     let mut tmp = [0i64; 256];
@@ -315,14 +315,14 @@ impl<'a> IntView<'a> {
         Ok(())
     }
 
-    /// Распаковать все `n` значений в `out` (очищается).
+    /// Unpack all `n` values into `out` (cleared).
     pub fn decode(&self, n: usize, out: &mut Vec<i64>) -> Result<()> {
         out.clear();
         out.resize(n, 0);
         match self {
             IntView::Const(v) => out.fill(*v),
             IntView::For { min, width, data } => {
-                // SAFETY-free: i64 и u64 одного размера, работаем через отдельный буфер без transmute
+                // SAFETY-free: i64 and u64 have the same size, we work through a separate buffer without transmute
                 unpack_i64(data, *width, *min, out)?;
             }
             IntView::Delta {
@@ -344,7 +344,7 @@ impl<'a> IntView<'a> {
             IntView::Rle { values, lengths } => {
                 let mut pos = 0usize;
                 for (v, l) in values.iter().zip(lengths) {
-                    let end = pos + *l as usize; // сумма длин проверена в parse
+                    let end = pos + *l as usize; // sum of lengths checked in parse
                     out[pos..end].fill(*v);
                     pos = end;
                 }
@@ -358,7 +358,7 @@ fn unpack_i64(data: &[u8], width: u32, base: i64, out: &mut [i64]) -> Result<()>
     bitpack::unpack_map(data, width, out, move |x| (x as i64).wrapping_add(base))
 }
 
-/// Распаковать вектор целиком; возвращает число потреблённых байт.
+/// Unpack the whole vector; returns the number of bytes consumed.
 pub fn decode(buf: &[u8], n: usize, out: &mut Vec<i64>) -> Result<usize> {
     let (v, used) = IntView::parse(buf, n)?;
     v.decode(n, out)?;
@@ -373,7 +373,7 @@ mod tests {
     fn rt(values: &[i64], scheme: IntScheme) -> u8 {
         let mut buf = Vec::new();
         encode_with(values, scheme, &mut buf);
-        buf.extend_from_slice(&[0xAA; 3]); // хвост не должен мешать
+        buf.extend_from_slice(&[0xAA; 3]); // the tail must not interfere
         let mut out = Vec::new();
         let used = decode(&buf, values.len(), &mut out).unwrap();
         assert_eq!(used, buf.len() - 3);
@@ -414,12 +414,12 @@ mod tests {
         assert!(decode(&[9, 0, 0], 10, &mut out).is_err());
         assert!(decode(&[T_FOR, 0, 0, 0, 0, 0, 0, 0, 0, 65], 10, &mut out).is_err());
         assert!(decode(&[T_FOR, 0, 0, 0, 0, 0, 0, 0, 0, 8, 1, 2], 10, &mut out).is_err());
-        // RLE: серии не покрывают n
+        // RLE: runs do not cover n
         let mut buf = Vec::new();
         encode_with(&[1, 1, 2, 2, 2], IntScheme::Rle, &mut buf);
         assert!(decode(&buf, 6, &mut out).is_err());
         assert!(decode(&buf, 4, &mut out).is_err());
-        // вложенный RLE запрещён
+        // nested RLE is forbidden
         let mut nested = vec![T_RLE, 1, 0, 0, 0];
         nested.extend_from_slice(&buf);
         assert!(decode(&nested, 5, &mut out).is_err());

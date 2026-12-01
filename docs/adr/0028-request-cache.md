@@ -1,13 +1,13 @@
-# ADR-0028. Кэш результатов шардов (аналог shard request cache)
+# ADR-0028. Shard result cache (analogous to the shard request cache)
 
-Ключ: uuid индекса, номер шарда, **версия снимка шарда**, позиция шарда в запросе, k, тело и параметры запроса.
-Любая публикация (refresh, слияние, удаление, восстановление) меняет версию снимка — старые записи
-становятся недостижимы и вытесняются LRU; поэтому устаревший ответ невозможен по построению (тест
-`request_cache_never_serves_stale_results`: запрос → публикация новых/удалённых данных → запрос).
+Key: index uuid, shard number, **shard snapshot version**, the shard's position in the request, k, request body and parameters.
+Any publication (refresh, merge, deletion, recovery) changes the snapshot version — old entries
+become unreachable and are evicted by LRU; hence a stale response is impossible by construction (test
+`request_cache_never_serves_stale_results`: query → publish new/deleted data → query).
 
-Хранится результат фазы запроса шарда (кандидаты + состояния агрегаций) в bincode — тот же, что уходит
-координатору, поэтому ответ из кэша бит-в-бит равен вычисленному. Включение как в ES: по умолчанию только
-`size: 0`; `request_cache=true|false` в запросе; `index.requests.cache.enable` в настройках. Объём — 2% лимита
-памяти (не меньше 16 МБ). Не кэшируются scroll и PIT.
+What is stored is the shard's query-phase result (candidates + aggregation states) in bincode — the same one that goes to
+the coordinator, so a response from the cache is bit-for-bit equal to a computed one. Enabling is as in ES: by default only
+`size: 0`; `request_cache=true|false` in the request; `index.requests.cache.enable` in settings. Size — 2% of the memory
+limit (at least 16 MB). Scroll and PIT are not cached.
 
-Замер (small, 16 потоков, нативно): смесь стенда с кэшем — 11 655 QPS (ES с кэшем 8 471).
+Measurement (small, 16 threads, native): the test bench mix with the cache — 11,655 QPS (ES with cache 8,471).

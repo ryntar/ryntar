@@ -1,51 +1,51 @@
-# Диагностика под нагрузкой (этап 1)
+# Diagnosis under load (stage 1)
 
-Условия: данные `small` (988 600 док.), coredb-server нативно (Apple M4, 10 ядер), нагрузка — `bin/loadtest`
-стенда (смесь: 60% список 50 строк по group_id + data_owner_id с сортировкой по метрике, 10% список по владельцу +
-range, 15% агрегации с фильтром, 10% тяжёлые агрегации по всему индексу, 5% полнотекстовые), 16 потоков,
-`request_cache=false`. Профили — `sample` (macOS) по 5 с во время нагрузки.
+Conditions: `small` data (988,600 docs), coredb-server native (Apple M4, 10 cores), load is the bench's `bin/loadtest`
+(mix: 60% list of 50 rows by group_id + data_owner_id sorted by a metric, 10% list by owner +
+range, 15% filtered aggregations, 10% heavy aggregations over the whole index, 5% full-text), 16 threads,
+`request_cache=false`. Profiles are `sample` (macOS), 5 s each during the load.
 
-## Загружены ли все ядра?
+## Are all cores busy?
 
-Да. Процесс сервера держал **~870% CPU** (из 1000%) при 967 QPS — сервер был ограничен процессором, а не
-ожиданием: блокировок в профиле нет (потоки HTTP ждут только в `psynch_cvwait` пула rayon — это ожидание
-результата своих же шардов), очередь HTTP не переполнялась (ошибок 0). Остаток до 1000% — генератор нагрузки
-на той же машине.
+Yes. The server process held **~870% CPU** (of 1000%) at 967 QPS — the server was CPU-bound, not
+wait-bound: there are no locks in the profile (HTTP threads wait only in the rayon pool's `psynch_cvwait` — waiting for
+the results of their own shards), and the HTTP queue never overflowed (0 errors). The remainder up to 1000% is the load generator
+on the same machine.
 
-## На что уходило CPU (по убыванию, до исправлений)
+## Where the CPU went (descending, before fixes)
 
-| место | доля ¹ | причина | исправление |
+| place | share ¹ | cause | fix |
 |---|---|---|---|
-| ключи сортировки по keyword (`key_sources`) | ~45% `run_shard` | на **каждый запрос** строился вектор `Option<Arc<str>>` размером со **весь словарь** поля (у `doc_id` — 400 тыс.), затем освобождался | словарь сегмента хранит `Arc<str>`, ключ — клон указателя (×2,9 QPS) |
-| аллокатор (`mi_page_fresh_alloc`, `madvise`, `memmove`) | ~25% | те же большие временные векторы + плотные векторы счёта на каждый запрос → постоянное выделение и возврат страниц ОС | см. выше и ниже |
-| хеширование строк в terms/cardinality (`FxHash`, `HashMap<TKey,…>`) | ~20% агрегаций | ключ-строка хешировался на каждой строке | слоты корзин по ординалам словаря; битовый набор кодов для cardinality (+50% QPS) |
-| счёт для `size: 0` | 2 мс на запрос по 400 тыс. | вектор `f32` размером с сегмент заполнялся, хотя выдачи нет | без счёта при `size: 0` (кроме top_hits) |
-| `combine` в bool/match | ~45% полнотекстовых | подсчёт совпадений через `HashMap<u32,_>` по каждому документу, побитовые `insert` | объединение/пересечение битовых карт, проход по отсортированным постингам (match 4,0 → 1,15 мс) |
+| sort keys by keyword (`key_sources`) | ~45% of `run_shard` | **every query** built an `Option<Arc<str>>` vector the size of the field's **entire dictionary** (400K for `doc_id`), then freed it | the segment dictionary stores `Arc<str>`, the key is a pointer clone (2.9x QPS) |
+| allocator (`mi_page_fresh_alloc`, `madvise`, `memmove`) | ~25% | the same large temporary vectors + dense score vectors on every query → constant allocation and returning pages to the OS | see above and below |
+| string hashing in terms/cardinality (`FxHash`, `HashMap<TKey,…>`) | ~20% of aggregations | the string key was hashed on every row | bucket slots by dictionary ordinals; a bitset of codes for cardinality (+50% QPS) |
+| scoring for `size: 0` | 2 ms per query over 400K | an `f32` vector the size of the segment was filled although there is no result list | no scoring when `size: 0` (except top_hits) |
+| `combine` in bool/match | ~45% of full-text | match counting via `HashMap<u32,_>` per document, bit-by-bit `insert` | union/intersection of bitmaps, a pass over sorted postings (match 4.0 → 1.15 ms) |
 
-¹ доля сэмплов в профиле запроса / нагрузки до исправления (см. сообщения коммитов с цифрами «до/после»).
+¹ share of samples in the query / load profile before the fix (see commit messages with before/after figures).
 
-## Почему фильтры проходят все строки — и почему это не было причиной отставания
+## Why filters scan all rows — and why that was not the cause of the lag
 
-`term` по keyword идёт в колоночный предикат ядра (`SegmentView::filter`): коды словаря колонки сравниваются
-со значением блок за блоком. Индексы блоков (min/max) ядра подключены и работают, но сегменты стенда упорядочены
-по `index.sort = doc_id`, поэтому значения `group_id` и `data_owner_id` перемешаны во всех блоках и отсечь блок
-нельзя: каждый лист фильтра действительно читает все 400 тыс. кодов.
+A `term` on a keyword goes to the core's column predicate (`SegmentView::filter`): the column's dictionary codes are compared
+with the value block by block. The core's block indexes (min/max) are wired in and work, but the bench's segments are ordered
+by `index.sort = doc_id`, so `group_id` and `data_owner_id` values are interleaved in every block and no block
+can be pruned: each filter leaf really does read all 400K codes.
 
-Измерение показало, что это дёшево: фильтр из двух `term` с подсчётом (`size: 0`) по 400 тыс. строк —
-**0,04 мс** (векторный проход ядра по кодам, ~20 мкс на лист). Проверенная альтернатива — постинги
-keyword-колонок по сегменту (строки каждого значения, CSR) — дала **0,06 мс**, то есть хуже, и требует
-дополнительной памяти; изменение откатано (правило «нет выигрыша — откат»).
+Measurement showed this is cheap: a filter of two `term`s with a count (`size: 0`) over 400K rows takes
+**0.04 ms** (the core's vectorized pass over codes, ~20 µs per leaf). A tested alternative — per-segment postings
+of keyword columns (rows of each value, CSR) — gave **0.06 ms**, i.e. worse, and needs
+extra memory; the change was reverted (rule: no gain — revert).
 
-Переупорядочивание строк сегмента по (group_id, data_owner_id) не делалось: порядок документов задаёт разрешение
-равенств и порядок компенсированного суммирования, от которых зависит побитовое совпадение с ES. На объёмах,
-где проход по кодам станет заметен (десятки миллионов строк на шард), к вопросу стоит вернуться.
+Reordering segment rows by (group_id, data_owner_id) was not done: document order determines tie resolution
+and the order of compensated summation, on which bit-exact agreement with ES depends. At volumes
+where the pass over codes becomes noticeable (tens of millions of rows per shard), the question is worth revisiting.
 
-## План выполнения типичного запроса (list50), 400 тыс. строк
+## Execution plan of a typical query (list50), 400K rows
 
-| шаг | до | после |
+| step | before | after |
 |---|---|---|
-| 2 листа `term` (проход кодов) | ~0,04 мс | ~0,04 мс |
-| пересечение, 32 совпадения | <0,01 мс | <0,01 мс |
-| ключи сортировки (`rate`, `doc_id`) | **~4–5 мс**: пересборка словаря `doc_id` (400 тыс. `Arc<str>`) | <0,01 мс: клон указателя на 32 строки |
-| выборка 32 документов (`_source`, JSON) | ~0,3 мс | ~0,3 мс |
-| итого на запрос (1 поток) | ~5 мс | **0,42 мс** (ES 0,92 мс) |
+| 2 `term` leaves (pass over codes) | ~0.04 ms | ~0.04 ms |
+| intersection, 32 matches | <0.01 ms | <0.01 ms |
+| sort keys (`rate`, `doc_id`) | **~4–5 ms**: rebuilding the `doc_id` dictionary (400K `Arc<str>`) | <0.01 ms: pointer clone for 32 rows |
+| fetching 32 documents (`_source`, JSON) | ~0.3 ms | ~0.3 ms |
+| total per query (1 thread) | ~5 ms | **0.42 ms** (ES 0.92 ms) |

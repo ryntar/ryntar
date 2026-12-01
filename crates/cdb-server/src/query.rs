@@ -1,8 +1,8 @@
-//! Query DSL: разбор JSON в дерево запроса и вычисление на сегменте (множество строк + оценки BM25).
+//! Query DSL: parsing JSON into a query tree and evaluating it on a segment (a set of rows + BM25 scores).
 //!
-//! Фильтры по doc values (term, terms, range, exists, ids) сводятся к предикатам ядра и используют его
-//! индексы (обратный индекс keyword, min/max блоков). Полнотекстовые запросы работают по текстовому индексу
-//! сегмента; статистика BM25 считается по шарду целиком, как в Lucene.
+//! Filters over doc values (term, terms, range, exists, ids) reduce to core predicates and use its
+//! indices (keyword inverted index, block min/max). Full-text queries work over the segment's
+//! text index; BM25 statistics are computed over the whole shard, as in Lucene.
 use crate::error::{EsError, EsResult};
 use crate::index::{parse_date, Index, SegState, ShardSnapshot};
 use crate::mapping::{FType, FieldDef, Mapping};
@@ -127,7 +127,7 @@ fn boost_of(v: &J) -> f32 {
     v.get("boost").and_then(|b| b.as_f64()).unwrap_or(1.0) as f32
 }
 
-/// `{field: value}` или `{field: {value/query: .., ...}}` → (поле, параметры)
+/// `{field: value}` or `{field: {value/query: .., ...}}` → (field, parameters)
 fn single_field<'a>(name: &str, v: &'a J) -> EsResult<(String, &'a J)> {
     let o = v
         .as_object()
@@ -461,7 +461,7 @@ pub fn parse(v: &J) -> EsResult<Q> {
                     .to_string(),
             }
         }
-        // запросы ES, которые сервер знает, но не исполняет
+        // ES queries that the server knows but does not execute
         other @ ("wildcard"
         | "regexp"
         | "fuzzy"
@@ -512,13 +512,13 @@ fn json_text(v: &J) -> String {
     }
 }
 
-/// Результат на сегменте: строки и (если нужны) оценки по строкам.
+/// Result on a segment: rows and (if needed) per-row scores.
 pub struct Res {
     pub docs: RoaringBitmap,
     pub scores: Option<Vec<f32>>,
 }
 
-/// Контекст шарда: снимок, маппинг, кэш статистики для BM25.
+/// Shard context: snapshot, mapping, statistics cache for BM25.
 pub struct ShardCtx<'a> {
     pub index: &'a Index,
     pub snap: &'a ShardSnapshot,
@@ -526,7 +526,7 @@ pub struct ShardCtx<'a> {
     pub scores: bool,
 }
 
-/// Число, которое ES ожидает в поле: f64 для числовых полей.
+/// The number ES expects in a field: f64 for numeric fields.
 fn num_value(v: &J) -> Option<f64> {
     match v {
         J::Number(n) => n.as_f64(),
@@ -536,7 +536,7 @@ fn num_value(v: &J) -> Option<f64> {
     }
 }
 
-/// Значение запроса → значение ядра для колонки поля.
+/// Query value → core value for the field's column.
 fn core_value(f: &FieldDef, v: &J) -> EsResult<Option<Value>> {
     Ok(match &f.ty {
         FType::Keyword { .. } => Some(Value::Str(match v {
@@ -570,7 +570,7 @@ fn core_value(f: &FieldDef, v: &J) -> EsResult<Option<Value>> {
                 )
             })?;
             if x.fract() != 0.0 {
-                // целое поле и дробное значение в term — совпадений нет
+                // an integer field and a fractional value in term — no matches
                 return Ok(None);
             }
             Some(Value::I64(x as i64))
@@ -614,7 +614,7 @@ impl<'a> ShardCtx<'a> {
         self.mapping.get(name)
     }
 
-    /// Вычислить запрос на сегменте. `scored` — нужен ли _score (контекст запроса, а не фильтра).
+    /// Evaluate the query on a segment. `scored` — whether _score is needed (query context, not filter).
     pub fn eval(&self, q: &Q, st: &SegState, scored: bool) -> EsResult<Res> {
         let need = scored && self.scores;
         let rows = st.seg.rows;
@@ -634,7 +634,7 @@ impl<'a> ShardCtx<'a> {
                 }
                 let docs = self.pred(st, field, |f| Ok(core_value(f, value)?.map(|v| Pred::Eq(f.col, v))))?;
                 if need && matches!(self.field(field).map(|f| &f.ty), Some(FType::Keyword { .. })) {
-                    // term по keyword в контексте запроса: BM25 без норм (freq = 1, длина = 1)
+                    // term over keyword in query context: BM25 without norms (freq = 1, length = 1)
                     let s = self.keyword_term_score(field, value, *boost)?;
                     let scores = Some(const_scores(&docs, rows, s));
                     return Ok(Res { docs, scores });
@@ -700,7 +700,7 @@ impl<'a> ShardCtx<'a> {
                         (None, Some(b)) => Some((b, false)),
                         _ => None,
                     };
-                    // для целых полей границы приводятся к целым по правилам ES (ceil/floor)
+                    // for integer fields the bounds are converted to integers by ES rules (ceil/floor)
                     let fix = |b: Option<(Value, bool)>, is_lo: bool| -> Option<(Value, bool)> {
                         match (b, f.ty.is_integer()) {
                             (Some((Value::F64(x), inc)), true) => {
@@ -1037,8 +1037,8 @@ impl<'a> ShardCtx<'a> {
             Some(d) => *d &= b,
             None => *docs = Some(b.clone()),
         };
-        // сначала селективные фильтры, затем range по дробным полям — только по уже отобранным строкам
-        // (из закэшированной колонки, без распаковки всех блоков)
+        // selective filters first, then range over fractional fields — only over the already selected rows
+        // (from the cached column, without unpacking all blocks)
         let is_frange =
             |q: &Q| matches!(q, Q::Range { field, .. } if self.field(field).is_some_and(|f| f.ty.is_float()));
         for q in filter.iter().filter(|q| !is_frange(q)) {
@@ -1096,7 +1096,7 @@ impl<'a> ShardCtx<'a> {
             None => 0,
         };
         if !should_res.is_empty() && min_should > 0 {
-            // строки, где совпало не меньше min_should необязательных условий
+            // rows where at least min_should of the optional conditions matched
             let mut counts: HashMap<u32, i64> = HashMap::new();
             for r in &should_res {
                 for d in &r.docs {
@@ -1153,7 +1153,7 @@ impl<'a> ShardCtx<'a> {
         Ok(sim.score(1.0, 1))
     }
 
-    /// Анализатор поиска для поля.
+    /// Search analyzer for a field.
     pub(crate) fn search_analyzer(
         &self,
         f: &FieldDef,
@@ -1172,8 +1172,8 @@ impl<'a> ShardCtx<'a> {
         }
     }
 
-    /// Статистика поля по шарду: (doc_count, sum_ttf).
-    /// Запрос из одного терма по текстовому полю (без fuzziness): (поле, терм, boost) — для top-N с отсечением.
+    /// Field statistics per shard: (doc_count, sum_ttf).
+    /// A query of a single term over a text field (without fuzziness): (field, term, boost) — for top-N with early termination.
     pub(crate) fn single_term(&self, q: &Q) -> EsResult<Option<(&'a FieldDef, String, f32)>> {
         let Q::Match {
             field,
@@ -1201,7 +1201,7 @@ impl<'a> ShardCtx<'a> {
         Ok(None)
     }
 
-    /// Оценщик BM25 терма по статистике шарда (как в term_res).
+    /// BM25 term scorer from shard statistics (as in term_res).
     pub(crate) fn term_sim(&self, f: &FieldDef, term: &str, boost: f32) -> EsResult<Bm25> {
         let (dc, ttf) = self.field_stats(f)?;
         Ok(Bm25::new(boost, idf(self.doc_freq(f, term)?, dc), dc, ttf))
@@ -1226,9 +1226,9 @@ impl<'a> ShardCtx<'a> {
         Ok(df)
     }
 
-    /// Дизъюнкция/конъюнкция «сегментов» запроса. Каждый сегмент — набор альтернатив (последовательностей термов):
-    /// одна альтернатива из одного терма — TermQuery, несколько однословных — SynonymQuery,
-    /// многословные — фразы (как QueryBuilder Lucene для графа синонимов).
+    /// Disjunction/conjunction of query "segments". Each segment is a set of alternatives (term sequences):
+    /// one alternative of a single term — TermQuery, several single-word ones — SynonymQuery,
+    /// multi-word ones — phrases (like Lucene's QueryBuilder for a synonym graph).
     fn text_terms(
         &self,
         st: &SegState,
@@ -1323,7 +1323,7 @@ impl<'a> ShardCtx<'a> {
             } else {
                 None
             };
-            // постинги отсортированы: карта строится одним проходом
+            // postings are sorted: the map is built in a single pass
             docs = RoaringBitmap::from_sorted_iter(p.docs.iter().copied().filter(|d| st.live(*d))).unwrap_or_default();
             if let (Some(s), Some(sim)) = (scores.as_mut(), sim.as_ref()) {
                 for (i, &d) in p.docs.iter().enumerate() {
@@ -1334,7 +1334,7 @@ impl<'a> ShardCtx<'a> {
         Ok(Res { docs, scores })
     }
 
-    /// SynonymQuery: один псевдотерм — частоты складываются, df = максимум, ttf = сумма.
+    /// SynonymQuery: one pseudo-term — frequencies are summed, df = maximum, ttf = sum.
     #[allow(clippy::too_many_arguments)]
     fn synonym_res(
         &self,
@@ -1374,7 +1374,7 @@ impl<'a> ShardCtx<'a> {
         Ok(Res { docs, scores })
     }
 
-    /// Фраза: термы с позициями (смещения внутри фразы), slop.
+    /// Phrase: terms with positions (offsets within the phrase), slop.
     #[allow(clippy::too_many_arguments)]
     fn phrase_res(
         &self,
@@ -1402,7 +1402,7 @@ impl<'a> ShardCtx<'a> {
                 }
             }
         }
-        // пересечение документов
+        // intersection of documents
         let mut idx = vec![0usize; lists.len()];
         let mut docs = RoaringBitmap::new();
         let mut freqs: Vec<(u32, f32)> = Vec::new();
@@ -1458,7 +1458,7 @@ impl<'a> ShardCtx<'a> {
         Ok(Res { docs, scores })
     }
 
-    /// Граф запроса: анализ текста с выделением синонимов (если у анализатора есть фильтр синонимов).
+    /// Query graph: text analysis with synonym extraction (if the analyzer has a synonym filter).
     pub(crate) fn query_graph(&self, an: &crate::analysis::Analyzer, text: &str) -> Vec<Vec<Vec<String>>> {
         use crate::analysis::Filter;
         if let Some(Filter::Synonyms(syn)) = an.filters.last() {
@@ -1513,7 +1513,7 @@ impl<'a> ShardCtx<'a> {
         };
         let Some(f) = self.field(field) else { return Ok(none()) };
         if !f.ty.is_text() {
-            // match по keyword/числу — term-запрос
+            // match over keyword/number — a term query
             if matches!(f.ty, FType::Keyword { .. })
                 || f.ty.is_numeric()
                 || matches!(f.ty, FType::Date { .. } | FType::Boolean)
@@ -1538,8 +1538,8 @@ impl<'a> ShardCtx<'a> {
             }
             return self.text_graph(st, f, &graph, and, msm, boost, need);
         }
-        // нечёткий поиск: каждый одиночный терм → FuzzyQuery (TopTermsBlendedFreqScoringRewrite);
-        // позиции графа с синонимами строятся как без fuzziness (многословные синонимы — фразы, как в ES)
+        // fuzzy search: each single term → FuzzyQuery (TopTermsBlendedFreqScoringRewrite);
+        // graph positions with synonyms are built as without fuzziness (multi-word synonyms — phrases, as in ES)
         let graph = self.query_graph(&an, query);
         if graph.is_empty() {
             return Ok(none());
@@ -1562,7 +1562,7 @@ impl<'a> ShardCtx<'a> {
                 },
             };
             let expansions = self.fuzzy_expand(f, t, edits, prefix_length, max_exp)?;
-            // смешанная частота: df = максимум по выбранным термам
+            // blended frequency: df = maximum over the selected terms
             let mut df = 0u64;
             if need {
                 for (term, _) in &expansions {
@@ -1592,7 +1592,7 @@ impl<'a> ShardCtx<'a> {
         combine(parts, and, msm, rows, need, st)
     }
 
-    /// Расширение нечёткого терма по словарю шарда: (терм, вес), не больше `max` лучших по весу.
+    /// Expansion of a fuzzy term using the shard dictionary: (term, weight), at most `max` best by weight.
     fn fuzzy_expand(
         &self,
         f: &FieldDef,
@@ -1701,14 +1701,14 @@ impl<'a> ShardCtx<'a> {
         for t in &terms {
             parts.push(self.term_res(st, &tf, f, &t.term, boost, dc, ttf, need)?);
         }
-        // последний терм — префикс: на поле search_as_you_type это терм поля ._index_prefix
+        // the last term is a prefix: on a search_as_you_type field it is a term of the ._index_prefix field
         let prefix_field = self
             .mapping
             .get(&format!("{}._index_prefix", f.source_path))
             .filter(|_| matches!(f.ty, FType::SearchAsYouType { .. }));
         let last_res = match prefix_field {
             Some(pf) => {
-                // ES: ConstantScore(<поле>._index_prefix:<префикс>) — счёт равен boost
+                // ES: ConstantScore(<field>._index_prefix:<prefix>) — the score equals boost
                 let ptf = st.seg.text_field(pf, &self.index.analyzers)?;
                 let mut docs = RoaringBitmap::new();
                 if let Some(p) = ptf.term(&last) {
@@ -1743,7 +1743,7 @@ fn value_text(v: &J) -> String {
     json_text(v)
 }
 
-/// minimum_should_match: целое, отрицательное, процент.
+/// minimum_should_match: integer, negative, percentage.
 fn parse_msm(v: &J, n: i64) -> EsResult<i64> {
     let s = match v {
         J::Number(x) => x.to_string(),
@@ -1773,7 +1773,7 @@ fn parse_msm(v: &J, n: i64) -> EsResult<i64> {
     Ok(r.clamp(0, n))
 }
 
-/// Объединить части (OR с minimum_should_match или AND), оценки складываются.
+/// Combine parts (OR with minimum_should_match, or AND); scores are summed.
 fn combine(parts: Vec<Res>, and: bool, msm: Option<&J>, rows: u32, need: bool, st: &SegState) -> EsResult<Res> {
     let n = parts.len() as i64;
     let min = if and {
@@ -1783,13 +1783,13 @@ fn combine(parts: Vec<Res>, and: bool, msm: Option<&J>, rows: u32, need: bool, s
     };
     let _ = st;
     if n == 1 && min <= 1 {
-        // одна часть: результат без пересчёта
+        // a single part: the result without recomputation
         return Ok(parts.into_iter().next().unwrap_or(Res {
             docs: RoaringBitmap::new(),
             scores: None,
         }));
     }
-    // документы: операции над битовыми картами (части уже без удалённых строк)
+    // documents: bitmap operations (the parts are already without deleted rows)
     let docs = if min <= 1 {
         let mut u = RoaringBitmap::new();
         for p in &parts {
@@ -1819,7 +1819,7 @@ fn combine(parts: Vec<Res>, and: bool, msm: Option<&J>, rows: u32, need: bool, s
         )
         .unwrap_or_default()
     };
-    // счёт: сумма частей в их порядке (f64), как раньше
+    // score: sum of parts in their order (f64), as before
     let scores = need.then(|| {
         let mut s = vec![0f64; rows as usize];
         for p in &parts {
@@ -1834,7 +1834,7 @@ fn combine(parts: Vec<Res>, and: bool, msm: Option<&J>, rows: u32, need: bool, s
     Ok(Res { docs, scores })
 }
 
-/// Частота фразы: точная (slop = 0) — число вхождений; с допуском — сумма 1/(1+расстояние) (SloppyPhraseMatcher).
+/// Phrase frequency: exact (slop = 0) — number of occurrences; with slop — sum of 1/(1+distance) (SloppyPhraseMatcher).
 fn phrase_freq(pos: &[&[u32]], offs: &[u32], slop: u32) -> f32 {
     if slop == 0 {
         let mut n = 0;
@@ -1849,8 +1849,8 @@ fn phrase_freq(pos: &[&[u32]], offs: &[u32], slop: u32) -> f32 {
         }
         return n as f32;
     }
-    // Lucene SloppyPhraseMatcher (без особой обработки повторяющихся термов):
-    // очередь позиций по (позиция, смещение, порядок), минимизация длины совпадения, вес 1/(1+длина)
+    // Lucene SloppyPhraseMatcher (without special handling of repeated terms):
+    // queue of positions by (position, offset, order), minimizing match length, weight 1/(1+length)
     let n = pos.len();
     if pos.iter().any(|p| p.is_empty()) {
         return 0.0;
@@ -1908,7 +1908,7 @@ fn phrase_freq(pos: &[&[u32]], offs: &[u32], slop: u32) -> f32 {
     freq
 }
 
-/// Расстояние Дамерау–Левенштейна (оптимальное выравнивание строк), с отсечением по `max`.
+/// Damerau–Levenshtein distance (optimal string alignment), with cutoff by `max`.
 pub fn osa_distance(a: &[char], b: &[char], max: u32) -> u32 {
     let (n, m) = (a.len(), b.len());
     let mut d = vec![vec![0u32; m + 1]; n + 1];
@@ -1936,8 +1936,8 @@ pub fn osa_distance(a: &[char], b: &[char], max: u32) -> u32 {
     d[n][m]
 }
 
-/// Для подсветки: все термы запроса по полю (с расширением нечётких и префиксных).
-/// Разделитель термов фразы в списке термов подсветки.
+/// For highlighting: all query terms for a field (with fuzzy and prefix expansion).
+/// Separator of phrase terms in the highlight term list.
 pub const PHRASE_SEP: &str = "\u{1}";
 
 pub fn highlight_terms(q: &Q, field: &str, ctx: &ShardCtx<'_>, out: &mut Vec<String>) -> EsResult<()> {
@@ -1970,7 +1970,7 @@ pub fn highlight_terms(q: &Q, field: &str, ctx: &ShardCtx<'_>, out: &mut Vec<Str
                 if matches!(fuzz, Fuzz::None | Fuzz::Fixed(0)) {
                     for seg in ctx.query_graph(&an, query) {
                         for alt in seg {
-                            // многословный синоним — фразовый запрос, подсвечивается целиком
+                            // multi-word synonym — a phrase query, highlighted as a whole
                             out.push(alt.join(PHRASE_SEP));
                         }
                     }
@@ -2007,7 +2007,7 @@ pub fn highlight_terms(q: &Q, field: &str, ctx: &ShardCtx<'_>, out: &mut Vec<Str
             ..
         } if f == field => {
             if let Some(fd) = ctx.mapping.get(f) {
-                // фраза подсвечивается одним фрагментом (режим weight matches в ES); термы фразы разделены \u{1}
+                // a phrase is highlighted as a single fragment (weight matches mode in ES); phrase terms are separated by \u{1}
                 let ts = ctx.search_analyzer(fd, analyzer.as_deref())?.terms(query);
                 if !ts.is_empty() {
                     out.push(ts.join(PHRASE_SEP));
@@ -2052,7 +2052,7 @@ pub fn highlight_terms(q: &Q, field: &str, ctx: &ShardCtx<'_>, out: &mut Vec<Str
                 let mut ts = ctx.search_analyzer(fd, None)?.terms(query);
                 if let Some(last) = ts.pop() {
                     out.extend(ts);
-                    // на search_as_you_type префикс ищется в поле ._index_prefix и в подсветку поля не попадает
+                    // on search_as_you_type the prefix is searched in the ._index_prefix field and does not reach the field's highlight
                     if !matches!(fd.ty, FType::SearchAsYouType { .. }) {
                         out.push(format!("{last}*"));
                     }

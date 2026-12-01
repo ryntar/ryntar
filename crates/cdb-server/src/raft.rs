@@ -1,6 +1,6 @@
-//! Raft для метаданных кластера (ADR-0023): выбор лидера, репликация журнала, снимок состояния.
-//! Голосуют только мастер-узлы (статический состав из настроек). Транспорт — JSON по внутреннему HTTP API.
-//! Состояние (term, голос, снимок, хвост журнала) сохраняется на диск до ответа на RPC.
+//! Raft for cluster metadata (ADR-0023): leader election, log replication, state snapshot.
+//! Only master nodes vote (a static membership from settings). Transport — JSON over the internal HTTP API.
+//! State (term, vote, snapshot, log tail) is saved to disk before replying to an RPC.
 use crate::error::{EsError, EsResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as J};
@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-/// Машина состояний: применение команд строго по порядку журнала.
+/// State machine: commands are applied strictly in log order.
 pub trait StateMachine: Send + Sync {
     fn apply(&self, cmd: &J) -> J;
     fn snapshot(&self) -> J;
@@ -69,7 +69,7 @@ impl Inner {
 
 pub struct Raft {
     pub id: String,
-    /// голосующие узлы: id → адрес
+    /// voting nodes: id → address
     pub peers: Vec<(String, String)>,
     inner: Mutex<Inner>,
     cv: Condvar,
@@ -83,7 +83,7 @@ const HEARTBEAT: Duration = Duration::from_millis(150);
 const COMPACT_EVERY: usize = 64;
 
 fn election_timeout() -> Duration {
-    // 1,0–2,0 с: с запасом к задержкам планировщика в контейнерах
+    // 1.0–2.0 s: with headroom for scheduler delays in containers
     let r = (crate::util::now_ms() as u64)
         .wrapping_mul(6364136223846793005)
         .rotate_left(17)
@@ -176,7 +176,7 @@ impl Raft {
         self.lock().role == Role::Leader
     }
 
-    // ------------------------------------------------------------ основной цикл
+    // ------------------------------------------------------------ main loop
 
     fn run(self: Arc<Self>) {
         while !self.stop.load(Ordering::Relaxed) {
@@ -244,7 +244,7 @@ impl Raft {
                 i.matched.insert(pid.clone(), 0);
             }
             i.matched.insert(self.id.clone(), li);
-            // пустая запись текущего срока: фиксирует записи прошлых сроков
+            // an empty entry of the current term: commits entries of previous terms
             let t = i.p.term;
             i.p.log.push(Entry {
                 term: t,
@@ -306,7 +306,7 @@ impl Raft {
             i.matched.insert(pid.to_string(), m);
             i.next.insert(pid.to_string(), m + 1);
         } else {
-            // откат: follower сообщает свой последний индекс
+            // rollback: the follower reports its last index
             let n = i.next.get(pid).copied().unwrap_or(1);
             i.next.insert(pid.to_string(), (m + 1).min(n.saturating_sub(1)).max(1));
         }
@@ -343,7 +343,7 @@ impl Raft {
                 i.results.insert(idx, res);
             }
         }
-        // сжатие журнала снимком
+        // log compaction by snapshot
         if i.p.log.len() > COMPACT_EVERY && i.applied > i.p.snap_index {
             let upto = i.applied;
             let t = i.term_at(upto).unwrap_or(0);
@@ -367,7 +367,7 @@ impl Raft {
         serde_json::from_str(&r.into_string().ok()?).ok()
     }
 
-    // ------------------------------------------------------------ обработчики RPC
+    // ------------------------------------------------------------ RPC handlers
 
     pub fn on_vote(&self, req: &J) -> J {
         let term = req["term"].as_u64().unwrap_or(0);
@@ -452,7 +452,7 @@ impl Raft {
         json!({"term": i.p.term, "ok": true, "match": idx})
     }
 
-    /// Предложить команду. На лидере — дописать и дождаться применения; иначе — переслать лидеру.
+    /// Propose a command. On the leader — append and wait for it to be applied; otherwise — forward to the leader.
     pub fn propose(&self, cmd: J) -> EsResult<J> {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {

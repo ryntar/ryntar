@@ -1,12 +1,12 @@
-//! Векторный движок выражений.
+//! Vectorized expression engine.
 //!
-//! Выражение компилируется в список узлов в порядке вычисления с hash-consing: одинаковые
-//! подвыражения (с учётом коммутативности) получают один узел и считаются один раз. Для каждого узла
-//! известно последнее использование, после него буфер возвращается в пул, поэтому выражение над
-//! тысячами колонок держит в памяти лишь несколько векторов: колонки читаются потоково, по мере надобности.
+//! An expression is compiled into a list of nodes in evaluation order with hash-consing: identical
+//! subexpressions (taking commutativity into account) get a single node and are computed once. For each node
+//! its last use is known, after which the buffer returns to the pool, so an expression over
+//! thousands of columns keeps only a few vectors in memory: columns are read as a stream, as needed.
 //!
-//! Семантика null: арифметика и сравнения с null дают null; деление на ноль даёт null;
-//! AND/OR — трёхзначная логика; `If(c, a, b)` выбирает `b`, когда `c` ложно или null.
+//! Null semantics: arithmetic and comparisons with null yield null; division by zero yields null;
+//! AND/OR — three-valued logic; `If(c, a, b)` picks `b` when `c` is false or null.
 use crate::scan::SegmentView;
 use cdb_codec::Bitmap;
 use cdb_common::{Error, Result};
@@ -30,7 +30,7 @@ pub enum Expr {
     Add(Box<Expr>, Box<Expr>),
     Sub(Box<Expr>, Box<Expr>),
     Mul(Box<Expr>, Box<Expr>),
-    /// Деление с защитой: делитель 0 → null.
+    /// Guarded division: divisor 0 → null.
     Div(Box<Expr>, Box<Expr>),
     Neg(Box<Expr>),
     Cmp(CmpOp, Box<Expr>, Box<Expr>),
@@ -131,7 +131,7 @@ struct Builder {
 
 impl Builder {
     fn intern(&mut self, op: Op, mut args: [u32; 3], is_bool: bool) -> u32 {
-        // коммутативные операции: порядок аргументов не важен для поиска общего подвыражения
+        // commutative operations: argument order does not matter when looking for a common subexpression
         if matches!(
             op,
             Op::Add | Op::Mul | Op::And | Op::Or | Op::Cmp(CmpOp::Eq) | Op::Cmp(CmpOp::Ne)
@@ -153,9 +153,9 @@ impl Builder {
         i
     }
 
-    /// Обход дерева в порядке «сначала аргументы» на явном стеке: глубина выражения (сумма тысяч слагаемых
-    /// цепочкой — это глубина в тысячи узлов) не расходует стек потока. Рекурсивный вариант переполнял стек
-    /// под AddressSanitizer уже на 1000 слагаемых.
+    /// Argument-first tree traversal on an explicit stack: expression depth (a sum of thousands of terms
+    /// as a chain is thousands of nodes deep) does not consume the thread stack. The recursive variant overflowed the stack
+    /// under AddressSanitizer at just 1000 terms.
     fn add(&mut self, root: &Expr) -> Result<u32> {
         enum Frame<'a> {
             Enter(&'a Expr),
@@ -207,7 +207,7 @@ impl Builder {
                             _ => Ok(i),
                         }
                     };
-                    // аргументы снимаются в обратном порядке
+                    // arguments are popped in reverse order
                     let id = match e {
                         Expr::Col(c) => self.intern(Op::Col(*c), [NONE; 3], false),
                         Expr::Lit(v) => self.intern(Op::Lit(v.to_bits()), [NONE; 3], false),
@@ -265,8 +265,8 @@ impl Builder {
     }
 }
 
-/// Освобождение дерева без рекурсии: штатный `Drop` для вложенных `Box` рекурсивен и на очень глубоком
-/// выражении переполнил бы стек так же, как рекурсивная компиляция.
+/// Tree release without recursion: the standard `Drop` for nested `Box` is recursive and on a very deep
+/// expression would overflow the stack just like recursive compilation.
 impl Drop for Expr {
     fn drop(&mut self) {
         fn take(e: &mut Expr, stack: &mut Vec<Expr>) {
@@ -312,7 +312,7 @@ impl CompiledExpr {
         };
         let root = b.add(e)? as usize;
         let mut nodes = b.nodes;
-        // узлы созданы в порядке обхода «сначала аргументы» → корень последний из достижимых
+        // nodes are created in "arguments first" traversal order → the root is the last of the reachable ones
         nodes.truncate(root + 1);
         let n = nodes.len();
         for i in 0..n {
@@ -327,14 +327,14 @@ impl CompiledExpr {
             .filter_map(|x| if let Op::Col(c) = x.op { Some(c) } else { None })
             .collect();
         columns.sort_unstable();
-        // максимум одновременно живых векторов — для резервирования памяти запроса
+        // maximum simultaneously live vectors — for reserving query memory
         let (mut live, mut max_live) = (0usize, 0usize);
         for i in 0..n {
             live += 1;
             max_live = max_live.max(live);
             let args = nodes[i].args;
             for (k, a) in args.iter().enumerate().filter(|(_, a)| **a != NONE) {
-                // один и тот же аргумент может встречаться дважды (a + a) — освобождается один раз
+                // the same argument may occur twice (a + a) — it is released once
                 if nodes[*a as usize].last_use == i && !args[..k].contains(a) {
                     live = live.saturating_sub(1);
                 }
@@ -349,19 +349,19 @@ impl CompiledExpr {
     pub fn is_bool(&self) -> bool {
         self.nodes.last().is_some_and(|n| n.is_bool)
     }
-    /// Колонки, которые читает выражение.
+    /// Columns the expression reads.
     pub fn columns(&self) -> &[u32] {
         &self.columns
     }
-    /// Число узлов после устранения общих подвыражений.
+    /// Number of nodes after common subexpression elimination.
     pub fn node_count(&self) -> usize {
         self.nodes.len()
     }
-    /// Максимум одновременно живых векторов при вычислении.
+    /// Maximum simultaneously live vectors during evaluation.
     pub fn max_live(&self) -> usize {
         self.max_live
     }
-    /// Оценка памяти вычислителя на блок из `rows` строк.
+    /// Memory estimate of the evaluator for a block of `rows` rows.
     pub fn memory_estimate(&self, rows: usize) -> usize {
         (self.max_live + 2) * (rows * 8 + rows / 4 + 64)
     }
@@ -375,10 +375,10 @@ impl CompiledExpr {
     }
 }
 
-/// Источник колонок блока для вычислителя.
+/// Source of block columns for the evaluator.
 pub trait ColSource {
     fn rows(&self) -> usize;
-    /// Загрузить колонку в `out`; вернуть validity (`None` — всё задано) или `Loaded::AllNull`.
+    /// Load a column into `out`; return validity (`None` — everything set) or `Loaded::AllNull`.
     fn load(&mut self, col: u32, out: &mut Vec<f64>) -> Result<Loaded>;
 }
 pub enum Loaded {
@@ -412,9 +412,9 @@ impl ColSource for BlockSource<'_> {
     }
 }
 
-/// Источник «только выбранные строки блока»: значения берутся точечным доступом к закодированным блокам.
-/// Нужен, когда фильтр оставил в блоке немного строк: распаковывать ради них блоки всех колонок выражения
-/// (а их могут быть тысячи) незачем.
+/// Source of "only the selected rows of a block": values are taken by point access to the encoded blocks.
+/// Needed when the filter left few rows in a block: decompressing the blocks of all expression columns
+/// (and there may be thousands) for them is pointless.
 struct GatherSource<'a> {
     view: &'a SegmentView,
     block: usize,
@@ -461,7 +461,7 @@ impl ColSource for GatherSource<'_> {
     }
 }
 
-/// Колонки в памяти (тесты, наивная сверка).
+/// Columns in memory (tests, naive cross-check).
 pub struct SliceSource<'a> {
     pub rows: usize,
     pub cols: &'a dyn Fn(u32, usize) -> Option<f64>,
@@ -492,7 +492,7 @@ enum Reg {
         vals: Vec<f64>,
         valid: Option<Bitmap>,
     },
-    /// Скаляр (литерал или null), не материализуется в вектор.
+    /// Scalar (literal or null), not materialized into a vector.
     Const(Option<f64>),
     Bool {
         bits: Bitmap,
@@ -580,7 +580,7 @@ impl Evaluator<'_> {
         }
     }
 
-    /// Вычислить все узлы для одного блока; результат остаётся в регистре корня.
+    /// Evaluate all nodes for one block; the result stays in the root register.
     fn run(&mut self, src: &mut dyn ColSource) -> Result<()> {
         let n = src.rows();
         for i in 0..self.e.nodes.len() {
@@ -626,7 +626,7 @@ impl Evaluator<'_> {
                                 Op::Sub => zip_num!(oa, ob, out, n, |x, y| x - y),
                                 Op::Mul => zip_num!(oa, ob, out, n, |x, y| x * y),
                                 _ => {
-                                    // деление: при нулевом делителе результат null (значение-заглушка 0)
+                                    // division: with a zero divisor the result is null (placeholder value 0)
                                     zip_num!(oa, ob, out, n, |x, y| if y != 0.0 { x / y } else { 0.0 });
                                     let zeros = match ob {
                                         Opnd::V(v) => v.contains(&0.0),
@@ -714,7 +714,7 @@ impl Evaluator<'_> {
                     else {
                         return Err(Error::invalid("and/or: operands are not boolean"));
                     };
-                    // трёхзначная логика через пары (истина, ложь)
+                    // three-valued logic via (true, false) pairs
                     let tf = |bits: &Bitmap, valid: &Option<Bitmap>| {
                         let mut t = bits.clone();
                         let mut f = bits.clone();
@@ -768,7 +768,7 @@ impl Evaluator<'_> {
                     Reg::Empty => return Err(Error::invalid("is_null: operand missing")),
                 },
                 Op::If | Op::Coalesce => {
-                    // pick[i] = брать первый операнд
+                    // pick[i] = take the first operand
                     let (x, y, pick) = if node.op == Op::If {
                         let Reg::Bool { bits, valid } = &self.regs[a] else {
                             return Err(Error::invalid("if: condition is not boolean"));
@@ -789,7 +789,7 @@ impl Evaluator<'_> {
                     let (ox, vx) = opnd_or_null(&self.regs[x])?;
                     let (oy, vy) = opnd_or_null(&self.regs[y])?;
                     let mut out = self.pool.pop().unwrap_or_default();
-                    // выбор по словам битовой карты: без обращения к биту на каждый элемент, цикл без ветвлений
+                    // selection by bitmap words: no per-element bit access, a branch-free loop
                     out.clear();
                     out.resize(n, 0.0);
                     let pw = pick.words();
@@ -832,7 +832,7 @@ impl Evaluator<'_> {
         Ok(())
     }
 
-    /// Вычислить числовое выражение на произвольном источнике: (значения, validity).
+    /// Evaluate a numeric expression on an arbitrary source: (values, validity).
     pub fn eval_num(&mut self, src: &mut dyn ColSource) -> Result<(&[f64], Option<&Bitmap>)> {
         if self.e.is_bool() {
             return Err(Error::invalid("expected a numeric expression"));
@@ -855,7 +855,7 @@ impl Evaluator<'_> {
         }
     }
 
-    /// Булево выражение: карта строк, где результат истинен (null → ложь).
+    /// Boolean expression: a map of rows where the result is true (null → false).
     pub fn eval_bool(&mut self, src: &mut dyn ColSource) -> Result<Bitmap> {
         if !self.e.is_bool() {
             return Err(Error::invalid("expected a boolean expression"));
@@ -873,8 +873,8 @@ impl Evaluator<'_> {
         }
     }
 
-    /// Вычислить выражение только для перечисленных строк блока (номера внутри блока, по возрастанию):
-    /// колонки читаются точечно, без распаковки блоков. Результат — по одному значению на строку из `rows`.
+    /// Evaluate the expression only for the listed rows of a block (numbers within the block, ascending):
+    /// columns are read by point access, without decompressing blocks. The result is one value per row in `rows`.
     pub fn eval_num_rows(
         &mut self,
         view: &SegmentView,
@@ -905,7 +905,7 @@ enum Validity<'a> {
     Map(&'a Bitmap),
 }
 impl Validity<'_> {
-    /// Слово `w` карты заданности (64 строки).
+    /// Word `w` of the set-ness bitmap (64 rows).
     #[inline]
     fn word(&self, w: usize) -> u64 {
         match self {
@@ -925,7 +925,7 @@ fn opnd_or_null(r: &Reg) -> Result<(Opnd<'_>, Validity<'_>)> {
     }
 }
 
-/// Скалярное (построчное) вычисление — эталон для сверки векторного движка.
+/// Scalar (row-by-row) evaluation — the reference for cross-checking the vector engine.
 pub fn eval_scalar(e: &Expr, col: &dyn Fn(u32) -> Option<f64>) -> ScalarVal {
     use ScalarVal::*;
     let num = |x: &Expr| match eval_scalar(x, col) {
@@ -990,14 +990,14 @@ mod tests {
 
     #[test]
     fn cse_and_liveness() {
-        // (a/b) используется трижды, в том числе с переставленными аргументами коммутативных операций
+        // (a/b) is used three times, including with swapped arguments of commutative operations
         let r = c(0).div(c(1));
         let e = r.clone().add(c(2)).mul(c(2).add(r.clone())).sub(r);
         let ce = CompiledExpr::compile(&e).unwrap();
-        // узлы: a, b, a/b, c, (a/b)+c, mul, sub = 7 (без CSE было бы 13)
+        // nodes: a, b, a/b, c, (a/b)+c, mul, sub = 7 (without CSE it would be 13)
         assert_eq!(ce.node_count(), 7);
         assert_eq!(ce.columns(), &[0, 1, 2]);
-        // сумма 1000 отношений: живых векторов мало, хотя колонок 2000
+        // sum of 1000 ratios: few live vectors, although there are 2000 columns
         let mut big = c(0).div(c(1));
         for i in 1..1000 {
             big = big.add(c(2 * i).div(c(2 * i + 1)));
@@ -1007,7 +1007,7 @@ mod tests {
         assert!(ce.max_live() <= 4, "max_live = {}", ce.max_live());
         assert!(
             CompiledExpr::compile(&c(0).add(c(1).cmp(CmpOp::Lt, c(2)))).is_err(),
-            "тип: число + bool"
+            "type: number + bool"
         );
         assert!(CompiledExpr::compile(&c(0).and(c(1))).is_err());
     }
@@ -1023,7 +1023,7 @@ mod tests {
         let valid = valid.unwrap();
         assert_eq!(vals[0], 3.0);
         assert!(valid.get(0) && !valid.get(1) && !valid.get(2) && !valid.get(3));
-        assert!(vals.iter().all(|v| v.is_finite()), "нет inf/NaN от деления на ноль");
+        assert!(vals.iter().all(|v| v.is_finite()), "no inf/NaN from division by zero");
     }
 
     fn arb_expr() -> impl Strategy<Value = Expr> {
@@ -1060,13 +1060,13 @@ mod tests {
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(400))]
-        /// Векторный движок совпадает с построчным эталоном бит-в-бит, включая null.
+        /// The vector engine matches the row-by-row reference bit for bit, including null.
         #[test]
         fn vector_matches_scalar(e in arb_expr(), rows in proptest::collection::vec(proptest::collection::vec(proptest::option::weighted(0.8, -3i32..4), 4), 1..130)) {
             let f = |col: u32, row: usize| rows[row][col as usize].map(|v| v as f64);
             let ce = CompiledExpr::compile(&e).unwrap();
             let mut ev = ce.evaluator();
-            for _pass in 0..2 { // второй проход — с переиспользованными буферами
+            for _pass in 0..2 { // the second pass — with reused buffers
                 let (vals, valid) = ev.eval_num(&mut SliceSource { rows: rows.len(), cols: &f }).unwrap();
                 for i in 0..rows.len() {
                     let want = match eval_scalar(&e, &|c| f(c, i)) { ScalarVal::Num(v) => v, _ => unreachable!() };
@@ -1074,7 +1074,7 @@ mod tests {
                     prop_assert_eq!(got.map(f64::to_bits), want.map(f64::to_bits), "row {} expr {:?}", i, e);
                 }
             }
-            // и как булево условие
+            // and as a boolean condition
             let be = e.clone().cmp(CmpOp::Gt, Expr::lit(0.0)).or(e.clone().is_null());
             let cb = CompiledExpr::compile(&be).unwrap();
             let bits = cb.evaluator().eval_bool(&mut SliceSource { rows: rows.len(), cols: &f }).unwrap();

@@ -1,5 +1,5 @@
 #![no_main]
-//! Движок выражений: случайное дерево из байтов, векторное вычисление сверяется с построчным эталоном.
+//! Expression engine: a random tree built from bytes; vectorized evaluation is checked against a row-by-row reference.
 use cdb_engine::expr::{eval_scalar, CmpOp, CompiledExpr, Expr, ScalarVal, SliceSource};
 use libfuzzer_sys::fuzz_target;
 

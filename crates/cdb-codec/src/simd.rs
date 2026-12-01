@@ -1,7 +1,7 @@
-//! Вычислительные ядра с выбором реализации при старте по возможностям CPU.
+//! Compute kernels with the implementation chosen at startup by CPU capabilities.
 //!
-//! Ядра написаны в виде, который компилятор векторизует сам; на x86-64 тот же код дополнительно
-//! компилируется с `avx2` и выбирается при старте, на ARM64 NEON входит в базовый набор.
+//! The kernels are written in a form the compiler vectorizes on its own; on x86-64 the same code is additionally
+//! compiled with `avx2` and selected at startup; on ARM64 NEON is part of the baseline.
 use crate::bitmap::Bitmap;
 use std::sync::OnceLock;
 
@@ -83,8 +83,8 @@ fn kernels() -> &'static Kernels {
         if std::arch::is_x86_feature_detected!("avx2") {
             return Kernels {
                 name: "avx2",
-                // SAFETY: функции с target_feature(avx2) вызываются только после проверки
-                // is_x86_feature_detected!("avx2") строкой выше.
+                // SAFETY: functions with target_feature(avx2) are called only after checking
+                // is_x86_feature_detected!("avx2") on the line above.
                 sum: |v| unsafe { x86::sum(v) },
                 minmax: |v| unsafe { x86::minmax(v) },
                 range: |v, lo, hi, out| unsafe { x86::range(v, lo, hi, out) },
@@ -103,12 +103,12 @@ fn kernels() -> &'static Kernels {
     })
 }
 
-/// Имя выбранной реализации (для лога при старте).
+/// Name of the chosen implementation (for the startup log).
 pub fn level() -> &'static str {
     kernels().name
 }
 
-/// Сумма и число заданных значений.
+/// Sum and count of the set values.
 pub fn sum_f64(v: &[f64], validity: Option<&Bitmap>) -> (f64, u64) {
     let k = kernels();
     match validity {
@@ -120,7 +120,7 @@ pub fn sum_f64(v: &[f64], validity: Option<&Bitmap>) -> (f64, u64) {
                     s += (k.sum)(c);
                     n += 64;
                 } else if w != 0 {
-                    // выбор без ветвлений: null даёт вклад 0.0 — цикл векторизуется
+                    // branch-free select: null contributes 0.0 — the loop vectorizes
                     let mut acc = [0.0f64; 4];
                     for (i, x) in c.iter().enumerate() {
                         acc[i & 3] += if (w >> i) & 1 == 1 { *x } else { 0.0 };
@@ -134,7 +134,7 @@ pub fn sum_f64(v: &[f64], validity: Option<&Bitmap>) -> (f64, u64) {
     }
 }
 
-/// Минимум и максимум по заданным значениям; `None`, если их нет. NaN игнорируются.
+/// Minimum and maximum over the set values; `None` if there are none. NaNs are ignored.
 pub fn min_max_f64(v: &[f64], validity: Option<&Bitmap>) -> Option<(f64, f64)> {
     let k = kernels();
     let (mut mn, mut mx) = (f64::INFINITY, f64::NEG_INFINITY);
@@ -166,7 +166,7 @@ pub fn min_max_f64(v: &[f64], validity: Option<&Bitmap>) -> Option<(f64, f64)> {
     (mn <= mx).then_some((mn, mx))
 }
 
-/// Битовая карта строк, где `lo <= v <= hi` (null не исключаются — это делает вызывающий).
+/// Bitmap of rows where `lo <= v <= hi` (nulls are not excluded — the caller does that).
 pub fn range_f64(v: &[f64], lo: f64, hi: f64) -> Bitmap {
     let mut words = vec![0u64; v.len().div_ceil(64)];
     (kernels().range)(v, lo, hi, &mut words);

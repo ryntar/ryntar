@@ -1,8 +1,8 @@
-//! Оценка cardinality как в Elasticsearch (HyperLogLog++ из `HyperLogLogPlusPlus`):
-//! хеш значения (MurmurHash3 x64_128 h1 для строк, BitMixer.mix64 для чисел), линейный подсчёт
-//! закодированных 25-битных хешей до порога `(2^p / 4) * 0.75`, затем регистры HLL и оценка
-//! `m * ln(m / нулевых регистров)`, пока она не выше эмпирического порога для p.
-//! Поправка смещения (таблицы bias) не реализована: она нужна только для оценок выше порога (см. compatibility.md).
+//! Cardinality estimation as in Elasticsearch (HyperLogLog++ from `HyperLogLogPlusPlus`):
+//! value hash (MurmurHash3 x64_128 h1 for strings, BitMixer.mix64 for numbers), linear counting of
+//! encoded 25-bit hashes up to the threshold `(2^p / 4) * 0.75`, then HLL registers and the estimate
+//! `m * ln(m / zero registers)`, as long as it is not above the empirical threshold for p.
+//! Bias correction (bias tables) is not implemented: it is only needed for estimates above the threshold (see compatibility.md).
 
 const P2: u32 = 25;
 
@@ -15,7 +15,7 @@ fn fmix64(mut k: u64) -> u64 {
     k
 }
 
-/// MurmurHash3 x64_128, seed 0, первая половина (h1) — как `MurmurHash3.hash128(...).h1` в ES.
+/// MurmurHash3 x64_128, seed 0, first half (h1) — like `MurmurHash3.hash128(...).h1` in ES.
 pub fn murmur3_128_h1(data: &[u8]) -> u64 {
     const C1: u64 = 0x87c3_7b91_1142_53d5;
     const C2: u64 = 0x4cf5_ad43_2745_937f;
@@ -67,14 +67,14 @@ pub fn murmur3_128_h1(data: &[u8]) -> u64 {
     h1.wrapping_add(h2)
 }
 
-/// `com.carrotsearch.hppc.BitMixer.mix64` — хеш числовых значений в агрегации cardinality.
+/// `com.carrotsearch.hppc.BitMixer.mix64` — hash of numeric values in the cardinality aggregation.
 pub fn mix64(mut z: u64) -> u64 {
     z = (z ^ (z >> 32)).wrapping_mul(0x4cd6_944c_5cc2_0b6d);
     z = (z ^ (z >> 29)).wrapping_mul(0xfc12_c5b1_9d32_59e9);
     z ^ (z >> 32)
 }
 
-/// Точность HLL по precision_threshold (`HyperLogLogPlusPlus.precisionFromThreshold`).
+/// HLL precision from precision_threshold (`HyperLogLogPlusPlus.precisionFromThreshold`).
 pub fn precision_from_threshold(t: u64) -> u32 {
     let entries = (t as f64 / 0.75).ceil() as u64;
     let bits = 64 - (entries * 4).leading_zeros();
@@ -96,7 +96,7 @@ const THRESHOLDS: [u64; 15] = [
     10, 20, 40, 80, 220, 400, 900, 1800, 3100, 6500, 11500, 20000, 50000, 120000, 350000,
 ];
 
-/// Оценка числа различных значений по их 64-битным хешам.
+/// Estimate of the number of distinct values from their 64-bit hashes.
 pub fn estimate(hashes: &[u64], p: u32) -> u64 {
     let lc_threshold = (((1usize << p) / 4) as f64 * 0.75) as usize;
     let mut enc: Vec<u32> = hashes.iter().map(|h| encode(*h, p)).collect();
@@ -134,7 +134,7 @@ mod tests {
     use super::*;
     #[test]
     fn reference_values() {
-        // эталон MurmurHash3_x64_128 (seed 0): "hello" → h1 = 0xcbd8a7b341bd9b02
+        // reference MurmurHash3_x64_128 (seed 0): "hello" → h1 = 0xcbd8a7b341bd9b02
         assert_eq!(murmur3_128_h1(b"hello"), 0xcbd8_a7b3_41bd_9b02);
         assert_eq!(precision_from_threshold(3000), 14);
         assert_eq!(precision_from_threshold(1000), 13);

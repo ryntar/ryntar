@@ -1,19 +1,19 @@
-# ADR-0030. Кэш структур сегментов под квотой памяти
+# ADR-0030. Segment structure cache under a memory quota
 
-**Было.** Декодированные колонки (doc values) и текстовые индексы кэшировались внутри каждого сегмента без учёта
-памяти и без вытеснения. Слияние декодировало все колонки исходных сегментов и оставляло их в кэше. На профиле
-large (≈3 млн док.) при лимите 3 ГБ процесс занимал 6,1 ГБ при загрузке и 6,8 ГБ под нагрузкой; в контейнере
-с лимитом 4 ГБ его убивало ядро. Первая попытка — перенести структуры в общий кэш блоков ядра — дала обвал
-(51 QPS, p99 10 с): сырые блоки при декодировании вытесняли готовые структуры, а общая блокировка сборки на
-сегмент заставляла все запросы ждать сборку текстового индекса (до 5 с).
+**Before.** Decoded columns (doc values) and text indexes were cached inside each segment with no memory
+accounting and no eviction. A merge decoded all columns of the source segments and left them in the cache. On the large
+profile (≈3M docs) with a 3 GB limit the process took 6.1 GB during loading and 6.8 GB under load; in a container
+with a 4 GB limit it was killed by the kernel. The first attempt — moving the structures into the core's shared block cache — caused a collapse
+(51 QPS, p99 10 s): raw blocks evicted ready structures when decoded, and a shared per-segment build lock
+made all queries wait for a text index build (up to 5 s).
 
-**Стало.** Отдельный кэш структур: квота 45% лимита памяти, вытеснение LRU, одна сборка на ключ
-(сегмент, вид, колонка) — остальные потоки ждут готовый результат. Кэш сырых блоков — не больше 15% лимита.
-Слияние читает колонки без помещения в кэш.
+**Now.** A separate structure cache: quota of 45% of the memory limit, LRU eviction, one build per key
+(segment, kind, column) — other threads wait for the finished result. The raw block cache is at most 15% of the limit.
+A merge reads columns without putting them into the cache.
 
-**Замер (нативно, лимит 3 ГБ, large):** загрузка — пик 2,7 ГБ (было 6,1); нагрузка 16 потоков без кэша —
-2 178 QPS, p99 49 мс, пик 2,1 ГБ (было 51 QPS, p99 10 с, 6,8 ГБ). small: 5 305 QPS (было 5 634, −6% на
-блокировке кэша — следующий шаг). compare 462/498.
+**Measurement (native, 3 GB limit, large):** loading — peak 2.7 GB (was 6.1); load of 16 threads without cache —
+2,178 QPS, p99 49 ms, peak 2.1 GB (was 51 QPS, p99 10 s, 6.8 GB). small: 5,305 QPS (was 5,634, −6% from
+cache locking — the next step). compare 462/498.
 
-**Остаётся.** Текстовый индекс строится из `_source` при первом запросе (секунды на миллионе документов); его
-стоит строить при создании сегмента и хранить на диске.
+**Remaining.** The text index is built from `_source` on the first query (seconds on a million documents); it
+should be built when the segment is created and stored on disk.

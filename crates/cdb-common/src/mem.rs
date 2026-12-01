@@ -1,4 +1,4 @@
-//! Единый бюджет памяти: общий лимит + квоты пулов (кэш блоков, запросы, загрузка).
+//! Single memory budget: total limit + pool quotas (block cache, queries, ingest).
 use crate::{Error, Result};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -24,7 +24,7 @@ pub struct MemoryBudget {
 }
 
 impl MemoryBudget {
-    /// `quota` — предел каждого пула; сумма может превышать общий лимит (тогда ограничивает общий).
+    /// `quota` — the limit of each pool; the sum may exceed the total limit (then the total limit is what constrains).
     pub fn new(limit: usize, cache: usize, query: usize, ingest: usize) -> Arc<Self> {
         Arc::new(Self {
             limit,
@@ -62,7 +62,7 @@ impl MemoryBudget {
         }
     }
 
-    /// Зарезервировать память; при нехватке — ошибка, а не падение.
+    /// Reserve memory; on shortage — an error, not a crash.
     pub fn try_reserve(&self, pool: Pool, bytes: usize) -> Result<()> {
         let i = pool as usize;
         Self::try_add(&self.pool_used[i], bytes, self.quota[i]).map_err(|used| Error::MemoryExceeded {
@@ -98,7 +98,7 @@ impl MemoryBudget {
     }
 }
 
-/// RAII-резерв: освобождается при drop.
+/// RAII reservation: released on drop.
 pub struct Reservation {
     budget: Arc<MemoryBudget>,
     pool: Pool,
@@ -140,12 +140,12 @@ mod tests {
             b.reserve(Pool::Cache, 1),
             Err(Error::MemoryExceeded { pool: "cache", .. })
         ));
-        // общий лимит: 600 + 500 > 1000
+        // total limit: 600 + 500 > 1000
         assert!(matches!(
             b.reserve(Pool::Query, 500),
             Err(Error::MemoryExceeded { pool: "total", .. })
         ));
-        assert_eq!(b.pool_used(Pool::Query), 0, "неудачный резерв не оставляет следов");
+        assert_eq!(b.pool_used(Pool::Query), 0, "a failed reservation leaves no trace");
         let mut r2 = b.reserve(Pool::Query, 300).unwrap();
         r2.grow(100).unwrap();
         assert!(r2.grow(1).is_err());

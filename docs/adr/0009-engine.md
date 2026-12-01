@@ -1,16 +1,16 @@
-# ADR-0009. Свой векторный движок; раскладка Arrow без зависимости от Arrow
+# ADR-0009. A custom vector engine; Arrow layout without a dependency on Arrow
 
-**Решение.** Движок написан поверх собственных батчей в раскладке Arrow (`batch.rs`: непрерывные буферы значений,
-validity LSB-first, offsets + data для строк, словарные массивы) — обмен с Arrow без копирования возможен через
-C Data Interface, но сама библиотека arrow-rs не подключена. DataFusion не используется.
+**Decision.** The engine is written on top of custom batches in the Arrow layout (`batch.rs`: contiguous value buffers,
+LSB-first validity, offsets + data for strings, dictionary arrays) — zero-copy exchange with Arrow is possible via the
+C Data Interface, but the arrow-rs library itself is not linked. DataFusion is not used.
 
-**Доводы.** (1) Главный запрос — «фильтр → top-N → страница» — выигрывает от вещей, которых нет в универсальном
-движке: точечный доступ к закодированным блокам, отсечение блоков общим порогом top-N, ответ из обратного индекса,
-поздняя материализация по (сегмент, строка). (2) Выражение над тысячами колонок требует потокового чтения колонок и
-управления регистрами — в DataFusion это проекция всех 2000 колонок в батч. (3) Парсер запросов и SQL по заданию не
-нужны. (4) Время сборки и размер зависимостей.
+**Rationale.** (1) The main query — "filter → top-N → page" — benefits from things a general-purpose
+engine lacks: point access to encoded blocks, block pruning by a shared top-N threshold, answering from the inverted index,
+late materialization by (segment, row). (2) An expression over thousands of columns requires streaming column reads and
+register management — in DataFusion that is a projection of all 2000 columns into a batch. (3) A query parser and SQL are not
+required by the assignment. (4) Build time and dependency size.
 
-**Подтверждение.** 10 млн строк: фильтр + сортировка + страница — 0,8 мс тёплый / 2,2–3,5 мс холодный (p50);
-выражение над 2000 колонок × 200 тыс. строк — 250–280 мс при не более чем 4 живых векторах на поток (тест `cse_and_liveness`).
+**Confirmation.** 10M rows: filter + sort + page — 0.8 ms warm / 2.2–3.5 ms cold (p50);
+an expression over 2000 columns × 200K rows — 250–280 ms with no more than 4 live vectors per thread (test `cse_and_liveness`).
 
-**Цена.** Нет join, оконных функций, сортировки по keyword, group by по числам; арифметика только в f64.
+**Cost.** No joins, window functions, sorting by keyword, or group by on numbers; arithmetic is f64 only.

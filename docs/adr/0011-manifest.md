@@ -1,13 +1,13 @@
-# ADR-0011. Манифест и атомарная публикация
+# ADR-0011. Manifest and atomic publication
 
-Таблица = `CURRENT` (номер версии) + `manifest-<V>.json` (схема, настройки, версии манифестов шардов) +
-`shard-<S>/manifest-<v>.json` (сегменты, карты удалений, размеры и CRC). Новая версия готовится рядом (сегменты,
-карты удалений, манифесты), а публикуется одной атомарной заменой `CURRENT` (запись во временный файл + rename + fsync
-каталога). Это замена переключению алиаса в Elasticsearch: одна точка фиксации на все шарды.
+A table = `CURRENT` (version number) + `manifest-<V>.json` (schema, settings, versions of shard manifests) +
+`shard-<S>/manifest-<v>.json` (segments, deletion maps, sizes and CRCs). A new version is prepared alongside (segments,
+deletion maps, manifests) and published by a single atomic replacement of `CURRENT` (write to a temp file + rename + fsync
+of the directory). This replaces alias switching in Elasticsearch: one commit point for all shards.
 
-Читатель берёт `Arc<TableState>` и работает с этой версией, сколько нужно; файлы сегментов, выбывших из новой версии,
-удаляются только когда их отпустит последний читатель. Манифесты — JSON (serde): читаемо, версия формата в поле
-`format`. Для 2014 колонок манифест таблицы ~150 КБ, открытие таблицы — 0,6–1,6 мс.
+A reader takes an `Arc<TableState>` and works with that version as long as needed; the files of segments that dropped out of the new version
+are deleted only once the last reader releases them. Manifests are JSON (serde): readable, with the format version in the
+`format` field. For 2014 columns the table manifest is ~150 KB, and opening a table takes 0.6–1.6 ms.
 
-**Альтернативы.** Журнал изменений манифеста (как в LSM) — не нужен при редких публикациях; один манифест на всё —
-отклонён, шард должен реплицироваться независимо.
+**Alternatives.** A manifest change log (as in LSM) — not needed with infrequent publications; a single manifest for everything —
+rejected, a shard must replicate independently.

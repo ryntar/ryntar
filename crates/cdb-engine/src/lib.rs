@@ -1,4 +1,4 @@
-//! Движок: батчи, выражения, сканирование, top-N, агрегации, таблицы, шардинг, репликация.
+//! Engine: batches, expressions, scanning, top-N, aggregations, tables, sharding, replication.
 pub mod agg;
 pub mod batch;
 pub mod cluster;

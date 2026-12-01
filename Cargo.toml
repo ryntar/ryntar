@@ -38,15 +38,15 @@ inherits = "release"
 [profile.test]
 opt-level = 1
 
-# Сознательные отступления от clippy (остальные предупреждения в CI — ошибки):
+# Deliberate deviations from clippy (all other warnings are errors in CI):
 [workspace.lints.clippy]
-# индексные циклы по нескольким параллельным массивам в вычислительных ядрах читаются лучше
+# index loops over several parallel arrays in compute kernels read better
 needless_range_loop = "allow"
-# `const` с атомиком используется только как инициализатор массива атомиков
+# a `const` holding an atomic is used only as an initializer for an array of atomics
 declare_interior_mutable_const = "allow"
-# сравнения вида `!(v < t)` нужны ради NaN: несравнимое значение должно пройти дальше, а не отсечься
+# comparisons of the form `!(v < t)` are needed for NaN: an incomparable value must pass through, not be filtered out
 neg_cmp_op_on_partial_ord = "allow"
-# chunks_exact(8) с ручным разбором байтов оставлен ради совместимости со старыми версиями компилятора
+# chunks_exact(8) with manual byte parsing is kept for compatibility with older compiler versions
 chunks_exact_to_as_chunks = "allow"
-# Expr::add/sub/... и StrVec::from_iter — именованные конструкторы, а не реализации трейтов
+# Expr::add/sub/... and StrVec::from_iter are named constructors, not trait implementations
 should_implement_trait = "allow"

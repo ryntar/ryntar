@@ -1,14 +1,14 @@
-//! Неизменяемый колоночный сегмент.
+//! Immutable columnar segment.
 //!
 //! ```text
-//! [magic 8] [данные: блоки колонок, чанки словарей, обратные индексы, bloom]
-//! [метаданные колонок: по одному блобу на колонку]
-//! [каталог: записи по 24 байта, отсортированы по col_id]
-//! [футер 48 байт: версия, block_rows, num_rows, num_cols, crc и смещение каталога, magic]
+//! [magic 8] [data: column blocks, dictionary chunks, inverted indexes, bloom]
+//! [column metadata: one blob per column]
+//! [catalog: 24-byte entries, sorted by col_id]
+//! [footer 48 bytes: version, block_rows, num_rows, num_cols, crc and catalog offset, magic]
 //! ```
-//! Открытие сегмента = одно чтение хвоста файла (футер + каталог). Доступ к колонке: двоичный поиск
-//! (или прямое попадание при плотных id) по каталогу фиксированных записей + одно чтение её блоба
-//! метаданных; остальные 2000 колонок не разбираются. Полностью пустая колонка в файл не пишется вовсе.
+//! Opening a segment = one read of the file tail (footer + catalog). Column access: binary search
+//! (or a direct hit for dense ids) over the catalog of fixed-size entries + one read of its metadata
+//! blob; the other 2000 columns are not parsed. A completely empty column is not written to the file at all.
 use crate::cache::{BlockCache, CacheKey};
 use crate::storage::{Storage, StorageWrite};
 use crate::strvec::StrVec;
@@ -71,7 +71,7 @@ impl Default for WriteOpts {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct KeywordOpts {
-    /// Обратный индекс: `None` — автоматически (кардинальность ≤ max(1024, rows/16)).
+    /// Inverted index: `None` — automatic (cardinality ≤ max(1024, rows/16)).
     pub inverted: Option<bool>,
     pub bloom: bool,
 }
@@ -80,7 +80,7 @@ fn crc(b: &[u8]) -> u32 {
     crc32fast::hash(b)
 }
 
-// ============================================================ запись
+// ============================================================ write
 
 struct ColEntry {
     id: u32,
@@ -102,7 +102,7 @@ pub struct SegmentSummary {
     pub rows: u64,
     pub bytes: u64,
     pub columns: u32,
-    /// CRC32 всего файла — проверяется при репликации.
+    /// CRC32 of the whole file — checked during replication.
     pub crc32: u32,
 }
 
@@ -125,7 +125,7 @@ impl SegmentWriter {
         })
     }
 
-    /// Сколько байт уже записано.
+    /// How many bytes have been written so far.
     pub fn position(&self) -> u64 {
         self.pos
     }
@@ -191,7 +191,7 @@ impl SegmentWriter {
         n > 0 && validity.is_some_and(|v| v.none())
     }
 
-    /// Записать колонку double. Полностью пустая колонка не занимает в файле ничего.
+    /// Write a double column. A completely empty column takes nothing in the file.
     pub fn write_f64(&mut self, id: u32, values: &[f64], validity: Option<&Bitmap>) -> Result<()> {
         self.check_rows(id, values.len())?;
         if Self::all_null(validity, values.len()) {
@@ -222,8 +222,8 @@ impl SegmentWriter {
         Ok(())
     }
 
-    /// Записать keyword-колонку: отсортированный словарь сегмента (порядок кодов = порядок байтов),
-    /// блоки кодов, опционально обратный индекс и bloom-фильтр.
+    /// Write a keyword column: the segment's sorted dictionary (code order = byte order),
+    /// code blocks, optionally an inverted index and a bloom filter.
     pub fn write_keyword(
         &mut self,
         id: u32,
@@ -259,7 +259,7 @@ impl SegmentWriter {
             })
             .collect();
 
-        // словарь чанками
+        // dictionary in chunks
         let mut index = Vec::new();
         index.extend_from_slice(&(card.div_ceil(DICT_CHUNK) as u32).to_le_bytes());
         let (mut raw, mut stored) = (Vec::new(), Vec::new());
@@ -283,7 +283,7 @@ impl SegmentWriter {
         }
         let (idx_off, idx_len, idx_crc) = self.emit(&index)?;
 
-        // обратный индекс: код → Roaring-битмап строк
+        // inverted index: code → Roaring bitmap of rows
         let want_inv = kopts.inverted.unwrap_or(card <= 1024.max(n / 16));
         let (mut inv_off, mut inv_len) = (0u64, 0u64);
         if want_inv && card > 0 {
@@ -308,7 +308,7 @@ impl SegmentWriter {
             inv_len = blob.len() as u64;
         }
 
-        // bloom по значениям словаря
+        // bloom over dictionary values
         let (mut bloom_off, mut bloom_len, mut bloom_crc) = (0u64, 0u32, 0u32);
         if kopts.bloom && card > 0 {
             let bloom = Bloom::build(sorted.iter().copied(), card);
@@ -329,7 +329,7 @@ impl SegmentWriter {
         kw.extend_from_slice(&bloom_crc.to_le_bytes());
         let mut blocks = Vec::new();
         self.write_blocks(&codes, validity, encode_block_i64, &mut blocks)?;
-        // раскладка: num_blocks, kw-заголовок, записи блоков
+        // layout: num_blocks, kw header, block entries
         meta.extend_from_slice(&blocks[..4]);
         meta.extend_from_slice(&kw);
         meta.extend_from_slice(&blocks[4..]);
@@ -381,7 +381,7 @@ impl SegmentWriter {
 
 // ============================================================ bloom
 
-/// Bloom-фильтр: ~10 бит на значение, 7 хешей (двойное хеширование), ложноположительных ~1%.
+/// Bloom filter: ~10 bits per value, 7 hashes (double hashing), ~1% false positives.
 pub struct Bloom {
     nbits: u64,
     k: u8,
@@ -442,7 +442,7 @@ impl Bloom {
     }
 }
 
-// ============================================================ чтение
+// ============================================================ read
 
 #[derive(Clone, Copy, Debug)]
 pub struct BlockMeta {
@@ -452,7 +452,7 @@ pub struct BlockMeta {
     pub null_count: u32,
     pub has_minmax: bool,
     pub has_nan: bool,
-    /// Сумма заданных значений (f64-биты или i128, см. `BlockStats::sum`).
+    /// Sum of the set values (f64 bits or i128, see `BlockStats::sum`).
     pub sum: [u64; 2],
     pub min: u64,
     pub max: u64,
@@ -480,7 +480,7 @@ pub struct ColumnMeta {
     pub ty: ColType,
     pub blocks: Vec<BlockMeta>,
     pub kw: Option<KwMeta>,
-    /// Индекс словаря (первые ключи чанков) — загружается один раз и живёт вместе с метаданными.
+    /// Dictionary index (first keys of chunks) — loaded once and lives together with the metadata.
     dict_index: std::sync::OnceLock<Arc<DictIndex>>,
 }
 
@@ -515,11 +515,11 @@ pub struct SegmentReader {
     num_rows: u64,
     data_end: u64,
     dir: Vec<DirEnt>,
-    /// Собственный описатель файла (если хранилище его даёт): чтение без поиска по пути и общих блокировок.
+    /// Own file handle (if the storage provides one): reads without path lookup and shared locks.
     file: Option<Arc<dyn crate::storage::ReadAt>>,
-    /// Метаданные колонок: загружаются по первому обращению и дальше читаются без блокировок.
+    /// Column metadata: loaded on first access and read without locks afterwards.
     metas: Vec<std::sync::OnceLock<Arc<ColumnMeta>>>,
-    /// Байты метаданных, учтённые в бюджете памяти (возвращаются при закрытии сегмента).
+    /// Metadata bytes accounted in the memory budget (returned when the segment is closed).
     pinned: std::sync::atomic::AtomicUsize,
 }
 
@@ -542,7 +542,7 @@ impl std::fmt::Debug for SegmentReader {
 }
 
 impl SegmentReader {
-    /// Открыть сегмент: одно чтение хвоста файла (футер + каталог колонок).
+    /// Open a segment: one read of the file tail (footer + column catalog).
     pub fn open(storage: Arc<dyn Storage>, path: &str, cache: Arc<BlockCache>) -> Result<Arc<Self>> {
         let file = storage.open_read(path)?;
         let size = storage.size(path)?;
@@ -569,9 +569,9 @@ impl SegmentReader {
         let dir_crc = r.u32()?;
         let dir_off = r.u64()?;
         let fcrc = r.u32()?;
-        // Диспетчеризация по версии формата: старые версии читаются своими ветками.
+        // Dispatch by format version: old versions are read by their own branches.
         match version {
-            // версия 1 (без сумм блоков и флага NaN) была только в невыпущенном прототипе и не поддерживается
+            // version 1 (without block sums and the NaN flag) existed only in an unreleased prototype and is not supported
             2 => {}
             v => {
                 return Err(Error::Unsupported(format!(
@@ -641,7 +641,7 @@ impl SegmentReader {
     pub fn path(&self) -> &str {
         &self.path
     }
-    /// Идентификатор файла в кэше блоков.
+    /// File identifier in the block cache.
     pub fn file_id(&self) -> u64 {
         self.file_id
     }
@@ -657,7 +657,7 @@ impl SegmentReader {
     pub fn num_blocks(&self) -> usize {
         (self.num_rows as usize).div_ceil(self.block_rows as usize)
     }
-    /// Число строк в блоке `b`.
+    /// Number of rows in block `b`.
     pub fn rows_in_block(&self, b: usize) -> usize {
         let br = self.block_rows as usize;
         (self.num_rows as usize).saturating_sub(b * br).min(br)
@@ -668,7 +668,7 @@ impl SegmentReader {
 
     #[inline]
     fn dir_index(&self, id: u32) -> Option<usize> {
-        // плотные id: прямое попадание за O(1); иначе двоичный поиск по фиксированным записям
+        // dense ids: direct hit in O(1); otherwise binary search over fixed-size entries
         if self.dir.get(id as usize).is_some_and(|e| e.id == id) {
             return Some(id as usize);
         }
@@ -717,7 +717,7 @@ impl SegmentReader {
         Ok(b)
     }
 
-    /// Метаданные колонки; `None` — колонки в сегменте нет (все значения null).
+    /// Column metadata; `None` — the column is absent from the segment (all values are null).
     pub fn column(&self, id: u32) -> Result<Option<Arc<ColumnMeta>>> {
         let Some(di) = self.dir_index(id) else {
             return Ok(None);
@@ -789,7 +789,7 @@ impl SegmentReader {
         Ok(self.metas[di].get().cloned())
     }
 
-    /// Блок колонки (закодированный, без общего сжатия) — из кэша или с диска с проверкой CRC.
+    /// Column block (encoded, without common compression) — from the cache or from disk with a CRC check.
     pub fn block(&self, meta: &ColumnMeta, b: usize) -> Result<Arc<EncodedBlock>> {
         let key = self.key(K_BLOCK, meta.id, b as u32);
         if let Some(blk) = self.cache.get_as::<EncodedBlock>(&key) {
@@ -866,8 +866,8 @@ impl SegmentReader {
         Ok(sv)
     }
 
-    /// Хеши всех значений словаря по порядку кодов (для HyperLogLog): считаются один раз на сегмент и колонку
-    /// и лежат в кэше. `None` — словарь слишком велик (> 1 млн значений), хешировать нужно по месту.
+    /// Hashes of all dictionary values in code order (for HyperLogLog): computed once per segment and column
+    /// and kept in the cache. `None` — the dictionary is too large (> 1M values), hash in place.
     pub fn dict_hashes(&self, meta: &ColumnMeta) -> Result<Option<Arc<Vec<u64>>>> {
         let n = Self::kw(meta)?.dict_count as usize;
         if n > 1 << 20 {
@@ -883,7 +883,7 @@ impl SegmentReader {
         Ok(Some(h))
     }
 
-    /// Весь словарь колонки по порядку кодов (для слияния сегментов).
+    /// The whole column dictionary in code order (for merging segments).
     pub fn dict_all(&self, meta: &ColumnMeta) -> Result<StrVec> {
         let idx = self.dict_index(meta)?;
         let mut out = StrVec::with_capacity(Self::kw(meta)?.dict_count as usize, 0);
@@ -896,7 +896,7 @@ impl SegmentReader {
         Ok(out)
     }
 
-    /// Строка по коду словаря.
+    /// String by dictionary code.
     pub fn dict_get(&self, meta: &ColumnMeta, code: u32) -> Result<Vec<u8>> {
         if code >= Self::kw(meta)?.dict_count {
             return Err(Error::corrupt(format!("dictionary code {code} out of range")));
@@ -906,12 +906,12 @@ impl SegmentReader {
         Ok(ch.get(code as usize % DICT_CHUNK).to_vec())
     }
 
-    /// Число значений словаря, строго меньших `key` (`inclusive = false`) или ≤ `key` (`true`).
-    /// Словарь отсортирован по байтам, поэтому диапазон строк превращается в диапазон кодов.
+    /// Number of dictionary values strictly less than `key` (`inclusive = false`) or ≤ `key` (`true`).
+    /// The dictionary is sorted by bytes, so a string range turns into a code range.
     pub fn dict_rank(&self, meta: &ColumnMeta, key: &[u8], inclusive: bool) -> Result<u32> {
         let idx = self.dict_index(meta)?;
         let n = idx.first.len();
-        // последний чанк, первый ключ которого ≤ key (или < key)
+        // last chunk whose first key is ≤ key (or < key)
         let pp = partition_point(n, |i| {
             if inclusive {
                 idx.first.get(i) <= key
@@ -928,7 +928,7 @@ impl SegmentReader {
         Ok((c * DICT_CHUNK + within) as u32)
     }
 
-    /// Код значения, если оно есть в словаре сегмента.
+    /// Code of a value if it is in the segment's dictionary.
     pub fn dict_lookup(&self, meta: &ColumnMeta, key: &[u8]) -> Result<Option<u32>> {
         if let Some(false) = self.bloom_may_contain(meta, key)? {
             return Ok(None);
@@ -938,7 +938,7 @@ impl SegmentReader {
         Ok((hi > lo).then_some(lo))
     }
 
-    /// Проверка bloom-фильтра; `None` — фильтра нет.
+    /// Bloom filter check; `None` — there is no filter.
     pub fn bloom_may_contain(&self, meta: &ColumnMeta, key_bytes: &[u8]) -> Result<Option<bool>> {
         let kw = Self::kw(meta)?;
         if !kw.has_bloom() {
@@ -957,7 +957,7 @@ impl SegmentReader {
         Ok(Some(bloom.may_contain(key_bytes)))
     }
 
-    /// Строки со значением `code` из обратного индекса; `None` — индекса у колонки нет.
+    /// Rows with value `code` from the inverted index; `None` — the column has no index.
     pub fn postings(&self, meta: &ColumnMeta, code: u32) -> Result<Option<Arc<RoaringBitmap>>> {
         let kw = Self::kw(meta)?;
         if !kw.has_inverted() {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""DDL для сравнения: scripts/compare/ddl.py clickhouse|duckdb <doubles>"""
+"""DDL for comparison: scripts/compare/ddl.py clickhouse|duckdb <doubles>"""
 import sys
 eng, doubles = sys.argv[1], int(sys.argv[2])
 dims = ["group_id", "data_owner_id", "line_of_business_id", "row_type", "payer_id", "pcp_id", "year_month", "name", "group_row", "payer_name", "region"]

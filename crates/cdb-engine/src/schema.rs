@@ -1,4 +1,4 @@
-//! Схема таблицы и скалярные значения.
+//! Table schema and scalar values.
 use cdb_common::{Error, Result};
 use cdb_format::ColType;
 use serde::{Deserialize, Serialize};
@@ -10,8 +10,8 @@ pub enum Value {
     I64(i64),
     Str(Vec<u8>),
 }
-/// Равенство значений побитовое для double: NaN равен NaN, а −0.0 отличается от +0.0.
-/// Так сравниваются результаты запросов (движок возвращает ровно те биты, что были загружены).
+/// Value equality is bitwise for double: NaN equals NaN, and −0.0 differs from +0.0.
+/// This is how query results are compared (the engine returns exactly the bits that were loaded).
 impl PartialEq for Value {
     fn eq(&self, o: &Value) -> bool {
         match (self, o) {
@@ -31,7 +31,7 @@ impl Value {
     pub fn is_null(&self) -> bool {
         matches!(self, Value::Null)
     }
-    /// Числовое значение как f64 (long приводится).
+    /// Numeric value as f64 (long is converted).
     pub fn as_f64(&self) -> Option<f64> {
         match self {
             Value::F64(v) => Some(*v),
@@ -52,13 +52,13 @@ pub struct ColumnDef {
     pub id: u32,
     pub name: String,
     pub ty: ColType,
-    /// Нормализовать строки в NFC при загрузке.
+    /// Normalize strings to NFC on load.
     #[serde(default)]
     pub nfc: bool,
-    /// Bloom-фильтр по значениям (для keyword).
+    /// Bloom filter over values (for keyword).
     #[serde(default)]
     pub bloom: bool,
-    /// Обратный индекс: None — автоматически по кардинальности.
+    /// Inverted index: None — automatic by cardinality.
     #[serde(default)]
     pub inverted: Option<bool>,
 }
@@ -66,9 +66,9 @@ pub struct ColumnDef {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TableSchema {
     pub columns: Vec<ColumnDef>,
-    /// Keyword-колонка ключа документа: идемпотентность загрузки, маршрутизация, стабильный порядок.
+    /// Document key keyword column: load idempotency, routing, stable order.
     pub doc_key: u32,
-    /// Ключ сортировки строк внутри сегмента.
+    /// Sort key of rows within a segment.
     #[serde(default)]
     pub sort_key: Vec<u32>,
 }
@@ -106,7 +106,7 @@ impl TableSchema {
         Ok(())
     }
     pub fn col(&self, id: u32) -> Option<&ColumnDef> {
-        // плотные id — прямое попадание
+        // dense ids — direct hit
         self.columns
             .get(id as usize)
             .filter(|c| c.id == id)
@@ -122,7 +122,7 @@ impl TableSchema {
     }
 }
 
-/// Удобный конструктор колонок для тестов и генератора.
+/// Convenient column constructor for tests and the generator.
 pub fn col(id: u32, name: &str, ty: ColType) -> ColumnDef {
     ColumnDef {
         id,

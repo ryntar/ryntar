@@ -1,11 +1,11 @@
-# ADR-0022. Неподдерживаемое — ошибкой в формате ES, а не молча
+# ADR-0022. Unsupported features fail with an ES-format error, not silently
 
-**Решение.** Любая неподдерживаемая возможность (тип запроса, агрегация, параметр, конструкция painless,
-`calendar_interval` с часовым поясом не UTC, фильтрованные алиасы, массивы в doc-valued полях) возвращает
+**Decision.** Any unsupported feature (query type, aggregation, parameter, painless construct,
+`calendar_interval` with a non-UTC time zone, filtered aliases, arrays in doc-valued fields) returns
 HTTP 400 `{"error":{"root_cause":[...],"type":"illegal_argument_exception","reason":"not supported by this server: ..."},"status":400}`.
-Неизвестные эндпоинты `_xxx` — 400 с тем же типом, неверный метод — 405. Ошибки исполнения на шардах
-(fielddata на text, скрипты) оборачиваются в `search_phase_execution_exception` «all shards failed», как в ES.
+Unknown `_xxx` endpoints — 400 with the same type, a wrong method — 405. Execution errors on shards
+(fielddata on text, scripts) are wrapped in `search_phase_execution_exception` "all shards failed", as in ES.
 
-**Почему.** Клиент на go-elasticsearch обрабатывает ошибки по `error.type` и статусу; тихое игнорирование
-параметра дало бы неверные данные без сигнала. Префикс `not supported by this server` позволяет найти такие
-места в логах приложения.
+**Why.** A go-elasticsearch client handles errors by `error.type` and status; silently ignoring a
+parameter would give wrong data with no signal. The `not supported by this server` prefix makes it possible to find such
+places in the application's logs.

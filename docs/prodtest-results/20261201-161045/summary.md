@@ -1,8 +1,8 @@
 # prod-test 2026-12-01 16:10
 
-Нагрузка: смесь стенда 8 потоков, клиент с 3 повторами (как go/php-клиенты); запись _bulk по 200 в prodtest_writes.
+Load: bench query mix with 8 threads, client with 3 retries (like the go/php clients); _bulk writes of 200 into prodtest_writes.
 
-| сценарий | QPS | ошибки после повторов | повторов | виды ошибок | до green, с | записано / потеряно | compare | итог |
+| scenario | QPS | errors after retries | retries | error types | time to green, s | written / lost | compare | result |
 |---|---|---|---|---|---|---|---|---|
 | kill_coordinator | 1458 | 0 | 4 | — | 0 | 155400 / 0 | 462/462 | OK |
 | kill_two_nodes | 909 | 0 | 3 | — | 0 | 327600 / 0 | 462/462 | OK |
@@ -12,4 +12,4 @@
 | rolling_upgrade | 1184 | 0 | 11 | — | 0 | 635600 / 135 | 462/462 | FAIL |
 | add_remove_node | 1097 | 0 | 0 | — | 0 | 175800 / 0 | 462/462 | OK |
 | replicas_change | 995 | 0 | 3 | — | 0 | 130200 / 0 | 462/462 | OK |
-| full_restore | — | — | — | снапшот 7 с, индексов в новом кластере до restore: 0, restore до green 10 с | 1 | индексы и docs.count совпали: no | 67/462 | FAIL |
+| full_restore | — | — | — | snapshot 7 s, indices in the new cluster before restore: 0, restore to green 10 s | 1 | indices and docs.count match: no | 67/462 | FAIL |

@@ -1,4 +1,4 @@
-//! Общая основа: ошибки, конфигурация, логирование, метрики, бюджет памяти.
+//! Common foundation: errors, configuration, logging, metrics, memory budget.
 pub mod config;
 pub mod error;
 pub mod hash;

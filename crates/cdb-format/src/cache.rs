@@ -1,5 +1,5 @@
-//! Кэш блоков с вытеснением CLOCK, разбитый на шарды, с учётом байтов в общем бюджете памяти.
-//! В кэше лежат закодированные блоки, чанки словарей и метаданные колонок.
+//! Block cache with CLOCK eviction, split into shards, accounted in bytes against the common memory budget.
+//! The cache holds encoded blocks, dictionary chunks and column metadata.
 use cdb_common::mem::{MemoryBudget, Pool};
 use cdb_common::metrics::METRICS;
 use std::any::Any;
@@ -7,8 +7,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// Хешер для ключей кэша: ключ уже хорошо перемешан (`hash_u64`), SipHash из std здесь лишний —
-/// он занимал заметную долю времени точечных чтений.
+/// Hasher for cache keys: the key is already well mixed (`hash_u64`), std's SipHash is superfluous here —
+/// it took a noticeable share of the time of random reads.
 #[derive(Default)]
 pub struct KeyHasher(u64);
 impl std::hash::Hasher for KeyHasher {
@@ -82,7 +82,7 @@ impl BlockCache {
             bytes: AtomicUsize::new(0),
         })
     }
-    /// Кэш без ограничения по бюджету (тесты/бенчмарки).
+    /// Cache with no budget limit (tests/benchmarks).
     pub fn unbounded(capacity: usize) -> Arc<Self> {
         Self::new(capacity, MemoryBudget::unlimited())
     }
@@ -91,7 +91,7 @@ impl BlockCache {
     }
 
     fn shard(&self, k: &CacheKey) -> &Mutex<Shard> {
-        // шард выбирается по старшим битам хеша, таблица внутри шарда — по младшим
+        // the shard is chosen by the high bits of the hash, the table within the shard by the low bits
         &self.shards[(k.mixed() >> 40) as usize % SHARDS]
     }
 
@@ -104,7 +104,7 @@ impl BlockCache {
         Some(e.value.clone())
     }
 
-    /// Типизированный доступ.
+    /// Typed access.
     pub fn get_as<T: Any + Send + Sync>(&self, k: &CacheKey) -> Option<Arc<T>> {
         self.get(k).and_then(|v| v.downcast::<T>().ok())
     }
@@ -136,8 +136,8 @@ impl BlockCache {
         false
     }
 
-    /// Положить значение. Если не помещается (больше шарда или бюджет исчерпан даже после вытеснения),
-    /// значение просто не кэшируется — вызывающий всё равно получает свой `Arc`.
+    /// Insert a value. If it does not fit (larger than a shard or the budget is exhausted even after eviction),
+    /// the value is simply not cached — the caller still gets its own `Arc`.
     pub fn insert(&self, k: CacheKey, value: CacheValue, weight: usize) {
         METRICS.cache_misses_total.inc();
         if weight > self.capacity_per_shard {
@@ -154,7 +154,7 @@ impl BlockCache {
         }
         while self.budget.try_reserve(Pool::Cache, weight).is_err() {
             if !self.evict_one(&mut s) {
-                return; // бюджет занят другими шардами/пулами — не кэшируем
+                return; // budget is taken by other shards/pools — do not cache
             }
         }
         let e = Entry {
@@ -179,8 +179,8 @@ impl BlockCache {
         METRICS.cache_bytes.add(weight as i64);
     }
 
-    /// Учесть в бюджете закреплённую (невытесняемую) память — метаданные открытых сегментов.
-    /// Если места нет, вытесняются блоки; возвращает число реально учтённых байт.
+    /// Account in the budget for pinned (non-evictable) memory — metadata of open segments.
+    /// If there is no room, blocks are evicted; returns the number of bytes actually accounted.
     pub fn pin(&self, bytes: usize) -> usize {
         for attempt in 0..(4 * SHARDS) {
             if self.budget.try_reserve(Pool::Cache, bytes).is_ok() {
@@ -191,7 +191,7 @@ impl BlockCache {
             };
             self.evict_one(&mut s);
         }
-        0 // бюджет исчерпан: метаданные всё равно нужны для работы, но остаются неучтёнными
+        0 // budget exhausted: metadata is needed anyway, but remains unaccounted
     }
     pub fn unpin(&self, bytes: usize) {
         if bytes > 0 {
@@ -199,7 +199,7 @@ impl BlockCache {
         }
     }
 
-    /// Убрать из кэша все записи одного файла (сегмент удалён после слияния).
+    /// Remove all entries of one file from the cache (segment deleted after a merge).
     pub fn purge_file(&self, file: u64) {
         for sh in &self.shards {
             let Ok(mut s) = sh.lock() else { continue };
@@ -266,9 +266,9 @@ mod tests {
         let hits = (0..1000u32)
             .filter(|i| cache.get_as::<u32>(&key(*i)).is_some_and(|v| *v == *i))
             .count();
-        assert!(hits > 20 && hits <= 65, "в кэше {hits} записей");
-        assert!(cache.get_as::<String>(&key(999)).is_none(), "неверный тип → None");
-        cache.insert(key(5000), Arc::new(1u32), usize::MAX / 2); // слишком большой — не кэшируется
+        assert!(hits > 20 && hits <= 65, "{hits} entries in the cache");
+        assert!(cache.get_as::<String>(&key(999)).is_none(), "wrong type → None");
+        cache.insert(key(5000), Arc::new(1u32), usize::MAX / 2); // too large — not cached
         assert!(cache.get(&key(5000)).is_none());
         drop(cache);
         assert_eq!(budget.pool_used(Pool::Cache), 0);
@@ -277,20 +277,17 @@ mod tests {
     #[test]
     fn clock_keeps_hot_entries() {
         let cache = BlockCache::unbounded(16 * 10_000);
-        // все ключи одного шарда не гарантированы, поэтому проверяем статистически
+        // not all keys are guaranteed to land in one shard, so we check statistically
         for round in 0..50u32 {
             for i in 0..200u32 {
                 cache.insert(key(round * 1000 + i), Arc::new(0u8), 500);
-                cache.get(&key(7)); // горячий ключ
+                cache.get(&key(7)); // hot key
                 if round == 0 && i == 7 {
                     assert!(cache.get(&key(7)).is_some());
                 }
             }
         }
-        assert!(
-            cache.get(&key(7)).is_some(),
-            "часто используемая запись пережила вытеснение"
-        );
+        assert!(cache.get(&key(7)).is_some(), "frequently used entry survived eviction");
         assert!(cache.bytes() <= 16 * 10_000);
     }
 

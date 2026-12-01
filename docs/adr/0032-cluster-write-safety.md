@@ -1,44 +1,44 @@
-# ADR-0032: безопасность подтверждённых записей в кластере
+# ADR-0032: safety of acknowledged writes in a cluster
 
-Статус: принято (2026-12-01)
+Status: accepted (2026-12-01)
 
-## Контекст
+## Context
 
-Сценарии `make prod-test` (kill_data, drain_data) находили подтверждённые клиенту `_bulk`, которых нет после
-восстановления кластера. Найденные причины:
+The `make prod-test` scenarios (kill_data, drain_data) found `_bulk` requests acknowledged to the client that are missing after
+the cluster recovered. The causes found:
 
-1. Под с тем же именем после перезапуска считался прежним узлом и «владел» копиями, которых у него уже нет.
-2. Пустая или отставшая первичная копия публиковала манифест поверх данных; `next_seq` переполнялся.
-3. Файлы сегментов удалялись, пока их ещё использовал другой объект `Seg` (переиспользование копии).
-4. Реплика сбрасывала буфер журнала в локальные сегменты по объёму; установка следующего манифеста сохраняла
-   только буфер новее манифеста и выбрасывала сброшенные строки — при промоушене такой реплики записи терялись.
-5. Не принявшая журнал реплика снималась асинхронно, а клиент получал подтверждение сразу.
-6. Восстанавливающаяся реплика просила первичную опубликовать манифест, когда та ещё не применила состояние с
-   этой репликой: последующие `_bulk` не отправляли ей журнал.
-7. При передаче роли первичной (дренаж, rolling upgrade) бывшая первичная с отстающим состоянием ещё принимала
-   запись и публиковала манифест старого срока; новая первичная видела «чужой» последний манифест, ограждала сама
-   себя, и пустая копия поднималась из хранилища без её неопубликованных записей (rolling_upgrade: 135 потерь).
-8. Снапшот и восстановление читали файл сегмента целиком в память: координатор (лимит 512 МБ) падал по OOM.
+1. A pod with the same name after a restart was considered the same node and "owned" copies it no longer had.
+2. An empty or lagging primary copy published a manifest over the data; `next_seq` overflowed.
+3. Segment files were deleted while another `Seg` object was still using them (copy reuse).
+4. A replica flushed the log buffer into local segments by size; installing the next manifest kept
+   only the buffer newer than the manifest and dropped the flushed rows — when such a replica was promoted, writes were lost.
+5. A replica that did not accept the log was removed asynchronously, while the client received the acknowledgment immediately.
+6. A recovering replica asked the primary to publish a manifest when the latter had not yet applied the state including
+   that replica: subsequent `_bulk` requests did not send it the log.
+7. On handing over the primary role (drain, rolling upgrade) the former primary with a lagging state still accepted
+   writes and published a manifest of an old term; the new primary saw a "foreign" latest manifest, fenced
+   itself, and an empty copy came up from storage without its unpublished writes (rolling_upgrade: 135 losses).
+8. Snapshot and restore read a segment file entirely into memory: the coordinator (512 MB limit) crashed with OOM.
 
-## Решение
+## Decision
 
-1. Инкарнация узла (uuid процесса): присоединение с новой инкарнацией снимает все копии узла.
-2. Публикует только запущенная первичная копия; локальные данные должны происходить от последнего манифеста
-   (`base` == имя последнего манифеста, срок не меньше) — иначе копия снимается и перестраивается; флаг
-   `published` в маршрутизации запрещает старт пустой копии опубликованного шарда.
-3. Счётчик открытых сегментов: файлы удаляются при закрытии последнего `Seg`.
-4. При установке манифеста живые строки локальных сегментов (сброшенный буфер и сегменты снимка вне манифеста)
-   с `seq_no` новее манифеста возвращаются в буфер; удаления новее манифеста сохраняются.
-5. Отказавшая реплика снимается через мастер (коммит Raft) до ответа клиенту; если снять не удалось — клиент
-   получает 503 `replication_failed_exception` и повторяет запрос (запись по `_id` идемпотентна).
-6. Запрос публикации при восстановлении несёт версию состояния; первичная копия ждёт её применения.
-7. Срок (term) в журнале и манифестах: реплика отклоняет операции и манифесты срока ниже своего
-   (`stale_primary_term_exception`); бывшая первичная, получив такой отказ, не подтверждает запись (503, клиент
-   повторяет на новой первичной) и никого не снимает; `shard_failed` с устаревшим сроком игнорируется мастером.
-   Ограждение публикации срабатывает только на манифест того же или большего срока.
-8. Копирование объектов (снапшот, восстановление, загрузка сегментов на узел) — потоком с подсчётом crc32 по ходу.
+1. Node incarnation (process uuid): joining with a new incarnation removes all of the node's copies.
+2. Only a running primary copy publishes; local data must derive from the latest manifest
+   (`base` == name of the latest manifest, term no lower) — otherwise the copy is removed and rebuilt; the
+   `published` flag in routing forbids starting an empty copy of a published shard.
+3. A counter of open segments: files are deleted when the last `Seg` is closed.
+4. When a manifest is installed, live rows of local segments (the flushed buffer and snapshot segments outside the manifest)
+   with `seq_no` newer than the manifest are returned to the buffer; deletions newer than the manifest are kept.
+5. A failed replica is removed through the master (Raft commit) before replying to the client; if it cannot be removed, the client
+   gets a 503 `replication_failed_exception` and retries the request (writing by `_id` is idempotent).
+6. The publication request during recovery carries the state version; the primary copy waits for it to be applied.
+7. A term in the log and manifests: a replica rejects operations and manifests of a term lower than its own
+   (`stale_primary_term_exception`); a former primary receiving such a rejection does not acknowledge the write (503, the client
+   retries on the new primary) and removes no one; `shard_failed` with a stale term is ignored by the master.
+   Publication fencing triggers only on a manifest of the same or a higher term.
+8. Copying objects (snapshot, restore, uploading segments to a node) — as a stream with crc32 computed on the fly.
 
-## Последствия
+## Consequences
 
-Подтверждение записи означает: операция есть на первичной копии и на каждой реплике из маршрутизации, либо
-реплика снята коммитом Raft до ответа. Цена — запрос к мастеру при отказе реплики (редко).
+An acknowledged write means: the operation is on the primary copy and on every replica in routing, or the
+replica was removed by a Raft commit before the reply. The cost is a request to the master when a replica fails (rare).

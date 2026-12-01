@@ -1,5 +1,5 @@
-//! Анализ текста: токенизаторы и фильтры, повторяющие поведение Lucene/Elasticsearch там, где это возможно
-//! без словарей. Анализаторы собираются из встроенных и из `index.analysis` индекса.
+//! Text analysis: tokenizers and filters that reproduce Lucene/Elasticsearch behavior where possible
+//! without dictionaries. Analyzers are built from the built-in ones and from the index's `index.analysis`.
 use crate::error::{EsError, EsResult};
 use serde_json::Value as J;
 use std::collections::HashMap;
@@ -11,7 +11,7 @@ use unicode_segmentation::UnicodeSegmentation;
 pub struct Token {
     pub term: String,
     pub pos: u32,
-    /// Байтовые смещения в исходном тексте (для подсветки).
+    /// Byte offsets in the source text (for highlighting).
     pub start: usize,
     pub end: usize,
 }
@@ -21,11 +21,11 @@ pub enum Tokenizer {
     Standard {
         max_len: usize,
     },
-    /// ICU-токенизатор: правила UAX#29 (словарная сегментация тайского и CJK не воспроизводится).
+    /// ICU tokenizer: UAX#29 rules (dictionary-based segmentation of Thai and CJK is not reproduced).
     Icu,
     Keyword,
     Whitespace,
-    /// edge_ngram: последовательности символов разрешённых классов → префиксы длиной min..=max.
+    /// edge_ngram: sequences of characters of the allowed classes → prefixes of length min..=max.
     EdgeNgram {
         min: usize,
         max: usize,
@@ -37,9 +37,9 @@ pub enum Tokenizer {
 pub enum Filter {
     Lowercase,
     TurkishLowercase,
-    /// NFKC + свёртка регистра (icu_normalizer, nfkc_cf).
+    /// NFKC + case folding (icu_normalizer, nfkc_cf).
     IcuNormalizer,
-    /// icu_folding: свёртка регистра и диакритики.
+    /// icu_folding: case and diacritics folding.
     IcuFolding,
     AsciiFolding,
     Stop(Arc<std::collections::HashSet<String>>),
@@ -64,13 +64,13 @@ pub enum Filter {
     Shingle {
         size: usize,
     },
-    /// synonym_graph / synonym: группы равнозначных последовательностей слов.
+    /// synonym_graph / synonym: groups of equivalent word sequences.
     Synonyms(Arc<Synonyms>),
 }
 
 #[derive(Debug, Default)]
 pub struct Synonyms {
-    /// последовательность слов → номер группы
+    /// word sequence → group number
     pub index: HashMap<Vec<String>, usize>,
     pub groups: Vec<Vec<Vec<String>>>,
     pub max_len: usize,
@@ -81,11 +81,11 @@ pub struct Analyzer {
     pub name: String,
     pub tokenizer: Tokenizer,
     pub filters: Vec<Filter>,
-    /// Анализатор, для которого результат заведомо не совпадает с ES (словарные токенизаторы).
+    /// Analyzer whose result is known not to match ES (dictionary tokenizers).
     pub approximate: bool,
 }
 
-/// Юго-восточноазиатские письменности (Line_Break = SA): StandardTokenizer склеивает их в один токен.
+/// Southeast Asian scripts (Line_Break = SA): StandardTokenizer joins them into a single token.
 fn is_sa(c: char) -> bool {
     matches!(c as u32, 0x0E00..=0x0E7F | 0x0E80..=0x0EFF | 0x1000..=0x109F | 0x1780..=0x17FF | 0x19E0..=0x19FF | 0xAA60..=0xAA7F | 0xA9E0..=0xA9FF)
 }
@@ -99,7 +99,7 @@ fn is_emoji(c: char) -> bool {
     matches!(c as u32, 0x1F000..=0x1FAFF | 0x2600..=0x27BF | 0x2300..=0x23FF | 0x2B00..=0x2BFF)
 }
 
-/// Lucene-совместимое приведение к нижнему регистру: простое отображение по символу (`Character.toLowerCase`).
+/// Lucene-compatible lowercasing: simple per-character mapping (`Character.toLowerCase`).
 pub fn lower_char(c: char) -> char {
     if c == '\u{130}' {
         return 'i';
@@ -118,7 +118,7 @@ fn standard_tokens(text: &str, max_len: usize, out: &mut Vec<Token>) {
     let mut pos = 0u32;
     let mut push = |s: usize, e: usize, out: &mut Vec<Token>| {
         let t = &text[s..e];
-        // токены длиннее max_token_length режутся на куски (как в Lucene)
+        // tokens longer than max_token_length are split into chunks (as in Lucene)
         if t.chars().count() <= max_len {
             out.push(Token {
                 term: t.to_string(),
@@ -157,7 +157,7 @@ fn standard_tokens(text: &str, max_len: usize, out: &mut Vec<Token>) {
     for (off, seg) in text.split_word_bound_indices() {
         let first = seg.chars().next().unwrap_or(' ');
         let end = off + seg.len();
-        // склейка юго-восточноазиатских письменностей (включая присоединённые знаки)
+        // joining Southeast Asian scripts (including attached marks)
         if seg.chars().any(is_sa) && seg.chars().all(|c| is_sa(c) || unicode_mark(c)) {
             sa_start = Some(match sa_start {
                 Some((s, _)) => (s, end),
@@ -172,7 +172,7 @@ fn standard_tokens(text: &str, max_len: usize, out: &mut Vec<Token>) {
         if !wordy {
             continue;
         }
-        // иероглифы и хирагана — по одному символу
+        // ideographs and hiragana — one character each
         if seg.chars().all(|c| is_ideo(c) || is_hiragana(c)) && seg.chars().count() > 1 {
             for (i, c) in seg.char_indices() {
                 push(off + i, off + i + c.len_utf8(), out);
@@ -187,7 +187,7 @@ fn standard_tokens(text: &str, max_len: usize, out: &mut Vec<Token>) {
 }
 
 fn unicode_mark(c: char) -> bool {
-    // диакритические знаки (Mn/Mc) основных блоков
+    // diacritical marks (Mn/Mc) of the main blocks
     matches!(c as u32, 0x0300..=0x036F | 0x0E31 | 0x0E34..=0x0E3A | 0x0E47..=0x0E4E | 0x0900..=0x0903 | 0x093A..=0x094F | 0x0951..=0x0957 | 0x0962..=0x0963)
 }
 
@@ -196,7 +196,7 @@ fn char_class_ok(c: char, classes: &[String]) -> bool {
         return true;
     }
     classes.iter().any(|k| match k.as_str() {
-        // как Character.isLetter / Character.isDigit в Java: по общей категории Unicode
+        // as Character.isLetter / Character.isDigit in Java: by Unicode general category
         "letter" => {
             use unicode_general_category::{get_general_category as gc, GeneralCategory as G};
             matches!(
@@ -281,20 +281,20 @@ impl Tokenizer {
     }
 }
 
-/// ICU folding (UTR #30, как `icu_folding` в ES): NFKC + регистр + снятие диакритики и буквенные замены.
-/// Набор правил сверен с ES 9.5.7 через _analyze на латинице, кириллице, кане, арабском, иврите, тайском и индийских письменностях.
+/// ICU folding (UTR #30, as `icu_folding` in ES): NFKC + case + diacritics removal and letter substitutions.
+/// The rule set was checked against ES 9.5.7 via _analyze on Latin, Cyrillic, kana, Arabic, Hebrew, Thai and Indic scripts.
 fn icu_fold(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.nfkd() {
         let u = c as u32;
         let drop = matches!(u,
-            0x0300..=0x036F            // комбинируемая латинская диакритика
-            | 0x3099 | 0x309A | 0x30FC // звонкость каны, знак долготы
-            | 0x064B..=0x0655 | 0x0670 // арабские огласовки, хамза и мадда
-            | 0x0640                   // татвиль
-            | 0x0591..=0x05BD | 0x05BF | 0x05C1 | 0x05C2 | 0x05C4 | 0x05C5 | 0x05C7 // огласовки иврита
-            | 0x0E47..=0x0E4C          // тайские тоновые знаки и тантакхат
-        ) || ((0x0900..=0x0DFF).contains(&u) && matches!(u & 0x7F, 0x3C | 0x4D)); // нукта и вирама индийских письменностей
+            0x0300..=0x036F            // combining Latin diacritics
+            | 0x3099 | 0x309A | 0x30FC // kana voicing marks, prolonged sound mark
+            | 0x064B..=0x0655 | 0x0670 // Arabic vowel marks, hamza and madda
+            | 0x0640                   // tatweel
+            | 0x0591..=0x05BD | 0x05BF | 0x05C1 | 0x05C2 | 0x05C4 | 0x05C5 | 0x05C7 // Hebrew vowel points
+            | 0x0E47..=0x0E4C          // Thai tone marks and thanthakhat
+        ) || ((0x0900..=0x0DFF).contains(&u) && matches!(u & 0x7F, 0x3C | 0x4D)); // nukta and virama of Indic scripts
         if drop {
             continue;
         }
@@ -324,7 +324,7 @@ fn fold_diacritics(s: &str) -> String {
 }
 
 impl Filter {
-    /// Применить фильтр к потоку токенов.
+    /// Apply the filter to the token stream.
     fn apply(&self, toks: Vec<Token>) -> Vec<Token> {
         let map = |toks: Vec<Token>, f: &dyn Fn(&str) -> String| -> Vec<Token> {
             toks.into_iter()
@@ -427,8 +427,8 @@ impl Filter {
     }
 }
 
-/// Синонимы: каждая найденная последовательность заменяется всеми вариантами группы на той же позиции.
-/// Многословные варианты получают последовательные позиции (как граф synonym_graph, упрощённо).
+/// Synonyms: each matched sequence is replaced by all variants of the group at the same position.
+/// Multi-word variants get consecutive positions (like the synonym_graph graph, simplified).
 fn apply_synonyms(syn: &Synonyms, toks: Vec<Token>) -> Vec<Token> {
     let mut out = Vec::new();
     let mut i = 0;
@@ -475,7 +475,7 @@ impl Analyzer {
         }
         toks
     }
-    /// Только термы (для запросов).
+    /// Terms only (for queries).
     pub fn terms(&self, text: &str) -> Vec<String> {
         self.analyze(text).into_iter().map(|t| t.term).collect()
     }
@@ -490,7 +490,7 @@ fn std_analyzer(name: &str, filters: Vec<Filter>) -> Analyzer {
     }
 }
 
-/// Встроенный анализатор по имени.
+/// Built-in analyzer by name.
 pub fn builtin(name: &str) -> Option<Analyzer> {
     use rust_stemmers::Algorithm as A;
     let empty = || Filter::Stop(Arc::new(Default::default()));
@@ -571,7 +571,7 @@ pub fn builtin(name: &str) -> Option<Analyzer> {
             filters: vec![Filter::IcuFolding],
             approximate: false,
         },
-        // словарные анализаторы (тайский, китайский, японский, корейский) не воспроизводятся: приближение
+        // dictionary analyzers (Thai, Chinese, Japanese, Korean) are not reproduced: approximation
         "thai" => Analyzer {
             name: name.into(),
             tokenizer: Tokenizer::Standard { max_len: 255 },
@@ -673,7 +673,7 @@ fn parse_tokenizer(name: &str, defs: &J) -> EsResult<Tokenizer> {
     })
 }
 
-/// Анализаторы индекса: встроенные + из `index.analysis`.
+/// Index analyzers: built-in + from `index.analysis`.
 #[derive(Clone, Debug, Default)]
 pub struct Registry {
     custom: HashMap<String, Arc<Analyzer>>,

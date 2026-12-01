@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Мониторинг локального стенда: Prometheus (алерты из deploy/alerts), Grafana (дашборды из deploy/grafana), Jaeger.
+# Monitoring for the local test bench: Prometheus (alerts from deploy/alerts), Grafana (dashboards from deploy/grafana), Jaeger.
 set -eu
 D=${0:A:h}; R=${D:h:h}
 helm repo add prometheus-community https://prometheus-community.github.io/helm-charts >/dev/null 2>&1 || true
@@ -11,4 +11,4 @@ kubectl apply -f $D/jaeger.yaml
 helm upgrade --install prometheus prometheus-community/prometheus -n monitoring -f $D/prometheus-values.yaml \
   --set-file 'serverFiles.alerting_rules\.yml'=$R/deploy/alerts/coredb-rules.yaml --wait --timeout 10m
 helm upgrade --install grafana grafana/grafana -n monitoring -f $D/grafana-values.yaml --wait --timeout 10m
-echo "Prometheus: http://localhost:30900  Grafana: http://localhost:30300 (дашборд coredb)  Jaeger: http://localhost:30686 (новые кластеры) или kubectl -n monitoring port-forward svc/jaeger 16686"
+echo "Prometheus: http://localhost:30900  Grafana: http://localhost:30300 (coredb dashboard)  Jaeger: http://localhost:30686 (new clusters) or kubectl -n monitoring port-forward svc/jaeger 16686"

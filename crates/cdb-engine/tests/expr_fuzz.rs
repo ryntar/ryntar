@@ -1,6 +1,6 @@
-//! Детерминированный fuzz движка выражений на stable (зеркало fuzz-цели `expr_eval`): случайные деревья,
-//! данные с NaN, бесконечностями, −0, денормализованными числами и null; векторный результат сверяется
-//! с построчным эталоном бит-в-бит. Число итераций: `CDB_FUZZ_ITERS` (по умолчанию 3000).
+//! Deterministic fuzz of the expression engine on stable (a mirror of the `expr_eval` fuzz target): random trees,
+//! data with NaN, infinities, −0, denormals and null; the vector result is compared
+//! bit for bit with the row-by-row reference. Iteration count: `CDB_FUZZ_ITERS` (default 3000).
 use cdb_common::hash::hash_u64;
 use cdb_engine::expr::{eval_scalar, CmpOp, CompiledExpr, Expr, ScalarVal, SliceSource};
 
@@ -56,7 +56,7 @@ fn random_expressions_with_special_values_match_scalar() {
         let bytes: Vec<u8> = (0..48).map(|k| (hash_u64(it * 64 + k) >> 13) as u8).collect();
         let mut rest = &bytes[..];
         let e = build(&mut rest, 0);
-        // 70 и 200 строк: неполное последнее слово битовой карты и несколько слов
+        // 70 and 200 rows: an incomplete last bitmap word and several words
         for rows in [1usize, 64, 70, 200] {
             let col = |c: u32, r: usize| -> Option<f64> {
                 let x = hash_u64(it ^ ((c as u64) << 20) ^ ((r as u64) << 32));
@@ -72,12 +72,12 @@ fn random_expressions_with_special_values_match_scalar() {
                         _ => unreachable!(),
                     };
                     let got = valid.is_none_or(|v| v.get(i)).then(|| vals[i]);
-                    // знак и нагрузка NaN не определены стандартом (зависят от порядка операндов) — NaN равен NaN
+                    // NaN sign and payload are not defined by the standard (they depend on operand order) — NaN equals NaN
                     let canon = |v: f64| if v.is_nan() { f64::NAN.to_bits() } else { v.to_bits() };
                     assert_eq!(
                         got.map(canon),
                         want.map(canon),
-                        "итерация {it}, строк {rows}, строка {i}: {e:?}"
+                        "iteration {it}, rows {rows}, row {i}: {e:?}"
                     );
                 }
             }
@@ -85,12 +85,12 @@ fn random_expressions_with_special_values_match_scalar() {
     }
 }
 
-/// Регрессия (AddressSanitizer: stack-overflow в `Builder::add`): очень глубокое выражение — цепочка из
-/// 300 тыс. слагаемых — компилируется, вычисляется и освобождается без рекурсии по глубине дерева.
+/// Regression (AddressSanitizer: stack-overflow in `Builder::add`): a very deep expression — a chain of
+/// 300K terms — compiles, evaluates and is released without recursion over tree depth.
 #[test]
 fn very_deep_expression_does_not_overflow_the_stack() {
     let depth = 300_000u32;
-    // запускаем в потоке с маленьким стеком: рекурсивная реализация упала бы здесь наверняка
+    // run in a thread with a small stack: a recursive implementation would certainly fail here
     std::thread::Builder::new()
         .stack_size(256 * 1024)
         .spawn(move || {
@@ -99,14 +99,14 @@ fn very_deep_expression_does_not_overflow_the_stack() {
                 e = e.add(Expr::col(i % 4).mul(Expr::lit((i % 7) as f64)));
             }
             let ce = CompiledExpr::compile(&e).unwrap();
-            // каждое сложение — свой узел; общие колонки, литералы и произведения (28 сочетаний) переиспользуются
-            // и живут до последнего использования, поэтому одновременно живых векторов — десятки, а не сотни тысяч
+            // each addition is its own node; shared columns, literals and products (28 combinations) are reused
+            // and live until last use, so simultaneously live vectors number in the dozens, not hundreds of thousands
             assert!(
                 ce.node_count() as u32 >= depth && ce.node_count() as u32 <= depth + 64,
-                "узлов {}",
+                "nodes {}",
                 ce.node_count()
             );
-            assert!(ce.max_live() <= 48, "живых регистров {}", ce.max_live());
+            assert!(ce.max_live() <= 48, "live registers {}", ce.max_live());
             let col = |c: u32, r: usize| Some((c as usize + r) as f64);
             let mut ev = ce.evaluator();
             let (vals, valid) = ev.eval_num(&mut SliceSource { rows: 3, cols: &col }).unwrap();
@@ -118,7 +118,7 @@ fn very_deep_expression_does_not_overflow_the_stack() {
                 }
                 assert_eq!(*v, want);
             }
-            drop(e); // итеративный Drop
+            drop(e); // iterative Drop
         })
         .unwrap()
         .join()

@@ -1,5 +1,5 @@
-//! coredb-server: HTTP-сервер, совместимый с REST API Elasticsearch (подмножество), поверх ядра coredb.
-// Сложные типы сервера (кортежи корзин и пассажей) читаются проще на месте, чем через псевдонимы.
+//! coredb-server: an HTTP server compatible with the Elasticsearch REST API (a subset), on top of the coredb core.
+// Complex server types (tuples of buckets and passages) read more easily in place than through aliases.
 #![allow(clippy::type_complexity)]
 
 #[global_allocator]
@@ -34,9 +34,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Версия Elasticsearch, которой притворяется сервер (эталон стенда).
+/// The Elasticsearch version the server pretends to be (the test bench reference).
 pub const ES_VERSION: &str = "9.5.7";
-/// Внутренний идентификатор версии индекса (index.version.created).
+/// Internal index version identifier (index.version.created).
 pub const VERSION_ID: &str = "9039000";
 
 fn flag(rest: &[String], name: &str, env: &str, default: &str) -> String {
@@ -73,7 +73,7 @@ fn main() {
         }
     };
     cfg.apply_logging();
-    // собственные флаги сервера читаем из исходных аргументов (parse_cli не знает о них)
+    // the server's own flags are read from the raw arguments (parse_cli does not know about them)
     let rest = args.clone();
     let addr = flag(&rest, "http-addr", "COREDB_HTTP_ADDR", "0.0.0.0:9200");
     let num = |n: &str, e: &str, d: &str| flag(&rest, n, e, d);
@@ -110,11 +110,11 @@ fn main() {
         .set(cfg.memory_limit as i64);
     let data = cfg.data_dir.join("server");
     obs::set_data_dir(cfg.data_dir.clone());
-    // slow log: порог в мс (COREDB_SLOWLOG_MS / --slowlog-ms); трассы: OTLP/HTTP (COREDB_OTLP_ENDPOINT), доля COREDB_TRACE_SAMPLE
+    // slow log: threshold in ms (COREDB_SLOWLOG_MS / --slowlog-ms); traces: OTLP/HTTP (COREDB_OTLP_ENDPOINT), sampling fraction COREDB_TRACE_SAMPLE
     if let Ok(ms) = flag(&rest, "slowlog-ms", "COREDB_SLOWLOG_MS", "").parse::<u64>() {
         obs::set_slowlog_ms(ms);
     }
-    // стандартные переменные OpenTelemetry тоже принимаются (OTEL_EXPORTER_OTLP_ENDPOINT — база, + /v1/traces)
+    // the standard OpenTelemetry variables are accepted too (OTEL_EXPORTER_OTLP_ENDPOINT — the base, + /v1/traces)
     let otel_base = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
         .ok()
         .filter(|s| !s.is_empty())
@@ -132,7 +132,7 @@ fn main() {
             .unwrap_or(0.0),
         flag(&rest, "service-name", "COREDB_SERVICE_NAME", "coredb"),
     );
-    // данные сохраняются между перезапусками: каталог + манифесты шардов (ADR-0027)
+    // data persists across restarts: catalog + shard manifests (ADR-0027)
     let storage: Arc<dyn cdb_format::storage::Storage> = match cdb_format::storage::LocalFs::new(&data) {
         Ok(s) => Arc::new(s),
         Err(e) => {
@@ -140,8 +140,8 @@ fn main() {
             std::process::exit(2);
         }
     };
-    // квоты памяти сервера (ADR-0030): кэш структур (колонки, текстовые индексы) 45% лимита,
-    // кэш сырых блоков не больше 15% (он нужен в основном для _source и разового декодирования)
+    // server memory quotas (ADR-0030): the structure cache (columns, text indices) gets 45% of the limit,
+    // the raw block cache at most 15% (it is needed mainly for _source and one-off decoding)
     index::STRUCTS
         .cap
         .store(cfg.memory_limit * 45 / 100, std::sync::atomic::Ordering::Relaxed);
@@ -167,7 +167,7 @@ fn main() {
         .limit
         .store(cfg.memory_limit * 15 / 100, std::sync::atomic::Ordering::Relaxed);
     if let Ok(mut c) = search::REQ_CACHE.lock() {
-        // кэш результатов: 2% лимита памяти, не меньше 16 МБ
+        // results cache: 2% of the memory limit, at least 16 MB
         c.cap = (cfg.memory_limit / 50).max(16 << 20);
     }
     let server = Arc::new(api::Server::new(conf, storage, cache, pool, budget));
@@ -197,7 +197,7 @@ fn main() {
             .expect("catalog saver");
     }
 
-    // SIGTERM/SIGINT поднимают `term`; сервер останавливается (`stop`) только после вывода узла из кластера
+    // SIGTERM/SIGINT raise `term`; the server stops (`stop`) only after the node has left the cluster
     let stop = Arc::new(AtomicBool::new(false));
     let term = Arc::new(AtomicBool::new(false));
     for sig in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
@@ -207,7 +207,7 @@ fn main() {
     let cluster_node = if masters.is_empty() {
         None
     } else {
-        // кластерный режим: --masters id=host:port,...; узел — --node-id, --advertise, --zone, --roles, --store
+        // cluster mode: --masters id=host:port,...; the node — --node-id, --advertise, --zone, --roles, --store
         let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "node-0".into());
         let id = flag(&rest, "node-id", "COREDB_NODE_ID", &host);
         let port = addr.rsplit(':').next().unwrap_or("9200").to_string();
@@ -261,7 +261,7 @@ fn main() {
                 cdb_common::log!(Module::Core, Level::Info, "SIGTERM: draining node before exit");
                 n.drain(grace);
             } else {
-                // одиночный режим: сбросить буферы в сегменты и сохранить каталог
+                // single-node mode: flush buffers into segments and save the catalog
                 let list: Vec<_> = srv
                     .catalog
                     .read()
@@ -276,7 +276,7 @@ fn main() {
         });
     }
 
-    // фоновый refresh по index.refresh_interval (в кластере — у узла свой цикл с публикацией)
+    // background refresh by index.refresh_interval (in a cluster, the node has its own loop with publishing)
     if cluster_node.is_none() {
         let server = server.clone();
         let stop = stop.clone();
@@ -313,7 +313,7 @@ fn main() {
             obs::render(&mut out, &s2.metric_gauges());
             return http::Response::text(200, out);
         }
-        // метрики запроса по виду и статусу, трасса (OpenTelemetry), slow log
+        // request metrics by kind and status, trace (OpenTelemetry), slow log
         let t0 = std::time::Instant::now();
         let ep = obs::endpoint(&req.method, &req.path);
         let trace = obs::Trace::start(req.header("traceparent"));

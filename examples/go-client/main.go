@@ -1,5 +1,5 @@
-// Пример: Go-приложение на официальном клиенте go-elasticsearch работает с coredb-server без изменений кода.
-// Переключение между Elasticsearch и coredb-server — только адрес: ES_URL=http://localhost:9201 go run .
+// Example: a Go application using the official go-elasticsearch client works with coredb-server without code changes.
+// Switching between Elasticsearch and coredb-server only requires changing the address: ES_URL=http://localhost:9201 go run .
 package main
 
 import (
@@ -57,7 +57,7 @@ func main() {
 	    "created":  {"type": "date"}
 	  }}}`))))
 
-	// загрузка через BulkIndexer из официального клиента
+	// loading via BulkIndexer from the official client
 	bi, _ := esutil.NewBulkIndexer(esutil.BulkIndexerConfig{Client: es, Index: idx})
 	customers := []string{"acme", "globex", "initech"}
 	for i := 0; i < 300; i++ {
@@ -124,7 +124,7 @@ func main() {
 		fmt.Println("msearch total:", r.(map[string]any)["hits"].(map[string]any)["total"])
 	}
 
-	// ошибки приходят в формате ES
+	// errors arrive in ES format
 	r, _ := es.Search(es.Search.WithIndex("no_such_index"))
 	fmt.Println("missing index ->", r.StatusCode)
 	r.Body.Close()

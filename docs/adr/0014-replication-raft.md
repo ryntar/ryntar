@@ -1,22 +1,22 @@
-# ADR-0014. Репликация файлами; согласование метаданных (Raft) — проект
+# ADR-0014. File-based replication; metadata consensus (Raft) — a design
 
-**Сделано.** Реплика шарда = копия его файлов. `replicate_shards`: прочитать опубликованную версию источника,
-докачать недостающие сегменты и карты удалений (во временный файл, проверка размера и CRC32, rename), записать
-манифесты, последним шагом атомарно переключить `CURRENT` реплики. Обрыв или повреждение при передаче оставляют реплику
-на прежней версии целиком. Интерфейсы `ClusterCatalog`, `PlacementStrategy`, `FailureDetector` и однопроцессные
-реализации; `InProcessCluster` — узлы со своими хранилищами и частью шардов, чтение с первой живой реплики, у которой
-версия совпадает с опубликованной в каталоге.
+**Done.** A shard replica = a copy of its files. `replicate_shards`: read the source's published version,
+fetch the missing segments and deletion maps (into a temp file, check size and CRC32, rename), write the
+manifests, and as the last step atomically switch the replica's `CURRENT`. A break or corruption during transfer leaves the replica
+entirely on its previous version. The interfaces `ClusterCatalog`, `PlacementStrategy`, `FailureDetector` and single-process
+implementations; `InProcessCluster` — nodes with their own storage and some of the shards, reading from the first live replica whose
+version matches the one published in the catalog.
 
-**Проект согласования метаданных (не реализован).**
-* Согласуются только метаданные: состав узлов, размещение шардов, опубликованная версия таблицы и её манифест.
-  Данные (сегменты) через Raft не идут — они неизменяемы и доставляются файлами.
-* Группа Raft из 3–5 узлов-контроллеров. Записи журнала: `RegisterNode`, `SetPlacement(table, shard → [nodes])`,
-  `ProposeVersion(table, V, манифест)`, `ReplicaReady(table, V, shard, node)`, `PublishVersion(table, V)`.
-* Публикация — двухфазная поверх журнала: загрузчик пишет сегменты на первичные узлы шардов и предлагает версию;
-  реплики докачивают файлы и подтверждают `ReplicaReady`; когда у каждого шарда готов кворум копий (настраиваемо: 1,
-  большинство, все), лидер фиксирует `PublishVersion` — это и есть атомарное переключение для всего кластера.
-  Узлы хранят файлы нескольких последних версий, поэтому читатель с версией V−1 дочитывает спокойно.
-* Сбой узла: детектор (heartbeat с арендой) → `SetPlacement` без узла → чтение идёт с оставшихся реплик сразу, новая
-  копия шарда достраивается репликацией файлов. Fencing: загрузчик действует в рамках терма лидера, устаревший
-  `ProposeVersion` отвергается по номеру версии.
-* Библиотека: openraft (или встроенный аналог); состояние автомата — тот же манифест таблицы.
+**Metadata consensus design (not implemented).**
+* Only metadata is agreed on: node membership, shard placement, the table's published version and its manifest.
+  Data (segments) does not go through Raft — it is immutable and delivered as files.
+* A Raft group of 3–5 controller nodes. Log entries: `RegisterNode`, `SetPlacement(table, shard → [nodes])`,
+  `ProposeVersion(table, V, manifest)`, `ReplicaReady(table, V, shard, node)`, `PublishVersion(table, V)`.
+* Publication is two-phase on top of the log: the loader writes segments to the shards' primary nodes and proposes a version;
+  replicas fetch the files and confirm with `ReplicaReady`; when every shard has a quorum of copies ready (configurable: 1,
+  majority, all), the leader commits `PublishVersion` — this is the atomic switch for the whole cluster.
+  Nodes keep the files of several recent versions, so a reader on version V−1 finishes calmly.
+* Node failure: a detector (heartbeat with a lease) → `SetPlacement` without the node → reads go to the remaining replicas immediately, and a new
+  copy of the shard is rebuilt by file replication. Fencing: the loader acts within the leader's term, and a stale
+  `ProposeVersion` is rejected by version number.
+* Library: openraft (or a built-in equivalent); the state machine's state is the same table manifest.
