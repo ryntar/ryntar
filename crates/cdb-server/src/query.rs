@@ -909,15 +909,21 @@ impl<'a> ShardCtx<'a> {
             }
             return self.text_graph(st, f, &graph, and, msm, boost, need);
         }
-        // нечёткий поиск: каждый терм → FuzzyQuery (TopTermsBlendedFreqScoringRewrite)
-        let terms = an.terms(query);
-        if terms.is_empty() {
+        // нечёткий поиск: каждый одиночный терм → FuzzyQuery (TopTermsBlendedFreqScoringRewrite);
+        // позиции графа с синонимами строятся как без fuzziness (многословные синонимы — фразы, как в ES)
+        let graph = self.query_graph(&an, query);
+        if graph.is_empty() {
             return Ok(none());
         }
         let tf = st.seg.text_field(f, &self.index.analyzers)?;
         let (dc, ttf) = if need { self.field_stats(f)? } else { (0, 0) };
         let mut parts = Vec::new();
-        for t in &terms {
+        for seg in &graph {
+            if !(seg.len() == 1 && seg[0].len() == 1) {
+                parts.push(self.text_graph(st, f, std::slice::from_ref(seg), false, None, boost, need)?);
+                continue;
+            }
+            let t = &seg[0][0];
             let edits = match fuzz {
                 Fuzz::Fixed(n) => *n,
                 _ => match t.chars().count() {
@@ -1216,7 +1222,14 @@ pub fn highlight_terms(q: &Q, field: &str, ctx: &ShardCtx<'_>, out: &mut Vec<Str
                         }
                     }
                 } else {
-                    for t in an.terms(query) {
+                    for seg in ctx.query_graph(&an, query) {
+                        if !(seg.len() == 1 && seg[0].len() == 1) {
+                            for alt in seg {
+                                out.push(alt.join(PHRASE_SEP));
+                            }
+                            continue;
+                        }
+                        let t = seg[0][0].clone();
                         let edits = match fuzz {
                             Fuzz::Fixed(n) => *n,
                             _ => match t.chars().count() {
