@@ -168,8 +168,33 @@ pub struct Seg {
     cache: Arc<BlockCache>,
 }
 
+/// Сколько объектов `Seg` в процессе открыто над файлами каждого сегмента. Файлы удаляются, когда
+/// закрывается последний: копия шарда, снятая с узла и вернувшаяся на него, открывает те же файлы, а старые
+/// объекты ещё живут в запросах и закреплённых контекстах (ADR-0032).
+static OPEN_SEGS: std::sync::LazyLock<Mutex<HashMap<String, usize>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn seg_opened(base: &str) {
+    *OPEN_SEGS.lock().unwrap_or_else(|p| p.into_inner()).entry(base.to_string()).or_default() += 1;
+}
+
 impl Drop for Seg {
     fn drop(&mut self) {
+        {
+            let mut m = OPEN_SEGS.lock().unwrap_or_else(|p| p.into_inner());
+            let last = match m.get_mut(&self.base) {
+                Some(n) if *n > 1 => {
+                    *n -= 1;
+                    false
+                }
+                _ => {
+                    m.remove(&self.base);
+                    true
+                }
+            };
+            if !last {
+                return;
+            }
+        }
         if let Some((dir, name)) = self.base.rsplit_once('/') {
             if let Ok(list) = self.storage.list(dir) {
                 for f in list.iter().filter(|x| x.starts_with(&format!("{name}.tx")) || x.contains(&format!("{name}.tx"))) {
@@ -1346,6 +1371,7 @@ impl Index {
         mw.finish()?;
         let reader = SegmentReader::open(self.storage.clone(), &format!("{base}.seg"), self.cache.clone())?;
         let id_map = ids_vec.iter().enumerate().map(|(r, s)| (s.clone(), r as u32)).collect();
+        seg_opened(&base);
         Ok(Some(Seg {
             id: seg_id,
             base: base.clone(),
@@ -1514,6 +1540,7 @@ impl Index {
         let mut mw = self.storage.create(&format!("{base}.meta"))?;
         mw.write_all(&mb)?;
         mw.finish()?;
+        seg_opened(&base);
         let seg = Seg {
             id: seg_id,
             base: base.clone(),
@@ -1853,6 +1880,7 @@ impl Index {
         let reader = SegmentReader::open(self.storage.clone(), &format!("{base}.seg"), self.cache.clone())?;
         let id_map = m.ids.iter().enumerate().map(|(r, s)| (s.clone(), r as u32)).collect();
         let vers = m.vers.clone();
+        seg_opened(&base);
         let seg = Seg {
             id,
             base: base.to_string(),
@@ -1906,14 +1934,49 @@ impl Index {
             states.push(SegState { seg, deletes: del.map(Arc::new) });
         }
         // операции буфера новее манифеста остаются (их повторит промоутированная копия)
-        let keep: Vec<PendingDoc> = std::mem::take(&mut w.pending).into_iter().filter(|p| p.seq_no > upto).collect();
+        let mut keep: Vec<PendingDoc> = std::mem::take(&mut w.pending).into_iter().filter(|p| p.seq_no > upto).collect();
+        // то же для операций, уже сброшенных в локальные сегменты (реплика сбрасывает буфер по объёму) и для
+        // локальных сегментов снимка, которых нет в манифесте: живые строки новее манифеста возвращаются в буфер,
+        // иначе подтверждённые записи терялись бы при промоушене этой копии (ADR-0032)
+        let incoming: std::collections::HashSet<u64> = states.iter().map(|s| s.seg.id).collect();
+        let mut local: Vec<Arc<Seg>> = w.flushed.iter().map(|s| s.seg.clone()).collect();
+        local.extend(sh.snapshot().segs.iter().filter(|s| !incoming.contains(&s.seg.id)).map(|s| s.seg.clone()));
+        let in_keep: std::collections::HashSet<String> = keep.iter().map(|p| p.id.clone()).collect();
+        let mut revived: Vec<PendingDoc> = Vec::new();
+        for seg in &local {
+            for (r, id) in seg.ids.iter().enumerate() {
+                let live = matches!(w.ids.get(id), Some(IdEntry { loc: Some(Loc::Seg(s, rr)), seq_no, .. }) if *s == seg.id && *rr == r as u32 && *seq_no > upto);
+                if !live || in_keep.contains(id.as_ref()) {
+                    continue;
+                }
+                let (version, seq_no) = seg.vers.get(r).copied().unwrap_or((1, 0));
+                let source = seg.source(r as u32)?;
+                let v: J = serde_json::from_slice(&source).map_err(|e| EsError::document_parsing(e.to_string()))?;
+                let doc = self.parse_doc(&v)?;
+                revived.push(PendingDoc { id: id.to_string(), source, doc, seq_no, version });
+            }
+        }
+        // удаления новее манифеста (документ удалён после него) тоже сохраняются
+        let tomb: Vec<(Box<str>, IdEntry)> = w.ids.iter().filter(|(_, e)| e.loc.is_none() && e.seq_no > upto).map(|(k, e)| (k.clone(), *e)).collect();
+        revived.sort_by_key(|p| p.seq_no);
+        revived.extend(keep);
+        let keep = revived;
         w.pending = Vec::new();
         w.pending_bytes = 0;
         w.flushed.clear();
         w.pending_deletes.clear();
         w.ids = ids;
-        w.next_seq = w.next_seq.max(upto + 1);
+        w.next_seq = w.next_seq.max(upto.saturating_add(1));
+        for (k, e) in tomb {
+            if let Some(IdEntry { loc: Some(Loc::Seg(s, r)), .. }) = w.ids.get(&k).copied() {
+                w.pending_deletes.push((s, r));
+            }
+            w.ids.insert(k, e);
+        }
         for p in keep {
+            if let Some(IdEntry { loc: Some(Loc::Seg(s, r)), .. }) = w.ids.get(p.id.as_str()).copied() {
+                w.pending_deletes.push((s, r));
+            }
             let i = w.pending.len() as u32;
             w.ids.insert(p.id.clone().into_boxed_str(), IdEntry { version: p.version, seq_no: p.seq_no, loc: Some(Loc::Pending(i)) });
             w.pending.push(p);

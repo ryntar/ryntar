@@ -137,6 +137,7 @@ fn main() {
         cluster_name: flag(&rest, "cluster-name", "COREDB_CLUSTER_NAME", "coredb"),
         node_name: flag(&rest, "node-name", "COREDB_NODE_NAME", "coredb-0"),
     };
+    util::PRESSURE.limit.store(cfg.memory_limit * 15 / 100, std::sync::atomic::Ordering::Relaxed);
     if let Ok(mut c) = search::REQ_CACHE.lock() {
         // кэш результатов: 2% лимита памяти, не меньше 16 МБ
         c.cap = (cfg.memory_limit / 50).max(16 << 20);

@@ -15,8 +15,8 @@ storage:
 master:
   replicas: 3
   resources:
-    requests: {cpu: 100m, memory: 128Mi}
-    limits: {cpu: "1", memory: 256Mi}
+    requests: {cpu: 100m, memory: 256Mi}
+    limits: {cpu: "1", memory: 512Mi}
   persistence: {size: 1Gi}
 
 data:
@@ -25,7 +25,7 @@ data:
   roles: data,coordinator
   resources:
     requests: {cpu: 500m, memory: 1Gi}
-    limits: {cpu: "2", memory: 1536Mi}
+    limits: {cpu: "2", memory: 2Gi}
   persistence: {size: 5Gi}
   # доля лимита контейнера для сервера (остальное — стек, файловый кэш)
   memoryFraction: "70%"
@@ -65,3 +65,6 @@ otel:
 
 metrics:
   serviceMonitor: false
+
+# дополнительные аннотации подов данных (например, для принудительного плавного перезапуска)
+podAnnotations: {}

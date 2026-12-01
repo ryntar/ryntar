@@ -177,6 +177,58 @@ pub fn to_json_bytes(v: &serde_json::Value) -> Vec<u8> {
     out
 }
 
+/// Ограничение памяти под одновременную индексацию (аналог indexing pressure ES): байты запросов `_bulk`
+/// в обработке. Запрос сверх бюджета ждёт освобождения до 30 с, затем — 429 es_rejected_execution_exception.
+/// Одиночный запрос больше бюджета допускается, если других в обработке нет.
+pub struct Pressure {
+    used: std::sync::Mutex<usize>,
+    cv: std::sync::Condvar,
+    pub limit: std::sync::atomic::AtomicUsize,
+    pub rejected: std::sync::atomic::AtomicU64,
+}
+
+pub static PRESSURE: std::sync::LazyLock<Pressure> = std::sync::LazyLock::new(|| Pressure {
+    used: std::sync::Mutex::new(0),
+    cv: std::sync::Condvar::new(),
+    limit: std::sync::atomic::AtomicUsize::new(512 << 20),
+    rejected: std::sync::atomic::AtomicU64::new(0),
+});
+
+pub struct PressureGuard(usize);
+
+impl Drop for PressureGuard {
+    fn drop(&mut self) {
+        let mut u = PRESSURE.used.lock().unwrap_or_else(|p| p.into_inner());
+        *u = u.saturating_sub(self.0);
+        PRESSURE.cv.notify_all();
+    }
+}
+
+impl Pressure {
+    pub fn acquire(&self, bytes: usize) -> Result<PressureGuard, crate::error::EsError> {
+        let limit = self.limit.load(std::sync::atomic::Ordering::Relaxed);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut u = self.used.lock().unwrap_or_else(|p| p.into_inner());
+        while *u > 0 && *u + bytes > limit {
+            let now = std::time::Instant::now();
+            if now >= end {
+                self.rejected.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Err(crate::error::EsError::new(
+                    429,
+                    "es_rejected_execution_exception",
+                    format!("rejected execution of coordinating operation [coordinating_and_primary_bytes={}, max_coordinating_and_primary_bytes={limit}]", *u + bytes),
+                ));
+            }
+            u = self.cv.wait_timeout(u, end - now).map(|r| r.0).unwrap_or_else(|p| p.into_inner().0);
+        }
+        *u += bytes;
+        Ok(PressureGuard(bytes))
+    }
+    pub fn used(&self) -> usize {
+        *self.used.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -20,6 +20,9 @@ use std::time::{Duration, Instant};
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct NodeInfo {
+    /// идентификатор запуска процесса: перезапуск под тем же именем — новый узел для размещения копий
+    #[serde(default)]
+    pub incarnation: String,
     pub addr: String,
     pub zone: String,
     pub master: bool,
@@ -36,6 +39,9 @@ pub struct Routing {
     pub started: Vec<String>,
     /// срок первичной копии: растёт при каждой смене первичной
     pub term: u64,
+    /// шард хоть раз публиковался: отсутствие манифеста в хранилище — сбой, а не новый пустой шард
+    #[serde(default)]
+    pub published: bool,
 }
 
 impl Routing {
@@ -115,15 +121,16 @@ impl CState {
 
 /// Машина состояний Raft над `CState`.
 pub struct Sm {
-    pub state: RwLock<CState>,
+    /// неизменяемый снимок состояния за указателем: чтение — клон Arc, без копирования маппингов
+    pub state: RwLock<Arc<CState>>,
     changed: (Mutex<u64>, std::sync::Condvar),
 }
 
 impl Sm {
     fn new() -> Arc<Sm> {
-        Arc::new(Sm { state: RwLock::new(CState::default()), changed: (Mutex::new(0), std::sync::Condvar::new()) })
+        Arc::new(Sm { state: RwLock::new(Arc::new(CState::default())), changed: (Mutex::new(0), std::sync::Condvar::new()) })
     }
-    pub fn get(&self) -> CState {
+    pub fn get(&self) -> Arc<CState> {
         self.state.read().unwrap_or_else(|p| p.into_inner()).clone()
     }
     pub fn version(&self) -> u64 {
@@ -149,7 +156,7 @@ impl Sm {
     }
     fn set(&self, s: CState) {
         let v = s.version;
-        *self.state.write().unwrap_or_else(|p| p.into_inner()) = s;
+        *self.state.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(s);
         self.bump(v);
     }
 }
@@ -160,6 +167,11 @@ fn apply_cmd(s: &mut CState, c: &J) -> J {
     let res = match op {
         "node_join" => {
             if let Ok(mut info) = serde_json::from_value::<NodeInfo>(c["info"].clone()) {
+                // новый процесс под прежним именем: его копии (и отметки «запущена») принадлежали старому
+                // процессу — снимаем их, как у умершего узла; реплики с журналом операций становятся первичными
+                if s.nodes.get(&name).is_some_and(|old| old.incarnation != info.incarnation) {
+                    drop_node_copies(s, &name);
+                }
                 info.alive = true;
                 info.draining = false;
                 s.nodes.insert(name, info);
@@ -268,6 +280,16 @@ fn apply_cmd(s: &mut CState, c: &J) -> J {
             }
             J::Bool(true)
         }
+        "shard_published" => {
+            if let (Some(im), Some(sh)) = (s.indices.get_mut(&name), c["shard"].as_u64()) {
+                if c["uuid"].as_str() == Some(im.uuid.as_str()) {
+                    if let Some(r) = im.routing.get_mut(sh as usize) {
+                        r.published = true;
+                    }
+                }
+            }
+            J::Bool(true)
+        }
         "shard_failed" => {
             let node = c["node"].as_str().unwrap_or("").to_string();
             if let (Some(im), Some(sh)) = (s.indices.get_mut(&name), c["shard"].as_u64()) {
@@ -330,15 +352,15 @@ fn flatten(v: &J) -> Map<String, J> {
 
 impl StateMachine for Sm {
     fn apply(&self, cmd: &J) -> J {
-        let mut s = self.state.write().unwrap_or_else(|p| p.into_inner());
-        let r = apply_cmd(&mut s, cmd);
-        let v = s.version;
-        drop(s);
+        let mut g = self.state.write().unwrap_or_else(|p| p.into_inner());
+        let r = apply_cmd(Arc::make_mut(&mut g), cmd);
+        let v = g.version;
+        drop(g);
         self.bump(v);
         r
     }
     fn snapshot(&self) -> J {
-        serde_json::to_value(self.get()).unwrap_or(J::Null)
+        serde_json::to_value(&*self.get()).unwrap_or(J::Null)
     }
     fn restore(&self, snap: &J) {
         if let Ok(s) = serde_json::from_value::<CState>(snap.clone()) {
@@ -481,6 +503,10 @@ struct Copy {
     primary: bool,
     started: bool,
     term: u64,
+    /// манифест, от которого происходят локальные данные копии (установленный или опубликованный ею)
+    base: Option<String>,
+    /// идёт поток восстановления
+    recovering: bool,
     /// версия снимка шарда при последней публикации
     published: u64,
 }
@@ -501,6 +527,7 @@ pub struct Node {
     pub draining: AtomicBool,
     applied: AtomicU64,
     rr: AtomicU64,
+    incarnation: String,
 }
 
 fn err500(e: impl std::fmt::Display) -> EsError {
@@ -528,6 +555,7 @@ impl Node {
             draining: AtomicBool::new(false),
             applied: AtomicU64::new(0),
             rr: AtomicU64::new(0),
+            incarnation: util::uuid(),
         });
         for (name, f) in [("state-sync", Node::sync_loop as fn(Arc<Node>)), ("join", Node::join_loop), ("leader", Node::leader_loop), ("refresher", Node::refresh_loop)] {
             let n = node.clone();
@@ -640,10 +668,10 @@ impl Node {
     // ------------------------------------------------------------ фоновые циклы
 
     fn join_loop(self: Arc<Self>) {
-        let info = NodeInfo { addr: self.conf.addr.clone(), zone: self.conf.zone.clone(), master: self.conf.master, data: self.conf.data, alive: true, draining: false };
+        let info = NodeInfo { incarnation: self.incarnation.clone(), addr: self.conf.addr.clone(), zone: self.conf.zone.clone(), master: self.conf.master, data: self.conf.data, alive: true, draining: false };
         while !self.stop.load(Ordering::Relaxed) {
             let s = self.sm.get();
-            let ok = s.nodes.get(&self.conf.id).is_some_and(|n| n.alive && n.addr == self.conf.addr && (!n.draining || self.draining.load(Ordering::Relaxed)));
+            let ok = s.nodes.get(&self.conf.id).is_some_and(|n| n.alive && n.incarnation == self.incarnation && n.addr == self.conf.addr && (!n.draining || self.draining.load(Ordering::Relaxed)));
             if !ok {
                 let _ = self.propose(json!({"op": "node_join", "name": self.conf.id, "info": info}));
             }
@@ -798,6 +826,10 @@ impl Node {
                     Some(c) => {
                         c.primary = primary;
                         c.term = term;
+                        if !c.started && !c.recovering {
+                            c.recovering = true;
+                            start_recovery.push((name.clone(), k.0.clone(), k.1, primary));
+                        }
                         // копия могла быть снята и назначена заново: состояние говорит, что не запущена
                         let started_in_state = s.indices.get(&name).and_then(|im| im.routing.get(k.1 as usize)).is_some_and(|r| r.is_started(&me));
                         if c.started && !started_in_state {
@@ -805,7 +837,7 @@ impl Node {
                         }
                     }
                     None => {
-                        copies.insert(k.clone(), Copy { primary, started: false, term, published: 0 });
+                        copies.insert(k.clone(), Copy { primary, started: false, term, base: None, recovering: true, published: 0 });
                         start_recovery.push((name, k.0.clone(), k.1, primary));
                     }
                 }
@@ -815,12 +847,25 @@ impl Node {
             let n = self.clone();
             std::thread::spawn(move || {
                 let mut delay = 200;
+                cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Info, "shard recovery started"; index = name.as_str(), shard = shard as u64, primary = primary);
+                let done = |n: &Node| {
+                    if let Ok(mut c) = n.copies.lock() {
+                        if let Some(x) = c.get_mut(&(uuid.clone(), shard)) {
+                            x.recovering = false;
+                        }
+                    }
+                };
                 loop {
                     match n.recover(&name, &uuid, shard, primary) {
-                        Ok(()) => break,
+                        Ok(()) => {
+                            cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Info, "shard recovery done"; index = name.as_str(), shard = shard as u64);
+                            done(&n);
+                            break;
+                        }
                         Err(e) => {
                             cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "shard recovery failed, retrying"; index = name.as_str(), shard = shard as u64, error = e.reason.as_str());
                             if !n.copies.lock().map(|c| c.contains_key(&(uuid.clone(), shard))).unwrap_or(false) || n.stop.load(Ordering::Relaxed) {
+                                done(&n);
                                 break;
                             }
                             std::thread::sleep(Duration::from_millis(delay));
@@ -848,12 +893,23 @@ impl Node {
             let s = self.sm.get();
             if let Some(p) = s.indices.get(name).and_then(|im| im.routing.get(shard as usize)).and_then(|r| r.primary.clone()) {
                 if let Some(addr) = s.nodes.get(&p).map(|n| n.addr.clone()) {
-                    self.post(&addr, "/_internal/shard/publish", &json!({"uuid": uuid, "shard": shard}))?;
+                    let v = self.applied.load(Ordering::SeqCst);
+                    self.post(&addr, "/_internal/shard/publish", &json!({"uuid": uuid, "shard": shard, "version": v}))?;
                 }
             }
         }
-        if let Some(m) = self.latest_manifest(uuid, shard)? {
-            self.install_manifest(&index, shard, &m)?;
+        match self.latest_manifest_named(uuid, shard)? {
+            Some((mname, m)) => {
+                self.install_manifest(&index, shard, &m)?;
+                self.set_base(uuid, shard, Some(mname));
+            }
+            None => {
+                let published = self.sm.get().indices.get(name).and_then(|im| im.routing.get(shard as usize)).is_some_and(|r| r.published);
+                if published {
+                    // шард публиковался, а манифеста нет: хранилище недоступно или ответило неполно — не стартуем пустыми
+                    return Err(EsError::new(503, "shard_recovery_exception", format!("[{name}][{shard}] no manifest in object store for a published shard")));
+                }
+            }
         }
         if let Ok(mut c) = self.copies.lock() {
             match c.get_mut(&(uuid.to_string(), shard)) {
@@ -866,10 +922,22 @@ impl Node {
     }
 
     fn latest_manifest(&self, uuid: &str, shard: u32) -> EsResult<Option<J>> {
+        Ok(self.latest_manifest_named(uuid, shard)?.map(|x| x.1))
+    }
+
+    fn latest_manifest_named(&self, uuid: &str, shard: u32) -> EsResult<Option<(String, J)>> {
         let names = self.store.list(&format!("idx/{uuid}/{shard}/manifest-"))?;
         let Some(last) = names.last() else { return Ok(None) };
         let b = self.store.get(last)?.ok_or_else(|| EsError::new(503, "storage_exception", format!("manifest vanished: {last}")))?;
-        Ok(Some(serde_json::from_slice(&b).map_err(err500)?))
+        Ok(Some((last.clone(), serde_json::from_slice(&b).map_err(err500)?)))
+    }
+
+    fn set_base(&self, uuid: &str, shard: u32, name: Option<String>) {
+        if let Ok(mut c) = self.copies.lock() {
+            if let Some(x) = c.get_mut(&(uuid.to_string(), shard)) {
+                x.base = name;
+            }
+        }
     }
 
     /// Скачать недостающие файлы (с проверкой crc32), открыть сегменты и подменить снимок шарда.
@@ -916,6 +984,10 @@ impl Node {
     pub fn publish(&self, index: &Arc<Index>, shard: u32) -> EsResult<u64> {
         let lock = self.shard_lock(&index.uuid, shard);
         let _g = lock.lock().map_err(err500)?;
+        // публикует только запущенная первичная копия (восстанавливающаяся или реплика — нет)
+        if !self.is_local_primary(&index.uuid, shard) {
+            return Err(EsError::new(503, "shard_not_in_primary_mode_exception", format!("[{}][{shard}] not a started primary on [{}]", index.name, self.conf.id)));
+        }
         let seq = index.refresh_shard_id(shard)?;
         let ver = index.shards[shard as usize].snapshot().version;
         let (term, published) = self.copies.lock().ok().and_then(|c| c.get(&(index.uuid.clone(), shard)).map(|c| (c.term, c.published))).unwrap_or((0, 0));
@@ -947,10 +1019,26 @@ impl Node {
             };
             files.push(SegFile { id: seg.id, base: seg.base.clone(), files: fl, deletes });
         }
+        // ограждение: локальные данные должны происходить от последнего манифеста в хранилище (его установили
+        // или опубликовали мы); иначе копия отстала или пуста — не публикуем, копия перестраивается (ADR-0032)
+        let base = self.copies.lock().ok().and_then(|c| c.get(&(index.uuid.clone(), shard)).and_then(|c| c.base.clone()));
+        if let Some((lname, last)) = self.latest_manifest_named(&index.uuid, shard)? {
+            let lt = last["term"].as_u64().unwrap_or(0);
+            if lt > term || base.as_deref() != Some(lname.as_str()) {
+                if let Ok(mut c) = self.copies.lock() {
+                    if let Some(x) = c.get_mut(&(index.uuid.clone(), shard)) {
+                        x.started = false;
+                    }
+                }
+                let _ = self.propose(json!({"op": "shard_failed", "name": index.name, "shard": shard, "node": self.conf.id}));
+                return Err(EsError::new(409, "shard_not_in_primary_mode_exception", format!("[{}][{shard}] local copy does not descend from the latest manifest {lname} (base {base:?}, term {term}/{lt})", index.name)));
+            }
+        }
         let gen = util::now_ms() as u64;
         let manifest = json!({"term": term, "gen": gen, "seq": seq, "segs": files});
         let name = format!("idx/{}/{shard}/manifest-{term:010}-{gen:016}.json", index.uuid);
         self.store.put(&name, manifest.to_string().as_bytes())?;
+        self.set_base(&index.uuid, shard, Some(name.clone()));
         // старые манифесты: оставить 3 последних (снимки ссылаются на свои копии манифестов)
         if let Ok(all) = self.store.list(&format!("idx/{}/{shard}/manifest-", index.uuid)) {
             for old in all.iter().take(all.len().saturating_sub(3)) {
@@ -962,11 +1050,17 @@ impl Node {
                 x.published = ver;
             }
         }
+        let s0 = self.sm.get();
+        if let Some(im) = s0.indices.get(&index.name) {
+            if im.routing.get(shard as usize).is_some_and(|r| !r.published) {
+                let _ = self.propose(json!({"op": "shard_published", "name": index.name, "uuid": index.uuid, "shard": shard}));
+            }
+        }
         // реплики применяют манифест синхронно: после ответа refresh данные видны на всех копиях
         let s = self.sm.get();
         if let Some(im) = s.indices.values().find(|m| m.uuid == index.uuid) {
             let r = &im.routing[shard as usize];
-            let body = json!({"uuid": index.uuid, "shard": shard, "manifest": manifest});
+            let body = json!({"uuid": index.uuid, "shard": shard, "manifest": manifest, "name": name});
             let reps: Vec<String> = r.replicas.clone();
             std::thread::scope(|sc| {
                 for rep in &reps {
@@ -1257,9 +1351,13 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         ("GET", ["_internal", "state"]) => {
             let since: u64 = req.param("since").and_then(|x| x.parse().ok()).unwrap_or(0);
             n.sm.wait(since + 1, Duration::from_secs(2));
-            ok(serde_json::to_value(n.sm.get()).unwrap_or(J::Null))
+            ok(serde_json::to_value(&*n.sm.get()).unwrap_or(J::Null))
         }
         ("GET", ["_internal", "ping"]) => ok(json!({"id": n.conf.id, "ready": n.ready()})),
+        ("GET", ["_internal", "copies"]) => {
+            let c = n.copies.lock().map(|c| c.iter().map(|((u, s), x)| json!({"uuid": u, "shard": s, "primary": x.primary, "started": x.started, "term": x.term, "base": x.base, "recovering": x.recovering})).collect::<Vec<_>>()).unwrap_or_default();
+            ok(J::Array(c))
+        }
         ("GET", ["_internal", "ready"]) => {
             let r = n.ready() && !n.draining.load(Ordering::Relaxed);
             Ok(Response::json(if r { 200 } else { 503 }, serde_json::to_vec(&json!({"ready": r})).unwrap_or_default()))
@@ -1273,12 +1371,28 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         ("POST", ["_internal", "shard", "replicate"]) => replica_ops(n, &body(req)).and_then(ok),
         ("POST", ["_internal", "shard", "publish"]) => {
             let b = body(req);
+            // восстанавливающаяся реплика передаёт версию состояния, в которой её назначили: первичная копия
+            // должна применить её до публикации, иначе следующие _bulk не отправят ей журнал (ADR-0032)
+            if let Some(v) = b["version"].as_u64() {
+                let end = Instant::now() + Duration::from_secs(10);
+                while n.applied.load(Ordering::SeqCst) < v {
+                    if Instant::now() > end {
+                        return Some(Err(EsError::new(503, "shard_recovery_exception", format!("primary has not applied cluster state version {v}"))));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
             n.index_by_uuid(b["uuid"].as_str().unwrap_or("")).and_then(|i| n.publish(&i, b["shard"].as_u64().unwrap_or(0) as u32)).and_then(|s| ok(json!({"seq": s})))
         }
         ("POST", ["_internal", "shard", "apply_manifest"]) => {
             let b = body(req);
             let sh = b["shard"].as_u64().unwrap_or(0) as u32;
-            n.index_by_uuid(b["uuid"].as_str().unwrap_or("")).and_then(|i| n.install_manifest(&i, sh, &b["manifest"])).and_then(|_| ok(json!({"ok": true})))
+            n.index_by_uuid(b["uuid"].as_str().unwrap_or(""))
+                .and_then(|i| n.install_manifest(&i, sh, &b["manifest"]))
+                .and_then(|_| {
+                    n.set_base(b["uuid"].as_str().unwrap_or(""), sh, b["name"].as_str().map(String::from));
+                    ok(json!({"ok": true}))
+                })
         }
         ("POST", ["_internal", "shard", "forcemerge"]) => {
             let b = body(req);
@@ -1322,7 +1436,7 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         ("POST", [idx, "_forcemerge"]) => forcemerge(n, idx, req),
         (_, ["_cluster", "health"]) => health(n, req, None),
         (_, ["_cluster", "health", idx]) => health(n, req, Some(idx)),
-        ("GET", ["_cluster", "state"]) => ok(serde_json::to_value(n.sm.get()).unwrap_or(J::Null)),
+        ("GET", ["_cluster", "state"]) => ok(serde_json::to_value(&*n.sm.get()).unwrap_or(J::Null)),
         ("GET", ["_cat", "nodes"]) => cat_nodes(n),
         ("GET", ["_cat", "shards"]) => cat_shards(n),
         ("POST" | "GET", ["_search"]) => search(n, req, None),
@@ -1641,19 +1755,27 @@ fn shard_bulk(n: &Node, b: &J) -> EsResult<J> {
         if let Some(im) = s.indices.get(&index.name) {
             let r = &im.routing[sh as usize];
             let payload = json!({"uuid": uuid, "shard": sh, "term": r.term, "ops": hex(&bincode::serialize(&rops).map_err(err500)?)});
-            std::thread::scope(|sc| {
-                for rep in &r.replicas {
-                    let Some(addr) = s.nodes.get(rep).map(|x| x.addr.clone()) else { continue };
-                    let payload = &payload;
-                    let name = index.name.clone();
-                    sc.spawn(move || {
-                        if n.post(&addr, "/_internal/shard/replicate", payload).is_err() {
-                            // реплика не приняла журнал — снимаем её (вернётся через восстановление)
-                            let _ = n.propose(json!({"op": "shard_failed", "name": name, "shard": sh, "node": rep}));
-                        }
-                    });
-                }
+            let failed: Vec<String> = std::thread::scope(|sc| {
+                let hs: Vec<_> = r
+                    .replicas
+                    .iter()
+                    .map(|rep| {
+                        let addr = s.nodes.get(rep).map(|x| x.addr.clone());
+                        let payload = &payload;
+                        sc.spawn(move || match addr {
+                            Some(a) if n.post(&a, "/_internal/shard/replicate", payload).is_ok() => None,
+                            _ => Some(rep.clone()),
+                        })
+                    })
+                    .collect();
+                hs.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
             });
+            // реплика не приняла журнал — до подтверждения клиенту она должна быть снята через мастер
+            // (иначе её могли бы промоутировать без этих операций); не удалось — клиент получает ошибку (ADR-0032)
+            for rep in failed {
+                n.propose(json!({"op": "shard_failed", "name": index.name, "shard": sh, "node": rep}))
+                    .map_err(|e| EsError::new(503, "replication_failed_exception", format!("[{}][{sh}] replica [{rep}] failed and could not be removed: {}", index.name, e.reason)))?;
+            }
         }
     }
     drop(_g);
@@ -1714,6 +1836,8 @@ fn parse_bulk(n: &Node, req: &Request, default_index: Option<&&str>) -> EsResult
 
 fn bulk(n: &Node, req: &Request, default_index: Option<&&str>) -> EsResult<Response> {
     let t0 = Instant::now();
+    // разбор, копии источников и журнал реплик — примерно тройной объём тела
+    let _press = util::PRESSURE.acquire(req.body.len() * 3)?;
     let refresh = matches!(req.param("refresh"), Some("" | "true" | "wait_for"));
     let (ops, errs) = parse_bulk(n, req, default_index)?;
     let mut all = send_ops(n, ops, refresh)?;

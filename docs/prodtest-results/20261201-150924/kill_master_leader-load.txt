@@ -1,0 +1,7 @@
+http://localhost:30920 threads=8 cache=false: qps=247 p50=3.64ms p99=570.56ms p99.9=1422.28ms errors=1072
+  error kinds: map[404:resource_not_found_exception:1072]
+  aggs_filtered    qps=   36.6 p50=   2.37 p99= 554.24 p99.9= 902.90 err=0
+  aggs_heavy       qps=   24.3 p50=   6.51 p99= 574.35 p99.9=1157.30 err=0
+  fulltext         qps=   12.2 p50=   2.76 p99= 961.62 p99.9=2134.07 err=0
+  list50           qps=  149.8 p50=   3.12 p99= 569.67 p99.9=1065.38 err=801
+  list50_owner     qps=   24.0 p50=   5.92 p99= 564.21 p99.9= 973.41 err=271

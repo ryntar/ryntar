@@ -34,7 +34,13 @@ spec:
   template:
     metadata:
       labels: {app: coredb, role: data, client: {{ ternary "true" "false" (contains "coordinator" .Values.data.roles) | quote }}}
-      annotations: {prometheus.io/scrape: "true", prometheus.io/port: "9200", prometheus.io/path: /_prometheus/metrics}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9200"
+        prometheus.io/path: /_prometheus/metrics
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
     spec:
       terminationGracePeriodSeconds: {{ .Values.data.terminationGracePeriodSeconds }}
       affinity:

@@ -80,7 +80,7 @@ pub struct Raft {
 }
 
 const HEARTBEAT: Duration = Duration::from_millis(150);
-const COMPACT_EVERY: usize = 512;
+const COMPACT_EVERY: usize = 64;
 
 fn election_timeout() -> Duration {
     // 1,0–2,0 с: с запасом к задержкам планировщика в контейнерах

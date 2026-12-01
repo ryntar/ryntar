@@ -958,6 +958,7 @@ impl Server {
 
     fn bulk(&self, req: &Request, default_index: Option<&&str>) -> EsResult<Response> {
         let t0 = Instant::now();
+        let _press = util::PRESSURE.acquire(req.body.len() * 3)?;
         let body = &req.body;
         let mut lines = body
             .split(|b| *b == b'\n')

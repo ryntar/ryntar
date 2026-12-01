@@ -301,7 +301,7 @@ fn restore(n: &Node, repo: &str, snap: &str, b: &J) -> EsResult<Response> {
         restored.push(target.clone());
     }
     if include_aliases {
-        let mut s = n.sm.get().aliases;
+        let mut s = n.sm.get().aliases.clone();
         for (_, target, v) in &plan {
             for (a, meta) in v["aliases"].as_object().into_iter().flatten() {
                 if let Ok(m) = serde_json::from_value(meta.clone()) {
