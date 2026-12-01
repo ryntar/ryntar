@@ -496,6 +496,55 @@ pub fn run_shard(
         Some(a) => Some(aggs::ShardAggs::new(a, &ctx)?),
         None => None,
     };
+    // top-N по одному терму с отсечением блоков постингов по верхней границе счёта (без плотных векторов)
+    if agg.is_none() && req.post_filter.is_none() && after.is_none() && k > 0 && need_scores && specs.len() == 1 && matches!(specs[0].field, SortField::Score) && specs[0].desc {
+        if let Some((f, term, boost)) = ctx.single_term(&req.query)? {
+            let sim = ctx.term_sim(f, &term, boost)?;
+            let mut heap: std::collections::BinaryHeap<(std::cmp::Reverse<u32>, i64, usize, u32)> = std::collections::BinaryHeap::new(); // (счёт↑ первым худший, doc↓)
+            let mut doc_base = 0i64;
+            for (si, st) in t.snap.segs.iter().enumerate() {
+                let tf = st.seg.text_field(f, &t.index.analyzers)?;
+                if let Some(p) = tf.term(&term) {
+                    let no_del = st.deletes.is_none();
+                    for (b, chunk) in p.docs.chunks(crate::text::BLOCK).enumerate() {
+                        let thr = if heap.len() >= k { heap.peek().map(|x| f32::from_bits(x.0 .0)) } else { None };
+                        if let (Some(th), Some(&(mf, mn)), true) = (thr, p.bmax.get(b), no_del) {
+                            // позже идущие документы с равным счётом проигрывают: блок с границей <= порога пропускаем
+                            if sim.score(mf as f32, mn) <= th {
+                                total += chunk.len() as u64;
+                                continue;
+                            }
+                        }
+                        for (j, &d) in chunk.iter().enumerate() {
+                            if !st.live(d) {
+                                continue;
+                            }
+                            total += 1;
+                            let s = sim.score(p.freqs[b * crate::text::BLOCK + j] as f32, tf.norms[d as usize]);
+                            if s > max_score {
+                                max_score = s;
+                            }
+                            let doc = doc_base + d as i64;
+                            // счёт BM25 неотрицателен: порядок битов f32 совпадает с порядком значений
+                            let key = (std::cmp::Reverse(s.to_bits()), doc, si, d);
+                            if heap.len() < k {
+                                heap.push(key);
+                            } else if let Some(w) = heap.peek() {
+                                if s > f32::from_bits(w.0 .0) {
+                                    heap.pop();
+                                    heap.push(key);
+                                }
+                            }
+                        }
+                    }
+                }
+                doc_base += st.seg.rows as i64;
+            }
+            let mut cands: Vec<Cand> = heap.into_iter().map(|(s, doc, si, row)| Cand { keys: vec![SK::Score(f32::from_bits(s.0))], shard_idx, seg: si, row, score: f32::from_bits(s.0), doc }).collect();
+            trim(&mut cands, specs, k);
+            return Ok(ShardResult { total, cands, aggs: None, max_score });
+        }
+    }
     let mut doc_base = 0i64;
     let mut worst: Option<Vec<SK>> = None;
     // строки сегмента уже упорядочены по index.sort: если запрос сортирует по первому полю индексной

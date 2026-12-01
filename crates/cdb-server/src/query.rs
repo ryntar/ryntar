@@ -1137,7 +1137,7 @@ impl<'a> ShardCtx<'a> {
     }
 
     /// Анализатор поиска для поля.
-    fn search_analyzer(&self, f: &FieldDef, explicit: Option<&str>) -> EsResult<Arc<crate::analysis::Analyzer>> {
+    pub(crate) fn search_analyzer(&self, f: &FieldDef, explicit: Option<&str>) -> EsResult<Arc<crate::analysis::Analyzer>> {
         if let Some(a) = explicit {
             return self.index.analyzers.get(a);
         }
@@ -1152,7 +1152,29 @@ impl<'a> ShardCtx<'a> {
     }
 
     /// Статистика поля по шарду: (doc_count, sum_ttf).
-    fn field_stats(&self, f: &FieldDef) -> EsResult<(u64, u64)> {
+    /// Запрос из одного терма по текстовому полю (без fuzziness): (поле, терм, boost) — для top-N с отсечением.
+    pub(crate) fn single_term(&self, q: &Q) -> EsResult<Option<(&'a FieldDef, String, f32)>> {
+        let Q::Match { field, query, fuzz, boost, analyzer, .. } = q else { return Ok(None) };
+        if !matches!(fuzz, Fuzz::None | Fuzz::Fixed(0)) {
+            return Ok(None);
+        }
+        let Some(f) = self.field(field).filter(|f| f.ty.is_text()) else { return Ok(None) };
+        let an = self.search_analyzer(f, analyzer.as_deref())?;
+        let mut g = self.query_graph(&an, query);
+        if g.len() == 1 && g[0].len() == 1 && g[0][0].len() == 1 {
+            let term = g.remove(0).remove(0).remove(0);
+            return Ok(Some((f, term, *boost)));
+        }
+        Ok(None)
+    }
+
+    /// Оценщик BM25 терма по статистике шарда (как в term_res).
+    pub(crate) fn term_sim(&self, f: &FieldDef, term: &str, boost: f32) -> EsResult<Bm25> {
+        let (dc, ttf) = self.field_stats(f)?;
+        Ok(Bm25::new(boost, idf(self.doc_freq(f, term)?, dc), dc, ttf))
+    }
+
+    pub(crate) fn field_stats(&self, f: &FieldDef) -> EsResult<(u64, u64)> {
         let (mut dc, mut ttf) = (0, 0);
         for st in &self.snap.segs {
             let tf = st.seg.text_field(f, &self.index.analyzers)?;
@@ -1162,7 +1184,7 @@ impl<'a> ShardCtx<'a> {
         Ok((dc, ttf))
     }
 
-    fn doc_freq(&self, f: &FieldDef, term: &str) -> EsResult<u64> {
+    pub(crate) fn doc_freq(&self, f: &FieldDef, term: &str) -> EsResult<u64> {
         let mut df = 0;
         for st in &self.snap.segs {
             let tf = st.seg.text_field(f, &self.index.analyzers)?;
@@ -1404,7 +1426,7 @@ impl<'a> ShardCtx<'a> {
     }
 
     /// Граф запроса: анализ текста с выделением синонимов (если у анализатора есть фильтр синонимов).
-    fn query_graph(&self, an: &crate::analysis::Analyzer, text: &str) -> Vec<Vec<Vec<String>>> {
+    pub(crate) fn query_graph(&self, an: &crate::analysis::Analyzer, text: &str) -> Vec<Vec<Vec<String>>> {
         use crate::analysis::Filter;
         if let Some(Filter::Synonyms(syn)) = an.filters.last() {
             let mut base = an.clone();

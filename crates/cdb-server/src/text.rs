@@ -28,7 +28,12 @@ pub struct Postings {
     /// позиции документа i: positions[pos_start[i]..pos_start[i+1]]
     pub pos_start: Vec<u32>,
     pub positions: Vec<u32>,
+    /// по блокам из BLOCK документов: (максимальная частота, минимальная норма длины) — верхняя граница счёта
+    pub bmax: Vec<(u32, u8)>,
 }
+
+/// Размер блока постингов для отсечения по верхней границе счёта.
+pub const BLOCK: usize = 128;
 
 impl Postings {
     pub fn positions_of(&self, i: usize) -> &[u32] {
@@ -111,6 +116,7 @@ impl TextField {
                 freqs: Vec::with_capacity(list.len()),
                 pos_start: vec![0],
                 positions: Vec::new(),
+                bmax: Vec::new(),
             };
             for (d, mut pos) in list {
                 pos.sort_unstable();
@@ -118,6 +124,11 @@ impl TextField {
                 p.freqs.push(pos.len() as u32);
                 p.positions.extend_from_slice(&pos);
                 p.pos_start.push(p.positions.len() as u32);
+            }
+            for (b, chunk) in p.docs.chunks(BLOCK).enumerate() {
+                let mf = p.freqs[b * BLOCK..b * BLOCK + chunk.len()].iter().copied().max().unwrap_or(0);
+                let mn = chunk.iter().map(|d| norms[*d as usize]).min().unwrap_or(0);
+                p.bmax.push((mf, mn));
             }
             postings.push(p);
             lookup.insert(t.clone(), ti as u32);
