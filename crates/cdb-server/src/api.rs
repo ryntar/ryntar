@@ -110,10 +110,15 @@ impl Server {
     pub fn handle(&self, req: &Request) -> Response {
         let t = Instant::now();
         let r = self.route(req);
-        let resp = match r {
+        let mut resp = match r {
             Ok(r) => r,
             Err(e) => Response::json(e.status, serde_json::to_vec(&e.to_json()).unwrap_or_default()),
         };
+        if let Some(fp) = req.param("filter_path").filter(|f| !f.is_empty()) {
+            if let Ok(v) = serde_json::from_slice::<J>(&resp.body) {
+                resp.body = serde_json::to_vec(&filter_path(v, fp)).unwrap_or_default();
+            }
+        }
         cdb_common::metrics::METRICS.queries_total.inc();
         cdb_common::metrics::METRICS.query_seconds.observe(t.elapsed());
         resp
@@ -1166,5 +1171,105 @@ fn format_bytes(b: u64) -> String {
         format!("{:.1}kb", f / 1024.0)
     } else {
         format!("{b}b")
+    }
+}
+
+/// Фильтрация ответа по `filter_path` (как XContent filtering в ES): пути через точку, `*` — любой ключ уровня,
+/// `**` — любое число уровней, `-путь` — исключение; массивы прозрачны; пустые объекты не выводятся.
+pub fn filter_path(v: J, spec: &str) -> J {
+    let (mut inc, mut exc): (Vec<Vec<String>>, Vec<Vec<String>>) = (Vec::new(), Vec::new());
+    for p in spec.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        match p.strip_prefix('-') {
+            Some(x) => exc.push(x.split('.').map(String::from).collect()),
+            None => inc.push(p.split('.').map(String::from).collect()),
+        }
+    }
+    let mut out = if inc.is_empty() { v } else { fp_include(&v, &inc).unwrap_or_else(|| J::Object(Map::new())) };
+    if !exc.is_empty() {
+        fp_exclude(&mut out, &exc);
+    }
+    out
+}
+
+/// Шаг пути по ключу: (полное совпадение, оставшиеся пути).
+fn fp_step(paths: &[Vec<String>], key: &str) -> (bool, Vec<Vec<String>>) {
+    let mut full = false;
+    let mut rest = Vec::new();
+    for p in paths {
+        if p.is_empty() {
+            continue;
+        }
+        if p[0] == "**" {
+            rest.push(p.clone()); // ** продолжает поглощать уровни
+            let (f, r) = fp_step(&[p[1..].to_vec()], key);
+            full |= f || p.len() == 1;
+            rest.extend(r);
+        } else if util::wildcard(&p[0], key) {
+            if p.len() == 1 {
+                full = true;
+            } else {
+                rest.push(p[1..].to_vec());
+            }
+        }
+    }
+    (full, rest)
+}
+
+fn fp_include(v: &J, paths: &[Vec<String>]) -> Option<J> {
+    match v {
+        J::Object(o) => {
+            let mut m = Map::new();
+            for (k, x) in o {
+                let (full, rest) = fp_step(paths, k);
+                if full {
+                    m.insert(k.clone(), x.clone());
+                } else if !rest.is_empty() {
+                    if let Some(y) = fp_include(x, &rest) {
+                        m.insert(k.clone(), y);
+                    }
+                }
+            }
+            (!m.is_empty()).then_some(J::Object(m))
+        }
+        J::Array(a) => {
+            let items: Vec<J> = a.iter().filter_map(|x| fp_include(x, paths)).collect();
+            (!items.is_empty()).then_some(J::Array(items))
+        }
+        _ => None,
+    }
+}
+
+fn fp_exclude(v: &mut J, paths: &[Vec<String>]) {
+    match v {
+        J::Object(o) => {
+            let keys: Vec<String> = o.keys().cloned().collect();
+            for k in keys {
+                let (full, rest) = fp_step(paths, &k);
+                if full {
+                    o.shift_remove(&k);
+                } else if !rest.is_empty() {
+                    if let Some(x) = o.get_mut(&k) {
+                        fp_exclude(x, &rest);
+                    }
+                }
+            }
+        }
+        J::Array(a) => a.iter_mut().for_each(|x| fp_exclude(x, paths)),
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod fp_tests {
+    use super::filter_path;
+    use serde_json::json;
+    #[test]
+    fn filter_path_rules() {
+        let v = json!({"took": 3, "hits": {"total": {"value": 5}, "hits": [{"_id": "a", "_source": {"x": 1}}, {"_id": "b"}]}, "aggregations": {"t": {"buckets": [{"key": "k", "doc_count": 1}]}}});
+        assert_eq!(filter_path(v.clone(), "hits.hits._id"), json!({"hits": {"hits": [{"_id": "a"}, {"_id": "b"}]}}));
+        assert_eq!(filter_path(v.clone(), "aggregations.**.key"), json!({"aggregations": {"t": {"buckets": [{"key": "k"}]}}}));
+        assert_eq!(filter_path(v.clone(), "-hits,-aggregations"), json!({"took": 3}));
+        assert_eq!(filter_path(v.clone(), "hits.*.value"), json!({"hits": {"total": {"value": 5}}}));
+        assert_eq!(filter_path(v, "nope"), json!({}));
     }
 }

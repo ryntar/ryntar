@@ -57,7 +57,8 @@ pub enum Kind {
     Missing { field: String },
     Filter(Q),
     Filters { named: Vec<(String, Q)>, keyed: bool },
-    Histogram { field: String, interval: f64, offset: f64, min_doc_count: u64, date: bool },
+    /// `months` > 0 — календарный интервал в месяцах (месяц, квартал, год), иначе фиксированный `interval`
+    Histogram { field: String, interval: f64, offset: f64, min_doc_count: u64, date: bool, months: u32 },
     Range { field: String, ranges: Vec<(Option<String>, Option<f64>, Option<f64>)>, keyed: bool },
     TopHits { size: usize, from: usize, sort: Vec<crate::search::SortSpec>, source: crate::search::SourceFilter },
     BucketScript { paths: Vec<(String, String)>, script: String },
@@ -168,19 +169,49 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                 }
                 "histogram" | "date_histogram" => {
                     let date = k == "date_histogram";
+                    let mut months = 0u32;
+                    let mut cal_offset = 0.0;
                     let interval = if date {
-                        let s = v.get("fixed_interval").or(v.get("calendar_interval")).or(v.get("interval")).and_then(|x| x.as_str()).unwrap_or("1d");
-                        if v.get("calendar_interval").is_some() && !matches!(s, "1d" | "day" | "1h" | "hour" | "1m" | "minute" | "1s" | "second" | "1w" | "week") {
-                            return Err(EsError::unsupported(format!("calendar_interval [{s}] (only fixed-length intervals)")));
+                        if let Some(tz) = v.get("time_zone").and_then(|x| x.as_str()) {
+                            if !matches!(tz, "UTC" | "Z" | "+00:00" | "Etc/UTC" | "GMT") {
+                                return Err(EsError::unsupported(format!("date_histogram time_zone [{tz}] (only UTC)")));
+                            }
                         }
-                        parse_interval(s)?
+                        if let Some(c) = v.get("calendar_interval").and_then(|x| x.as_str()) {
+                            match c {
+                                "1m" | "minute" => 60_000.0,
+                                "1h" | "hour" => 3_600_000.0,
+                                "1d" | "day" => 86_400_000.0,
+                                // календарная неделя начинается с понедельника (эпоха — четверг)
+                                "1w" | "week" => {
+                                    cal_offset = 4.0 * 86_400_000.0;
+                                    604_800_000.0
+                                }
+                                "1M" | "month" => {
+                                    months = 1;
+                                    1.0
+                                }
+                                "1q" | "quarter" => {
+                                    months = 3;
+                                    1.0
+                                }
+                                "1y" | "year" => {
+                                    months = 12;
+                                    1.0
+                                }
+                                other => return Err(EsError::illegal(format!("The supplied interval [{other}] could not be parsed as a calendar interval."))),
+                            }
+                        } else {
+                            let s = v.get("fixed_interval").or(v.get("interval")).and_then(|x| x.as_str()).unwrap_or("1d");
+                            parse_interval(s)?
+                        }
                     } else {
                         v.get("interval").and_then(|x| x.as_f64()).ok_or_else(|| EsError::illegal("[interval] must be >0 for histogram aggregation"))?
                     };
                     if interval <= 0.0 {
                         return Err(EsError::illegal("[interval] must be >0 for histogram aggregation"));
                     }
-                    Kind::Histogram { field: field_of(v, k)?, interval, offset: v.get("offset").and_then(|x| x.as_f64()).unwrap_or(0.0), min_doc_count: num("min_doc_count").unwrap_or(if date { 0 } else { 0 }), date }
+                    Kind::Histogram { field: field_of(v, k)?, interval, offset: v.get("offset").and_then(|x| x.as_f64()).unwrap_or(0.0) + cal_offset, min_doc_count: num("min_doc_count").unwrap_or(0), date, months }
                 }
                 "range" => Kind::Range {
                     field: field_of(v, k)?,
@@ -230,6 +261,29 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
         out.push(AggDef { name: name.clone(), kind, subs });
     }
     Ok(out)
+}
+
+/// Ключ корзины гистограммы → i64 с тем же порядком, что у f64 (для BTreeMap и слияния кучей).
+fn f2key(f: f64) -> i64 {
+    let b = f.to_bits() as i64;
+    if b < 0 { b ^ i64::MAX } else { b }
+}
+fn key2f(k: i64) -> f64 {
+    f64::from_bits((if k < 0 { k ^ i64::MAX } else { k }) as u64)
+}
+
+#[cfg(test)]
+mod key_tests {
+    #[test]
+    fn float_keys_keep_order() {
+        let v = [-1e9, -2.5, -1.0, -0.0, 0.0, 0.5, 3.0, 1e12];
+        for w in v.windows(2) {
+            assert!(super::f2key(w[0]) <= super::f2key(w[1]), "{w:?}");
+        }
+        for x in v {
+            assert_eq!(super::key2f(super::f2key(x)).to_bits(), x.to_bits());
+        }
+    }
 }
 
 fn parse_interval(s: &str) -> EsResult<f64> {
@@ -446,10 +500,10 @@ fn collect_one(d: &AggDef, p: &mut Prep, s: &mut St, row: u32, score: f32, ctx: 
                 }
             }
         }
-        (Kind::Histogram { interval, offset, .. }, St::Hist(h, _)) => {
+        (Kind::Histogram { interval, offset, months, .. }, St::Hist(h, _)) => {
             if let Some(v) = p.dv.as_ref().and_then(|dv| dv.f64(r)) {
-                let key = ((v - offset) / interval).floor() * interval + offset;
-                let b = h.entry(key.to_bits() as i64 ^ i64::MIN).or_insert_with(|| Bucket { count: 0, subs: d.subs.iter().map(new_state).collect() });
+                let key = if *months > 0 { crate::util_fmt::month_floor(v as i64, *months) as f64 } else { ((v - offset) / interval).floor() * interval + offset };
+                let b = h.entry(f2key(key)).or_insert_with(|| Bucket { count: 0, subs: d.subs.iter().map(new_state).collect() });
                 b.count += 1;
                 for (i, sd) in d.subs.iter().enumerate() {
                     collect_one(sd, &mut p.subs[i], &mut b.subs[i], row, score, ctx, st)?;
@@ -944,9 +998,9 @@ fn render(d: &AggDef, s: St, types: &HashMap<String, FType>) -> EsResult<J> {
             }
             json!({"buckets": if *keyed { J::Object(km) } else { J::Array(arr) }})
         }
-        (Kind::Histogram { interval, min_doc_count, date, field, .. }, St::Hist(h, _)) => {
+        (Kind::Histogram { interval, min_doc_count, date, field, months, .. }, St::Hist(h, _)) => {
             let mut out = Vec::new();
-            let keys: Vec<f64> = h.keys().map(|k| f64::from_bits((*k ^ i64::MIN) as u64)).collect();
+            let keys: Vec<f64> = h.keys().map(|k| key2f(*k)).collect();
             let mut entries: Vec<(f64, Bucket)> = keys.into_iter().zip(h.into_values()).collect();
             entries.sort_by(|a, b| a.0.total_cmp(&b.0));
             // пустые корзины между первой и последней при min_doc_count = 0
@@ -955,12 +1009,13 @@ fn render(d: &AggDef, s: St, types: &HashMap<String, FType>) -> EsResult<J> {
                 let mut filled = Vec::new();
                 let mut it = entries.into_iter().peekable();
                 let mut k = first;
-                while k <= last + interval / 2.0 {
+                let half = if *months > 0 { 0.5 } else { interval / 2.0 };
+                while k <= last + half {
                     match it.peek() {
-                        Some((x, _)) if (*x - k).abs() < interval / 2.0 => filled.push(it.next().unwrap_or((k, Bucket::default()))),
+                        Some((x, _)) if (*x - k).abs() < half => filled.push(it.next().unwrap_or((k, Bucket::default()))),
                         _ => filled.push((k, Bucket { count: 0, subs: d.subs.iter().map(new_state).collect() })),
                     }
-                    k += interval;
+                    k = if *months > 0 { crate::util_fmt::add_months(k as i64, *months) as f64 } else { k + interval };
                 }
                 entries = filled;
             }
