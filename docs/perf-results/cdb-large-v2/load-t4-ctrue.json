@@ -1,0 +1,63 @@
+{
+ "all": {
+  "error_rate": 0,
+  "errors": 0,
+  "p50": 1.125,
+  "p99": 3.76,
+  "p999": 4.837,
+  "qps": 3117.4333333333334,
+  "requests": 93523
+ },
+ "classes": {
+  "aggs_filtered": {
+   "error_rate": 0,
+   "errors": 0,
+   "p50": 0.323,
+   "p99": 2.166,
+   "p999": 2.836,
+   "qps": 464.56666666666666,
+   "requests": 13937
+  },
+  "aggs_heavy": {
+   "error_rate": 0,
+   "errors": 0,
+   "p50": 1.015,
+   "p99": 3.53,
+   "p999": 4.478,
+   "qps": 314.3666666666667,
+   "requests": 9431
+  },
+  "fulltext": {
+   "error_rate": 0,
+   "errors": 0,
+   "p50": 2.392,
+   "p99": 4.429,
+   "p999": 5.754,
+   "qps": 158.1,
+   "requests": 4743
+  },
+  "list50": {
+   "error_rate": 0,
+   "errors": 0,
+   "p50": 1.075,
+   "p99": 3.39,
+   "p999": 4.427,
+   "qps": 1864.3,
+   "requests": 55929
+  },
+  "list50_owner": {
+   "error_rate": 0,
+   "errors": 0,
+   "p50": 2.335,
+   "p99": 4.521,
+   "p999": 5.484,
+   "qps": 316.1,
+   "requests": 9483
+  }
+ },
+ "duration_s": 30,
+ "profile": "main",
+ "request_cache": true,
+ "threads": 4,
+ "url": "http://localhost:9201"
+}
