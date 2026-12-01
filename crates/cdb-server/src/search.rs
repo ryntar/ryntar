@@ -553,7 +553,8 @@ pub fn search(targets: &[Target], req: &SearchReq, pool: &rayon::ThreadPool) -> 
         let (v, rel) = if total > cap { (cap, "gte") } else { (total, "eq") };
         hits_obj.insert("total".into(), json!({"value": v, "relation": rel}));
     }
-    let show_max = !req.explicit_sort || req.track_scores;
+    // при size = 0 ES не собирает top docs, и max_score = null
+    let show_max = req.size > 0 && (!req.explicit_sort || req.track_scores);
     hits_obj.insert("max_score".into(), if show_max && max_score.is_finite() { score_json(max_score) } else { J::Null });
     hits_obj.insert("hits".into(), J::Array(hits));
     let mut out = Map::new();

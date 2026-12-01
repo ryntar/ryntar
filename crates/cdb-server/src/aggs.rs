@@ -304,6 +304,8 @@ struct Prep {
     field: Option<FieldDef>,
     docs: Vec<RoaringBitmap>,
     key_cache: Vec<Option<TKey>>,
+    /// метаполе _index: один ключ на весь шард
+    const_key: Option<TKey>,
     subs: Vec<Prep>,
 }
 
@@ -341,10 +343,14 @@ fn prep(d: &AggDef, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Prep> {
         Some(Dv::K { dict, .. }) => dict.len(),
         _ => 0,
     };
-    Ok(Prep { dv, field, docs, key_cache: vec![None; card], subs: d.subs.iter().map(|s| prep(s, ctx, st)).collect::<EsResult<_>>()? })
+    let const_key = (field_name == Some("_index")).then(|| TKey::S(Arc::from(ctx.index.name.as_str())));
+    Ok(Prep { dv, field, docs, key_cache: vec![None; card], const_key, subs: d.subs.iter().map(|s| prep(s, ctx, st)).collect::<EsResult<_>>()? })
 }
 
 fn key_of(p: &mut Prep, row: usize) -> Option<TKey> {
+    if let Some(k) = &p.const_key {
+        return Some(k.clone());
+    }
     let dv = p.dv.as_ref()?;
     match &**dv {
         Dv::K { .. } => {

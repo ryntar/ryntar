@@ -219,7 +219,8 @@ impl Bm25 {
         for (i, c) in cache.iter_mut().enumerate() {
             *c = 1.0 / (K1 * ((1.0 - B) + B * byte4_to_int(i as u8) as f32 / avgdl));
         }
-        Bm25 { weight: boost * idf, cache }
+        // как в ES 9 (Lucene BM25Similarity с множителем k1 + 1 в весе)
+        Bm25 { weight: boost * idf * (K1 + 1.0), cache }
     }
     #[inline]
     pub fn score(&self, freq: f32, norm: u8) -> f32 {
