@@ -118,3 +118,10 @@ ClickHouse и DuckDB на 10 млн строк, Elasticsearch на 2 млн; п�
 |---|---|---|
 | 1. Каркас, GET /, ошибки, заголовки | готово: GET / отдаёт 9.5.7, ошибки в формате ES | — |
 | 2. Индексы, маппинги, _bulk, refresh, алиасы | готово: `make seed` проходит, `_count` 10/10 индексов совпадает | 256/498 (51.4%) |
+| 3. Поиск, агрегации, PIT, scroll, msearch, полнотекст, подсветка | готово | см. ниже |
+| 4. Цикл сравнения | BM25 (k1+1), routing_num_shards, HLL++, порядок редукции, ICU folding, подсветка, sloppy-фразы | **462/498 (92.8%)**, raw и official клиент |
+
+История шага 4: 51.4 → 65.9 (BM25, max_score, `_index`) → 73.1 (маршрутизация шардов) → 77.9 (cardinality HLL++) →
+83.3 (ICU folding, token_chars) → 86.9 (bool_prefix SAYT) → 88.6 (подсветка) → 89.6 (fuzzy + синонимы) →
+90.2 (sloppy phrase) → 92.8 (порядок редукции terms/histogram).
+Оставшиеся 36 расхождений — только `ml_*`: словарная сегментация (ICU CJK/Thai, smartcn, kuromoji, nori, thai), см. `docs/compatibility.md`.
