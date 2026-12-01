@@ -1,0 +1,28 @@
+# coredb-server image on Alpine (static musl binary).
+#   docker buildx build --platform linux/amd64,linux/arm64 -f deploy/docker/Dockerfile.alpine -t danijar2000/ryntar:latest .
+# Each platform is compiled natively (on a matching runner, or under QEMU emulation).
+ARG ALPINE_VERSION=3.24
+
+FROM rust:1-alpine${ALPINE_VERSION} AS build
+RUN apk add --no-cache musl-dev gcc g++ make
+ENV CARGO_PROFILE_RELEASE_DEBUG=false \
+    CARGO_PROFILE_RELEASE_STRIP=symbols \
+    CARGO_BUILD_JOBS=4
+WORKDIR /src
+COPY . .
+ARG TARGETARCH
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target,id=coredb-target-alpine-${TARGETARCH} \
+    cargo build --release --locked -p cdb-server && \
+    cp target/release/coredb-server /coredb-server
+
+FROM alpine:${ALPINE_VERSION}
+RUN apk add --no-cache ca-certificates tini && \
+    addgroup -S -g 65532 coredb && adduser -S -D -H -u 65532 -G coredb coredb && \
+    mkdir /data && chown coredb:coredb /data
+COPY --from=build /coredb-server /usr/local/bin/coredb-server
+USER 65532:65532
+VOLUME /data
+EXPOSE 9200
+ENTRYPOINT ["/sbin/tini", "--", "/usr/local/bin/coredb-server"]
+CMD ["--http-addr", "0.0.0.0:9200", "--data-dir", "/data"]
