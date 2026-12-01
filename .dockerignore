@@ -1,5 +1,8 @@
-target
-.git
-docs
-*.md
-!README.md
+# build context for deploy/docker/Dockerfile*: sources only
+target/
+fuzz/target/
+data/
+docs/
+cmp/
+**/*.tmp
+.git/

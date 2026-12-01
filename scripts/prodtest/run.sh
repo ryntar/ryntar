@@ -44,7 +44,8 @@ logs_start() {
       for p in $(kubectl -n $NS get pods -l app=coredb -o jsonpath='{range .items[*]}{.metadata.name}/{.metadata.uid}{"\n"}{end}' 2>/dev/null); do
         [[ -n ${seen[$p]:-} ]] && continue
         seen[$p]=1
-        kubectl -n $NS logs -f ${p%%/*} --timestamps > $dir/${p%%/*}-${p##*/}.log 2>&1 &
+        # a pod in ContainerCreating has no log stream yet: retry until it starts
+        ( for t in $(seq 90); do kubectl -n $NS logs -f ${p%%/*} --timestamps >> $dir/${p%%/*}-${p##*/}.log 2>/dev/null && break; sleep 2; done ) &
       done
       sleep 2
     done ) &
@@ -106,6 +107,7 @@ full_restore() {
   curl -s -XPUT "$URL/_snapshot/prod/full?wait_for_completion=true" -H 'content-type: application/json' -d '{"indices":"*","include_global_state":true}' >> $OUT/full_restore-fault.txt
   local tsnap=$(( $(date +%s) - t0 ))
   helm -n $NS get values coredb -o yaml > $OUT/values.yaml
+  local oldprefix=$(helm -n $NS get values coredb -o json | python3 -c 'import json,sys;print(json.load(sys.stdin).get("storage",{}).get("url","gcs://coredb/cluster").split("/",3)[3])')
   helm -n $NS uninstall coredb --wait >> $OUT/full_restore-fault.txt 2>&1
   k delete pvc -l app.kubernetes.io/instance=coredb --ignore-not-found >> $OUT/full_restore-fault.txt 2>&1
   for p in $(k get pvc -o name | grep -E 'coredb-(data|master)-'); do k delete $p >> $OUT/full_restore-fault.txt 2>&1; done
@@ -120,9 +122,12 @@ full_restore() {
   local tg=$(wait_green)
   local trest=$(( $(date +%s) - t0 ))
   local after=$(curl -s "$URL/_cat/indices?h=index,docs.count" | grep -v '^\.' | sort)
+  echo "$before" > $OUT/full_restore-before.txt; echo "$after" > $OUT/full_restore-after.txt
   local same=no; [[ "$before" == "$after" && -n "$before" ]] && same=yes
   local cmp=$(compare)
   local res=FAIL; [[ $same == yes && $cmp == $BASE && $n0 -eq 0 && $tg != timeout ]] && res=OK
+  # the deleted cluster's objects and the test snapshot are removed from the emulator (disk of the local machine)
+  k exec coredb-gcs-0 -- sh -c "rm -rf /storage/coredb/$oldprefix /storage/coredb-snapshots/prodtest" >> $OUT/full_restore-fault.txt 2>&1
   echo "| full_restore | — | — | — | snapshot ${tsnap} s, indices in the new cluster before restore: $n0, restore to green ${trest} s | $tg | indices and docs.count match: $same | $cmp/$BASE | $res |" >> $SUM
   tail -1 $SUM
 }

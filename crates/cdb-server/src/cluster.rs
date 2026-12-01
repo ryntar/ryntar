@@ -42,6 +42,10 @@ pub struct Routing {
     /// the shard has been published at least once: a missing manifest in the store is a failure, not a new empty shard
     #[serde(default)]
     pub published: bool,
+    /// allocation id of each assigned copy (node → id): a copy removed and assigned again gets a new id, so a node
+    /// that missed the removal cannot report its old copy as started (ADR-0032)
+    #[serde(default)]
+    pub alloc: BTreeMap<String, u64>,
 }
 
 impl Routing {
@@ -292,24 +296,33 @@ fn apply_cmd(s: &mut CState, c: &J) -> J {
             J::Bool(true)
         }
         "set_routing" => {
+            let mut return_val = J::Bool(true);
             if let (Some(im), Some(sh)) = (s.indices.get_mut(&name), c["shard"].as_u64()) {
                 if c["uuid"].as_str() == Some(im.uuid.as_str()) {
                     if let (Some(r), Ok(new)) = (
                         im.routing.get_mut(sh as usize),
                         serde_json::from_value::<Routing>(c["routing"].clone()),
                     ) {
-                        *r = new;
+                        // compare-and-set: the leader computed `new` from `expect`; if the routing changed meanwhile
+                        // (shard_started / shard_failed / another set_routing) the stale decision is dropped (ADR-0032)
+                        let expect = c.get("expect").and_then(|e| serde_json::from_value::<Routing>(e.clone()).ok());
+                        if expect.as_ref().is_none_or(|e| e == r) && new.term >= r.term {
+                            *r = new;
+                        } else {
+                            return_val = J::Bool(false);
+                        }
                     }
                 }
             }
-            J::Bool(true)
+            return_val
         }
         "shard_started" => {
             let node = c["node"].as_str().unwrap_or("");
             if let (Some(im), Some(sh)) = (s.indices.get_mut(&name), c["shard"].as_u64()) {
                 if c["uuid"].as_str() == Some(im.uuid.as_str()) {
                     if let Some(r) = im.routing.get_mut(sh as usize) {
-                        if r.copies().iter().any(|x| x == node) && !r.is_started(node) {
+                        let alloc_ok = c["alloc"].as_u64().is_none_or(|a| r.alloc.get(node).copied().unwrap_or(0) == a);
+                        if alloc_ok && r.copies().iter().any(|x| x == node) && !r.is_started(node) {
                             r.started.push(node.to_string());
                         }
                     }
@@ -354,6 +367,7 @@ fn apply_cmd(s: &mut CState, c: &J) -> J {
 }
 
 fn remove_copy(r: &mut Routing, node: &str) {
+    r.alloc.remove(node);
     r.started.retain(|x| x != node);
     r.replicas.retain(|x| x != node);
     if r.primary.as_deref() == Some(node) {
@@ -420,7 +434,12 @@ impl StateMachine for Sm {
 
 /// Desired placement: live copies, missing replicas (different nodes, different zones where possible),
 /// moving off nodes being drained, balancing the number of copies across nodes.
-pub fn allocate(s: &CState) -> Vec<(String, String, u32, Routing)> {
+pub fn allocate(s: &CState) -> Vec<(String, String, u32, Routing, Routing)> {
+    let mut next_alloc = (s.version + 1) << 20;
+    let mut new_id = move || {
+        next_alloc += 1;
+        next_alloc
+    };
     let data_nodes: Vec<(&String, &NodeInfo)> = s
         .nodes
         .iter()
@@ -467,6 +486,7 @@ pub fn allocate(s: &CState) -> Vec<(String, String, u32, Routing)> {
                 // a shard without copies: the new primary will be restored from the store
                 if let Some(n) = pick(&r, &load) {
                     *load.entry(n.clone()).or_default() += 1;
+                    r.alloc.insert(n.clone(), new_id());
                     r.primary = Some(n);
                     r.term += 1;
                 }
@@ -480,6 +500,7 @@ pub fn allocate(s: &CState) -> Vec<(String, String, u32, Routing)> {
                 match pick(&r, &load) {
                     Some(n) => {
                         *load.entry(n.clone()).or_default() += 1;
+                        r.alloc.insert(n.clone(), new_id());
                         r.replicas.push(n);
                     }
                     None => break,
@@ -532,6 +553,7 @@ pub fn allocate(s: &CState) -> Vec<(String, String, u32, Routing)> {
                         .any(|c| zone(c) == zone(&minn))
                         || data_nodes.len() <= want;
                     if zones_ok {
+                        r.alloc.insert(minn.clone(), new_id());
                         r.replicas.push(minn.clone());
                         *load.entry(minn).or_default() += 1;
                         *load.entry(maxn.clone()).or_default() -= 1;
@@ -555,8 +577,10 @@ pub fn allocate(s: &CState) -> Vec<(String, String, u32, Routing)> {
                     }
                 }
             }
+            let live = r.copies();
+            r.alloc.retain(|k, _| live.contains(k));
             if r != *r0 {
-                out.push((name.clone(), im.uuid.clone(), sh as u32, r));
+                out.push((name.clone(), im.uuid.clone(), sh as u32, r0.clone(), r));
             }
         }
     }
@@ -587,6 +611,8 @@ struct Copy {
     recovering: bool,
     /// shard snapshot version at the last publication
     published: u64,
+    /// allocation id of this copy in the routing
+    alloc: u64,
 }
 
 pub struct Node {
@@ -987,9 +1013,13 @@ impl Node {
                 }
             }
             let s = self.sm.get();
-            for (name, uuid, shard, routing) in allocate(&s) {
+            for (name, uuid, shard, old, routing) in allocate(&s) {
+                cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Info, "routing change";
+                    index = name.as_str(), shard = shard as u64,
+                    from = format!("p={:?} r={:?} s={:?} t={}", old.primary, old.replicas, old.started, old.term).as_str(),
+                    to = format!("p={:?} r={:?} s={:?} t={}", routing.primary, routing.replicas, routing.started, routing.term).as_str());
                 let _ = self.propose(
-                    json!({"op": "set_routing", "name": name, "uuid": uuid, "shard": shard, "routing": routing}),
+                    json!({"op": "set_routing", "name": name, "uuid": uuid, "shard": shard, "routing": routing, "expect": old}),
                 );
             }
         }
@@ -1074,27 +1104,33 @@ impl Node {
         }
         // shard copies of this node
         let me = self.conf.id.clone();
-        let mut want: HashMap<(String, u32), (bool, u64, String)> = HashMap::new();
+        let mut want: HashMap<(String, u32), (bool, u64, String, u64)> = HashMap::new();
         for (name, im) in &s.indices {
             for (sh, r) in im.routing.iter().enumerate() {
+                let aid = r.alloc.get(&me).copied().unwrap_or(0);
                 if r.primary.as_deref() == Some(me.as_str()) {
-                    want.insert((im.uuid.clone(), sh as u32), (true, r.term, name.clone()));
+                    want.insert((im.uuid.clone(), sh as u32), (true, r.term, name.clone(), aid));
                 } else if r.replicas.contains(&me) {
-                    want.insert((im.uuid.clone(), sh as u32), (false, r.term, name.clone()));
+                    want.insert((im.uuid.clone(), sh as u32), (false, r.term, name.clone(), aid));
                 }
             }
         }
         let mut start_recovery = Vec::new();
         {
             let mut copies = self.copies.lock().map_err(err500)?;
-            let gone: Vec<(String, u32)> = copies.keys().filter(|k| !want.contains_key(*k)).cloned().collect();
+            // removed copies, and copies assigned again under a new allocation id (the old local data is stale)
+            let gone: Vec<(String, u32)> = copies
+                .iter()
+                .filter(|(k, c)| want.get(*k).is_none_or(|w| w.3 != c.alloc))
+                .map(|(k, _)| k.clone())
+                .collect();
             for k in gone {
                 copies.remove(&k);
                 if let Some(i) = self.server.cat().indices.values().find(|i| i.uuid == k.0).cloned() {
                     let _ = i.install_segments(k.1, vec![], u64::MAX);
                 }
             }
-            for (k, (primary, term, name)) in want {
+            for (k, (primary, term, name, aid)) in want {
                 match copies.get_mut(&k) {
                     Some(c) => {
                         c.primary = primary;
@@ -1111,7 +1147,7 @@ impl Node {
                             .is_some_and(|r| r.is_started(&me));
                         if c.started && !started_in_state {
                             let _ = self.propose(
-                                json!({"op": "shard_started", "name": name, "uuid": k.0, "shard": k.1, "node": me}),
+                                json!({"op": "shard_started", "name": name, "uuid": k.0, "shard": k.1, "node": me, "alloc": aid}),
                             );
                         }
                     }
@@ -1125,6 +1161,7 @@ impl Node {
                                 base: None,
                                 recovering: true,
                                 published: 0,
+                                alloc: aid,
                             },
                         );
                         start_recovery.push((name, k.0.clone(), k.1, primary));
@@ -1241,7 +1278,8 @@ impl Node {
                 None => return Ok(()),
             }
         }
-        self.propose(json!({"op": "shard_started", "name": name, "uuid": uuid, "shard": shard, "node": self.conf.id}))?;
+        let aid = self.copies.lock().ok().and_then(|c| c.get(&(uuid.to_string(), shard)).map(|c| c.alloc)).unwrap_or(0);
+        self.propose(json!({"op": "shard_started", "name": name, "uuid": uuid, "shard": shard, "node": self.conf.id, "alloc": aid}))?;
         Ok(())
     }
 
@@ -2037,6 +2075,8 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         ("GET", ["_cluster", "state"]) => ok(serde_json::to_value(&*n.sm.get()).unwrap_or(J::Null)),
         ("GET", ["_cat", "nodes"]) => cat_nodes(n),
         ("GET", ["_cat", "shards"]) => cat_shards(n),
+        ("GET", ["_cat", "indices"]) => cat_indices(n, req, None),
+        ("GET", ["_cat", "indices", idx]) => cat_indices(n, req, Some(idx)),
         ("POST" | "GET", ["_search"]) => search(n, req, None),
         ("POST" | "GET", [idx, "_search"]) if !idx.starts_with('_') => search(n, req, Some(idx)),
         ("POST" | "GET", ["_count"]) => count(n, req, "_all"),
@@ -2961,6 +3001,52 @@ fn pin(n: &Node, shards: Vec<RShard>, ms: u64) -> EsResult<Vec<RShard>> {
     Ok(out)
 }
 
+/// `_cat/indices` in a cluster: health from the routing, docs.count from a distributed count (not the local copies of
+/// the node that happened to answer), store size from the latest manifests in the object store.
+fn cat_indices(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
+    let s = n.sm.get();
+    let list = match idx {
+        Some(i) => n.server.cat().resolve(i, true)?,
+        None => n.server.cat().indices.values().cloned().collect(),
+    };
+    let mut rows = Vec::new();
+    for i in list {
+        let Some(im) = s.indices.get(&i.name) else { continue };
+        let (health, ..) = s.health(Some(std::slice::from_ref(&i.name)));
+        let creq = Request { method: "GET".into(), path: format!("/{}/_count", i.name), query: vec![], headers: vec![], body: vec![] };
+        let docs = count(n, &creq, &i.name)
+            .ok()
+            .and_then(|r| serde_json::from_slice::<J>(&r.body).ok())
+            .and_then(|v| v["count"].as_u64())
+            .map_or("".to_string(), |c| c.to_string());
+        let mut pri = 0u64;
+        for sh in 0..im.shards {
+            if let Ok(Some(m)) = n.latest_manifest(&im.uuid, sh) {
+                for f in m["segs"].as_array().into_iter().flatten() {
+                    pri += f["files"].as_array().into_iter().flatten().filter_map(|x| x[1].as_u64()).sum::<u64>();
+                }
+            }
+        }
+        let copies: u64 = im.routing.iter().map(|r| r.started.len() as u64).sum::<u64>().max(1);
+        let total = if im.shards > 0 { pri * copies / im.shards as u64 } else { pri };
+        rows.push(vec![
+            health.to_string(),
+            "open".into(),
+            i.name.clone(),
+            im.uuid.clone(),
+            im.shards.to_string(),
+            im.replicas.to_string(),
+            docs,
+            "0".into(),
+            crate::api::format_bytes(total),
+            crate::api::format_bytes(pri),
+            crate::api::format_bytes(pri),
+        ]);
+    }
+    rows.sort_by(|a, b| a[2].cmp(&b[2]));
+    crate::api::Server::cat_table(req, &["health", "status", "index", "uuid", "pri", "rep", "docs.count", "docs.deleted", "store.size", "pri.store.size", "dataset.size"], rows)
+}
+
 fn count(n: &Node, req: &Request, idx: &str) -> EsResult<Response> {
     let b = body(req);
     if let Some(o) = b.as_object() {
@@ -3115,4 +3201,78 @@ fn clear_scroll(n: &Node, req: &Request, path_id: Option<&str>) -> EsResult<Resp
         code,
         serde_json::to_vec(&json!({"succeeded": true, "num_freed": freed})).unwrap_or_default(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state_with_shard() -> CState {
+        let mut s = CState::default();
+        for (n, z) in [("a", "z1"), ("b", "z2"), ("c", "z3")] {
+            s.nodes.insert(
+                n.into(),
+                NodeInfo { incarnation: "i".into(), addr: format!("{n}:1"), zone: z.into(), master: false, data: true, alive: true, draining: false },
+            );
+        }
+        s.indices.insert(
+            "x".into(),
+            IndexMeta { uuid: "u".into(), created: 0, body: json!({}), settings_updates: vec![], mapping: Mapping::default(), shards: 1, replicas: 1, routing: vec![Routing::default()] },
+        );
+        s
+    }
+
+    fn apply_all(s: &mut CState) {
+        for (name, uuid, sh, old, r) in allocate(s) {
+            apply_cmd(s, &json!({"op": "set_routing", "name": name, "uuid": uuid, "shard": sh, "routing": r, "expect": old}));
+        }
+    }
+
+    #[test]
+    fn stale_set_routing_is_dropped() {
+        let mut s = state_with_shard();
+        apply_all(&mut s);
+        let r = s.indices["x"].routing[0].clone();
+        let p = r.primary.clone().unwrap();
+        let rep = r.replicas[0].clone();
+        for n in [&p, &rep] {
+            let aid = s.indices["x"].routing[0].alloc[n];
+            apply_cmd(&mut s, &json!({"op": "shard_started", "name": "x", "uuid": "u", "shard": 0, "node": n, "alloc": aid}));
+        }
+        // the leader computes a decision from this state …
+        let stale = allocate(&s);
+        let snapshot = s.indices["x"].routing[0].clone();
+        // … meanwhile the replica fails
+        apply_cmd(&mut s, &json!({"op": "shard_failed", "name": "x", "shard": 0, "node": rep, "term": snapshot.term}));
+        assert!(!s.indices["x"].routing[0].replicas.contains(&rep));
+        // a decision computed before the failure must not resurrect the failed replica
+        let fake = Routing { replicas: vec![rep.clone()], started: vec![p.clone(), rep.clone()], ..snapshot.clone() };
+        let res = apply_cmd(&mut s, &json!({"op": "set_routing", "name": "x", "uuid": "u", "shard": 0, "routing": fake, "expect": snapshot}));
+        assert_eq!(res, J::Bool(false));
+        assert!(!s.indices["x"].routing[0].is_started(&rep));
+        drop(stale);
+    }
+
+    #[test]
+    fn reassigned_copy_needs_new_allocation_id() {
+        let mut s = state_with_shard();
+        apply_all(&mut s);
+        let r = s.indices["x"].routing[0].clone();
+        let rep = r.replicas[0].clone();
+        let old_aid = r.alloc[&rep];
+        // replica fails, the allocator assigns a replica again (possibly on the same node) with a new id
+        apply_cmd(&mut s, &json!({"op": "shard_failed", "name": "x", "shard": 0, "node": rep}));
+        s.version += 1;
+        apply_all(&mut s);
+        let r2 = s.indices["x"].routing[0].clone();
+        assert_eq!(r2.replicas.len(), 1);
+        let new_rep = r2.replicas[0].clone();
+        assert_ne!(r2.alloc[&new_rep], old_aid);
+        // a late "started" from the old copy is ignored
+        apply_cmd(&mut s, &json!({"op": "shard_started", "name": "x", "uuid": "u", "shard": 0, "node": new_rep, "alloc": old_aid}));
+        assert!(!s.indices["x"].routing[0].is_started(&new_rep));
+        let aid = r2.alloc[&new_rep];
+        apply_cmd(&mut s, &json!({"op": "shard_started", "name": "x", "uuid": "u", "shard": 0, "node": new_rep, "alloc": aid}));
+        assert!(s.indices["x"].routing[0].is_started(&new_rep));
+    }
 }

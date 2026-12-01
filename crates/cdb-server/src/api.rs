@@ -462,7 +462,7 @@ impl Server {
         ))
     }
 
-    fn cat_table(req: &Request, cols: &[&str], rows: Vec<Vec<String>>) -> EsResult<Response> {
+    pub(crate) fn cat_table(req: &Request, cols: &[&str], rows: Vec<Vec<String>>) -> EsResult<Response> {
         let wanted: Vec<&str> = match req.param("h") {
             Some(h) => h.split(',').collect(),
             None => cols.to_vec(),
@@ -1904,7 +1904,7 @@ fn merge_json(a: &mut J, b: &J) {
     }
 }
 
-fn format_bytes(b: u64) -> String {
+pub(crate) fn format_bytes(b: u64) -> String {
     let f = b as f64;
     if f >= 1e9 {
         format!("{:.1}gb", f / (1u64 << 30) as f64)
