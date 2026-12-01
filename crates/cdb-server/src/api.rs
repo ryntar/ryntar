@@ -1346,7 +1346,19 @@ impl Server {
             }
         }
         let scroll = req.param("scroll").map(parse_keep_alive);
-        let (mut out, _page) = search::search(&targets, &sreq, &self.pool).map_err(|e| {
+        // кэш результатов: request_cache=true|false; по умолчанию — только size 0 (как в ES) и если включён в индексе
+        let cache_on = match req.param("request_cache") {
+            Some("true") => true,
+            Some("false") => false,
+            _ => sreq.size == 0 && targets.iter().all(|t| t.index.settings.read().map(|s| s.request_cache).unwrap_or(true)),
+        } && scroll.is_none()
+            && pit.is_none();
+        let cache_key = cache_on.then(|| {
+            let mut params: Vec<&(String, String)> = req.query.iter().filter(|(k, _)| k != "request_cache").collect();
+            params.sort();
+            format!("{}?{:?}", body, params)
+        });
+        let (mut out, _page) = search::search_cached(&targets, &sreq, &self.pool, cache_key).map_err(|e| {
             // ошибки исполнения на шардах ES оборачивает в search_phase_execution_exception
             if matches!(
                 e.typ.as_str(),
@@ -2015,6 +2027,33 @@ mod server_tests {
         };
         assert_eq!(ids(&a), ids(&b));
         assert_eq!(a["aggregations"], b["aggregations"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn request_cache_never_serves_stale_results() {
+        let (s, dir) = server();
+        call(&s, "POST", "/_bulk?refresh=true", &bulk_body("rc", 30));
+        let q = r#"{"size":0,"aggs":{"g":{"terms":{"field":"k.keyword"}},"s":{"sum":{"field":"v"}}}}"#;
+        let a = call(&s, "POST", "/rc/_search", q).1;
+        assert_eq!(a, call(&s, "POST", "/rc/_search", q).1, "повтор из кэша совпадает");
+        // новые данные → публикация → новый результат
+        call(&s, "POST", "/_bulk?refresh=true", &bulk_body("rc", 60));
+        let b = call(&s, "POST", "/rc/_search", q).1;
+        assert_eq!(b["hits"]["total"]["value"], json!(60));
+        assert_ne!(a["aggregations"], b["aggregations"]);
+        // удаление → публикация
+        call(&s, "DELETE", "/rc/_doc/d0?refresh=true", "");
+        let c = call(&s, "POST", "/rc/_search", q).1;
+        assert_eq!(c["hits"]["total"]["value"], json!(59));
+        // без кэша — тот же ответ, что с кэшем
+        let d = call(&s, "POST", "/rc/_search?request_cache=false", q).1;
+        assert_eq!(c["aggregations"], d["aggregations"]);
+        // выключение в настройках индекса
+        call(&s, "PUT", "/rc/_settings", r#"{"index":{"requests.cache.enable":false}}"#);
+        call(&s, "POST", "/_bulk?refresh=true", &bulk_body("rc", 61));
+        // d0..d60: удалённый d0 возвращается — 61 документ
+        assert_eq!(call(&s, "POST", "/rc/_search", q).1["hits"]["total"]["value"], json!(61));
         let _ = std::fs::remove_dir_all(dir);
     }
 

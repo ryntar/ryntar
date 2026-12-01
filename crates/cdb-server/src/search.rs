@@ -681,14 +681,86 @@ pub trait ShardExec: Sync {
     fn describe(&self, i: usize) -> (String, u32, String);
 }
 
-pub struct Local<'a>(pub &'a [Target]);
+pub struct Local<'a>(pub &'a [Target], pub Option<String>);
+
+/// Кэш результатов шардов (аналог shard request cache ES). Ключ включает версию снимка шарда: публикация
+/// новых данных даёт новый ключ, устаревшие записи не отдаются и вытесняются по LRU.
+pub struct ReqCache {
+    map: std::collections::HashMap<String, (Arc<Vec<u8>>, u64)>,
+    bytes: usize,
+    pub cap: usize,
+    tick: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+}
+
+pub static REQ_CACHE: std::sync::LazyLock<std::sync::Mutex<ReqCache>> = std::sync::LazyLock::new(|| {
+    std::sync::Mutex::new(ReqCache { map: Default::default(), bytes: 0, cap: 64 << 20, tick: 0, hits: 0, misses: 0, evictions: 0 })
+});
+
+impl ReqCache {
+    fn get(&mut self, k: &str) -> Option<Arc<Vec<u8>>> {
+        self.tick += 1;
+        let t = self.tick;
+        match self.map.get_mut(k) {
+            Some(e) => {
+                e.1 = t;
+                self.hits += 1;
+                Some(e.0.clone())
+            }
+            None => {
+                self.misses += 1;
+                None
+            }
+        }
+    }
+    fn put(&mut self, k: String, v: Vec<u8>) {
+        if v.len() > self.cap / 8 {
+            return;
+        }
+        self.tick += 1;
+        self.bytes += v.len() + k.len();
+        if let Some(old) = self.map.insert(k, (Arc::new(v), self.tick)) {
+            self.bytes -= old.0.len();
+        }
+        while self.bytes > self.cap {
+            let Some(victim) = self.map.iter().min_by_key(|e| e.1 .1).map(|e| e.0.clone()) else { break };
+            if let Some((v, _)) = self.map.remove(&victim) {
+                self.bytes -= v.len() + victim.len();
+                self.evictions += 1;
+            }
+        }
+    }
+    pub fn stats(&self) -> (usize, usize, u64, u64, u64) {
+        (self.map.len(), self.bytes, self.hits, self.misses, self.evictions)
+    }
+}
 
 impl ShardExec for Local<'_> {
     fn shards(&self) -> usize {
         self.0.len()
     }
     fn query(&self, i: usize, req: &SearchReq, specs: &[SortSpec], k: usize, after: Option<&Vec<SK>>) -> EsResult<ShardResult> {
-        run_shard(&self.0[i], i, req, specs, k, after)
+        let t = &self.0[i];
+        let Some(base) = &self.1 else { return run_shard(t, i, req, specs, k, after) };
+        let key = format!("{}/{}/{}/{i}/{k}/{base}", t.index.uuid, t.shard, t.snap.version);
+        let hit = REQ_CACHE.lock().ok().and_then(|mut c| c.get(&key));
+        if let Some(b) = hit {
+            if let Ok(mut r) = bincode::deserialize::<ShardResult>(&b) {
+                if let (Some(a), Some(spec)) = (r.aggs.as_mut(), req.aggs.as_ref()) {
+                    a.attach_defs(spec)?;
+                }
+                return Ok(r);
+            }
+        }
+        let r = run_shard(t, i, req, specs, k, after)?;
+        if let Ok(b) = bincode::serialize(&r) {
+            if let Ok(mut c) = REQ_CACHE.lock() {
+                c.put(key, b);
+            }
+        }
+        Ok(r)
     }
     fn fetch(&self, page: &[Cand], req: &SearchReq, specs: &[SortSpec]) -> EsResult<Vec<J>> {
         fetch(self.0, page, req, specs)
@@ -708,7 +780,12 @@ pub fn effective_specs(req: &SearchReq) -> Vec<SortSpec> {
 }
 
 pub fn search(targets: &[Target], req: &SearchReq, pool: &rayon::ThreadPool) -> EsResult<(J, Vec<Cand>)> {
-    search_with(&Local(targets), req, pool, true)
+    search_with(&Local(targets, None), req, pool, true)
+}
+
+/// Поиск с кэшем результатов шардов (`cache_key` — нормализованный запрос; None — без кэша).
+pub fn search_cached(targets: &[Target], req: &SearchReq, pool: &rayon::ThreadPool, cache_key: Option<String>) -> EsResult<(J, Vec<Cand>)> {
+    search_with(&Local(targets, cache_key), req, pool, true)
 }
 
 /// Поиск через исполнитель. `allow_partial` — как allow_partial_search_results в ES: при сбое части шардов

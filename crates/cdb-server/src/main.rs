@@ -134,6 +134,10 @@ fn main() {
         cluster_name: flag(&rest, "cluster-name", "COREDB_CLUSTER_NAME", "coredb"),
         node_name: flag(&rest, "node-name", "COREDB_NODE_NAME", "coredb-0"),
     };
+    if let Ok(mut c) = search::REQ_CACHE.lock() {
+        // кэш результатов: 2% лимита памяти, не меньше 16 МБ
+        c.cap = (cfg.memory_limit / 50).max(16 << 20);
+    }
     let server = Arc::new(api::Server::new(conf, storage, cache, pool, budget));
     if flag(&rest, "masters", "COREDB_MASTERS", "").is_empty() {
         let t0 = Instant::now();

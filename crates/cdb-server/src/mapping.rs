@@ -518,6 +518,13 @@ pub struct Settings {
     pub creation: String,
     pub uuid: String,
     pub raw: J,
+    /// index.requests.cache.enable (по умолчанию true)
+    #[serde(default = "default_true")]
+    pub request_cache: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 pub fn flatten_settings(prefix: &str, v: &J, out: &mut BTreeMap<String, J>) {
@@ -593,6 +600,7 @@ impl Settings {
             analysis: flat.get("index.analysis").cloned().unwrap_or(J::Null),
             creation: now_ms.to_string(),
             uuid,
+            request_cache: !matches!(flat.get("index.requests.cache.enable"), Some(J::Bool(false))) && flat.get("index.requests.cache.enable").and_then(|x| x.as_str()) != Some("false"),
             raw: J::Object(flat.into_iter().collect()),
         })
     }
@@ -609,6 +617,7 @@ impl Settings {
                     ))
                 }
                 "index.refresh_interval" => self.refresh_interval = x.as_str().map(String::from),
+                "index.requests.cache.enable" => self.request_cache = !(x == &J::Bool(false) || x.as_str() == Some("false")),
                 "index.number_of_replicas" => self.replicas = num(Some(x)).unwrap_or(self.replicas as u64) as u32,
                 "index.max_result_window" => self.max_result_window = num(Some(x)).unwrap_or(10_000) as usize,
                 "index.mapping.total_fields.limit" => self.total_fields_limit = num(Some(x)).unwrap_or(1000) as usize,
