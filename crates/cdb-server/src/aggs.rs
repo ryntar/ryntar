@@ -540,6 +540,8 @@ struct Prep {
     root: bool,
     /// код словаря сегмента → индекс корзины в BMap (u32::MAX — ещё нет); только для корневых terms
     slots: Vec<u32>,
+    /// корневая cardinality по keyword: встреченные коды словаря сегмента (битовый набор)
+    seen: Vec<u64>,
     /// метаполе _index: один ключ на весь шард
     const_key: Option<TKey>,
     subs: Vec<Prep>,
@@ -596,6 +598,7 @@ fn prep(d: &AggDef, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Prep> {
         docs,
         root: false,
         slots: Vec::new(),
+        seen: Vec::new(),
         const_key,
         subs: d.subs.iter().map(|s| prep(s, ctx, st)).collect::<EsResult<_>>()?,
     })
@@ -645,6 +648,14 @@ fn collect_one(
             // keyword: ключ — общий указатель словаря сегмента; клон только для нового значения
             if let Some(dv) = p.dv.as_deref() {
                 if let (Dv::K { dict, .. }, Some(c)) = (dv, dv.code(r)) {
+                    if p.root {
+                        // корневая: только отметка кода; строки — один раз на сегмент (flush_seen)
+                        if p.seen.is_empty() {
+                            p.seen = vec![0u64; dict.len().div_ceil(64)];
+                        }
+                        p.seen[c as usize >> 6] |= 1u64 << (c & 63);
+                        return Ok(());
+                    }
                     if let Some(k) = dict.get(c as usize) {
                         let probe = TKey::S(k.clone());
                         if !set.contains(&probe) {
@@ -863,6 +874,21 @@ impl ShardAggs {
             let score = scores.map_or(0.0, |s| s[row as usize]);
             for (i, d) in self.defs.iter().enumerate() {
                 collect_one(d, &mut preps[i], &mut self.states[i], row, score, ctx, st)?;
+            }
+        }
+        // встреченные коды корневых cardinality → значения
+        for (p, s) in preps.iter().zip(self.states.iter_mut()) {
+            if let (St::Card(set), Some(dv)) = (s, p.dv.as_deref()) {
+                if let Dv::K { dict, .. } = dv {
+                    for (w, bits) in p.seen.iter().enumerate() {
+                        let mut b = *bits;
+                        while b != 0 {
+                            let c = w * 64 + b.trailing_zeros() as usize;
+                            b &= b - 1;
+                            set.insert(TKey::S(dict[c].clone()));
+                        }
+                    }
+                }
             }
         }
         Ok(())
