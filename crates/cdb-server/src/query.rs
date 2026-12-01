@@ -1141,28 +1141,61 @@ fn phrase_freq(pos: &[&[u32]], offs: &[u32], slop: u32) -> f32 {
         }
         return n as f32;
     }
-    // упрощённая версия SloppyPhraseMatcher: продвигаем минимальную позицию
-    let mut idx = vec![0usize; pos.len()];
-    let mut freq = 0f32;
-    loop {
-        let mut mn = i64::MAX;
-        let mut mx = i64::MIN;
-        let mut mi = 0;
-        for k in 0..pos.len() {
-            let Some(&p) = pos[k].get(idx[k]) else { return freq };
-            let v = p as i64 - offs[k] as i64;
-            if v < mn {
-                mn = v;
-                mi = k;
-            }
-            mx = mx.max(v);
-        }
-        let d = (mx - mn) as u32;
-        if d <= slop {
-            freq += 1.0 / (1.0 + d as f32);
-        }
-        idx[mi] += 1;
+    // Lucene SloppyPhraseMatcher (без особой обработки повторяющихся термов):
+    // очередь позиций по (позиция, смещение, порядок), минимизация длины совпадения, вес 1/(1+длина)
+    let n = pos.len();
+    if pos.iter().any(|p| p.is_empty()) {
+        return 0.0;
     }
+    let mut idx = vec![0usize; n];
+    let mut cur: Vec<i64> = (0..n).map(|k| pos[k][0] as i64 - offs[k] as i64).collect();
+    let mut end = cur.iter().copied().max().unwrap_or(0);
+    let mut inq = vec![true; n];
+    let key = |cur: &[i64], k: usize| (cur[k], offs[k], k);
+    let pop = |cur: &[i64], inq: &mut [bool]| -> Option<usize> {
+        let k = (0..n).filter(|k| inq[*k]).min_by_key(|k| key(cur, *k))?;
+        inq[k] = false;
+        Some(k)
+    };
+    let top = |cur: &[i64], inq: &[bool]| -> Option<i64> { (0..n).filter(|k| inq[*k]).min_by_key(|k| key(cur, *k)).map(|k| cur[k]) };
+    let mut freq = 0f32;
+    let slop = slop as i64;
+    let mut positioned = true;
+    while positioned {
+        let Some(mut pp) = pop(&cur, &mut inq) else { break };
+        let mut match_len = end - cur[pp];
+        let mut next = top(&cur, &inq).unwrap_or(i64::MAX);
+        let mut found = false;
+        loop {
+            // advancePP
+            idx[pp] += 1;
+            let Some(&p) = pos[pp].get(idx[pp]) else {
+                positioned = false;
+                break;
+            };
+            cur[pp] = p as i64 - offs[pp] as i64;
+            if cur[pp] > end {
+                end = cur[pp];
+            }
+            if cur[pp] > next {
+                inq[pp] = true;
+                if match_len <= slop {
+                    found = true;
+                    break;
+                }
+                let Some(q) = pop(&cur, &mut inq) else { break };
+                pp = q;
+                next = top(&cur, &inq).unwrap_or(i64::MAX);
+                match_len = end - cur[pp];
+            } else {
+                match_len = match_len.min(end - cur[pp]);
+            }
+        }
+        if found || (!positioned && match_len <= slop) {
+            freq += 1.0 / (1.0 + match_len as f32);
+        }
+    }
+    freq
 }
 
 /// Расстояние Дамерау–Левенштейна (оптимальное выравнивание строк), с отсечением по `max`.

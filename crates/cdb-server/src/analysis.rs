@@ -417,7 +417,8 @@ pub fn builtin(name: &str) -> Option<Analyzer> {
         "turkish" => std_analyzer(name, vec![Filter::Apostrophe, Filter::TurkishLowercase, empty(), Filter::Snowball(A::Turkish)]),
         "arabic" => std_analyzer(name, vec![Filter::Lowercase, Filter::DecimalDigit, empty(), Filter::ArabicNormalization, Filter::ArabicStem]),
         "hindi" => std_analyzer(name, vec![Filter::Lowercase, Filter::DecimalDigit, Filter::IndicNormalization, Filter::HindiNormalization, empty(), Filter::HindiStem]),
-        "icu_analyzer" => Analyzer { name: name.into(), tokenizer: Tokenizer::Icu, filters: vec![Filter::IcuNormalizer], approximate: false },
+        // ES: icu_normalizer (char filter) + icu_tokenizer + icu_folding
+        "icu_analyzer" => Analyzer { name: name.into(), tokenizer: Tokenizer::Icu, filters: vec![Filter::IcuFolding], approximate: false },
         // словарные анализаторы (тайский, китайский, японский, корейский) не воспроизводятся: приближение
         "thai" => Analyzer { name: name.into(), tokenizer: Tokenizer::Standard { max_len: 255 }, filters: vec![Filter::Lowercase, Filter::DecimalDigit], approximate: true },
         "smartcn" | "kuromoji" | "nori" | "cjk" => Analyzer { name: name.into(), tokenizer: Tokenizer::Standard { max_len: 255 }, filters: vec![Filter::Lowercase], approximate: true },
