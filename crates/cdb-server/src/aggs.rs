@@ -255,12 +255,10 @@ pub struct Met {
     pub count: u64,
     pub min: f64,
     pub max: f64,
-    /// суммы шардов для метрики внутри многокорзинной агрегации (сводятся в finalize)
-    pub parts: Vec<f64>,
 }
 impl Default for Met {
     fn default() -> Self {
-        Met { sum: Kahan::default(), count: 0, min: f64::INFINITY, max: f64::NEG_INFINITY, parts: Vec::new() }
+        Met { sum: Kahan::default(), count: 0, min: f64::INFINITY, max: f64::NEG_INFINITY }
     }
 }
 
@@ -281,10 +279,10 @@ pub struct Bucket {
 pub enum St {
     Met(Met),
     Card(HashSet<TKey>),
-    Terms { buckets: HashMap<TKey, Bucket>, other: u64, error: u64, shard_size: usize, truncated_len: usize },
+    Terms { buckets: HashMap<TKey, Bucket>, other: u64, error: u64, shard_size: usize, truncated_len: usize, pending: Vec<Vec<(TKey, Bucket)>> },
     One(Box<Bucket>),
     Many(Vec<Bucket>),
-    Hist(BTreeMap<i64, Bucket>),
+    Hist(BTreeMap<i64, Bucket>, Vec<Vec<(i64, Bucket)>>),
     Top(Vec<(Vec<crate::search::SK>, J, f32, String, String)>),
     None,
 }
@@ -293,11 +291,11 @@ fn new_state(d: &AggDef) -> St {
     match &d.kind {
         Kind::Metric { .. } => St::Met(Met::default()),
         Kind::Cardinality { .. } => St::Card(HashSet::new()),
-        Kind::Terms { .. } => St::Terms { buckets: HashMap::new(), other: 0, error: 0, shard_size: 0, truncated_len: 0 },
+        Kind::Terms { .. } => St::Terms { buckets: HashMap::new(), other: 0, error: 0, shard_size: 0, truncated_len: 0, pending: Vec::new() },
         Kind::Missing { .. } | Kind::Filter(_) => St::One(Box::new(Bucket { count: 0, subs: d.subs.iter().map(new_state).collect() })),
         Kind::Filters { named, .. } => St::Many(named.iter().map(|_| Bucket { count: 0, subs: d.subs.iter().map(new_state).collect() }).collect()),
         Kind::Range { ranges, .. } => St::Many(ranges.iter().map(|_| Bucket { count: 0, subs: d.subs.iter().map(new_state).collect() }).collect()),
-        Kind::Histogram { .. } => St::Hist(BTreeMap::new()),
+        Kind::Histogram { .. } => St::Hist(BTreeMap::new(), Vec::new()),
         Kind::TopHits { .. } => St::Top(Vec::new()),
         Kind::BucketScript { .. } | Kind::BucketSort { .. } => St::None,
     }
@@ -448,7 +446,7 @@ fn collect_one(d: &AggDef, p: &mut Prep, s: &mut St, row: u32, score: f32, ctx: 
                 }
             }
         }
-        (Kind::Histogram { interval, offset, .. }, St::Hist(h)) => {
+        (Kind::Histogram { interval, offset, .. }, St::Hist(h, _)) => {
             if let Some(v) = p.dv.as_ref().and_then(|dv| dv.f64(r)) {
                 let key = ((v - offset) / interval).floor() * interval + offset;
                 let b = h.entry(key.to_bits() as i64 ^ i64::MIN).or_insert_with(|| Bucket { count: 0, subs: d.subs.iter().map(new_state).collect() });
@@ -518,7 +516,7 @@ impl ShardAggs {
         fn walk(defs: &[AggDef], states: &mut [St], single: bool) {
             for (d, s) in defs.iter().zip(states.iter_mut()) {
                 match (&d.kind, s) {
-                    (Kind::Terms { size, shard_size, order, min_doc_count, .. }, St::Terms { buckets, other, error, shard_size: ss, truncated_len }) => {
+                    (Kind::Terms { size, shard_size, order, min_doc_count, .. }, St::Terms { buckets, other, error, shard_size: ss, truncated_len, .. }) => {
                         for b in buckets.values_mut() {
                             walk(&d.subs, &mut b.subs, single);
                         }
@@ -552,11 +550,13 @@ impl ShardAggs {
                             walk(&d.subs, &mut b.subs, single);
                         }
                     }
-                    (_, St::Hist(h)) => {
+                    (_, St::Hist(h, _)) => {
                         for b in h.values_mut() {
                             walk(&d.subs, &mut b.subs, single);
                         }
                     }
+                    // на координатор уходит только значение суммы, без компенсации
+                    (_, St::Met(m)) => m.sum.delta = 0.0,
                     _ => {}
                 }
             }
@@ -645,35 +645,19 @@ fn merge_state(d: &AggDef, into: &mut St, from: St, plain: bool) {
     match (into, from) {
         (St::Met(a), St::Met(b)) => {
             a.count += b.count;
-            if plain {
-                if a.parts.is_empty() {
-                    a.parts.push(a.sum.value);
-                }
-                a.parts.push(b.sum.value);
-            } else {
-                a.sum.add(b.sum.value);
-            }
+            let _ = plain;
+            a.sum.add(b.sum.value);
             a.min = a.min.min(b.min);
             a.max = a.max.max(b.max);
         }
         (St::Card(a), St::Card(b)) => a.extend(b),
-        (St::Terms { buckets, other, error, .. }, St::Terms { buckets: b2, other: o2, error: e2, .. }) => {
+        (St::Terms { other, error, pending, .. }, St::Terms { buckets: b2, other: o2, error: e2, .. }) => {
             *other += o2;
             *error = if *error == u64::MAX || e2 == u64::MAX { u64::MAX } else { *error + e2 };
-            // порядок шарда сохраняется: сортировать ключи не нужно, только складывать
-            let mut keys: Vec<TKey> = b2.keys().cloned().collect();
-            keys.sort_by(cmp_key);
-            let mut b2 = b2;
-            for k in keys {
-                if let Some(b) = b2.remove(&k) {
-                    match buckets.get_mut(&k) {
-                        Some(x) => merge_bucket(&d.subs, x, b, true),
-                        None => {
-                            buckets.insert(k, b);
-                        }
-                    }
-                }
-            }
+            // корзины шарда копятся; слияние — в finalize, через очередь по ключу (как reduceMergeSort в ES)
+            let mut list: Vec<(TKey, Bucket)> = b2.into_iter().collect();
+            list.sort_by(|a, b| cmp_key(&a.0, &b.0));
+            pending.push(list);
         }
         (St::One(a), St::One(b)) => merge_bucket(&d.subs, a, *b, plain),
         (St::Many(a), St::Many(b)) => {
@@ -681,16 +665,7 @@ fn merge_state(d: &AggDef, into: &mut St, from: St, plain: bool) {
                 merge_bucket(&d.subs, x, y, true);
             }
         }
-        (St::Hist(a), St::Hist(b)) => {
-            for (k, v) in b {
-                match a.get_mut(&k) {
-                    Some(x) => merge_bucket(&d.subs, x, v, true),
-                    None => {
-                        a.insert(k, v);
-                    }
-                }
-            }
-        }
+        (St::Hist(_, pending), St::Hist(b, _)) => pending.push(b.into_iter().collect()),
         (St::Top(a), St::Top(b)) => a.extend(b),
         _ => {}
     }
@@ -709,21 +684,125 @@ fn card_estimate(set: &HashSet<TKey>, precision: u32) -> u64 {
     crate::hll::estimate(&hashes, precision)
 }
 
-fn finalize(s: &mut St) {
-    match s {
-        St::Met(m) if !m.parts.is_empty() => {
-            let mut k = Kahan::default();
-            for v in m.parts.iter().rev() {
-                k.add(*v);
-            }
-            m.sum = k;
-            m.parts.clear();
+/// Слияние корзин шардов через Lucene PriorityQueue (двоичная куча, строгий lessThan), как
+/// `AbstractInternalTerms.reduceMergeSort` / `InternalHistogram.reduceBuckets` в ES: корзины с равным ключом
+/// сводятся в порядке извлечения из кучи — от него зависит порядок компенсированного суммирования подметрик.
+fn heap_merge<K: Clone>(lists: Vec<Vec<(K, Bucket)>>, less: impl Fn(&K, &K) -> bool, eq: impl Fn(&K, &K) -> bool) -> Vec<(K, Vec<Bucket>)> {
+    let mut lists: Vec<std::collections::VecDeque<(K, Bucket)>> = lists.into_iter().filter(|l| !l.is_empty()).map(Into::into).collect();
+    // куча индексов списков, 1-based
+    let mut heap: Vec<usize> = vec![usize::MAX];
+    let lt = |lists: &Vec<std::collections::VecDeque<(K, Bucket)>>, a: usize, b: usize| less(&lists[a][0].0, &lists[b][0].0);
+    for i in 0..lists.len() {
+        heap.push(i);
+        // upHeap
+        let mut pos = heap.len() - 1;
+        let node = heap[pos];
+        let mut j = pos >> 1;
+        while j > 0 && lt(&lists, node, heap[j]) {
+            heap[pos] = heap[j];
+            pos = j;
+            j >>= 1;
         }
-        St::Terms { buckets, .. } => buckets.values_mut().for_each(|b| b.subs.iter_mut().for_each(finalize)),
-        St::Hist(h) => h.values_mut().for_each(|b| b.subs.iter_mut().for_each(finalize)),
-        St::One(b) => b.subs.iter_mut().for_each(finalize),
-        St::Many(bs) => bs.iter_mut().for_each(|b| b.subs.iter_mut().for_each(finalize)),
+        heap[pos] = node;
+    }
+    fn down<K>(heap: &mut [usize], size: usize, lt: &dyn Fn(usize, usize) -> bool) {
+        let mut i = 1;
+        let node = heap[i];
+        let mut j = i << 1;
+        let mut k = j + 1;
+        if k <= size && lt(heap[k], heap[j]) {
+            j = k;
+        }
+        while j <= size && lt(heap[j], node) {
+            heap[i] = heap[j];
+            i = j;
+            j = i << 1;
+            k = j + 1;
+            if k <= size && lt(heap[k], heap[j]) {
+                j = k;
+            }
+        }
+        heap[i] = node;
+    }
+    let mut out: Vec<(K, Vec<Bucket>)> = Vec::new();
+    let mut size = heap.len() - 1;
+    while size > 0 {
+        let t = heap[1];
+        let (k, b) = match lists[t].pop_front() {
+            Some(x) => x,
+            None => break,
+        };
+        match out.last_mut() {
+            Some((lk, group)) if eq(lk, &k) => group.push(b),
+            _ => out.push((k, vec![b])),
+        }
+        if lists[t].is_empty() {
+            // pop: последний элемент на вершину
+            heap[1] = heap[size];
+            size -= 1;
+            heap.truncate(size + 1);
+        }
+        if size > 0 {
+            let l = &lists;
+            down::<K>(&mut heap, size, &|a, b| lt(l, a, b));
+        }
+    }
+    out
+}
+
+fn finalize(d: &AggDef, s: &mut St) {
+    match s {
+        St::Terms { buckets, pending, .. } if !pending.is_empty() => {
+            let mut lists = Vec::new();
+            if !buckets.is_empty() {
+                let mut own: Vec<(TKey, Bucket)> = buckets.drain().collect();
+                own.sort_by(|a, b| cmp_key(&a.0, &b.0));
+                lists.push(own);
+            }
+            lists.append(pending);
+            for (k, group) in heap_merge(lists, |a, b| cmp_key(a, b).is_lt(), |a, b| cmp_key(a, b).is_eq()) {
+                let mut it = group.into_iter();
+                if let Some(mut first) = it.next() {
+                    for b in it {
+                        merge_bucket(&d.subs, &mut first, b, true);
+                    }
+                    buckets.insert(k, first);
+                }
+            }
+            for b in buckets.values_mut() {
+                finalize_subs(&d.subs, &mut b.subs);
+            }
+        }
+        St::Hist(h, pending) if !pending.is_empty() => {
+            let mut lists = Vec::new();
+            if !h.is_empty() {
+                lists.push(std::mem::take(h).into_iter().collect());
+            }
+            lists.append(pending);
+            for (k, group) in heap_merge(lists, |a, b| a < b, |a, b| a == b) {
+                let mut it = group.into_iter();
+                if let Some(mut first) = it.next() {
+                    for b in it {
+                        merge_bucket(&d.subs, &mut first, b, true);
+                    }
+                    h.insert(k, first);
+                }
+            }
+            for b in h.values_mut() {
+                finalize_subs(&d.subs, &mut b.subs);
+            }
+        }
+        St::Terms { buckets, .. } => buckets.values_mut().for_each(|b| finalize_subs(&d.subs, &mut b.subs)),
+        St::Hist(h, _) => h.values_mut().for_each(|b| finalize_subs(&d.subs, &mut b.subs)),
+        St::One(b) => finalize_subs(&d.subs, &mut b.subs),
+        St::Many(bs) => bs.iter_mut().for_each(|b| finalize_subs(&d.subs, &mut b.subs)),
         _ => {}
+    }
+}
+
+fn finalize_subs(defs: &[AggDef], states: &mut [St]) {
+    for (d, s) in defs.iter().zip(states.iter_mut()) {
+        finalize(d, s);
     }
 }
 
@@ -865,7 +944,7 @@ fn render(d: &AggDef, s: St, types: &HashMap<String, FType>) -> EsResult<J> {
             }
             json!({"buckets": if *keyed { J::Object(km) } else { J::Array(arr) }})
         }
-        (Kind::Histogram { interval, min_doc_count, date, field, .. }, St::Hist(h)) => {
+        (Kind::Histogram { interval, min_doc_count, date, field, .. }, St::Hist(h, _)) => {
             let mut out = Vec::new();
             let keys: Vec<f64> = h.keys().map(|k| f64::from_bits((*k ^ i64::MIN) as u64)).collect();
             let mut entries: Vec<(f64, Bucket)> = keys.into_iter().zip(h.into_values()).collect();
@@ -1043,9 +1122,7 @@ pub fn reduce(spec: &J, mut shards: Vec<ShardAggs>) -> EsResult<J> {
             types.insert(k, v);
         }
     }
-    for s in states.iter_mut() {
-        finalize(s);
-    }
+    finalize_subs(&defs, &mut states);
     let mut out = Map::new();
     for (d, s) in defs.iter().zip(states) {
         if matches!(d.kind, Kind::BucketScript { .. } | Kind::BucketSort { .. }) {
