@@ -166,6 +166,15 @@ A write goes to the shard buffer; `refresh` (explicit, `?refresh=true|wait_for`,
 1 s) atomically publishes a new snapshot. GET by `_id` is realtime (sees the buffer); search sees only what is published.
 A buffer larger than 48 MB is flushed into an unpublished segment (visibility does not change).
 
+## Merging
+
+Segments are merged in the background by a tiered policy modelled on Lucene's `TieredMergePolicy`, with sizes
+counted in live rows: 10 segments per tier, tiers 10 times apart, segments under 10,000 rows treated as that
+size, no merged segment above 10,000,000 live rows, deleted rows reclaimed once they exceed 20% of a shard. One
+merge runs at a time per node. `index.merge.*` settings are not read; `COREDB_BACKGROUND_MERGE=false` turns
+the merger off. `_forcemerge` works as before. The segment layout therefore differs from Elasticsearch's, as
+it does between two Elasticsearch nodes.
+
 ## Queries
 
 `match_all`, `match_none`, `bool` (must / filter / should / must_not / `minimum_should_match`), `term`, `terms`,

@@ -2864,56 +2864,196 @@ impl Index {
             if !need || cur.segs.is_empty() {
                 continue;
             }
-            // streaming merge by columns: memory — one column, not the whole shard (ADR-0029)
             let seg_id = self.next_seg.fetch_add(1, Ordering::SeqCst);
-            let merged = self.merge_streaming(shard.id, seg_id, &cur.segs)?;
-            // text indices of the merged segment are built immediately (ADR-0031): the first query does not pay for the build
-            if let Some(seg) = merged.as_ref() {
-                let fields: Vec<FieldDef> = self
-                    .mapping()
-                    .fields
-                    .values()
-                    .filter(|f| f.ty.is_text() && f.in_scope(None))
-                    .cloned()
-                    .collect();
-                if !seg.nested.is_empty() {
-                    crate::nested::prebuild_text(self, seg)?;
-                }
-                let res: Vec<EsResult<()>> = {
-                    use rayon::prelude::*;
-                    fields
-                        .par_iter()
-                        .map(|f| seg.prebuild_text(std::slice::from_ref(f), &self.analyzers))
-                        .collect()
-                };
-                for r in res {
-                    r?;
-                }
-            }
-            let segs = match merged {
-                None => vec![],
-                Some(seg) => {
-                    for (row, id) in seg.ids.iter().enumerate() {
-                        if let Some(e) = w.ids.get_mut(id) {
-                            if matches!(e.loc, Some(Loc::Seg(..))) {
-                                e.loc = Some(Loc::Seg(seg_id, row as u32));
-                            }
-                        }
-                    }
-                    vec![SegState {
-                        seg: Arc::new(seg),
-                        deletes: None,
-                    }]
-                }
-            };
-            self.write_local_manifest(shard.id, &segs, w.published_seq)?;
-            *shard
-                .snap
-                .write()
-                .map_err(|_| EsError::new(500, "exception", "snapshot lock"))? =
-                Arc::new(ShardSnapshot::new(segs, cur.version + 1));
+            let merged = self.merge_segments(shard.id, seg_id, &cur.segs)?;
+            self.commit_merge(shard, &mut w, &cur.segs, merged, seg_id)?;
         }
         Ok(())
+    }
+
+    /// Merges segments into a new one that is ready to be searched; `None` — they have no live rows.
+    fn merge_segments(&self, shard: u32, seg_id: u64, sources: &[SegState]) -> EsResult<Option<Seg>> {
+        // streaming merge by columns: memory — one column, not the whole shard (ADR-0029)
+        let merged = self.merge_streaming(shard, seg_id, sources)?;
+        // text indices of the merged segment are built immediately (ADR-0031): the first query does not pay for the build
+        if let Some(seg) = merged.as_ref() {
+            let fields: Vec<FieldDef> = self
+                .mapping()
+                .fields
+                .values()
+                .filter(|f| f.ty.is_text() && f.in_scope(None))
+                .cloned()
+                .collect();
+            if !seg.nested.is_empty() {
+                crate::nested::prebuild_text(self, seg)?;
+            }
+            let res: Vec<EsResult<()>> = {
+                use rayon::prelude::*;
+                fields
+                    .par_iter()
+                    .map(|f| seg.prebuild_text(std::slice::from_ref(f), &self.analyzers))
+                    .collect()
+            };
+            for r in res {
+                r?;
+            }
+        }
+        Ok(merged)
+    }
+
+    /// Publishes a merge: `merged` (the live rows `sources` had when the merge started) replaces `sources` in
+    /// the snapshot of the shard. Whatever happened to those rows since is carried over: deletes published in
+    /// the meantime, deletes waiting for the next refresh, and the locations of the documents. Returns `false`
+    /// and publishes nothing when a source is no longer in the snapshot (another merge replaced it).
+    fn commit_merge(
+        &self,
+        shard: &Shard,
+        w: &mut ShardWrite,
+        sources: &[SegState],
+        merged: Option<Seg>,
+        seg_id: u64,
+    ) -> EsResult<bool> {
+        let cur = shard.snapshot();
+        let current = |s: &SegState| cur.segs.iter().find(|c| Arc::ptr_eq(&c.seg, &s.seg));
+        if !sources.iter().all(|s| current(s).is_some()) {
+            return Ok(false);
+        }
+        let source_ids: std::collections::HashSet<u64> = sources.iter().map(|s| s.seg.id).collect();
+        let mut deletes = RoaringBitmap::new();
+        if let Some(seg) = &merged {
+            // rows deleted in the sources after the merge read them, published or not, by (segment, row)
+            let mut gone: Vec<(&SegState, u32, bool)> = Vec::new();
+            for s in sources {
+                if let Some(now) = current(s).and_then(|c| c.deletes.as_deref()) {
+                    let newly = match s.deletes.as_deref() {
+                        Some(then) => now - then,
+                        None => now.clone(),
+                    };
+                    gone.extend(newly.iter().map(|row| (s, row, true)));
+                }
+            }
+            for (seg, row) in &w.pending_deletes {
+                if let Some(s) = sources.iter().find(|s| s.seg.id == *seg) {
+                    // (a row can be queued once only: it is deleted when its document changes location)
+                    if s.live(*row) {
+                        gone.push((s, *row, false));
+                    }
+                }
+            }
+            let mut moved: HashMap<(u64, u32), u32> = HashMap::new();
+            if !gone.is_empty() {
+                let row_of: HashMap<&str, u32> = seg.ids.iter().enumerate().map(|(r, id)| (&**id, r as u32)).collect();
+                for (s, row, published) in gone {
+                    let new_row = s
+                        .seg
+                        .ids
+                        .get(row as usize)
+                        .and_then(|id| row_of.get(&**id))
+                        .copied()
+                        .ok_or_else(|| {
+                            EsError::new(500, "exception", "merge: a deleted row is not in the merged segment")
+                        })?;
+                    if published {
+                        deletes.insert(new_row);
+                    } else {
+                        moved.insert((s.seg.id, row), new_row);
+                    }
+                }
+            }
+            for d in w.pending_deletes.iter_mut() {
+                if let Some(new_row) = moved.get(d) {
+                    *d = (seg_id, *new_row);
+                }
+            }
+            for (row, id) in seg.ids.iter().enumerate() {
+                if let Some(e) = w.ids.get_mut(id) {
+                    if matches!(e.loc, Some(Loc::Seg(s, _)) if source_ids.contains(&s)) {
+                        e.loc = Some(Loc::Seg(seg_id, row as u32));
+                    }
+                }
+            }
+        }
+        // the merged segment stands where the first of its sources stood
+        let mut merged = merged
+            .filter(|seg| deletes.len() < seg.rows as u64)
+            .map(|seg| SegState {
+                seg: Arc::new(seg),
+                deletes: (!deletes.is_empty()).then(|| Arc::new(deletes)),
+            });
+        let mut segs = Vec::with_capacity(cur.segs.len());
+        for s in &cur.segs {
+            if source_ids.contains(&s.seg.id) {
+                segs.extend(merged.take());
+            } else {
+                segs.push(s.clone());
+            }
+        }
+        // manifest — before swapping the snapshot: deleting old files (segment Drop) does not get ahead of it
+        self.write_local_manifest(shard.id, &segs, w.published_seq)?;
+        *shard
+            .snap
+            .write()
+            .map_err(|_| EsError::new(500, "exception", "snapshot lock"))? =
+            Arc::new(ShardSnapshot::new(segs, cur.version + 1));
+        Ok(true)
+    }
+
+    /// A merge of the given segments of a shard with `between` run after the segments were merged and before
+    /// the merge is published: what a background merge meets when the shard is written to meanwhile.
+    #[cfg(test)]
+    pub(crate) fn merge_with_writes_between(
+        &self,
+        shard_id: u32,
+        picked: &[usize],
+        between: impl FnOnce(),
+    ) -> EsResult<bool> {
+        let shard = &self.shards[shard_id as usize];
+        let snap = shard.snapshot();
+        let sources: Vec<SegState> = picked.iter().map(|i| snap.segs[*i].clone()).collect();
+        drop(snap);
+        let seg_id = self.next_seg.fetch_add(1, Ordering::SeqCst);
+        let merged = self.merge_segments(shard.id, seg_id, &sources)?;
+        between();
+        let mut w = shard
+            .write
+            .lock()
+            .map_err(|_| EsError::new(500, "exception", "shard lock"))?;
+        self.commit_merge(shard, &mut w, &sources, merged, seg_id)
+    }
+
+    /// One background merge of a shard, if the merge policy asks for one (see `merge_policy`). The merge reads
+    /// a snapshot and does not block writes; only its publication takes the write lock of the shard.
+    /// `allowed` is asked before publishing (the index still exists; in a cluster: the copy is still the primary).
+    /// Returns whether segments were merged.
+    pub fn merge_once(&self, shard_id: u32, allowed: &dyn Fn() -> bool) -> EsResult<bool> {
+        let Some(shard) = self.shards.get(shard_id as usize) else {
+            return Ok(false);
+        };
+        let snap = shard.snapshot();
+        let sizes: Vec<crate::merge_policy::SegSize> = snap
+            .segs
+            .iter()
+            .map(|s| crate::merge_policy::SegSize {
+                rows: s.seg.rows as u64,
+                live: s.live_count(),
+            })
+            .collect();
+        let Some(picked) = crate::merge_policy::pick(&sizes) else {
+            return Ok(false);
+        };
+        let sources: Vec<SegState> = picked.iter().map(|i| snap.segs[*i].clone()).collect();
+        drop(snap);
+        let seg_id = self.next_seg.fetch_add(1, Ordering::SeqCst);
+        let merged = self.merge_segments(shard.id, seg_id, &sources)?;
+        // (asked before the lock is taken: the answer may need locks of its own)
+        if !allowed() {
+            return Ok(false);
+        }
+        let mut w = shard
+            .write
+            .lock()
+            .map_err(|_| EsError::new(500, "exception", "shard lock"))?;
+        self.commit_merge(shard, &mut w, &sources, merged, seg_id)
     }
 }
 

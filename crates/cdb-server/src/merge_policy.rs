@@ -1,0 +1,286 @@
+//! Which segments of a shard to merge in the background: a tiered policy after Lucene's `TieredMergePolicy`,
+//! with sizes in live rows.
+//!
+//! Segments are grouped into tiers by size, each tier [`MERGE_FACTOR`] times the previous one; a shard may hold
+//! [`SEGS_PER_TIER`] segments per tier. Above that budget the cheapest merge is chosen: segments of similar size
+//! (a merge that rewrites one large segment to absorb a few small ones is the expensive kind), with a preference
+//! for segments that carry deleted rows. Independently of the count, deleted rows are reclaimed once they exceed
+//! [`MAX_DELETED_FRACTION`] of the shard — an overwrite workload otherwise keeps segments alive that are mostly
+//! dead.
+//!
+//! The number of segments is therefore bounded by `SEGS_PER_TIER * (number of tiers)`, and the number of tiers
+//! grows with the logarithm of the shard size.
+
+/// Segments allowed per tier before a merge is due.
+pub const SEGS_PER_TIER: usize = 10;
+/// Segments merged at once, and the size ratio between tiers.
+pub const MERGE_FACTOR: usize = 10;
+/// Segments smaller than this count as this size: tiny segments (one per refresh) are merged eagerly.
+pub const FLOOR_ROWS: u64 = 10_000;
+/// A merge does not produce a segment with more live rows than this; a segment of half this size or more is
+/// merged again only to reclaim deleted rows.
+pub const MAX_MERGED_ROWS: u64 = 10_000_000;
+/// The share of deleted rows in a shard above which they are reclaimed.
+pub const MAX_DELETED_FRACTION: f64 = 0.2;
+/// The share of deleted rows that makes a segment worth rewriting on its own.
+const REWRITE_DELETED_FRACTION: f64 = 0.1;
+
+/// Background merging is on unless `COREDB_BACKGROUND_MERGE=false` (for measurements and for diagnosing).
+pub fn enabled() -> bool {
+    std::env::var("COREDB_BACKGROUND_MERGE").map_or(true, |v| v != "false")
+}
+
+/// Pause of the merge thread when no shard needed a merge.
+pub const IDLE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Size of a segment: all rows, and those not deleted.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SegSize {
+    pub rows: u64,
+    pub live: u64,
+}
+
+impl SegSize {
+    fn deleted_fraction(&self) -> f64 {
+        if self.rows == 0 {
+            0.0
+        } else {
+            (self.rows - self.live) as f64 / self.rows as f64
+        }
+    }
+}
+
+/// How many segments the policy allows for these sizes (live rows of the segments that can still be merged).
+fn budget(live: &[u64]) -> usize {
+    let Some(smallest) = live.iter().min() else { return 0 };
+    let mut level = (*smallest).max(FLOOR_ROWS) as f64;
+    let mut left: f64 = live.iter().map(|x| (*x).max(1) as f64).sum();
+    let mut allowed = 0.0;
+    loop {
+        let count = left / level;
+        if count < SEGS_PER_TIER as f64 {
+            allowed += count.ceil();
+            break;
+        }
+        allowed += SEGS_PER_TIER as f64;
+        left -= SEGS_PER_TIER as f64 * level;
+        level *= MERGE_FACTOR as f64;
+    }
+    // a shard of tiny segments still gets one tier: fewer segments than that are never worth a merge
+    (allowed as usize).max(SEGS_PER_TIER)
+}
+
+/// Cost of merging the segments at `picked`: lower is better. Lucene's formula: the skew of the sizes (1/n for
+/// equal sizes, 1 when one segment dominates), slightly favouring smaller merges and strongly favouring merges
+/// that drop deleted rows.
+fn score(segs: &[SegSize], picked: &[usize]) -> f64 {
+    let floored = |i: usize| segs[i].live.max(FLOOR_ROWS) as f64;
+    let total: f64 = picked.iter().map(|i| floored(*i)).sum();
+    let largest = picked.iter().map(|i| floored(*i)).fold(0.0, f64::max);
+    let rows: u64 = picked.iter().map(|i| segs[*i].rows).sum();
+    let live: u64 = picked.iter().map(|i| segs[*i].live).sum();
+    let live_ratio = if rows == 0 { 1.0 } else { live as f64 / rows as f64 };
+    (largest / total) * total.powf(0.05) * live_ratio.powi(2)
+}
+
+/// The segments to merge next (indices into `segs`), or `None` when the shard is within its budget.
+/// A result of one segment is a rewrite that drops its deleted rows.
+pub fn pick(segs: &[SegSize]) -> Option<Vec<usize>> {
+    // by size, largest first; segments at or above half the maximum take no part in size-driven merges
+    let mut order: Vec<usize> = (0..segs.len()).collect();
+    order.sort_by(|a, b| segs[*b].live.cmp(&segs[*a].live).then(a.cmp(b)));
+    let mergeable: Vec<usize> = order
+        .iter()
+        .copied()
+        .filter(|i| segs[*i].live < MAX_MERGED_ROWS / 2)
+        .collect();
+    let sizes: Vec<u64> = mergeable.iter().map(|i| segs[*i].live).collect();
+    if mergeable.len() > budget(&sizes) {
+        let mut best: Option<(f64, Vec<usize>)> = None;
+        for start in 0..mergeable.len() {
+            let mut picked = Vec::with_capacity(MERGE_FACTOR);
+            let mut total = 0u64;
+            for &i in &mergeable[start..] {
+                if picked.len() == MERGE_FACTOR {
+                    break;
+                }
+                // a segment that would make the result too large is skipped: smaller ones may still fit
+                if total + segs[i].live > MAX_MERGED_ROWS {
+                    continue;
+                }
+                total += segs[i].live;
+                picked.push(i);
+            }
+            if picked.len() < 2 {
+                continue;
+            }
+            let s = score(segs, &picked);
+            if best.as_ref().is_none_or(|(b, _)| s < *b) {
+                best = Some((s, picked));
+            }
+        }
+        if let Some((_, mut picked)) = best {
+            picked.sort_unstable();
+            return Some(picked);
+        }
+    }
+    // deleted rows: once they are too large a share of the shard, rewrite the segments that hold most of them
+    let rows: u64 = segs.iter().map(|s| s.rows).sum();
+    let live: u64 = segs.iter().map(|s| s.live).sum();
+    if rows == 0 || (rows - live) as f64 / rows as f64 <= MAX_DELETED_FRACTION {
+        return None;
+    }
+    let mut dirty: Vec<usize> = (0..segs.len())
+        .filter(|i| segs[*i].deleted_fraction() >= REWRITE_DELETED_FRACTION)
+        .collect();
+    dirty.sort_by(|a, b| {
+        segs[*b]
+            .deleted_fraction()
+            .total_cmp(&segs[*a].deleted_fraction())
+            .then(a.cmp(b))
+    });
+    let mut picked = Vec::new();
+    let mut total = 0u64;
+    for i in dirty {
+        if picked.len() == MERGE_FACTOR {
+            break;
+        }
+        if !picked.is_empty() && total + segs[i].live > MAX_MERGED_ROWS {
+            continue;
+        }
+        total += segs[i].live;
+        picked.push(i);
+    }
+    if picked.is_empty() {
+        return None;
+    }
+    picked.sort_unstable();
+    Some(picked)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn full(rows: u64) -> SegSize {
+        SegSize { rows, live: rows }
+    }
+
+    /// Applies merges until the policy is satisfied; returns the number of merges.
+    fn settle(segs: &mut Vec<SegSize>) -> usize {
+        let mut merges = 0;
+        while let Some(picked) = pick(segs) {
+            let live: u64 = picked.iter().map(|i| segs[*i].live).sum();
+            for i in picked.iter().rev() {
+                segs.remove(*i);
+            }
+            if live > 0 {
+                segs.push(full(live));
+            }
+            merges += 1;
+            assert!(merges < 10_000, "the policy does not settle");
+        }
+        merges
+    }
+
+    #[test]
+    fn a_few_segments_are_left_alone() {
+        assert_eq!(pick(&[]), None);
+        assert_eq!(pick(&[full(5)]), None);
+        assert_eq!(
+            pick(&(0..SEGS_PER_TIER as u64).map(|_| full(100)).collect::<Vec<_>>()),
+            None
+        );
+    }
+
+    #[test]
+    fn small_segments_over_the_budget_are_merged_together() {
+        let mut segs: Vec<SegSize> = vec![full(2_000_000)];
+        segs.extend((0..40).map(|_| full(500)));
+        let picked = pick(&segs).unwrap();
+        // ten of the small ones, not the large one
+        assert_eq!(picked.len(), MERGE_FACTOR);
+        assert!(!picked.contains(&0));
+    }
+
+    #[test]
+    fn appending_keeps_the_segment_count_logarithmic() {
+        // a segment of 1,000 rows per refresh, 5,000 refreshes: 5,000,000 rows
+        let mut segs = Vec::new();
+        let mut most = 0;
+        for _ in 0..5_000 {
+            segs.push(full(1_000));
+            settle(&mut segs);
+            most = most.max(segs.len());
+        }
+        assert_eq!(segs.iter().map(|s| s.live).sum::<u64>(), 5_000_000);
+        // three tiers above the floor (10k, 100k, 1M) plus the remainder
+        assert!(most <= 4 * SEGS_PER_TIER, "{most} segments");
+    }
+
+    #[test]
+    fn overwriting_keeps_segments_and_dead_rows_bounded() {
+        // 200,000 ids overwritten in a loop, 2,000 per refresh: every new segment kills 2,000 rows of the
+        // oldest data. Without merges the count only falls when a segment has lost every row.
+        const IDS: u64 = 200_000;
+        const BATCH: u64 = 2_000;
+        let mut segs: Vec<SegSize> = vec![full(IDS)];
+        let (mut most, mut worst_dead) = (0usize, 0f64);
+        for _ in 0..3_000 {
+            // the batch replaces the oldest live rows
+            let mut to_kill = BATCH;
+            for s in segs.iter_mut() {
+                let k = to_kill.min(s.live);
+                s.live -= k;
+                to_kill -= k;
+                if to_kill == 0 {
+                    break;
+                }
+            }
+            segs.retain(|s| s.live > 0);
+            segs.push(full(BATCH));
+            settle(&mut segs);
+            most = most.max(segs.len());
+            let rows: u64 = segs.iter().map(|s| s.rows).sum();
+            worst_dead = worst_dead.max((rows - IDS) as f64 / rows as f64);
+        }
+        assert!(most <= 3 * SEGS_PER_TIER, "{most} segments");
+        assert!(
+            worst_dead <= MAX_DELETED_FRACTION + 0.05,
+            "{worst_dead} of the rows are dead"
+        );
+    }
+
+    #[test]
+    fn a_mostly_dead_segment_is_rewritten() {
+        let segs = [
+            SegSize {
+                rows: 1_000_000,
+                live: 300_000,
+            },
+            full(400_000),
+        ];
+        assert_eq!(pick(&segs), Some(vec![0]));
+        // few dead rows in the shard: nothing to do
+        assert_eq!(
+            pick(&[
+                SegSize {
+                    rows: 1_000_000,
+                    live: 900_000
+                },
+                full(400_000)
+            ]),
+            None
+        );
+    }
+
+    #[test]
+    fn a_merge_never_exceeds_the_maximum() {
+        let segs: Vec<SegSize> = (0..30).map(|_| full(MAX_MERGED_ROWS / 3)).collect();
+        let picked = pick(&segs).unwrap();
+        assert!(picked.iter().map(|i| segs[*i].live).sum::<u64>() <= MAX_MERGED_ROWS);
+        // segments of half the maximum and more are final
+        let big: Vec<SegSize> = (0..30).map(|_| full(MAX_MERGED_ROWS / 2)).collect();
+        assert_eq!(pick(&big), None);
+    }
+}

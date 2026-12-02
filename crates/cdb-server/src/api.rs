@@ -2700,6 +2700,102 @@ mod server_tests {
     }
 
     #[test]
+    fn a_background_merge_keeps_writes_made_while_it_ran() {
+        let (s, dir) = server();
+        call(&s, "PUT", "/bm", r#"{"settings":{"number_of_shards":1}}"#);
+        // twelve segments of five documents
+        for seg in 0..12 {
+            for n in 0..5 {
+                let id = seg * 5 + n;
+                call(&s, "PUT", &format!("/bm/_doc/{id}"), &format!(r#"{{"n":{id},"v":0}}"#));
+            }
+            call(&s, "POST", "/bm/_refresh", "");
+        }
+        let index = s.cat().indices.get("bm").cloned().unwrap();
+        assert_eq!(index.shard_segments(0).len(), 12);
+        let versions = |ids: &[u32]| -> Vec<J> {
+            ids.iter()
+                .map(|id| {
+                    let body = format!(r#"{{"query":{{"term":{{"n":{id}}}}}}}"#);
+                    let hits = call(&s, "POST", "/bm/_search", &body).1["hits"]["hits"].clone();
+                    json!(hits
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|h| h["_source"]["v"].clone())
+                        .collect::<Vec<J>>())
+                })
+                .collect()
+        };
+        let count = || call(&s, "POST", "/bm/_count", "").1["count"].clone();
+        // the first ten segments are merged; while that runs, documents of theirs are rewritten and deleted
+        let picked: Vec<usize> = (0..10).collect();
+        let published = index
+            .merge_with_writes_between(0, &picked, || {
+                // published before the merge is: an overwrite and a delete
+                call(&s, "PUT", "/bm/_doc/1", r#"{"n":1,"v":1}"#);
+                call(&s, "DELETE", "/bm/_doc/2", "");
+                call(&s, "POST", "/bm/_refresh", "");
+                // still waiting for a refresh: an overwrite, a delete, and a document of a segment left alone
+                call(&s, "PUT", "/bm/_doc/3", r#"{"n":3,"v":1}"#);
+                call(&s, "DELETE", "/bm/_doc/4", "");
+                call(&s, "PUT", "/bm/_doc/58", r#"{"n":58,"v":1}"#);
+            })
+            .unwrap();
+        assert!(published);
+        // ten segments became one; the two left alone and the one of the refresh in between stay
+        assert_eq!(index.shard_segments(0).len(), 4);
+        // searches see what they saw before the merge: the unrefreshed writes are not visible yet
+        assert_eq!(count(), json!(59));
+        assert_eq!(
+            versions(&[0, 1, 2, 3, 4, 58]),
+            vec![json!([0]), json!([1]), json!([]), json!([0]), json!([0]), json!([0])]
+        );
+        // a realtime get reads the newest version from wherever it is now
+        assert_eq!(call(&s, "GET", "/bm/_doc/7", "").1["_source"]["v"], json!(0));
+        assert_eq!(call(&s, "GET", "/bm/_doc/3", "").1["_source"]["v"], json!(1));
+        assert_eq!(call(&s, "GET", "/bm/_doc/4", "").0, 404);
+        call(&s, "POST", "/bm/_refresh", "");
+        assert_eq!(count(), json!(58));
+        assert_eq!(
+            versions(&[0, 1, 2, 3, 4, 58]),
+            vec![json!([0]), json!([1]), json!([]), json!([1]), json!([]), json!([1])]
+        );
+        // documents of the merged segment can be written again, and the shard survives a full merge
+        call(&s, "PUT", "/bm/_doc/7?refresh=true", r#"{"n":7,"v":2}"#);
+        assert_eq!(versions(&[7]), vec![json!([2])]);
+        assert_eq!(call(&s, "POST", "/bm/_forcemerge?max_num_segments=1", "").0, 200);
+        assert_eq!((count(), index.shard_segments(0).len()), (json!(58), 1));
+        assert_eq!(
+            versions(&[1, 3, 7, 58]),
+            vec![json!([1]), json!([1]), json!([2]), json!([1])]
+        );
+        // a merge whose sources another merge replaced is dropped
+        call(&s, "PUT", "/bm/_doc/100?refresh=true", r#"{"n":100,"v":0}"#);
+        let stale = index
+            .merge_with_writes_between(0, &[0, 1], || {
+                call(&s, "POST", "/bm/_forcemerge?max_num_segments=1", "");
+            })
+            .unwrap();
+        assert!(!stale);
+        assert_eq!((count(), index.shard_segments(0).len()), (json!(59), 1));
+        // the policy itself: over the budget of segments a merge is made, within it none
+        for n in 200..230 {
+            call(
+                &s,
+                "PUT",
+                &format!("/bm/_doc/{n}?refresh=true"),
+                &format!(r#"{{"n":{n},"v":0}}"#),
+            );
+        }
+        assert_eq!(index.shard_segments(0).len(), 31);
+        while index.merge_once(0, &|| true).unwrap() {}
+        assert!(index.shard_segments(0).len() <= crate::merge_policy::SEGS_PER_TIER);
+        assert_eq!(count(), json!(89));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn refresh_controls_visibility_and_get_is_realtime() {
         let (s, dir) = server();
         assert_eq!(

@@ -118,6 +118,52 @@ Memory and disk plateaued. **Segments and open files did not**: after a plateau 
 35 min they grew to ~330 / ~1 070 by 85 min — under a steady overwrite load merges fall behind. This is an open
 defect (merge policy for overwrite-heavy shards); it must be fixed and the soak repeated before production.
 
+**Fixed on 2026-12-03.** The cause was not a lagging merge policy: the server had no automatic merging at all
+(only `_forcemerge`), so a segment went away only when every row of it had been overwritten. A background
+merger now runs a tiered policy (`merge_policy.rs`: 10 segments per tier, tiers 10 times apart, deleted rows
+reclaimed above 20% of a shard); a merge reads a snapshot and takes the write lock of the shard only to publish.
+
+Shown on one node (not on the three-node cluster of the soak above, which was not rebuilt): 3 shards, 200,000
+ids overwritten in random order at 2,000 documents per second, `scripts/soak_overwrite.py`. The script checks
+the index at the end against what it wrote (count, sum of the last versions, 500 documents by get and by search).
+
+Without background merges (`COREDB_BACKGROUND_MERGE=false`, the behaviour before the fix), 5 minutes:
+
+| time | segments | open files | docs | deleted | rss MiB | store MB | term query ms |
+|---|---|---|---|---|---|---|---|
+| start | 6 | 16 | 200000 | 0 | 177 | 2 | 0.7 |
+| 30 s | 93 | 103 | 200000 | 58280 | 178 | 3 | 0.7 |
+| 60 s | 181 | 193 | 200000 | 118230 | 178 | 3 | 0.8 |
+| 90 s | 270 | 280 | 200000 | 179321 | 178 | 4 | 0.7 |
+| 120 s | 357 | 367 | 200000 | 238596 | 179 | 5 | 0.8 |
+| 150 s | 444 | 454 | 200000 | 298362 | 179 | 6 | 0.9 |
+| 180 s | 531 | 541 | 200000 | 358118 | 181 | 7 | 1.5 |
+| 210 s | 618 | 628 | 200000 | 418361 | 187 | 8 | 0.8 |
+| 240 s | 703 | 715 | 200000 | 476822 | 189 | 9 | 0.9 |
+| 270 s | 789 | 799 | 200000 | 536894 | 189 | 10 | 0.9 |
+| 300 s | 876 | 886 | 200000 | 597657 | 190 | 11 | 1.0 |
+| end | 876 | 886 | 200000 | 597657 | 190 | 11 | 0.3 |
+
+With background merges, 20 minutes (2,400,000 documents written, contents correct, no failed merge):
+
+| time | segments | open files | docs | deleted | rss MiB | store MB | term query ms |
+|---|---|---|---|---|---|---|---|
+| start | 6 | 16 | 200000 | 0 | 279 | 2 | 0.6 |
+| 120 s | 18 | 36 | 200000 | 35309 | 236 | 3 | 0.5 |
+| 240 s | 22 | 38 | 200000 | 23182 | 258 | 3 | 0.5 |
+| 360 s | 21 | 37 | 200000 | 17760 | 266 | 3 | 0.5 |
+| 480 s | 25 | 43 | 200000 | 32155 | 266 | 3 | 0.6 |
+| 600 s | 24 | 43 | 200000 | 38367 | 269 | 3 | 0.7 |
+| 720 s | 16 | 35 | 200000 | 31904 | 277 | 3 | 0.5 |
+| 840 s | 17 | 35 | 200000 | 25108 | 277 | 3 | 0.5 |
+| 960 s | 26 | 44 | 200000 | 26678 | 278 | 3 | 0.6 |
+| 1080 s | 20 | 38 | 200000 | 35582 | 278 | 3 | 0.8 |
+| 1200 s | 22 | 47 | 200000 | 25919 | 278 | 3 | 0.5 |
+| end | 17 | 35 | 200000 | 26677 | 278 | 3 | 0.5 |
+
+Still to do: repeat the soak on a cluster with replicas — there the primaries merge and the merged segments
+reach the replicas with the next publication of the shard; that path is not covered by a run yet.
+
 ### Compatibility
 
 | client / check | result |
@@ -149,7 +195,7 @@ defect (merge policy for overwrite-heavy shards); it must be fixed and the soak 
 | no local translog | a restarted pod does not reuse its local copy; it re-downloads segments from the store (fast locally, network-bound on GKE) | acceptable for the data sizes tested; reuse of local copies after restart is future work |
 | scroll/PIT contexts are node-local | killing the node that holds a context returns 404 `search_context_missing_exception` (same as Elasticsearch) | clients restart the scroll; documented |
 | memory sizing | a 2 GiB data pod was OOM-killed before the fixes (buffers, caches, full-file reads); after the fixes memory plateaued at ≤ 1.2 GiB of 2 GiB in the soak | keep `memoryFraction` at 70%, watch `CoredbContainerMemoryNearLimit`; larger shards need re-validation |
-| segment count under heavy overwrite | ~50 segments per shard copy at a steady overwrite rate (Elasticsearch keeps fewer) | tune the merge policy if search latency on hot indices grows |
+| segment count under heavy overwrite | bounded by the background merge policy since 2026-12-03 (see "Soak"): 5–9 segments per shard in the single-node run | repeat the soak on a cluster |
 | compatibility | 92.8% of the stand's queries match ES; dictionary analyzers (CJK/Thai) differ; PHP client not tested yet | see `compatibility.md`; PHP is the next phase |
 | tested only on arm64 / kind / emulator | GKE, amd64, real zones, real GCS not exercised | staging checklist below |
 | `StatefulSet` policy change | existing installs with `podManagementPolicy: Parallel` must recreate the data StatefulSet once (`kubectl delete sts coredb-data --cascade=orphan`, then `helm upgrade`) | one-time step, pods keep running |

@@ -28,6 +28,7 @@ mod ip;
 mod kuromoji;
 mod lattice;
 mod mapping;
+mod merge_policy;
 mod mlt;
 mod multiterm;
 mod nested;
@@ -448,6 +449,38 @@ fn main() {
                 }
             })
             .expect("refresher");
+    }
+
+    // background merges by the merge policy (in a cluster, the node merges its primary copies)
+    if cluster_node.is_none() && merge_policy::enabled() {
+        let server = server.clone();
+        let stop = stop.clone();
+        std::thread::Builder::new()
+            .name("merger".into())
+            .spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let list: Vec<_> = server.catalog.read().map(|c| c.indices.values().cloned().collect()).unwrap_or_default();
+                    let mut merged = false;
+                    for i in list {
+                        // a merge of an index deleted meanwhile is dropped, not published
+                        let exists = || server.catalog.read().is_ok_and(|c| c.indices.get(&i.name).is_some_and(|x| Arc::ptr_eq(x, &i)));
+                        for shard in 0..i.shard_count() {
+                            if stop.load(Ordering::Relaxed) || !exists() {
+                                break;
+                            }
+                            match i.merge_once(shard, &exists) {
+                                Ok(m) => merged |= m,
+                                Err(e) => cdb_common::log!(Module::Ingest, Level::Warn, "background merge failed"; index = i.name.as_str(), error = e.reason.as_str()),
+                            }
+                        }
+                    }
+                    // one merge at a time; the next one starts at once while shards are over their budget
+                    if !merged {
+                        std::thread::sleep(merge_policy::IDLE);
+                    }
+                }
+            })
+            .expect("merger");
     }
 
     let s2 = server.clone();

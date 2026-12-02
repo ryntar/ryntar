@@ -25,8 +25,8 @@ You are continuing work on `coredb`, a Rust database that must be a request/resp
 
 1. Rally runs against coredb in `--test-mode` (see `compatibility.md`, "Rally", and `stopped-tasks.md` 1); a
    full run is still to be done, after the next item.
-2. The merge-policy defect (segments and file descriptors grow under overwrite, see `stopped-tasks.md` 3a) —
-   it is the one open reliability defect and it will distort a long Rally run.
+2. Background merging exists since 2026-12-03 (`stopped-tasks.md` 3a); the soak on a cluster with replicas is
+   still to be repeated. Then the full Rally run.
 3. Only if the allowance remains: the missing aggregations (branch `wip/missing-aggregations` is an unverified
    sketch, about 10-15% done), then the rest of `stopped-tasks.md`.
 

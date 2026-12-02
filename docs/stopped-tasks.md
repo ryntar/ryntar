@@ -53,10 +53,12 @@ reference's numbers: it aggregates quantised doc values), then the cheap ones (`
 
 ## 3a. Findings of the production-readiness session (2026-12-02)
 
-* **Open reliability defect: segments and file descriptors grow under overwrite.** In an 85-minute soak on three
-  data nodes the segment count went from about 170 to 330 and open descriptors from about 600 to 1,070 without
-  levelling off (`docs/prod-readiness.md`, soak tables): merges lag behind an overwrite workload. Fix the merge
-  policy, then repeat the soak; it was only partial.
+* **Segments and file descriptors under overwrite — fixed on 2026-12-03.** The server had no automatic merging;
+  a background merger with a tiered policy now bounds the segment count (`merge_policy.rs`, `Index::merge_once`;
+  numbers in `docs/prod-readiness.md`, "Soak": 876 segments after 5 minutes before, 16–26 over 20 minutes after).
+  Shown on one node only. Left: the same soak on a cluster with replicas (primaries merge, replicas get the
+  merged segments by publication — not exercised by a run), and `_forcemerge?wait_for_completion=false` in
+  cluster mode (the cluster route does not take the parameter).
 * **Latency by stage against Elasticsearch and ClickHouse**, and the list of where the full-text engine has
   headroom (multi-term WAND, compressed postings, term dictionary, HTTP layer, disk I/O):
   `docs/latency-breakdown.md`. Scripts in `scripts/latency/`.

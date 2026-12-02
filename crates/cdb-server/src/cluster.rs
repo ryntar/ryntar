@@ -819,6 +819,7 @@ impl Node {
             ("join", Node::join_loop),
             ("leader", Node::leader_loop),
             ("refresher", Node::refresh_loop),
+            ("merger", Node::merge_loop),
         ] {
             let n = node.clone();
             std::thread::Builder::new()
@@ -1119,6 +1120,34 @@ impl Node {
                 for sh in self.local_primaries(&i.uuid) {
                     let _ = self.publish(&i, sh);
                 }
+            }
+        }
+    }
+
+    /// Background merges of the primary copies of this node; the merged segments reach the replicas with the
+    /// next publication of the shard.
+    fn merge_loop(self: Arc<Self>) {
+        if !crate::merge_policy::enabled() {
+            return;
+        }
+        while !self.stop.load(Ordering::Relaxed) {
+            let list: Vec<Arc<Index>> = self.server.cat().indices.values().cloned().collect();
+            let mut merged = false;
+            for i in list {
+                for sh in self.local_primaries(&i.uuid) {
+                    if self.stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    match i.merge_once(sh, &|| self.is_local_primary(&i.uuid, sh)) {
+                        Ok(m) => merged |= m,
+                        Err(e) => {
+                            cdb_common::log!(cdb_common::log::Module::Ingest, cdb_common::log::Level::Warn, "background merge failed"; index = i.name.as_str(), error = e.reason.as_str())
+                        }
+                    }
+                }
+            }
+            if !merged {
+                std::thread::sleep(crate::merge_policy::IDLE);
             }
         }
     }
