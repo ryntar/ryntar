@@ -2401,22 +2401,27 @@ impl Server {
                 (index.analyzers.get(a)?, 0)
             }
             (None, a, _) => (
-                crate::analysis::builtin(a.unwrap_or("standard"))
-                    .map(Arc::new)
+                crate::analysis::shared(a.unwrap_or("standard"))
                     .ok_or_else(|| EsError::illegal("failed to find analyzer"))?,
                 0,
             ),
             _ => (
-                crate::analysis::builtin("standard")
-                    .map(Arc::new)
-                    .ok_or_else(|| EsError::illegal("failed to find analyzer"))?,
+                crate::analysis::shared("standard").ok_or_else(|| EsError::illegal("failed to find analyzer"))?,
                 0,
             ),
         };
         let mut tokens = Vec::new();
         for t in &texts {
+            // offsets are in UTF-16 units: one pass over the text gives the unit offset of every byte offset
+            let mut units = vec![0usize; t.len() + 1];
+            let mut n = 0;
+            for (b, c) in t.char_indices() {
+                units[b] = n;
+                n += c.len_utf16();
+            }
+            units[t.len()] = n;
             for tok in crate::text::shingle_for(an.1, an.0.analyze(t)) {
-                tokens.push(json!({"token": tok.term, "start_offset": t[..tok.start].chars().map(|c| c.len_utf16()).sum::<usize>(), "end_offset": t[..tok.end].chars().map(|c| c.len_utf16()).sum::<usize>(), "type": "<ALPHANUM>", "position": tok.pos}));
+                tokens.push(json!({"token": tok.term, "start_offset": units[tok.start], "end_offset": units[tok.end], "type": "<ALPHANUM>", "position": tok.pos}));
             }
         }
         ok(json!({ "tokens": tokens }))

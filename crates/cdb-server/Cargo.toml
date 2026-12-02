@@ -29,6 +29,12 @@ serde = { version = "1", features = ["derive", "rc"] }
 bincode = "1"
 crc32fast = "1"
 regex = "1"
+# dictionary word segmentation of Chinese, Japanese and Southeast Asian scripts, as the ICU tokenizer does it
+icu_segmenter = "2"
+icu_provider = "2"
+icu_collections = "2"
+icu_properties = "2"
+zerotrie = "0.2"
 # time zones: the IANA database is compiled in, so named zones work without system tzdata (Alpine image)
 jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-bundle-always"] }
 

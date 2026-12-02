@@ -3,20 +3,19 @@
 The reference is Elasticsearch 9.5.7 from the bench (`docker-compose.yml` in the root of the bench repository). Goal: a Go application using the
 official `go-elasticsearch/v9` client works with `coredb-server` by changing only the address.
 
-## Check results (2026-12-01, re-run after the security and correctness fixes of commit 59c168d)
+## Check results (2026-12-02, after the dictionary analyzers)
 
 | check | result |
 |---|---|
-| bench `make compare`, `CLIENT=raw` | **462 / 498 (92.8%)** |
-| bench `make compare`, `CLIENT=official` (go-elasticsearch v9.5.3) | **462 / 498 (92.8%)**, same queries |
+| bench `make compare`, `CLIENT=raw` | **498 / 498 (100%)** |
 | ES against its own references (bench determinism control) | 498 / 498 |
+| `_analyze` of `icu_analyzer`, `smartcn`, `kuromoji`, `nori`, `thai` against ES: terms, positions, offsets | no difference on the sets listed in "Text analysis" |
 | `scripts/server/api_conformance.py` — 37 calls outside the bench queries (indexes, errors, bulk, aliases, `_cat`, gzip) | **37 / 37** (measured before 59c168d; not re-run since) |
-| `examples/go-client` — the same binary against ES and coredb-server | output is byte-for-byte identical |
+| `examples/go-client` — the same binary against ES and coredb-server | output is byte-for-byte identical (not re-run since 59c168d) |
 | `_count` of all 10 bench indexes after `make seed` | 10 / 10 |
 
-All 36 mismatches are `ml_*` queries on fields with dictionary-based analyzers (section "Known differences").
-All queries without full-text search over CJK/Thai match completely, including the last bits of sums,
-`doc_count_error_upper_bound`, cardinality, highlighting, PIT, scroll, `search_after`.
+Before the dictionary analyzers the result was 462 / 498: all 36 mismatches were `ml_*` queries on fields analyzed
+with `icu_analyzer`, `smartcn`, `kuromoji`, `nori` and `thai`.
 
 ## HTTP
 
@@ -243,21 +242,49 @@ Used by `script_fields`, `_script` sorting, `bucket_script`, the `script` and `s
 
 ## Text analysis
 
-`standard`, `simple`, `whitespace`, `keyword`, `english`, `russian`, `german`, `spanish`, `turkish`, `arabic`, `hindi`,
-`icu_analyzer`; tokenizers `standard`, `icu_tokenizer` (Unicode rules), `keyword`, `whitespace`, `edge_ngram`
-(`token_chars` by Unicode general category, like `Character.isLetter`); filters `lowercase`, `icu_normalizer`,
-`icu_folding` (checked against ES on 13 scripts), `asciifolding`, `stop`, `porter_stem`, snowball stemmers,
-`synonym_graph` (comma-separated groups; multi-word ones as phrases, as in ES), `edge_ngram`, `shingle`.
+Analyzers: `standard`, `simple`, `stop`, `whitespace`, `keyword`, `english`, `russian`, `german`, `spanish`,
+`turkish`, `arabic`, `hindi`, `icu_analyzer`, `smartcn`, `kuromoji`, `nori`, `thai`.
+
+Tokenizers: `standard`, `icu_tokenizer`, `keyword`, `whitespace`, `edge_ngram` (`token_chars` by Unicode general
+category, like `Character.isLetter`), `thai`, `smartcn_tokenizer`, `kuromoji_tokenizer` (`mode` normal / search /
+extended, `discard_punctuation`, `discard_compound_token`), `nori_tokenizer` (`decompound_mode` none / discard /
+mixed, `discard_punctuation`).
+
+Filters: `lowercase`, `icu_normalizer`, `icu_folding` (checked against ES on 13 scripts), `asciifolding`, `stop`
+(`_english_`, `_none_` or a list), `porter_stem`, snowball stemmers, `decimal_digit`, `synonym_graph`
+(comma-separated groups; multi-word ones as phrases, as in ES), `edge_ngram`, `shingle`, `cjk_width`,
+`kuromoji_baseform`, `kuromoji_part_of_speech` (`stoptags`), `kuromoji_stemmer` (`minimum_length`), `ja_stop`,
+`hiragana_uppercase`, `katakana_uppercase`, `nori_part_of_speech` (`stoptags`), `nori_readingform`, `smartcn_stop`.
+A tokenizer or filter may be given by name or as an inline definition, in index settings and in `_analyze`.
+
+The dictionary analyzers are ports of the reference implementations over the same data (see
+[THIRD-PARTY.md](../THIRD-PARTY.md)) and were compared with Elasticsearch token by token — terms, positions and
+offsets:
+
+| analyzer | how it cuts | compared on |
+|---|---|---|
+| `icu_analyzer`, `icu_tokenizer` | NFKC case folding of the whole text, Unicode word rules, the ICU dictionary engines for Chinese/Japanese (cheapest path over `cjdict`) and Thai/Lao/Khmer/Burmese | bench vocabulary in 8 languages, hard cases, texts over the 1024-character buffer |
+| `smartcn` | Lucene's hidden Markov model segmenter over its core and bigram dictionaries | same |
+| `kuromoji` | Viterbi lattice over IPADIC with Lucene's search mode: a long word on the best path is costed again with a penalty and gives way to its parts | same, plus 5,000 words and word sequences sampled from the dictionary, and every tokenizer mode |
+| `nori` | Viterbi lattice over mecab-ko-dic, compounds and inflected words come apart into morphemes | same, plus 5,000 dictionary samples and every decompound mode |
+| `thai` | the Java runtime's sentence and word break rules and its Thai dictionary (longest words that cover a run, with backtracking) | same, plus 7,500 random Thai strings, including text the dictionary cannot cover |
+
+Not implemented, and refused with an error rather than ignored: user dictionaries (`user_dictionary`,
+`user_dictionary_rules`), `nbest_cost` / `nbest_examples`, the filters `kuromoji_readingform`, `kuromoji_number`,
+`kuromoji_completion`, `nori_number`, the `kuromoji_iteration_mark` character filter. A filter that reads dictionary
+attributes (part of speech, base form, reading) is applied where the tokenizer produces the word, whatever its
+place in the filter list; this differs from the reference only when a filter that restructures tokens (synonyms,
+shingles) is put before it.
+
 BM25 with Lucene arithmetic (float, SmallFloat norms, k1 + 1 in the weight) — `_score` matches ES to 1e-5.
 
 ## Known differences
 
-1. **Dictionary-based segmentation** (36 `ml_*` queries, 7.2%). ICU splits Chinese/Japanese and Thai text using
-   dictionaries (`cjdict`, `thaidict`) and dynamic programming; `smartcn`, `kuromoji`, `nori`, `thai` have their own
-   dictionaries and models. For these scripts we use token = character (ideographs, kana) or word by Unicode rules
-   (Thai), and the analyzers are marked as approximate. Consequences: different `n`/`avgdl` in BM25 and a different set of matches —
-   on fields with such texts and on mixed fields (`desc_mixed`: 352 of 543 documents are split differently).
-   Queries on these fields work, but order and `_score` differ. How to close the ICU part is described in the report.
+1. **The `standard` tokenizer on rare characters.** Word boundaries follow the Unicode rules, but which
+   characters count as letters, digits and emoji is decided by general category and fixed ranges rather than by the
+   Unicode 9 word-break tables Lucene's grammar is compiled against. Text in the bench languages is unaffected;
+   single symbols such as `©`, superscript digits, vulgar fractions, some combining marks and letters of scripts
+   added after Unicode 9 are tokens on one side and not on the other.
 2. **Explicit synonym rules** (`a, b => c`) in `synonym_graph` are rejected; comma-separated groups work.
 3. **Arrays** of keyword, numeric, date and boolean values and arrays of objects are supported with the
    Elasticsearch doc-values semantics (ADR-0033): any value matches a query, sorting takes the smallest value

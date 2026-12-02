@@ -1,0 +1,777 @@
+//! The `kuromoji` tokenizer: Japanese morphological analysis as Lucene's `JapaneseTokenizer` does it in
+//! search mode.
+//!
+//! The text is a lattice of every dictionary word (and of "unknown" words by character class); the path with
+//! the least sum of word costs and connection costs between neighbours is the segmentation. Search mode adds a
+//! penalty to long words so that compounds come apart. The dictionary is Lucene's build of IPADIC, repacked.
+use crate::analysis::Token;
+use crate::lattice::{partition, Lattice, Link};
+use std::io::Read;
+
+static ENTRIES: &[u8] = include_bytes!("../data/kuromoji/entries.bin.gz");
+static CONNECTIONS: &[u8] = include_bytes!("../data/kuromoji/conn.bin.gz");
+static UNKNOWN: &[u8] = include_bytes!("../data/kuromoji/unknown.bin.gz");
+static POS: &str = include_str!("../data/kuromoji/pos.txt");
+static STOP_TAGS: &str = include_str!("../data/kuromoji/stoptags.txt");
+pub static STOP_WORDS: &str = include_str!("../data/kuromoji/stopwords.txt");
+
+const SEARCH_MODE_KANJI_LENGTH: usize = 2;
+const SEARCH_MODE_OTHER_LENGTH: usize = 7;
+const SEARCH_MODE_KANJI_PENALTY: i32 = 3000;
+const SEARCH_MODE_OTHER_PENALTY: i32 = 1700;
+/// longest run of one character class taken as an unknown word
+const MAX_UNKNOWN_WORD_LENGTH: usize = 1024;
+const CLASS_KANJI: u8 = 10;
+const CLASS_KANJI_NUMERIC: u8 = 11;
+
+#[derive(Clone, Copy)]
+struct Morph {
+    left: u16,
+    right: u16,
+    cost: i16,
+    pos: u16,
+    /// index into `bases` (0 — the word is its own base form)
+    base: u32,
+}
+
+struct Dict {
+    /// the surfaces as UTF-16 units, ascending; surface `i` is `units[bounds[i]..bounds[i + 1]]`
+    units: Vec<u16>,
+    bounds: Vec<u32>,
+    /// surfaces that start with unit `u` are `by_unit[u]..by_unit[u + 1]`
+    by_unit: Vec<u32>,
+    /// `first[i]..first[i + 1]` are the entries of surface `i`
+    first: Vec<u32>,
+    morphs: Vec<Morph>,
+    bases: Vec<Box<str>>,
+    /// connection cost by (right id of the previous word, left id of this one)
+    conn: Vec<i16>,
+    dim: usize,
+    /// per UTF-16 unit: character class, `0x40` — unknown words are always tried, `0x80` — they span the run
+    chars: Vec<u8>,
+    unknown: Vec<Vec<Morph>>,
+}
+
+fn unpack(gz: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let _ = flate2::read::GzDecoder::new(gz).read_to_end(&mut out);
+    out
+}
+
+struct Reader<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+impl Reader<'_> {
+    fn u8(&mut self) -> u8 {
+        let v = self.b[self.i];
+        self.i += 1;
+        v
+    }
+    fn u16(&mut self) -> u16 {
+        let v = u16::from_le_bytes([self.b[self.i], self.b[self.i + 1]]);
+        self.i += 2;
+        v
+    }
+    fn u32(&mut self) -> u32 {
+        let v = u32::from_le_bytes([
+            self.b[self.i],
+            self.b[self.i + 1],
+            self.b[self.i + 2],
+            self.b[self.i + 3],
+        ]);
+        self.i += 4;
+        v
+    }
+    fn units(&mut self, n: usize) -> Vec<u16> {
+        (0..n).map(|_| self.u16()).collect()
+    }
+    fn morph(&mut self) -> Morph {
+        Morph {
+            left: self.u16(),
+            right: self.u16(),
+            cost: self.u16() as i16,
+            pos: self.u16(),
+            base: 0,
+        }
+    }
+}
+
+fn dict() -> &'static Dict {
+    static D: std::sync::LazyLock<Dict> = std::sync::LazyLock::new(|| {
+        let raw = unpack(ENTRIES);
+        let mut r = Reader { b: &raw, i: 0 };
+        let n = r.u32() as usize;
+        let mut units = Vec::with_capacity(n * 3);
+        let mut bounds = Vec::with_capacity(n + 1);
+        let mut by_unit = vec![0u32; 65537];
+        let mut first = Vec::with_capacity(n + 1);
+        let mut morphs = Vec::with_capacity(n + n / 4);
+        let mut bases: Vec<Box<str>> = vec!["".into()];
+        for _ in 0..n {
+            let len = r.u8() as usize;
+            bounds.push(units.len() as u32);
+            for k in 0..len {
+                let u = r.u16();
+                if k == 0 {
+                    by_unit[u as usize + 1] += 1;
+                }
+                units.push(u);
+            }
+            first.push(morphs.len() as u32);
+            for _ in 0..r.u8() {
+                let mut m = r.morph();
+                let base_len = r.u8() as usize;
+                if base_len > 0 {
+                    m.base = bases.len() as u32;
+                    bases.push(String::from_utf16_lossy(&r.units(base_len)).into_boxed_str());
+                }
+                morphs.push(m);
+            }
+        }
+        bounds.push(units.len() as u32);
+        for u in 0..65536 {
+            by_unit[u + 1] += by_unit[u];
+        }
+        first.push(morphs.len() as u32);
+        let raw = unpack(CONNECTIONS);
+        let mut r = Reader { b: &raw, i: 0 };
+        let dim = r.u32() as usize;
+        let conn: Vec<i16> = (0..dim * dim).map(|_| r.u16() as i16).collect();
+        let raw = unpack(UNKNOWN);
+        let chars = raw[..65536].to_vec();
+        let mut r = Reader { b: &raw, i: 65536 };
+        let classes = r.u16() as usize;
+        let unknown = (0..classes)
+            .map(|_| {
+                let k = r.u16() as usize;
+                (0..k).map(|_| r.morph()).collect()
+            })
+            .collect();
+        Dict {
+            units,
+            bounds,
+            by_unit,
+            first,
+            morphs,
+            bases,
+            conn,
+            dim,
+            chars,
+            unknown,
+        }
+    });
+    &D
+}
+
+impl Dict {
+    #[inline]
+    fn connection(&self, right_of_previous: u16, left: u16) -> i32 {
+        self.conn[right_of_previous as usize * self.dim + left as usize] as i32
+    }
+    #[inline]
+    fn surface(&self, i: usize) -> &[u16] {
+        &self.units[self.bounds[i] as usize..self.bounds[i + 1] as usize]
+    }
+    fn class(&self, u: u16) -> u8 {
+        self.chars[u as usize] & 0x3F
+    }
+    fn is_kanji(&self, u: u16) -> bool {
+        matches!(self.class(u), CLASS_KANJI | CLASS_KANJI_NUMERIC)
+    }
+}
+
+/// `JapaneseTokenizer.isPunctuation`: by Unicode general category.
+pub(crate) fn is_punctuation(u: u16) -> bool {
+    use unicode_general_category::{get_general_category as gc, GeneralCategory as G};
+    let Some(c) = char::from_u32(u as u32) else {
+        // a lone surrogate
+        return false;
+    };
+    matches!(
+        gc(c),
+        G::SpaceSeparator
+            | G::LineSeparator
+            | G::ParagraphSeparator
+            | G::Control
+            | G::Format
+            | G::DashPunctuation
+            | G::OpenPunctuation
+            | G::ClosePunctuation
+            | G::ConnectorPunctuation
+            | G::OtherPunctuation
+            | G::MathSymbol
+            | G::CurrencySymbol
+            | G::ModifierSymbol
+            | G::OtherSymbol
+            | G::InitialPunctuation
+            | G::FinalPunctuation
+    )
+}
+
+/// An arc of the lattice that ends at some position.
+#[derive(Clone, Copy)]
+struct Arc {
+    cost: i32,
+    /// where the word starts, and which arc ending there precedes it
+    from: u32,
+    from_arc: u32,
+    base: u32,
+    left: u16,
+    right: u16,
+    word_cost: i16,
+    pos: u16,
+    unknown: bool,
+}
+
+impl Link for Arc {
+    fn cost(&self) -> i32 {
+        self.cost
+    }
+    fn set_cost(&mut self, cost: i32) {
+        self.cost = cost;
+    }
+    fn from(&self) -> (usize, usize) {
+        (self.from as usize, self.from_arc as usize)
+    }
+}
+
+/// The penalty search mode puts on a long word (so that its parts win).
+fn penalty(d: &Dict, word: &[u16]) -> i32 {
+    let len = word.len();
+    if len > SEARCH_MODE_KANJI_LENGTH {
+        if word.iter().all(|u| d.is_kanji(*u)) {
+            return (len - SEARCH_MODE_KANJI_LENGTH) as i32 * SEARCH_MODE_KANJI_PENALTY;
+        } else if len > SEARCH_MODE_OTHER_LENGTH {
+            return (len - SEARCH_MODE_OTHER_LENGTH) as i32 * SEARCH_MODE_OTHER_PENALTY;
+        }
+    }
+    0
+}
+
+/// How compounds are treated (`mode` of the tokenizer).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    /// the cheapest path as it is
+    Normal,
+    /// long words also come apart into their parts
+    Search,
+    /// search mode, and unknown words become single characters
+    Extended,
+}
+
+/// Options of the tokenizer, with the steps of the `kuromoji` filters that need the dictionary entry of a word.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Options {
+    pub mode: Mode,
+    pub discard_punctuation: bool,
+    /// a long word that came apart is not given next to its parts
+    pub discard_compound: bool,
+    /// character widths are folded before the words are cut (the character filter of the analyzer)
+    pub fold_width: bool,
+    /// `kuromoji_baseform`: inflected words are given in their base form
+    pub base_form: bool,
+    /// `kuromoji_part_of_speech`: per part of speech, whether its words are dropped (leaving a position)
+    pub stop: Option<std::sync::Arc<[bool]>>,
+}
+
+impl Options {
+    /// `kuromoji_tokenizer` with its defaults.
+    pub fn tokenizer() -> Options {
+        Options {
+            mode: Mode::Search,
+            discard_punctuation: true,
+            discard_compound: false,
+            fold_width: false,
+            base_form: false,
+            stop: None,
+        }
+    }
+    /// The tokenizer of the `kuromoji` analyzer, with its base form and part-of-speech filters.
+    pub fn analyzer() -> Options {
+        Options {
+            discard_compound: true,
+            fold_width: true,
+            base_form: true,
+            stop: Some(stop_tags(None)),
+            ..Options::tokenizer()
+        }
+    }
+}
+
+/// The parts of speech to drop as a table over the dictionary's list; `None` — the default tags of the
+/// `kuromoji` analyzer.
+pub fn stop_tags(tags: Option<&[String]>) -> std::sync::Arc<[bool]> {
+    static DEFAULT: std::sync::LazyLock<std::sync::Arc<[bool]>> = std::sync::LazyLock::new(|| {
+        let tags: std::collections::HashSet<&str> = STOP_TAGS
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .collect();
+        POS.lines().map(|p| tags.contains(p)).collect()
+    });
+    match tags {
+        None => DEFAULT.clone(),
+        Some(tags) => POS.lines().map(|p| tags.iter().any(|t| t == p)).collect(),
+    }
+}
+
+/// One word of the result: `[start, end)` in UTF-16 units, its part of speech and base form.
+struct Word {
+    start: usize,
+    end: usize,
+    pos: u16,
+    base: u32,
+}
+
+/// The arcs between `start` and `end` cost again, this time with the penalty on long words (and only the
+/// paths that leave `start` by the arc `best_start` of the committed path): the positions after `start` up to
+/// `end` get the new arcs. Lucene's `pruneAndRescore`.
+fn rescore(arcs: &mut [Vec<Arc>], text: &[u16], d: &Dict, start: usize, end: usize, best_start: usize) {
+    let mut forward: Vec<Vec<(usize, Arc)>> = vec![Vec::new(); end - start];
+    for pos in (start + 1..=end).rev() {
+        for arc in &arcs[pos] {
+            if arc.from as usize >= start {
+                forward[arc.from as usize - start].push((pos, *arc));
+            }
+        }
+        arcs[pos].clear();
+    }
+    for pos in start..end {
+        if arcs[pos].is_empty() {
+            continue;
+        }
+        for &(to, word) in &forward[pos - start] {
+            let (least, least_arc) = if pos == start {
+                let a = &arcs[pos][best_start];
+                (a.cost + d.connection(a.right, word.left), best_start)
+            } else {
+                let mut least = i32::MAX;
+                let mut least_arc = 0;
+                for (i, a) in arcs[pos].iter().enumerate() {
+                    let cost = a.cost + d.connection(a.right, word.left);
+                    if cost < least {
+                        least = cost;
+                        least_arc = i;
+                    }
+                }
+                (least, least_arc)
+            };
+            arcs[to].push(Arc {
+                cost: least + word.word_cost as i32 + penalty(d, &text[pos..to]),
+                from: pos as u32,
+                from_arc: least_arc as u32,
+                ..word
+            });
+        }
+    }
+}
+
+/// Commits the piece of the path that ends with arc `index` at `end`: its words are appended to `out`.
+///
+/// In search mode a long word on the path is looked at again: the arcs under it are costed with the penalty,
+/// and when another way through them is now the cheapest, the path goes that way — the long word itself is
+/// kept as a compound next to its first part.
+#[allow(clippy::too_many_arguments)]
+fn commit(
+    arcs: &mut [Vec<Arc>],
+    committed: usize,
+    end: usize,
+    index: usize,
+    text: &[u16],
+    d: &Dict,
+    o: &Options,
+    out: &mut Vec<Word>,
+) {
+    let first = out.len();
+    let (mut pos, mut best) = (end, index);
+    let mut compound: Option<Word> = None;
+    // the left id of the word after the current one, and the number of parts given since the compound
+    let mut next_left: Option<u16> = None;
+    let mut parts = 0;
+    while pos > committed {
+        let mut arc = arcs[pos][best];
+        if o.mode != Mode::Normal && compound.is_none() {
+            let extra = penalty(d, &text[arc.from as usize..pos]);
+            if extra > 0 {
+                let join = |a: &Arc| next_left.map_or(0, |l| d.connection(a.right, l));
+                let max_cost = arc.cost + extra + join(&arc);
+                rescore(arcs, text, d, arc.from as usize, pos, arc.from_arc as usize);
+                let mut least: Option<(i32, usize)> = None;
+                for (i, a) in arcs[pos].iter().enumerate() {
+                    let cost = a.cost + join(a);
+                    if least.is_none_or(|l| cost < l.0) {
+                        least = Some((cost, i));
+                    }
+                }
+                if let Some((cost, i)) = least {
+                    if cost <= max_cost && arcs[pos][i].from != arc.from {
+                        compound = Some(Word {
+                            start: arc.from as usize,
+                            end: pos,
+                            pos: arc.pos,
+                            base: arc.base,
+                        });
+                        arc = arcs[pos][i];
+                        parts = 0;
+                    }
+                }
+            }
+        }
+        let start = arc.from as usize;
+        if let Some(c) = compound.take_if(|c| c.start >= start) {
+            // the parts are all given but the first one: the compound goes before it
+            if parts > 0 && !o.discard_compound {
+                out.push(c);
+            }
+        }
+        if o.mode == Mode::Extended && arc.unknown {
+            // an unknown word is given character by character
+            let mut at = pos;
+            while at > start {
+                let low = at - start >= 2
+                    && (0xDC00..0xE000).contains(&text[at - 1])
+                    && (0xD800..0xDC00).contains(&text[at - 2]);
+                let from = at - if low { 2 } else { 1 };
+                if !o.discard_punctuation || !is_punctuation(text[from]) {
+                    out.push(Word {
+                        start: from,
+                        end: at,
+                        pos: arc.pos,
+                        base: 0,
+                    });
+                    parts += 1;
+                }
+                at = from;
+            }
+        } else if !o.discard_punctuation || pos == start || !is_punctuation(text[start]) {
+            out.push(Word {
+                start,
+                end: pos,
+                pos: arc.pos,
+                base: arc.base,
+            });
+            parts += 1;
+        }
+        next_left = Some(arc.left);
+        pos = start;
+        best = arc.from_arc as usize;
+    }
+    out[first..].reverse();
+}
+
+/// The segmentation of a piece of text.
+fn segment(text: &[u16], d: &Dict, o: &Options) -> Vec<Word> {
+    let n = text.len();
+    let mut lattice = Lattice::new(
+        n,
+        Arc {
+            cost: 0,
+            from: 0,
+            from_arc: 0,
+            base: 0,
+            left: 0,
+            right: 0,
+            word_cost: 0,
+            pos: 0,
+            unknown: false,
+        },
+    );
+    let add = |lattice: &mut Lattice<Arc>, start: usize, end: usize, m: &Morph, unknown: bool| {
+        let mut least = i32::MAX;
+        let mut least_arc = 0u32;
+        for (i, a) in lattice.arcs[start].iter().enumerate() {
+            let cost = a.cost + d.connection(a.right, m.left);
+            if cost < least {
+                least = cost;
+                least_arc = i as u32;
+            }
+        }
+        lattice.push(
+            end,
+            Arc {
+                cost: least + m.cost as i32,
+                from: start as u32,
+                from_arc: least_arc,
+                base: m.base,
+                left: m.left,
+                right: m.right,
+                word_cost: m.cost,
+                pos: m.pos,
+                unknown,
+            },
+        );
+    };
+    let mut out = Vec::new();
+    let mut trace = |arcs: &mut [Vec<Arc>], committed: usize, end: usize, index: usize| {
+        commit(arcs, committed, end, index, text, d, o, &mut out)
+    };
+    let mut pos = 0;
+    while pos < n {
+        if lattice.arcs[pos].is_empty() {
+            pos += 1;
+            continue;
+        }
+        pos = lattice.settle(pos, &mut trace);
+        if pos >= n {
+            break;
+        }
+        // every dictionary word that starts here: narrow the range of surfaces unit by unit
+        let mut any = false;
+        let u = text[pos];
+        let (mut lo, mut hi) = (d.by_unit[u as usize] as usize, d.by_unit[u as usize + 1] as usize);
+        let mut len = 1;
+        while lo < hi {
+            if d.bounds[lo + 1] - d.bounds[lo] == len as u32 {
+                any = true;
+                for k in d.first[lo]..d.first[lo + 1] {
+                    add(&mut lattice, pos, pos + len, &d.morphs[k as usize], false);
+                }
+            }
+            if pos + len >= n {
+                break;
+            }
+            // surfaces in lo..hi share the first len units (the one that ends there sorts first); keep those
+            // whose next unit is the next of the text
+            let next = Some(text[pos + len]);
+            let unit_at = |i: usize| d.surface(i).get(len).copied();
+            lo += partition(lo, hi, |i| unit_at(i) < next);
+            hi = lo + partition(lo, hi, |i| unit_at(i) <= next);
+            len += 1;
+        }
+        // unknown words by character class: when nothing matched, or when the class always tries them
+        if !any || d.chars[u as usize] & 0x40 != 0 {
+            let class = d.class(u);
+            let punct = is_punctuation(u);
+            let mut len = 1;
+            if d.chars[u as usize] & 0x80 != 0 {
+                while pos + len < n
+                    && len < MAX_UNKNOWN_WORD_LENGTH
+                    && d.class(text[pos + len]) == class
+                    && is_punctuation(text[pos + len]) == punct
+                {
+                    len += 1;
+                }
+            }
+            if let Some(list) = d.unknown.get(class as usize) {
+                for m in list {
+                    add(&mut lattice, pos, pos + len, m, true);
+                }
+            }
+        }
+        pos += 1;
+    }
+    // the end of the text connects to the end-of-sentence state
+    let mut best: Option<(i32, usize)> = None;
+    for (i, a) in lattice.arcs[n].iter().enumerate() {
+        let cost = a.cost + d.connection(a.right, 0);
+        if best.is_none_or(|b| cost < b.0) {
+            best = Some((cost, i));
+        }
+    }
+    if let Some((_, i)) = best {
+        lattice.finish(i, &mut trace);
+    }
+    out
+}
+
+/// Tokens of `text`.
+pub fn tokenize(text: &str, o: &Options, out: &mut Vec<Token>) {
+    let d = dict();
+    // the analyzer folds character widths before the words are cut (`CJKWidthCharFilter`), so full-width
+    // letters and digits group the way their ASCII forms do; offsets keep pointing into the given text
+    let mut all: Vec<u16> = Vec::with_capacity(text.len());
+    let mut byte_of = Vec::with_capacity(text.len() + 1);
+    let mut units = [0u16; 2];
+    let mut push = |c: char, b: usize| {
+        for &u in c.encode_utf16(&mut units).iter() {
+            all.push(u);
+            byte_of.push(b);
+        }
+    };
+    if o.fold_width {
+        width_folded(text).into_iter().for_each(|(c, b)| push(c, b));
+    } else {
+        text.char_indices().for_each(|(b, c)| push(c, b));
+    }
+    byte_of.push(text.len());
+    let mut pos = 0u32;
+    // a compound follows its first part and shares the position with it
+    let mut last_start = usize::MAX;
+    for w in segment(&all, d, o) {
+        if w.start != last_start && last_start != usize::MAX {
+            pos += 1;
+        }
+        last_start = w.start;
+        if o.stop
+            .as_ref()
+            .is_some_and(|stop| stop.get(w.pos as usize) == Some(&true))
+        {
+            continue;
+        }
+        let term = if o.base_form && w.base != 0 {
+            d.bases[w.base as usize].to_string()
+        } else {
+            String::from_utf16_lossy(&all[w.start..w.end])
+        };
+        out.push(Token {
+            term,
+            pos,
+            start: byte_of[w.start],
+            end: byte_of[w.end],
+        });
+    }
+}
+
+/// `CJKWidthFilter`: full-width ASCII variants become ASCII, half-width katakana become full-width (a voiced
+/// or semi-voiced mark joins the kana before it).
+pub fn cjk_width(s: &str) -> String {
+    width_folded(s).into_iter().map(|(c, _)| c).collect()
+}
+
+/// The characters of `s` after width folding, each with the byte offset of the character it came from.
+fn width_folded(s: &str) -> Vec<(char, usize)> {
+    const KANA: [char; 58] = [
+        'ヲ', 'ァ', 'ィ', 'ゥ', 'ェ', 'ォ', 'ャ', 'ュ', 'ョ', 'ッ', 'ー', 'ア', 'イ', 'ウ', 'エ', 'オ', 'カ', 'キ',
+        'ク', 'ケ', 'コ', 'サ', 'シ', 'ス', 'セ', 'ソ', 'タ', 'チ', 'ツ', 'テ', 'ト', 'ナ', 'ニ', 'ヌ', 'ネ', 'ノ',
+        'ハ', 'ヒ', 'フ', 'ヘ', 'ホ', 'マ', 'ミ', 'ム', 'メ', 'モ', 'ヤ', 'ユ', 'ヨ', 'ラ', 'リ', 'ル', 'レ', 'ロ',
+        'ワ', 'ン', '゙', '゚',
+    ];
+    let mut out: Vec<(char, usize)> = Vec::with_capacity(s.len());
+    for (at, c) in s.char_indices() {
+        let u = c as u32;
+        if (0xFF01..=0xFF5E).contains(&u) {
+            out.push((char::from_u32(u - 0xFEE0).unwrap_or(c), at));
+        } else if (0xFF66..=0xFF9F).contains(&u) {
+            let voiced = u == 0xFF9E;
+            let semi = u == 0xFF9F;
+            if voiced || semi {
+                // combine with the kana before it when that kana has such a form
+                if let Some((last, _)) = out.last_mut() {
+                    let l = *last as u32;
+                    let combined = match (*last, voiced) {
+                        ('ウ', true) => Some('ヴ'),
+                        (_, true)
+                            if matches!(l, 0x30AB..=0x30C2 | 0x30C4..=0x30C8)
+                                && l % 2 == (if l <= 0x30C2 { 1 } else { 0 }) =>
+                        {
+                            char::from_u32(l + 1)
+                        }
+                        (_, true) if matches!(l, 0x30CF..=0x30DB) && (l - 0x30CF).is_multiple_of(3) => {
+                            char::from_u32(l + 1)
+                        }
+                        (_, false) if matches!(l, 0x30CF..=0x30DB) && (l - 0x30CF).is_multiple_of(3) => {
+                            char::from_u32(l + 2)
+                        }
+                        _ => None,
+                    };
+                    if let Some(k) = combined {
+                        *last = k;
+                        continue;
+                    }
+                }
+            }
+            out.push((KANA[(u - 0xFF66) as usize], at));
+        } else {
+            out.push((c, at));
+        }
+    }
+    out
+}
+
+/// `JapaneseKatakanaStemFilter`: a katakana word of `minimum` characters or more loses its final prolonged
+/// sound mark.
+pub fn katakana_stem(s: &str, minimum: usize) -> String {
+    let n = s.chars().count();
+    if n >= minimum && s.ends_with('ー') && s.chars().all(|c| matches!(c as u32, 0x30A0..=0x30FF)) {
+        return s[..s.len() - 'ー'.len_utf8()].to_string();
+    }
+    s.to_string()
+}
+
+/// `hiragana_uppercase` / `katakana_uppercase`: small kana become their full-size letters.
+pub fn kana_uppercase(s: &str, katakana: bool) -> String {
+    const HIRAGANA: [(char, char); 12] = [
+        ('ぁ', 'あ'),
+        ('ぃ', 'い'),
+        ('ぅ', 'う'),
+        ('ぇ', 'え'),
+        ('ぉ', 'お'),
+        ('っ', 'つ'),
+        ('ゃ', 'や'),
+        ('ゅ', 'ゆ'),
+        ('ょ', 'よ'),
+        ('ゎ', 'わ'),
+        ('ゕ', 'か'),
+        ('ゖ', 'け'),
+    ];
+    const KATAKANA: [(char, char); 28] = [
+        ('ァ', 'ア'),
+        ('ィ', 'イ'),
+        ('ゥ', 'ウ'),
+        ('ェ', 'エ'),
+        ('ォ', 'オ'),
+        ('ヵ', 'カ'),
+        ('ㇰ', 'ク'),
+        ('ヶ', 'ケ'),
+        ('ㇱ', 'シ'),
+        ('ㇲ', 'ス'),
+        ('ッ', 'ツ'),
+        ('ㇳ', 'ト'),
+        ('ㇴ', 'ヌ'),
+        ('ㇵ', 'ハ'),
+        ('ㇶ', 'ヒ'),
+        ('ㇷ', 'フ'),
+        ('ㇸ', 'ヘ'),
+        ('ㇹ', 'ホ'),
+        ('ㇺ', 'ム'),
+        ('ャ', 'ヤ'),
+        ('ュ', 'ユ'),
+        ('ョ', 'ヨ'),
+        ('ㇻ', 'ラ'),
+        ('ㇼ', 'リ'),
+        ('ㇽ', 'ル'),
+        ('ㇾ', 'レ'),
+        ('ㇿ', 'ロ'),
+        ('ヮ', 'ワ'),
+    ];
+    let table: &[(char, char)] = if katakana { &KATAKANA } else { &HIRAGANA };
+    s.chars()
+        .map(|c| table.iter().find(|(small, _)| *small == c).map_or(c, |(_, big)| *big))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn terms(s: &str, analyzer: bool) -> Vec<String> {
+        let mut out = Vec::new();
+        let options = if analyzer {
+            Options::analyzer()
+        } else {
+            Options::tokenizer()
+        };
+        tokenize(s, &options, &mut out);
+        out.into_iter().map(|t| t.term).collect()
+    }
+
+    #[test]
+    fn words_base_forms_and_stop_tags() {
+        assert_eq!(
+            terms("関西国際空港", false),
+            vec!["関西", "関西国際空港", "国際", "空港"]
+        );
+        assert_eq!(terms("関西国際空港", true), vec!["関西", "国際", "空港"]);
+        assert_eq!(
+            terms("東京都に行きました。", false),
+            vec!["東京", "都", "に", "行き", "まし", "た"]
+        );
+        // the analyzer keeps content words in their base form
+        assert_eq!(terms("東京都に行きました。", true), vec!["東京", "都", "行く"]);
+        assert_eq!(cjk_width("ＡＢＣ１２３ ｶﾞｷﾞ ﾊﾟ ｳﾞ ﾃｽﾄ"), "ABC123 ガギ パ ヴ テスト");
+        assert_eq!(katakana_stem("センター", 4), "センタ");
+        assert_eq!(katakana_stem("コピー", 4), "コピー");
+    }
+}

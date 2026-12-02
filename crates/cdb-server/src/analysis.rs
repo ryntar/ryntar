@@ -21,8 +21,22 @@ pub enum Tokenizer {
     Standard {
         max_len: usize,
     },
-    /// ICU tokenizer: UAX#29 rules (dictionary-based segmentation of Thai and CJK is not reproduced).
-    Icu,
+    /// ICU tokenizer: UAX#29 rules, with Chinese / Japanese and Southeast Asian text cut by dictionary.
+    /// `nfkc` — the text is normalized (NFKC) before it is cut, as the `icu_normalizer` character filter of
+    /// `icu_analyzer` does: the dictionary then sees the normalized spelling.
+    Icu {
+        nfkc: bool,
+    },
+    /// `smartcn_tokenizer`: Chinese words by dictionary and bigram statistics (see `smartcn`)
+    SmartCn,
+    /// `kuromoji_tokenizer`: Japanese morphological analysis (see `kuromoji`), with the filters that need the
+    /// dictionary entry of a word folded in.
+    Kuromoji(crate::kuromoji::Options),
+    /// `thai`: words by the rules and the Thai dictionary of the Java runtime (see `thai`)
+    Thai,
+    /// `nori_tokenizer`: Korean morphological analysis (see `nori`), with the filters that need the
+    /// dictionary entry of a word folded in.
+    Nori(crate::nori::Options),
     Keyword,
     Whitespace,
     /// edge_ngram: sequences of characters of the allowed classes → prefixes of length min..=max.
@@ -66,6 +80,28 @@ pub enum Filter {
     },
     /// synonym_graph / synonym: groups of equivalent word sequences.
     Synonyms(Arc<Synonyms>),
+    /// `cjk_width`: full-width ASCII to ASCII, half-width katakana to full-width
+    CjkWidth,
+    /// `kuromoji_stemmer`: the final prolonged sound mark of a katakana word of this length or more is dropped
+    KatakanaStem(usize),
+    /// `hiragana_uppercase` / `katakana_uppercase` (`true`): small kana become full-size
+    KanaUppercase(bool),
+    /// A filter that reads what the dictionary says of a word (part of speech, base form, reading). It is
+    /// folded into the tokenizer when the analyzer is built, and does nothing after a tokenizer without a
+    /// dictionary — as in the reference, where such a token has no attributes.
+    Dictionary(DictionaryStep),
+}
+
+#[derive(Clone, Debug)]
+pub enum DictionaryStep {
+    /// `kuromoji_baseform`
+    JapaneseBaseForm,
+    /// `kuromoji_part_of_speech`: the tags to drop (`None` — the default list)
+    JapaneseStopTags(Option<Vec<String>>),
+    /// `nori_part_of_speech`: the tags to drop, as a mask
+    KoreanStopTags(u64),
+    /// `nori_readingform`
+    KoreanReading,
 }
 
 #[derive(Debug, Default)]
@@ -114,7 +150,70 @@ pub fn lower(s: &str) -> String {
     s.chars().map(lower_char).collect()
 }
 
-fn standard_tokens(text: &str, max_len: usize, out: &mut Vec<Token>) {
+/// Characters NFKC_Casefold removes (Default_Ignorable_Code_Point).
+fn default_ignorable(c: char) -> bool {
+    matches!(c as u32,
+        0x00AD | 0x034F | 0x061C | 0x115F | 0x1160 | 0x17B4 | 0x17B5 | 0x180B..=0x180F | 0x200B..=0x200F
+        | 0x202A..=0x202E | 0x2060..=0x206F | 0x3164 | 0xFE00..=0xFE0F | 0xFEFF | 0xFFA0 | 0xFFF0..=0xFFF8
+        | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A | 0xE0000..=0xE0FFF)
+}
+
+/// NFKC_Casefold of a text (the `icu_normalizer` character filter), and for every byte offset of the result
+/// (and its end) the byte offset in the source it corresponds to: the start of the source character whose
+/// normalized form begins at or contains that offset.
+fn nfkc_casefold(text: &str) -> (String, Vec<usize>) {
+    let mut norm = String::with_capacity(text.len());
+    let mut source: Vec<usize> = Vec::with_capacity(text.len() + 1);
+    // a base character is normalized together with the combining marks that follow it
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let mut j = i + 1;
+        while j < chars.len() && unicode_normalization::char::canonical_combining_class(chars[j].1) != 0 {
+            j += 1;
+        }
+        let start = chars[i].0;
+        let end = chars.get(j).map_or(text.len(), |c| c.0);
+        let before = norm.len();
+        for c in text[start..end].nfkc() {
+            if default_ignorable(c) {
+                continue;
+            }
+            for l in c.to_lowercase() {
+                // lowercasing may leave a compatibility form behind
+                norm.extend(std::iter::once(l).nfkc());
+            }
+        }
+        source.resize(norm.len(), start);
+        debug_assert!(norm.len() >= before);
+        i = j;
+    }
+    source.push(text.len());
+    (norm, source)
+}
+
+/// The ASCII digit of a decimal digit of any script.
+fn ascii_digit(c: char) -> Option<char> {
+    use unicode_general_category::{get_general_category as gc, GeneralCategory as G};
+    if c.is_ascii() || gc(c) != G::DecimalNumber {
+        return None;
+    }
+    // digits of a script are contiguous, zero first (in runs of ten)
+    let mut zero = c as u32;
+    while zero > 0 && char::from_u32(zero - 1).is_some_and(|p| gc(p) == G::DecimalNumber) {
+        zero -= 1;
+    }
+    char::from_digit((c as u32 - zero) % 10, 10)
+}
+
+fn is_katakana(c: char) -> bool {
+    matches!(c as u32, 0x30A0..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9F)
+}
+
+/// `dict` — the ICU tokenizer: runs of Chinese / Japanese text and of Southeast Asian scripts are cut into
+/// words by dictionary. Without it (the standard tokenizer) ideographs and hiragana are one token per
+/// character and a Southeast Asian run is one token.
+fn standard_tokens(text: &str, max_len: usize, dict: bool, out: &mut Vec<Token>) {
     let mut pos = 0u32;
     let mut push = |s: usize, e: usize, out: &mut Vec<Token>| {
         let t = &text[s..e];
@@ -154,9 +253,31 @@ fn standard_tokens(text: &str, max_len: usize, out: &mut Vec<Token>) {
         }
     };
     let mut sa_start: Option<(usize, usize)> = None;
+    // a run of Chinese / Japanese text being gathered for the dictionary
+    let mut cj: Option<(usize, usize)> = None;
+    let cut = |s: usize, e: usize, out: &mut Vec<Token>, push: &mut dyn FnMut(usize, usize, &mut Vec<Token>)| {
+        for (a, b) in crate::dictseg::words(&text[s..e]) {
+            push(s + a, s + b, out);
+        }
+    };
     for (off, seg) in text.split_word_bound_indices() {
         let first = seg.chars().next().unwrap_or(' ');
         let end = off + seg.len();
+        if dict {
+            let is_cj = seg
+                .chars()
+                .all(|c| is_ideo(c) || is_hiragana(c) || is_katakana(c) || unicode_mark(c));
+            if is_cj {
+                cj = Some(match cj {
+                    Some((s, _)) => (s, end),
+                    None => (off, end),
+                });
+                continue;
+            }
+            if let Some((s, e)) = cj.take() {
+                cut(s, e, out, &mut push);
+            }
+        }
         // joining Southeast Asian scripts (including attached marks)
         if seg.chars().any(is_sa) && seg.chars().all(|c| is_sa(c) || unicode_mark(c)) {
             sa_start = Some(match sa_start {
@@ -166,7 +287,11 @@ fn standard_tokens(text: &str, max_len: usize, out: &mut Vec<Token>) {
             continue;
         }
         if let Some((s, e)) = sa_start.take() {
-            push(s, e, out);
+            if dict {
+                cut(s, e, out, &mut push);
+            } else {
+                push(s, e, out);
+            }
         }
         let wordy = seg.chars().any(|c| c.is_alphanumeric()) || is_emoji(first);
         if !wordy {
@@ -181,8 +306,15 @@ fn standard_tokens(text: &str, max_len: usize, out: &mut Vec<Token>) {
         }
         push(off, end, out);
     }
+    if let Some((s, e)) = cj {
+        cut(s, e, out, &mut push);
+    }
     if let Some((s, e)) = sa_start {
-        push(s, e, out);
+        if dict {
+            cut(s, e, out, &mut push);
+        } else {
+            push(s, e, out);
+        }
     }
 }
 
@@ -218,8 +350,23 @@ fn char_class_ok(c: char, classes: &[String]) -> bool {
 impl Tokenizer {
     pub fn tokenize(&self, text: &str, out: &mut Vec<Token>) {
         match self {
-            Tokenizer::Standard { max_len } => standard_tokens(text, *max_len, out),
-            Tokenizer::Icu => standard_tokens(text, 255, out),
+            Tokenizer::Standard { max_len } => standard_tokens(text, *max_len, false, out),
+            Tokenizer::Icu { nfkc: false } => standard_tokens(text, 255, true, out),
+            Tokenizer::Icu { nfkc: true } => {
+                // the character filter of icu_analyzer: tokens are cut from the normalized text and carry
+                // the offsets of the source characters they came from
+                let (norm, source) = nfkc_casefold(text);
+                let first = out.len();
+                standard_tokens(&norm, 255, true, out);
+                for t in &mut out[first..] {
+                    t.start = source[t.start];
+                    t.end = source[t.end];
+                }
+            }
+            Tokenizer::SmartCn => crate::smartcn::tokenize(text, out),
+            Tokenizer::Thai => crate::thai::tokenize(text, out),
+            Tokenizer::Kuromoji(options) => crate::kuromoji::tokenize(text, options, out),
+            Tokenizer::Nori(options) => crate::nori::tokenize(text, options, out),
             Tokenizer::Keyword => {
                 out.push(Token {
                     term: text.to_string(),
@@ -309,9 +456,14 @@ fn icu_fold(s: &str) -> String {
             'æ' | 'Æ' => out.push_str("ae"),
             'œ' | 'Œ' => out.push_str("oe"),
             'ß' | 'ẞ' => out.push_str("ss"),
+            // fraction slash
+            '\u{2044}' => out.push('/'),
             'ة' => out.push('ه'),
             'ى' => out.push('ي'),
-            c => out.extend(c.to_lowercase()),
+            c => match ascii_digit(c) {
+                Some(d) => out.push(d),
+                None => out.extend(c.to_lowercase()),
+            },
         }
     }
     out.nfkc().collect()
@@ -355,6 +507,10 @@ impl Filter {
                     .collect()
             }),
             Filter::IcuFolding => map(toks, &icu_fold),
+            Filter::CjkWidth => map(toks, &crate::kuromoji::cjk_width),
+            Filter::KatakanaStem(minimum) => map(toks, &|s| crate::kuromoji::katakana_stem(s, *minimum)),
+            Filter::KanaUppercase(katakana) => map(toks, &|s| crate::kuromoji::kana_uppercase(s, *katakana)),
+            Filter::Dictionary(_) => toks,
             Filter::AsciiFolding => map(toks, &|s| fold_diacritics(s).nfc().collect()),
             Filter::Stop(words) => toks.into_iter().filter(|t| !words.contains(&t.term)).collect(),
             Filter::Porter => map(toks, &crate::stem::porter),
@@ -370,17 +526,7 @@ impl Filter {
             Filter::HindiNormalization => map(toks, &crate::stem::hindi_normalize),
             Filter::HindiStem => map(toks, &crate::stem::hindi_stem),
             Filter::IndicNormalization => map(toks, &|s| s.nfc().collect()),
-            Filter::DecimalDigit => map(toks, &|s| {
-                s.chars()
-                    .map(|c| {
-                        if c.is_numeric() && !c.is_ascii_digit() {
-                            c.to_digit(10).and_then(|d| char::from_digit(d, 10)).unwrap_or(c)
-                        } else {
-                            c
-                        }
-                    })
-                    .collect()
-            }),
+            Filter::DecimalDigit => map(toks, &|s| s.chars().map(|c| ascii_digit(c).unwrap_or(c)).collect()),
             Filter::Apostrophe => map(toks, &|s| match s.find(['\'', '\u{2019}']) {
                 Some(i) => s[..i].to_string(),
                 None => s.to_string(),
@@ -574,18 +720,62 @@ pub fn builtin(name: &str) -> Option<Analyzer> {
         // ES: icu_normalizer (char filter) + icu_tokenizer + icu_folding
         "icu_analyzer" => Analyzer {
             name: name.into(),
-            tokenizer: Tokenizer::Icu,
+            tokenizer: Tokenizer::Icu { nfkc: true },
             filters: vec![Filter::IcuFolding],
             approximate: false,
         },
         // dictionary analyzers (Thai, Chinese, Japanese, Korean) are not reproduced: approximation
         "thai" => Analyzer {
             name: name.into(),
-            tokenizer: Tokenizer::Standard { max_len: 255 },
-            filters: vec![Filter::Lowercase, Filter::DecimalDigit],
-            approximate: true,
+            tokenizer: Tokenizer::Thai,
+            filters: vec![
+                Filter::Lowercase,
+                Filter::DecimalDigit,
+                Filter::Stop(Arc::new(THAI_STOP.split_whitespace().map(String::from).collect())),
+            ],
+            approximate: false,
         },
-        "smartcn" | "kuromoji" | "nori" | "cjk" => Analyzer {
+        // HMMChineseTokenizer, Porter stemming of the Latin words, then the punctuation stop list
+        "smartcn" => Analyzer {
+            name: name.into(),
+            tokenizer: Tokenizer::SmartCn,
+            filters: vec![
+                Filter::Porter,
+                Filter::Stop(Arc::new(SMARTCN_STOP.split(' ').map(String::from).collect())),
+            ],
+            approximate: false,
+        },
+        // JapaneseTokenizer (search mode) → base forms → part-of-speech stop tags → width → stop words →
+        // katakana stemming → lowercase
+        "kuromoji" => Analyzer {
+            name: name.into(),
+            tokenizer: Tokenizer::Kuromoji(crate::kuromoji::Options::analyzer()),
+            filters: vec![
+                Filter::CjkWidth,
+                Filter::Stop(Arc::new(
+                    crate::kuromoji::STOP_WORDS
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                        .map(String::from)
+                        .collect(),
+                )),
+                Filter::KatakanaStem(4),
+                Filter::Lowercase,
+            ],
+            approximate: false,
+        },
+        "nori" => Analyzer {
+            name: name.into(),
+            tokenizer: Tokenizer::Nori(crate::nori::Options {
+                stop: crate::nori::tag_mask(crate::nori::DEFAULT_STOP_TAGS).unwrap_or(0),
+                reading: true,
+                ..crate::nori::Options::TOKENIZER
+            }),
+            filters: vec![Filter::Lowercase],
+            approximate: false,
+        },
+        "cjk" => Analyzer {
             name: name.into(),
             tokenizer: Tokenizer::Standard { max_len: 255 },
             filters: vec![Filter::Lowercase],
@@ -595,58 +785,161 @@ pub fn builtin(name: &str) -> Option<Analyzer> {
     })
 }
 
-fn parse_filter(name: &str, defs: &J) -> EsResult<Vec<Filter>> {
-    if let Some(d) = defs.get(name) {
-        let t = d.get("type").and_then(|x| x.as_str()).unwrap_or("");
-        return Ok(match t {
-            "synonym" | "synonym_graph" => {
-                let mut syn = Synonyms::default();
-                let lines: Vec<String> = d
-                    .get("synonyms")
-                    .and_then(|x| x.as_array())
-                    .map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect())
-                    .unwrap_or_default();
-                let std = builtin("standard").ok_or_else(|| EsError::illegal("no standard analyzer"))?;
-                for l in lines {
-                    if l.contains("=>") {
-                        return Err(EsError::unsupported("explicit synonym mappings (=>)"));
-                    }
-                    let variants: Vec<Vec<String>> = l
-                        .split(',')
-                        .map(|v| std.terms(v.trim()))
-                        .filter(|v| !v.is_empty())
-                        .collect();
-                    let g = syn.groups.len();
-                    for v in &variants {
-                        syn.max_len = syn.max_len.max(v.len());
-                        syn.index.insert(v.clone(), g);
-                    }
-                    syn.groups.push(variants);
+/// Stop "words" of the `smartcn` analyzer: punctuation (Lucene `cn/smart/stopwords.txt`).
+const SMARTCN_STOP: &str = ", . ` - _ = ? ' | \" ( ) { } [ ] < > * # & ^ $ @ ! ~ : ; + / \\ 《 》 — － ， 。 、 ： ； ！ · ？ “ ” ） （ 【 】 ［ ］ ● \u{3000}";
+
+/// Stop words of the `thai` analyzer (Lucene `th/stopwords.txt`).
+const THAI_STOP: &str = "ไว้ ไม่ ไป ได้ ให้ ใน โดย แห่ง แล้ว และ แรก แบบ แต่ เอง เห็น เลย เริ่ม เรา เมื่อ เพื่อ เพราะ เป็นการ เป็น เปิดเผย เปิด เนื่องจาก เดียวกัน เดียว เช่น เฉพาะ เคย เข้า เขา อีก อาจ อะไร ออก อย่าง อยู่ อยาก หาก หลาย หลังจาก หลัง หรือ หนึ่ง ส่วน ส่ง สุด สําหรับ ว่า วัน ลง ร่วม ราย รับ ระหว่าง รวม ยัง มี มาก มา พร้อม พบ ผ่าน ผล บาง น่า นี้ นํา นั้น นัก นอกจาก ทุก ที่สุด ที่ ทําให้ ทํา ทาง ทั้งนี้ ทั้ง ถ้า ถูก ถึง ต้อง ต่างๆ ต่าง ต่อ ตาม ตั้งแต่ ตั้ง ด้าน ด้วย ดัง ซึ่ง ช่วง จึง จาก จัด จะ คือ ความ ครั้ง คง ขึ้น ของ ขอ ขณะ ก่อน ก็ การ กับ กัน กว่า กล่าว";
+
+/// A list of strings from a setting given as an array (or absent).
+fn string_list(d: &J, name: &str) -> Option<Vec<String>> {
+    d.get(name)
+        .and_then(|x| x.as_array())
+        .map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect())
+}
+
+/// A token filter given by name (one defined in the index settings, or a type used with its defaults) or as
+/// an inline definition.
+fn parse_filter(spec: &J, defs: &J) -> EsResult<Vec<Filter>> {
+    let empty = J::Object(Default::default());
+    let (t, d) = match spec {
+        J::String(name) => match defs.get(name) {
+            Some(d) => (d.get("type").and_then(|x| x.as_str()).unwrap_or(""), d),
+            None => (name.as_str(), &empty),
+        },
+        J::Object(_) => (spec.get("type").and_then(|x| x.as_str()).unwrap_or(""), spec),
+        _ => return Err(EsError::illegal("a token filter is a name or a definition")),
+    };
+    Ok(match t {
+        "synonym" | "synonym_graph" => {
+            let mut syn = Synonyms::default();
+            let lines: Vec<String> = d
+                .get("synonyms")
+                .and_then(|x| x.as_array())
+                .map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            let std = builtin("standard").ok_or_else(|| EsError::illegal("no standard analyzer"))?;
+            for l in lines {
+                if l.contains("=>") {
+                    return Err(EsError::unsupported("explicit synonym mappings (=>)"));
                 }
-                vec![Filter::Synonyms(Arc::new(syn))]
+                let variants: Vec<Vec<String>> = l
+                    .split(',')
+                    .map(|v| std.terms(v.trim()))
+                    .filter(|v| !v.is_empty())
+                    .collect();
+                let g = syn.groups.len();
+                for v in &variants {
+                    syn.max_len = syn.max_len.max(v.len());
+                    syn.index.insert(v.clone(), g);
+                }
+                syn.groups.push(variants);
             }
-            "edge_ngram" | "edgeNGram" => {
-                let (min, max) = gram_bounds(d)?;
-                vec![Filter::EdgeNgram { min, max }]
-            }
-            "lowercase" => vec![Filter::Lowercase],
-            "stop" => vec![Filter::Stop(Arc::new(
-                d.get("stopwords")
-                    .and_then(|x| x.as_array())
-                    .map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect())
-                    .unwrap_or_default(),
-            ))],
-            other => return Err(EsError::unsupported(format!("token filter type [{other}]"))),
-        });
-    }
-    Ok(match name {
+            vec![Filter::Synonyms(Arc::new(syn))]
+        }
+        "edge_ngram" | "edgeNGram" => {
+            let (min, max) = gram_bounds(d)?;
+            vec![Filter::EdgeNgram { min, max }]
+        }
         "lowercase" => vec![Filter::Lowercase],
+        "stop" => {
+            // a list of words, or the name of a predefined list (the English one by default)
+            let named = |name: &str| -> EsResult<std::collections::HashSet<String>> {
+                match name {
+                    "_english_" => Ok(crate::stem::english_stop()),
+                    "_none_" => Ok(Default::default()),
+                    other => Err(EsError::unsupported(format!("stop word list [{other}]"))),
+                }
+            };
+            let words = match d.get("stopwords") {
+                None | Some(J::Null) => named("_english_")?,
+                Some(J::String(name)) => named(name)?,
+                Some(_) => {
+                    let mut words = std::collections::HashSet::new();
+                    for w in string_list(d, "stopwords").unwrap_or_default() {
+                        if w.starts_with('_') && w.ends_with('_') && w.len() > 2 {
+                            words.extend(named(&w)?);
+                        } else {
+                            words.insert(w);
+                        }
+                    }
+                    words
+                }
+            };
+            vec![Filter::Stop(Arc::new(words))]
+        }
         "icu_folding" => vec![Filter::IcuFolding],
         "icu_normalizer" => vec![Filter::IcuNormalizer],
         "asciifolding" => vec![Filter::AsciiFolding],
         "porter_stem" => vec![Filter::Porter],
+        "decimal_digit" => vec![Filter::DecimalDigit],
+        "cjk_width" => vec![Filter::CjkWidth],
+        "kuromoji_baseform" => vec![Filter::Dictionary(DictionaryStep::JapaneseBaseForm)],
+        "kuromoji_part_of_speech" => vec![Filter::Dictionary(DictionaryStep::JapaneseStopTags(string_list(
+            d, "stoptags",
+        )))],
+        "kuromoji_stemmer" => vec![Filter::KatakanaStem(
+            d.get("minimum_length").and_then(|x| x.as_u64()).unwrap_or(4) as usize,
+        )],
+        "ja_stop" => vec![Filter::Stop(Arc::new(match string_list(d, "stopwords") {
+            Some(words) if !words.iter().any(|w| w == "_japanese_") => words.into_iter().collect(),
+            listed => listed
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|w| w != "_japanese_")
+                .chain(japanese_stop_words())
+                .collect(),
+        }))],
+        "hiragana_uppercase" => vec![Filter::KanaUppercase(false)],
+        "katakana_uppercase" => vec![Filter::KanaUppercase(true)],
+        "nori_part_of_speech" => {
+            let tags = string_list(d, "stoptags");
+            let mask = match &tags {
+                Some(tags) => crate::nori::tag_mask(tags.iter().map(String::as_str)),
+                None => crate::nori::tag_mask(crate::nori::DEFAULT_STOP_TAGS),
+            };
+            let mask = mask.ok_or_else(|| EsError::illegal("unknown part of speech tag in [stoptags]"))?;
+            vec![Filter::Dictionary(DictionaryStep::KoreanStopTags(mask))]
+        }
+        "nori_readingform" => vec![Filter::Dictionary(DictionaryStep::KoreanReading)],
+        "smartcn_stop" => vec![Filter::Stop(Arc::new(match string_list(d, "stopwords") {
+            Some(words) if !words.iter().any(|w| w == "_smartcn_") => words.into_iter().collect(),
+            listed => listed
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|w| w != "_smartcn_")
+                .chain(SMARTCN_STOP.split_whitespace().map(String::from))
+                .collect(),
+        }))],
         other => return Err(EsError::unsupported(format!("token filter [{other}]"))),
     })
+}
+
+/// The stop words of the `kuromoji` analyzer and of `ja_stop`.
+fn japanese_stop_words() -> impl Iterator<Item = String> {
+    crate::kuromoji::STOP_WORDS
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(String::from)
+}
+
+/// Moves the filters that read dictionary attributes into the tokenizer that provides them.
+fn fold_dictionary_steps(tokenizer: &mut Tokenizer, filters: Vec<Filter>) -> Vec<Filter> {
+    let mut rest = Vec::with_capacity(filters.len());
+    for f in filters {
+        match (f, &mut *tokenizer) {
+            (Filter::Dictionary(DictionaryStep::JapaneseBaseForm), Tokenizer::Kuromoji(o)) => o.base_form = true,
+            (Filter::Dictionary(DictionaryStep::JapaneseStopTags(tags)), Tokenizer::Kuromoji(o)) => {
+                o.stop = Some(crate::kuromoji::stop_tags(tags.as_deref()))
+            }
+            (Filter::Dictionary(DictionaryStep::KoreanStopTags(mask)), Tokenizer::Nori(o)) => o.stop |= mask,
+            (Filter::Dictionary(DictionaryStep::KoreanReading), Tokenizer::Nori(o)) => o.reading = true,
+            (Filter::Dictionary(_), _) => {}
+            (other, _) => rest.push(other),
+        }
+    }
+    rest
 }
 
 /// `min_gram` / `max_gram` of an edge_ngram tokenizer or filter (defaults 1 and 2), validated like Lucene's
@@ -675,35 +968,101 @@ fn gram_bounds(d: &J) -> EsResult<(usize, usize)> {
     Ok((min as usize, max as usize))
 }
 
-fn parse_tokenizer(name: &str, defs: &J) -> EsResult<Tokenizer> {
-    if let Some(d) = defs.get(name) {
-        let t = d.get("type").and_then(|x| x.as_str()).unwrap_or("");
-        return Ok(match t {
-            "edge_ngram" | "edgeNGram" => Tokenizer::EdgeNgram {
-                min: gram_bounds(d)?.0,
-                max: gram_bounds(d)?.1,
-                classes: d
-                    .get("token_chars")
-                    .and_then(|x| x.as_array())
-                    .map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect())
-                    .unwrap_or_default(),
-            },
-            "standard" => Tokenizer::Standard {
-                max_len: d.get("max_token_length").and_then(|x| x.as_u64()).unwrap_or(255) as usize,
-            },
-            "keyword" => Tokenizer::Keyword,
-            "whitespace" => Tokenizer::Whitespace,
-            "icu_tokenizer" => Tokenizer::Icu,
-            other => return Err(EsError::unsupported(format!("tokenizer type [{other}]"))),
-        });
+/// Settings this server does not implement must not be silently ignored.
+fn reject_settings(d: &J, what: &str, names: &[&str]) -> EsResult<()> {
+    match names.iter().find(|n| d.get(**n).is_some_and(|v| !v.is_null())) {
+        Some(n) => Err(EsError::unsupported(format!("setting [{n}] of {what}"))),
+        None => Ok(()),
     }
-    Ok(match name {
-        "standard" => Tokenizer::Standard { max_len: 255 },
+}
+
+fn flag(d: &J, name: &str, default: bool) -> bool {
+    match d.get(name) {
+        Some(J::Bool(b)) => *b,
+        Some(J::String(s)) => s == "true",
+        _ => default,
+    }
+}
+
+/// A tokenizer given by name (one defined in the index settings, or a type used with its defaults) or as an
+/// inline definition.
+fn parse_tokenizer(spec: &J, defs: &J) -> EsResult<Tokenizer> {
+    let empty = J::Object(Default::default());
+    let (t, d) = match spec {
+        J::String(name) => match defs.get(name) {
+            Some(d) => (d.get("type").and_then(|x| x.as_str()).unwrap_or(""), d),
+            None => (name.as_str(), &empty),
+        },
+        J::Object(_) => (spec.get("type").and_then(|x| x.as_str()).unwrap_or(""), spec),
+        _ => return Err(EsError::illegal("a tokenizer is a name or a definition")),
+    };
+    Ok(match t {
+        "edge_ngram" | "edgeNGram" => Tokenizer::EdgeNgram {
+            min: gram_bounds(d)?.0,
+            max: gram_bounds(d)?.1,
+            classes: string_list(d, "token_chars").unwrap_or_default(),
+        },
+        "standard" => Tokenizer::Standard {
+            max_len: d.get("max_token_length").and_then(|x| x.as_u64()).unwrap_or(255) as usize,
+        },
         "keyword" => Tokenizer::Keyword,
         "whitespace" => Tokenizer::Whitespace,
-        "icu_tokenizer" => Tokenizer::Icu,
+        "icu_tokenizer" => Tokenizer::Icu { nfkc: false },
+        "thai" => Tokenizer::Thai,
+        "smartcn_tokenizer" => Tokenizer::SmartCn,
+        "kuromoji_tokenizer" => {
+            reject_settings(
+                d,
+                "kuromoji_tokenizer",
+                &[
+                    "user_dictionary",
+                    "user_dictionary_rules",
+                    "nbest_cost",
+                    "nbest_examples",
+                ],
+            )?;
+            let mode = match d.get("mode").and_then(|x| x.as_str()).unwrap_or("search") {
+                "normal" => crate::kuromoji::Mode::Normal,
+                "search" => crate::kuromoji::Mode::Search,
+                "extended" => crate::kuromoji::Mode::Extended,
+                other => return Err(EsError::illegal(format!("unknown kuromoji mode [{other}]"))),
+            };
+            Tokenizer::Kuromoji(crate::kuromoji::Options {
+                mode,
+                discard_punctuation: flag(d, "discard_punctuation", true),
+                discard_compound: flag(d, "discard_compound_token", false),
+                ..crate::kuromoji::Options::tokenizer()
+            })
+        }
+        "nori_tokenizer" => {
+            reject_settings(d, "nori_tokenizer", &["user_dictionary", "user_dictionary_rules"])?;
+            let mode = match d.get("decompound_mode").and_then(|x| x.as_str()).unwrap_or("discard") {
+                "none" => crate::nori::Decompound::None,
+                "discard" => crate::nori::Decompound::Discard,
+                "mixed" => crate::nori::Decompound::Mixed,
+                other => return Err(EsError::illegal(format!("unknown decompound_mode [{other}]"))),
+            };
+            Tokenizer::Nori(crate::nori::Options {
+                mode,
+                discard_punctuation: flag(d, "discard_punctuation", true),
+                ..crate::nori::Options::TOKENIZER
+            })
+        }
         other => return Err(EsError::unsupported(format!("tokenizer [{other}]"))),
     })
+}
+
+/// A built-in analyzer, built once: building one is not free (stop word sets, filter chains), and queries ask
+/// for the analyzer of a field every time they run.
+pub fn shared(name: &str) -> Option<Arc<Analyzer>> {
+    static BUILT: std::sync::LazyLock<std::sync::RwLock<HashMap<String, Arc<Analyzer>>>> =
+        std::sync::LazyLock::new(Default::default);
+    if let Some(a) = BUILT.read().unwrap_or_else(|e| e.into_inner()).get(name) {
+        return Some(a.clone());
+    }
+    let built = Arc::new(builtin(name)?);
+    let mut all = BUILT.write().unwrap_or_else(|e| e.into_inner());
+    Some(all.entry(name.to_string()).or_insert(built).clone())
 }
 
 /// Index analyzers: built-in + from `index.analysis`.
@@ -722,16 +1081,13 @@ impl Registry {
             for (name, d) in an {
                 let t = d.get("type").and_then(|x| x.as_str()).unwrap_or("custom");
                 let a = if t == "custom" {
-                    let tok = parse_tokenizer(
-                        d.get("tokenizer").and_then(|x| x.as_str()).unwrap_or("standard"),
-                        tok_defs,
-                    )?;
+                    let standard = J::String("standard".into());
+                    let mut tok = parse_tokenizer(d.get("tokenizer").unwrap_or(&standard), tok_defs)?;
                     let mut filters = Vec::new();
                     for f in d.get("filter").and_then(|x| x.as_array()).into_iter().flatten() {
-                        if let Some(fname) = f.as_str() {
-                            filters.extend(parse_filter(fname, filt_defs)?);
-                        }
+                        filters.extend(parse_filter(f, filt_defs)?);
                     }
+                    let filters = fold_dictionary_steps(&mut tok, filters);
                     Analyzer {
                         name: name.clone(),
                         tokenizer: tok,
@@ -754,10 +1110,27 @@ impl Registry {
         if let Some(a) = self.custom.get(name) {
             return Ok(a.clone());
         }
-        builtin(name)
-            .map(Arc::new)
-            .ok_or_else(|| EsError::illegal(format!("failed to find analyzer [{name}]")))
+        shared(name).ok_or_else(|| EsError::illegal(format!("failed to find analyzer [{name}]")))
     }
+}
+
+/// Word-like segments of a run of Chinese / Japanese or Southeast Asian text, cut by the ICU dictionaries
+/// (the same data the ICU tokenizer of Elasticsearch uses): byte ranges relative to `run`.
+pub fn dictionary_words(run: &str) -> Vec<(usize, usize)> {
+    use icu_segmenter::options::WordBreakInvariantOptions;
+    use icu_segmenter::WordSegmenter;
+    static SEGMENTER: std::sync::LazyLock<icu_segmenter::WordSegmenterBorrowed<'static>> =
+        std::sync::LazyLock::new(|| WordSegmenter::new_dictionary(WordBreakInvariantOptions::default()));
+    let mut out = Vec::new();
+    let mut prev = 0usize;
+    let mut it = SEGMENTER.segment_str(run);
+    while let Some(b) = it.next() {
+        if b > prev && it.word_type().is_word_like() {
+            out.push((prev, b));
+        }
+        prev = b;
+    }
+    out
 }
 
 #[cfg(test)]
@@ -805,7 +1178,44 @@ mod tests {
             assert_eq!((e.status, e.typ.as_str()), (400, "illegal_argument_exception"), "{bad}");
         }
         let defs = serde_json::json!({"t": {"type": "edge_ngram", "min_gram": 0, "max_gram": 3}});
-        assert!(parse_tokenizer("t", &defs).is_err());
+        assert!(parse_tokenizer(&serde_json::json!("t"), &defs).is_err());
+    }
+
+    /// Filters that read dictionary attributes become options of the tokenizer that provides them; after
+    /// another tokenizer they do nothing.
+    #[test]
+    fn dictionary_filters_fold_into_their_tokenizer() {
+        let settings = serde_json::json!({
+            "tokenizer": {"ko": {"type": "nori_tokenizer", "decompound_mode": "none"}},
+            "filter": {"pos": {"type": "nori_part_of_speech", "stoptags": ["JKB"]}},
+            "analyzer": {
+                "korean": {"tokenizer": "ko", "filter": ["pos", "nori_readingform", "lowercase"]},
+                "japanese": {"tokenizer": "kuromoji_tokenizer", "filter": ["kuromoji_baseform", {"type": "kuromoji_stemmer", "minimum_length": 3}]},
+                "plain": {"tokenizer": "standard", "filter": ["nori_readingform", "kuromoji_baseform"]},
+            }
+        });
+        let reg = Registry::from_settings(&settings).unwrap();
+        let korean = reg.get("korean").unwrap();
+        match &korean.tokenizer {
+            Tokenizer::Nori(o) => {
+                assert_eq!(o.mode, crate::nori::Decompound::None);
+                assert_eq!(Some(o.stop), crate::nori::tag_mask(["JKB"]));
+                assert!(o.reading);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(korean.filters.as_slice(), [Filter::Lowercase]));
+        let japanese = reg.get("japanese").unwrap();
+        assert!(matches!(&japanese.tokenizer, Tokenizer::Kuromoji(o) if o.base_form && o.stop.is_none()));
+        assert!(matches!(japanese.filters.as_slice(), [Filter::KatakanaStem(3)]));
+        assert_eq!(
+            japanese.terms("サーバーに行きました"),
+            vec!["サーバ", "に", "行く", "ます", "た"]
+        );
+        assert!(reg.get("plain").unwrap().filters.is_empty());
+        // options that are not implemented are refused, not ignored
+        let bad = serde_json::json!({"analyzer": {"a": {"tokenizer": {"type": "nori_tokenizer", "user_dictionary_rules": ["x"]}}}});
+        assert!(Registry::from_settings(&bad).is_err());
     }
 
     /// A definition stored before the validation existed (min_gram = 0) must not panic at analysis time.
