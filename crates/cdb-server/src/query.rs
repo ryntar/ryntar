@@ -191,6 +191,16 @@ pub enum Q {
         prefix_length: usize,
         tie: f32,
         boost: f32,
+        /// `minimum_should_match`, `slop`, `max_expansions`, `analyzer`
+        more: Arc<MultiMatchMore>,
+    },
+    /// A query whose value errors and empty analysis are forgiven: `lenient: true` (a value the field
+    /// cannot hold matches nothing) and `zero_terms_query: all` (text that analyzes to nothing matches
+    /// everything).
+    Tolerant {
+        query: Box<Q>,
+        lenient: bool,
+        zero_terms_all: bool,
     },
     BoolPrefix {
         field: String,
@@ -218,6 +228,98 @@ pub enum Q {
         plane: bool,
         boost: f32,
     },
+    /// `boosting`: documents of `positive`, demoted where `negative` matches too
+    Boosting {
+        positive: Box<Q>,
+        negative: Box<Q>,
+        negative_boost: f32,
+        boost: f32,
+    },
+    /// `terms_set`: documents holding at least a per-document number of the terms
+    TermsSet {
+        field: String,
+        terms: Vec<J>,
+        required: Arc<crate::scorefn::Required>,
+        boost: f32,
+    },
+    FunctionScore(Arc<crate::scorefn::FunctionScore>),
+    ScriptScore {
+        query: Box<Q>,
+        script: Arc<crate::script::Script>,
+        min_score: Option<f32>,
+        boost: f32,
+    },
+    /// `script`: a filter by a boolean script
+    Script {
+        script: Arc<crate::script::Script>,
+        boost: f32,
+    },
+    /// `distance_feature`: closeness of a date or a point to an origin as the score
+    DistanceFeature {
+        field: String,
+        origin: J,
+        pivot: J,
+        boost: f32,
+    },
+    /// `pinned`: the listed documents ahead of the organic results
+    Pinned {
+        ids: Vec<String>,
+        organic: Box<Q>,
+    },
+    /// `more_like_this`, expanded into term queries on the shard (see `mlt`)
+    MoreLikeThis(Arc<crate::mlt::Mlt>),
+    /// `span_*` and `intervals`: positions of terms relative to each other (see `spans`)
+    Positional(Arc<crate::spans::Positional>, f32),
+    /// a query with a `_name`: evaluated as the query itself; hits report the names that matched them
+    Named {
+        name: String,
+        query: Box<Q>,
+    },
+}
+
+impl Q {
+    /// The queries directly inside this one.
+    pub fn children(&self) -> Vec<&Q> {
+        match self {
+            Q::Bool {
+                must,
+                filter,
+                should,
+                must_not,
+                ..
+            } => must.iter().chain(filter).chain(should).chain(must_not).collect(),
+            Q::DisMax { queries, .. } => queries.iter().collect(),
+            Q::ConstantScore { filter, .. } => vec![filter],
+            Q::Boosting { positive, negative, .. } => vec![positive, negative],
+            Q::FunctionScore(fs) => std::iter::once(&fs.query)
+                .chain(fs.functions.iter().filter_map(|f| f.filter.as_ref()))
+                .collect(),
+            Q::ScriptScore { query, .. } | Q::Named { query, .. } | Q::Tolerant { query, .. } => vec![query],
+            Q::Pinned { organic, .. } => vec![organic],
+            _ => vec![],
+        }
+    }
+
+    /// Whether evaluating the query needs scores even where the request does not (a `min_score` inside).
+    pub fn forces_scores(&self) -> bool {
+        match self {
+            Q::FunctionScore(fs) if fs.min_score.is_some() => true,
+            Q::ScriptScore { min_score: Some(_), .. } => true,
+            other => other.children().into_iter().any(Q::forces_scores),
+        }
+    }
+
+    /// Named queries inside this one (and itself), outermost first.
+    pub fn named(&self) -> Vec<(&str, &Q)> {
+        let mut out = Vec::new();
+        if let Q::Named { name, query } = self {
+            out.push((name.as_str(), &**query));
+        }
+        for c in self.children() {
+            out.extend(c.named());
+        }
+        out
+    }
 }
 
 /// The field of a geo query and its value: the one key of the body that is not an option.
@@ -237,6 +339,15 @@ fn geo_field<'a>(name: &str, body: &'a J, options: &[&str]) -> EsResult<(String,
         )));
     }
     Ok((f.clone(), p))
+}
+
+/// The less common options of `multi_match`.
+#[derive(Clone, Debug, Default)]
+pub struct MultiMatchMore {
+    pub msm: Option<J>,
+    pub slop: u32,
+    pub max_expansions: usize,
+    pub analyzer: Option<String>,
 }
 
 fn boost_of(v: &J) -> f32 {
@@ -324,9 +435,23 @@ fn check_limits(q: &Q, depth: usize, clauses: &mut usize) -> EsResult<()> {
         } => nested(&[must, filter, should, must_not], clauses),
         Q::DisMax { queries, .. } => nested(&[queries], clauses),
         Q::ConstantScore { filter, .. } => nested(&[std::slice::from_ref(&**filter)], clauses),
+        Q::Named { query, .. } | Q::Tolerant { query, .. } => check_limits(query, depth, clauses),
+        Q::Boosting { .. } | Q::FunctionScore(_) | Q::ScriptScore { .. } | Q::Pinned { .. } => {
+            if depth + 1 > limits::MAX_NESTED_DEPTH {
+                return Err(EsError::illegal(format!(
+                    "The nested depth of the query exceeds the maximum nested depth for bool queries set in [indices.query.bool.max_nested_depth] which is [{}]",
+                    limits::MAX_NESTED_DEPTH
+                )));
+            }
+            for c in q.children() {
+                check_limits(c, depth + 1, clauses)?;
+            }
+            Ok(())
+        }
         leaf => {
             let n = match leaf {
                 Q::Terms { values, .. } => values.len(),
+                Q::TermsSet { terms, .. } => terms.len(),
                 Q::Ids(ids) => ids.len(),
                 _ => 0,
             };
@@ -342,7 +467,63 @@ fn check_limits(q: &Q, depth: usize, clauses: &mut usize) -> EsResult<()> {
     }
 }
 
+/// Parses a query nested in another one (the limits are checked once, on the whole tree).
+pub(crate) fn parse_inner(v: &J) -> EsResult<Q> {
+    parse_q(v)
+}
+
+/// `_name` of a query: at the top of its body, or inside the object of its single field.
+fn query_name(body: &J) -> Option<&str> {
+    let o = body.as_object()?;
+    if let Some(n) = o.get("_name") {
+        return n.as_str();
+    }
+    let mut fields = o.values().filter(|v| v.is_object());
+    match (fields.next(), fields.next()) {
+        (Some(f), None) if o.len() <= 2 => f.get("_name").and_then(|n| n.as_str()),
+        _ => None,
+    }
+}
+
+/// Options a query accepts; anything else is an error, as in Elasticsearch.
+fn only(name: &str, o: &serde_json::Map<String, J>, allowed: &[&str]) -> EsResult<()> {
+    match o.keys().find(|k| !allowed.contains(&k.as_str())) {
+        Some(k) => Err(EsError::parsing(format!("[{name}] query does not support [{k}]"))),
+        None => Ok(()),
+    }
+}
+
+/// Wraps a query in [`Q::Tolerant`] when its options ask for leniency or for `zero_terms_query: all`.
+fn tolerant(q: Q, opts: &J) -> Q {
+    let lenient = opts.get("lenient").and_then(|x| x.as_bool()).unwrap_or(false);
+    let zero_terms_all = opts
+        .get("zero_terms_query")
+        .and_then(|x| x.as_str())
+        .is_some_and(|z| z.eq_ignore_ascii_case("all"));
+    if lenient || zero_terms_all {
+        Q::Tolerant {
+            query: Box::new(q),
+            lenient,
+            zero_terms_all,
+        }
+    } else {
+        q
+    }
+}
+
 fn parse_q(v: &J) -> EsResult<Q> {
+    let q = parse_plain(v)?;
+    let named = v.as_object().and_then(|o| o.values().next()).and_then(query_name);
+    Ok(match named {
+        Some(name) => Q::Named {
+            name: name.to_string(),
+            query: Box::new(q),
+        },
+        None => q,
+    })
+}
+
+fn parse_plain(v: &J) -> EsResult<Q> {
     let o = v
         .as_object()
         .ok_or_else(|| EsError::parsing("query malformed, must start with start_object"))?;
@@ -366,14 +547,35 @@ fn parse_q(v: &J) -> EsResult<Q> {
         "term" => {
             let (field, p) = single_field(name, body)?;
             match p {
-                J::Object(m) => Q::Term {
-                    field,
-                    value: m
+                J::Object(m) => {
+                    only(name, m, &["value", "boost", "case_insensitive", "_name"])?;
+                    let value = m
                         .get("value")
                         .cloned()
-                        .ok_or_else(|| EsError::parsing("[term] query does not support value missing"))?,
-                    boost: boost_of(p),
-                },
+                        .ok_or_else(|| EsError::parsing("[term] query does not support value missing"))?;
+                    if m.get("case_insensitive").and_then(|x| x.as_bool()) == Some(true) {
+                        // the value as a pattern that matches only itself, in any letter case
+                        let mut pattern = String::new();
+                        for c in value_text(&value).chars() {
+                            if matches!(c, '*' | '?' | '\\') {
+                                pattern.push('\\');
+                            }
+                            pattern.push(c);
+                        }
+                        Q::MultiTerm {
+                            field,
+                            matcher: Arc::new(crate::multiterm::TermMatcher::wildcard(&pattern, true)),
+                            name: "term",
+                            boost: boost_of(p),
+                        }
+                    } else {
+                        Q::Term {
+                            field,
+                            value,
+                            boost: boost_of(p),
+                        }
+                    }
+                }
                 v => Q::Term {
                     field,
                     value: v.clone(),
@@ -384,10 +586,12 @@ fn parse_q(v: &J) -> EsResult<Q> {
         "terms" => {
             let bo = boost_of(body);
             let (field, p) = single_field(name, body)?;
-            let values = p
-                .as_array()
-                .cloned()
-                .ok_or_else(|| EsError::parsing("[terms] query does not support terms lookup by this server"))?;
+            // a lookup (`{index, id, path}`) has been replaced by its values on the coordinator (see `rewrite`)
+            let values = p.as_array().cloned().ok_or_else(|| {
+                EsError::parsing(
+                    "[terms] query requires an array of values or a terms lookup with [index], [id] and [path]",
+                )
+            })?;
             Q::Terms {
                 field,
                 values,
@@ -558,23 +762,26 @@ fn parse_q(v: &J) -> EsResult<Q> {
         "match" => {
             let (field, p) = single_field(name, body)?;
             match p {
-                J::Object(m) => Q::Match {
-                    field,
-                    query: m
-                        .get("query")
-                        .map(json_text)
-                        .ok_or_else(|| EsError::parsing("[match] requires query value"))?,
-                    and: m
-                        .get("operator")
-                        .and_then(|x| x.as_str())
-                        .is_some_and(|s| s.eq_ignore_ascii_case("and")),
-                    fuzz: parse_fuzz(m.get("fuzziness"))?,
-                    prefix_length: m.get("prefix_length").and_then(|x| x.as_u64()).unwrap_or(0) as usize,
-                    max_expansions: m.get("max_expansions").and_then(|x| x.as_u64()).unwrap_or(50) as usize,
-                    msm: m.get("minimum_should_match").cloned(),
-                    boost: boost_of(p),
-                    analyzer: m.get("analyzer").and_then(|x| x.as_str()).map(String::from),
-                },
+                J::Object(m) => tolerant(
+                    Q::Match {
+                        field,
+                        query: m
+                            .get("query")
+                            .map(json_text)
+                            .ok_or_else(|| EsError::parsing("[match] requires query value"))?,
+                        and: m
+                            .get("operator")
+                            .and_then(|x| x.as_str())
+                            .is_some_and(|s| s.eq_ignore_ascii_case("and")),
+                        fuzz: parse_fuzz(m.get("fuzziness"))?,
+                        prefix_length: m.get("prefix_length").and_then(|x| x.as_u64()).unwrap_or(0) as usize,
+                        max_expansions: m.get("max_expansions").and_then(|x| x.as_u64()).unwrap_or(50) as usize,
+                        msm: m.get("minimum_should_match").cloned(),
+                        boost: boost_of(p),
+                        analyzer: m.get("analyzer").and_then(|x| x.as_str()).map(String::from),
+                    },
+                    p,
+                ),
                 v => Q::Match {
                     field,
                     query: json_text(v),
@@ -626,33 +833,76 @@ fn parse_q(v: &J) -> EsResult<Q> {
                 boost: boost_of(p),
             }
         }
-        "multi_match" => {
+        "multi_match" | "combined_fields" => {
+            let o = body
+                .as_object()
+                .ok_or_else(|| EsError::parsing(format!("[{name}] query malformed")))?;
+            only(
+                name,
+                o,
+                &[
+                    "query",
+                    "fields",
+                    "type",
+                    "operator",
+                    "minimum_should_match",
+                    "fuzziness",
+                    "prefix_length",
+                    "max_expansions",
+                    "fuzzy_transpositions",
+                    "fuzzy_rewrite",
+                    "tie_breaker",
+                    "slop",
+                    "analyzer",
+                    "lenient",
+                    "zero_terms_query",
+                    "auto_generate_synonyms_phrase_query",
+                    "boost",
+                    "_name",
+                ],
+            )?;
             let query = body
                 .get("query")
                 .map(json_text)
-                .ok_or_else(|| EsError::parsing("[multi_match] requires query"))?;
-            let fields = body
-                .get("fields")
-                .and_then(|f| f.as_array())
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|x| x.as_str())
-                        .map(|s| match s.split_once('^') {
-                            Some((f, b)) => (f.to_string(), b.parse().unwrap_or(1.0)),
-                            None => (s.to_string(), 1.0),
-                        })
-                        .collect()
-                })
-                .unwrap_or_else(|| vec![("*".to_string(), 1.0)]);
-            let typ = body
-                .get("type")
-                .and_then(|x| x.as_str())
-                .unwrap_or("best_fields")
-                .to_string();
-            if !matches!(typ.as_str(), "best_fields" | "most_fields" | "bool_prefix" | "phrase") {
-                return Err(EsError::unsupported(format!("multi_match type [{typ}]")));
+                .ok_or_else(|| EsError::parsing(format!("[{name}] requires query")))?;
+            let field_spec = |s: &str| match s.split_once('^') {
+                Some((f, b)) => (f.to_string(), b.parse().unwrap_or(1.0)),
+                None => (s.to_string(), 1.0),
+            };
+            let fields = match body.get("fields") {
+                Some(J::Array(a)) => a.iter().filter_map(|x| x.as_str()).map(field_spec).collect(),
+                Some(J::String(f)) => vec![field_spec(f)],
+                _ => vec![("*".to_string(), 1.0)],
+            };
+            let typ = if name == "combined_fields" {
+                "combined_fields".to_string()
+            } else {
+                body.get("type")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("best_fields")
+                    .to_string()
+            };
+            if !matches!(
+                typ.as_str(),
+                "best_fields"
+                    | "most_fields"
+                    | "bool_prefix"
+                    | "phrase"
+                    | "phrase_prefix"
+                    | "cross_fields"
+                    | "combined_fields"
+            ) {
+                return Err(EsError::new(
+                    400,
+                    "parse_exception",
+                    format!("failed to parse [multi_match] query type [{typ}]. unknown type."),
+                ));
             }
-            Q::MultiMatch {
+            let fuzz = parse_fuzz(body.get("fuzziness"))?;
+            if !matches!(fuzz, Fuzz::None) && matches!(typ.as_str(), "cross_fields" | "phrase" | "phrase_prefix") {
+                return Err(EsError::illegal(format!("Fuzziness not allowed for type [{typ}]")));
+            }
+            let q = Q::MultiMatch {
                 fields,
                 query,
                 typ,
@@ -660,11 +910,18 @@ fn parse_q(v: &J) -> EsResult<Q> {
                     .get("operator")
                     .and_then(|x| x.as_str())
                     .is_some_and(|s| s.eq_ignore_ascii_case("and")),
-                fuzz: parse_fuzz(body.get("fuzziness"))?,
+                fuzz,
                 prefix_length: body.get("prefix_length").and_then(|x| x.as_u64()).unwrap_or(0) as usize,
                 tie: body.get("tie_breaker").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
                 boost: boost_of(body),
-            }
+                more: Arc::new(MultiMatchMore {
+                    msm: body.get("minimum_should_match").cloned(),
+                    slop: body.get("slop").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+                    max_expansions: body.get("max_expansions").and_then(|x| x.as_u64()).unwrap_or(50) as usize,
+                    analyzer: body.get("analyzer").and_then(|x| x.as_str()).map(String::from),
+                }),
+            };
+            tolerant(q, body)
         }
         "geo_bounding_box" => {
             let (field, p) = geo_field(name, body, &["validation_method", "type", "ignore_unmapped"])?;
@@ -758,31 +1015,244 @@ fn parse_q(v: &J) -> EsResult<Q> {
             }
         }
         "geo_shape" => {
-            let (field, p) = single_field(name, body)?;
+            let (field, p) = geo_field(name, body, &["ignore_unmapped"])?;
+            // a reference to a stored shape has been replaced by the shape on the coordinator (see `rewrite`)
             let shape = p
                 .get("shape")
-                .ok_or_else(|| EsError::unsupported("geo_shape with indexed_shape"))?;
+                .ok_or_else(|| EsError::parsing("[geo_shape] requires [shape] or [indexed_shape]"))?;
             let rings =
                 crate::index::parse_shape(shape).ok_or_else(|| EsError::parsing("failed to parse geo_shape shape"))?;
+            let relation = p
+                .get("relation")
+                .and_then(|x| x.as_str())
+                .unwrap_or("intersects")
+                .to_ascii_lowercase();
+            if !matches!(relation.as_str(), "intersects" | "disjoint" | "within" | "contains") {
+                return Err(EsError::illegal(format!("Unknown shape operation [{relation}]")));
+            }
+            Q::GeoShape { field, rings, relation }
+        }
+        "geo_polygon" => {
+            // deprecated in Elasticsearch in favour of geo_shape, which is what it runs as
+            let (field, p) = geo_field(name, body, &["validation_method", "ignore_unmapped"])?;
+            let mut ring: Vec<(f64, f64)> = p
+                .get("points")
+                .and_then(|x| x.as_array())
+                .ok_or_else(|| EsError::parsing("[geo_polygon] requires [points]"))?
+                .iter()
+                .map(|pt| crate::geo::parse_point(pt).map(|(lat, lon)| (lon, lat)))
+                .collect::<Option<_>>()
+                .ok_or_else(|| EsError::parsing("[geo_polygon] malformed point"))?;
+            if ring.len() < 3 {
+                return Err(EsError::parsing("too few points defined for geo_polygon query"));
+            }
+            if ring.first() != ring.last() {
+                ring.push(ring[0]);
+            }
             Q::GeoShape {
                 field,
-                rings,
-                relation: p
-                    .get("relation")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("intersects")
-                    .to_string(),
+                rings: vec![vec![ring]],
+                relation: "intersects".into(),
             }
         }
         // ES queries that the server knows but does not execute
         "query_string" => crate::querystring::parse_query_string(body)?,
         "simple_query_string" => crate::querystring::parse_simple_query_string(body)?,
-        other @ ("nested" | "has_child" | "has_parent" | "parent_id" | "function_score" | "script_score" | "script"
-        | "more_like_this" | "terms_set" | "intervals" | "boosting" | "geo_polygon" | "geo_grid"
-        | "distance_feature" | "rank_feature" | "knn" | "percolate" | "pinned" | "wrapper"
-        | "combined_fields" | "span_term" | "span_near" | "span_or" | "span_not" | "span_first"
-        | "span_multi" | "span_containing" | "span_within" | "field_masking_span" | "semantic"
-        | "sparse_vector" | "text_expansion" | "shape") => {
+        "boosting" => {
+            let o = body
+                .as_object()
+                .ok_or_else(|| EsError::parsing("[boosting] query malformed"))?;
+            only(name, o, &["positive", "negative", "negative_boost", "boost", "_name"])?;
+            let part = |k: &str| -> EsResult<Box<Q>> {
+                o.get(k)
+                    .map(parse_q)
+                    .transpose()?
+                    .map(Box::new)
+                    .ok_or_else(|| EsError::parsing(format!("[boosting] query requires '{k}' query to be set")))
+            };
+            let negative_boost = o
+                .get("negative_boost")
+                .and_then(|x| x.as_f64())
+                .ok_or_else(|| EsError::parsing("[boosting] query requires 'negative_boost' to be set"))?;
+            if negative_boost < 0.0 {
+                return Err(EsError::illegal(
+                    "query requires negativeBoost to be set to positive value",
+                ));
+            }
+            Q::Boosting {
+                positive: part("positive")?,
+                negative: part("negative")?,
+                negative_boost: negative_boost as f32,
+                boost: boost_of(body),
+            }
+        }
+        "terms_set" => {
+            let (field, p) = single_field(name, body)?;
+            let m = p
+                .as_object()
+                .ok_or_else(|| EsError::parsing("[terms_set] query malformed"))?;
+            only(
+                name,
+                m,
+                &[
+                    "terms",
+                    "minimum_should_match_field",
+                    "minimum_should_match_script",
+                    "minimum_should_match",
+                    "boost",
+                    "_name",
+                ],
+            )?;
+            let terms = m
+                .get("terms")
+                .and_then(|x| x.as_array())
+                .cloned()
+                .ok_or_else(|| EsError::parsing("[terms_set] query requires [terms]"))?;
+            let required = match (
+                m.get("minimum_should_match_field").and_then(|x| x.as_str()),
+                m.get("minimum_should_match_script"),
+                m.get("minimum_should_match"),
+            ) {
+                (Some(f), None, None) => crate::scorefn::Required::Field(f.to_string()),
+                (None, Some(s), None) => crate::scorefn::Required::Script(crate::script::Script::parse(s)?),
+                (None, None, Some(v)) => crate::scorefn::Required::Fixed(v.clone()),
+                (None, None, None) => {
+                    return Err(EsError::parsing(
+                        "No minimum should match has been specified: one of [minimum_should_match], [minimum_should_match_field], [minimum_should_match_script] is required",
+                    ))
+                }
+                _ => {
+                    return Err(EsError::parsing(
+                        "[terms_set] query accepts only one of [minimum_should_match], [minimum_should_match_field], [minimum_should_match_script]",
+                    ))
+                }
+            };
+            Q::TermsSet {
+                field,
+                terms,
+                required: Arc::new(required),
+                boost: boost_of(p),
+            }
+        }
+        "function_score" => Q::FunctionScore(Arc::new(crate::scorefn::FunctionScore::parse(body)?)),
+        "script_score" => {
+            let o = body
+                .as_object()
+                .ok_or_else(|| EsError::parsing("[script_score] query malformed"))?;
+            only(name, o, &["query", "script", "min_score", "boost", "_name"])?;
+            Q::ScriptScore {
+                query: Box::new(parse_q(o.get("query").ok_or_else(|| {
+                    EsError::illegal("[script_score] requires [query]: script_score: query must not be null")
+                })?)?),
+                script: Arc::new(crate::script::Script::parse(
+                    o.get("script")
+                        .ok_or_else(|| EsError::illegal("script_score: script must not be null"))?,
+                )?),
+                min_score: o.get("min_score").and_then(|x| x.as_f64()).map(|x| x as f32),
+                boost: boost_of(body),
+            }
+        }
+        "script" => {
+            let o = body
+                .as_object()
+                .ok_or_else(|| EsError::parsing("[script] query malformed"))?;
+            only(name, o, &["script", "boost", "_name"])?;
+            Q::Script {
+                script: Arc::new(crate::script::Script::parse(
+                    o.get("script")
+                        .ok_or_else(|| EsError::illegal("script cannot be null"))?,
+                )?),
+                boost: boost_of(body),
+            }
+        }
+        "distance_feature" => {
+            let o = body
+                .as_object()
+                .ok_or_else(|| EsError::parsing("[distance_feature] query malformed"))?;
+            only(name, o, &["field", "origin", "pivot", "boost", "_name"])?;
+            let need = |k: &str| {
+                o.get(k)
+                    .cloned()
+                    .ok_or_else(|| EsError::parsing(format!("[distance_feature] query requires [{k}]")))
+            };
+            Q::DistanceFeature {
+                field: need("field")?
+                    .as_str()
+                    .ok_or_else(|| EsError::parsing("[distance_feature] [field] must be a string"))?
+                    .to_string(),
+                origin: need("origin")?,
+                pivot: need("pivot")?,
+                boost: boost_of(body),
+            }
+        }
+        "pinned" => {
+            let o = body
+                .as_object()
+                .ok_or_else(|| EsError::parsing("[pinned] query malformed"))?;
+            only(name, o, &["ids", "docs", "organic", "boost", "_name"])?;
+            let ids: Vec<String> = match (o.get("ids"), o.get("docs")) {
+                (Some(J::Array(a)), None) => a
+                    .iter()
+                    .map(|x| x.as_str().map(String::from).unwrap_or_else(|| x.to_string()))
+                    .collect(),
+                (None, Some(J::Array(a))) => a
+                    .iter()
+                    .filter_map(|d| d.get("_id").and_then(|x| x.as_str()).map(String::from))
+                    .collect(),
+                (None, None) => return Err(EsError::parsing("[pinned] query requires [ids] or [docs]")),
+                _ => return Err(EsError::parsing("[pinned] query accepts only one of [ids] and [docs]")),
+            };
+            if ids.len() > 100 {
+                return Err(EsError::illegal("[pinned] Max of 100 ids exceeded"));
+            }
+            Q::Pinned {
+                ids,
+                organic: Box::new(parse_q(
+                    o.get("organic")
+                        .ok_or_else(|| EsError::parsing("[pinned] query requires [organic]"))?,
+                )?),
+            }
+        }
+        "more_like_this" => Q::MoreLikeThis(Arc::new(crate::mlt::Mlt::parse(body)?)),
+        "wrapper" => {
+            let encoded = body
+                .get("query")
+                .and_then(|x| x.as_str())
+                .ok_or_else(|| EsError::parsing("[wrapper] query requires [query] as a base64 string"))?;
+            let bytes = crate::auth::base64_decode(encoded.trim())
+                .ok_or_else(|| EsError::parsing("[wrapper] [query] is not valid base64"))?;
+            let inner: J = serde_json::from_slice(&bytes)
+                .map_err(|e| EsError::parsing(format!("[wrapper] the wrapped query is not valid JSON: {e}")))?;
+            parse_q(&inner)?
+        }
+        "intervals" => Q::Positional(Arc::new(crate::spans::parse_intervals(body)?), {
+            // the boost is given next to the rule
+            body.as_object()
+                .and_then(|o| o.values().find(|v| v.is_object()))
+                .map_or(1.0, boost_of)
+        }),
+        span @ ("span_term" | "span_near" | "span_or" | "span_not" | "span_first" | "span_multi"
+        | "span_containing" | "span_within" | "field_masking_span") => {
+            let (field, query) = crate::spans::parse_span(span, body)?;
+            let boost = match span {
+                // the boost of a span_term is given inside its field object
+                "span_term" => body
+                    .as_object()
+                    .and_then(|o| o.values().find(|v| v.is_object()))
+                    .map_or(1.0, boost_of),
+                _ => boost_of(body),
+            };
+            Q::Positional(
+                Arc::new(crate::spans::Positional {
+                    field,
+                    query,
+                    interval_scoring: false,
+                }),
+                boost,
+            )
+        }
+        other @ ("nested" | "has_child" | "has_parent" | "parent_id" | "geo_grid" | "rank_feature" | "knn"
+        | "percolate" | "semantic" | "sparse_vector" | "text_expansion" | "shape") => {
             return Err(EsError::unsupported(format!("query [{other}]")))
         }
         other => return Err(EsError::parsing(format!("unknown query [{other}]"))),
@@ -1188,6 +1658,31 @@ impl<'a> ShardCtx<'a> {
                 need,
             )?,
             Q::BoolPrefix { field, query, boost } => self.eval_bool_prefix(st, field, query, *boost, need)?,
+            Q::Tolerant {
+                query,
+                lenient,
+                zero_terms_all,
+            } => {
+                if *zero_terms_all && self.analyzes_to_nothing(query)? {
+                    return Ok(filt(all_rows(st), 1.0));
+                }
+                match self.eval(query, st, scored) {
+                    // a value the field cannot hold: the clause matches nothing instead of failing the request
+                    Err(e)
+                        if *lenient
+                            && matches!(
+                                e.typ.as_str(),
+                                "number_format_exception" | "parse_exception" | "illegal_argument_exception"
+                            ) =>
+                    {
+                        Res {
+                            docs: RoaringBitmap::new(),
+                            scores: need.then(|| vec![0.0; rows as usize]),
+                        }
+                    }
+                    other => other?,
+                }
+            }
             Q::MultiMatch {
                 fields,
                 query,
@@ -1197,11 +1692,15 @@ impl<'a> ShardCtx<'a> {
                 prefix_length,
                 tie,
                 boost,
+                more,
             } => {
                 let mut resolved: Vec<(String, f32)> = Vec::new();
                 for (f, b) in fields {
                     for d in self.mapping.matching(f) {
-                        if d.ty.is_text() || matches!(d.ty, FType::Keyword { .. }) {
+                        if d.shingle == 0 && (d.ty.is_text() || matches!(d.ty, FType::Keyword { .. })) {
+                            resolved.push((d.path.clone(), *b));
+                        } else if d.shingle != 0 && !f.contains('*') {
+                            // an internal subfield is searched only when it is named
                             resolved.push((d.path.clone(), *b));
                         }
                     }
@@ -1211,6 +1710,53 @@ impl<'a> ShardCtx<'a> {
                         docs: RoaringBitmap::new(),
                         scores: need.then(|| vec![0.0; rows as usize]),
                     });
+                }
+                if typ == "cross_fields" || typ == "combined_fields" {
+                    // term-centric: every term may be found in any of the fields
+                    let first = resolved
+                        .iter()
+                        .filter_map(|(f, _)| self.field(f))
+                        .find(|f| f.ty.is_text());
+                    let terms: Vec<String> = match first {
+                        Some(f) => self.search_analyzer(f, more.analyzer.as_deref())?.terms(query),
+                        None => vec![query.clone()],
+                    };
+                    let per_term: Vec<Q> = terms
+                        .iter()
+                        .map(|t| Q::DisMax {
+                            queries: resolved
+                                .iter()
+                                .map(|(f, b)| Q::Term {
+                                    field: f.clone(),
+                                    value: J::String(t.clone()),
+                                    boost: *b,
+                                })
+                                .collect(),
+                            // combined_fields adds up the fields; cross_fields takes the best one
+                            tie: if typ == "combined_fields" { 1.0 } else { *tie },
+                            boost: 1.0,
+                        })
+                        .collect();
+                    let q = if *and {
+                        Q::Bool {
+                            must: per_term,
+                            filter: vec![],
+                            should: vec![],
+                            must_not: vec![],
+                            msm: None,
+                            boost: *boost,
+                        }
+                    } else {
+                        Q::Bool {
+                            must: vec![],
+                            filter: vec![],
+                            should: per_term,
+                            must_not: vec![],
+                            msm: more.msm.clone(),
+                            boost: *boost,
+                        }
+                    };
+                    return self.eval(&q, st, scored);
                 }
                 let parts: Vec<Q> = resolved
                     .iter()
@@ -1223,9 +1769,17 @@ impl<'a> ShardCtx<'a> {
                         "phrase" => Q::MatchPhrase {
                             field: f.clone(),
                             query: query.clone(),
-                            slop: 0,
+                            slop: more.slop,
                             boost: *b,
-                            analyzer: None,
+                            analyzer: more.analyzer.clone(),
+                        },
+                        "phrase_prefix" => Q::MatchPhrasePrefix {
+                            field: f.clone(),
+                            query: query.clone(),
+                            slop: more.slop,
+                            max_expansions: more.max_expansions,
+                            boost: *b,
+                            analyzer: more.analyzer.clone(),
                         },
                         _ => Q::Match {
                             field: f.clone(),
@@ -1233,10 +1787,10 @@ impl<'a> ShardCtx<'a> {
                             and: *and,
                             fuzz: fuzz.clone(),
                             prefix_length: *prefix_length,
-                            max_expansions: 50,
-                            msm: None,
+                            max_expansions: more.max_expansions,
+                            msm: more.msm.clone(),
                             boost: *b,
-                            analyzer: None,
+                            analyzer: more.analyzer.clone(),
                         },
                     })
                     .collect();
@@ -1311,6 +1865,39 @@ impl<'a> ShardCtx<'a> {
                 }
                 filt(docs, 1.0)
             }
+            Q::Named { query, .. } => return self.eval(query, st, scored),
+            Q::Boosting {
+                positive,
+                negative,
+                negative_boost,
+                boost,
+            } => crate::scorefn::eval_boosting(self, positive, negative, *negative_boost, *boost, st, need)?,
+            Q::TermsSet {
+                field,
+                terms,
+                required,
+                boost,
+            } => crate::scorefn::eval_terms_set(self, field, terms, required, *boost, st, need)?,
+            Q::FunctionScore(fs) => crate::scorefn::eval_function_score(self, fs, st, need)?,
+            Q::ScriptScore {
+                query,
+                script,
+                min_score,
+                boost,
+            } => crate::scorefn::eval_script_score(self, query, script, *min_score, *boost, st, need)?,
+            Q::Script { script, boost } => filt(crate::scorefn::eval_script_filter(self, script, st)?, *boost),
+            Q::DistanceFeature {
+                field,
+                origin,
+                pivot,
+                boost,
+            } => crate::scorefn::eval_distance_feature(self, field, origin, pivot, *boost, st, need)?,
+            Q::Pinned { ids, organic } => crate::scorefn::eval_pinned(self, ids, organic, st, need)?,
+            Q::MoreLikeThis(m) => {
+                let q = self.expand_once(Arc::as_ptr(m) as usize, || m.expand(self))?;
+                return self.eval(&q, st, scored);
+            }
+            Q::Positional(p, boost) => crate::spans::eval(self, p, *boost, st, need)?,
             Q::GeoDistance {
                 field,
                 lat,
@@ -1359,22 +1946,71 @@ impl<'a> ShardCtx<'a> {
                 filt(docs, *boost)
             }
             Q::GeoShape { field, rings, relation } => {
-                if relation != "intersects" {
-                    return Err(EsError::unsupported(format!("geo_shape relation [{relation}]")));
-                }
                 let mut docs = RoaringBitmap::new();
-                if let Some(f) = self.field(field) {
-                    let (a, b, c, d) = crate::geo::bbox(rings);
-                    if let Some(sh) = st.seg.shapes.get(&f.path) {
+                let Some(f) = self.field(field) else {
+                    return Ok(filt(docs, 1.0));
+                };
+                let (a, b, c, d) = crate::geo::bbox(rings);
+                // per document: does its geometry relate to the query shape (before `disjoint` inverts it)
+                let disjoint = relation == "disjoint";
+                match f.ty {
+                    FType::GeoPoint => {
+                        // a point intersects a shape when it lies in it, and is then within it too; a point
+                        // contains only the query that is this very point
+                        let (la, lo) = (st.seg.dv(f.col)?, st.seg.dv(f.col + 1)?);
+                        let query_point = match rings.as_slice() {
+                            [poly] if poly.len() == 1 && poly[0].len() == 1 => Some(poly[0][0]),
+                            _ => None,
+                        };
                         for r in 0..rows {
-                            if st.live(r) {
+                            if !st.live(r) {
+                                continue;
+                            }
+                            if let (Some(lat), Some(lon)) = (la.f64(r as usize), lo.f64(r as usize)) {
+                                let hit = match relation.as_str() {
+                                    "contains" => query_point == Some((lon, lat)),
+                                    _ => {
+                                        lat >= a
+                                            && lat <= b
+                                            && lon >= c
+                                            && lon <= d
+                                            && crate::geo::point_in_shape(lat, lon, rings)
+                                    }
+                                };
+                                if hit != disjoint {
+                                    docs.insert(r);
+                                }
+                            }
+                        }
+                    }
+                    FType::GeoShape => {
+                        if let Some(sh) = st.seg.shapes.get(&f.path) {
+                            for r in 0..rows {
+                                if !st.live(r) {
+                                    continue;
+                                }
                                 if let Some(Some(x)) = sh.get(r as usize) {
-                                    if crate::geo::shapes_intersect(x, rings, (a, b, c, d)) {
+                                    let hit = match relation.as_str() {
+                                        "within" => crate::geo::shape_within(x, rings),
+                                        "contains" => crate::geo::shape_within(rings, x),
+                                        _ => crate::geo::shapes_intersect(x, rings, (a, b, c, d)),
+                                    };
+                                    if hit != disjoint {
                                         docs.insert(r);
                                     }
                                 }
                             }
                         }
+                    }
+                    _ => {
+                        return Err(EsError::new(
+                            400,
+                            "query_shard_exception",
+                            format!(
+                                "Field [{field}] is of unsupported type [{}] for [geo_shape] query",
+                                f.ty.name()
+                            ),
+                        ))
                     }
                 }
                 filt(docs, 1.0)
@@ -2074,6 +2710,66 @@ impl<'a> ShardCtx<'a> {
         parts.finish(and, msm)
     }
 
+    /// Whether the text of a full-text query has no terms after analysis (only stop words, punctuation).
+    fn analyzes_to_nothing(&self, q: &Q) -> EsResult<bool> {
+        let empty = |field: &str, text: &str, analyzer: Option<&str>| -> EsResult<bool> {
+            match self.field(field).filter(|f| f.ty.is_text()) {
+                Some(f) => Ok(self.search_analyzer(f, analyzer)?.terms(text).is_empty()),
+                None => Ok(false),
+            }
+        };
+        match q {
+            Q::Match {
+                field, query, analyzer, ..
+            }
+            | Q::MatchPhrase {
+                field, query, analyzer, ..
+            }
+            | Q::MatchPhrasePrefix {
+                field, query, analyzer, ..
+            } => empty(field, query, analyzer.as_deref()),
+            Q::MultiMatch {
+                fields, query, more, ..
+            } => {
+                let mut any = false;
+                for (pat, _) in fields {
+                    for f in self.mapping.matching(pat) {
+                        if f.ty.is_text() {
+                            any = true;
+                            if !empty(&f.path, query, more.analyzer.as_deref())? {
+                                return Ok(false);
+                            }
+                        }
+                    }
+                }
+                Ok(any)
+            }
+            Q::Named { query, .. } => self.analyzes_to_nothing(query),
+            _ => Ok(false),
+        }
+    }
+
+    /// A query that stands for other queries on this shard (by the address of its definition): expanded
+    /// once per request, evaluated on every segment.
+    pub(crate) fn expand_once(&self, key: usize, build: impl FnOnce() -> EsResult<Q>) -> EsResult<Arc<Q>> {
+        if let Some(q) = self.expanded.lock().ok().and_then(|m| m.get(&key).cloned()) {
+            return Ok(q);
+        }
+        let q = build()?;
+        let mut clauses = 0usize;
+        check_limits(&q, 0, &mut clauses)?;
+        let q = Arc::new(q);
+        if let Ok(mut m) = self.expanded.lock() {
+            m.insert(key, q.clone());
+        }
+        Ok(q)
+    }
+
+    /// Documents of the shard that hold a keyword value.
+    pub(crate) fn keyword_doc_freq(&self, f: &FieldDef, value: &str) -> EsResult<u64> {
+        Ok(self.keyword_term_stats(f, value)?.0)
+    }
+
     /// The ordinary queries a query string stands for in this index.
     pub(crate) fn query_string(
         &self,
@@ -2689,7 +3385,7 @@ fn value_text(v: &J) -> String {
 }
 
 /// minimum_should_match: integer, negative, percentage.
-fn parse_msm(v: &J, n: i64) -> EsResult<i64> {
+pub(crate) fn parse_msm(v: &J, n: i64) -> EsResult<i64> {
     let s = match v {
         J::Number(x) => x.to_string(),
         J::String(s) => s.trim().to_string(),
@@ -3069,6 +3765,16 @@ pub fn highlight_terms(q: &Q, field: &str, ctx: &ShardCtx<'_>, out: &mut Vec<Str
         }
         Q::Prefix { field: f, value, .. } if f == field => out.push(format!("{value}*")),
         Q::QueryString { ast, opts } => highlight_terms(&*ctx.query_string(ast, opts)?, field, ctx, out)?,
+        Q::Named { query, .. } | Q::ScriptScore { query, .. } | Q::Tolerant { query, .. } => {
+            highlight_terms(query, field, ctx, out)?
+        }
+        Q::Boosting { positive, .. } => highlight_terms(positive, field, ctx, out)?,
+        Q::Pinned { organic, .. } => highlight_terms(organic, field, ctx, out)?,
+        Q::FunctionScore(fs) => highlight_terms(&fs.query, field, ctx, out)?,
+        Q::MoreLikeThis(m) => {
+            let q = ctx.expand_once(Arc::as_ptr(m) as usize, || m.expand(ctx))?;
+            highlight_terms(&q, field, ctx, out)?
+        }
         Q::MatchPhrasePrefix {
             field: f,
             query,

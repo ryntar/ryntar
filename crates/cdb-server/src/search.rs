@@ -780,6 +780,7 @@ impl SearchReq {
                 .as_ref()
                 .is_some_and(|a| a.to_string().contains("\"top_hits\""));
         self.min_score.is_some()
+            || self.query.forces_scores()
             || (hits
                 && (!self.explicit_sort
                     || self.track_scores
@@ -2137,6 +2138,16 @@ fn query_type(q: &Q) -> &'static str {
         Q::Fuzzy { .. } => "FuzzyQuery",
         Q::Ids(_) => "TermInSetQuery",
         Q::GeoBox { .. } | Q::GeoShape { .. } | Q::GeoDistance { .. } => "IndexOrDocValuesQuery",
+        Q::Named { query, .. } | Q::Tolerant { query, .. } => query_type(query),
+        Q::Boosting { .. } => "FunctionScoreQuery",
+        Q::TermsSet { .. } => "CoveringQuery",
+        Q::FunctionScore(_) => "FunctionScoreQuery",
+        Q::ScriptScore { .. } => "ScriptScoreQuery",
+        Q::Script { .. } => "ScriptQuery",
+        Q::DistanceFeature { .. } => "DistanceFeatureQuery",
+        Q::Pinned { .. } => "DisjunctionMaxQuery",
+        Q::MoreLikeThis(_) => "BooleanQuery",
+        Q::Positional(..) => "SpanNearQuery",
     }
 }
 
@@ -2217,6 +2228,15 @@ pub fn fetch(targets: &[Target], page: &[Cand], req: &SearchReq, specs: &[SortSp
         Stored::Listed { source } => source && !matches!(req.source, SourceFilter::None),
     };
     let extras = !req.fields.is_empty() || !req.docvalue_fields.is_empty();
+    // named queries (`_name`) and, per segment, the rows each of them matches
+    let named: Vec<(&str, &Q)> = req
+        .query
+        .named()
+        .into_iter()
+        .chain(req.post_filter.iter().flat_map(|q| q.named()))
+        .collect();
+    let mut named_rows: std::collections::HashMap<(usize, usize, usize), RoaringBitmap> =
+        std::collections::HashMap::new();
     for c in page {
         let t = &targets[c.shard_idx];
         let st = &t.snap.segs[c.seg];
@@ -2309,6 +2329,24 @@ pub fn fetch(targets: &[Target], page: &[Cand], req: &SearchReq, specs: &[SortSp
         }
         if !fields.is_empty() {
             h.insert("fields".into(), J::Object(fields));
+        }
+        if !named.is_empty() {
+            let mapping = t.index.mapping();
+            let ctx = ShardCtx::new(&t.index, &t.snap, &mapping, false);
+            let mut matched = Vec::new();
+            for (i, (name, q)) in named.iter().enumerate() {
+                let key = (i, c.shard_idx, c.seg);
+                let rows = match named_rows.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(e) => e.insert(ctx.eval(q, st, false)?.docs),
+                };
+                if rows.contains(c.row) {
+                    matched.push(J::String(name.to_string()));
+                }
+            }
+            if !matched.is_empty() {
+                h.insert("matched_queries".into(), J::Array(matched));
+            }
         }
         if let Some(hl) = &req.highlight {
             let mapping = t.index.mapping();

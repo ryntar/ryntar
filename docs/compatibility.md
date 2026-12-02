@@ -116,9 +116,25 @@ A buffer larger than 48 MB is flushed into an unpublished segment (visibility do
 all of these on `_id` too (`range` on `_id` is an error, as in ES), `constant_score`, `dis_max`, `match`
 (operator, `minimum_should_match`, `fuzziness` AUTO / AUTO:l,h / 0..2, `prefix_length`, `max_expansions`, analyzer, synonyms),
 `match_phrase` (slop), `match_phrase_prefix` (`slop`, `max_expansions`), `match_bool_prefix`, `multi_match` (`best_fields`, `most_fields`, `phrase`, `bool_prefix`,
-`tie_breaker`, `^boost`, field wildcards), `geo_bounding_box` (corners as two opposite points, four edges or WKT
-`BBOX`), `geo_distance` (`distance` with units, `distance_type` arc / plane), `geo_shape` (`intersects`,
-envelope/polygon). A point is accepted as `{lat, lon}`, `[lon, lat]`, `"lat,lon"`, a geohash, WKT `POINT` or GeoJSON.
+`phrase_prefix`, `cross_fields`, `tie_breaker`, `minimum_should_match`, `slop`, `analyzer`, `^boost`, field
+wildcards), `combined_fields`, `geo_bounding_box` (corners as two opposite points, four edges or WKT `BBOX`),
+`geo_distance` (`distance` with units, `distance_type` arc / plane), `geo_shape` on shape and point fields
+(`intersects`, `disjoint`, `within`, `contains`; envelope / polygon / point; `indexed_shape`), `geo_polygon`.
+A point is accepted as `{lat, lon}`, `[lon, lat]`, `"lat,lon"`, a geohash, WKT `POINT` or GeoJSON.
+
+Compound and scoring queries: `boosting`, `function_score` (`weight`, `field_value_factor` with every modifier,
+`script_score`, `random_score`, decay `gauss` / `exp` / `linear` over numbers, dates and points; per-function
+`filter`; `score_mode`, `boost_mode`, `max_boost`, `min_score`), `script_score` (`min_score`), `script`,
+`distance_feature` (dates and points), `pinned` (`ids` / `docs`), `terms_set` (`minimum_should_match_field`,
+`_script`, or a constant), `more_like_this` (texts, artificial documents and stored documents; all the term
+selection parameters), `wrapper`, `terms` lookup (`index`, `id`, `path`). `term` takes `case_insensitive`; `match`
+and `multi_match` take `lenient` and `zero_terms_query`. A query with a `_name` is reported in the
+`matched_queries` of the hits it matches.
+
+Positional queries: `span_term`, `span_near`, `span_or`, `span_not` (`pre`, `post`, `dist`), `span_first`,
+`span_containing`, `span_within`, `span_multi` (over `prefix`, `wildcard`, `regexp`), and `intervals` (`match`,
+`prefix`, `wildcard`, `regexp`, `all_of`, `any_of` with `max_gaps`, `ordered` and the filters `containing`,
+`contained_by`, `not_containing`, `not_contained_by`, `overlapping`, `not_overlapping`, `before`, `after`).
 
 Search: `from`, `size`, `sort` (field asc/desc, `missing`, `mode` min / max / sum / avg / median, `_doc`,
 `_shard_doc`, `_score`, `_geo_distance` with `unit` / `mode` / `distance_type` / `ignore_unmapped`, `_script` of
@@ -155,9 +171,15 @@ in every field it can be a value of. A syntax error is 400 `query_shard_exceptio
 `simple_query_string`: `+ | -`, `"phrase"`, `prefix*`, `( )`, `term~N`, `"phrase"~N`; `fields`,
 `default_operator`, `analyzer`, `lenient`, `minimum_should_match`; never a syntax error.
 
-Not supported: `nested`, `function_score`, `script_score`, `knn`, span queries — a "not supported" error;
-`query_string` types `cross_fields`, `phrase_prefix`, `bool_prefix`;
-`simple_query_string` `flags` and `quote_field_suffix`.
+Not supported — a "not supported" error: `nested`, `has_child` / `has_parent` / `parent_id`, `knn`,
+`percolate`, `rank_feature`, `geo_grid`, `field_masking_span`, `span_multi` over `fuzzy`, intervals `fuzzy`
+and `use_field`; `query_string` types `cross_fields`, `phrase_prefix`, `bool_prefix`; `simple_query_string`
+`flags` and `quote_field_suffix`.
+
+Where scores differ from Elasticsearch by construction: `cross_fields` and `combined_fields` find the same
+documents but do not blend term statistics across fields (BM25F); `random_score` is a hash of the seed and the
+document id, so the order is repeatable but not the one Elasticsearch produces; span and interval scores follow
+the same formulas (sloppy-phrase frequency, interval saturation) over this server's own match enumeration.
 
 Limits (ES defaults): 4096 clauses per query (`indices.query.bool.max_clause_count`), nesting depth 30
 (`indices.query.bool.max_nested_depth`), 65536 values in `terms` (`index.max_terms_count`).
@@ -192,7 +214,8 @@ A single expression: numbers, strings, `true/false/null`, arithmetic `+ - * / %`
 comparisons, `&& || !`, ternary operator, `params.x` / `params['x']`, `doc['f'].value` / `doc.f.value` (numbers,
 booleans, keywords; a date is its epoch milliseconds, also as `.value.millis`), `doc['f'].size()`, `doc['f'].empty`,
 `doc.containsKey('f')`, `_score`, `bucket_script` path variables, `Math.abs/min/max/round/floor/ceil/sqrt/pow/log`.
-Used by `script_fields`, `_script` sorting and `bucket_script`. Anything else is a "not supported" error. A script is limited to 65535 characters
+Used by `script_fields`, `_script` sorting, `bucket_script`, the `script` and `script_score` queries,
+`function_score` and `terms_set`. Anything else is a "not supported" error. A script is limited to 65535 characters
 (`script.max_size_in_bytes`) and 200 levels of nesting.
 
 ## Text analysis

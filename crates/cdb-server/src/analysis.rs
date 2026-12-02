@@ -502,6 +502,13 @@ pub fn builtin(name: &str) -> Option<Analyzer> {
             filters: vec![Filter::Lowercase],
             approximate: true,
         },
+        // the `simple` analyzer followed by the English stop words
+        "stop" => Analyzer {
+            name: name.into(),
+            tokenizer: Tokenizer::Standard { max_len: 255 },
+            filters: vec![Filter::Lowercase, Filter::Stop(Arc::new(crate::stem::english_stop()))],
+            approximate: true,
+        },
         "whitespace" => Analyzer {
             name: name.into(),
             tokenizer: Tokenizer::Whitespace,

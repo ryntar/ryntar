@@ -78,15 +78,88 @@ impl Pred {
     }
 }
 
-fn add_block_bits(sel: &mut RoaringBitmap, base: u32, bits: &Bitmap) {
-    if bits.none() {
-        return;
+/// Rows a predicate selects in a segment, gathered block by block.
+///
+/// Whole blocks and row lists go straight into a `RoaringBitmap`. Blocks that arrive as bit sets are first
+/// collected into one plain bitmap (a word per 64 rows) and turned into containers in a single pass at the
+/// end: inserting the set bits one at a time costs a container check per bit, which made the cost of a
+/// predicate depend on how the compiler happened to inline that check.
+struct RowSet {
+    /// whole blocks and row lists, in row order
+    sel: RoaringBitmap,
+    /// bit sets of partially matching blocks; allocated on first use
+    words: Vec<u64>,
+    /// the words that were written: `lo..hi`
+    lo: usize,
+    hi: usize,
+    rows: u32,
+}
+
+impl RowSet {
+    fn new(rows: u32) -> RowSet {
+        RowSet {
+            sel: RoaringBitmap::new(),
+            words: Vec::new(),
+            lo: usize::MAX,
+            hi: 0,
+            rows,
+        }
     }
-    if bits.all() {
-        sel.insert_range(base..base + bits.len() as u32);
-        return;
+
+    fn add_range(&mut self, r: std::ops::Range<u32>) {
+        self.sel.insert_range(r);
     }
-    let _ = sel.append(bits.iter_ones().map(|i| base + i as u32));
+
+    /// Rows in ascending order, all after the rows added so far through `add_range` / `add_rows`.
+    fn add_rows(&mut self, rows: impl IntoIterator<Item = u32>) {
+        let _ = self.sel.append(rows);
+    }
+
+    fn add_row(&mut self, row: u32) {
+        self.sel.push(row);
+    }
+
+    /// The set bits of `bits` are rows `base + i`.
+    fn add_bits(&mut self, base: u32, bits: &Bitmap) {
+        if bits.none() {
+            return;
+        }
+        if bits.all() {
+            self.sel.insert_range(base..base + bits.len() as u32);
+            return;
+        }
+        if self.words.is_empty() {
+            // one word past the end takes the spill of a block that does not start on a word boundary
+            self.words = vec![0u64; (self.rows as usize).div_ceil(64) + 1];
+        }
+        let (first, shift) = ((base / 64) as usize, base % 64);
+        let src = bits.words();
+        if shift == 0 {
+            for (dst, w) in self.words[first..first + src.len()].iter_mut().zip(src) {
+                *dst |= *w;
+            }
+        } else {
+            for (i, w) in src.iter().enumerate() {
+                self.words[first + i] |= *w << shift;
+                self.words[first + i + 1] |= *w >> (64 - shift);
+            }
+        }
+        self.lo = self.lo.min(first);
+        self.hi = self.hi.max(first + src.len() + (shift != 0) as usize);
+    }
+
+    fn finish(mut self) -> RoaringBitmap {
+        if self.lo >= self.hi {
+            return self.sel;
+        }
+        let span = &self.words[self.lo..self.hi.min(self.words.len())];
+        let mut bytes = Vec::with_capacity(span.len() * 8);
+        for w in span {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        self.sel |= RoaringBitmap::from_lsb0_bytes((self.lo * 64) as u32, &bytes);
+        self.sel
+    }
 }
 
 impl SegmentView {
@@ -202,14 +275,14 @@ impl SegmentView {
     }
 
     fn eval_exists(&self, col: u32, restrict: Option<&RoaringBitmap>) -> Result<RoaringBitmap> {
-        let mut sel = RoaringBitmap::new();
+        let mut sel = RowSet::new(self.num_rows());
         let Some(meta) = self.reader.column(col)? else {
-            return Ok(sel);
+            return Ok(sel.finish());
         };
         for (b, bm) in meta.blocks.iter().enumerate() {
             let r = self.block_range(b);
             if bm.null_count == 0 {
-                sel.insert_range(r);
+                sel.add_range(r);
             } else if (bm.null_count as usize) < r.len() && Self::has_candidates(restrict, r.clone()) {
                 let blk = self.reader.block(&meta, b)?;
                 if let Some(rs) = restrict.filter(|rs| rs.range_cardinality(r.clone()) * 16 <= r.len() as u64) {
@@ -221,15 +294,15 @@ impl SegmentView {
                             blk.get_i64(i)?.is_some()
                         };
                         if present {
-                            sel.push(row);
+                            sel.add_row(row);
                         }
                     }
                 } else if let Some(v) = blk.validity() {
-                    add_block_bits(&mut sel, r.start, &v);
+                    sel.add_bits(r.start, &v);
                 }
             }
         }
-        Ok(sel)
+        Ok(sel.finish())
     }
 
     /// Column block scan with min/max pruning: `overlap(min, max)` says whether a block may
@@ -301,21 +374,17 @@ impl SegmentView {
             let mut sc = Scratch::default();
             (0..nb).map(|b| one(b, &mut sc)).collect()
         };
-        let mut sel = RoaringBitmap::new();
+        let mut sel = RowSet::new(self.num_rows());
         for (b, o) in outs.into_iter().enumerate() {
             let r = self.block_range(b);
             match o? {
                 Out::Skip => {}
-                Out::Full => {
-                    sel.insert_range(r);
-                }
-                Out::Bits(bits) => add_block_bits(&mut sel, r.start, &bits),
-                Out::Rows(rows) => {
-                    let _ = sel.append(rows);
-                }
+                Out::Full => sel.add_range(r),
+                Out::Bits(bits) => sel.add_bits(r.start, &bits),
+                Out::Rows(rows) => sel.add_rows(rows),
             }
         }
-        Ok(sel)
+        Ok(sel.finish())
     }
 
     fn eval_in(&self, col: u32, values: &[Value], restrict: Option<&RoaringBitmap>) -> Result<RoaringBitmap> {
@@ -595,16 +664,16 @@ impl SegmentView {
             return Err(Error::invalid("filter expression must be boolean"));
         }
         let mut ev = compiled.evaluator();
-        let mut sel = RoaringBitmap::new();
+        let mut sel = RowSet::new(self.num_rows());
         for b in 0..self.reader.num_blocks() {
             let r = self.block_range(b);
             if !Self::has_candidates(restrict, r.clone()) {
                 continue;
             }
             let bits = ev.eval_bool_block(self, b)?;
-            add_block_bits(&mut sel, r.start, &bits);
+            sel.add_bits(r.start, &bits);
         }
-        Ok(sel)
+        Ok(sel.finish())
     }
 
     /// Cell value (point access) — late materialization of the result page.
@@ -634,5 +703,43 @@ impl SegmentView {
             ColType::F64 => blk.get_f64(r)?.map(f64_key),
             _ => blk.get_i64(r)?.map(i64_key),
         })
+    }
+}
+
+#[cfg(test)]
+mod row_set_tests {
+    use super::*;
+
+    /// Any mix of whole blocks, bit sets (aligned or not) and row lists gives the rows that were added.
+    #[test]
+    fn row_set_matches_a_plain_set() {
+        let rows = 1000u32;
+        let mut expect = std::collections::BTreeSet::new();
+        let mut set = RowSet::new(rows);
+        // a whole block
+        set.add_range(0..100);
+        expect.extend(0..100u32);
+        // a bit set that starts off a word boundary: every third row of 100..290
+        let mut bits = Bitmap::new(190, false);
+        for i in (0..190).step_by(3) {
+            bits.set(i);
+            expect.insert(100 + i as u32);
+        }
+        set.add_bits(100, &bits);
+        // an empty and a full bit set
+        set.add_bits(300, &Bitmap::new(64, false));
+        set.add_bits(320, &Bitmap::new(64, true));
+        expect.extend(320..384u32);
+        // a row list, then the last partial block up to the final row
+        set.add_rows([500u32, 501, 777]);
+        expect.extend([500u32, 501, 777]);
+        let mut tail = Bitmap::new(40, false);
+        tail.set(0);
+        tail.set(39);
+        set.add_bits(960, &tail);
+        expect.extend([960u32, 999]);
+        let got: Vec<u32> = set.finish().iter().collect();
+        assert_eq!(got, expect.into_iter().collect::<Vec<_>>());
+        assert!(RowSet::new(10).finish().is_empty());
     }
 }

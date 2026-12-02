@@ -1717,9 +1717,9 @@ impl Server {
 
     fn search(&self, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
         let t0 = Instant::now();
-        let body = self.search_body(req)?;
+        let mut body = self.search_body(req)?;
+        crate::rewrite::rewrite(self, &mut body, idx.copied())?;
         let pit = body.get("pit").cloned();
-        let mut body = body;
         if let Some(o) = body.as_object_mut() {
             o.remove("pit");
         }
@@ -2020,10 +2020,9 @@ impl Server {
         let q = crate::querystring::from_url(&req.query)
             .or_else(|| body.get("query").cloned())
             .unwrap_or(json!({"match_all": {}}));
-        let sreq = SearchReq::parse(
-            &json!({"query": q, "size": 0, "track_total_hits": true, "sort": ["_doc"]}),
-            &[],
-        )?;
+        let mut count_body = json!({"query": q, "size": 0, "track_total_hits": true, "sort": ["_doc"]});
+        crate::rewrite::rewrite(self, &mut count_body, idx.copied())?;
+        let sreq = SearchReq::parse(&count_body, &[])?;
         let targets = self.targets(idx.copied().unwrap_or("_all"), req)?;
         let (out, _) = search::search(&targets, &sreq, &self.pool)?;
         let n = out["hits"]["total"]["value"].as_u64().unwrap_or(0);
@@ -4609,6 +4608,535 @@ mod server_tests {
         );
         assert!(text("/_cat/templates").starts_with("tpl [x-*] 5"));
         assert_eq!(call(&s, "GET", "/_cat/bogus", "").0, 400);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn scores_by_id(r: &J) -> std::collections::HashMap<String, f64> {
+        r["hits"]["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| {
+                (
+                    h["_id"].as_str().unwrap().to_string(),
+                    h["_score"].as_f64().unwrap_or(f64::NAN),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn scoring_and_compound_queries() {
+        let (s, dir) = server();
+        seeded_options(&s);
+        let search = |body: J| call(&s, "POST", "/q/_search", &body.to_string());
+        let sorted_ids = |body: J| {
+            let (st, r) = search(body);
+            assert_eq!(st, 200, "{r}");
+            let mut ids = hit_ids(&r);
+            ids.sort();
+            ids
+        };
+        // boosting demotes what the negative query matches
+        let (_, r) = search(json!({"query": {"boosting": {"positive": {"match": {"t": "fox"}},
+            "negative": {"term": {"k": "k0"}}, "negative_boost": 0.01}}}));
+        assert_eq!(r["hits"]["total"]["value"], json!(6));
+        assert!(hit_ids(&r)[..3].iter().all(|i| i.parse::<u32>().unwrap() % 2 == 1));
+        assert_eq!(
+            search(json!({"query": {"boosting": {"positive": {"match_all": {}}}}})).0,
+            400
+        );
+        // terms_set: the number of terms a document needs comes from a field, a script or a constant
+        let ts = |need: J| {
+            let mut q = json!({"terms": ["k0", "k1"]});
+            q.as_object_mut().unwrap().extend(need.as_object().unwrap().clone());
+            sorted_ids(json!({"query": {"terms_set": {"k": q}}}))
+        };
+        assert_eq!(ts(json!({"minimum_should_match_field": "n"})), vec!["1"]);
+        assert_eq!(ts(json!({"minimum_should_match": 1})).len(), 6);
+        assert!(ts(json!({"minimum_should_match_script": {"source": "params.num_terms"}})).is_empty());
+        assert_eq!(
+            ts(json!({"minimum_should_match_script": {"source": "params.num_terms - 1"}})).len(),
+            6
+        );
+        assert_eq!(search(json!({"query": {"terms_set": {"k": {"terms": ["k0"]}}}})).0, 400);
+        // function_score: a field value replaces the score
+        let (_, r) = search(
+            json!({"query": {"function_score": {"field_value_factor": {"field": "n"}, "boost_mode": "replace"}}}),
+        );
+        assert_eq!(hit_ids(&r), vec!["6", "5", "4", "3", "2", "1"]);
+        assert_eq!(r["hits"]["max_score"], json!(6.0));
+        // filtered weights, summed; documents no function applies to keep factor 1
+        let fs = json!({"functions": [{"filter": {"term": {"k": "k0"}}, "weight": 10},
+            {"filter": {"range": {"n": {"gte": 6}}}, "weight": 5}], "score_mode": "sum", "boost_mode": "replace"});
+        let sc = scores_by_id(&search(json!({"query": {"function_score": fs.clone()}})).1);
+        // (document 2 holds the values 2 and 20, so both functions apply to it)
+        assert_eq!((sc["6"], sc["2"], sc["4"], sc["1"]), (15.0, 15.0, 10.0, 1.0));
+        let mut limited = fs.clone();
+        limited["max_boost"] = json!(12);
+        limited["min_score"] = json!(5);
+        let (_, r) = search(json!({"query": {"function_score": limited}, "size": 0, "track_total_hits": true}));
+        assert_eq!(r["hits"]["total"]["value"], json!(3));
+        // decay: full score at the origin, `decay` at one scale away
+        let sc = scores_by_id(&search(json!({"query": {"function_score": {"gauss": {"n": {"origin": 6, "scale": 2}}, "boost_mode": "replace"}}})).1);
+        assert!((sc["6"] - 1.0).abs() < 1e-6 && (sc["4"] - 0.5).abs() < 1e-6 && sc["5"] > sc["4"]);
+        let sc = scores_by_id(&search(json!({"query": {"function_score": {"linear": {"d": {"origin": "2026-01-06", "scale": "2d", "offset": "1d"}}, "boost_mode": "replace"}}})).1);
+        assert!((sc["6"] - 1.0).abs() < 1e-6 && (sc["5"] - 1.0).abs() < 1e-6 && (sc["3"] - 0.5).abs() < 1e-6);
+        let sc = scores_by_id(&search(json!({"query": {"function_score": {"exp": {"loc": {"origin": [-70, 41], "scale": "111.195km"}}, "boost_mode": "replace"}}})).1);
+        assert!((sc["1"] - 1.0).abs() < 1e-6 && (sc["2"] - 0.5).abs() < 1e-3);
+        // random_score is repeatable for a seed and stays in [0, 1)
+        let rnd = |seed: u32| {
+            scores_by_id(
+                &search(
+                    json!({"query": {"function_score": {"random_score": {"seed": seed}, "boost_mode": "replace"}}}),
+                )
+                .1,
+            )
+        };
+        assert_eq!(rnd(7), rnd(7));
+        assert_ne!(rnd(7), rnd(8));
+        assert!(rnd(7).values().all(|v| (0.0..1.0).contains(v)));
+        // a script function sees the query score
+        let sc = scores_by_id(&search(json!({"query": {"function_score": {"query": {"constant_score": {"filter": {"match_all": {}}, "boost": 3}},
+            "script_score": {"script": "_score + doc['n'].value"}, "boost_mode": "replace"}}})).1);
+        assert_eq!(sc["6"], 9.0);
+        assert_eq!(
+            search(json!({"query": {"function_score": {"field_value_factor": {"field": "zz"}}}})).0,
+            400
+        );
+        assert_eq!(search(json!({"query": {"function_score": {"field_value_factor": {"field": "zz", "missing": 2}, "boost_mode": "replace"}}, "size": 1})).1["hits"]["max_score"], json!(2.0));
+        // script_score and the script filter
+        let (_, r) = search(
+            json!({"query": {"script_score": {"query": {"match_all": {}}, "script": {"source": "doc['n'].value * params.f", "params": {"f": 2}}, "min_score": 9}}}),
+        );
+        assert_eq!(
+            (hit_ids(&r), &r["hits"]["max_score"]),
+            (vec!["6".to_string(), "5".to_string()], &json!(12.0))
+        );
+        assert_eq!(
+            search(json!({"query": {"script_score": {"query": {"match_all": {}}, "script": "0 - doc['n'].value"}}})).0,
+            400
+        );
+        assert_eq!(
+            sorted_ids(json!({"query": {"script": {"script": "doc['n'].value > 4 && doc['k'].value == 'k0'"}}})),
+            vec!["6"]
+        );
+        assert_eq!(
+            sorted_ids(
+                json!({"query": {"bool": {"filter": {"script": {"script": {"source": "doc['n'].size() > 1"}}}}}})
+            ),
+            vec!["2"]
+        );
+        // distance_feature over a date and a point
+        let sc = scores_by_id(&search(json!({"query": {"distance_feature": {"field": "d", "origin": "2026-01-06", "pivot": "1d", "boost": 2}}})).1);
+        assert!((sc["6"] - 2.0).abs() < 1e-6 && (sc["5"] - 1.0).abs() < 1e-6);
+        let sc = scores_by_id(
+            &search(
+                json!({"query": {"distance_feature": {"field": "loc", "origin": [-70, 41], "pivot": "111.195km"}}}),
+            )
+            .1,
+        );
+        assert!((sc["1"] - 1.0).abs() < 1e-6 && (sc["2"] - 0.5).abs() < 1e-3);
+        assert_eq!(
+            search(json!({"query": {"distance_feature": {"field": "k", "origin": 1, "pivot": "1d"}}})).0,
+            400
+        );
+        // pinned documents lead in the given order
+        let (_, r) =
+            search(json!({"query": {"pinned": {"ids": ["3", "1", "nope"], "organic": {"term": {"k": "k0"}}}}}));
+        assert_eq!(hit_ids(&r)[..2], ["3".to_string(), "1".to_string()]);
+        assert_eq!(r["hits"]["total"]["value"], json!(5));
+        // wrapper: base64 of {"term":{"k":"k1"}}
+        assert_eq!(
+            sorted_ids(json!({"query": {"wrapper": {"query": "eyJ0ZXJtIjp7ImsiOiJrMSJ9fQ=="}}})),
+            vec!["1", "3", "5"]
+        );
+        assert_eq!(search(json!({"query": {"wrapper": {"query": "!!"}}})).0, 400);
+        // term: case_insensitive, and unknown options are refused
+        assert_eq!(
+            sorted_ids(json!({"query": {"term": {"k": {"value": "K1", "case_insensitive": true}}}})),
+            vec!["1", "3", "5"]
+        );
+        assert!(sorted_ids(json!({"query": {"term": {"k": {"value": "K1"}}}})).is_empty());
+        assert_eq!(
+            search(json!({"query": {"term": {"k": {"value": "k1", "fuzziness": 1}}}})).0,
+            400
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn lookups_similar_documents_and_named_queries() {
+        let (s, dir) = server();
+        seeded_options(&s);
+        let search = |body: J| call(&s, "POST", "/q/_search", &body.to_string());
+        call(
+            &s,
+            "PUT",
+            "/look/_doc/1?refresh=true",
+            r#"{"vals":["k1"],"o":[{"ks":"k0"},{"ks":"zz"}]}"#,
+        );
+        // terms lookup: the values come from another document
+        let (_, r) = search(json!({"query": {"terms": {"k": {"index": "look", "id": "1", "path": "vals"}}}}));
+        assert_eq!(r["hits"]["total"]["value"], json!(3));
+        let (_, r) = search(
+            json!({"query": {"bool": {"filter": [{"terms": {"k": {"index": "look", "id": "1", "path": "o.ks"}}}]}}}),
+        );
+        assert_eq!(r["hits"]["total"]["value"], json!(3));
+        assert_eq!(
+            search(json!({"query": {"terms": {"k": {"index": "look", "id": "404", "path": "vals"}}}})).1["hits"]
+                ["total"]["value"],
+            json!(0)
+        );
+        assert_eq!(
+            search(json!({"query": {"terms": {"k": {"index": "look", "id": "1"}}}})).0,
+            400
+        );
+        assert_eq!(
+            call(
+                &s,
+                "POST",
+                "/q/_count",
+                r#"{"query":{"terms":{"k":{"index":"look","id":"1","path":"vals"}}}}"#
+            )
+            .1["count"],
+            json!(3)
+        );
+        // more_like_this from a text, and from a stored document (which is left out unless asked for)
+        let mlt = |like: J, extra: J| {
+            let mut q = json!({"fields": ["t"], "like": like, "min_term_freq": 1, "min_doc_freq": 1});
+            q.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            search(json!({"query": {"more_like_this": q}, "size": 20}))
+        };
+        assert_eq!(mlt(json!("a fox"), json!({})).1["hits"]["total"]["value"], json!(6));
+        assert_eq!(mlt(json!("zebra"), json!({})).1["hits"]["total"]["value"], json!(0));
+        let (_, r) = mlt(json!([{"_index": "q", "_id": "1"}]), json!({}));
+        assert!(r["hits"]["total"]["value"] == json!(5) && !hit_ids(&r).contains(&"1".to_string()));
+        assert_eq!(
+            mlt(json!([{"_id": "1"}]), json!({"include": true})).1["hits"]["total"]["value"],
+            json!(6)
+        );
+        assert_eq!(
+            mlt(json!({"doc": {"t": "brown"}}), json!({})).1["hits"]["total"]["value"],
+            json!(6)
+        );
+        // terms of the unlike text are not used; a high document-frequency floor leaves nothing
+        assert_eq!(
+            mlt(json!("fox"), json!({"unlike": "fox"})).1["hits"]["total"]["value"],
+            json!(0)
+        );
+        assert_eq!(
+            mlt(json!("fox"), json!({"min_doc_freq": 7})).1["hits"]["total"]["value"],
+            json!(0)
+        );
+        assert_eq!(
+            mlt(json!([{"_index": "q", "_id": "404"}]), json!({})).1["hits"]["total"]["value"],
+            json!(0)
+        );
+        assert_eq!(search(json!({"query": {"more_like_this": {"fields": ["t"]}}})).0, 400);
+        // matched_queries: the names of the queries a hit matches
+        let (_, r) = search(json!({"query": {"bool": {"should": [
+            {"term": {"k": {"value": "k0", "_name": "is_k0"}}},
+            {"range": {"n": {"gte": 5, "_name": "big"}}},
+            {"match": {"t": {"query": "zebra", "_name": "never"}}}]}}, "sort": [{"n": "desc"}]}));
+        let matched = |id: &str| {
+            r["hits"]["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|h| h["_id"] == json!(id))
+                .map(|h| h["matched_queries"].clone())
+        };
+        assert_eq!(matched("6"), Some(json!(["is_k0", "big"])));
+        assert_eq!(matched("5"), Some(json!(["big"])));
+        assert_eq!(matched("4"), Some(json!(["is_k0"])));
+        assert_eq!(matched("1"), None);
+        let (_, r) = search(json!({"query": {"bool": {"must": {"match_all": {}}, "_name": "whole"}}, "size": 1}));
+        assert_eq!(r["hits"]["hits"][0]["matched_queries"], json!(["whole"]));
+        assert!(search(json!({"size": 1})).1["hits"]["hits"][0]
+            .get("matched_queries")
+            .is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn positional_queries() {
+        let (s, dir) = server();
+        seeded_options(&s);
+        // every document reads "quick brown fox" followed by 0..2 more "fox": documents 3 and 6 have one fox
+        let count = |q: J| {
+            let (st, r) = call(
+                &s,
+                "POST",
+                "/q/_search",
+                &json!({"query": q, "size": 0, "track_total_hits": true}).to_string(),
+            );
+            assert_eq!(st, 200, "{r}");
+            r["hits"]["total"]["value"].as_u64().unwrap()
+        };
+        let term = |w: &str| json!({"span_term": {"t": w}});
+        let near = |a: &str, b: &str, slop: u32, in_order: bool| json!({"span_near": {"clauses": [term(a), term(b)], "slop": slop, "in_order": in_order}});
+        assert_eq!(count(term("fox")), 6);
+        assert_eq!(count(term("Fox")), 0);
+        assert_eq!(count(near("quick", "fox", 1, true)), 6);
+        assert_eq!(count(near("quick", "fox", 0, true)), 0);
+        assert_eq!(count(near("fox", "quick", 1, true)), 0);
+        assert_eq!(count(near("fox", "quick", 1, false)), 6);
+        assert_eq!(count(near("fox", "fox", 0, true)), 4);
+        assert_eq!(count(json!({"span_first": {"match": term("fox"), "end": 3}})), 6);
+        assert_eq!(count(json!({"span_first": {"match": term("fox"), "end": 2}})), 0);
+        assert_eq!(
+            count(json!({"span_or": {"clauses": [term("zebra"), term("brown")]}})),
+            6
+        );
+        // a fox not directly preceded by brown: only the later foxes
+        assert_eq!(
+            count(json!({"span_not": {"include": term("fox"), "exclude": term("brown"), "pre": 1}})),
+            4
+        );
+        assert_eq!(
+            count(json!({"span_not": {"include": term("fox"), "exclude": term("zebra")}})),
+            6
+        );
+        assert_eq!(
+            count(
+                json!({"span_near": {"clauses": [{"span_multi": {"match": {"prefix": {"t": "qui"}}}}, term("brown")], "slop": 0}})
+            ),
+            6
+        );
+        assert_eq!(
+            count(json!({"span_containing": {"big": near("quick", "fox", 1, true), "little": term("brown")}})),
+            6
+        );
+        assert_eq!(
+            count(json!({"span_within": {"big": near("quick", "brown", 0, true), "little": term("fox")}})),
+            0
+        );
+        // a closer match scores higher: two adjacent foxes outrank the single phrase
+        let (_, r) = call(
+            &s,
+            "POST",
+            "/q/_search",
+            &json!({"query": near("brown", "fox", 0, true), "size": 1}).to_string(),
+        );
+        assert!(r["hits"]["max_score"].as_f64().unwrap() > 0.0);
+        let bad = |q: J| call(&s, "POST", "/q/_search", &json!({"query": q}).to_string()).0;
+        assert_eq!(
+            bad(json!({"span_near": {"clauses": [term("a"), {"span_term": {"k": "b"}}]}})),
+            400
+        );
+        assert_eq!(bad(json!({"span_term": {"k": "k0"}})), 400);
+        // intervals
+        let iv = |rule: J| json!({"intervals": {"t": rule}});
+        assert_eq!(count(iv(json!({"match": {"query": "quick fox"}}))), 6);
+        assert_eq!(
+            count(iv(
+                json!({"match": {"query": "Quick Fox", "max_gaps": 1, "ordered": true}})
+            )),
+            6
+        );
+        assert_eq!(count(iv(json!({"match": {"query": "quick fox", "max_gaps": 0}}))), 0);
+        assert_eq!(count(iv(json!({"match": {"query": "fox quick", "ordered": true}}))), 0);
+        assert_eq!(
+            count(iv(json!({"all_of": {"ordered": true, "max_gaps": 0, "intervals": [
+            {"match": {"query": "quick"}}, {"any_of": {"intervals": [{"match": {"query": "zebra"}}, {"prefix": {"prefix": "bro"}}]}}]}}))),
+            6
+        );
+        assert_eq!(
+            count(iv(
+                json!({"match": {"query": "quick fox", "max_gaps": 1, "filter": {"not_containing": {"match": {"query": "brown"}}}}})
+            )),
+            0
+        );
+        assert_eq!(
+            count(iv(
+                json!({"match": {"query": "fox", "filter": {"after": {"match": {"query": "fox"}}}}})
+            )),
+            4
+        );
+        assert_eq!(count(iv(json!({"wildcard": {"pattern": "f?x"}}))), 6);
+        assert_eq!(bad(iv(json!({"bogus": {}}))), 400);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn full_text_variants_and_geo_relations() {
+        let (s, dir) = server();
+        seeded_options(&s);
+        let (st, _) = call(
+            &s,
+            "PUT",
+            "/people",
+            r#"{"mappings":{"properties":{"first":{"type":"text"},"last":{"type":"text"},"bio":{"type":"text","analyzer":"stop"},"age":{"type":"long"},"area":{"type":"geo_shape"}}}}"#,
+        );
+        assert_eq!(st, 200);
+        let docs = [
+            r#"{"first":"Will","last":"Smith","bio":"an actor of note","age":50,"area":{"type":"envelope","coordinates":[[0,10],[10,0]]}}"#,
+            r#"{"first":"Smith","last":"Jones","bio":"the smith","age":40,"area":{"type":"envelope","coordinates":[[2,4],[4,2]]}}"#,
+            r#"{"first":"Will","last":"Jones","bio":"will power","age":30,"area":{"type":"envelope","coordinates":[[20,30],[30,20]]}}"#,
+        ];
+        for (i, d) in docs.iter().enumerate() {
+            assert_eq!(
+                call(&s, "PUT", &format!("/people/_doc/{}?refresh=true", i + 1), d).0,
+                201
+            );
+        }
+        let ids = |index: &str, q: J| {
+            let (st, r) = call(
+                &s,
+                "POST",
+                &format!("/{index}/_search"),
+                &json!({"query": q, "sort": ["_doc"]}).to_string(),
+            );
+            assert_eq!(st, 200, "{r}");
+            hit_ids(&r)
+        };
+        let people = |q: J| ids("people", q);
+        // cross_fields: every term somewhere — "will" and "smith" may sit in different fields
+        let mm = |typ: &str, extra: J| {
+            let mut q = json!({"query": "will smith", "fields": ["first", "last"], "type": typ});
+            q.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            people(json!({"multi_match": q}))
+        };
+        assert_eq!(mm("cross_fields", json!({"operator": "and"})), vec!["1"]);
+        assert_eq!(mm("best_fields", json!({"operator": "and"})), Vec::<String>::new());
+        assert_eq!(mm("cross_fields", json!({})).len(), 3);
+        assert_eq!(mm("cross_fields", json!({"minimum_should_match": 2})), vec!["1"]);
+        assert_eq!(
+            mm("best_fields", json!({"minimum_should_match": 2})),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            people(json!({"combined_fields": {"query": "will smith", "fields": ["first", "last"], "operator": "and"}})),
+            vec!["1"]
+        );
+        assert_eq!(
+            people(json!({"multi_match": {"query": "the smi", "fields": ["bio", "last"], "type": "phrase_prefix"}})),
+            vec!["2"]
+        );
+        assert_eq!(
+            call(
+                &s,
+                "POST",
+                "/people/_search",
+                r#"{"query":{"multi_match":{"query":"x","type":"bogus"}}}"#
+            )
+            .0,
+            400
+        );
+        assert_eq!(
+            call(
+                &s,
+                "POST",
+                "/people/_search",
+                r#"{"query":{"multi_match":{"query":"x","nope":1}}}"#
+            )
+            .0,
+            400
+        );
+        assert_eq!(
+            call(
+                &s,
+                "POST",
+                "/people/_search",
+                r#"{"query":{"multi_match":{"query":"x","type":"cross_fields","fuzziness":1}}}"#
+            )
+            .0,
+            400
+        );
+        // lenient: a value the field cannot hold matches nothing instead of failing
+        assert_eq!(
+            call(
+                &s,
+                "POST",
+                "/people/_search",
+                r#"{"query":{"match":{"age":{"query":"old"}}}}"#
+            )
+            .0,
+            400
+        );
+        assert!(people(json!({"match": {"age": {"query": "old", "lenient": true}}})).is_empty());
+        assert_eq!(
+            people(json!({"match": {"age": {"query": "40", "lenient": true}}})),
+            vec!["2"]
+        );
+        assert_eq!(
+            people(json!({"multi_match": {"query": "smith", "fields": ["last", "age"], "lenient": true}})),
+            vec!["1"]
+        );
+        // zero_terms_query: text that is only stop words matches nothing, or everything on request
+        assert!(people(json!({"match": {"bio": {"query": "the of"}}})).is_empty());
+        assert_eq!(
+            people(json!({"match": {"bio": {"query": "the of", "zero_terms_query": "all"}}})).len(),
+            3
+        );
+        assert_eq!(
+            people(json!({"match": {"bio": {"query": "the actor", "zero_terms_query": "all"}}})),
+            vec!["1"]
+        );
+        // geo_shape relations over shapes
+        let shape = |relation: &str| {
+            people(json!({"geo_shape": {"area": {"relation": relation,
+                "shape": {"type": "envelope", "coordinates": [[1, 9], [9, 1]]}}}}))
+        };
+        assert_eq!(shape("intersects"), vec!["1", "2"]);
+        assert_eq!(shape("disjoint"), vec!["3"]);
+        assert_eq!(shape("within"), vec!["2"]);
+        assert_eq!(shape("contains"), vec!["1"]);
+        assert_eq!(
+            call(
+                &s,
+                "POST",
+                "/people/_search",
+                r#"{"query":{"geo_shape":{"area":{"relation":"near","shape":{"type":"point","coordinates":[1,1]}}}}}"#
+            )
+            .0,
+            400
+        );
+        // geo_shape and geo_polygon over points: documents 1..3 of `q` lie at latitudes 41..43 on longitude -70
+        let around = json!({"type": "polygon", "coordinates": [[[-71, 40.5], [-69, 40.5], [-69, 43.5], [-71, 43.5], [-71, 40.5]]]});
+        assert_eq!(
+            ids("q", json!({"geo_shape": {"loc": {"shape": around.clone()}}})),
+            vec!["1", "2", "3"]
+        );
+        assert_eq!(
+            ids(
+                "q",
+                json!({"geo_shape": {"loc": {"shape": around, "relation": "disjoint"}}})
+            ),
+            vec!["4", "5", "6"]
+        );
+        assert_eq!(
+            ids(
+                "q",
+                json!({"geo_polygon": {"loc": {"points": [[-71, 40.5], [-69, 40.5], [-70, 42.5]]}}})
+            ),
+            vec!["1", "2"]
+        );
+        // a shape stored in another document
+        call(
+            &s,
+            "PUT",
+            "/shapes/_doc/box?refresh=true",
+            r#"{"shape":{"type":"envelope","coordinates":[[-71,42.5],[-69,40.5]]}}"#,
+        );
+        assert_eq!(
+            ids(
+                "q",
+                json!({"geo_shape": {"loc": {"indexed_shape": {"index": "shapes", "id": "box"}}}})
+            ),
+            vec!["1", "2"]
+        );
+        assert_eq!(
+            call(
+                &s,
+                "POST",
+                "/q/_search",
+                r#"{"query":{"geo_shape":{"loc":{"indexed_shape":{"index":"shapes","id":"nope"}}}}}"#
+            )
+            .0,
+            400
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

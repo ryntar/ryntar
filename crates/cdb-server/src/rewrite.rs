@@ -1,0 +1,241 @@
+//! Rewriting a request body on the coordinator before it is parsed: the parts of a query that refer to other
+//! documents are replaced by what they refer to, so shards (which only see their own data) get a
+//! self-contained query.
+//!
+//! - `terms` lookup (`{"terms": {"field": {"index", "id", "path"}}}`) → the values at `path` of that document;
+//! - `more_like_this` items `{"_index", "_id"}` → the same item with the document body in `doc`;
+//! - `geo_shape` with `indexed_shape` → the shape stored in that document.
+use crate::api::Server;
+use crate::error::{EsError, EsResult};
+use serde_json::{json, Value as J};
+
+/// `_source` of a document, or `None` when the document (or its index) does not exist.
+fn fetch(srv: &Server, index: &str, id: &str, routing: Option<&str>) -> EsResult<Option<J>> {
+    let query = routing
+        .map(|r| vec![("routing".to_string(), r.to_string())])
+        .unwrap_or_default();
+    let (status, v) = srv.call(
+        "GET",
+        &format!("/{index}/_doc/{}", crate::util::url_encode(id)),
+        query,
+        &J::Null,
+    );
+    match status {
+        200 => Ok(Some(v["_source"].clone())),
+        404 => Ok(None),
+        _ => Err(crate::docapi::error_of(status, &v)),
+    }
+}
+
+/// Whether the body mentions anything this pass rewrites (a cheap test that spares ordinary requests the walk).
+fn mentions(body: &J) -> bool {
+    fn walk(v: &J) -> bool {
+        match v {
+            J::Object(o) => o.iter().any(|(k, x)| {
+                matches!(k.as_str(), "more_like_this" | "indexed_shape")
+                    || (k == "terms" && x.as_object().is_some_and(|t| t.values().any(|f| f.is_object())))
+                    || walk(x)
+            }),
+            J::Array(a) => a.iter().any(walk),
+            _ => false,
+        }
+    }
+    walk(body)
+}
+
+pub fn rewrite(srv: &Server, body: &mut J, default_index: Option<&str>) -> EsResult<()> {
+    if !mentions(body) {
+        return Ok(());
+    }
+    for key in ["query", "post_filter"] {
+        if let Some(q) = body.get_mut(key) {
+            query(srv, q, default_index, 0)?;
+        }
+    }
+    for key in ["aggs", "aggregations"] {
+        if let Some(a) = body.get_mut(key) {
+            aggs(srv, a, default_index, 0)?;
+        }
+    }
+    // the second query of a rescorer
+    match body.get_mut("rescore") {
+        Some(J::Array(list)) => {
+            for r in list {
+                if let Some(q) = r.pointer_mut("/query/rescore_query") {
+                    query(srv, q, default_index, 0)?;
+                }
+            }
+        }
+        Some(r) => {
+            if let Some(q) = r.pointer_mut("/query/rescore_query") {
+                query(srv, q, default_index, 0)?;
+            }
+        }
+        None => {}
+    }
+    Ok(())
+}
+
+/// Aggregations hold queries in `filter` and `filters`; everything else in them is left alone (an
+/// aggregation is called `terms` too).
+fn aggs(srv: &Server, v: &mut J, default_index: Option<&str>, depth: usize) -> EsResult<()> {
+    let Some(named) = v.as_object_mut() else { return Ok(()) };
+    if depth > 64 {
+        return Ok(());
+    }
+    for def in named.values_mut() {
+        let Some(o) = def.as_object_mut() else { continue };
+        for (k, x) in o.iter_mut() {
+            match k.as_str() {
+                "aggs" | "aggregations" => aggs(srv, x, default_index, depth + 1)?,
+                "filter" => query(srv, x, default_index, depth + 1)?,
+                "filters" => match x.get_mut("filters") {
+                    Some(J::Object(m)) => {
+                        for q in m.values_mut() {
+                            query(srv, q, default_index, depth + 1)?;
+                        }
+                    }
+                    Some(J::Array(a)) => {
+                        for q in a {
+                            query(srv, q, default_index, depth + 1)?;
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A query and the queries inside it.
+fn query(srv: &Server, v: &mut J, default_index: Option<&str>, depth: usize) -> EsResult<()> {
+    if depth > 64 {
+        return Ok(());
+    }
+    match v {
+        J::Array(a) => {
+            for x in a {
+                query(srv, x, default_index, depth + 1)?;
+            }
+        }
+        J::Object(o) => {
+            for (k, x) in o.iter_mut() {
+                match k.as_str() {
+                    "terms" => terms_lookup(srv, x)?,
+                    "more_like_this" => {
+                        for part in ["like", "unlike"] {
+                            if let Some(items) = x.get_mut(part) {
+                                like_docs(srv, items, default_index)?;
+                            }
+                        }
+                    }
+                    "geo_shape" => indexed_shape(srv, x)?,
+                    _ => query(srv, x, default_index, depth + 1)?,
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Values of a document at a dotted path, flattened.
+fn values_at(source: &J, path: &str) -> Vec<J> {
+    let mut found = Vec::new();
+    crate::hitfields::source_values(source, path, &mut found);
+    found.into_iter().cloned().collect()
+}
+
+fn terms_lookup(srv: &Server, terms: &mut J) -> EsResult<()> {
+    let Some(o) = terms.as_object_mut() else { return Ok(()) };
+    for (field, spec) in o.iter_mut() {
+        let Some(s) = spec.as_object() else { continue };
+        if matches!(field.as_str(), "boost" | "_name") {
+            continue;
+        }
+        let get = |k: &str| -> EsResult<&str> {
+            s.get(k)
+                .and_then(|x| x.as_str())
+                .ok_or_else(|| EsError::illegal(format!("[terms] query lookup element requires specifying the {k}")))
+        };
+        let (index, id, path) = (get("index")?, get("id")?, get("path")?);
+        let routing = s.get("routing").and_then(|x| x.as_str());
+        let values = match fetch(srv, index, id, routing)? {
+            Some(src) => values_at(&src, path),
+            None => vec![],
+        };
+        *spec = J::Array(values);
+    }
+    Ok(())
+}
+
+fn like_docs(srv: &Server, items: &mut J, default_index: Option<&str>) -> EsResult<()> {
+    let one = |item: &mut J| -> EsResult<()> {
+        let Some(o) = item.as_object_mut() else { return Ok(()) };
+        if o.contains_key("doc") {
+            return Ok(());
+        }
+        let Some(id) = o.get("_id").and_then(|x| x.as_str()).map(String::from) else {
+            return Ok(());
+        };
+        let index = o
+            .get("_index")
+            .and_then(|x| x.as_str())
+            .or(default_index)
+            .ok_or_else(|| EsError::illegal("[more_like_this] a document reference requires [_index]"))?
+            .to_string();
+        let routing = o
+            .get("routing")
+            .or(o.get("_routing"))
+            .and_then(|x| x.as_str())
+            .map(String::from);
+        if let Some(src) = fetch(srv, &index, &id, routing.as_deref())? {
+            o.insert("doc".into(), src);
+        }
+        Ok(())
+    };
+    match items {
+        J::Array(a) => a.iter_mut().try_for_each(one),
+        other => one(other),
+    }
+}
+
+fn indexed_shape(srv: &Server, geo_shape: &mut J) -> EsResult<()> {
+    let Some(o) = geo_shape.as_object_mut() else {
+        return Ok(());
+    };
+    for (field, spec) in o.iter_mut() {
+        if matches!(field.as_str(), "boost" | "_name" | "ignore_unmapped") {
+            continue;
+        }
+        let Some(ix) = spec.get("indexed_shape").cloned() else {
+            continue;
+        };
+        let get = |k: &str| ix.get(k).and_then(|x| x.as_str());
+        let (Some(index), Some(id)) = (get("index"), get("id")) else {
+            return Err(EsError::illegal(
+                "[geo_shape] [indexed_shape] requires [index] and [id]",
+            ));
+        };
+        let path = get("path").unwrap_or("shape");
+        let src = fetch(srv, index, id, get("routing"))?
+            .ok_or_else(|| EsError::illegal(format!("Shape with ID [{id}] not found")))?;
+        let mut cur = &src;
+        for part in path.split('.') {
+            cur = cur.get(part).unwrap_or(&J::Null);
+        }
+        if cur.is_null() {
+            return Err(EsError::illegal(format!(
+                "Shape with name [{id}] found but missing {path} field"
+            )));
+        }
+        let relation = spec.get("relation").cloned();
+        *spec = json!({ "shape": cur });
+        if let Some(r) = relation {
+            spec["relation"] = r;
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,939 @@
+//! Queries that compute or reshape scores: `function_score`, `script_score`, `script`, `distance_feature`,
+//! `boosting`, `pinned`, `terms_set`.
+use crate::error::{EsError, EsResult};
+use crate::hitfields::SegBinding;
+use crate::index::{Dv, SegState};
+use crate::mapping::FType;
+use crate::query::{Res, ShardCtx, Q};
+use crate::script::{Script, Val};
+use roaring::RoaringBitmap;
+use serde_json::Value as J;
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Mode {
+    Multiply,
+    Sum,
+    Avg,
+    First,
+    Max,
+    Min,
+    Replace,
+}
+
+#[derive(Debug)]
+pub struct FunctionScore {
+    pub query: Q,
+    pub functions: Vec<Func>,
+    pub score_mode: Mode,
+    pub boost_mode: Mode,
+    pub max_boost: f32,
+    pub min_score: Option<f32>,
+    pub boost: f32,
+}
+
+#[derive(Debug)]
+pub struct Func {
+    pub filter: Option<Q>,
+    pub weight: Option<f32>,
+    pub kind: FuncKind,
+}
+
+#[derive(Debug)]
+pub enum FuncKind {
+    /// only a `weight`
+    Weight,
+    FieldValue {
+        field: String,
+        factor: f64,
+        modifier: Modifier,
+        missing: Option<f64>,
+    },
+    Script(Script),
+    Random {
+        seed: u32,
+    },
+    Decay {
+        shape: Shape,
+        field: String,
+        origin: Option<J>,
+        scale: J,
+        offset: Option<J>,
+        decay: f64,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Modifier {
+    None,
+    Log,
+    Log1p,
+    Log2p,
+    Ln,
+    Ln1p,
+    Ln2p,
+    Square,
+    Sqrt,
+    Reciprocal,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Shape {
+    Gauss,
+    Exp,
+    Linear,
+}
+
+fn bad(reason: impl Into<String>) -> EsError {
+    EsError::parsing(reason)
+}
+
+fn parse_mode(v: Option<&J>, name: &str, default: Mode, boost_mode: bool) -> EsResult<Mode> {
+    Ok(match v.and_then(|x| x.as_str()) {
+        None => default,
+        Some("multiply") => Mode::Multiply,
+        Some("sum") => Mode::Sum,
+        Some("avg") => Mode::Avg,
+        Some("max") => Mode::Max,
+        Some("min") => Mode::Min,
+        Some("first") if !boost_mode => Mode::First,
+        Some("replace") if boost_mode => Mode::Replace,
+        Some(other) => {
+            return Err(bad(format!(
+                "failed to parse [function_score] query. illegal {name} [{other}]"
+            )))
+        }
+    })
+}
+
+/// One function: the object holds at most one of the function keys, plus `filter` and `weight`.
+fn parse_func(o: &serde_json::Map<String, J>, top_level: bool) -> EsResult<Option<Func>> {
+    let mut kind = None;
+    let mut set = |k: FuncKind, name: &str| -> EsResult<()> {
+        if kind.is_some() {
+            return Err(bad(format!(
+                "failed to parse [function_score] query. already found function, now encountering [{name}]. use [functions] array if you want to define several functions."
+            )));
+        }
+        kind = Some(k);
+        Ok(())
+    };
+    for (k, v) in o {
+        match k.as_str() {
+            "field_value_factor" => {
+                let field = v
+                    .get("field")
+                    .and_then(|x| x.as_str())
+                    .ok_or_else(|| bad("[field_value_factor] required field 'field' missing"))?
+                    .to_string();
+                let modifier = match v.get("modifier").and_then(|x| x.as_str()) {
+                    None | Some("none") => Modifier::None,
+                    Some("log") => Modifier::Log,
+                    Some("log1p") => Modifier::Log1p,
+                    Some("log2p") => Modifier::Log2p,
+                    Some("ln") => Modifier::Ln,
+                    Some("ln1p") => Modifier::Ln1p,
+                    Some("ln2p") => Modifier::Ln2p,
+                    Some("square") => Modifier::Square,
+                    Some("sqrt") => Modifier::Sqrt,
+                    Some("reciprocal") => Modifier::Reciprocal,
+                    Some(other) => return Err(EsError::illegal(format!("Illegal modifier [{other}]"))),
+                };
+                set(
+                    FuncKind::FieldValue {
+                        field,
+                        factor: v.get("factor").and_then(|x| x.as_f64()).unwrap_or(1.0),
+                        modifier,
+                        missing: v.get("missing").and_then(|x| x.as_f64()),
+                    },
+                    k,
+                )?;
+            }
+            "script_score" => {
+                let script = v.get("script").ok_or_else(|| bad("[script_score] requires [script]"))?;
+                set(FuncKind::Script(Script::parse(script)?), k)?;
+            }
+            "random_score" => {
+                let seed = match v.get("seed") {
+                    Some(J::Number(n)) => n.as_i64().unwrap_or(0) as u32,
+                    Some(J::String(s)) => crate::util::murmur3_x86_32(s.as_bytes(), 0) as u32,
+                    // no seed: a different order on every request
+                    _ => crate::util::now_ms() as u32,
+                };
+                set(FuncKind::Random { seed }, k)?;
+            }
+            "gauss" | "exp" | "linear" => {
+                let shape = match k.as_str() {
+                    "gauss" => Shape::Gauss,
+                    "exp" => Shape::Exp,
+                    _ => Shape::Linear,
+                };
+                let spec = v.as_object().ok_or_else(|| bad(format!("[{k}] malformed")))?;
+                let (field, params) = spec
+                    .iter()
+                    .find(|(name, _)| name.as_str() != "multi_value_mode")
+                    .ok_or_else(|| bad(format!("[{k}] requires a field")))?;
+                let scale = params
+                    .get("scale")
+                    .cloned()
+                    .ok_or_else(|| bad(format!("[{k}] requires [scale]")))?;
+                let decay = params.get("decay").and_then(|x| x.as_f64()).unwrap_or(0.5);
+                if !(decay > 0.0 && decay < 1.0) {
+                    return Err(EsError::illegal("decay must be in the range (0..1)"));
+                }
+                set(
+                    FuncKind::Decay {
+                        shape,
+                        field: field.clone(),
+                        origin: params.get("origin").cloned(),
+                        scale,
+                        offset: params.get("offset").cloned(),
+                        decay,
+                    },
+                    k,
+                )?;
+            }
+            "filter" | "weight" => {}
+            _ if top_level => {}
+            other => {
+                return Err(bad(format!(
+                    "failed to parse [function_score] query. unknown function [{other}]"
+                )))
+            }
+        }
+    }
+    let weight = o.get("weight").and_then(|x| x.as_f64()).map(|w| w as f32);
+    let filter = match o.get("filter") {
+        Some(f) if !top_level => Some(crate::query::parse_inner(f)?),
+        _ => None,
+    };
+    Ok(match (kind, weight) {
+        (Some(kind), weight) => Some(Func { filter, weight, kind }),
+        (None, Some(w)) => Some(Func {
+            filter,
+            weight: Some(w),
+            kind: FuncKind::Weight,
+        }),
+        (None, None) if !top_level => {
+            return Err(bad(
+                "failed to parse [function_score] query. an entry in functions list is missing a function.",
+            ))
+        }
+        (None, None) => None,
+    })
+}
+
+impl FunctionScore {
+    pub fn parse(body: &J) -> EsResult<FunctionScore> {
+        let o = body
+            .as_object()
+            .ok_or_else(|| bad("[function_score] query malformed"))?;
+        for k in o.keys() {
+            if !matches!(
+                k.as_str(),
+                "query"
+                    | "functions"
+                    | "score_mode"
+                    | "boost_mode"
+                    | "max_boost"
+                    | "min_score"
+                    | "boost"
+                    | "_name"
+                    | "weight"
+                    | "field_value_factor"
+                    | "script_score"
+                    | "random_score"
+                    | "gauss"
+                    | "exp"
+                    | "linear"
+            ) {
+                return Err(bad(format!(
+                    "failed to parse [function_score] query. unknown field [{k}]"
+                )));
+            }
+        }
+        let mut functions = Vec::new();
+        let single = parse_func(o, true)?;
+        match (o.get("functions"), single) {
+            (Some(_), Some(f)) if !matches!(f.kind, FuncKind::Weight) => {
+                return Err(bad(
+                    "failed to parse [function_score] query. already found a function, now encountering [functions].",
+                ))
+            }
+            (Some(J::Array(a)), top) => {
+                for f in a {
+                    let fo = f
+                        .as_object()
+                        .ok_or_else(|| bad("[functions] entries must be objects"))?;
+                    functions.extend(parse_func(fo, false)?);
+                }
+                // a top-level weight next to `functions` is one more function
+                functions.extend(top);
+            }
+            (Some(_), _) => return Err(bad("[functions] must be an array")),
+            (None, Some(f)) => functions.push(f),
+            (None, None) => {}
+        }
+        Ok(FunctionScore {
+            query: match o.get("query") {
+                Some(q) => crate::query::parse_inner(q)?,
+                None => Q::MatchAll(1.0),
+            },
+            functions,
+            score_mode: parse_mode(o.get("score_mode"), "score_mode", Mode::Multiply, false)?,
+            boost_mode: parse_mode(o.get("boost_mode"), "boost_mode", Mode::Multiply, true)?,
+            max_boost: o
+                .get("max_boost")
+                .and_then(|x| x.as_f64())
+                .map_or(f32::MAX, |x| x as f32),
+            min_score: o.get("min_score").and_then(|x| x.as_f64()).map(|x| x as f32),
+            boost: o.get("boost").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+        })
+    }
+}
+
+/// A function bound to the columns of one segment.
+enum Bound<'a> {
+    Weight,
+    Field {
+        dv: Arc<Dv>,
+        field: &'a str,
+        factor: f64,
+        modifier: Modifier,
+        missing: Option<f64>,
+    },
+    Script(SegBinding, &'a Script),
+    Random(u32),
+    /// decay over a number or a date: |value - origin| in the units of the column
+    DecayNum {
+        dv: Arc<Dv>,
+        origin: f64,
+        offset: f64,
+        curve: Curve,
+    },
+    /// decay over the distance from a point, in meters
+    DecayGeo {
+        lat: Arc<Dv>,
+        lon: Arc<Dv>,
+        origin: (f64, f64),
+        offset: f64,
+        curve: Curve,
+    },
+    /// the field is not mapped: the function is neutral
+    Neutral,
+}
+
+/// A decay curve with its constant precomputed from `scale` and `decay`.
+#[derive(Clone, Copy)]
+struct Curve {
+    shape: Shape,
+    k: f64,
+}
+
+impl Curve {
+    fn new(shape: Shape, scale: f64, decay: f64) -> Curve {
+        let k = match shape {
+            // exp(-d² / 2σ²) with σ² = -scale² / (2 ln decay): k = ln(decay) / scale²
+            Shape::Gauss => decay.ln() / (scale * scale),
+            Shape::Exp => decay.ln() / scale,
+            // (s - d) / s with s = scale / (1 - decay)
+            Shape::Linear => scale / (1.0 - decay),
+        };
+        Curve { shape, k }
+    }
+
+    fn at(&self, distance: f64) -> f64 {
+        match self.shape {
+            Shape::Gauss => (self.k * distance * distance).exp(),
+            Shape::Exp => (self.k * distance).exp(),
+            Shape::Linear => ((self.k - distance) / self.k).max(0.0),
+        }
+    }
+}
+
+fn duration_ms(v: &J, what: &str) -> EsResult<f64> {
+    v.as_str()
+        .and_then(crate::util::parse_duration)
+        .map(|d| d.as_millis() as f64)
+        .ok_or_else(|| EsError::illegal(format!("failed to parse [{what}] as a time value: [{v}]")))
+}
+
+fn number(v: &J, what: &str) -> EsResult<f64> {
+    v.as_f64()
+        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        .ok_or_else(|| EsError::illegal(format!("[{what}] must be a number, got [{v}]")))
+}
+
+fn meters(v: &J, what: &str) -> EsResult<f64> {
+    crate::geo::parse_distance(v)
+        .ok_or_else(|| EsError::illegal(format!("failed to parse [{what}] as a distance: [{v}]")))
+}
+
+fn bind<'a>(f: &'a Func, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Bound<'a>> {
+    Ok(match &f.kind {
+        FuncKind::Weight => Bound::Weight,
+        FuncKind::FieldValue {
+            field,
+            factor,
+            modifier,
+            missing,
+        } => match ctx.mapping.get(field) {
+            Some(fd) if fd.ty.is_numeric() => Bound::Field {
+                dv: st.seg.dv(fd.col)?,
+                field,
+                factor: *factor,
+                modifier: *modifier,
+                missing: *missing,
+            },
+            Some(fd) => {
+                return Err(EsError::illegal(format!(
+                    "Field [{field}] is of type [{}], but only numeric types are supported.",
+                    fd.ty.name()
+                )))
+            }
+            None => match missing {
+                Some(_) => Bound::Field {
+                    dv: Arc::new(Dv::Missing),
+                    field,
+                    factor: *factor,
+                    modifier: *modifier,
+                    missing: *missing,
+                },
+                None => {
+                    return Err(EsError::illegal(format!(
+                        "Unable to find a field mapper for field [{field}]. No 'missing' value defined."
+                    )))
+                }
+            },
+        },
+        FuncKind::Script(s) => Bound::Script(SegBinding::new(&s.prog.fields(), ctx, st)?, s),
+        FuncKind::Random { seed } => Bound::Random(*seed),
+        FuncKind::Decay {
+            shape,
+            field,
+            origin,
+            scale,
+            offset,
+            decay,
+        } => match ctx.mapping.get(field) {
+            None => Bound::Neutral,
+            Some(fd) => match &fd.ty {
+                FType::GeoPoint => {
+                    let origin = origin
+                        .as_ref()
+                        .and_then(crate::geo::parse_point)
+                        .ok_or_else(|| EsError::illegal("[origin] must be set for geo fields."))?;
+                    Bound::DecayGeo {
+                        lat: st.seg.dv(fd.col)?,
+                        lon: st.seg.dv(fd.col + 1)?,
+                        origin,
+                        offset: offset.as_ref().map(|o| meters(o, "offset")).transpose()?.unwrap_or(0.0),
+                        curve: Curve::new(*shape, meters(scale, "scale")?, *decay),
+                    }
+                }
+                FType::Date { .. } => {
+                    let opts = crate::datemath::DateOpts::new(None, None).map_err(EsError::illegal)?;
+                    let origin = match origin {
+                        Some(o) => crate::datemath::resolve(o, false, &opts)
+                            .map_err(|e| EsError::new(400, "parse_exception", e))?
+                            as f64,
+                        None => opts.now as f64,
+                    };
+                    Bound::DecayNum {
+                        dv: st.seg.dv(fd.col)?,
+                        origin,
+                        offset: offset
+                            .as_ref()
+                            .map(|o| duration_ms(o, "offset"))
+                            .transpose()?
+                            .unwrap_or(0.0),
+                        curve: Curve::new(*shape, duration_ms(scale, "scale")?, *decay),
+                    }
+                }
+                t if t.is_numeric() => {
+                    let origin = origin
+                        .as_ref()
+                        .ok_or_else(|| EsError::illegal("[origin] must be set for numeric fields."))?;
+                    Bound::DecayNum {
+                        dv: st.seg.dv(fd.col)?,
+                        origin: number(origin, "origin")?,
+                        offset: offset.as_ref().map(|o| number(o, "offset")).transpose()?.unwrap_or(0.0),
+                        curve: Curve::new(*shape, number(scale, "scale")?, *decay),
+                    }
+                }
+                t => {
+                    return Err(EsError::illegal(format!(
+                        "field [{field}] is of type [{}], but only numeric, date and geo_point types are supported.",
+                        t.name()
+                    )))
+                }
+            },
+        },
+    })
+}
+
+impl Bound<'_> {
+    /// The value of the function for a row (before its weight).
+    fn value(&self, st: &SegState, row: u32, query_score: f32) -> EsResult<f64> {
+        Ok(match self {
+            Bound::Weight | Bound::Neutral => 1.0,
+            Bound::Field {
+                dv,
+                field,
+                factor,
+                modifier,
+                missing,
+            } => {
+                let v = match (dv.f64(row as usize), missing) {
+                    (Some(v), _) => v,
+                    (None, Some(m)) => *m,
+                    (None, None) => return Err(EsError::illegal(format!("Missing value for field [{field}]"))),
+                } * factor;
+                match modifier {
+                    Modifier::None => v,
+                    Modifier::Log => v.log10(),
+                    Modifier::Log1p => (v + 1.0).log10(),
+                    Modifier::Log2p => (v + 2.0).log10(),
+                    Modifier::Ln => v.ln(),
+                    Modifier::Ln1p => v.ln_1p(),
+                    Modifier::Ln2p => (v + 2.0).ln(),
+                    Modifier::Square => v * v,
+                    Modifier::Sqrt => v.sqrt(),
+                    Modifier::Reciprocal => 1.0 / v,
+                }
+            }
+            Bound::Script(binding, s) => match s.prog.eval(&s.params, &binding.row(row, query_score))? {
+                Val::Num(x) => x,
+                other => {
+                    return Err(EsError::new(
+                        400,
+                        "script_exception",
+                        format!(
+                            "runtime error: a score script must return a number, got [{}]",
+                            other.to_json()
+                        ),
+                    ))
+                }
+            },
+            Bound::Random(seed) => {
+                let h = crate::util::murmur3_x86_32(st.seg.ids[row as usize].as_bytes(), *seed) as u32;
+                h as f64 / (u32::MAX as f64 + 1.0)
+            }
+            Bound::DecayNum {
+                dv,
+                origin,
+                offset,
+                curve,
+            } => match dv.f64(row as usize) {
+                Some(v) => curve.at(((v - origin).abs() - offset).max(0.0)),
+                None => 1.0,
+            },
+            Bound::DecayGeo {
+                lat,
+                lon,
+                origin,
+                offset,
+                curve,
+            } => match (lat.f64(row as usize), lon.f64(row as usize)) {
+                (Some(la), Some(lo)) => {
+                    curve.at((crate::geo::haversine_m(origin.0, origin.1, la, lo) - offset).max(0.0))
+                }
+                _ => 1.0,
+            },
+        })
+    }
+}
+
+fn combine(mode: Mode, a: f64, b: f64) -> f64 {
+    match mode {
+        Mode::Multiply => a * b,
+        Mode::Sum => a + b,
+        Mode::Avg => (a + b) / 2.0,
+        Mode::Max => a.max(b),
+        Mode::Min => a.min(b),
+        Mode::Replace | Mode::First => b,
+    }
+}
+
+pub fn eval_function_score(ctx: &ShardCtx<'_>, fs: &FunctionScore, st: &SegState, need: bool) -> EsResult<Res> {
+    let base = ctx.eval(&fs.query, st, true)?;
+    if !need && fs.min_score.is_none() {
+        return Ok(Res {
+            docs: base.docs,
+            scores: None,
+        });
+    }
+    let rows = st.seg.rows as usize;
+    let mut bound = Vec::with_capacity(fs.functions.len());
+    for f in &fs.functions {
+        let filter = match &f.filter {
+            Some(q) => Some(ctx.eval(q, st, false)?.docs),
+            None => None,
+        };
+        bound.push((filter, f.weight, bind(f, ctx, st)?));
+    }
+    let mut docs = base.docs;
+    let mut scores = vec![0f32; rows];
+    let mut dropped: Vec<u32> = Vec::new();
+    for row in &docs {
+        let qs = base.scores.as_ref().map_or(1.0, |s| s[row as usize]);
+        // values of the functions whose filter admits the row, combined by score_mode
+        let (mut acc, mut weights, mut n) = (None::<f64>, 0f64, 0usize);
+        for (filter, weight, b) in &bound {
+            if filter.as_ref().is_some_and(|f| !f.contains(row)) {
+                continue;
+            }
+            let w = weight.unwrap_or(1.0) as f64;
+            let v = b.value(st, row, qs)?;
+            n += 1;
+            weights += w;
+            acc = Some(match (acc, fs.score_mode) {
+                (None, Mode::Avg) => v * w,
+                (None, _) => v * w,
+                (Some(a), Mode::First) => a,
+                (Some(a), Mode::Avg) => a + v * w,
+                (Some(a), mode) => combine(mode, a, v * w),
+            });
+            if fs.score_mode == Mode::First {
+                break;
+            }
+        }
+        let factor = match (acc, fs.score_mode) {
+            (None, _) => 1.0,
+            (Some(a), Mode::Avg) if n > 0 && weights != 0.0 => a / weights,
+            (Some(a), _) => a,
+        }
+        .min(fs.max_boost as f64);
+        let score = (combine(fs.boost_mode, qs as f64, factor) * fs.boost as f64) as f32;
+        if fs.min_score.is_some_and(|m| score < m) {
+            dropped.push(row);
+        } else {
+            scores[row as usize] = score;
+        }
+    }
+    for r in dropped {
+        docs.remove(r);
+    }
+    Ok(Res {
+        docs,
+        scores: need.then_some(scores),
+    })
+}
+
+/// `script_score`: the score is what the script returns for the document (`_score` is the query's score).
+pub fn eval_script_score(
+    ctx: &ShardCtx<'_>,
+    query: &Q,
+    script: &Script,
+    min_score: Option<f32>,
+    boost: f32,
+    st: &SegState,
+    need: bool,
+) -> EsResult<Res> {
+    let base = ctx.eval(query, st, true)?;
+    if !need && min_score.is_none() {
+        return Ok(Res {
+            docs: base.docs,
+            scores: None,
+        });
+    }
+    let binding = SegBinding::new(&script.prog.fields(), ctx, st)?;
+    let mut docs = base.docs;
+    let mut scores = vec![0f32; st.seg.rows as usize];
+    let mut dropped: Vec<u32> = Vec::new();
+    for row in &docs {
+        let qs = base.scores.as_ref().map_or(0.0, |s| s[row as usize]);
+        let v = match script.prog.eval(&script.params, &binding.row(row, qs))? {
+            Val::Num(x) => x,
+            other => {
+                return Err(EsError::new(
+                    400,
+                    "script_exception",
+                    format!(
+                        "runtime error: a score script must return a number, got [{}]",
+                        other.to_json()
+                    ),
+                ))
+            }
+        };
+        if v < 0.0 || v.is_nan() {
+            return Err(EsError::illegal(format!(
+                "script_score script returned an invalid score [{v}] for doc [{row}]. Must be a non-negative score!"
+            )));
+        }
+        let score = v as f32 * boost;
+        if min_score.is_some_and(|m| score < m) {
+            dropped.push(row);
+        } else {
+            scores[row as usize] = score;
+        }
+    }
+    for r in dropped {
+        docs.remove(r);
+    }
+    Ok(Res {
+        docs,
+        scores: need.then_some(scores),
+    })
+}
+
+/// `script` query: documents for which the script returns `true`.
+pub fn eval_script_filter(ctx: &ShardCtx<'_>, script: &Script, st: &SegState) -> EsResult<RoaringBitmap> {
+    let binding = SegBinding::new(&script.prog.fields(), ctx, st)?;
+    let mut docs = RoaringBitmap::new();
+    for row in 0..st.seg.rows {
+        if !st.live(row) {
+            continue;
+        }
+        match script.prog.eval(&script.params, &binding.row(row, 0.0)) {
+            Ok(Val::Bool(true)) => {
+                docs.insert(row);
+            }
+            Ok(Val::Bool(false)) => {}
+            Ok(other) => {
+                return Err(EsError::new(
+                    400,
+                    "script_exception",
+                    format!(
+                        "runtime error: a filter script must return a boolean, got [{}]",
+                        other.to_json()
+                    ),
+                ))
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(docs)
+}
+
+/// `distance_feature`: documents that have the field, scored `boost * pivot / (pivot + distance)`.
+pub fn eval_distance_feature(
+    ctx: &ShardCtx<'_>,
+    field: &str,
+    origin: &J,
+    pivot: &J,
+    boost: f32,
+    st: &SegState,
+    need: bool,
+) -> EsResult<Res> {
+    let rows = st.seg.rows;
+    let mut docs = RoaringBitmap::new();
+    let mut scores = need.then(|| vec![0f32; rows as usize]);
+    let Some(fd) = ctx.mapping.get(field) else {
+        return Ok(Res { docs, scores });
+    };
+    let mut put = |row: u32, distance: f64, pivot: f64| {
+        docs.insert(row);
+        if let Some(s) = scores.as_mut() {
+            s[row as usize] = (boost as f64 * pivot / (pivot + distance)) as f32;
+        }
+    };
+    match &fd.ty {
+        FType::Date { .. } => {
+            let opts = crate::datemath::DateOpts::new(None, None).map_err(EsError::illegal)?;
+            let o = crate::datemath::resolve(origin, false, &opts).map_err(|e| EsError::new(400, "parse_exception", e))?
+                as f64;
+            let p = duration_ms(pivot, "pivot")?;
+            let dv = st.seg.dv(fd.col)?;
+            for row in 0..rows {
+                if let (true, Some(v)) = (st.live(row), dv.f64(row as usize)) {
+                    put(row, (v - o).abs(), p);
+                }
+            }
+        }
+        FType::GeoPoint => {
+            let o = crate::geo::parse_point(origin)
+                .ok_or_else(|| EsError::illegal("failed to parse [origin] of [distance_feature] as a geo point"))?;
+            let p = meters(pivot, "pivot")?;
+            let (lat, lon) = (st.seg.dv(fd.col)?, st.seg.dv(fd.col + 1)?);
+            for row in 0..rows {
+                if let (true, Some(la), Some(lo)) = (st.live(row), lat.f64(row as usize), lon.f64(row as usize)) {
+                    put(row, crate::geo::haversine_m(o.0, o.1, la, lo), p);
+                }
+            }
+        }
+        t => {
+            return Err(EsError::illegal(format!(
+                "Illegal data type of [{}]!'distance_feature' query can only be run on a date, date_nanos or geo_point field type!",
+                t.name()
+            )))
+        }
+    }
+    Ok(Res { docs, scores })
+}
+
+/// `boosting`: documents of `positive`; those that also match `negative` have their score multiplied.
+pub fn eval_boosting(
+    ctx: &ShardCtx<'_>,
+    positive: &Q,
+    negative: &Q,
+    negative_boost: f32,
+    boost: f32,
+    st: &SegState,
+    need: bool,
+) -> EsResult<Res> {
+    let mut res = ctx.eval(positive, st, need)?;
+    if let Some(s) = res.scores.as_mut() {
+        let neg = ctx.eval(negative, st, false)?.docs;
+        for row in &res.docs {
+            let f = if neg.contains(row) { negative_boost } else { 1.0 };
+            s[row as usize] *= f * boost;
+        }
+    }
+    Ok(res)
+}
+
+/// The largest score an organic result of a `pinned` query may have; pinned documents score above it.
+const MAX_ORGANIC_SCORE: f32 = f32::from_bits((0xfe << 23) - 1);
+
+/// `pinned`: the listed documents first, in the given order, then the organic results.
+pub fn eval_pinned(ctx: &ShardCtx<'_>, ids: &[String], organic: &Q, st: &SegState, need: bool) -> EsResult<Res> {
+    let mut res = ctx.eval(organic, st, need)?;
+    if let Some(s) = res.scores.as_mut() {
+        for row in &res.docs {
+            s[row as usize] = s[row as usize].min(MAX_ORGANIC_SCORE);
+        }
+    }
+    let mut score = f32::MAX;
+    for id in ids {
+        if let Some(&row) = st.seg.id_map.get(id.as_str()) {
+            if st.live(row) {
+                res.docs.insert(row);
+                if let Some(s) = res.scores.as_mut() {
+                    s[row as usize] = score;
+                }
+            }
+        }
+        score = score.next_down();
+    }
+    Ok(res)
+}
+
+/// How many of the terms a document must have for `terms_set` to match.
+#[derive(Debug)]
+pub enum Required {
+    /// `minimum_should_match_field`: a numeric field of the document
+    Field(String),
+    /// `minimum_should_match_script`: `params.num_terms` is the number of terms
+    Script(Script),
+    /// `minimum_should_match`: a number or a percentage of the terms
+    Fixed(J),
+}
+
+/// `terms_set`: documents that have at least the required number of the terms.
+pub fn eval_terms_set(
+    ctx: &ShardCtx<'_>,
+    field: &str,
+    terms: &[J],
+    required: &Required,
+    boost: f32,
+    st: &SegState,
+    need: bool,
+) -> EsResult<Res> {
+    let rows = st.seg.rows as usize;
+    let mut counts = vec![0u32; rows];
+    let mut scores = need.then(|| vec![0f32; rows]);
+    let mut any = RoaringBitmap::new();
+    for t in terms {
+        let q = Q::Term {
+            field: field.to_string(),
+            value: t.clone(),
+            boost,
+        };
+        let r = ctx.eval(&q, st, need)?;
+        for row in &r.docs {
+            counts[row as usize] += 1;
+            if let (Some(s), Some(rs)) = (scores.as_mut(), r.scores.as_ref()) {
+                s[row as usize] += rs[row as usize];
+            }
+        }
+        any |= r.docs;
+    }
+    let n = terms.len() as i64;
+    let need_of: Box<dyn Fn(u32) -> EsResult<i64>> = match required {
+        Required::Fixed(v) => {
+            let k = crate::query::parse_msm(v, n)?;
+            Box::new(move |_| Ok(k))
+        }
+        Required::Field(name) => {
+            let fd = ctx.mapping.get(name).filter(|f| f.ty.is_numeric()).ok_or_else(|| {
+                EsError::new(
+                    400,
+                    "query_shard_exception",
+                    format!("failed to find minimum_should_match field [{name}]"),
+                )
+            })?;
+            let dv = st.seg.dv(fd.col)?;
+            Box::new(move |row| Ok(dv.f64(row as usize).map_or(i64::MAX, |x| x as i64)))
+        }
+        Required::Script(s) => {
+            let binding = SegBinding::new(&s.prog.fields(), ctx, st)?;
+            let mut params = s.params.clone();
+            params.insert("num_terms".into(), Val::Num(n as f64));
+            Box::new(move |row| match s.prog.eval(&params, &binding.row(row, 0.0))? {
+                Val::Num(x) => Ok(x as i64),
+                other => Err(EsError::new(
+                    400,
+                    "script_exception",
+                    format!(
+                        "runtime error: minimum_should_match_script must return a number, got [{}]",
+                        other.to_json()
+                    ),
+                )),
+            })
+        }
+    };
+    let mut docs = RoaringBitmap::new();
+    for row in &any {
+        // at least one term always has to match, whatever the document asks for
+        if counts[row as usize] as i64 >= need_of(row)?.max(1) {
+            docs.insert(row);
+        }
+    }
+    if let Some(s) = scores.as_mut() {
+        for row in &any - &docs {
+            s[row as usize] = 0.0;
+        }
+    }
+    Ok(Res { docs, scores })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn decay_curves_reach_decay_at_scale() {
+        for shape in [Shape::Gauss, Shape::Exp, Shape::Linear] {
+            let c = Curve::new(shape, 10.0, 0.5);
+            assert!((c.at(0.0) - 1.0).abs() < 1e-12);
+            assert!((c.at(10.0) - 0.5).abs() < 1e-12, "{shape:?}");
+            assert!(c.at(5.0) > c.at(10.0) && c.at(10.0) > c.at(15.0));
+        }
+        assert_eq!(Curve::new(Shape::Linear, 10.0, 0.5).at(25.0), 0.0);
+    }
+
+    #[test]
+    fn function_score_parsing() {
+        let fs = FunctionScore::parse(
+            &json!({"field_value_factor": {"field": "n", "modifier": "log1p"}, "boost_mode": "sum"}),
+        )
+        .unwrap();
+        assert_eq!(
+            (fs.functions.len(), fs.boost_mode, fs.score_mode),
+            (1, Mode::Sum, Mode::Multiply)
+        );
+        let fs = FunctionScore::parse(&json!({"functions": [{"weight": 2}, {"filter": {"term": {"k": "a"}}, "random_score": {"seed": 1}}], "weight": 3, "score_mode": "first"})).unwrap();
+        assert_eq!(fs.functions.len(), 3);
+        assert!(FunctionScore::parse(&json!({"functions": [{}]})).is_err());
+        assert!(FunctionScore::parse(&json!({"functions": [{"bogus": {}}]})).is_err());
+        assert!(FunctionScore::parse(
+            &json!({"weight": 1, "gauss": {"n": {"origin": 0, "scale": 1}}, "exp": {"n": {"origin": 0, "scale": 1}}})
+        )
+        .is_err());
+        assert!(FunctionScore::parse(&json!({"boost_mode": "first"})).is_err());
+        assert!(FunctionScore::parse(&json!({"gauss": {"n": {"origin": 0, "scale": 1, "decay": 1.5}}})).is_err());
+        assert!(FunctionScore::parse(&json!({"nope": 1})).is_err());
+    }
+}

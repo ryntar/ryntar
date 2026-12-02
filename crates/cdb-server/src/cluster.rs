@@ -3382,6 +3382,7 @@ fn forcemerge(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
 fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
     let t0 = Instant::now();
     let mut b = n.server.search_body(req)?;
+    crate::rewrite::rewrite(&n.server, &mut b, idx.copied())?;
     let pit = b.get("pit").cloned();
     if let Some(o) = b.as_object_mut() {
         o.remove("pit");
@@ -3619,7 +3620,8 @@ fn count(n: &Node, req: &Request, idx: &str) -> EsResult<Response> {
     let q = crate::querystring::from_url(&req.query)
         .or_else(|| b.get("query").cloned())
         .unwrap_or(json!({"match_all": {}}));
-    let body = json!({"query": q, "size": 0, "track_total_hits": true, "sort": ["_doc"]});
+    let mut body = json!({"query": q, "size": 0, "track_total_hits": true, "sort": ["_doc"]});
+    crate::rewrite::rewrite(&n.server, &mut body, Some(idx))?;
     let sreq = SearchReq::parse(&body, &[])?;
     let shards = n.rshards(idx, req)?;
     let k = shards.len();

@@ -543,6 +543,20 @@ impl Program {
     }
 }
 
+/// A compiled script with its parameters.
+#[derive(Debug)]
+pub struct Script {
+    pub prog: Program,
+    pub params: HashMap<String, Val>,
+}
+
+impl Script {
+    pub fn parse(v: &J) -> EsResult<Script> {
+        let (prog, params) = parse_script(v)?;
+        Ok(Script { prog, params })
+    }
+}
+
 /// `{"source": "...", "params": {...}}` or a bare string → compiled script and its parameters.
 pub fn parse_script(v: &J) -> EsResult<(Program, HashMap<String, Val>)> {
     let src = match v {

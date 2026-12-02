@@ -383,6 +383,9 @@ impl<'a> Explainer<'a> {
 
     /// The explanation tree of a matching row; a non-matching one explains as `no matching clause`.
     pub fn explain(&mut self, q: &Q, seg_idx: usize, st: &SegState, row: u32) -> EsResult<J> {
+        if let Q::Named { query, .. } | Q::Tolerant { query, .. } = q {
+            return self.explain(query, seg_idx, st, row);
+        }
         let Some(score) = self.score(q, seg_idx, st, row)? else {
             return Ok(node(
                 0.0,
@@ -597,6 +600,25 @@ pub fn describe(q: &Q) -> String {
             meters,
             ..
         } => format!("{field}:{lat},{lon} +/- {meters} meters"),
+        Q::Named { query, .. } | Q::Tolerant { query, .. } => describe(query),
+        Q::Boosting { positive, negative, .. } => format!(
+            "boosting(positive={}, negative={})",
+            describe(positive),
+            describe(negative)
+        ),
+        Q::TermsSet { field, terms, .. } => {
+            format!(
+                "CoveringQuery({field}:({}))",
+                terms.iter().map(&text).collect::<Vec<_>>().join(" ")
+            )
+        }
+        Q::FunctionScore(fs) => format!("function score ({})", describe(&fs.query)),
+        Q::ScriptScore { query, .. } => format!("ScriptScoreQuery ({})", describe(query)),
+        Q::Script { .. } => "ScriptQuery".into(),
+        Q::DistanceFeature { field, .. } => format!("DistanceFeatureQuery(field={field})"),
+        Q::Pinned { ids, organic } => format!("pinned(ids=[{}], organic={})", ids.join(", "), describe(organic)),
+        Q::MoreLikeThis(_) => "more_like_this".into(),
+        Q::Positional(p, _) => format!("{}:positional", p.field),
     }
 }
 

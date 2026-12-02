@@ -159,6 +159,48 @@ pub fn shape_intersects_box(shape: &[Rings], top: f64, left: f64, bottom: f64, r
     }
 }
 
+/// Whether a point lies in (or on a vertex of) a shape.
+pub fn point_in_shape(lat: f64, lon: f64, shape: &[Rings]) -> bool {
+    shape
+        .iter()
+        .any(|p| point_in_poly(lon, lat, p) || p.iter().any(|r| r.contains(&(lon, lat))))
+}
+
+/// Whether `inner` lies entirely within `outer`: every vertex of it is inside and no edge leaves.
+pub fn shape_within(inner: &[Rings], outer: &[Rings]) -> bool {
+    let mut any = false;
+    for pi in inner {
+        for ring in pi {
+            for &(x, y) in ring {
+                any = true;
+                if !outer
+                    .iter()
+                    .any(|po| point_in_poly(x, y, po) || po.iter().any(|r| r.contains(&(x, y))))
+                {
+                    return false;
+                }
+            }
+            // an edge that properly crosses the boundary of `outer` leaves it
+            for e in ring.windows(2) {
+                for po in outer {
+                    for ro in po {
+                        for eo in ro.windows(2) {
+                            let (d1, d2) = (orient(eo[0], eo[1], e[0]), orient(eo[0], eo[1], e[1]));
+                            let (d3, d4) = (orient(e[0], e[1], eo[0]), orient(e[0], e[1], eo[1]));
+                            if ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0))
+                                && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0))
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    any
+}
+
 pub fn shapes_intersect(shape: &[Rings], query: &[Rings], qb: (f64, f64, f64, f64)) -> bool {
     let sb = bbox(shape);
     if sb.1 < qb.0 || sb.0 > qb.1 || sb.3 < qb.2 || sb.2 > qb.3 {
@@ -291,6 +333,19 @@ fn geohash_center(hash: &str) -> Option<(f64, f64)> {
 mod distance_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn containment_of_points_and_shapes() {
+        let square =
+            |x0: f64, y0: f64, x1: f64, y1: f64| vec![vec![vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)]]];
+        let big = square(0.0, 0.0, 10.0, 10.0);
+        assert!(point_in_shape(5.0, 5.0, &big));
+        assert!(!point_in_shape(11.0, 5.0, &big));
+        assert!(shape_within(&square(2.0, 2.0, 4.0, 4.0), &big));
+        assert!(!shape_within(&square(8.0, 8.0, 12.0, 12.0), &big));
+        assert!(!shape_within(&big, &square(2.0, 2.0, 4.0, 4.0)));
+        assert!(!shape_within(&square(20.0, 20.0, 21.0, 21.0), &big));
+    }
 
     #[test]
     fn distances_units_points_and_geohashes() {
