@@ -258,7 +258,9 @@ impl P {
 
 pub fn porter(w: &str) -> String {
     let b: Vec<char> = w.chars().collect();
-    if b.len() <= 2 || !b.iter().all(|c| c.is_ascii_lowercase()) {
+    // any word of three characters or more goes through the steps: a character that is not one of the
+    // vowels is a consonant, whatever its script
+    if b.len() <= 2 {
         return w.to_string();
     }
     let k = b.len() - 1;
@@ -461,11 +463,25 @@ pub fn arabic_stem(w: &str) -> String {
 
 // ------------------------------------------------------------------ Hindi
 
+/// Lucene's `HindiNormalizer`: spelling variants written one way.
 pub fn hindi_normalize(w: &str) -> String {
     let mut out: Vec<char> = Vec::with_capacity(w.len());
-    for c in w.chars() {
+    let mut chars = w.chars().peekable();
+    while let Some(c) = chars.next() {
         match c {
+            // a dead `na` (with its virama) is a bindu
+            '\u{0928}' if chars.peek() == Some(&'\u{094D}') => {
+                chars.next();
+                out.push('\u{0902}');
+            }
+            // nukta, virama and the joiners are dropped
             '\u{093C}' | '\u{094D}' | '\u{200D}' | '\u{200C}' => {}
+            // candra and short vowels
+            '\u{0945}' | '\u{0946}' => out.push('\u{0947}'),
+            '\u{0949}' | '\u{094A}' => out.push('\u{094B}'),
+            '\u{090D}' | '\u{090E}' => out.push('\u{090F}'),
+            '\u{0911}' | '\u{0912}' => out.push('\u{0913}'),
+            '\u{0972}' => out.push('\u{0905}'),
             '\u{0929}' => out.push('\u{0928}'),
             '\u{0931}' => out.push('\u{0930}'),
             '\u{0934}' => out.push('\u{0933}'),

@@ -39,6 +39,10 @@ pub enum Tokenizer {
     Nori(crate::nori::Options),
     Keyword,
     Whitespace,
+    /// `letter`: runs of letters (Lucene's `LetterTokenizer`), cut at `max_len` UTF-16 units
+    Letter {
+        max_len: usize,
+    },
     /// edge_ngram: sequences of characters of the allowed classes → prefixes of length min..=max.
     EdgeNgram {
         min: usize,
@@ -121,15 +125,19 @@ pub struct Analyzer {
     pub approximate: bool,
 }
 
-/// Southeast Asian scripts (Line_Break = SA): StandardTokenizer joins them into a single token.
+/// Southeast Asian scripts (Line_Break = Complex_Context): written without spaces between words.
 fn is_sa(c: char) -> bool {
-    matches!(c as u32, 0x0E00..=0x0E7F | 0x0E80..=0x0EFF | 0x1000..=0x109F | 0x1780..=0x17FF | 0x19E0..=0x19FF | 0xAA60..=0xAA7F | 0xA9E0..=0xA9FF)
+    use icu_properties::props::LineBreak;
+    (c as u32) >= 0x0E00 && icu_properties::CodePointMapData::<LineBreak>::new().get(c) == LineBreak::ComplexContext
 }
+/// Ideographs: Han and the other ideographic scripts (Tangut, Nushu, Khitan).
 fn is_ideo(c: char) -> bool {
-    matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2FA1F | 0x3005 | 0x3007 | 0x3021..=0x3029)
+    use icu_properties::props::Ideographic;
+    (c as u32) >= 0x2E80 && icu_properties::CodePointSetData::new::<Ideographic>().contains(c)
 }
 fn is_hiragana(c: char) -> bool {
-    matches!(c as u32, 0x3040..=0x309F)
+    use icu_properties::props::Script;
+    (c as u32) >= 0x3040 && icu_properties::CodePointMapData::<Script>::new().get(c) == Script::Hiragana
 }
 fn is_emoji(c: char) -> bool {
     matches!(c as u32, 0x1F000..=0x1FAFF | 0x2600..=0x27BF | 0x2300..=0x23FF | 0x2B00..=0x2BFF)
@@ -210,10 +218,32 @@ fn is_katakana(c: char) -> bool {
     matches!(c as u32, 0x30A0..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9F)
 }
 
-/// `dict` — the ICU tokenizer: runs of Chinese / Japanese text and of Southeast Asian scripts are cut into
-/// words by dictionary. Without it (the standard tokenizer) ideographs and hiragana are one token per
-/// character and a Southeast Asian run is one token.
-fn standard_tokens(text: &str, max_len: usize, dict: bool, out: &mut Vec<Token>) {
+/// Whether a character makes the piece of text it is in a word for the ICU tokenizer: a letter, a digit or
+/// katakana by the Unicode word break classes (ideographs, hiragana and Southeast Asian scripts go to the
+/// dictionaries before this is asked).
+fn icu_word_char(c: char) -> bool {
+    use icu_properties::props::WordBreak as W;
+    if c.is_ascii() {
+        return c.is_ascii_alphanumeric();
+    }
+    let class = icu_properties::CodePointMapData::<W>::new().get(c);
+    class == W::ALetter || class == W::HebrewLetter || class == W::Numeric || class == W::Katakana
+}
+
+/// Whether a piece of text that starts with this character is an emoji token for the ICU tokenizer (flags
+/// and their halves included).
+fn icu_emoji(c: char) -> bool {
+    use icu_properties::props::{Emoji, ExtendedPictographic};
+    if c.is_ascii() {
+        return false;
+    }
+    icu_properties::CodePointSetData::new::<ExtendedPictographic>().contains(c)
+        || icu_properties::CodePointSetData::new::<Emoji>().contains(c)
+}
+
+/// The ICU tokenizer: Unicode word boundaries, with runs of Chinese / Japanese text and of Southeast Asian
+/// scripts cut into words by dictionary.
+fn icu_tokens(text: &str, max_len: usize, out: &mut Vec<Token>) {
     let mut pos = 0u32;
     let mut push = |s: usize, e: usize, out: &mut Vec<Token>| {
         let t = &text[s..e];
@@ -263,20 +293,18 @@ fn standard_tokens(text: &str, max_len: usize, dict: bool, out: &mut Vec<Token>)
     for (off, seg) in text.split_word_bound_indices() {
         let first = seg.chars().next().unwrap_or(' ');
         let end = off + seg.len();
-        if dict {
-            let is_cj = seg
-                .chars()
-                .all(|c| is_ideo(c) || is_hiragana(c) || is_katakana(c) || unicode_mark(c));
-            if is_cj {
-                cj = Some(match cj {
-                    Some((s, _)) => (s, end),
-                    None => (off, end),
-                });
-                continue;
-            }
-            if let Some((s, e)) = cj.take() {
-                cut(s, e, out, &mut push);
-            }
+        let is_cj = seg
+            .chars()
+            .all(|c| is_ideo(c) || is_hiragana(c) || is_katakana(c) || unicode_mark(c));
+        if is_cj {
+            cj = Some(match cj {
+                Some((s, _)) => (s, end),
+                None => (off, end),
+            });
+            continue;
+        }
+        if let Some((s, e)) = cj.take() {
+            cut(s, e, out, &mut push);
         }
         // joining Southeast Asian scripts (including attached marks)
         if seg.chars().any(is_sa) && seg.chars().all(|c| is_sa(c) || unicode_mark(c)) {
@@ -287,13 +315,9 @@ fn standard_tokens(text: &str, max_len: usize, dict: bool, out: &mut Vec<Token>)
             continue;
         }
         if let Some((s, e)) = sa_start.take() {
-            if dict {
-                cut(s, e, out, &mut push);
-            } else {
-                push(s, e, out);
-            }
+            cut(s, e, out, &mut push);
         }
-        let wordy = seg.chars().any(|c| c.is_alphanumeric()) || is_emoji(first);
+        let wordy = seg.chars().any(icu_word_char) || icu_emoji(first);
         if !wordy {
             continue;
         }
@@ -310,17 +334,25 @@ fn standard_tokens(text: &str, max_len: usize, dict: bool, out: &mut Vec<Token>)
         cut(s, e, out, &mut push);
     }
     if let Some((s, e)) = sa_start {
-        if dict {
-            cut(s, e, out, &mut push);
-        } else {
-            push(s, e, out);
-        }
+        cut(s, e, out, &mut push);
     }
 }
 
 fn unicode_mark(c: char) -> bool {
     // diacritical marks (Mn/Mc) of the main blocks
     matches!(c as u32, 0x0300..=0x036F | 0x0E31 | 0x0E34..=0x0E3A | 0x0E47..=0x0E4E | 0x0900..=0x0903 | 0x093A..=0x094F | 0x0951..=0x0957 | 0x0962..=0x0963)
+}
+
+/// `Character.isLetter`: the general categories of letters.
+fn is_letter(c: char) -> bool {
+    use unicode_general_category::{get_general_category as gc, GeneralCategory as G};
+    if c.is_ascii() {
+        return c.is_ascii_alphabetic();
+    }
+    matches!(
+        gc(c),
+        G::UppercaseLetter | G::LowercaseLetter | G::TitlecaseLetter | G::ModifierLetter | G::OtherLetter
+    )
 }
 
 fn char_class_ok(c: char, classes: &[String]) -> bool {
@@ -350,14 +382,14 @@ fn char_class_ok(c: char, classes: &[String]) -> bool {
 impl Tokenizer {
     pub fn tokenize(&self, text: &str, out: &mut Vec<Token>) {
         match self {
-            Tokenizer::Standard { max_len } => standard_tokens(text, *max_len, false, out),
-            Tokenizer::Icu { nfkc: false } => standard_tokens(text, 255, true, out),
+            Tokenizer::Standard { max_len } => crate::uax29::tokenize(text, *max_len, out),
+            Tokenizer::Icu { nfkc: false } => icu_tokens(text, 255, out),
             Tokenizer::Icu { nfkc: true } => {
                 // the character filter of icu_analyzer: tokens are cut from the normalized text and carry
                 // the offsets of the source characters they came from
                 let (norm, source) = nfkc_casefold(text);
                 let first = out.len();
-                standard_tokens(&norm, 255, true, out);
+                icu_tokens(&norm, 255, out);
                 for t in &mut out[first..] {
                     t.start = source[t.start];
                     t.end = source[t.end];
@@ -367,6 +399,39 @@ impl Tokenizer {
             Tokenizer::Thai => crate::thai::tokenize(text, out),
             Tokenizer::Kuromoji(options) => crate::kuromoji::tokenize(text, options, out),
             Tokenizer::Nori(options) => crate::nori::tokenize(text, options, out),
+            Tokenizer::Letter { max_len } => {
+                let mut pos = 0;
+                // start of the current token and its length in UTF-16 units
+                let mut start: Option<usize> = None;
+                let mut units = 0;
+                let mut emit = |s: usize, e: usize, out: &mut Vec<Token>| {
+                    out.push(Token {
+                        term: text[s..e].to_string(),
+                        pos,
+                        start: s,
+                        end: e,
+                    });
+                    pos += 1;
+                };
+                for (i, c) in text.char_indices() {
+                    if is_letter(c) {
+                        let s = *start.get_or_insert(i);
+                        units += c.len_utf16();
+                        // the token is cut once it has reached the limit (a pair may take it one over)
+                        if units >= *max_len {
+                            emit(s, i + c.len_utf8(), out);
+                            start = None;
+                            units = 0;
+                        }
+                    } else if let Some(s) = start.take() {
+                        emit(s, i, out);
+                        units = 0;
+                    }
+                }
+                if let Some(s) = start {
+                    emit(s, text.len(), out);
+                }
+            }
             Tokenizer::Keyword => {
                 out.push(Token {
                     term: text.to_string(),
@@ -516,7 +581,18 @@ impl Filter {
             Filter::Porter => map(toks, &crate::stem::porter),
             Filter::Snowball(alg) => {
                 let st = rust_stemmers::Stemmer::create(*alg);
-                map(toks, &|s| st.stem(s).into_owned())
+                if matches!(alg, rust_stemmers::Algorithm::Russian) {
+                    // the current Russian algorithm starts by writing `ё` as `е`; the bundled one predates that
+                    map(toks, &|s| {
+                        if s.contains('ё') {
+                            st.stem(&s.replace('ё', "е")).into_owned()
+                        } else {
+                            st.stem(s).into_owned()
+                        }
+                    })
+                } else {
+                    map(toks, &|s| st.stem(s).into_owned())
+                }
             }
             Filter::GermanNormalization => map(toks, &crate::stem::german_normalize),
             Filter::GermanLightStem => map(toks, &crate::stem::german_light),
@@ -639,21 +715,20 @@ fn std_analyzer(name: &str, filters: Vec<Filter>) -> Analyzer {
 /// Built-in analyzer by name.
 pub fn builtin(name: &str) -> Option<Analyzer> {
     use rust_stemmers::Algorithm as A;
-    let empty = || Filter::Stop(Arc::new(Default::default()));
     Some(match name {
         "standard" | "default" => std_analyzer(name, vec![Filter::Lowercase]),
         "simple" => Analyzer {
             name: name.into(),
-            tokenizer: Tokenizer::Standard { max_len: 255 },
+            tokenizer: Tokenizer::Letter { max_len: 255 },
             filters: vec![Filter::Lowercase],
-            approximate: true,
+            approximate: false,
         },
         // the `simple` analyzer followed by the English stop words
         "stop" => Analyzer {
             name: name.into(),
-            tokenizer: Tokenizer::Standard { max_len: 255 },
+            tokenizer: Tokenizer::Letter { max_len: 255 },
             filters: vec![Filter::Lowercase, Filter::Stop(Arc::new(crate::stem::english_stop()))],
-            approximate: true,
+            approximate: false,
         },
         "whitespace" => Analyzer {
             name: name.into(),
@@ -676,23 +751,37 @@ pub fn builtin(name: &str) -> Option<Analyzer> {
                 Filter::Porter,
             ],
         ),
-        "russian" => std_analyzer(name, vec![Filter::Lowercase, empty(), Filter::Snowball(A::Russian)]),
+        "russian" => std_analyzer(
+            name,
+            vec![
+                Filter::Lowercase,
+                stop_words(Language::Russian),
+                Filter::Snowball(A::Russian),
+            ],
+        ),
         "german" => std_analyzer(
             name,
             vec![
                 Filter::Lowercase,
-                empty(),
+                stop_words(Language::German),
                 Filter::GermanNormalization,
                 Filter::GermanLightStem,
             ],
         ),
-        "spanish" => std_analyzer(name, vec![Filter::Lowercase, empty(), Filter::SpanishLightStem]),
+        "spanish" => std_analyzer(
+            name,
+            vec![
+                Filter::Lowercase,
+                stop_words(Language::Spanish),
+                Filter::SpanishLightStem,
+            ],
+        ),
         "turkish" => std_analyzer(
             name,
             vec![
                 Filter::Apostrophe,
                 Filter::TurkishLowercase,
-                empty(),
+                stop_words(Language::Turkish),
                 Filter::Snowball(A::Turkish),
             ],
         ),
@@ -701,7 +790,7 @@ pub fn builtin(name: &str) -> Option<Analyzer> {
             vec![
                 Filter::Lowercase,
                 Filter::DecimalDigit,
-                empty(),
+                stop_words(Language::Arabic),
                 Filter::ArabicNormalization,
                 Filter::ArabicStem,
             ],
@@ -713,7 +802,7 @@ pub fn builtin(name: &str) -> Option<Analyzer> {
                 Filter::DecimalDigit,
                 Filter::IndicNormalization,
                 Filter::HindiNormalization,
-                empty(),
+                stop_words(Language::Hindi),
                 Filter::HindiStem,
             ],
         ),
@@ -1007,6 +1096,7 @@ fn parse_tokenizer(spec: &J, defs: &J) -> EsResult<Tokenizer> {
         },
         "keyword" => Tokenizer::Keyword,
         "whitespace" => Tokenizer::Whitespace,
+        "letter" => Tokenizer::Letter { max_len: 255 },
         "icu_tokenizer" => Tokenizer::Icu { nfkc: false },
         "thai" => Tokenizer::Thai,
         "smartcn_tokenizer" => Tokenizer::SmartCn,
@@ -1050,6 +1140,45 @@ fn parse_tokenizer(spec: &J, defs: &J) -> EsResult<Tokenizer> {
         }
         other => return Err(EsError::unsupported(format!("tokenizer [{other}]"))),
     })
+}
+
+/// A language whose default stop words are a list of Lucene's (`data/stopwords`).
+#[derive(Clone, Copy)]
+enum Language {
+    Russian,
+    German,
+    Spanish,
+    Turkish,
+    Arabic,
+    Hindi,
+}
+
+/// The stop filter of a language analyzer with the language's default list.
+fn stop_words(language: Language) -> Filter {
+    // the Snowball lists hold several words on a line and comments after `|`; the others one word on a line
+    // and comment lines that start with `#`
+    let (list, snowball) = match language {
+        Language::Russian => (include_str!("../data/stopwords/russian.txt"), true),
+        Language::German => (include_str!("../data/stopwords/german.txt"), true),
+        Language::Spanish => (include_str!("../data/stopwords/spanish.txt"), true),
+        Language::Turkish => (include_str!("../data/stopwords/turkish.txt"), false),
+        Language::Arabic => (include_str!("../data/stopwords/arabic.txt"), false),
+        Language::Hindi => (include_str!("../data/stopwords/hindi.txt"), false),
+    };
+    let words = list
+        .lines()
+        .filter(|line| snowball || !line.starts_with('#'))
+        .map(|line| {
+            if snowball {
+                line.split('|').next().unwrap_or("")
+            } else {
+                line
+            }
+        })
+        .flat_map(str::split_whitespace)
+        .map(String::from)
+        .collect();
+    Filter::Stop(Arc::new(words))
 }
 
 /// A built-in analyzer, built once: building one is not free (stop word sets, filter chains), and queries ask

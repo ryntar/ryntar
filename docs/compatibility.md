@@ -243,9 +243,10 @@ Used by `script_fields`, `_script` sorting, `bucket_script`, the `script` and `s
 ## Text analysis
 
 Analyzers: `standard`, `simple`, `stop`, `whitespace`, `keyword`, `english`, `russian`, `german`, `spanish`,
-`turkish`, `arabic`, `hindi`, `icu_analyzer`, `smartcn`, `kuromoji`, `nori`, `thai`.
+`turkish`, `arabic`, `hindi`, `icu_analyzer`, `smartcn`, `kuromoji`, `nori`, `thai`. The language analyzers use
+Lucene's default stop word lists; languages other than these seven are not implemented.
 
-Tokenizers: `standard`, `icu_tokenizer`, `keyword`, `whitespace`, `edge_ngram` (`token_chars` by Unicode general
+Tokenizers: `standard` (`max_token_length`), `letter`, `icu_tokenizer`, `keyword`, `whitespace`, `edge_ngram` (`token_chars` by Unicode general
 category, like `Character.isLetter`), `thai`, `smartcn_tokenizer`, `kuromoji_tokenizer` (`mode` normal / search /
 extended, `discard_punctuation`, `discard_compound_token`), `nori_tokenizer` (`decompound_mode` none / discard /
 mixed, `discard_punctuation`).
@@ -263,6 +264,7 @@ offsets:
 
 | analyzer | how it cuts | compared on |
 |---|---|---|
+| `standard` (and the language analyzers built on it) | Lucene's `StandardTokenizer` grammar as a scanner over Unicode 12.1 word-break, script and emoji classes; long tokens are cut at the scanner's buffer | every code point alone, 14,000 random strings over all character classes, 6,000 strings of Hebrew letters and quotes, tokens over `max_token_length` |
 | `icu_analyzer`, `icu_tokenizer` | NFKC case folding of the whole text, Unicode word rules, the ICU dictionary engines for Chinese/Japanese (cheapest path over `cjdict`) and Thai/Lao/Khmer/Burmese | bench vocabulary in 8 languages, hard cases, texts over the 1024-character buffer |
 | `smartcn` | Lucene's hidden Markov model segmenter over its core and bigram dictionaries | same |
 | `kuromoji` | Viterbi lattice over IPADIC with Lucene's search mode: a long word on the best path is costed again with a penalty and gives way to its parts | same, plus 5,000 words and word sequences sampled from the dictionary, and every tokenizer mode |
@@ -280,11 +282,13 @@ BM25 with Lucene arithmetic (float, SmallFloat norms, k1 + 1 in the weight) — 
 
 ## Known differences
 
-1. **The `standard` tokenizer on rare characters.** Word boundaries follow the Unicode rules, but which
-   characters count as letters, digits and emoji is decided by general category and fixed ranges rather than by the
-   Unicode 9 word-break tables Lucene's grammar is compiled against. Text in the bench languages is unaffected;
-   single symbols such as `©`, superscript digits, vulgar fractions, some combining marks and letters of scripts
-   added after Unicode 9 are tokens on one side and not on the other.
+1. **The ICU tokenizer on rare characters.** `icu_tokenizer` and `icu_analyzer` match Elasticsearch on the bench
+   languages and the hard cases, but which single characters are words is decided by current Unicode properties,
+   while the reference runs rule tables compiled into Lucene's ICU module from older data. About 8,700 code points
+   differ when given alone: Tangut, Khitan and Nushu ideographs, hentaigana, a few Southeast Asian scripts without
+   a dictionary, symbols that were pictographs in older emoji data, letters added in Unicode 17. The `standard`
+   tokenizer has no such difference: it runs Lucene's grammar over the Unicode 12.1 tables the grammar is compiled
+   against, and agrees with the reference on every code point.
 2. **Explicit synonym rules** (`a, b => c`) in `synonym_graph` are rejected; comma-separated groups work.
 3. **Arrays** of keyword, numeric, date and boolean values and arrays of objects are supported with the
    Elasticsearch doc-values semantics (ADR-0033): any value matches a query, sorting takes the smallest value

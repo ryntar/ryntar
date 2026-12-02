@@ -48,6 +48,8 @@ mod templates;
 mod text;
 mod thai;
 mod tz;
+mod uax29;
+mod uax29_tables;
 mod util;
 mod util_fmt;
 
