@@ -1,5 +1,8 @@
 name: ci
-on: [push, pull_request]
+# Runs only when started by hand (Actions tab or `gh workflow run ci`): automatic runs on every push used up the
+# monthly Actions allowance. Restore `on: [push, pull_request]` to bring them back.
+on:
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always

@@ -5,13 +5,9 @@ name: docker
 #   * tag vX.Y.Z                           -> :X.Y.Z, :X.Y
 #   * manual run (workflow_dispatch)       -> :sha-<short>
 # Requires repository secrets DOCKERHUB_USERNAME and DOCKERHUB_TOKEN (Docker Hub access token).
+# Runs only when started by hand: the automatic triggers (after ci on main, on version tags) are off together with
+# ci.yml's, to save the Actions allowance.
 on:
-  workflow_run:
-    workflows: [ci]
-    types: [completed]
-    branches: [main]
-  push:
-    tags: ["v*"]
   workflow_dispatch:
 
 concurrency:
