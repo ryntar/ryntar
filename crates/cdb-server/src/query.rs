@@ -1326,6 +1326,7 @@ fn core_value(f: &FieldDef, v: &J) -> EsResult<Option<Value>> {
                 )))
             }
         })),
+        FType::Ip => Some(Value::Str(crate::ip::query_key(v)?.into_bytes())),
         FType::Date { format } => crate::index::parse_date_as(v, format)
             .or_else(|| parse_date(v))
             .map(Value::I64),
@@ -1368,6 +1369,49 @@ fn core_value(f: &FieldDef, v: &J) -> EsResult<Option<Value>> {
         }
         _ => None,
     })
+}
+
+/// A term of an `ip` field: one address, or every address of a block in CIDR notation.
+#[cold]
+#[inline(never)]
+fn ip_term_pred(f: &FieldDef, v: &J) -> EsResult<Pred> {
+    crate::ip::check_searchable(f)?;
+    let text = crate::ip::value_text(v);
+    if !text.contains('/') {
+        return Ok(Pred::Eq(f.col, Value::Str(crate::ip::query_key(v)?.into_bytes())));
+    }
+    let (lo, hi) = crate::ip::cidr(&text).map_err(crate::ip::query_error)?;
+    let bound = |a: &crate::ip::Addr| Some((Value::Str(crate::ip::key(a).into_bytes()), true));
+    Ok(Pred::range(f.col, bound(&lo), bound(&hi)))
+}
+
+/// A bound of a range over an `ip` field.
+#[cold]
+#[inline(never)]
+fn ip_bound(f: &FieldDef, v: &J) -> EsResult<Option<Value>> {
+    crate::ip::check_searchable(f)?;
+    Ok(Some(Value::Str(crate::ip::query_key(v)?.into_bytes())))
+}
+
+/// The terms of an `ip` field: the plain addresses as one set, every CIDR block as a range.
+#[cold]
+#[inline(never)]
+fn ip_terms_pred(f: &FieldDef, values: &[J]) -> EsResult<Pred> {
+    let mut keys = Vec::new();
+    let mut any = Vec::new();
+    for v in values {
+        match ip_term_pred(f, v)? {
+            Pred::Eq(_, key) => keys.push(key),
+            block => any.push(block),
+        }
+    }
+    if any.is_empty() {
+        return Ok(Pred::In(f.col, keys));
+    }
+    if !keys.is_empty() {
+        any.push(Pred::In(f.col, keys));
+    }
+    Ok(Pred::Or(any))
 }
 
 fn all_rows(st: &SegState) -> RoaringBitmap {
@@ -1425,7 +1469,10 @@ impl<'a> ShardCtx<'a> {
                 if let Some(f) = self.field(field).filter(|f| f.ty.is_text()) {
                     return self.text_terms(st, f, &[vec![value_text(value)]], false, *boost, need);
                 }
-                let docs = self.pred(st, field, |f| Ok(core_value(f, value)?.map(|v| Pred::Eq(f.col, v))))?;
+                let docs = self.pred(st, field, |f| match f.ty {
+                    FType::Ip => ip_term_pred(f, value).map(Some),
+                    _ => Ok(core_value(f, value)?.map(|v| Pred::Eq(f.col, v))),
+                })?;
                 if need && matches!(self.field(field).map(|f| &f.ty), Some(FType::Keyword { .. })) {
                     // term over keyword in query context: BM25 without norms (freq = 1, length = 1)
                     let s = self.keyword_term_score(field, value, *boost)?;
@@ -1436,6 +1483,9 @@ impl<'a> ShardCtx<'a> {
             }
             Q::Terms { field, values, boost } => {
                 let docs = self.pred(st, field, |f| {
+                    if matches!(f.ty, FType::Ip) {
+                        return ip_terms_pred(f, values).map(Some);
+                    }
                     let mut vs = Vec::new();
                     for v in values {
                         if let Some(x) = core_value(f, v)? {
@@ -1464,6 +1514,7 @@ impl<'a> ShardCtx<'a> {
                                 FType::Keyword { .. } => {
                                     Ok(Some(Value::Str(f.normalize(&value_text(v)).into_owned().into_bytes())))
                                 }
+                                FType::Ip => ip_bound(f, v),
                                 FType::Date { format } => {
                                     // without a `format` of its own the query reads dates as the field does
                                     let own;
@@ -1690,10 +1741,11 @@ impl<'a> ShardCtx<'a> {
                     // a value the field cannot hold: the clause matches nothing instead of failing the request
                     Err(e)
                         if *lenient
-                            && matches!(
+                            && (matches!(
                                 e.typ.as_str(),
                                 "number_format_exception" | "parse_exception" | "illegal_argument_exception"
-                            ) =>
+                            ) || (e.typ == "query_shard_exception"
+                                && e.reason.starts_with("failed to create query: "))) =>
                     {
                         Res {
                             docs: RoaringBitmap::new(),
@@ -1717,7 +1769,7 @@ impl<'a> ShardCtx<'a> {
                 let mut resolved: Vec<(String, f32)> = Vec::new();
                 for (f, b) in fields {
                     for d in self.mapping.matching(f) {
-                        if d.shingle == 0 && (d.ty.is_text() || matches!(d.ty, FType::Keyword { .. })) {
+                        if d.shingle == 0 && (d.ty.is_text() || d.ty.is_keyword_column()) {
                             resolved.push((d.path.clone(), *b));
                         } else if d.shingle != 0 && !f.contains('*') {
                             // an internal subfield is searched only when it is named
@@ -2684,10 +2736,17 @@ impl<'a> ShardCtx<'a> {
         let Some(f) = self.field(field) else { return Ok(none()) };
         if !f.ty.is_text() {
             // match over keyword/number — a term query
-            if matches!(f.ty, FType::Keyword { .. })
-                || f.ty.is_numeric()
-                || matches!(f.ty, FType::Date { .. } | FType::Boolean)
-            {
+            if matches!(f.ty, FType::Ip) && !matches!(fuzz, Fuzz::None | Fuzz::Fixed(0)) {
+                return Err(EsError::new(
+                    400,
+                    "query_shard_exception",
+                    format!(
+                        "failed to create query: Can only use fuzzy queries on keyword and text fields - not on \
+                         [{field}] which is of type [ip]"
+                    ),
+                ));
+            }
+            if f.ty.is_keyword_column() || f.ty.is_numeric() || matches!(f.ty, FType::Date { .. } | FType::Boolean) {
                 return self.eval(
                     &Q::Term {
                         field: field.into(),
@@ -3348,6 +3407,19 @@ impl<'a> ShardCtx<'a> {
         };
         let Some(f) = self.field(field) else { return Ok(none()) };
         if !f.ty.is_text() {
+            if matches!(f.ty, FType::Ip) {
+                // an address is one term
+                let value = J::String(query.into());
+                return self.eval(
+                    &Q::Term {
+                        field: field.into(),
+                        value,
+                        boost,
+                    },
+                    st,
+                    need,
+                );
+            }
             return Ok(none());
         }
         let an = self.search_analyzer(f, None)?;

@@ -94,15 +94,29 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
   (`_2gram`, `_3gram`, `_index_prefix`), `long`, `integer`, `short`, `byte`, `double`, `float`, `half_float`,
   `date` (the `format` of the field is what documents and queries are read by), `boolean`, `geo_point`,
   `geo_shape`, `scaled_float` (`scaling_factor`), `unsigned_long`, `date_nanos`, `wildcard`, `match_only_text`,
-  `constant_keyword`, `token_count`, `flattened` (queries on the field and on `field.key`), `binary`, field
-  `alias`; dotted fields and objects; `_mapping` prints the declared types and parameters back;
+  `constant_keyword`, `token_count`, `flattened` (queries on the field and on `field.key`), `binary`, `ip`
+  (see below), field `alias`; dotted fields and objects; `_mapping` prints the declared types and parameters
+  back;
 * field parameters: `null_value`, `copy_to`, `ignore_malformed` (the field is listed in `_ignored`), `normalizer`
   (custom with `lowercase` / `uppercase` / `asciifolding` / `trim`, and the built-in `lowercase`), `fields`,
   `ignore_above`; object `enabled: false`; mapping `_meta`; `index`, `doc_values`, `store`, `coerce` and the
   like are kept and printed but do not change behaviour;
 * stored with the precision of a wider type: `unsigned_long` (as a signed 64-bit integer) and `date_nanos` (as
   milliseconds); `nested` objects are indexed like `object` (flattened arrays), so the `nested` query is absent;
-* not supported — rejected at mapping time: `ip`, `version`, the range types, `dense_vector`, `completion`,
+* `ip`: IPv4 and IPv6 literals as Elasticsearch reads them (IPv4-mapped forms are IPv4, a zone id is dropped),
+  arrays, `null_value`, `ignore_malformed`; `term` / `terms` / `match` with an address or a CIDR block, `range`
+  (IPv4 ordered inside the IPv6 space), `exists`, `query_string` / `simple_query_string` terms and ranges;
+  sorting (`_first` / `_last`, `mode` min / max, `search_after`); `fields`, `docvalue_fields`, script
+  `doc['f'].value` and sort values print the canonical address; aggregations `terms` (`missing`, `include` /
+  `exclude` lists, partitions), `cardinality`, `value_count`, `missing`, `composite` and `multi_terms` sources,
+  `ip_range` (`from` / `to`, `mask`, `key`, `keyed`, `missing`) and `ip_prefix`. `index: false` together with
+  `doc_values: false` refuses queries and `doc_values: false` refuses sorting and aggregations, as in ES; the
+  parameters at their defaults are not printed. Not supported: the `script` / `on_script_error` parameters
+  (rejected), a custom `missing` address in a sort (rejected, as ES does). Differences: `prefix` / fuzzy /
+  regular-expression terms of a query string on an `ip` field match nothing where ES fails the request, the
+  `format` and `numeric_type` options of a sort and `format` of `terms` are ignored where ES fails the request,
+  `_explanation` describes a term as `field:address`;
+* not supported — rejected at mapping time: `version`, the range types, `dense_vector`, `completion`,
   `join`, `rank_feature(s)`, `percolator`, `histogram`, the Cartesian `point`;
 * dynamic mapping as in ES (string → text + keyword(256), integer → long, fractional → float), `dynamic: false/strict`,
   `dynamic_templates` (`match`, `path_match`, `match_mapping_type`);
@@ -202,7 +216,9 @@ Limits (ES defaults): 4096 clauses per query (`indices.query.bool.max_clause_cou
 (`precision_threshold`, HLL++ as in ES), `percentiles` (`percents`, `keyed`, `tdigest.compression`),
 `percentile_ranks`, `missing`, `histogram`, `date_histogram` (`fixed_interval`, `calendar_interval` minute…year,
 `time_zone` — offsets and IANA names with daylight saving, `format`, `extended_bounds`, `keyed`), `range`
-(`keyed`), `date_range` (date math, `format`, `time_zone`), `composite` (sources `terms`, `histogram`,
+(`keyed`), `date_range` (date math, `format`, `time_zone`), `ip_range` (`from` / `to`, `mask`, `key`, `keyed`,
+`missing`), `ip_prefix` (`prefix_length`, `is_ipv6`, `append_prefix_length`, `keyed`, `min_doc_count`,
+`missing`), `composite` (sources `terms`, `histogram`,
 `date_histogram`; `size`, `after`, `order`, `missing_bucket`), `multi_terms` (`size`, `shard_size`,
 `min_doc_count`, `order` by `_count` / `_key`), `filter`, `filters`, `global`, `top_hits` (`size`, `from`,
 `sort`, `_source`), `median_absolute_deviation`, `boxplot`, `weighted_avg` (`missing`), `geo_bounds`
@@ -224,7 +240,7 @@ bounded size, whose answers are approximate and, as in Elasticsearch, not bit-id
 different shard layout.
 
 Not supported: `significant_terms`, `rare_terms`, `sampler`, `auto_date_histogram`,
-`variable_width_histogram`, `adjacency_matrix`, `nested`, the geo grids and `geo_distance`, `ip_range`,
+`variable_width_histogram`, `adjacency_matrix`, `nested`, the geo grids and `geo_distance`,
 `scripted_metric`, `top_metrics`, `string_stats`, `matrix_stats`, `cumulative_cardinality`, scripts in place of
 a field, the `hdr` percentile method, custom `moving_fn` scripts, composite sources over arrays (a document
 counts once, by its smallest value) and the `geotile_grid` source. `weighted_avg`, `geo_bounds` and

@@ -23,6 +23,7 @@ mod hll;
 mod http;
 mod index;
 mod ingest;
+mod ip;
 mod kuromoji;
 mod lattice;
 mod mapping;

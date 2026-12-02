@@ -197,6 +197,9 @@ impl MultiCol {
                             _ => RoaringBitmap::new(),
                         }
                     }
+                    Pred::Or(any) => any
+                        .iter()
+                        .fold(RoaringBitmap::new(), |acc, p| acc | self.matching(p, dict)),
                     _ => RoaringBitmap::new(),
                 }
             }
@@ -1235,7 +1238,7 @@ impl Index {
                 if let J::Object(o) = v {
                     // an object in place of a declared field (geo_point/geo_shape are parsed below)
                     let ty = self.mapping().get(&path).map(|f| f.ty.clone());
-                    if !matches!(ty, Some(FType::GeoPoint | FType::GeoShape)) {
+                    if !matches!(ty, Some(FType::GeoPoint | FType::GeoShape | FType::Ip)) {
                         stack.push((path, o));
                         continue;
                     }
@@ -1415,6 +1418,10 @@ impl Index {
                             }
                             Val::S(s)
                         }
+                        FType::Ip => match x {
+                            J::String(s) => Val::S(crate::ip::key(&crate::ip::parse(s).ok_or_else(|| bad("ip"))?)),
+                            _ => return Err(bad("ip")),
+                        },
                         t if t.is_integer() && !matches!(t, FType::Date { .. } | FType::Boolean) => {
                             let n = match x {
                                 J::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f.trunc() as i64)),
@@ -1487,7 +1494,7 @@ impl Index {
             if got.len() > 1 {
                 // doc-values order, as in Lucene: keywords are a sorted set, numbers a sorted list with repeats
                 got.sort_by(Val::cmp_scalar);
-                if matches!(def.ty, FType::Keyword { .. }) {
+                if def.ty.is_keyword_column() {
                     got.dedup_by(|a, b| Val::cmp_scalar(a, b).is_eq());
                 }
             }
@@ -1857,7 +1864,7 @@ impl Index {
                         (true, false) => std::cmp::Ordering::Less,
                         (true, true) => {
                             let o = match &d.ty {
-                                FType::Keyword { .. } => da
+                                FType::Keyword { .. } | FType::Ip => da
                                     .str(ra)
                                     .unwrap_or("")
                                     .as_bytes()
@@ -1927,7 +1934,7 @@ impl Index {
                 let mvs: Vec<Option<&Arc<MultiCol>>> = segs.iter().map(|st| st.seg.multi.get(&col)).collect();
                 let has_mv = mvs.iter().any(|m| m.is_some());
                 match &d.ty {
-                    FType::Keyword { .. } => {
+                    FType::Keyword { .. } | FType::Ip => {
                         let mut sv = StrVec::with_capacity(n, 0);
                         for &(si, r) in &rows {
                             sv.push(dvs[si as usize].str(r as usize).unwrap_or("").as_bytes());
@@ -2159,7 +2166,7 @@ impl Index {
             let vref = (!valid.all()).then_some(&valid);
             let extra = extra_rows.get(&d.col);
             match &d.ty {
-                FType::Keyword { .. } => {
+                FType::Keyword { .. } | FType::Ip => {
                     let mut s = StrVec::with_capacity(n, 0);
                     for v in vals {
                         s.push(match v {

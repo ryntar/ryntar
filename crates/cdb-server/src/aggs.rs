@@ -56,6 +56,8 @@ pub struct TermFilter {
     exclude: Option<TermSet>,
     /// `include: {partition, num_partitions}`: terms whose hash falls into one partition
     partition: Option<(u32, u32)>,
+    /// the terms are keys of an `ip` field (the sets hold keys too)
+    ip: bool,
 }
 
 #[derive(Debug)]
@@ -100,6 +102,7 @@ impl TermFilter {
             include: None,
             exclude: None,
             partition: None,
+            ip: false,
         };
         match inc {
             Some(J::Object(o)) => {
@@ -139,12 +142,56 @@ impl TermFilter {
             }
         };
         if let Some((part, of)) = self.partition {
-            if (crate::util::murmur3_x86_32(term.as_bytes(), 31) as u32).rem_euclid(of) != part {
+            // an address is hashed as its 16 bytes
+            let hash = match self.ip.then(|| crate::ip::key_addr(term)).flatten() {
+                Some(a) => crate::util::murmur3_x86_32(&a, 31),
+                None => crate::util::murmur3_x86_32(term.as_bytes(), 31),
+            };
+            // the hash is a signed integer and the partition its floored remainder
+            if (hash as i64).rem_euclid(of as i64) != part as i64 {
                 return false;
             }
         }
         self.include.as_ref().is_none_or(|s| s.has(term)) && !self.exclude.as_ref().is_some_and(|s| s.has(term))
     }
+}
+
+impl TermFilter {
+    /// The filter of a terms aggregation over an `ip` field: listed addresses become keys; patterns do not
+    /// apply to addresses.
+    fn for_ip(&self, agg: &str) -> EsResult<TermFilter> {
+        let keys = |set: &Option<TermSet>| -> EsResult<Option<TermSet>> {
+            match set {
+                None => Ok(None),
+                Some(TermSet::Pattern(_)) => Err(EsError::illegal(format!(
+                    "Aggregation [{agg}] cannot support regular expression style include/exclude settings as they \
+                     can only be applied to string fields. Use an array of values for include/exclude clauses"
+                ))),
+                Some(TermSet::Exact(values)) => {
+                    let mut out = std::collections::HashSet::with_capacity(values.len());
+                    for v in values {
+                        let a = crate::ip::parse(v).ok_or_else(|| EsError::illegal(crate::ip::not_literal(v)))?;
+                        out.insert(crate::ip::key(&a));
+                    }
+                    Ok(Some(TermSet::Exact(out)))
+                }
+            }
+        };
+        Ok(TermFilter {
+            include: keys(&self.include)?,
+            exclude: keys(&self.exclude)?,
+            partition: self.partition,
+            ip: true,
+        })
+    }
+}
+
+/// One range of an `ip_range` aggregation: bounds as stored keys, `to` exclusive.
+#[derive(Clone, Debug)]
+pub struct IpRangeDef {
+    pub key: String,
+    pub from: Option<String>,
+    pub to: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -167,6 +214,8 @@ pub enum Kind {
     Cardinality {
         field: String,
         precision: u32,
+        /// the values are keys of an `ip` field (set by `bind_ip`)
+        ip: bool,
     },
     ExtStats {
         field: String,
@@ -229,6 +278,8 @@ pub enum Kind {
         from: usize,
         sort: Vec<crate::search::SortSpec>,
         source: crate::search::SourceFilter,
+        /// sort positions (as bits) whose keys are `ip` keys, printed as addresses (set by `bind_ip`)
+        ip_sorts: u64,
     },
     BucketScript {
         paths: Vec<(String, String)>,
@@ -257,6 +308,26 @@ pub enum Kind {
         /// order by `_count` (true) or by `_key`, and whether descending
         by_count: bool,
         desc: bool,
+    },
+    /// `ip_range`: one bucket per range of addresses, in the order of the response (by `from`, then `to`)
+    IpRange {
+        field: String,
+        ranges: Vec<IpRangeDef>,
+        keyed: bool,
+        /// the address documents without a value count as: as given, a stored key once bound (`bind_ip`)
+        missing: Option<J>,
+    },
+    /// `ip_prefix`: one bucket per network of `prefix_length` bits. A network is keyed by its masked bytes
+    /// in hex: all 16 for IPv6, the last 4 otherwise.
+    IpPrefix {
+        field: String,
+        prefix_length: i64,
+        is_ipv6: bool,
+        append_prefix_length: bool,
+        keyed: bool,
+        min_doc_count: u64,
+        /// as in `IpRange`
+        missing: Option<J>,
     },
     /// the other pipeline aggregations (see `pipeline`)
     Pipe(Arc<crate::pipeline::Pipe>),
@@ -359,6 +430,8 @@ pub struct CompSource {
     pub desc: bool,
     /// documents without the field form a bucket with a null key instead of being skipped
     pub missing_bucket: bool,
+    /// the field is an `ip` field: keys are stored keys, printed as addresses (set by `bind_ip`)
+    pub ip: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -415,6 +488,7 @@ impl CompSource {
     fn render(&self, k: &Option<TKey>) -> J {
         match (k, &self.kind) {
             (None, _) => J::Null,
+            (Some(TKey::S(s)), _) if self.ip => J::String(crate::ip::key_text(s)),
             (Some(TKey::S(s)), _) => J::String(s.to_string()),
             (Some(TKey::I(local)), CompKind::Date { zone, format, .. }) => {
                 let utc = crate::tz::Zone::UTC;
@@ -621,6 +695,7 @@ fn parse_composite(name: &str, v: &J) -> EsResult<Kind> {
                 .and_then(|x| x.as_str())
                 .is_some_and(|o| o.eq_ignore_ascii_case("desc")),
             missing_bucket: body.get("missing_bucket").and_then(|x| x.as_bool()).unwrap_or(false),
+            ip: false,
         });
     }
     let after = match v.get("after") {
@@ -642,6 +717,301 @@ fn parse_composite(name: &str, v: &J) -> EsResult<Kind> {
         return Err(EsError::illegal("[size] must be greater than 0 for [composite]"));
     }
     Ok(Kind::Composite { sources, size, after })
+}
+
+/// The `[field]` of an aggregation that takes no script.
+fn plain_field(v: &J) -> EsResult<String> {
+    v.get("field")
+        .and_then(|f| f.as_str())
+        .map(String::from)
+        .ok_or_else(|| EsError::illegal("Required one of fields [field], but none were specified."))
+}
+
+fn parse_ip_range(v: &J) -> EsResult<Kind> {
+    for k in v.as_object().into_iter().flat_map(|o| o.keys()) {
+        match k.as_str() {
+            "field" | "ranges" | "keyed" | "missing" => {}
+            "script" => return Err(EsError::unsupported("scripts in [ip_range] aggregations")),
+            _ => return Err(EsError::x_content(format!("[ip_range] unknown field [{k}]"))),
+        }
+    }
+    let bad = |cause: String| {
+        let mut e = EsError::x_content("[ip_range] failed to parse field [ranges]");
+        e.extra = vec![(
+            "caused_by".into(),
+            json!({"type": "illegal_argument_exception", "reason": cause}),
+        )];
+        e
+    };
+    // a single range may be given without the array
+    let list: Vec<&J> = match v.get("ranges") {
+        Some(J::Array(a)) => a.iter().collect(),
+        Some(o @ J::Object(_)) => vec![o],
+        None => vec![],
+        Some(_) => return Err(bad("[ranges] must be an array of ranges".into())),
+    };
+    let mut ranges = Vec::with_capacity(list.len());
+    for r in list {
+        let o = r.as_object().ok_or_else(|| bad("a range must be an object".into()))?;
+        if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "key" | "from" | "to" | "mask")) {
+            return Err(bad(format!("Unexpected ip range parameter: [{k}]")));
+        }
+        let key = o.get("key").and_then(|k| k.as_str()).map(String::from);
+        let text = |a: &Option<crate::ip::Addr>| a.as_ref().map_or("*".to_string(), crate::ip::format);
+        let (key, from, to) = match o.get("mask").filter(|m| !m.is_null()) {
+            // a mask stands for the block it names; the bounds of the whole address space are open
+            Some(m) => {
+                let mask = crate::ip::value_text(m);
+                let (lo, hi) = crate::ip::cidr(&mask).map_err(bad)?;
+                let from = Some(lo).filter(|a| *a != crate::ip::MIN);
+                (key.unwrap_or(mask), from, crate::ip::next_up(&hi))
+            }
+            None => {
+                let bound = |name: &str| match o.get(name) {
+                    None | Some(J::Null) => Ok(None),
+                    Some(x) => crate::ip::value_addr(x).map(Some).map_err(bad),
+                };
+                let (from, to) = (bound("from")?, bound("to")?);
+                (
+                    key.unwrap_or_else(|| format!("{}-{}", text(&from), text(&to))),
+                    from,
+                    to,
+                )
+            }
+        };
+        ranges.push(IpRangeDef {
+            key,
+            from: from.as_ref().map(crate::ip::key),
+            to: to.as_ref().map(crate::ip::key),
+        });
+    }
+    // response order: by lower bound (open first), then by upper bound (open last); ties keep request order
+    ranges.sort_by(|a, b| {
+        let from = match (&a.from, &b.from) {
+            (None, None) => std::cmp::Ordering::Equal,
+            (None, Some(_)) => std::cmp::Ordering::Less,
+            (Some(_), None) => std::cmp::Ordering::Greater,
+            (Some(x), Some(y)) => x.cmp(y),
+        };
+        from.then_with(|| match (&a.to, &b.to) {
+            (None, None) => std::cmp::Ordering::Equal,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (Some(x), Some(y)) => x.cmp(y),
+        })
+    });
+    Ok(Kind::IpRange {
+        field: plain_field(v)?,
+        ranges,
+        keyed: v.get("keyed").and_then(|x| x.as_bool()).unwrap_or(false),
+        missing: v.get("missing").filter(|m| !m.is_null()).cloned(),
+    })
+}
+
+fn parse_ip_prefix(v: &J) -> EsResult<Kind> {
+    for k in v.as_object().into_iter().flat_map(|o| o.keys()) {
+        match k.as_str() {
+            "field" | "prefix_length" | "is_ipv6" | "append_prefix_length" | "keyed" | "min_doc_count" | "missing" => {}
+            "script" => return Err(EsError::unsupported("scripts in [ip_prefix] aggregations")),
+            _ => return Err(EsError::x_content(format!("[ip_prefix] unknown field [{k}]"))),
+        }
+    }
+    let flag = |name: &str| v.get(name).and_then(|x| x.as_bool()).unwrap_or(false);
+    let caused = |field: &str, reason: String| {
+        let mut e = EsError::x_content(format!("[ip_prefix] failed to parse field [{field}]"));
+        e.extra = vec![(
+            "caused_by".into(),
+            json!({"type": "illegal_argument_exception", "reason": reason}),
+        )];
+        e
+    };
+    let min_doc_count = match v.get("min_doc_count") {
+        None => 1,
+        Some(x) => x
+            .as_u64()
+            .filter(|n| (1..=i32::MAX as u64).contains(n))
+            .ok_or_else(|| {
+                caused(
+                    "min_doc_count",
+                    format!("[min_doc_count] must be in range [1, 2147483647] while value is [{x}]"),
+                )
+            })?,
+    };
+    // a negative length is refused where it is read; the upper bound depends on `is_ipv6` and is checked
+    // where the aggregation is built on a shard (`bind_ip`), as Elasticsearch does
+    let prefix_length = match v.get("prefix_length") {
+        None => -1,
+        Some(x) => x.as_i64().filter(|n| *n >= 0).ok_or_else(|| {
+            caused(
+                "prefix_length",
+                format!("[prefix_length] must be in range [0, 32] while value is [{x}]"),
+            )
+        })?,
+    };
+    Ok(Kind::IpPrefix {
+        field: plain_field(v)?,
+        prefix_length,
+        is_ipv6: flag("is_ipv6"),
+        append_prefix_length: flag("append_prefix_length"),
+        keyed: flag("keyed"),
+        min_doc_count,
+        missing: v.get("missing").filter(|m| !m.is_null()).cloned(),
+    })
+}
+
+/// Brings the request values that stand for addresses of `ip` fields to stored keys, and marks the places
+/// where keys of such fields are printed. `is_ip` tells whether a field is an `ip` field: by the mapping on a
+/// shard, by the recorded field types at the reduce. Run once on every parsed set of definitions.
+fn bind_ip(defs: &mut [AggDef], is_ip: &dyn Fn(&str) -> bool) -> EsResult<()> {
+    let key_of = |v: &J| -> EsResult<J> {
+        crate::ip::value_addr(v)
+            .map(|a| J::String(crate::ip::key(&a)))
+            .map_err(EsError::illegal)
+    };
+    for d in defs.iter_mut() {
+        match &mut d.kind {
+            Kind::Terms {
+                field, missing, filter, ..
+            } if is_ip(field) => {
+                if let Some(m) = missing {
+                    *m = key_of(m)?;
+                }
+                if let Some(f) = filter {
+                    *f = Arc::new(f.for_ip(&d.name)?);
+                }
+            }
+            Kind::Composite { sources, after, .. } => {
+                for s in sources.iter_mut().filter(|s| is_ip(&s.field)) {
+                    s.ip = true;
+                    if let Some(a) = after.as_mut().and_then(|a| a.get_mut(&s.name)).filter(|a| !a.is_null()) {
+                        *a = key_of(a).map_err(|e| {
+                            EsError::new(
+                                400,
+                                "parse_exception",
+                                format!(
+                                    "Cannot set after key in the composite aggregation [{}] - incompatible value in \
+                                     the position 0: {}",
+                                    d.name, e.reason
+                                ),
+                            )
+                        })?;
+                    }
+                }
+            }
+            Kind::MultiTerms { sources, .. } => {
+                for s in sources.iter_mut() {
+                    s.ip = is_ip(&s.field);
+                }
+            }
+            Kind::Cardinality { field, ip, .. } => *ip = is_ip(field),
+            Kind::TopHits { sort, ip_sorts, .. } => {
+                for (i, s) in sort.iter().enumerate().take(64) {
+                    if matches!(&s.field, crate::search::SortField::Field(f) if is_ip(f)) {
+                        *ip_sorts |= 1 << i;
+                    }
+                }
+            }
+            Kind::IpRange { ranges, missing, .. } => {
+                if ranges.is_empty() {
+                    return Err(EsError::illegal(format!(
+                        "No [ranges] specified for the [{}] aggregation",
+                        d.name
+                    )));
+                }
+                if let Some(m) = missing {
+                    *m = key_of(m)?;
+                }
+            }
+            Kind::IpPrefix {
+                prefix_length,
+                is_ipv6,
+                missing,
+                ..
+            } => {
+                let max = if *is_ipv6 { 128 } else { 32 };
+                if !(0..=max).contains(prefix_length) {
+                    return Err(EsError::illegal(format!(
+                        "[prefix_length] must be in range [0, {max}] while value is [{prefix_length}]"
+                    )));
+                }
+                if let Some(m) = missing {
+                    *m = key_of(m)?;
+                }
+            }
+            _ => {}
+        }
+        bind_ip(&mut d.subs, is_ip)?;
+    }
+    Ok(())
+}
+
+/// The aggregations that take numbers refuse an `ip` field, as Elasticsearch does.
+#[cold]
+#[inline(never)]
+fn ip_field_check(d: &AggDef, f: &FieldDef) -> EsResult<()> {
+    crate::ip::check_doc_values(f)?;
+    let name = match &d.kind {
+        Kind::Metric {
+            kind: MetricKind::ValueCount,
+            missing,
+            ..
+        } => {
+            // the value documents without one count as must be an address
+            if let Some(m) = missing {
+                crate::ip::value_addr(m).map_err(EsError::illegal)?;
+            }
+            return Ok(());
+        }
+        Kind::Metric { kind, .. } => match kind {
+            MetricKind::Sum => "sum",
+            MetricKind::Min => "min",
+            MetricKind::Max => "max",
+            MetricKind::Avg => "avg",
+            MetricKind::Stats | MetricKind::ValueCount => "stats",
+        },
+        Kind::ExtStats { .. } => "extended_stats",
+        Kind::Percentiles { shape, ranks, .. } => match shape {
+            PctShape::Mad => "median_absolute_deviation",
+            PctShape::Boxplot => "boxplot",
+            _ if *ranks => "percentile_ranks",
+            _ => "percentiles",
+        },
+        Kind::Histogram { date: true, .. } => "date_histogram",
+        Kind::Histogram { .. } => "histogram",
+        Kind::Range { date: Some(_), .. } => "date_range",
+        Kind::Range { .. } => "range",
+        _ => return Ok(()),
+    };
+    Err(crate::ip::no_such_agg(&f.path, name))
+}
+
+/// The value of an `ip_range` / `ip_prefix` aggregation's field in a row, with the values a multi-valued row
+/// has besides the first: stored keys, ascending.
+fn ip_row_keys<'a>(p: &'a Prep, row: u32, missing: &'a Option<J>) -> (Option<&'a str>, Vec<&'a str>) {
+    let dv = p.dv.as_deref();
+    let Some(first) = dv.and_then(|dv| dv.str(row as usize)) else {
+        return (missing.as_ref().and_then(|m| m.as_str()), Vec::new());
+    };
+    let mut rest = Vec::new();
+    if let (Some(m), Some(Dv::K { dict, .. })) = (&p.multi, dv) {
+        if let crate::index::MvVals::K(codes) = &m.vals {
+            rest.extend(m.range(row).filter_map(|i| dict.get(codes[i] as usize).map(|s| &**s)));
+        }
+    }
+    (Some(first), rest)
+}
+
+/// The key of the network an address belongs to: its masked bytes in hex — all 16 for IPv6, otherwise the
+/// last 4 (of any address, as Elasticsearch takes them).
+fn ip_network(key: &str, prefix_length: u32, is_ipv6: bool) -> Option<String> {
+    let a = u128::from_be_bytes(crate::ip::key_addr(key)?);
+    Some(if is_ipv6 {
+        let mask = u128::MAX.checked_shl(128 - prefix_length).unwrap_or(0);
+        format!("{:032x}", a & mask)
+    } else {
+        let mask = u32::MAX.checked_shl(32 - prefix_length).unwrap_or(0);
+        format!("{:08x}", a as u32 & mask)
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -771,6 +1141,7 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                             .unwrap_or(3000)
                             .min(40_000),
                     ),
+                    ip: false,
                 },
                 "extended_stats" => {
                     let sigma = v.get("sigma").and_then(|x| x.as_f64()).unwrap_or(2.0);
@@ -905,6 +1276,7 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                             kind: CompKind::Terms,
                             desc: false,
                             missing_bucket: false,
+                            ip: false,
                         });
                     }
                     let order = parse_order(v.get("order"))?;
@@ -1075,6 +1447,8 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                     keyed: v.get("keyed").and_then(|x| x.as_bool()).unwrap_or(false),
                     date: None,
                 },
+                "ip_range" => parse_ip_range(v)?,
+                "ip_prefix" => parse_ip_prefix(v)?,
                 "date_range" => {
                     let format = v.get("format").and_then(|x| x.as_str());
                     let opts = crate::datemath::DateOpts::new(format, v.get("time_zone").and_then(|x| x.as_str()))
@@ -1125,6 +1499,7 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                         from: from as usize,
                         sort: req.sort,
                         source: req.source,
+                        ip_sorts: 0,
                     }
                 }
                 "bucket_script" => {
@@ -1349,9 +1724,18 @@ fn new_state(d: &AggDef) -> St {
                 })
                 .collect(),
         ),
+        Kind::IpRange { ranges, .. } => St::Many(
+            ranges
+                .iter()
+                .map(|_| Bucket {
+                    count: 0,
+                    subs: d.subs.iter().map(new_state).collect(),
+                })
+                .collect(),
+        ),
         Kind::Histogram { .. } => St::Hist(BTreeMap::new(), Vec::new()),
         Kind::TopHits { .. } => St::Top(Vec::new()),
-        Kind::Composite { .. } | Kind::MultiTerms { .. } => St::Comp(CompMap::default()),
+        Kind::Composite { .. } | Kind::MultiTerms { .. } | Kind::IpPrefix { .. } => St::Comp(CompMap::default()),
         Kind::Nums { op, .. } => St::Nums(op.start()),
         Kind::BucketScript { .. } | Kind::BucketSort { .. } | Kind::Pipe(_) => St::None,
         Kind::Global => St::One(Box::new(Bucket {
@@ -1401,7 +1785,9 @@ fn prep(d: &AggDef, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Prep> {
         | Kind::Percentiles { field, .. }
         | Kind::Missing { field }
         | Kind::Histogram { field, .. }
-        | Kind::Range { field, .. } => Some(field.as_str()),
+        | Kind::Range { field, .. }
+        | Kind::IpRange { field, .. }
+        | Kind::IpPrefix { field, .. } => Some(field.as_str()),
         _ => None,
     };
     let field = field_name.and_then(|f| ctx.mapping.get(f)).cloned();
@@ -1410,6 +1796,20 @@ fn prep(d: &AggDef, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Prep> {
             return Err(EsError::illegal(format!(
                 "Fielddata is disabled on [{}] in [{}]. Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead.",
                 f.path, ctx.index.name
+            )));
+        }
+        if matches!(f.ty, FType::Ip) {
+            ip_field_check(d, f)?;
+        } else if let Kind::IpRange { .. } | Kind::IpPrefix { .. } = &d.kind {
+            return Err(EsError::illegal(format!(
+                "Field [{}] of type [{}] is not supported for aggregation [{}]",
+                f.path,
+                f.type_name(),
+                if matches!(d.kind, Kind::IpRange { .. }) {
+                    "ip_range"
+                } else {
+                    "ip_prefix"
+                }
             )));
         }
     }
@@ -1475,6 +1875,14 @@ fn prep(d: &AggDef, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Prep> {
                         "Fielddata is disabled on [{}] in [{}]. Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead.",
                         f.path, ctx.index.name
                     )))
+                }
+                Some(f) if matches!(f.ty, FType::Ip) && !matches!(s.kind, CompKind::Terms) => {
+                    let agg = if matches!(s.kind, CompKind::Histogram { .. }) {
+                        "histogram"
+                    } else {
+                        "date_histogram"
+                    };
+                    return Err(crate::ip::no_such_agg(&f.path, agg));
                 }
                 Some(f) => st.seg.dv(f.col)?,
                 None => Arc::new(Dv::Missing),
@@ -1703,6 +2111,64 @@ fn collect_rare(
                 collect_one(sd, &mut p.subs[i], &mut b.subs[i], row, score, ctx, st)?;
             }
         }
+        (Kind::IpRange { ranges, missing, .. }, St::Many(bs)) => {
+            // a document is counted once in every range one of its addresses falls into
+            let mut hit: Vec<usize> = Vec::new();
+            {
+                let (first, rest) = ip_row_keys(p, row, missing);
+                let Some(first) = first else { return Ok(()) };
+                for (j, rg) in ranges.iter().enumerate() {
+                    let within =
+                        |k: &str| rg.from.as_deref().is_none_or(|f| k >= f) && rg.to.as_deref().is_none_or(|t| k < t);
+                    if within(first) || rest.iter().any(|k| within(k)) {
+                        hit.push(j);
+                    }
+                }
+            }
+            for j in hit {
+                bs[j].count += 1;
+                for (i, sd) in d.subs.iter().enumerate() {
+                    collect_one(sd, &mut p.subs[i], &mut bs[j].subs[i], row, score, ctx, st)?;
+                }
+            }
+        }
+        (
+            Kind::IpPrefix {
+                prefix_length,
+                is_ipv6,
+                missing,
+                ..
+            },
+            St::Comp(map),
+        ) => {
+            // the networks of the document's addresses, in the order of the addresses; a network repeated by
+            // the next address counts once
+            let mut nets: Vec<String> = Vec::new();
+            {
+                let (first, rest) = ip_row_keys(p, row, missing);
+                for k in first.into_iter().chain(rest) {
+                    if let Some(n) = ip_network(k, *prefix_length as u32, *is_ipv6) {
+                        if nets.last() != Some(&n) {
+                            nets.push(n);
+                        }
+                    }
+                }
+            }
+            for n in nets {
+                let key = vec![Some(TKey::S(Arc::from(n)))];
+                if map.len() >= limits::MAX_SHARD_HISTOGRAM_BUCKETS && !map.contains_key(&key) {
+                    return Err(limits::too_many_buckets(limits::MAX_SHARD_HISTOGRAM_BUCKETS));
+                }
+                let b = map.entry(key).or_insert_with(|| Bucket {
+                    count: 0,
+                    subs: d.subs.iter().map(new_state).collect(),
+                });
+                b.count += 1;
+                for (i, sd) in d.subs.iter().enumerate() {
+                    collect_one(sd, &mut p.subs[i], &mut b.subs[i], row, score, ctx, st)?;
+                }
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -1914,7 +2380,11 @@ fn collect_primary(
                     m.min = m.min.min(v);
                     m.max = m.max.max(v);
                 }
-            } else if *kind == MetricKind::ValueCount && p.dv.as_ref().is_some_and(|dv| dv.has(r)) {
+            } else if *kind == MetricKind::ValueCount
+                && (p.dv.as_ref().is_some_and(|dv| dv.has(r))
+                    // a document without an address counts as the `missing` one
+                    || (missing.is_some() && matches!(p.field.as_ref().map(|f| &f.ty), Some(FType::Ip))))
+            {
                 m.count += 1;
             }
         }
@@ -2132,6 +2602,7 @@ fn collect_primary(
                 from,
                 sort,
                 source,
+                ..
             },
             St::Top(list),
         ) => {
@@ -2143,7 +2614,7 @@ fn collect_primary(
                         Some(fd) => {
                             let dv = st.seg.dv(fd.col)?;
                             match &fd.ty {
-                                FType::Keyword { .. } => crate::search::SK::S(dv.str(r).map(Arc::from)),
+                                FType::Keyword { .. } | FType::Ip => crate::search::SK::S(dv.str(r).map(Arc::from)),
                                 t if t.is_float() => {
                                     dv.f64(r)
                                         .map(crate::search::SK::F)
@@ -2181,7 +2652,18 @@ fn collect_primary(
 
 impl ShardAggs {
     pub fn new(spec: &J, ctx: &ShardCtx<'_>) -> EsResult<ShardAggs> {
-        let defs = parse(spec)?;
+        let mut defs = parse(spec)?;
+        bind_ip(&mut defs, &|f| {
+            matches!(ctx.mapping.get(f).map(|f| &f.ty), Some(FType::Ip))
+        })
+        .map_err(|e| {
+            // a value that is not an address fails the shard, as in Elasticsearch
+            if e.typ == "parse_exception" {
+                EsError::shard_failure(e, &ctx.index.name)
+            } else {
+                e
+            }
+        })?;
         let states = defs.iter().map(new_state).collect();
         let mut a = ShardAggs {
             defs,
@@ -2342,6 +2824,11 @@ impl ShardAggs {
                         }
                         *map = page.into_iter().collect();
                     }
+                    (Kind::IpPrefix { .. }, St::Comp(map)) => {
+                        for b in map.values_mut() {
+                            walk(&d.subs, &mut b.subs, single);
+                        }
+                    }
                     (_, St::One(b)) => walk(&d.subs, &mut b.subs, single),
                     (_, St::Many(bs)) => {
                         for b in bs {
@@ -2384,7 +2871,7 @@ fn metric_value(d: &AggDef, s: &St, sub: Option<&str>) -> Option<f64> {
                 MetricKind::Avg | MetricKind::Stats => (m.count > 0).then(|| m.sum.value / m.count as f64),
             }
         }
-        (Kind::Cardinality { precision, .. }, St::Card(c)) => Some(card_estimate(c, *precision) as f64),
+        (Kind::Cardinality { precision, ip, .. }, St::Card(c)) => Some(card_estimate(c, *precision, *ip) as f64),
         (Kind::ExtStats { sigma, .. }, St::Ext(m)) => {
             let std = m.variance().map(f64::sqrt);
             match sub.unwrap_or("avg") {
@@ -2556,10 +3043,15 @@ fn merge_state(d: &AggDef, into: &mut St, from: St, plain: bool) {
 }
 
 /// Cardinality value as ES estimates it (HyperLogLog++), from the exact key set.
-fn card_estimate(set: &rustc_hash::FxHashSet<TKey>, precision: u32) -> u64 {
+fn card_estimate(set: &rustc_hash::FxHashSet<TKey>, precision: u32, ip: bool) -> u64 {
     let hashes: Vec<u64> = set
         .iter()
         .map(|k| match k {
+            // an address is hashed as its 16 bytes
+            TKey::S(s) if ip => match crate::ip::key_addr(s) {
+                Some(a) => crate::hll::murmur3_128_h1(&a),
+                None => crate::hll::murmur3_128_h1(s.as_bytes()),
+            },
             TKey::S(s) => crate::hll::murmur3_128_h1(s.as_bytes()),
             TKey::I(i) => crate::hll::mix64(*i as u64),
             TKey::F(bits) => crate::hll::mix64(*bits),
@@ -2828,7 +3320,7 @@ fn render(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                 }
             }
         }
-        (Kind::Cardinality { precision, .. }, St::Card(c)) => json!({"value": card_estimate(&c, *precision)}),
+        (Kind::Cardinality { precision, ip, .. }, St::Card(c)) => json!({"value": card_estimate(&c, *precision, *ip)}),
         (Kind::Composite { sources, size, after }, St::Comp(map)) => {
             let page = comp_page(sources, map, after.as_ref(), *size);
             cx.budget.add(page.len())?;
@@ -3064,6 +3556,9 @@ fn render(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
             for (k, b) in list {
                 let mut o = Map::new();
                 match (&k, &fty) {
+                    (TKey::S(s), Some(FType::Ip)) => {
+                        o.insert("key".into(), J::String(crate::ip::key_text(s)));
+                    }
                     (TKey::S(s), _) => {
                         o.insert("key".into(), J::String(s.to_string()));
                     }
@@ -3158,6 +3653,88 @@ fn render(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                 if *keyed {
                     o.remove("key");
                     km.insert(k, J::Object(o));
+                } else {
+                    arr.push(J::Object(o));
+                }
+            }
+            json!({"buckets": if *keyed { J::Object(km) } else { J::Array(arr) }})
+        }
+        (Kind::IpRange { ranges, keyed, .. }, St::Many(bs)) => {
+            cx.budget.add(bs.len())?;
+            let mut arr = Vec::new();
+            let mut km = Map::new();
+            for (rg, b) in ranges.iter().zip(bs) {
+                let mut o = Map::new();
+                if !*keyed {
+                    o.insert("key".into(), J::String(rg.key.clone()));
+                }
+                if let Some(f) = &rg.from {
+                    o.insert("from".into(), J::String(crate::ip::key_text(f)));
+                }
+                if let Some(t) = &rg.to {
+                    o.insert("to".into(), J::String(crate::ip::key_text(t)));
+                }
+                o.insert("doc_count".into(), json!(b.count));
+                render_subs(&d.subs, b.subs, cx, &mut o)?;
+                if *keyed {
+                    km.insert(rg.key.clone(), J::Object(o));
+                } else {
+                    arr.push(J::Object(o));
+                }
+            }
+            json!({"buckets": if *keyed { J::Object(km) } else { J::Array(arr) }})
+        }
+        (
+            Kind::IpPrefix {
+                prefix_length,
+                is_ipv6,
+                append_prefix_length,
+                keyed,
+                min_doc_count,
+                ..
+            },
+            St::Comp(map),
+        ) => {
+            // networks in address order: their keys are fixed-width hex
+            let mut list: Vec<(Arc<str>, Bucket)> = map
+                .into_iter()
+                .filter(|(_, b)| b.count >= *min_doc_count)
+                .filter_map(|(mut k, b)| match k.pop() {
+                    Some(Some(TKey::S(s))) => Some((s, b)),
+                    _ => None,
+                })
+                .collect();
+            list.sort_by(|a, b| a.0.cmp(&b.0));
+            cx.budget.add(list.len())?;
+            let quad = |x: u32| std::net::Ipv4Addr::from(x).to_string();
+            let netmask = match u32::try_from(32 - *prefix_length) {
+                Ok(host_bits) if !*is_ipv6 => quad(u32::MAX.checked_shl(host_bits).unwrap_or(0)),
+                _ => String::new(),
+            };
+            let mut arr = Vec::new();
+            let mut km = Map::new();
+            for (net, b) in list {
+                let mut key = if *is_ipv6 {
+                    crate::ip::key_text(&net)
+                } else {
+                    quad(u32::from_str_radix(&net, 16).unwrap_or(0))
+                };
+                if *append_prefix_length {
+                    key.push_str(&format!("/{prefix_length}"));
+                }
+                let mut o = Map::new();
+                if !*keyed {
+                    o.insert("key".into(), J::String(key.clone()));
+                }
+                if !*is_ipv6 {
+                    o.insert("netmask".into(), J::String(netmask.clone()));
+                }
+                o.insert("doc_count".into(), json!(b.count));
+                o.insert("is_ipv6".into(), J::Bool(*is_ipv6));
+                o.insert("prefix_length".into(), json!(prefix_length));
+                render_subs(&d.subs, b.subs, cx, &mut o)?;
+                if *keyed {
+                    km.insert(key, J::Object(o));
                 } else {
                     arr.push(J::Object(o));
                 }
@@ -3269,7 +3846,16 @@ fn render(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                 json!({"buckets": out})
             }
         }
-        (Kind::TopHits { size, from, sort, .. }, St::Top(mut list)) => {
+        (
+            Kind::TopHits {
+                size,
+                from,
+                sort,
+                ip_sorts,
+                ..
+            },
+            St::Top(mut list),
+        ) => {
             let total = list.len();
             list.sort_by(|a, b| crate::search::cmp_keys(sort, &a.0, &b.0).then(a.4.cmp(&b.4)));
             let hits: Vec<J> = list
@@ -3279,9 +3865,12 @@ fn render(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                 .map(|(keys, src, score, idx, id)| {
                     let mut h = json!({"_index": idx, "_id": id, "_score": if sort.is_empty() { crate::search::score_json(score) } else { J::Null }, "_source": src});
                     if !sort.is_empty() {
-                        h["sort"] = J::Array(keys.iter().map(|k| match k {
+                        h["sort"] = J::Array(keys.iter().enumerate().map(|(i, k)| match k {
                             crate::search::SK::F(f) => num_json(*f),
                             crate::search::SK::I(i) => json!(i),
+                            crate::search::SK::S(Some(x)) if i < 64 && ip_sorts >> i & 1 == 1 => {
+                                J::String(crate::ip::key_text(x))
+                            }
                             crate::search::SK::S(s) => s.as_ref().map_or(J::Null, |x| J::String(x.to_string())),
                             crate::search::SK::Score(s) => crate::search::score_json(*s),
                         }).collect());
@@ -3414,7 +4003,7 @@ fn apply_pipelines(subs: &[AggDef], buckets: &mut Vec<Map<String, J>>) -> EsResu
 
 /// Reduce shard results (in shard order) and emit the output.
 pub fn reduce(spec: &J, mut shards: Vec<ShardAggs>) -> EsResult<J> {
-    let defs = parse(spec)?;
+    let mut defs = parse(spec)?;
     let n = shards.len();
     for s in shards.iter_mut() {
         s.finish_shard(n);
@@ -3430,6 +4019,7 @@ pub fn reduce(spec: &J, mut shards: Vec<ShardAggs>) -> EsResult<J> {
             types.insert(k, v);
         }
     }
+    bind_ip(&mut defs, &|f| matches!(types.get(f), Some(FType::Ip)))?;
     finalize_subs(&defs, &mut states);
     let cx = RenderCx {
         types: &types,
@@ -3459,6 +4049,7 @@ impl ShardAggs {
                     | Kind::Metric { field, .. }
                     | Kind::Histogram { field, .. }
                     | Kind::Range { field, .. }
+                    | Kind::Cardinality { field, .. }
                     | Kind::Percentiles { field, .. } => Some(field),
                     _ => None,
                 };
@@ -3467,10 +4058,19 @@ impl ShardAggs {
                         out.insert(f.clone(), fd.ty.clone());
                     }
                 }
-                if let Kind::MultiTerms { sources, .. } = &d.kind {
+                if let Kind::MultiTerms { sources, .. } | Kind::Composite { sources, .. } = &d.kind {
                     for s in sources {
                         if let Some(fd) = ctx.mapping.get(&s.field) {
                             out.insert(s.field.clone(), fd.ty.clone());
+                        }
+                    }
+                }
+                if let Kind::TopHits { sort, .. } = &d.kind {
+                    for s in sort {
+                        if let crate::search::SortField::Field(f) = &s.field {
+                            if let Some(fd) = ctx.mapping.get(f) {
+                                out.insert(f.clone(), fd.ty.clone());
+                            }
                         }
                     }
                 }
@@ -3503,6 +4103,8 @@ impl ShardAggs {
     /// Restore definitions after transfer over the network (they are not serialized).
     pub fn attach_defs(&mut self, spec: &J) -> EsResult<()> {
         self.defs = parse(spec)?;
+        let types = &self.types;
+        bind_ip(&mut self.defs, &|f| matches!(types.get(f), Some(FType::Ip)))?;
         Ok(())
     }
 }

@@ -951,11 +951,12 @@ fn key_sources(specs: &[SortSpec], ctx: &ShardCtx<'_>, st: &SegState) -> EsResul
                     let dv = st.seg.dv(f.col)?;
                     let multi = st.seg.multi.get(&f.col);
                     if let (Some(mode @ (SortMode::Sum | SortMode::Avg | SortMode::Median)), true) =
-                        (s.mode, matches!(f.ty, FType::Keyword { .. }))
+                        (s.mode, f.ty.is_keyword_column())
                     {
                         return Err(EsError::illegal(format!(
-                            "sort mode [{}] is not supported for field [{name}] of type [keyword]: use [min] or [max]",
-                            format!("{mode:?}").to_lowercase()
+                            "sort mode [{}] is not supported for field [{name}] of type [{}]: use [min] or [max]",
+                            format!("{mode:?}").to_lowercase(),
+                            f.ty.name()
                         )));
                     }
                     if let (Some(mode @ (SortMode::Sum | SortMode::Avg | SortMode::Median)), Some(mv)) =
@@ -973,7 +974,16 @@ fn key_sources(specs: &[SortSpec], ctx: &ShardCtx<'_>, st: &SegState) -> EsResul
                     };
                     let mv = if largest { multi.cloned() } else { None };
                     match (&f.ty, mv) {
-                        (FType::Keyword { .. }, mv) => {
+                        (FType::Ip, _) if s.missing_value.is_some() => {
+                            return Err(EsError::illegal(format!(
+                                "not supported by this server: a custom [missing] value of a sort on field \
+                                 [{name}] of type [ip]; use [_first] or [_last]"
+                            )))
+                        }
+                        (FType::Keyword { .. } | FType::Ip, mv) => {
+                            if matches!(f.ty, FType::Ip) {
+                                crate::ip::check_doc_values(f)?;
+                            }
                             let m = s.missing_value.as_ref().map(|v| Arc::from(v.as_str().map(String::from).unwrap_or_else(|| v.to_string())));
                             // the segment dictionary already stores Arc<str>: the key is a pointer clone, no per-request copies
                             match mv {
@@ -1316,6 +1326,12 @@ pub fn run_shard(
     let mapping = t.index.mapping();
     let need_scores = req.needs_scores();
     let ctx = ShardCtx::new(&t.index, &t.snap, &mapping, need_scores);
+    // `search_after` gives the values of `ip` sorts as addresses; the keys are compared in their stored form
+    let ip_after = match after {
+        Some(a) => ip_after_keys(specs, a, &mapping)?,
+        None => None,
+    };
+    let after = ip_after.as_ref().or(after);
     let mut total = 0u64;
     let mut cands: Vec<Cand> = Vec::new();
     let mut max_score = f32::NEG_INFINITY;
@@ -1888,6 +1904,59 @@ mod source_filter_tests {
     }
 }
 
+/// The sort positions (as bits) whose keys are `ip` keys in this index.
+#[cold]
+#[inline(never)]
+fn ip_sort_mask(specs: &[SortSpec], mapping: &crate::mapping::Mapping) -> u64 {
+    let mut mask = 0;
+    for (i, s) in specs.iter().enumerate().take(64) {
+        if let SortField::Field(name) = &s.field {
+            if matches!(mapping.get(name).map(|f| &f.ty), Some(FType::Ip)) {
+                mask |= 1 << i;
+            }
+        }
+    }
+    mask
+}
+
+/// Sort values of a hit when some of them are `ip` keys: those are printed as addresses.
+#[cold]
+#[inline(never)]
+fn ip_sort_values(keys: &[SK], n: usize, mask: u64) -> J {
+    let one = |(i, k): (usize, &SK)| match k {
+        SK::S(Some(s)) if i < 64 && mask >> i & 1 == 1 => J::String(crate::ip::key_text(s)),
+        k => sort_value_json(k),
+    };
+    J::Array(keys.iter().take(n).enumerate().map(one).collect())
+}
+
+/// `search_after` values of sorts on `ip` fields, given as addresses, as the keys the sort compares.
+/// `None` — no sort of the request is on an `ip` field of this index.
+#[cold]
+#[inline(never)]
+fn ip_after_keys(specs: &[SortSpec], after: &[SK], mapping: &crate::mapping::Mapping) -> EsResult<Option<Vec<SK>>> {
+    let mask = ip_sort_mask(specs, mapping);
+    if mask == 0 {
+        return Ok(None);
+    }
+    let mut out = after.to_vec();
+    for (i, k) in out.iter_mut().enumerate().take(64) {
+        if mask >> i & 1 == 0 {
+            continue;
+        }
+        let text = match k {
+            SK::S(None) => continue,
+            SK::S(Some(s)) => s.to_string(),
+            SK::I(x) => x.to_string(),
+            SK::F(x) => x.to_string(),
+            SK::Score(x) => x.to_string(),
+        };
+        let a = crate::ip::parse(&text).ok_or_else(|| EsError::illegal(crate::ip::not_literal(&text)))?;
+        *k = SK::S(Some(Arc::from(crate::ip::key(&a))));
+    }
+    Ok(Some(out))
+}
+
 fn sort_value_json(k: &SK) -> J {
     match k {
         SK::F(x) if x.is_infinite() => J::String(if *x > 0.0 {
@@ -2404,6 +2473,10 @@ pub fn fetch(targets: &[Target], page: &[Cand], req: &SearchReq, specs: &[SortSp
         .collect();
     let mut named_rows: std::collections::HashMap<(usize, usize, usize), RoaringBitmap> =
         std::collections::HashMap::new();
+    // per target: which sort positions hold `ip` keys (resolved on the first hit of the target; only sorts
+    // by a field can)
+    let field_sorts = req.explicit_sort && specs.iter().any(|s| matches!(s.field, SortField::Field(_)));
+    let mut ip_sorts: Vec<Option<u64>> = vec![None; if field_sorts { targets.len() } else { 0 }];
     for c in page {
         let t = &targets[c.shard_idx];
         let st = &t.snap.segs[c.seg];
@@ -2532,9 +2605,17 @@ pub fn fetch(targets: &[Target], page: &[Cand], req: &SearchReq, specs: &[SortSp
         }
         if req.explicit_sort {
             // a collapsed candidate carries its group value after the sort keys
+            let ip_mask = match ip_sorts.get_mut(c.shard_idx) {
+                Some(m) => *m.get_or_insert_with(|| ip_sort_mask(specs, &t.index.mapping())),
+                None => 0,
+            };
             h.insert(
                 "sort".into(),
-                J::Array(c.keys.iter().take(specs.len()).map(sort_value_json).collect()),
+                if ip_mask == 0 {
+                    J::Array(c.keys.iter().take(specs.len()).map(sort_value_json).collect())
+                } else {
+                    ip_sort_values(&c.keys, specs.len(), ip_mask)
+                },
             );
         }
         hits.push(J::Object(h));

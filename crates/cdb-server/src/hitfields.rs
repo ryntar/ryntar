@@ -20,6 +20,8 @@ enum Col {
     Num(Arc<Dv>, Option<Arc<MultiCol>>),
     Bool(Arc<Dv>, Option<Arc<MultiCol>>),
     Str(Arc<Dv>, Option<Arc<MultiCol>>),
+    /// `ip` keys, read as the addresses they stand for
+    Ip(Arc<Dv>, Option<Arc<MultiCol>>),
 }
 
 impl SegBinding {
@@ -34,6 +36,10 @@ impl SegBinding {
                     let mv = st.seg.multi.get(&f.col).cloned();
                     match &f.ty {
                         FType::Keyword { .. } => Col::Str(dv, mv),
+                        FType::Ip => {
+                            crate::ip::check_doc_values(f)?;
+                            Col::Ip(dv, mv)
+                        }
                         FType::Boolean => Col::Bool(dv, mv),
                         _ => Col::Num(dv, mv),
                     }
@@ -77,13 +83,14 @@ impl DocView for RowDoc<'_> {
             Col::Num(dv, _) => dv.f64(r).map_or(Val::Null, Val::Num),
             Col::Bool(dv, _) => dv.i64(r).map_or(Val::Null, |x| Val::Bool(x != 0)),
             Col::Str(dv, _) => dv.str(r).map_or(Val::Null, |s| Val::Str(s.to_string())),
+            Col::Ip(dv, _) => dv.str(r).map_or(Val::Null, |s| Val::Str(crate::ip::key_text(s))),
             Col::Unmapped | Col::Text => Val::Null,
         })
     }
 
     fn count(&self, field: &str) -> EsResult<usize> {
         Ok(match self.b.col(field)? {
-            Col::Num(dv, mv) | Col::Bool(dv, mv) | Col::Str(dv, mv) => {
+            Col::Num(dv, mv) | Col::Bool(dv, mv) | Col::Str(dv, mv) | Col::Ip(dv, mv) => {
                 if dv.has(self.row as usize) {
                     1 + mv.as_ref().map_or(0, |m| m.range(self.row).len())
                 } else {
@@ -149,6 +156,31 @@ pub fn source_values<'a>(v: &'a J, path: &str, out: &mut Vec<&'a J>) {
             for (i, _) in path.match_indices('.') {
                 if let Some(x) = o.get(&path[..i]) {
                     source_values(x, &path[i + 1..], out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// As [`source_values`], with every explicit `null` standing for `null` (the `null_value` of the field).
+fn source_values_or<'a>(v: &'a J, path: &str, null: &'a J, out: &mut Vec<&'a J>) {
+    fn leaves_or<'a>(v: &'a J, null: &'a J, out: &mut Vec<&'a J>) {
+        match v {
+            J::Array(a) => a.iter().for_each(|x| leaves_or(x, null, out)),
+            J::Null => out.push(null),
+            x => out.push(x),
+        }
+    }
+    match v {
+        J::Array(a) => a.iter().for_each(|x| source_values_or(x, path, null, out)),
+        J::Object(o) => {
+            if let Some(x) = o.get(path) {
+                leaves_or(x, null, out);
+            }
+            for (i, _) in path.match_indices('.') {
+                if let Some(x) = o.get(&path[..i]) {
+                    source_values_or(x, &path[i + 1..], null, out);
                 }
             }
         }
@@ -236,6 +268,7 @@ fn typed_value(f: &FieldDef, v: &J, format: Option<&str>) -> Option<J> {
             json!({"type": "Point", "coordinates": [lon, lat]})
         }
         FType::GeoShape => v.clone(),
+        FType::Ip => J::String(crate::ip::format(&crate::ip::parse(v.as_str()?)?)),
     })
 }
 
@@ -272,12 +305,29 @@ pub fn source_fields(
                     f.path
                 )));
             }
+            if matches!(f.ty, FType::Ip) {
+                if r.format.is_some() {
+                    return Err(EsError::illegal(if doc_values {
+                        format!("Field [{}] of type [ip] does not support custom formats", f.path)
+                    } else {
+                        format!(
+                            "error fetching [{0}]: Field [{0}] of type [ip] doesn't support formats.",
+                            f.path
+                        )
+                    }));
+                }
+                if doc_values {
+                    crate::ip::check_doc_values(f)?;
+                }
+            }
             let mut raw = Vec::new();
             if matches!(f.ty, FType::GeoPoint | FType::GeoShape) {
                 // a point or a shape is one value even when it is written as an array or an object
                 let mut holders = Vec::new();
                 source_holders(src, source_path(f), &mut holders);
                 raw = holders;
+            } else if let Some(null) = &f.null_value {
+                source_values_or(src, source_path(f), null, &mut raw);
             } else {
                 source_values(src, source_path(f), &mut raw);
             }
@@ -327,6 +377,11 @@ fn sort_doc_values(ty: &FType, vals: &mut Vec<J>) {
                     .as_bytes()
                     .cmp(b.as_str().unwrap_or("").as_bytes())
             });
+            vals.dedup();
+        }
+        FType::Ip => {
+            // address order, which is not the order of the printed form
+            vals.sort_by_cached_key(|v| v.as_str().and_then(crate::ip::parse));
             vals.dedup();
         }
         FType::Boolean => vals.sort_by_key(|v| v.as_bool().unwrap_or(false)),

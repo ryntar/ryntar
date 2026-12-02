@@ -30,6 +30,8 @@ pub enum FType {
     Boolean,
     GeoPoint,
     GeoShape,
+    /// IPv4/IPv6 address: a keyword column of fixed-width keys in address order (see `ip`)
+    Ip,
 }
 
 impl FType {
@@ -49,7 +51,12 @@ impl FType {
             FType::Boolean => "boolean",
             FType::GeoPoint => "geo_point",
             FType::GeoShape => "geo_shape",
+            FType::Ip => "ip",
         }
+    }
+    /// Stored in a keyword (dictionary) column: keywords proper and `ip` keys.
+    pub fn is_keyword_column(&self) -> bool {
+        matches!(self, FType::Keyword { .. } | FType::Ip)
     }
     pub fn is_integer(&self) -> bool {
         matches!(
@@ -203,6 +210,40 @@ fn date_format(v: &J) -> String {
         .to_string()
 }
 
+/// Checks the parameters of an `ip` field and drops from the printed definition those left at their default,
+/// as `_mapping` of Elasticsearch does.
+fn ip_options(path: &str, given: &Map<String, J>, extra: &mut BTreeMap<String, J>) -> EsResult<()> {
+    for (k, x) in given {
+        let default = match k.as_str() {
+            "type" | "fields" | "copy_to" | "null_value" | "meta" => continue,
+            "index" | "doc_values" => J::Bool(true),
+            "store" | "ignore_malformed" | "time_series_dimension" => J::Bool(false),
+            "script" | "on_script_error" => {
+                return Err(EsError::mapper_parsing(format!(
+                    "not supported by this server: parameter [{k}] on mapper [{path}] of type [ip]"
+                )))
+            }
+            _ => {
+                return Err(EsError::mapper_parsing(format!(
+                    "unknown parameter [{k}] on mapper [{path}] of type [ip]"
+                )))
+            }
+        };
+        // booleans may be given as strings
+        let value = match x.as_str() {
+            Some("true") => J::Bool(true),
+            Some("false") => J::Bool(false),
+            _ => x.clone(),
+        };
+        if value == default {
+            extra.remove(k);
+        } else {
+            extra.insert(k.clone(), value);
+        }
+    }
+    Ok(())
+}
+
 impl Mapping {
     pub fn new() -> Self {
         Mapping {
@@ -278,6 +319,7 @@ impl Mapping {
             "boolean" => FType::Boolean,
             "geo_point" => FType::GeoPoint,
             "geo_shape" | "shape" => FType::GeoShape,
+            "ip" => FType::Ip,
             "flattened" => FType::Keyword { ignore_above: None },
             "token_count" => FType::Integer,
             "object" | "nested" | "binary" | "alias" => return Ok(None),
@@ -445,6 +487,15 @@ impl Mapping {
                 match k.as_str() {
                     // printed from the typed definition, or handled by the caller
                     "type" | "fields" | "properties" | "analyzer" | "search_analyzer" | "ignore_above" | "format" => {}
+                    "null_value" if declared == "ip" => {
+                        if !x.is_null() {
+                            crate::ip::value_addr(x).map_err(|e| {
+                                EsError::mapper_parsing(format!("Error parsing [null_value] on field [{path}]: {e}"))
+                            })?;
+                            def.null_value = Some(x.clone());
+                            def.extra.insert(k.clone(), x.clone());
+                        }
+                    }
                     "null_value" => {
                         def.null_value = Some(x.clone()).filter(|n| !n.is_null());
                         def.extra.insert(k.clone(), x.clone());
@@ -496,6 +547,9 @@ impl Mapping {
                         def.extra.insert(k.clone(), x.clone());
                     }
                 }
+            }
+            if declared == "ip" {
+                ip_options(path, o, &mut def.extra)?;
             }
             if declared == "scaled_float" && def.scaling.is_none() {
                 return Err(EsError::mapper_parsing(

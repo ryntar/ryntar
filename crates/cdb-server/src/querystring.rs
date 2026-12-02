@@ -900,6 +900,7 @@ impl Expander<'_> {
         match &f.ty {
             FType::Date { .. } => crate::datemath::resolve(&json!(v), false, &self.opts.date).is_ok(),
             FType::Boolean => matches!(v, "true" | "false"),
+            FType::Ip => crate::ip::parse(v).is_some() || (v.contains('/') && crate::ip::cidr(v).is_ok()),
             t if t.is_numeric() => v.trim().parse::<f64>().is_ok(),
             _ => true,
         }

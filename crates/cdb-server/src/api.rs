@@ -5866,4 +5866,280 @@ mod server_tests {
         assert_eq!(call(&s, "GET", "/bq2/_doc/x-3", "").1["_source"]["mark"], json!(7));
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    #[test]
+    fn ip_fields() {
+        let (s, dir) = server();
+        let put = |path: &str, body: J| call(&s, "PUT", path, &body.to_string());
+        // parameters: unknown ones and a null_value that is not an address are refused, defaults are not printed
+        let bad = |def: J| put("/bad", json!({"mappings": {"properties": {"ip": def}}})).0;
+        assert_eq!(bad(json!({"type": "ip", "null_value": "nope"})), 400);
+        assert_eq!(bad(json!({"type": "ip", "normalizer": "lowercase"})), 400);
+        let (st, r) = put(
+            "/ips",
+            json!({"settings": {"number_of_shards": 2}, "mappings": {"properties": {
+                "ip": {"type": "ip", "doc_values": true, "index": "true"},
+                "ipn": {"type": "ip", "null_value": "0.0.0.0"},
+                "ipm": {"type": "ip", "ignore_malformed": true},
+                "n": {"type": "long"},
+                "k": {"type": "keyword"}
+            }}}),
+        );
+        assert_eq!(st, 200, "{r}");
+        let p = &call(&s, "GET", "/ips/_mapping", "").1["ips"]["mappings"]["properties"];
+        assert_eq!(p["ip"], json!({"type": "ip"}));
+        assert_eq!(p["ipn"], json!({"type": "ip", "null_value": "0.0.0.0"}));
+        assert_eq!(p["ipm"], json!({"type": "ip", "ignore_malformed": true}));
+        assert_eq!(
+            put("/ips/_mapping", json!({"properties": {"ip": {"type": "keyword"}}})).0,
+            400
+        );
+
+        let docs = [
+            json!({"ip": "1.2.3.4", "n": 1, "k": "a"}),
+            json!({"ip": ["2001:DB8::1", "10.0.0.1", "10.0.0.1"], "n": 2, "k": "b"}),
+            json!({"ip": "::ffff:1.2.3.5", "n": 3, "k": "a"}),
+            json!({"ipn": null, "ipm": "bad", "n": 4, "k": "b"}),
+            json!({"ip": "10.0.0.1", "ipm": ["9.9.9.9", "x", "::1"], "n": 5, "k": "c"}),
+            json!({"ip": "fe80::1%eth0", "n": 6, "k": "c"}),
+            json!({"ip": "::", "ipn": "8.8.8.8", "n": 7}),
+        ];
+        for (i, d) in docs.iter().enumerate() {
+            // two segments per shard: the first half is refreshed on its own
+            let refresh = if i == 3 || i == docs.len() - 1 {
+                "?refresh=true"
+            } else {
+                ""
+            };
+            let (st, r) = put(&format!("/ips/_doc/{}{refresh}", i + 1), d.clone());
+            assert_eq!(st, 201, "{r}");
+        }
+        // a value that is not an address fails the document, `_source` is kept as written
+        for v in [json!("010.1.1.1"), json!("1.2.3.4/24"), json!(12), json!({"a": 1})] {
+            let (st, r) = put("/ips/_doc/x", json!({"ip": v}));
+            assert_eq!(
+                (st, &r["error"]["type"]),
+                (400, &json!("document_parsing_exception")),
+                "{r}"
+            );
+        }
+        assert_eq!(
+            call(&s, "GET", "/ips/_doc/2", "").1["_source"]["ip"],
+            json!(["2001:DB8::1", "10.0.0.1", "10.0.0.1"])
+        );
+
+        let search = |body: J| {
+            let (st, r) = call(&s, "POST", "/ips/_search", &body.to_string());
+            assert_eq!(st, 200, "{body} -> {r}");
+            r
+        };
+        let ids = |query: J| -> Vec<String> {
+            let r = search(json!({"query": query, "sort": ["n"], "_source": false, "size": 20}));
+            let hits = r["hits"]["hits"].as_array().unwrap();
+            hits.iter().map(|h| h["_id"].as_str().unwrap().to_string()).collect()
+        };
+        let status = |body: J| call(&s, "POST", "/ips/_search", &body.to_string()).0;
+        // term: an address in any spelling, or a CIDR block; a constant score
+        assert_eq!(ids(json!({"term": {"ip": "1.2.3.4"}})), ["1"]);
+        assert_eq!(ids(json!({"term": {"ip": "::ffff:1.2.3.4"}})), ["1"]);
+        assert_eq!(ids(json!({"term": {"ip": "1.2.3.77/24"}})), ["1", "3"]);
+        assert_eq!(ids(json!({"term": {"ip": "2001:db8::/32"}})), ["2"]);
+        assert_eq!(ids(json!({"term": {"ip": "0.0.0.0/0"}})), ["1", "2", "3", "5"]);
+        assert_eq!(ids(json!({"term": {"ip": "::/0"}})), ["1", "2", "3", "5", "6", "7"]);
+        assert_eq!(ids(json!({"term": {"ipn": "0.0.0.0"}})), ["4"]);
+        assert_eq!(ids(json!({"term": {"ipm": "::1"}})), ["5"]);
+        assert_eq!(ids(json!({"match": {"ip": "FE80:0:0::1"}})), ["6"]);
+        let r = search(json!({"query": {"term": {"ip": {"value": "1.2.3.4", "boost": 3}}}}));
+        assert_eq!(r["hits"]["max_score"], json!(3.0));
+        assert_eq!(
+            ids(json!({"terms": {"ip": ["1.2.3.4", "10.0.0.0/8", "fe80::1"]}})),
+            ["1", "2", "5", "6"]
+        );
+        // range: addresses compare as numbers, IPv4 inside the IPv6 space
+        assert_eq!(
+            ids(json!({"range": {"ip": {"gte": "1.2.3.4", "lt": "10.0.0.1"}}})),
+            ["1", "3"]
+        );
+        assert_eq!(ids(json!({"range": {"ip": {"gt": "10.0.0.1"}}})), ["2", "6"]);
+        assert_eq!(ids(json!({"range": {"ip": {"lte": "::"}}})), ["7"]);
+        assert_eq!(ids(json!({"exists": {"field": "ip"}})), ["1", "2", "3", "5", "6", "7"]);
+        assert_eq!(
+            ids(json!({"query_string": {"query": "ip:\"1.2.3.0/24\" OR ip:[fe80\\:\\: TO *]"}})),
+            ["1", "3", "6"]
+        );
+        // what is not an address, and the queries that need terms, fail the request
+        for q in [
+            json!({"term": {"ip": "nope"}}),
+            json!({"term": {"ip": "1.2.3.4/33"}}),
+            json!({"term": {"ip": "::ffff:1.2.3.0/120"}}),
+            json!({"range": {"ip": {"gte": "10.0.0.0/8"}}}),
+            json!({"prefix": {"ip": "1.2"}}),
+            json!({"wildcard": {"ip": "1.2*"}}),
+            json!({"fuzzy": {"ip": "1.2.3.4"}}),
+        ] {
+            assert_eq!(status(json!({"query": q})), 400, "{q}");
+        }
+        assert!(ids(json!({"match": {"ip": {"query": "nope", "lenient": true}}})).is_empty());
+
+        // sorting by address; sort values, `fields` and doc values print the canonical form
+        let sorted = |sort: J, extra: J| -> Vec<(String, J)> {
+            let mut body = json!({"sort": [sort, {"n": "asc"}], "_source": false, "size": 20});
+            for (k, v) in extra.as_object().unwrap() {
+                body[k] = v.clone();
+            }
+            let r = search(body);
+            let hits = r["hits"]["hits"].as_array().unwrap();
+            hits.iter()
+                .map(|h| (h["_id"].as_str().unwrap().to_string(), h["sort"][0].clone()))
+                .collect()
+        };
+        let pairs =
+            |list: &[(&str, J)]| -> Vec<(String, J)> { list.iter().map(|(i, v)| (i.to_string(), v.clone())).collect() };
+        assert_eq!(
+            sorted(json!({"ip": "asc"}), json!({})),
+            pairs(&[
+                ("7", json!("::")),
+                ("1", json!("1.2.3.4")),
+                ("3", json!("1.2.3.5")),
+                ("2", json!("10.0.0.1")),
+                ("5", json!("10.0.0.1")),
+                ("6", json!("fe80::1")),
+                ("4", J::Null)
+            ])
+        );
+        assert_eq!(
+            sorted(json!({"ip": {"order": "desc", "missing": "_first"}}), json!({}))[..3],
+            pairs(&[("4", J::Null), ("6", json!("fe80::1")), ("2", json!("2001:db8::1"))])[..]
+        );
+        assert_eq!(
+            sorted(json!({"ip": "asc"}), json!({"search_after": ["::FFFF:1.2.3.5", 3]})),
+            pairs(&[
+                ("2", json!("10.0.0.1")),
+                ("5", json!("10.0.0.1")),
+                ("6", json!("fe80::1")),
+                ("4", J::Null)
+            ])
+        );
+        assert_eq!(status(json!({"sort": [{"ip": "asc"}], "search_after": ["nope"]})), 400);
+        assert_eq!(
+            status(json!({"sort": [{"ip": {"order": "asc", "missing": "5.5.5.5"}}]})),
+            400
+        );
+        let r = search(
+            json!({"query": {"ids": {"values": ["2", "4", "5"]}}, "sort": ["n"], "_source": false,
+            "fields": ["ip", "ipn"], "docvalue_fields": ["ipm"]}),
+        );
+        let fields: Vec<&J> = r["hits"]["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| &h["fields"])
+            .collect();
+        assert_eq!(fields[0], &json!({"ip": ["2001:db8::1", "10.0.0.1", "10.0.0.1"]}));
+        assert_eq!(fields[1], &json!({"ipn": ["0.0.0.0"]}));
+        assert_eq!(fields[2], &json!({"ip": ["10.0.0.1"], "ipm": ["::1", "9.9.9.9"]}));
+        assert_eq!(r["hits"]["hits"][1]["_ignored"], json!(["ipm"]));
+        assert_eq!(
+            status(json!({"docvalue_fields": [{"field": "ip", "format": "x"}]})),
+            400
+        );
+
+        // aggregations: the same before and after the segments of a shard are merged
+        let aggs = || {
+            search(json!({"size": 0, "aggs": {
+                "t": {"terms": {"field": "ip", "missing": "7.7.7.7", "exclude": ["::"]}},
+                "c": {"cardinality": {"field": "ip"}},
+                "v": {"value_count": {"field": "ip"}},
+                "m": {"missing": {"field": "ip"}},
+                "r": {"ip_range": {"field": "ip", "ranges": [{"from": "11.0.0.0"}, {"mask": "10.1.2.3/8"}, {"to": "10.0.0.0"}]},
+                    "aggs": {"k": {"terms": {"field": "k"}}}},
+                "rk": {"ip_range": {"field": "ip", "keyed": true, "ranges": [{"mask": "::/0"}, {"key": "low", "to": "2.0.0.0"}]}},
+                "p4": {"ip_prefix": {"field": "ip", "prefix_length": 8}},
+                "p6": {"ip_prefix": {"field": "ip", "prefix_length": 16, "is_ipv6": true, "append_prefix_length": true, "keyed": true}},
+                "comp": {"composite": {"sources": [{"i": {"terms": {"field": "ipn"}}}], "after": {"i": "0.0.0.0"}}}
+            }}))["aggregations"]
+                .clone()
+        };
+        let a = aggs();
+        let keys: Vec<(&J, &J)> = a["t"]["buckets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| (&b["key"], &b["doc_count"]))
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                (&json!("10.0.0.1"), &json!(2)),
+                (&json!("1.2.3.4"), &json!(1)),
+                (&json!("1.2.3.5"), &json!(1)),
+                (&json!("7.7.7.7"), &json!(1)),
+                (&json!("2001:db8::1"), &json!(1)),
+                (&json!("fe80::1"), &json!(1))
+            ]
+        );
+        assert_eq!(
+            (&a["c"]["value"], &a["v"]["value"], &a["m"]["doc_count"]),
+            (&json!(6), &json!(7), &json!(1))
+        );
+        // ranges come back ordered by their bounds; a document counts once per range
+        let r = a["r"]["buckets"].as_array().unwrap();
+        assert_eq!(
+            r[0],
+            json!({"key": "*-10.0.0.0", "to": "10.0.0.0", "doc_count": 3,
+            "k": {"doc_count_error_upper_bound": 0, "sum_other_doc_count": 0, "buckets": [{"key": "a", "doc_count": 2}]}})
+        );
+        assert_eq!(
+            (&r[1]["key"], &r[1]["from"], &r[1]["to"], &r[1]["doc_count"]),
+            (&json!("10.1.2.3/8"), &json!("10.0.0.0"), &json!("11.0.0.0"), &json!(2))
+        );
+        assert_eq!(
+            (&r[2]["key"], &r[2]["from"], &r[2]["doc_count"]),
+            (&json!("11.0.0.0-*"), &json!("11.0.0.0"), &json!(2))
+        );
+        assert_eq!(
+            a["rk"]["buckets"],
+            json!({"::/0": {"doc_count": 6}, "low": {"to": "2.0.0.0", "doc_count": 3}})
+        );
+        // IPv4 networks are cut from the last four bytes of every address
+        assert_eq!(
+            a["p4"]["buckets"],
+            json!([
+                {"key": "0.0.0.0", "netmask": "255.0.0.0", "doc_count": 3, "is_ipv6": false, "prefix_length": 8},
+                {"key": "1.0.0.0", "netmask": "255.0.0.0", "doc_count": 2, "is_ipv6": false, "prefix_length": 8},
+                {"key": "10.0.0.0", "netmask": "255.0.0.0", "doc_count": 2, "is_ipv6": false, "prefix_length": 8}
+            ])
+        );
+        assert_eq!(
+            a["p6"]["buckets"],
+            json!({
+                "::/16": {"doc_count": 5, "is_ipv6": true, "prefix_length": 16},
+                "2001::/16": {"doc_count": 1, "is_ipv6": true, "prefix_length": 16},
+                "fe80::/16": {"doc_count": 1, "is_ipv6": true, "prefix_length": 16}
+            })
+        );
+        assert_eq!(
+            a["comp"],
+            json!({"after_key": {"i": "8.8.8.8"}, "buckets": [{"key": {"i": "8.8.8.8"}, "doc_count": 1}]})
+        );
+        assert_eq!(call(&s, "POST", "/ips/_forcemerge?max_num_segments=1", "").0, 200);
+        call(&s, "POST", "/ips/_refresh", "");
+        assert_eq!(aggs(), a);
+        assert_eq!(ids(json!({"term": {"ip": "10.0.0.0/8"}})), ["2", "5"]);
+        // aggregations over numbers refuse the field; ip aggregations refuse other fields and bad arguments
+        for agg in [
+            json!({"min": {"field": "ip"}}),
+            json!({"histogram": {"field": "ip", "interval": 1}}),
+            json!({"terms": {"field": "ip", "include": "10.*"}}),
+            json!({"terms": {"field": "ip", "missing": "nope"}}),
+            json!({"ip_range": {"field": "k", "ranges": [{"to": "::1"}]}}),
+            json!({"ip_range": {"field": "ip", "ranges": [{"from": "nope"}]}}),
+            json!({"ip_range": {"field": "ip", "ranges": []}}),
+            json!({"ip_prefix": {"field": "ip", "prefix_length": 33}}),
+            json!({"ip_prefix": {"field": "n", "prefix_length": 8}}),
+        ] {
+            assert_eq!(status(json!({"size": 0, "aggs": {"x": agg}})), 400, "{agg}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
