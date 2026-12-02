@@ -13,7 +13,13 @@ requests.
 * Added for it: the `expression` script language and `.lat` / `.lon`, `[0]`, `decayGeoGauss` in scripts,
   `_stats?level=shards`, the tasks API with `_forcemerge?wait_for_completion=false`, `dfs.knn` in `profile`,
   `on_disk_rescore`, an empty string as a null in numeric fields.
-* Not done: a full (not `--test-mode`) run against coredb. `docs/rally/geonames-es.md` is the Elasticsearch
+* Full run of `geonames` against coredb (2026-12-03, `docs/rally/geonames-coredb.md`, 5,157 s, no errors).
+  Against `docs/rally/geonames-es.md` (90th percentile service time): coredb is faster on 5 of 30 operations
+  (`country_agg_*` 2.5x, stats APIs) and slower on the rest: `phrase` 31x (100 ms vs 3 ms), `default`
+  (match_all) 9x, the sorts 2.5-7x, `scroll` and the script queries 2-3x, `large_terms` 1.3x; bulk indexing
+  91k vs 129k docs/s. The server ran with `--memory-limit 2GB`. This is the input for the engine work of
+  `latency-breakdown.md`.
+* Not done: full runs of the other tracks. `docs/rally/geonames-es.md` is the Elasticsearch
   side (5,731 s). Fix the merge policy (3a) first, or the numbers will be distorted.
 * How to run: start the server on an empty data directory, then
   `esrally race --track=geonames --pipeline=benchmark-only --target-hosts=localhost:PORT
