@@ -1,0 +1,2011 @@
+//! Aggregations collected off the common path: `rare_terms`, `top_metrics`, `sampler` and
+//! `diversified_sampler`. Every row of these goes through [`collect`] (reached from `collect_special`), so
+//! the collectors of the frequent aggregations do not know about them.
+//!
+//! Some of them choose their documents from the whole shard before any sub-aggregation may see one (the
+//! samplers keep the best-scoring documents). Those remember the documents while the segments are collected
+//! and collect their sub-aggregations in [`replay_all`], after the last segment — in document order, as
+//! Elasticsearch replays its deferred collections.
+use super::*;
+use crate::search::{SegKeys, SortField, SortSpec, SK};
+use std::cell::Cell;
+use std::collections::BTreeSet;
+
+thread_local! {
+    /// The position in the shard of the segment being collected (set by [`enter_segment`]).
+    static CUR_SEG: Cell<u32> = const { Cell::new(0) };
+    /// For every `diversified_sampler` of the shard being collected that keys its terms in the order it
+    /// meets them (`execution_hint: map`), by the address of its definition: the first term it met.
+    static FIRST_TERM: std::cell::RefCell<HashMap<usize, TKey>> = std::cell::RefCell::new(HashMap::new());
+    /// For every `auto_date_histogram` of the shard being collected that has a state per bucket of its
+    /// parent, by the address of its definition: what those states share.
+    static AUTO_SHARED: std::cell::RefCell<HashMap<usize, autodate::Shared>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// Called when the collection of a shard starts: whether some aggregation of the request collects its
+/// sub-aggregations in [`replay_all`].
+pub(super) fn begin_shard(defs: &[AggDef]) -> bool {
+    let deferred = any_deferred(defs);
+    if deferred {
+        FIRST_TERM.with(|f| f.borrow_mut().clear());
+        AUTO_SHARED.with(|f| f.borrow_mut().clear());
+    }
+    deferred
+}
+
+/// Tells the aggregations that behave differently below an aggregation of several buckets that they are
+/// (`many`: some enclosing aggregation has several buckets).
+pub(super) fn mark_many(defs: &mut [AggDef], many: bool) {
+    for d in defs {
+        let below = many
+            || !matches!(
+                &d.kind,
+                Kind::Filter(_)
+                    | Kind::Missing { .. }
+                    | Kind::Global
+                    | Kind::Nested { .. }
+                    | Kind::ReverseNested { .. }
+            ) && !matches!(&d.kind, Kind::X(x) if matches!(**x, XDef::Sampler { .. }));
+        if let Kind::X(x) = &mut d.kind {
+            if let Some(XDef::AutoDate(def)) = Arc::get_mut(x) {
+                def.many = many;
+            }
+        }
+        mark_many(&mut d.subs, below);
+    }
+}
+
+/// The parts of the sub-aggregations of a bucket that Elasticsearch does not carry from one reduce into
+/// the next: buckets waiting to be merged are merged, and the compensation of the sums is dropped.
+pub(super) fn settle(subs: &[AggDef], b: &mut Bucket) {
+    finalize_subs(subs, &mut b.subs);
+    zero_deltas(subs, &mut b.subs);
+}
+
+fn zero_deltas(defs: &[AggDef], states: &mut [St]) {
+    for (d, s) in defs.iter().zip(states.iter_mut()) {
+        match s {
+            St::Met(m) => m.sum.delta = 0.0,
+            St::Ext(m) => {
+                m.sum.delta = 0.0;
+                m.sum_sq.delta = 0.0;
+            }
+            St::Terms { buckets, .. } => buckets.values_mut().for_each(|b| zero_deltas(&d.subs, &mut b.subs)),
+            St::One(b) | St::Rev(b, _) => zero_deltas(&d.subs, &mut b.subs),
+            St::Many(bs) => bs.iter_mut().for_each(|b| zero_deltas(&d.subs, &mut b.subs)),
+            St::Hist(h, _) => h.values_mut().for_each(|b| zero_deltas(&d.subs, &mut b.subs)),
+            St::Comp(map) | St::MTerms(map, ..) => map.values_mut().for_each(|b| zero_deltas(&d.subs, &mut b.subs)),
+            St::X(x) => match &mut **x {
+                XSt::Buckets(map) => map.values_mut().for_each(|b| zero_deltas(&d.subs, &mut b.subs)),
+                XSt::Sampler { bucket, .. } => zero_deltas(&d.subs, &mut bucket.subs),
+                XSt::Sig(sig) => {
+                    let parts = sig.parts.iter_mut().flat_map(|p| p.buckets.iter_mut());
+                    for (_, b, _) in parts.chain(sig.merged.iter_mut()) {
+                        zero_deltas(&d.subs, &mut b.subs);
+                    }
+                }
+                XSt::Auto(auto) => auto.buckets_mut().for_each(|b| zero_deltas(&d.subs, &mut b.subs)),
+                XSt::TopM { .. } => {}
+            },
+            _ => {}
+        }
+    }
+}
+
+/// Called before a segment is collected, when the request has an aggregation that remembers documents.
+pub(super) fn enter_segment(ctx: &ShardCtx<'_>, st: &SegState) {
+    let at = ctx.snap.segs.iter().position(|s| Arc::ptr_eq(&s.seg, &st.seg));
+    CUR_SEG.with(|c| c.set(at.unwrap_or(0) as u32));
+}
+
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)] // one value per aggregation of a request, behind an `Arc`
+pub enum XDef {
+    /// `rare_terms`: the terms of at most `max_doc_count` documents
+    RareTerms {
+        field: String,
+        max_doc_count: u64,
+        missing: Option<J>,
+        filter: Option<Arc<TermFilter>>,
+    },
+    /// `top_metrics`: the values of `metrics` of the `size` documents that sort first
+    TopMetrics {
+        metrics: Vec<String>,
+        sort: Vec<SortSpec>,
+        size: usize,
+    },
+    /// `sampler` and `diversified_sampler`: the `shard_size` best-scoring documents of every shard
+    Sampler {
+        shard_size: usize,
+        diverse: Option<Diverse>,
+    },
+    SigTerms(SigDef),
+    AutoDate(autodate::AutoDef),
+}
+
+/// `significant_terms`: the terms that are more frequent in the documents of the bucket than in the
+/// background.
+#[derive(Debug)]
+pub struct SigDef {
+    field: String,
+    size: usize,
+    /// how many terms a shard sends
+    shard_size: usize,
+    min_doc_count: u64,
+    shard_min_doc_count: u64,
+    filter: Option<Arc<TermFilter>>,
+    /// `background_filter`: the documents the background frequencies are counted in
+    background: Option<Q>,
+    heuristic: sig::Heuristic,
+    /// `execution_hint: map`
+    map: bool,
+}
+
+/// What makes a sample diverse: at most `per_value` documents with the same value of `field`.
+#[derive(Debug)]
+pub struct Diverse {
+    field: String,
+    per_value: usize,
+    hint: Hint,
+}
+
+/// `execution_hint` of a `diversified_sampler`: how Elasticsearch turns a term into the number it compares.
+/// The numbers decide one thing, which term the documents without a value are grouped with (they have the
+/// number 0).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Hint {
+    /// the ordinal of the term in the shard: 0 is the smallest term
+    Ordinals,
+    /// the position of the term among those met so far: 0 is the first term met
+    Map,
+    /// a hash of the term: no term has 0 (short of a hash that happens to be 0)
+    BytesHash,
+}
+
+impl XDef {
+    /// The fields whose types the rendering needs.
+    pub(super) fn fields(&self) -> Vec<&str> {
+        match self {
+            XDef::RareTerms { field, .. } => vec![field],
+            XDef::TopMetrics { metrics, sort, .. } => {
+                let mut out: Vec<&str> = metrics.iter().map(|m| m.as_str()).collect();
+                if let Some(SortField::Field(f)) = sort.first().map(|s| &s.field) {
+                    out.push(f);
+                }
+                out
+            }
+            XDef::Sampler { diverse, .. } => diverse.iter().map(|d| d.field.as_str()).collect(),
+            XDef::SigTerms(def) => vec![&def.field],
+            XDef::AutoDate(def) => vec![&def.field],
+        }
+    }
+
+    fn type_name(&self) -> &'static str {
+        match self {
+            XDef::RareTerms { .. } => "rare_terms",
+            XDef::TopMetrics { .. } => "top_metrics",
+            XDef::Sampler { diverse: None, .. } => "sampler",
+            XDef::Sampler { .. } => "diversified_sampler",
+            XDef::SigTerms(_) => "significant_terms",
+            XDef::AutoDate(_) => "auto_date_histogram",
+        }
+    }
+}
+
+/// A document remembered for [`replay_all`]: segment, row, score.
+type SDoc = (u32, u32, f32);
+
+/// The sort value of a `top_metrics` row.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq)]
+pub enum TmKey {
+    I(i64),
+    F(f64),
+}
+
+impl TmKey {
+    fn cmp(&self, other: &TmKey) -> std::cmp::Ordering {
+        match (self, other) {
+            (TmKey::I(a), TmKey::I(b)) => a.cmp(b),
+            (TmKey::F(a), TmKey::F(b)) => a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal),
+            (TmKey::I(a), TmKey::F(b)) => (*a as f64).partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal),
+            (TmKey::F(a), TmKey::I(b)) => a.partial_cmp(&(*b as f64)).unwrap_or(std::cmp::Ordering::Equal),
+        }
+    }
+}
+
+/// A metric value of a `top_metrics` row.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+pub enum TmVal {
+    Null,
+    I(i64),
+    F(f64),
+    S(Arc<str>),
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+pub struct TmRow {
+    key: TmKey,
+    vals: Vec<TmVal>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+pub enum XSt {
+    /// buckets by term, in the order the terms were first seen
+    Buckets(BMap),
+    /// `top_metrics`. On a shard `rows` is the array Elasticsearch's `BucketedSort` keeps: filled from its
+    /// end while fewer than `size` rows have come (`heap` false; held here in arrival order), then a binary
+    /// heap with the worst row at the root. A finished shard has them sorted; the sorted lists of the shards
+    /// wait in `parts` for the reduce.
+    TopM {
+        rows: Vec<TmRow>,
+        heap: bool,
+        parts: Vec<Vec<TmRow>>,
+    },
+    /// the documents of the sample while the shard is collected, then the bucket of the sample
+    Sampler {
+        docs: Vec<SDoc>,
+        #[serde(skip)]
+        diverse: Option<Box<DiverseQueue>>,
+        bucket: Bucket,
+    },
+    /// `significant_terms`
+    Sig(SigSt),
+    /// `auto_date_histogram`
+    Auto(autodate::AutoSt),
+}
+
+/// The state of a `significant_terms`.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
+pub struct SigSt {
+    /// while the shard is collected: the terms in the order they were first met
+    map: BMap,
+    /// the documents of the bucket: of the shard while it is collected, of all shards after the reduce
+    subset: u64,
+    /// after the reduce: the documents of the background
+    superset: u64,
+    /// what the shards send
+    parts: Vec<SigPart>,
+    /// after the reduce: the terms of all shards in the order they arrived, with their background
+    /// frequencies, and the number of terms the first shard sent
+    merged: Vec<(TKey, Bucket, u64)>,
+    first_len: usize,
+}
+
+/// The terms a shard found significant, the best first.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+pub struct SigPart {
+    subset: u64,
+    superset: u64,
+    /// the shard maps the field
+    mapped: bool,
+    /// (term, bucket, background frequency)
+    buckets: Vec<(TKey, Bucket, u64)>,
+}
+
+pub(super) fn new_state(x: &XDef, d: &AggDef) -> XSt {
+    match x {
+        XDef::RareTerms { .. } => XSt::Buckets(BMap::default()),
+        XDef::TopMetrics { .. } => XSt::TopM {
+            rows: Vec::new(),
+            heap: false,
+            parts: Vec::new(),
+        },
+        XDef::Sampler { .. } => XSt::Sampler {
+            docs: Vec::new(),
+            diverse: None,
+            bucket: new_bucket(d),
+        },
+        XDef::SigTerms(_) => XSt::Sig(SigSt::default()),
+        XDef::AutoDate(_) => XSt::Auto(autodate::AutoSt::default()),
+    }
+}
+
+fn new_bucket(d: &AggDef) -> Bucket {
+    Bucket {
+        count: 0,
+        subs: d.subs.iter().map(super::new_state).collect(),
+    }
+}
+
+/// Whether some aggregation of the tree collects its sub-aggregations in [`replay_all`].
+fn any_deferred(defs: &[AggDef]) -> bool {
+    defs.iter().any(|d| {
+        matches!(&d.kind, Kind::X(x) if matches!(**x, XDef::Sampler { .. } | XDef::SigTerms(_) | XDef::AutoDate(_)))
+            || any_deferred(&d.subs)
+    })
+}
+
+// ------------------------------------------------------------------ parsing
+
+fn x_field_error(agg: &str, key: &str, why: String) -> EsError {
+    let mut e = EsError::x_content(format!("[{agg}] failed to parse field [{key}]"));
+    e.extra = vec![(
+        "caused_by".into(),
+        json!({"type": "illegal_argument_exception", "reason": why}),
+    )];
+    e
+}
+
+/// Refuses the parameters an aggregation does not know, as Elasticsearch's object parsers do.
+fn known_fields(agg: &str, v: &J, known: &[&str]) -> EsResult<()> {
+    for k in v.as_object().into_iter().flat_map(|o| o.keys()) {
+        if !known.contains(&k.as_str()) {
+            return Err(EsError::x_content(format!("[{agg}] unknown field [{k}]")));
+        }
+    }
+    Ok(())
+}
+
+fn no_subs(agg: &str, name: &str, subs: &[AggDef]) -> EsResult<()> {
+    if subs.is_empty() {
+        return Ok(());
+    }
+    Err(EsError::request(format!(
+        "Aggregator [{name}] of type [{agg}] cannot accept sub-aggregations"
+    )))
+}
+
+/// The definition of an aggregation of this module, `None` when `kind` is not one.
+pub(super) fn parse(kind: &str, name: &str, v: &J, subs: &[AggDef]) -> EsResult<Option<XDef>> {
+    Ok(Some(match kind {
+        "rare_terms" => {
+            known_fields(
+                kind,
+                v,
+                &[
+                    "field",
+                    "max_doc_count",
+                    "precision",
+                    "include",
+                    "exclude",
+                    "missing",
+                    "value_type",
+                    "format",
+                ],
+            )?;
+            let max_doc_count = match v.get("max_doc_count") {
+                None => 1,
+                Some(x) => match x.as_i64() {
+                    Some(n) if (1..=100).contains(&n) => n as u64,
+                    Some(n) if n < 1 => {
+                        return Err(x_field_error(
+                            kind,
+                            "max_doc_count",
+                            format!("[max_doc_count] must be greater than 0. Found [{n}] in [{name}]"),
+                        ))
+                    }
+                    _ => {
+                        return Err(x_field_error(
+                            kind,
+                            "max_doc_count",
+                            format!("[max_doc_count] must be smallerthan 100in [{name}]"),
+                        ))
+                    }
+                },
+            };
+            // the precision of Elasticsearch's filter of frequent terms: checked, and not needed here
+            if let Some(p) = v.get("precision") {
+                if !p.as_f64().is_some_and(|p| p >= 0.00001) {
+                    return Err(x_field_error(
+                        kind,
+                        "precision",
+                        "[precision] must be greater than 0.00001".into(),
+                    ));
+                }
+            }
+            XDef::RareTerms {
+                field: field_of(v, kind)?,
+                max_doc_count,
+                missing: v.get("missing").filter(|m| !m.is_null()).cloned(),
+                filter: TermFilter::parse(v)?,
+            }
+        }
+        "top_metrics" => {
+            known_fields(kind, v, &["metrics", "sort", "size"])?;
+            no_subs(kind, name, subs)?;
+            let metrics = match v.get("metrics") {
+                None => return Err(EsError::request("Required [metrics]")),
+                Some(J::Array(a)) => a.iter().map(|m| field_of(m, kind)).collect::<EsResult<Vec<_>>>()?,
+                Some(m) => vec![field_of(m, kind)?],
+            };
+            let Some(sort) = v.get("sort") else {
+                return Err(EsError::request("Required [sort]"));
+            };
+            let req = crate::search::SearchReq::parse(&json!({ "sort": sort }), &[])?;
+            let built = |why: &str| {
+                let mut e = EsError::x_content("Failed to build [top_metrics] after last required field arrived");
+                e.extra = vec![(
+                    "caused_by".into(),
+                    json!({"type": "illegal_argument_exception", "reason": why}),
+                )];
+                e
+            };
+            if req.sort.len() != 1 {
+                return Err(built("[sort] must contain exactly one sort"));
+            }
+            let size = match v.get("size") {
+                None => 1,
+                Some(x) => match x.as_i64() {
+                    Some(n) if n >= 1 => n as usize,
+                    _ => return Err(built("[size] must be more than 0")),
+                },
+            };
+            XDef::TopMetrics {
+                metrics,
+                sort: req.sort,
+                size,
+            }
+        }
+        "sampler" | "diversified_sampler" => {
+            let diversified = kind == "diversified_sampler";
+            if diversified {
+                known_fields(
+                    kind,
+                    v,
+                    &[
+                        "shard_size",
+                        "field",
+                        "max_docs_per_value",
+                        "execution_hint",
+                        "script",
+                        "missing",
+                    ],
+                )?;
+            } else {
+                for k in v.as_object().into_iter().flat_map(|o| o.keys()) {
+                    if k != "shard_size" {
+                        return Err(EsError::parsing(format!(
+                            "Unsupported property \"{k}\" for aggregation \"{name}"
+                        )));
+                    }
+                }
+            }
+            let count = |key: &str, default: usize| -> EsResult<usize> {
+                match v.get(key) {
+                    None => Ok(default),
+                    Some(x) => x
+                        .as_u64()
+                        .map(|n| n as usize)
+                        .ok_or_else(|| EsError::x_content(format!("[{kind}] failed to parse field [{key}]"))),
+                }
+            };
+            let hint = match v.get("execution_hint").and_then(|h| h.as_str()) {
+                None | Some("global_ordinals") => Hint::Ordinals,
+                Some("map") => Hint::Map,
+                Some("bytes_hash") => Hint::BytesHash,
+                Some(hint) => {
+                    return Err(EsError::illegal(format!(
+                        "Unknown `execution_hint`: [{hint}], expected any of [map, global_ordinals, bytes_hash]"
+                    )))
+                }
+            };
+            XDef::Sampler {
+                shard_size: count("shard_size", 100)?,
+                diverse: match diversified {
+                    true => Some(Diverse {
+                        field: field_of(v, kind)?,
+                        per_value: count("max_docs_per_value", 1)?,
+                        hint,
+                    }),
+                    false => None,
+                },
+            }
+        }
+        "auto_date_histogram" => XDef::AutoDate(autodate::AutoDef::parse(name, v)?),
+        "significant_terms" => {
+            known_fields(
+                kind,
+                v,
+                &[
+                    "field",
+                    "size",
+                    "shard_size",
+                    "min_doc_count",
+                    "shard_min_doc_count",
+                    "include",
+                    "exclude",
+                    "background_filter",
+                    "execution_hint",
+                    "jlh",
+                    "percentage",
+                    "chi_square",
+                    "gnd",
+                    "mutual_information",
+                    "script_heuristic",
+                    "format",
+                    "value_type",
+                ],
+            )?;
+            let count = |key: &str, least: i64| -> EsResult<Option<u64>> {
+                match v.get(key) {
+                    None => Ok(None),
+                    Some(x) => match x.as_i64() {
+                        Some(n) if n >= least => Ok(Some(n as u64)),
+                        Some(n) => Err(x_field_error(
+                            kind,
+                            key,
+                            format!(
+                                "[{key}] must be greater than {}. Found [{n}] in [{name}]",
+                                if least == 0 { "or equal to 0" } else { "0" }
+                            ),
+                        )),
+                        None => Err(EsError::x_content(format!("[{kind}] failed to parse field [{key}]"))),
+                    },
+                }
+            };
+            let size = count("size", 1)?.unwrap_or(10) as usize;
+            let min_doc_count = count("min_doc_count", 0)?.unwrap_or(3);
+            let map = match v.get("execution_hint").and_then(|h| h.as_str()) {
+                None | Some("global_ordinals") => false,
+                Some("map") => true,
+                Some(hint) => {
+                    return Err(EsError::illegal(format!(
+                        "Unknown `execution_hint`: [{hint}], expected any of [map, global_ordinals]"
+                    )))
+                }
+            };
+            XDef::SigTerms(SigDef {
+                field: field_of(v, kind)?,
+                size,
+                // a shard sends twice what a `terms` would: a term can be significant overall and
+                // unremarkable on every shard
+                shard_size: match count("shard_size", 1)? {
+                    Some(n) => n as usize,
+                    None => 2 * ((size as f64 * 1.5 + 10.0) as usize),
+                },
+                min_doc_count,
+                shard_min_doc_count: count("shard_min_doc_count", 0)?.unwrap_or(0),
+                filter: TermFilter::parse(v)?,
+                background: match v.get("background_filter") {
+                    Some(q) => Some(query::parse(q)?),
+                    None => None,
+                },
+                heuristic: sig::Heuristic::parse(v)?,
+                map,
+            })
+        }
+        _ => return Ok(None),
+    }))
+}
+
+// ------------------------------------------------------------------ per segment
+
+/// How a metric of a `top_metrics` is read from its column.
+#[derive(Clone, Copy, PartialEq)]
+enum MetricCol {
+    /// the average of the values, rounded: integers, dates, booleans
+    Long,
+    /// the average of the values
+    Double,
+    /// the smallest term
+    Term,
+    /// an `ip` field: the smallest address, printed as one
+    Addr,
+}
+
+/// What an aggregation of this module reads in one segment.
+pub struct XPrep {
+    /// the position of the segment in the shard
+    seg: u32,
+    /// the column of the field and its further values
+    dv: Option<Arc<Dv>>,
+    multi: Option<Arc<crate::index::MultiCol>>,
+    /// the field is an `ip` field
+    ip: bool,
+    /// `rare_terms` over an `ip` field: the filter with its addresses as keys
+    filter: Option<Arc<TermFilter>>,
+    /// the key of the documents without a value
+    missing: Option<TKey>,
+    /// `top_metrics`: the sort keys and the position of the segment's first row in the shard
+    keys: Option<(SegKeys, i64)>,
+    /// `top_metrics`: the columns of the metrics
+    metrics: Vec<(Arc<Dv>, Option<Arc<crate::index::MultiCol>>, MetricCol)>,
+    /// `top_metrics`: the sort field is of a type Elasticsearch sorts as 32-bit integers
+    int_sort: bool,
+    /// the field is not mapped: nothing is collected
+    unmapped: bool,
+    /// `auto_date_histogram`: the instant the documents without a value have
+    missing_instant: Option<i64>,
+}
+
+fn fielddata_error(f: &FieldDef, ctx: &ShardCtx<'_>) -> EsError {
+    EsError::illegal(format!(
+        "Fielddata is disabled on [{}] in [{}]. Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [{}] in order to load field data by uninverting the inverted index. Note that this can use significant memory.",
+        f.path, ctx.index.name, f.path
+    ))
+}
+
+fn unsupported_field(f: &FieldDef, agg: &str) -> EsError {
+    EsError::illegal(format!(
+        "Field [{}] of type [{}] is not supported for aggregation [{agg}]",
+        f.path,
+        f.type_name()
+    ))
+}
+
+/// Whether the values of a field are terms or whole numbers a bucket can be keyed by.
+fn term_like(ty: &FType) -> bool {
+    !ty.is_float()
+        && !ty.is_text()
+        && !matches!(
+            ty,
+            FType::GeoPoint | FType::GeoShape | FType::Range(_) | FType::DenseVector(_)
+        )
+}
+
+/// The key the documents without a value count as, of the type the column holds.
+fn missing_key(missing: Option<&J>, f: Option<&FieldDef>) -> EsResult<Option<TKey>> {
+    let Some(m) = missing else { return Ok(None) };
+    let ty = f.map(|f| &f.ty);
+    Ok(Some(match (m, ty) {
+        (J::String(s), Some(FType::Ip)) => {
+            let a = crate::ip::parse(s).ok_or_else(|| EsError::illegal(crate::ip::not_literal(s)))?;
+            TKey::S(Arc::from(crate::ip::key(&a)))
+        }
+        (J::String(s), Some(FType::Date { format })) => {
+            let opts = crate::datemath::DateOpts::new(Some(format), None).map_err(EsError::illegal)?;
+            TKey::I(crate::datemath::resolve(&json!(s), false, &opts).map_err(EsError::illegal)?)
+        }
+        (J::String(s), _) => TKey::S(Arc::from(s.as_str())),
+        (J::Bool(b), _) => TKey::I(*b as i64),
+        (J::Number(n), Some(t)) if t.is_float() => TKey::F(n.as_f64().unwrap_or(0.0).to_bits()),
+        (J::Number(n), Some(FType::Keyword { .. })) => TKey::S(Arc::from(n.to_string())),
+        (J::Number(n), _) => TKey::I(n.as_i64().unwrap_or_else(|| n.as_f64().unwrap_or(0.0) as i64)),
+        (other, _) => TKey::S(Arc::from(other.to_string())),
+    }))
+}
+
+pub(super) fn prep(d: &AggDef, x: &XDef, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<XPrep> {
+    let mut p = XPrep {
+        seg: CUR_SEG.with(|c| c.get()),
+        dv: None,
+        multi: None,
+        ip: false,
+        filter: None,
+        missing: None,
+        keys: None,
+        metrics: Vec::new(),
+        int_sort: false,
+        unmapped: false,
+        missing_instant: None,
+    };
+    let column = |p: &mut XPrep, f: &FieldDef| -> EsResult<()> {
+        p.dv = Some(st.seg.dv(f.col)?);
+        p.multi = st.seg.multi.get(&f.col).cloned();
+        p.ip = matches!(f.ty, FType::Ip);
+        Ok(())
+    };
+    match x {
+        XDef::RareTerms {
+            field, missing, filter, ..
+        } => {
+            let f = ctx.mapping.get(field);
+            if let Some(f) = f {
+                if f.ty.is_text() {
+                    return Err(fielddata_error(f, ctx));
+                }
+                if f.ty.is_float() {
+                    return Err(EsError::illegal(
+                        "RareTerms aggregation does not support floating point fields.",
+                    ));
+                }
+                if !term_like(&f.ty) {
+                    return Err(unsupported_field(f, x.type_name()));
+                }
+                column(&mut p, f)?;
+            }
+            p.missing = missing_key(missing.as_ref(), f)?;
+            p.filter = match (filter, p.ip) {
+                (Some(flt), true) => Some(Arc::new(flt.for_ip(&d.name)?)),
+                (Some(flt), false) => Some(flt.clone()),
+                (None, _) => None,
+            };
+        }
+        XDef::TopMetrics { metrics, sort, size } => {
+            if *size > 10 {
+                return Err(EsError::illegal(format!(
+                    "[top_metrics.size] must not be more than [10] but was [{size}]. This limit can be set by \
+                     changing the [index.top_metrics_max_size] index level setting."
+                )));
+            }
+            match &sort[0].field {
+                SortField::Doc | SortField::ShardDoc => {
+                    return Err(EsError::illegal("sorting by _doc is not supported"))
+                }
+                SortField::Field(name) => match ctx.mapping.get(name) {
+                    None => {
+                        return Err(EsError::new(
+                            400,
+                            "query_shard_exception",
+                            format!("No mapping found for [{name}] in order to sort on"),
+                        ))
+                    }
+                    Some(f) if f.ty.is_text() => return Err(fielddata_error(f, ctx)),
+                    Some(f) if f.nested.is_some() => {
+                        return Err(EsError::new(
+                            400,
+                            "query_shard_exception",
+                            format!("it is mandatory to set the [nested] context on the nested sort field: [{name}]."),
+                        ))
+                    }
+                    Some(f) if !(f.ty.is_numeric() || matches!(f.ty, FType::Date { .. } | FType::Boolean)) => {
+                        return Err(EsError::illegal(format!(
+                            "error building sort for field [{name}] of type [{}] in index [{}]: only supported on \
+                             numeric fields",
+                            f.type_name(),
+                            ctx.index.name
+                        )))
+                    }
+                    Some(f) => p.int_sort = matches!(f.ty, FType::Integer | FType::Short | FType::Byte),
+                },
+                _ => {}
+            }
+            let before = ctx.snap.segs.iter().take_while(|s| !Arc::ptr_eq(&s.seg, &st.seg));
+            let base: i64 = before.map(|s| s.seg.rows as i64).sum();
+            p.keys = Some((SegKeys::new(sort, ctx, st)?, base));
+            for name in metrics {
+                p.metrics.push(match ctx.mapping.get(name) {
+                    None => (Arc::new(Dv::Missing), None, MetricCol::Long),
+                    Some(f) if f.ty.is_text() => return Err(fielddata_error(f, ctx)),
+                    Some(f) => {
+                        let how = match &f.ty {
+                            FType::Ip => MetricCol::Addr,
+                            FType::Keyword { .. } => MetricCol::Term,
+                            FType::Date { .. } | FType::Boolean => MetricCol::Long,
+                            t if t.is_float() => MetricCol::Double,
+                            t if t.is_numeric() => MetricCol::Long,
+                            _ => return Err(unsupported_field(f, x.type_name())),
+                        };
+                        (st.seg.dv(f.col)?, st.seg.multi.get(&f.col).cloned(), how)
+                    }
+                });
+            }
+        }
+        XDef::AutoDate(def) => {
+            if def.target() > autodate::MAX_TARGET {
+                return Err(EsError::illegal(format!(
+                    "buckets must be less than {}",
+                    autodate::MAX_TARGET
+                )));
+            }
+            p.unmapped = true;
+            if let Some(f) = ctx.mapping.get(&def.field) {
+                if f.ty.is_text() {
+                    return Err(fielddata_error(f, ctx));
+                }
+                if !(f.ty.is_numeric() || matches!(f.ty, FType::Date { .. })) {
+                    return Err(unsupported_field(f, x.type_name()));
+                }
+                p.unmapped = false;
+                column(&mut p, f)?;
+                p.missing_instant = def.missing_value(Some(&f.ty))?;
+            }
+        }
+        XDef::SigTerms(def) => {
+            p.unmapped = true;
+            if let Some(f) = ctx.mapping.get(&def.field) {
+                if f.ty.is_text() {
+                    return Err(fielddata_error(f, ctx));
+                }
+                if f.ty.is_float() {
+                    return Err(EsError::illegal(format!(
+                        "Aggregation [{}] does not support floating point values",
+                        d.name
+                    )));
+                }
+                if !term_like(&f.ty) {
+                    return Err(unsupported_field(f, x.type_name()));
+                }
+                p.unmapped = false;
+                column(&mut p, f)?;
+                p.filter = sig_filter(def, f, &d.name)?;
+            }
+        }
+        XDef::Sampler { diverse, .. } => {
+            if let Some(Diverse { field, hint, .. }) = diverse {
+                p.unmapped = true;
+                if let Some(f) = ctx.mapping.get(field) {
+                    if f.ty.is_text() {
+                        return Err(fielddata_error(f, ctx));
+                    }
+                    if !(term_like(&f.ty) || f.ty.is_float()) || matches!(f.ty, FType::Ip) {
+                        return Err(unsupported_field(f, x.type_name()));
+                    }
+                    p.unmapped = false;
+                    column(&mut p, f)?;
+                    // the term that has the number 0 when terms are numbered by their ordinals: the smallest
+                    // term of the shard
+                    if let (Some(Dv::K { .. }), Hint::Ordinals) = (p.dv.as_deref(), hint) {
+                        let mut least: Option<Arc<str>> = None;
+                        for s in &ctx.snap.segs {
+                            if let Dv::K { dict, .. } = &*s.seg.dv(f.col)? {
+                                if let Some(m) = dict.iter().min() {
+                                    if least.as_ref().is_none_or(|l| m < l) {
+                                        least = Some(m.clone());
+                                    }
+                                }
+                            }
+                        }
+                        p.missing = least.map(TKey::S);
+                    }
+                }
+            }
+        }
+    }
+    Ok(p)
+}
+
+/// The include/exclude filter of a `significant_terms` over the keys of a field: addresses become keys, and
+/// a pattern is refused where the terms are not strings.
+fn sig_filter(def: &SigDef, f: &FieldDef, agg: &str) -> EsResult<Option<Arc<TermFilter>>> {
+    Ok(match (&def.filter, &f.ty) {
+        (None, _) => None,
+        (Some(flt), FType::Keyword { .. }) => Some(flt.clone()),
+        (Some(flt), FType::Ip) => Some(Arc::new(flt.for_ip(agg)?)),
+        (Some(flt), _) => {
+            if matches!(flt.include, Some(TermSet::Pattern(_))) || matches!(flt.exclude, Some(TermSet::Pattern(_))) {
+                return Err(EsError::illegal(format!(
+                    "Aggregation [{agg}] cannot support regular expression style include/exclude settings as they \
+                     can only be applied to string fields. Use an array of numeric values for include/exclude \
+                     clauses used to filter numeric fields"
+                )));
+            }
+            Some(flt.clone())
+        }
+    })
+}
+
+/// The terms of a row, ascending: the distinct terms of a keyword column, every value of a number column.
+fn row_terms(dv: &Dv, multi: Option<&crate::index::MultiCol>, row: u32) -> Vec<TKey> {
+    use crate::index::MvVals;
+    let r = row as usize;
+    let mut keys: Vec<TKey> = match dv {
+        Dv::K { .. } => dv.str_arc(r).map(TKey::S),
+        Dv::I { .. } => dv.i64(r).map(TKey::I),
+        Dv::F { .. } => dv.f64(r).map(|f| TKey::F(f.to_bits())),
+        Dv::Missing => None,
+    }
+    .into_iter()
+    .collect();
+    if let Some(m) = multi {
+        for i in m.range(row) {
+            let k = match (&m.vals, dv) {
+                (MvVals::K(c), Dv::K { dict, .. }) => dict.get(c[i] as usize).map(|s| TKey::S(s.clone())),
+                (MvVals::I(v), _) => Some(TKey::I(v[i])),
+                (MvVals::F(v), _) => Some(TKey::F(v[i].to_bits())),
+                _ => None,
+            };
+            if let Some(k) = k {
+                if keys.last() != Some(&k) || !matches!(k, TKey::S(_)) {
+                    keys.push(k);
+                }
+            }
+        }
+    }
+    keys
+}
+
+/// One row of an aggregation of this module.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn collect(
+    d: &AggDef,
+    x: &XDef,
+    p: &mut Prep,
+    s: &mut XSt,
+    row: u32,
+    score: f32,
+    ctx: &ShardCtx<'_>,
+    st: &SegState,
+) -> EsResult<()> {
+    let Prep { x: xp, subs, .. } = p;
+    let Some(xp) = xp.as_deref() else { return Ok(()) };
+    match (x, s) {
+        (XDef::RareTerms { .. }, XSt::Buckets(map)) => {
+            let mut keys = match xp.dv.as_deref() {
+                Some(dv) => row_terms(dv, xp.multi.as_deref(), row),
+                None => Vec::new(),
+            };
+            if keys.is_empty() {
+                keys.extend(xp.missing.clone());
+            }
+            // (Elasticsearch passes over a first value equal to the largest long)
+            if keys.first() == Some(&TKey::I(i64::MAX)) {
+                keys.remove(0);
+            }
+            for k in keys {
+                if xp.filter.as_ref().is_some_and(|f| !f.accepts(&k)) {
+                    continue;
+                }
+                if map.len() >= limits::MAX_SHARD_HISTOGRAM_BUCKETS && !map.contains_key(&k) {
+                    return Err(limits::too_many_buckets(limits::MAX_SHARD_HISTOGRAM_BUCKETS));
+                }
+                let b = map.entry(k).or_insert_with(|| new_bucket(d));
+                b.count += 1;
+                for (i, sd) in d.subs.iter().enumerate() {
+                    collect_one(sd, &mut subs[i], &mut b.subs[i], row, score, ctx, st)?;
+                }
+            }
+        }
+        (XDef::TopMetrics { sort, size, .. }, XSt::TopM { rows, heap, .. }) => {
+            let Some((keys, base)) = &xp.keys else { return Ok(()) };
+            let key = match keys.of(row, score, base + row as i64)?.first() {
+                // a document without a value sorts as the largest or smallest value of the type
+                Some(SK::I(i64::MAX)) if xp.int_sort => TmKey::I(i32::MAX as i64),
+                Some(SK::I(i64::MIN)) if xp.int_sort => TmKey::I(i32::MIN as i64),
+                Some(SK::I(i)) => TmKey::I(*i),
+                Some(SK::F(f)) => TmKey::F(*f),
+                Some(SK::Score(s)) => TmKey::F(*s as f64),
+                _ => return Ok(()),
+            };
+            // `better(a, b)`: a sorts before b
+            let desc = sort[0].desc;
+            let better = |a: &TmKey, b: &TmKey| if desc { a.cmp(b).is_gt() } else { a.cmp(b).is_lt() };
+            if *heap {
+                if !better(&key, &rows[0].key) {
+                    return Ok(());
+                }
+                rows[0] = TmRow {
+                    key,
+                    vals: metric_values(xp, row),
+                };
+                sift_down(rows, 0, &better);
+            } else {
+                rows.push(TmRow {
+                    key,
+                    vals: metric_values(xp, row),
+                });
+                if rows.len() == *size {
+                    // the array was filled from its end
+                    rows.reverse();
+                    *heap = true;
+                    for parent in (0..*size / 2).rev() {
+                        sift_down(rows, parent, &better);
+                    }
+                }
+            }
+        }
+        (XDef::AutoDate(def), XSt::Auto(auto)) => {
+            let Some(dv) = xp.dv.as_deref() else { return Ok(()) };
+            use crate::index::MvVals;
+            let r = row as usize;
+            let mut values: Vec<i64> = dv.i64(r).or_else(|| dv.f64(r).map(|f| f as i64)).into_iter().collect();
+            if let (false, Some(m)) = (values.is_empty(), xp.multi.as_deref()) {
+                match &m.vals {
+                    MvVals::I(v) => values.extend_from_slice(&v[m.range(row)]),
+                    MvVals::F(v) => values.extend(v[m.range(row)].iter().map(|f| *f as i64)),
+                    MvVals::K(_) => {}
+                }
+            }
+            if values.is_empty() {
+                values.extend(xp.missing_instant);
+            }
+            let doc = (!d.subs.is_empty()).then_some((xp.seg, row, score));
+            if def.many {
+                AUTO_SHARED.with(|shared| {
+                    let mut shared = shared.borrow_mut();
+                    let shared = shared.entry(d as *const AggDef as usize).or_default();
+                    auto.collect(def, &values, Some(shared), doc)
+                });
+            } else {
+                auto.collect(def, &values, None, doc);
+            }
+        }
+        (XDef::SigTerms(_), XSt::Sig(sig)) => {
+            if xp.unmapped {
+                return Ok(());
+            }
+            sig.subset += 1;
+            let mut keys = match xp.dv.as_deref() {
+                Some(dv) => row_terms(dv, xp.multi.as_deref(), row),
+                None => Vec::new(),
+            };
+            keys.dedup();
+            for k in keys {
+                if xp.filter.as_ref().is_some_and(|f| !f.accepts(&k)) {
+                    continue;
+                }
+                if sig.map.len() >= limits::MAX_SHARD_HISTOGRAM_BUCKETS && !sig.map.contains_key(&k) {
+                    return Err(limits::too_many_buckets(limits::MAX_SHARD_HISTOGRAM_BUCKETS));
+                }
+                let b = sig.map.entry(k).or_insert_with(|| new_bucket(d));
+                b.count += 1;
+                for (i, sd) in d.subs.iter().enumerate() {
+                    collect_one(sd, &mut subs[i], &mut b.subs[i], row, score, ctx, st)?;
+                }
+            }
+        }
+        (
+            XDef::Sampler { shard_size, diverse },
+            XSt::Sampler {
+                docs, diverse: queue, ..
+            },
+        ) => {
+            if xp.unmapped {
+                return Ok(());
+            }
+            if d.subs.is_empty() {
+                return Err(EsError::illegal(
+                    "Sampler aggregation must be used with child aggregations.",
+                ));
+            }
+            if *shard_size == 0 {
+                return Err(EsError::illegal(
+                    "numHits must be > 0; please use TotalHitCountCollectorManager if you just need the total hit \
+                     count",
+                ));
+            }
+            let doc = (xp.seg, row, score);
+            match diverse {
+                None => {
+                    docs.push(doc);
+                    if docs.len() > shard_size * 4 + 64 {
+                        best_docs(docs, *shard_size);
+                    }
+                }
+                Some(Diverse { per_value, hint, .. }) => {
+                    // the number Elasticsearch compares: a term stands for its own, except the one that has
+                    // the number 0, which the documents without a value have too
+                    let key = || -> EsResult<TKey> {
+                        let Some(dv) = xp.dv.as_deref() else {
+                            return Ok(TKey::I(0));
+                        };
+                        let mut keys = row_terms(dv, xp.multi.as_deref(), row);
+                        if keys.len() > 1 {
+                            return Err(EsError::illegal(
+                                "Sample diversifying key must be a single valued-field",
+                            ));
+                        }
+                        Ok(match keys.pop() {
+                            None => TKey::I(0),
+                            Some(TKey::F(bits)) => TKey::I(f64::from_bits(bits) as i64),
+                            Some(k @ TKey::I(_)) => k,
+                            Some(k @ TKey::S(_)) => {
+                                let zero = match hint {
+                                    Hint::Ordinals => xp.missing.as_ref() == Some(&k),
+                                    Hint::BytesHash => false,
+                                    Hint::Map => FIRST_TERM.with(|f| {
+                                        let mut f = f.borrow_mut();
+                                        *f.entry(d as *const AggDef as usize).or_insert_with(|| k.clone()) == k
+                                    }),
+                                };
+                                if zero {
+                                    TKey::I(0)
+                                } else {
+                                    k
+                                }
+                            }
+                        })
+                    };
+                    queue
+                        .get_or_insert_with(Default::default)
+                        .insert(doc, key, *shard_size, *per_value)?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// `downHeap` of Elasticsearch's `BucketedSort`: the worst row goes to the root.
+fn sift_down(rows: &mut [TmRow], mut parent: usize, better: &dyn Fn(&TmKey, &TmKey) -> bool) {
+    loop {
+        let mut worst = parent;
+        let left = parent * 2 + 1;
+        if left < rows.len() {
+            if better(&rows[worst].key, &rows[left].key) {
+                worst = left;
+            }
+            let right = left + 1;
+            if right < rows.len() && better(&rows[worst].key, &rows[right].key) {
+                worst = right;
+            }
+        }
+        if worst == parent {
+            return;
+        }
+        rows.swap(worst, parent);
+        parent = worst;
+    }
+}
+
+/// The values of the metrics of a `top_metrics` for one row.
+fn metric_values(xp: &XPrep, row: u32) -> Vec<TmVal> {
+    use crate::index::MvVals;
+    let r = row as usize;
+    xp.metrics
+        .iter()
+        .map(|(dv, multi, how)| {
+            if !matches!(**dv, Dv::Missing) && !dv.has(r) {
+                return TmVal::Null;
+            }
+            let more = multi
+                .as_deref()
+                .map(|m| (m, m.range(row)))
+                .filter(|(_, r)| !r.is_empty());
+            match how {
+                MetricCol::Term => dv.str_arc(r).map_or(TmVal::Null, TmVal::S),
+                MetricCol::Addr => dv
+                    .str(r)
+                    .map_or(TmVal::Null, |k| TmVal::S(Arc::from(crate::ip::key_text(k)))),
+                MetricCol::Long => {
+                    let Some(first) = dv.i64(r).or_else(|| dv.f64(r).map(|f| f as i64)) else {
+                        return TmVal::Null;
+                    };
+                    match more {
+                        None => TmVal::I(first),
+                        Some((m, range)) => {
+                            let n = range.len() as f64 + 1.0;
+                            let total: i64 = match &m.vals {
+                                MvVals::I(v) => {
+                                    first.wrapping_add(v[range].iter().fold(0i64, |a, b| a.wrapping_add(*b)))
+                                }
+                                MvVals::F(v) => first + v[range].iter().sum::<f64>() as i64,
+                                MvVals::K(_) => first,
+                            };
+                            // (Java's Math.round)
+                            TmVal::I((total as f64 / n + 0.5).floor() as i64)
+                        }
+                    }
+                }
+                MetricCol::Double => {
+                    let Some(first) = dv.f64(r) else { return TmVal::Null };
+                    match more {
+                        None => TmVal::F(first),
+                        Some((m, range)) => {
+                            let n = range.len() as f64 + 1.0;
+                            let mut total = first;
+                            match &m.vals {
+                                MvVals::F(v) => v[range].iter().for_each(|x| total += x),
+                                MvVals::I(v) => v[range].iter().for_each(|x| total += *x as f64),
+                                MvVals::K(_) => {}
+                            }
+                            TmVal::F(total / n)
+                        }
+                    }
+                }
+            }
+        })
+        .collect()
+}
+
+/// Keeps the `n` best-scoring documents; of equal scores the earlier document, as Lucene's collector does.
+fn best_docs(docs: &mut Vec<SDoc>, n: usize) {
+    docs.sort_by(|a, b| b.2.total_cmp(&a.2).then((a.0, a.1).cmp(&(b.0, b.1))));
+    docs.truncate(n);
+}
+
+/// A document in the queues of a diversified sample, ordered as Lucene orders them: the lower score first,
+/// of equal scores the later document first.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Ranked(i32, std::cmp::Reverse<(u32, u32)>);
+
+impl Ranked {
+    fn of(doc: SDoc) -> Ranked {
+        // the bits of a float, as a signed integer that orders the way the floats do
+        let bits = doc.2.to_bits() as i32;
+        Ranked(
+            if bits < 0 { bits ^ i32::MAX } else { bits },
+            std::cmp::Reverse((doc.0, doc.1)),
+        )
+    }
+    fn doc(&self) -> SDoc {
+        let bits = if self.0 < 0 { self.0 ^ i32::MAX } else { self.0 };
+        (self.1 .0 .0, self.1 .0 .1, f32::from_bits(bits as u32))
+    }
+}
+
+/// The sample of a `diversified_sampler` while it is collected: Lucene's `DiversifiedTopDocsCollector`, whose
+/// queues hold a total order, so sorted sets give the same documents as its heaps.
+#[derive(Clone, Debug, Default)]
+pub struct DiverseQueue {
+    all: BTreeSet<Ranked>,
+    by_key: HashMap<TKey, BTreeSet<Ranked>>,
+    key_of: HashMap<Ranked, TKey>,
+}
+
+impl DiverseQueue {
+    /// `key` is asked for only when the document can enter the sample, as Lucene does.
+    fn insert(&mut self, doc: SDoc, key: impl FnOnce() -> EsResult<TKey>, size: usize, per_key: usize) -> EsResult<()> {
+        if per_key == 0 {
+            return Ok(());
+        }
+        let new = Ranked::of(doc);
+        if self.all.len() == size && self.all.first().is_some_and(|worst| new < *worst) {
+            return Ok(());
+        }
+        let key = key()?;
+        let group = self.by_key.entry(key.clone()).or_default();
+        if group.len() < per_key {
+            group.insert(new.clone());
+            self.key_of.insert(new.clone(), key);
+            if self.all.len() < size {
+                self.all.insert(new);
+            } else if let Some(worst) = self.all.pop_first() {
+                // the document that leaves the sample leaves the queue of its key too
+                self.all.insert(new);
+                if let Some(k) = self.key_of.remove(&worst) {
+                    if let Some(g) = self.by_key.get_mut(&k) {
+                        g.pop_first();
+                    }
+                }
+            }
+        } else if group.first().is_some_and(|worst| *worst < new) {
+            // the key has its share: the new document takes the place of the worst one of the key
+            if let Some(worst) = group.pop_first() {
+                self.all.remove(&worst);
+                self.key_of.remove(&worst);
+            }
+            group.insert(new.clone());
+            self.key_of.insert(new.clone(), key);
+            self.all.insert(new);
+        }
+        Ok(())
+    }
+}
+
+// ------------------------------------------------------------------ after the last segment
+
+/// Runs `f` with the context and segment the sub-aggregations of a node are collected in: the segment of the
+/// shard itself, or the table of nested objects the enclosing `nested` / `reverse_nested` aggregations
+/// (`hops`) lead to. `None` when the segment has no such table.
+fn with_level<R>(
+    ctx: &ShardCtx<'_>,
+    st: &SegState,
+    hops: &[&AggDef],
+    f: &mut dyn FnMut(&ShardCtx<'_>, &SegState) -> EsResult<R>,
+) -> EsResult<Option<R>> {
+    let Some((hop, rest)) = hops.split_first() else {
+        return f(ctx, st).map(Some);
+    };
+    let level = match &hop.kind {
+        Kind::Nested { path } => crate::nested::agg_down(ctx, st, path)?,
+        Kind::ReverseNested { path } => Some(crate::nested::agg_up(ctx, st, path.as_deref(), &hop.name)?),
+        _ => None,
+    };
+    match level {
+        Some(level) => with_level(&level.ctx, &level.st, rest, f),
+        None => Ok(None),
+    }
+}
+
+/// Where [`replay`] collects a remembered document.
+trait Targets {
+    /// The bucket of the `i`-th document.
+    fn bucket(&mut self, i: usize) -> Option<&mut Bucket>;
+}
+
+/// Every document goes into the one bucket.
+struct OneBucket<'a>(&'a mut Bucket);
+
+impl Targets for OneBucket<'_> {
+    fn bucket(&mut self, _: usize) -> Option<&mut Bucket> {
+        Some(self.0)
+    }
+}
+
+/// The `i`-th document goes into the bucket of the `i`-th key.
+struct ByKey<'a>(&'a [i64], &'a mut BTreeMap<i64, Bucket>);
+
+impl Targets for ByKey<'_> {
+    fn bucket(&mut self, i: usize) -> Option<&mut Bucket> {
+        self.1.get_mut(self.0.get(i)?)
+    }
+}
+
+/// Collects the sub-aggregations of `d` for the remembered documents (sorted by segment and row), each into
+/// the bucket `target` names for it.
+fn replay(d: &AggDef, docs: &[SDoc], ctx: &ShardCtx<'_>, hops: &[&AggDef], target: &mut dyn Targets) -> EsResult<()> {
+    if d.subs.is_empty() {
+        return Ok(());
+    }
+    let mut at = 0;
+    while at < docs.len() {
+        let seg = docs[at].0;
+        let end = at + docs[at..].iter().take_while(|x| x.0 == seg).count();
+        let (start, group) = (at, &docs[at..end]);
+        at = end;
+        let Some(st) = ctx.snap.segs.get(seg as usize) else {
+            continue;
+        };
+        with_level(ctx, st, hops, &mut |lctx, lst| {
+            // an aggregation below that remembers documents takes the segment from here
+            CUR_SEG.with(|c| c.set(seg));
+            let mut preps: Vec<Prep> = d
+                .subs
+                .iter()
+                .map(|s| super::prep(s, lctx, lst))
+                .collect::<EsResult<_>>()?;
+            for (n, doc) in group.iter().enumerate() {
+                let Some(bucket) = target.bucket(start + n) else {
+                    continue;
+                };
+                for (i, sd) in d.subs.iter().enumerate() {
+                    collect_one(sd, &mut preps[i], &mut bucket.subs[i], doc.1, doc.2, lctx, lst)?;
+                }
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// Where [`replay_all`] is in the tree of aggregations.
+#[derive(Default)]
+pub(super) struct Walk<'d> {
+    /// the enclosing `nested` / `reverse_nested` aggregations
+    hops: Vec<&'d AggDef>,
+    /// some enclosing aggregation has several buckets
+    many: bool,
+    /// the background statistics of the `significant_terms` of the shard, by the address of the definition
+    backgrounds: HashMap<usize, Arc<Background>>,
+}
+
+/// After the last segment of a shard: every aggregation that waited for the whole shard finishes its
+/// collection, the outer ones first — the samplers collect the sub-aggregations of their documents, a
+/// `significant_terms` chooses its terms.
+pub(super) fn replay_all<'d>(
+    defs: &'d [AggDef],
+    states: &mut [St],
+    ctx: &ShardCtx<'_>,
+    w: &mut Walk<'d>,
+) -> EsResult<()> {
+    for (d, s) in defs.iter().zip(states.iter_mut()) {
+        if d.subs.is_empty() && !matches!(d.kind, Kind::X(_)) {
+            continue;
+        }
+        let hop = matches!(d.kind, Kind::Nested { .. } | Kind::ReverseNested { .. });
+        if hop {
+            w.hops.push(d);
+        }
+        let was_many = w.many;
+        match s {
+            St::Terms { buckets, .. } => {
+                w.many = true;
+                for b in buckets.values_mut() {
+                    replay_all(&d.subs, &mut b.subs, ctx, w)?;
+                }
+            }
+            St::One(b) | St::Rev(b, _) => replay_all(&d.subs, &mut b.subs, ctx, w)?,
+            St::Many(bs) => {
+                w.many = true;
+                for b in bs {
+                    replay_all(&d.subs, &mut b.subs, ctx, w)?;
+                }
+            }
+            St::Hist(h, _) => {
+                w.many = true;
+                for b in h.values_mut() {
+                    replay_all(&d.subs, &mut b.subs, ctx, w)?;
+                }
+            }
+            St::Comp(map) | St::MTerms(map, ..) => {
+                w.many = true;
+                for b in map.values_mut() {
+                    replay_all(&d.subs, &mut b.subs, ctx, w)?;
+                }
+            }
+            St::X(x) => {
+                if let (Kind::X(def), XSt::Auto(auto)) = (&d.kind, &mut **x) {
+                    if let XDef::AutoDate(def) = &**def {
+                        // the rounding of the shard is final: the documents go into its buckets
+                        let (mut buckets, keys) = auto.finish(d, def);
+                        let docs = std::mem::take(&mut auto.docs);
+                        replay(d, &docs, ctx, &w.hops, &mut ByKey(&keys, &mut buckets))?;
+                        auto.set_part(buckets);
+                    }
+                }
+                if let (Kind::X(def), XSt::Sig(sig)) = (&d.kind, &mut **x) {
+                    if let XDef::SigTerms(def) = &**def {
+                        sig_shard(d, def, sig, ctx, w)?;
+                    }
+                }
+                if let (Kind::X(def), XSt::Sampler { docs, diverse, bucket }) = (&d.kind, &mut **x) {
+                    if let XDef::Sampler { shard_size, .. } = &**def {
+                        match diverse.take() {
+                            Some(q) => *docs = q.all.iter().map(Ranked::doc).collect(),
+                            None => best_docs(docs, *shard_size),
+                        }
+                        docs.sort_by_key(|x| (x.0, x.1));
+                        bucket.count = docs.len() as u64;
+                        let docs = std::mem::take(docs);
+                        replay(d, &docs, ctx, &w.hops, &mut OneBucket(bucket))?;
+                    }
+                }
+                match &mut **x {
+                    XSt::Buckets(map) => {
+                        w.many = true;
+                        for b in map.values_mut() {
+                            replay_all(&d.subs, &mut b.subs, ctx, w)?;
+                        }
+                    }
+                    XSt::Sig(sig) => {
+                        w.many = true;
+                        for part in sig.parts.iter_mut() {
+                            for (_, b, _) in part.buckets.iter_mut() {
+                                replay_all(&d.subs, &mut b.subs, ctx, w)?;
+                            }
+                        }
+                    }
+                    XSt::Auto(auto) => {
+                        w.many = true;
+                        for b in auto.buckets_mut() {
+                            replay_all(&d.subs, &mut b.subs, ctx, w)?;
+                        }
+                    }
+                    XSt::Sampler { bucket, .. } => replay_all(&d.subs, &mut bucket.subs, ctx, w)?,
+                    XSt::TopM { .. } => {}
+                }
+            }
+            _ => {}
+        }
+        w.many = was_many;
+        if hop {
+            w.hops.pop();
+        }
+    }
+    Ok(())
+}
+
+/// The documents and term frequencies a `significant_terms` compares the documents of a bucket with, for
+/// one shard.
+struct Background {
+    /// the documents of the background
+    superset: u64,
+    /// per term, the documents of the background that have it
+    freq: HashMap<TKey, u64, rustc_hash::FxBuildHasher>,
+    /// `min_doc_count: 0` over terms: every term of the shard, ascending
+    terms: Vec<TKey>,
+}
+
+/// The background of a `significant_terms` on this shard, as Elasticsearch counts it. The background is the
+/// documents matching `background_filter`, else all documents. Deleted documents that are still in their
+/// segment count as Lucene counts them: in the number of documents when nothing filters the background (an
+/// index with nested fields is always filtered, to leave the nested objects out), and in the frequency of a
+/// term where that is read from the terms dictionary (keyword and boolean fields, no filter). A term of a
+/// nested field is counted in the documents that have it in some object.
+fn background(def: &SigDef, ctx: &ShardCtx<'_>) -> EsResult<Background> {
+    let mut bg = Background {
+        superset: 0,
+        freq: HashMap::default(),
+        terms: Vec::new(),
+    };
+    let field = ctx.mapping.get(&def.field);
+    let filtered = def.background.is_some() || !ctx.mapping.nested.is_empty();
+    let from_dictionary =
+        field.is_some_and(|f| f.nested.is_none() && matches!(f.ty, FType::Keyword { .. } | FType::Boolean));
+    for st in &ctx.snap.segs {
+        let mut all = RoaringBitmap::new();
+        all.insert_range(0..st.seg.rows);
+        let live = |mut docs: RoaringBitmap| {
+            if let Some(d) = &st.deletes {
+                docs -= &**d;
+            }
+            docs
+        };
+        let counted = match &def.background {
+            Some(q) => live(ctx.eval(q, st, false)?.docs),
+            None if filtered || !from_dictionary => live(all.clone()),
+            None => all.clone(),
+        };
+        bg.superset += if filtered { counted.len() } else { st.seg.rows as u64 };
+        let Some(f) = field else { continue };
+        match &f.nested {
+            None => {
+                let dv = st.seg.dv(f.col)?;
+                if let (0, Dv::K { dict, .. }) = (def.min_doc_count, &*dv) {
+                    bg.terms.extend(dict.iter().map(|t| TKey::S(t.clone())));
+                }
+                let multi = st.seg.multi.get(&f.col);
+                for row in &counted {
+                    let mut keys = row_terms(&dv, multi.map(|m| &**m), row);
+                    keys.dedup();
+                    for k in keys {
+                        *bg.freq.entry(k).or_default() += 1;
+                    }
+                }
+            }
+            Some(path) => {
+                let Some(level) = crate::nested::agg_down(ctx, st, path)? else {
+                    continue;
+                };
+                let dv = level.st.seg.dv(f.col)?;
+                if let (0, Dv::K { dict, .. }) = (def.min_doc_count, &*dv) {
+                    bg.terms.extend(dict.iter().map(|t| TKey::S(t.clone())));
+                }
+                let multi = level.st.seg.multi.get(&f.col);
+                for row in &counted {
+                    let mut keys = Vec::new();
+                    for object in crate::nested::children(&level.join, row) {
+                        keys.extend(row_terms(&dv, multi.map(|m| &**m), object as u32));
+                    }
+                    keys.sort();
+                    keys.dedup();
+                    for k in keys {
+                        *bg.freq.entry(k).or_default() += 1;
+                    }
+                }
+            }
+        }
+    }
+    bg.terms.sort();
+    bg.terms.dedup();
+    Ok(bg)
+}
+
+/// What a shard sends for a `significant_terms`: its `shard_size` best terms by the score they have on the
+/// shard, taken through the same queue, in the same order, as Elasticsearch takes them.
+fn sig_shard<'d>(d: &'d AggDef, def: &SigDef, sig: &mut SigSt, ctx: &ShardCtx<'_>, w: &mut Walk<'d>) -> EsResult<()> {
+    let bg = match w.backgrounds.get(&(d as *const AggDef as usize)) {
+        Some(bg) => bg.clone(),
+        None => {
+            let bg = Arc::new(background(def, ctx)?);
+            w.backgrounds.insert(d as *const AggDef as usize, bg.clone());
+            bg
+        }
+    };
+    let field = ctx.mapping.get(&def.field);
+    let mut map = std::mem::take(&mut sig.map);
+    // `min_doc_count: 0`: every term of the shard is a candidate, whatever documents the bucket has
+    let every_term = def.min_doc_count == 0 && !bg.terms.is_empty() && !def.map;
+    if let (true, Some(f)) = (every_term, field) {
+        let filter = sig_filter(def, f, &d.name)?;
+        for k in &bg.terms {
+            if !map.contains_key(k) && filter.as_ref().is_none_or(|f| f.accepts(k)) {
+                map.insert(k.clone(), new_bucket(d));
+            }
+        }
+    }
+    let mut list: Vec<(TKey, Bucket)> = map.into_iter().collect();
+    // Elasticsearch goes through the terms of a keyword field in their order when it counts them in an
+    // array by ordinal — a single bucket, no sub-aggregations, no include/exclude — or wants every term,
+    // and in the order it met them otherwise
+    let by_ordinal = field.is_some_and(|f| matches!(f.ty, FType::Keyword { .. } | FType::Ip))
+        && !def.map
+        && !w.many
+        && d.subs.is_empty()
+        && def.filter.is_none();
+    if by_ordinal || every_term {
+        list.sort_by(|a, b| cmp_key(&a.0, &b.0));
+    }
+    let keep = list.len().min(def.shard_size);
+    let mut heap = Heap::new(|a: &(f64, usize, u64), b: &(f64, usize, u64)| a.0 < b.0);
+    for (i, (k, b)) in list.iter().enumerate() {
+        if b.count < def.shard_min_doc_count {
+            continue;
+        }
+        let freq = bg.freq.get(k).copied().unwrap_or(0);
+        let score = def.heuristic.score(b.count, sig.subset, freq, bg.superset)?;
+        heap.insert_with_overflow((score, i, freq), keep);
+    }
+    let mut picked = Vec::with_capacity(heap.items.len());
+    while let Some((_, i, freq)) = heap.pop() {
+        picked.push((i, freq));
+    }
+    picked.reverse();
+    let mut list: Vec<Option<(TKey, Bucket)>> = list.into_iter().map(Some).collect();
+    sig.parts = vec![SigPart {
+        subset: sig.subset,
+        superset: bg.superset,
+        mapped: field.is_some(),
+        buckets: picked
+            .into_iter()
+            .filter_map(|(i, freq)| list[i].take().map(|(k, b)| (k, b, freq)))
+            .collect(),
+    }];
+    Ok(())
+}
+
+// ------------------------------------------------------------------ shard result, reduce, response
+
+/// The state a shard sends: `walk` finishes the states of the sub-aggregations of a bucket.
+pub(super) fn finish_shard(_d: &AggDef, x: &XDef, s: &mut XSt, _single: bool, walk: &mut dyn FnMut(&mut [St])) {
+    match (x, s) {
+        (_, XSt::Buckets(map)) => map.values_mut().for_each(|b| walk(&mut b.subs)),
+        (_, XSt::Sampler { bucket, .. }) => walk(&mut bucket.subs),
+        (_, XSt::Sig(sig)) => {
+            for part in sig.parts.iter_mut() {
+                part.buckets.iter_mut().for_each(|(_, b, _)| walk(&mut b.subs));
+            }
+        }
+        (_, XSt::Auto(auto)) => auto.buckets_mut().for_each(|b| walk(&mut b.subs)),
+        (XDef::TopMetrics { sort, .. }, XSt::TopM { rows, heap, .. }) => {
+            // the array as Elasticsearch holds it, sorted stably
+            if !*heap {
+                rows.reverse();
+            }
+            let desc = sort[0].desc;
+            rows.sort_by(|a, b| if desc { b.key.cmp(&a.key) } else { a.key.cmp(&b.key) });
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn merge(d: &AggDef, into: &mut XSt, from: XSt) {
+    match (into, from) {
+        (XSt::Buckets(a), XSt::Buckets(b)) => {
+            for (k, bucket) in b {
+                match a.get_mut(&k) {
+                    Some(mine) => merge_bucket(&d.subs, mine, bucket, true),
+                    None => {
+                        a.insert(k, bucket);
+                    }
+                }
+            }
+        }
+        (XSt::Sampler { bucket: a, .. }, XSt::Sampler { bucket: b, .. }) => merge_bucket(&d.subs, a, b, false),
+        (XSt::Sig(a), XSt::Sig(b)) => a.parts.extend(b.parts),
+        (XSt::Auto(a), XSt::Auto(b)) => a.merge(b),
+        (
+            XSt::TopM { rows, parts, .. },
+            XSt::TopM {
+                rows: more,
+                parts: more_parts,
+                ..
+            },
+        ) => {
+            if !rows.is_empty() {
+                parts.push(std::mem::take(rows));
+            }
+            if !more.is_empty() {
+                parts.push(more);
+            }
+            parts.extend(more_parts);
+        }
+        _ => {}
+    }
+}
+
+/// Lucene's `PriorityQueue` (a binary heap with a strict `less`), whose order of equal elements the reduces
+/// of Elasticsearch show in their results.
+pub(super) struct Heap<T, L: Fn(&T, &T) -> bool> {
+    items: Vec<T>,
+    less: L,
+}
+
+impl<T, L: Fn(&T, &T) -> bool> Heap<T, L> {
+    pub(super) fn new(less: L) -> Self {
+        Heap {
+            items: Vec::new(),
+            less,
+        }
+    }
+
+    pub(super) fn top(&self) -> Option<&T> {
+        self.items.first()
+    }
+
+    /// Puts `item` in the place of the top.
+    pub(super) fn replace_top(&mut self, item: T) {
+        if self.items.is_empty() {
+            self.add(item);
+        } else {
+            self.items[0] = item;
+            self.update_top();
+        }
+    }
+
+    pub(super) fn add(&mut self, item: T) {
+        self.items.push(item);
+        let mut i = self.items.len() - 1;
+        while i > 0 {
+            let parent = i.div_ceil(2) - 1;
+            if !(self.less)(&self.items[i], &self.items[parent]) {
+                break;
+            }
+            self.items.swap(i, parent);
+            i = parent;
+        }
+    }
+
+    /// Restores the order after the top changed.
+    fn update_top(&mut self) {
+        let n = self.items.len();
+        let mut i = 0;
+        loop {
+            let (left, right) = (2 * i + 1, 2 * i + 2);
+            let mut j = left;
+            if right < n && (self.less)(&self.items[right], &self.items[left]) {
+                j = right;
+            }
+            if j >= n || !(self.less)(&self.items[j], &self.items[i]) {
+                return;
+            }
+            self.items.swap(i, j);
+            i = j;
+        }
+    }
+
+    pub(super) fn pop(&mut self) -> Option<T> {
+        if self.items.is_empty() {
+            return None;
+        }
+        let top = self.items.swap_remove(0);
+        self.update_top();
+        Some(top)
+    }
+
+    /// Adds `item` to a queue that holds at most `max`: once full, it replaces the top if the top is less.
+    fn insert_with_overflow(&mut self, item: T, max: usize) {
+        if self.items.len() < max {
+            self.add(item);
+        } else if !self.items.is_empty() && (self.less)(&self.items[0], &item) {
+            self.items[0] = item;
+            self.update_top();
+        }
+    }
+}
+
+pub(super) fn finalize(d: &AggDef, s: &mut XSt) {
+    match s {
+        XSt::Buckets(map) => map.values_mut().for_each(|b| finalize_subs(&d.subs, &mut b.subs)),
+        XSt::Sampler { bucket, .. } => finalize_subs(&d.subs, &mut bucket.subs),
+        XSt::Sig(sig) => {
+            // the shards that map the field, in order: sizes add up, and so do the buckets and background
+            // frequencies of a term, over the shards that sent the term
+            let parts: Vec<SigPart> = std::mem::take(&mut sig.parts)
+                .into_iter()
+                .filter(|p| p.mapped)
+                .collect();
+            sig.subset = parts.iter().map(|p| p.subset).sum();
+            sig.superset = parts.iter().map(|p| p.superset).sum();
+            sig.first_len = parts.first().map_or(0, |p| p.buckets.len());
+            let mut at: HashMap<TKey, usize> = HashMap::new();
+            for part in parts {
+                for (k, b, freq) in part.buckets {
+                    match at.get(&k) {
+                        Some(i) => {
+                            merge_bucket(&d.subs, &mut sig.merged[*i].1, b, true);
+                            sig.merged[*i].2 += freq;
+                        }
+                        None => {
+                            at.insert(k.clone(), sig.merged.len());
+                            sig.merged.push((k, b, freq));
+                        }
+                    }
+                }
+            }
+            for (_, b, _) in sig.merged.iter_mut() {
+                finalize_subs(&d.subs, &mut b.subs);
+            }
+        }
+        XSt::Auto(auto) => {
+            let Kind::X(x) = &d.kind else { return };
+            let XDef::AutoDate(def) = &**x else { return };
+            auto.reduce(d, def);
+        }
+        XSt::TopM { rows, parts, .. } => {
+            let Kind::X(x) = &d.kind else { return };
+            let XDef::TopMetrics { sort, size, .. } = &**x else {
+                return;
+            };
+            if parts.is_empty() {
+                return;
+            }
+            // the sorted lists of the shards are merged through a queue of their heads
+            let desc = sort[0].desc;
+            let lists = std::mem::take(parts);
+            let mut heap = Heap::new(|a: &(usize, usize), b: &(usize, usize)| {
+                let o = lists[a.0][a.1].key.cmp(&lists[b.0][b.1].key);
+                if desc {
+                    o.is_gt()
+                } else {
+                    o.is_lt()
+                }
+            });
+            for (i, l) in lists.iter().enumerate() {
+                if !l.is_empty() {
+                    heap.add((i, 0));
+                }
+            }
+            let mut picked = Vec::new();
+            while picked.len() < *size && !heap.items.is_empty() {
+                let (list, at) = heap.items[0];
+                picked.push((list, at));
+                if at + 1 < lists[list].len() {
+                    heap.items[0] = (list, at + 1);
+                    heap.update_top();
+                } else {
+                    heap.pop();
+                }
+            }
+            drop(heap);
+            *rows = picked.into_iter().map(|(l, i)| lists[l][i].clone()).collect();
+        }
+    }
+}
+
+/// The value a path through a `top_metrics` names: the metric of its first row.
+pub(super) fn metric_value(x: &XDef, s: &XSt, sub: Option<&str>) -> Option<f64> {
+    let (XDef::TopMetrics { metrics, .. }, XSt::TopM { rows, .. }) = (x, s) else {
+        return None;
+    };
+    let at = metrics.iter().position(|m| Some(m.as_str()) == sub)?;
+    match rows.first()?.vals.get(at)? {
+        TmVal::I(i) => Some(*i as f64),
+        TmVal::F(f) => Some(*f),
+        _ => None,
+    }
+}
+
+/// The key of a terms-like bucket as the response prints it.
+fn key_into(o: &mut Map<String, J>, k: &TKey, fty: Option<&FType>, format: Option<&str>) {
+    match (k, fty) {
+        (TKey::S(s), Some(FType::Ip)) => {
+            o.insert("key".into(), J::String(crate::ip::key_text(s)));
+        }
+        (TKey::S(s), _) => {
+            o.insert("key".into(), J::String(s.to_string()));
+        }
+        (TKey::I(i), Some(FType::Date { .. })) => {
+            o.insert("key".into(), json!(i));
+            o.insert("key_as_string".into(), J::String(date_text(format, *i)));
+        }
+        (TKey::I(i), Some(FType::Boolean)) => {
+            o.insert("key".into(), json!(i));
+            o.insert("key_as_string".into(), J::String((*i != 0).to_string()));
+        }
+        (TKey::I(i), _) => {
+            o.insert("key".into(), json!(i));
+        }
+        (TKey::F(f), _) => {
+            o.insert("key".into(), num_json(f64::from_bits(*f)));
+        }
+    }
+}
+
+pub(super) fn render(d: &AggDef, x: &XDef, s: XSt, cx: &RenderCx<'_>) -> EsResult<J> {
+    let ty = |f: &str| cx.types.get(f);
+    Ok(match (x, s) {
+        (
+            XDef::RareTerms {
+                field, max_doc_count, ..
+            },
+            XSt::Buckets(map),
+        ) => {
+            let mut list: Vec<(TKey, Bucket)> = map.into_iter().filter(|(_, b)| b.count <= *max_doc_count).collect();
+            list.sort_by(|a, b| a.1.count.cmp(&b.1.count).then_with(|| cmp_key(&a.0, &b.0)));
+            cx.budget.add(list.len())?;
+            let fty = ty(field);
+            let format = date_format(d.format.as_deref(), fty);
+            let mut out = Vec::with_capacity(list.len());
+            for (k, b) in list {
+                let mut o = Map::new();
+                key_into(&mut o, &k, fty, format);
+                o.insert("doc_count".into(), json!(b.count));
+                render_subs(&d.subs, b.subs, cx, &mut o)?;
+                out.push(o);
+            }
+            apply_pipelines(&d.subs, &mut out)?;
+            json!({ "buckets": out })
+        }
+        (XDef::AutoDate(def), XSt::Auto(auto)) => {
+            let fty = ty(&def.field);
+            let format = date_format(d.format.as_deref(), fty);
+            let zone = def.zone();
+            let (buckets, interval) = auto.take(def);
+            cx.budget.add(buckets.len())?;
+            let mut out = Vec::with_capacity(buckets.len());
+            for (k, b) in buckets {
+                let instant = def.instant(k);
+                let mut o = Map::new();
+                // (a histogram over numbers prints its keys as numbers only)
+                if matches!(fty, Some(FType::Date { .. })) {
+                    let text = if format.is_none() && zone.is_utc() {
+                        crate::util_fmt::date_string(instant)
+                    } else {
+                        crate::datemath::format_date(format, instant, zone)
+                    };
+                    o.insert("key_as_string".into(), J::String(text));
+                }
+                o.insert("key".into(), json!(instant));
+                o.insert("doc_count".into(), json!(b.count));
+                render_subs(&d.subs, b.subs, cx, &mut o)?;
+                out.push(o);
+            }
+            apply_pipelines(&d.subs, &mut out)?;
+            json!({"buckets": out, "interval": interval})
+        }
+        (XDef::SigTerms(def), XSt::Sig(sig)) => {
+            let Some(fty) = ty(&def.field) else {
+                return Ok(json!({ "buckets": [] }));
+            };
+            let format = date_format(d.format.as_deref(), Some(fty));
+            // Elasticsearch keeps the terms of the shards in a hash table keyed by their text and takes
+            // the best `size` from it through a queue: among terms of equal score, the order of the table
+            // decides
+            let names: Vec<String> = sig
+                .merged
+                .iter()
+                .map(|(k, ..)| match (k, fty) {
+                    (TKey::S(s), FType::Ip) => crate::ip::key_text(s),
+                    (TKey::S(s), _) => s.to_string(),
+                    (TKey::I(i), FType::Date { .. }) => date_text(format, *i),
+                    (TKey::I(i), FType::Boolean) => (*i != 0).to_string(),
+                    (TKey::I(i), _) => i.to_string(),
+                    (TKey::F(f), _) => f64::from_bits(*f).to_string(),
+                })
+                .collect();
+            let names: Vec<&str> = names.iter().map(|n| n.as_str()).collect();
+            let keep = def.size.min(sig.merged.len());
+            let mut heap = Heap::new(|a: &(f64, usize), b: &(f64, usize)| a.0 < b.0);
+            for i in sig::paged_map_order(&names, sig.first_len) {
+                let (_, b, freq) = &sig.merged[i];
+                let score = def.heuristic.score(b.count, sig.subset, *freq, sig.superset)?;
+                if score > 0.0 && b.count >= def.min_doc_count {
+                    heap.insert_with_overflow((score, i), keep);
+                }
+            }
+            let mut picked = Vec::with_capacity(heap.items.len());
+            while let Some(x) = heap.pop() {
+                picked.push(x);
+            }
+            picked.reverse();
+            cx.budget.add(picked.len())?;
+            let mut merged: Vec<Option<(TKey, Bucket, u64)>> = sig.merged.into_iter().map(Some).collect();
+            let mut out = Vec::with_capacity(picked.len());
+            for (score, i) in picked {
+                let Some((k, b, freq)) = merged[i].take() else { continue };
+                let mut o = Map::new();
+                key_into(&mut o, &k, Some(fty), format);
+                if let (TKey::I(i), FType::Boolean) = (&k, fty) {
+                    // (the one place a boolean key is printed as a boolean)
+                    o.insert("key_as_string".into(), J::Bool(*i != 0));
+                }
+                o.insert("doc_count".into(), json!(b.count));
+                o.insert("score".into(), num_json(score));
+                o.insert("bg_count".into(), json!(freq));
+                render_subs(&d.subs, b.subs, cx, &mut o)?;
+                out.push(o);
+            }
+            apply_pipelines(&d.subs, &mut out)?;
+            json!({"doc_count": sig.subset, "bg_count": sig.superset, "buckets": out})
+        }
+        (XDef::Sampler { diverse, .. }, XSt::Sampler { bucket, .. }) => {
+            let mut o = Map::new();
+            o.insert("doc_count".into(), json!(bucket.count));
+            // a sample by a field no index maps has no sub-aggregations
+            if diverse.as_ref().is_some_and(|d| ty(&d.field).is_none()) {
+                return Ok(J::Object(o));
+            }
+            render_subs(&d.subs, bucket.subs, cx, &mut o)?;
+            J::Object(o)
+        }
+        (XDef::TopMetrics { metrics, sort, .. }, XSt::TopM { rows, .. }) => {
+            let sort_ty = match &sort[0].field {
+                SortField::Field(f) => ty(f),
+                _ => None,
+            };
+            let long_text = |i: i64, fty: Option<&FType>| match fty {
+                Some(FType::Date { .. }) => J::String(date_text(date_format(None, fty), i)),
+                Some(FType::Boolean) => J::String((i != 0).to_string()),
+                _ => json!(i),
+            };
+            let top: Vec<J> = rows
+                .into_iter()
+                .map(|r| {
+                    let key = match r.key {
+                        TmKey::I(i) => long_text(i, sort_ty),
+                        TmKey::F(f) => num_json(f),
+                    };
+                    let vals: Map<String, J> = metrics
+                        .iter()
+                        .zip(r.vals)
+                        .map(|(name, v)| {
+                            let j = match v {
+                                TmVal::Null => J::Null,
+                                TmVal::I(i) => long_text(i, ty(name)),
+                                TmVal::F(f) => num_json(f),
+                                TmVal::S(s) => J::String(s.to_string()),
+                            };
+                            (name.clone(), j)
+                        })
+                        .collect();
+                    json!({"sort": [key], "metrics": vals})
+                })
+                .collect();
+            json!({ "top": top })
+        }
+        _ => J::Null,
+    })
+}

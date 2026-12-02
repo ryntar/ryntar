@@ -439,8 +439,9 @@ pub(crate) fn bucket_value(b: &Map<String, J>, path: &str) -> Option<f64> {
     if path == "_key" {
         return b.get("key").and_then(|x| x.as_f64());
     }
-    let (name, sub) = match path.split_once('.') {
-        Some((n, s)) => (n, Some(s)),
+    // `agg.metric` or `agg[metric]`
+    let (name, sub) = match path.find(['.', '[']) {
+        Some(i) => (&path[..i], Some(path[i + 1..].trim_end_matches(']'))),
         None => (path, None),
     };
     let v = b.get(name)?;
@@ -448,6 +449,8 @@ pub(crate) fn bucket_value(b: &Map<String, J>, path: &str) -> Option<f64> {
         Some(s) => v
             .get(s)
             .or_else(|| v.get("values").and_then(|x| x.get(s)))
+            // a `top_metrics`: the metric of its first row
+            .or_else(|| v.get("top")?.get(0)?.get("metrics")?.get(s))
             .and_then(|x| x.as_f64()),
         None => v.get("value").and_then(|x| x.as_f64()),
     }
@@ -467,7 +470,15 @@ fn sibling_values(siblings: &Map<String, J>, path: &str, zeros: bool) -> EsResul
             "buckets_path must reference a multi-bucket aggregation and a metric in it (agg>metric), got [{path}]"
         ))
     })?;
-    let agg = siblings.get(first).ok_or_else(invalid)?;
+    let (mut agg, mut rest) = (siblings.get(first).ok_or_else(invalid)?, rest);
+    // single-bucket aggregations on the way to the buckets
+    while agg.get("buckets").is_none() && agg.get("doc_count").is_some() {
+        let Some((next, more)) = rest.split_once('>') else {
+            break;
+        };
+        agg = agg.get(next).ok_or_else(invalid)?;
+        rest = more;
+    }
     let buckets: Vec<(String, &Map<String, J>)> = match agg.get("buckets") {
         Some(J::Array(a)) => a
             .iter()

@@ -9,6 +9,8 @@ pub struct EsError {
     pub extra: Vec<(String, J)>,
     /// original shard error (for search_phase_execution_exception: goes into root_cause and caused_by)
     pub inner: Option<Box<EsError>>,
+    /// raised while the request was read, before any shard ran: reported as it is, not as a failed shard
+    pub at_request: bool,
 }
 
 pub type EsResult<T> = Result<T, EsError>;
@@ -21,7 +23,14 @@ impl EsError {
             reason: reason.into(),
             extra: vec![],
             inner: None,
+            at_request: false,
         }
+    }
+    /// An `illegal_argument_exception` Elasticsearch raises while it reads the request.
+    pub fn request(reason: impl Into<String>) -> Self {
+        let mut e = Self::illegal(reason);
+        e.at_request = true;
+        e
     }
     pub fn illegal(reason: impl Into<String>) -> Self {
         Self::new(400, "illegal_argument_exception", reason)

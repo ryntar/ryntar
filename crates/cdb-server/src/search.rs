@@ -845,12 +845,15 @@ impl SearchReq {
     }
 
     fn needs_scores(&self) -> bool {
-        // without hits (size 0) the score is needed only by aggregations that read it (top_hits)
+        // without hits (size 0) the score is needed only by aggregations that read it (top_hits, the
+        // samplers, a top_metrics sorted by it)
         let hits = self.size > 0
-            || self
-                .aggs
-                .as_ref()
-                .is_some_and(|a| a.to_string().contains("\"top_hits\""));
+            || self.aggs.as_ref().is_some_and(|a| {
+                let text = a.to_string();
+                ["\"top_hits\"", "sampler\"", "\"top_metrics\""]
+                    .iter()
+                    .any(|k| text.contains(k))
+            });
         self.min_score.is_some()
             || self.query.forces_scores()
             || (hits
@@ -1776,6 +1779,9 @@ pub fn run_shard(
             }
         }
         doc_base += st.seg.rows as i64;
+    }
+    if let Some(a) = agg.as_mut() {
+        a.finish_collect(&ctx)?;
     }
     if req.collapse.is_some() {
         cands = groups.into_values().collect();
