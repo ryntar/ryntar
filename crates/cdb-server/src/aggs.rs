@@ -11,6 +11,10 @@ use serde_json::{json, Map, Value as J};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+mod autodate;
+mod ext;
+mod sig;
+
 /// Compensated sum like `CompensatedSum` in ES.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default)]
 pub struct Kahan {
@@ -365,6 +369,8 @@ pub enum Kind {
     ReverseNested {
         path: Option<String>,
     },
+    /// the aggregations of [`ext`], collected off the common path
+    X(Arc<ext::XDef>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1207,9 +1213,7 @@ fn field_of(v: &J, agg: &str) -> EsResult<String> {
             if v.get("script").is_some() {
                 EsError::unsupported(format!("scripts in [{agg}] aggregations"))
             } else {
-                EsError::illegal(format!(
-                    "Required one of fields [field, script], but none were specified. for [{agg}]"
-                ))
+                EsError::request("Required one of fields [field, script], but none were specified.")
             }
         })
 }
@@ -1979,7 +1983,10 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                     e.extra = vec![("license.expired.feature".into(), json!(feature))];
                     return Err(e);
                 }
-                other => return Err(EsError::unsupported(format!("aggregation type [{other}]"))),
+                other => match ext::parse(other, name, v, &subs)? {
+                    Some(x) => Kind::X(Arc::new(x)),
+                    None => return Err(EsError::unsupported(format!("aggregation type [{other}]"))),
+                },
             });
         }
         let kind = kind.ok_or_else(|| EsError::parsing(format!("Missing definition for aggregation [{name}]")))?;
@@ -2120,6 +2127,8 @@ pub enum St {
         #[serde(with = "top_wire")] Vec<(Vec<crate::search::SK>, J, f32, String, String, J)>,
         u64,
     ),
+    /// the state of a `Kind::X`
+    X(Box<ext::XSt>),
     None,
 }
 
@@ -2185,6 +2194,7 @@ fn new_state(d: &AggDef) -> St {
             count: 0,
             subs: d.subs.iter().map(new_state).collect(),
         })),
+        Kind::X(x) => St::X(Box::new(ext::new_state(x, d))),
     }
 }
 
@@ -2225,6 +2235,8 @@ struct Prep<'a> {
     /// of the segment has several ranges — so its rows leave the single-value path with the one check
     /// that path already makes.
     range: Option<Arc<RangeAgg>>,
+    /// what a `Kind::X` reads in this segment
+    x: Option<Box<ext::XPrep>>,
     subs: Vec<Prep<'a>>,
 }
 
@@ -2240,6 +2252,8 @@ enum Special {
     CardMissing,
     /// a `top_hits` that needs more than the value of a single-valued column: see [`collect_top`]
     TopHits,
+    /// a `Kind::X`: see [`ext::collect`]
+    X,
 }
 
 /// The structure a single-valued column is given to send its rows through [`collect_multi`].
@@ -2270,6 +2284,10 @@ pub struct ShardAggs {
     /// some `terms` aggregation of the request has `min_doc_count: 0`
     #[serde(skip)]
     wants_zero: bool,
+    /// some aggregation of the request collects its sub-aggregations after the last segment (see
+    /// [`ShardAggs::finish_collect`])
+    #[serde(skip)]
+    deferred: bool,
 }
 
 /// Whether some `terms` aggregation of the tree reports its empty buckets.
@@ -2504,6 +2522,7 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
         Kind::Histogram { hard_bounds, .. } if range.is_none() && *hard_bounds != (None, None) => Special::HistBounds,
         Kind::Cardinality { missing: Some(_), .. } if range.is_none() => Special::CardMissing,
         Kind::TopHits { .. } if top_is_special(d, ctx, st) => Special::TopHits,
+        Kind::X(_) => Special::X,
         _ => Special::No,
     };
     let multi = match (&range, &field) {
@@ -2529,8 +2548,13 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
         }
         _ => None,
     };
+    let x = match &d.kind {
+        Kind::X(x) => Some(Box::new(ext::prep(d, x, ctx, st)?)),
+        _ => None,
+    };
     Ok(Prep {
         nest: None,
+        x,
         comp,
         mcomp,
         top,
@@ -2568,6 +2592,7 @@ fn prep_nested<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Pr
     };
     Ok(Prep {
         nest: nest.map(Box::new),
+        x: None,
         comp: Vec::new(),
         mcomp: Vec::new(),
         top: None,
@@ -3038,6 +3063,7 @@ fn collect_special(
             }
         }
         (Kind::TopHits { .. }, s) => collect_top(d, p, s, row, score, ctx, st)?,
+        (Kind::X(x), St::X(s)) => ext::collect(d, x, p, s, row, score, ctx, st)?,
         _ => {}
     }
     Ok(())
@@ -3914,6 +3940,7 @@ fn collect_primary(
 impl ShardAggs {
     pub fn new(spec: &J, ctx: &ShardCtx<'_>) -> EsResult<ShardAggs> {
         let mut defs = parse(spec)?;
+        ext::mark_many(&mut defs, false);
         check_orders(&defs).map_err(|e| EsError::shard_failure(e, &ctx.index.name))?;
         bind_ip(&mut defs, &|f| ctx.mapping.get(f).map(|f| f.ty.clone())).map_err(|e| {
             // a value that is not an address fails the shard, as in Elasticsearch
@@ -3926,6 +3953,7 @@ impl ShardAggs {
         let states = defs.iter().map(new_state).collect();
         let mut a = ShardAggs {
             wants_zero: wants_zero(&defs),
+            deferred: ext::begin_shard(&defs),
             defs,
             states,
             single_shard: false,
@@ -3943,6 +3971,9 @@ impl ShardAggs {
         docs: &RoaringBitmap,
         scores: Option<&[f32]>,
     ) -> EsResult<()> {
+        if self.deferred {
+            ext::enter_segment(ctx, st);
+        }
         let mut preps: Vec<Prep> = self.defs.iter().map(|d| prep(d, ctx, st)).collect::<EsResult<_>>()?;
         for p in preps.iter_mut() {
             p.root = true;
@@ -3992,6 +4023,15 @@ impl ShardAggs {
             }
         }
         Ok(())
+    }
+
+    /// After the last segment of the shard: the aggregations that choose their documents or buckets from
+    /// the whole shard collect their sub-aggregations now.
+    pub fn finish_collect(&mut self, ctx: &ShardCtx<'_>) -> EsResult<()> {
+        if !self.deferred {
+            return Ok(());
+        }
+        ext::replay_all(&self.defs, &mut self.states, ctx, &mut ext::Walk::default())
     }
 
     /// Trimming terms to shard_size on the shard (as in ES before sending to the coordinator).
@@ -4126,6 +4166,9 @@ impl ShardAggs {
                             walk(&d.subs, &mut b.subs, single);
                         }
                     }
+                    (Kind::X(x), St::X(s)) => {
+                        ext::finish_shard(d, x, s, single, &mut |states: &mut [St]| walk(&d.subs, states, single))
+                    }
                     (_, St::One(b)) | (_, St::Rev(b, _)) => walk(&d.subs, &mut b.subs, single),
                     (_, St::Many(bs)) => {
                         for b in bs {
@@ -4139,6 +4182,10 @@ impl ShardAggs {
                     }
                     // only the sum value goes to the coordinator, without compensation
                     (_, St::Met(m)) => m.sum.delta = 0.0,
+                    (_, St::Ext(m)) => {
+                        m.sum.delta = 0.0;
+                        m.sum_sq.delta = 0.0;
+                    }
                     _ => {}
                 }
             }
@@ -4188,6 +4235,7 @@ fn metric_value(d: &AggDef, s: &St, sub: Option<&str>) -> Option<f64> {
                 _ => None,
             }
         }
+        (Kind::X(x), St::X(s)) => ext::metric_value(x, s, sub),
         (Kind::Percentiles { points, ranks, .. }, St::Pct(dg)) => {
             // `agg.50`, `agg[50]`; without a point — the first one requested
             let point = match sub {
@@ -4399,6 +4447,7 @@ fn merge_state(d: &AggDef, into: &mut St, from: St, plain: bool) {
             a.extend(b);
             *seen += more;
         }
+        (St::X(a), St::X(b)) => ext::merge(d, a, *b),
         _ => {}
     }
 }
@@ -4540,6 +4589,7 @@ fn finalize(d: &AggDef, s: &mut St) {
         St::One(b) | St::Rev(b, _) => finalize_subs(&d.subs, &mut b.subs),
         St::Many(bs) => bs.iter_mut().for_each(|b| finalize_subs(&d.subs, &mut b.subs)),
         St::Comp(map) | St::MTerms(map, ..) => map.values_mut().for_each(|b| finalize_subs(&d.subs, &mut b.subs)),
+        St::X(x) => ext::finalize(d, x),
         _ => {}
     }
 }
@@ -4754,6 +4804,8 @@ fn render(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
             let (avg, var, var_s) = (m.avg(), m.variance(), m.variance_sampling());
             let (std, std_s) = (var.map(f64::sqrt), var_s.map(f64::sqrt));
             let bound = |std: Option<f64>, sign: f64| opt(avg.zip(std).map(|(a, s)| a + sign * sigma * s));
+            // the sampling variance of a single value divides by zero: Elasticsearch prints the NaN
+            let one = |v: J| if m.count == 1 { J::String("NaN".into()) } else { v };
             json!({
                 "count": m.count,
                 "min": opt((m.count > 0).then_some(m.min)),
@@ -4763,17 +4815,17 @@ fn render(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                 "sum_of_squares": opt((m.count > 0).then_some(m.sum_sq.value)),
                 "variance": opt(var),
                 "variance_population": opt(var),
-                "variance_sampling": opt(var_s),
+                "variance_sampling": one(opt(var_s)),
                 "std_deviation": opt(std),
                 "std_deviation_population": opt(std),
-                "std_deviation_sampling": opt(std_s),
+                "std_deviation_sampling": one(opt(std_s)),
                 "std_deviation_bounds": {
                     "upper": bound(std, 1.0),
                     "lower": bound(std, -1.0),
                     "upper_population": bound(std, 1.0),
                     "lower_population": bound(std, -1.0),
-                    "upper_sampling": bound(std_s, 1.0),
-                    "lower_sampling": bound(std_s, -1.0),
+                    "upper_sampling": one(bound(std_s, 1.0)),
+                    "lower_sampling": one(bound(std_s, -1.0)),
                 },
             })
         }
@@ -5344,6 +5396,7 @@ fn render(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                 .collect();
             json!({"hits": {"total": {"value": total, "relation": "eq"}, "max_score": max_score, "hits": hits}})
         }
+        (Kind::X(x), St::X(s)) => ext::render(d, x, *s, cx)?,
         _ => J::Null,
     })
 }
@@ -5387,13 +5440,18 @@ fn path_value(b: &Map<String, J>, path: &str) -> Option<f64> {
     if path == "_key" {
         return b.get("key").and_then(|x| x.as_f64());
     }
-    let (name, sub) = match path.split_once('.') {
-        Some((n, s)) => (n, Some(s)),
+    // `agg.metric` or `agg[metric]`
+    let (name, sub) = match path.find(['.', '[']) {
+        Some(i) => (&path[..i], Some(path[i + 1..].trim_end_matches(']'))),
         None => (path, None),
     };
     let v = b.get(name)?;
     match sub {
-        Some(s) => v.get(s).and_then(|x| x.as_f64()),
+        Some(s) => v
+            .get(s)
+            // a `top_metrics`: the metric of its first row
+            .or_else(|| v.get("top")?.get(0)?.get("metrics")?.get(s))
+            .and_then(|x| x.as_f64()),
         None => v.get("value").and_then(|x| x.as_f64()),
     }
 }
@@ -5535,6 +5593,13 @@ impl ShardAggs {
                             if let Some(fd) = ctx.mapping.get(f) {
                                 out.insert(f.clone(), fd.ty.clone());
                             }
+                        }
+                    }
+                }
+                if let Kind::X(x) = &d.kind {
+                    for f in x.fields() {
+                        if let Some(fd) = ctx.mapping.get(f) {
+                            out.insert(f.to_string(), fd.ty.clone());
                         }
                     }
                 }

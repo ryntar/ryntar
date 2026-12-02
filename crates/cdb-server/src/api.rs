@@ -2071,14 +2071,16 @@ impl Server {
         }
         let (mut out, page) = search::search_cached(&targets, &sreq, &self.pool, cache_key).map_err(|e| {
             // ES wraps shard execution errors in search_phase_execution_exception
-            if matches!(
-                e.typ.as_str(),
-                "illegal_argument_exception"
-                    | "script_exception"
-                    | "query_shard_exception"
-                    | "null_pointer_exception"
-                    | "unsupported_operation_exception"
-            ) {
+            if !e.at_request
+                && matches!(
+                    e.typ.as_str(),
+                    "illegal_argument_exception"
+                        | "script_exception"
+                        | "query_shard_exception"
+                        | "null_pointer_exception"
+                        | "unsupported_operation_exception"
+                )
+            {
                 EsError::shard_failure(e, targets.first().map(|t| t.index.name.as_str()).unwrap_or(""))
             } else {
                 e
