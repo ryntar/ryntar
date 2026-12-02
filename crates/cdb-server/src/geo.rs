@@ -372,3 +372,244 @@ mod distance_tests {
         assert!(a < 57.6 && 57.6 < b && c < 10.4 && 10.4 < d);
     }
 }
+
+// ------------------------------------------------------------------ grids
+
+/// The coordinates of a point as Elasticsearch's doc values hold them: (latitude, longitude) of the lattice
+/// point of Lucene's 32-bit encoding.
+pub fn quantize(lat: f64, lon: f64) -> (f64, f64) {
+    (enc_lat(lat) as f64 * LAT_DECODE, enc_lon(lon) as f64 * LON_DECODE)
+}
+
+/// The geohash cell of `len` characters a point lies in, as the number its characters spell (5 bits each).
+/// The bits are those of the point's 32-bit encoding, as in Elasticsearch's `Geohash.longEncode`.
+pub fn geohash_cell(lat: f64, lon: f64, len: u32) -> u64 {
+    let la = (enc_lat(lat) as i32 as u32) ^ 0x8000_0000;
+    let lo = (enc_lon(lon) as i32 as u32) ^ 0x8000_0000;
+    let mut m = 0u64;
+    for i in 0..32 {
+        m |= ((la >> i & 1) as u64) << (2 * i) | ((lo >> i & 1) as u64) << (2 * i + 1);
+    }
+    (m >> 4) >> (60 - 5 * len)
+}
+
+/// The characters of a geohash cell.
+pub fn geohash_text(cell: u64, len: u32) -> String {
+    (0..len)
+        .rev()
+        .map(|i| GEOHASH_ALPHABET[(cell >> (5 * i) & 31) as usize] as char)
+        .collect()
+}
+
+/// A geohash as its cell number and length; the error is the text Elasticsearch gives.
+pub fn geohash_parse(hash: &str) -> Result<(u64, u32), String> {
+    if hash.is_empty() {
+        return Err("empty geohash".into());
+    }
+    let mut cell = 0u64;
+    let mut len = 0;
+    for c in hash.chars().take(12) {
+        let idx = GEOHASH_ALPHABET
+            .iter()
+            .position(|a| *a as char == c)
+            .ok_or_else(|| format!("unsupported symbol [{c}] in geohash [{hash}]"))?;
+        cell = cell << 5 | idx as u64;
+        len += 1;
+    }
+    Ok((cell, len))
+}
+
+/// The rectangle of a geohash cell as Elasticsearch's `Geohash.toBoundingBox` computes it:
+/// (min_lat, max_lat, min_lon, max_lon).
+pub fn geohash_rect(cell: u64, len: u32) -> (f64, f64, f64, f64) {
+    const LAT_SCALE: f64 = 4294967296.0 / 180.0;
+    const LON_SCALE: f64 = 4294967296.0 / 360.0;
+    let bits = 5 * len;
+    let (lon_bits, lat_bits) = (bits.div_ceil(2), bits / 2);
+    let (mut lat, mut lon) = (0u64, 0u64);
+    for i in 0..bits {
+        // the first bit of a geohash halves the longitudes
+        let bit = cell >> (bits - 1 - i) & 1;
+        if i % 2 == 0 {
+            lon = lon << 1 | bit;
+        } else {
+            lat = lat << 1 | bit;
+        }
+    }
+    let lat_at = |k: u64| match lat_bits {
+        0 => [-90.0, 90.0][k as usize],
+        n if k == 1 << n => 90.0,
+        n => (k << (32 - n)) as f64 / LAT_SCALE - 90.0,
+    };
+    let lon_at = |k: u64| match k == 1 << lon_bits {
+        true => 180.0,
+        false => (k << (32 - lon_bits)) as f64 / LON_SCALE - 180.0,
+    };
+    (lat_at(lat), lat_at(lat + 1), lon_at(lon), lon_at(lon + 1))
+}
+
+/// The highest zoom of a map tile.
+pub const MAX_ZOOM: u32 = 29;
+/// The latitude the map tiles end at.
+const TILE_MAX_LAT: f64 = 85.0511287798066;
+
+/// The column of the map tile a longitude lies in, of `tiles` columns.
+pub fn tile_x(lon: f64, tiles: u32) -> u32 {
+    let x = ((lon + 180.0) / 360.0 * tiles as f64).floor();
+    (x.max(0.0) as u32).min(tiles - 1)
+}
+
+/// The row of the map tile a latitude lies in, of `tiles` rows.
+pub fn tile_y(lat: f64, tiles: u32) -> u32 {
+    let lat = lat.clamp(-TILE_MAX_LAT, TILE_MAX_LAT);
+    let sin = (std::f64::consts::FRAC_PI_2 - lat.to_radians()).cos();
+    let y = ((0.5 - ((1.0 + sin) / (1.0 - sin)).ln() / (4.0 * std::f64::consts::PI)) * tiles as f64).floor();
+    (y.max(0.0) as u32).min(tiles - 1)
+}
+
+/// The rectangle of a map tile: (north, west, south, east).
+pub fn tile_rect(zoom: u32, x: u32, y: u32) -> (f64, f64, f64, f64) {
+    let tiles = (1u64 << zoom) as f64;
+    let lat = |y: u32| {
+        let n = std::f64::consts::PI - 2.0 * std::f64::consts::PI * y as f64 / tiles;
+        n.sinh().atan().to_degrees()
+    };
+    let lon = |x: u32| x as f64 / tiles * 360.0 - 180.0;
+    (lat(y), lon(x), lat(y + 1), lon(x + 1))
+}
+
+/// The cell a `geo_grid` query names.
+#[derive(Clone, Debug)]
+pub enum GridCell {
+    /// a geohash: the number its characters spell, and their count
+    Hash(u64, u32),
+    /// a map tile: zoom, x, y (not validated)
+    Tile(i64, i64, i64),
+}
+
+impl GridCell {
+    /// `zoom/x/y` as a tile; the error is the text Elasticsearch gives.
+    pub fn tile(text: &str) -> Result<GridCell, String> {
+        let parts: Vec<Option<i64>> = text.split('/').map(|p| p.parse().ok()).collect();
+        match parts[..] {
+            [Some(z), Some(x), Some(y)] => Ok(GridCell::Tile(z, x, y)),
+            _ => Err(format!(
+                "Invalid geotile_grid hash string of {text}. Must be three integers in a form \"zoom/x/y\"."
+            )),
+        }
+    }
+
+    /// The points of the cell in Lucene's 32-bit encoding, bounds included: (min_lat, max_lat, min_lon,
+    /// max_lon). A cell ends one step before the next one begins, so no point is in two cells.
+    pub fn encoded(&self) -> Result<(i64, i64, i64, i64), String> {
+        match *self {
+            GridCell::Hash(cell, len) => {
+                let bits = 5 * len;
+                let (lon_bits, lat_bits) = (bits.div_ceil(2).min(30), (bits / 2).min(30));
+                let (mut lat, mut lon) = (0i64, 0i64);
+                for i in 0..bits {
+                    let bit = (cell >> (bits - 1 - i) & 1) as i64;
+                    if i % 2 == 0 {
+                        lon = lon << 1 | bit;
+                    } else {
+                        lat = lat << 1 | bit;
+                    }
+                }
+                let range = |prefix: i64, n: u32| {
+                    let low = (prefix << (32 - n)) - (1 << 31);
+                    (low, low + (1i64 << (32 - n)) - 1)
+                };
+                let ((a, b), (c, d)) = (range(lat, lat_bits), range(lon, lon_bits));
+                Ok((a, b, c, d))
+            }
+            GridCell::Tile(z, x, y) => {
+                if !(0..=MAX_ZOOM as i64).contains(&z) || x < 0 || y < 0 || x >= 1 << z || y >= 1 << z {
+                    return Err(format!("Zoom/X/Y combination is not valid: {z}/{x}/{y}"));
+                }
+                let (north, west, south, east) = tile_rect(z as u32, x as u32, y as u32);
+                // a tile ends one step before the next one begins: to the east, and to the south (its rows
+                // are counted from the north)
+                let before = |v: i64| if v == i32::MAX as i64 { v } else { v - 1 };
+                let after = |v: i64| if v == i32::MIN as i64 { v } else { v + 1 };
+                Ok((
+                    after(enc_lat(south)),
+                    enc_lat(north),
+                    enc_lon(west),
+                    before(enc_lon(east)),
+                ))
+            }
+        }
+    }
+
+    /// Whether the cell holds a point.
+    #[inline]
+    pub fn holds(rect: &(i64, i64, i64, i64), lat: f64, lon: f64) -> bool {
+        let (y, x) = (enc_lat(lat), enc_lon(lon));
+        y >= rect.0 && y <= rect.1 && x >= rect.2 && x <= rect.3
+    }
+}
+
+/// The number of characters of the geohash cells that are no larger than `meters`
+/// (Elasticsearch's `GeoUtils.geoHashLevelsForPrecision`).
+pub fn geohash_len_for(meters: f64) -> u32 {
+    const EQUATOR: f64 = 2.0 * std::f64::consts::PI * 6_378_137.0;
+    const POLAR: f64 = std::f64::consts::PI * 6_356_752.314_245;
+    if meters == 0.0 {
+        return 24;
+    }
+    let ratio = 1.0 + POLAR / EQUATOR;
+    let width = (meters * meters / (ratio * ratio)).sqrt();
+    let part = (EQUATOR / width).ceil();
+    if part == 1.0 {
+        return 1;
+    }
+    let bits = (part.ln() / 2f64.ln()).ceil().round() as u32;
+    let (full, left) = (bits / 5, bits % 5);
+    full + (left > 0) as u32 + full + (left > 3) as u32
+}
+
+#[cfg(test)]
+mod grid_tests {
+    use super::*;
+
+    #[test]
+    fn a_geohash_cell_is_the_prefix_of_the_points_hash() {
+        // (57.64911, 10.40744) is the textbook point of the geohash u4pruydqqvj
+        for len in 1..=11u32 {
+            let cell = geohash_cell(57.64911, 10.40744, len);
+            assert_eq!(geohash_text(cell, len), "u4pruydqqvj"[..len as usize]);
+            assert_eq!(geohash_parse(&geohash_text(cell, len)), Ok((cell, len)));
+            let (a, b, c, d) = geohash_rect(cell, len);
+            assert!(a <= 57.64911 && 57.64911 < b && c <= 10.40744 && 10.40744 < d);
+            let rect = GridCell::Hash(cell, len).encoded().unwrap();
+            assert!(GridCell::holds(&rect, 57.64911, 10.40744));
+            assert!(!GridCell::holds(&rect, -57.64911, 10.40744));
+        }
+        assert_eq!(geohash_parse(""), Err("empty geohash".into()));
+        assert_eq!(
+            geohash_parse("U0"),
+            Err("unsupported symbol [U] in geohash [U0]".into())
+        );
+    }
+
+    #[test]
+    fn neighbouring_cells_share_no_point() {
+        let step = 180.0 / 4294967296.0;
+        // the equator belongs to the tile south of it, the prime meridian to the tile east of it
+        let cell = |z, x, y| GridCell::Tile(z, x, y).encoded().unwrap();
+        assert!(GridCell::holds(&cell(1, 1, 1), 0.0, 0.0));
+        assert!(!GridCell::holds(&cell(1, 1, 0), 0.0, 0.0));
+        assert!(!GridCell::holds(&cell(1, 0, 1), 0.0, 0.0));
+        assert!(GridCell::holds(&cell(1, 1, 0), step, 0.0));
+        assert_eq!((tile_x(0.0, 2), tile_y(0.0, 2)), (1, 1));
+        assert_eq!((tile_x(-180.0, 8), tile_y(90.0, 8), tile_y(-90.0, 8)), (0, 0, 7));
+        assert!(GridCell::Tile(4, 99, 5).encoded().is_err());
+        assert!(GridCell::tile("abc").is_err());
+    }
+
+    #[test]
+    fn the_size_of_a_cell_names_a_geohash_length() {
+        assert_eq!(geohash_len_for(10_000.0), 5);
+        assert_eq!(geohash_len_for(1.0), 11);
+    }
+}

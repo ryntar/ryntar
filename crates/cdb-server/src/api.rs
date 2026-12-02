@@ -2098,6 +2098,14 @@ impl Server {
                         | "unsupported_operation_exception"
                 )
             {
+                let mut e = e;
+                // a shard names its index in the errors of a query
+                if let Some(t) = targets.first() {
+                    if e.typ == "query_shard_exception" && !e.extra.iter().any(|(k, _)| k == "index") {
+                        e.extra.push(("index_uuid".into(), J::String(t.index.uuid.clone())));
+                        e.extra.push(("index".into(), J::String(t.index.name.clone())));
+                    }
+                }
                 EsError::shard_failure(e, targets.first().map(|t| t.index.name.as_str()).unwrap_or(""))
             } else {
                 e

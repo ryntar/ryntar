@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 mod autodate;
 mod ext;
+mod geoagg;
 mod sig;
 
 /// Compensated sum like `CompensatedSum` in ES.

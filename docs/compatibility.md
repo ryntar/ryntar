@@ -186,7 +186,8 @@ all of these on `_id` too (`range` on `_id` is an error, as in ES), `constant_sc
 `phrase_prefix`, `cross_fields`, `tie_breaker`, `minimum_should_match`, `slop`, `analyzer`, `^boost`, field
 wildcards), `combined_fields`, `geo_bounding_box` (corners as two opposite points, four edges or WKT `BBOX`),
 `geo_distance` (`distance` with units, `distance_type` arc / plane), `geo_shape` on shape and point fields
-(`intersects`, `disjoint`, `within`, `contains`; envelope / polygon / point; `indexed_shape`), `geo_polygon`.
+(`intersects`, `disjoint`, `within`, `contains`; envelope / polygon / point; `indexed_shape`; a `circle` with a
+`radius` on point fields only), `geo_polygon`, `geo_grid` (`geohash` and `geotile` cells; `geohex` is refused).
 A point is accepted as `{lat, lon}`, `[lon, lat]`, `"lat,lon"`, a geohash, WKT `POINT` or GeoJSON.
 
 Compound and scoring queries: `boosting`, `function_score` (`weight`, `field_value_factor` with every modifier,
@@ -239,7 +240,7 @@ in every field it can be a value of. A syntax error is 400 `query_shard_exceptio
 `default_operator`, `analyzer`, `lenient`, `minimum_should_match`; never a syntax error.
 
 Not supported — a "not supported" error: `has_child` / `has_parent` / `parent_id`,
-`percolate`, `rank_feature`, `geo_grid`, `field_masking_span`, `span_multi` over `fuzzy`, intervals `fuzzy`
+`percolate`, `rank_feature`, `field_masking_span`, `span_multi` over `fuzzy`, intervals `fuzzy`
 and `use_field`; `query_string` types `cross_fields`, `phrase_prefix`, `bool_prefix`; `simple_query_string`
 `flags` and `quote_field_suffix`.
 
@@ -416,10 +417,18 @@ bounds of a `date_range` without a `format` are read by the format of the field.
 `format` is refused as in ES. An `order` naming a sub-aggregation that does not exist, or a multi-value metric
 without a metric name, fails with `invalid_path`.
 
-Refused with a clear error (400 `not supported by this server`): `significant_terms`, `significant_text`,
-`rare_terms`, `sampler`, `diversified_sampler`, `random_sampler`, `auto_date_histogram`,
-`variable_width_histogram`, `adjacency_matrix`, `geohash_grid`, `geotile_grid`, `geo_distance`,
-`scripted_metric`, `top_metrics`, `string_stats`, `matrix_stats`, `t_test`, `rate`, `cumulative_cardinality`,
+Added on 2026-12-03 and compared with the reference request by request: `rare_terms`, `top_metrics`, `sampler`,
+`diversified_sampler`, `significant_terms` (all heuristics), `auto_date_histogram`, `geo_distance` (`origin`,
+`unit`, `distance_type`, `keyed`, keyed ranges), `geohash_grid` (`precision` as a length or as a distance) and
+`geotile_grid` (both with `size`, `shard_size`, `bounds`). The geo aggregations read the points as the
+reference's doc values hold them (Lucene's 32-bit lattice). Differences: `auto_date_histogram` with
+`minimum_interval: year` answers where the reference fails with a 500; the geo grids take no `missing` and no
+`geo_shape` field; a point that lies within a rounding error of a tile edge may fall into the neighbouring tile
+of a `geotile_grid` (the reference computes the tile row with its own approximation of the cosine).
+
+Refused with a clear error (400 `not supported by this server`): `significant_text`, `random_sampler`,
+`variable_width_histogram`, `adjacency_matrix`,
+`scripted_metric`, `string_stats`, `matrix_stats`, `t_test`, `rate`, `cumulative_cardinality`,
 `moving_percentiles`, `children` / `parent`, `time_series`, scripts in place of a field, the `hdr` percentile
 method, custom `moving_fn` scripts, the `geotile_grid` composite source, and in a `top_hits`: `highlight`,
 `explain`, `track_scores`, and `fields` / `docvalue_fields` for hits that are nested objects. The aggregations
@@ -532,8 +541,8 @@ by another race make their queries fail.
 | `pmc` | passes, 7 operations, no errors | — |
 | `nested` | passes, 8 operations, no errors | — |
 | `dense_vector` | passes, 11 operations, no errors | — (recall is 1.0 by construction: the search is exact) |
-| `nyc_taxis` | finishes, 1 of 8 operations fails | `autohisto_agg`: no `auto_date_histogram` aggregation |
-| `geopoint` | finishes, 48 of 62 operations fail | all `*-esql` operations: no ES\|QL (`POST /_query`); `geoGrid_*`: no `geohash_grid` / `geotile_grid` / `geohex_grid`; `distanceRange`, `distanceFilterRange`: no `geo_distance` aggregation; `distanceFilterEQ`, `distanceFilterGTE`, `distanceFilter10kGTE`, `distanceFilterCount*`: the `geo_shape` query does not take a `circle` shape |
+| `nyc_taxis` | passes, 8 operations, no errors | — |
+| `geopoint` | finishes, 35 of 62 operations fail | all `*-esql` operations: no ES\|QL (`POST /_query`); `geoGrid_geohex`, `geoGrid_aggs_geohex`: no H3 grid (`geohex`) |
 
 What Rally reads besides the track's own requests: `_nodes/stats` and `_nodes` (telemetry), `_stats?level=shards`
 (summary), `_forcemerge?wait_for_completion=false` with `GET /_tasks/{id}` (tracks that merge in `polling`

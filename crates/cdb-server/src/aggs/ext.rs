@@ -121,6 +121,10 @@ pub enum XDef {
     },
     SigTerms(SigDef),
     AutoDate(autodate::AutoDef),
+    /// `geo_distance`
+    GeoDistance(geoagg::DistDef),
+    /// `geohash_grid`, `geotile_grid`
+    GeoGrid(geoagg::GridDef),
 }
 
 /// `significant_terms`: the terms that are more frequent in the documents of the bucket than in the
@@ -177,6 +181,8 @@ impl XDef {
             XDef::Sampler { diverse, .. } => diverse.iter().map(|d| d.field.as_str()).collect(),
             XDef::SigTerms(def) => vec![&def.field],
             XDef::AutoDate(def) => vec![&def.field],
+            XDef::GeoDistance(def) => vec![&def.field],
+            XDef::GeoGrid(def) => vec![&def.field],
         }
     }
 
@@ -188,6 +194,9 @@ impl XDef {
             XDef::Sampler { .. } => "diversified_sampler",
             XDef::SigTerms(_) => "significant_terms",
             XDef::AutoDate(_) => "auto_date_histogram",
+            XDef::GeoDistance(_) => "geo_distance",
+            XDef::GeoGrid(def) if def.tile => "geotile_grid",
+            XDef::GeoGrid(_) => "geohash_grid",
         }
     }
 }
@@ -297,6 +306,13 @@ pub(super) fn new_state(x: &XDef, d: &AggDef) -> XSt {
         },
         XDef::SigTerms(_) => XSt::Sig(SigSt::default()),
         XDef::AutoDate(_) => XSt::Auto(autodate::AutoSt::default()),
+        // (every range has a bucket, with or without documents)
+        XDef::GeoDistance(def) => XSt::Buckets(
+            (0..def.ranges.len())
+                .map(|i| (TKey::I(i as i64), new_bucket(d)))
+                .collect(),
+        ),
+        XDef::GeoGrid(_) => XSt::Buckets(BMap::default()),
     }
 }
 
@@ -317,7 +333,7 @@ fn any_deferred(defs: &[AggDef]) -> bool {
 
 // ------------------------------------------------------------------ parsing
 
-fn x_field_error(agg: &str, key: &str, why: String) -> EsError {
+pub(super) fn x_field_error(agg: &str, key: &str, why: String) -> EsError {
     let mut e = EsError::x_content(format!("[{agg}] failed to parse field [{key}]"));
     e.extra = vec![(
         "caused_by".into(),
@@ -327,7 +343,7 @@ fn x_field_error(agg: &str, key: &str, why: String) -> EsError {
 }
 
 /// Refuses the parameters an aggregation does not know, as Elasticsearch's object parsers do.
-fn known_fields(agg: &str, v: &J, known: &[&str]) -> EsResult<()> {
+pub(super) fn known_fields(agg: &str, v: &J, known: &[&str]) -> EsResult<()> {
     for k in v.as_object().into_iter().flat_map(|o| o.keys()) {
         if !known.contains(&k.as_str()) {
             return Err(EsError::x_content(format!("[{agg}] unknown field [{k}]")));
@@ -492,6 +508,8 @@ pub(super) fn parse(kind: &str, name: &str, v: &J, subs: &[AggDef]) -> EsResult<
             }
         }
         "auto_date_histogram" => XDef::AutoDate(autodate::AutoDef::parse(name, v)?),
+        "geo_distance" => XDef::GeoDistance(geoagg::DistDef::parse(name, v)?),
+        "geohash_grid" | "geotile_grid" => XDef::GeoGrid(geoagg::GridDef::parse(kind, name, v)?),
         "significant_terms" => {
             known_fields(
                 kind,
@@ -604,6 +622,8 @@ pub struct XPrep {
     int_sort: bool,
     /// the field is not mapped: nothing is collected
     unmapped: bool,
+    /// the latitudes and the longitudes of a `geo_point` field
+    geo: Option<(Arc<Dv>, Arc<Dv>)>,
     /// `auto_date_histogram`: the instant the documents without a value have
     missing_instant: Option<i64>,
 }
@@ -667,6 +687,7 @@ pub(super) fn prep(d: &AggDef, x: &XDef, ctx: &ShardCtx<'_>, st: &SegState) -> E
         metrics: Vec::new(),
         int_sort: false,
         unmapped: false,
+        geo: None,
         missing_instant: None,
     };
     let column = |p: &mut XPrep, f: &FieldDef| -> EsResult<()> {
@@ -759,6 +780,21 @@ pub(super) fn prep(d: &AggDef, x: &XDef, ctx: &ShardCtx<'_>, st: &SegState) -> E
                         (st.seg.dv(f.col)?, st.seg.multi.get(&f.col).cloned(), how)
                     }
                 });
+            }
+        }
+        XDef::GeoDistance(geoagg::DistDef { field, .. }) | XDef::GeoGrid(geoagg::GridDef { field, .. }) => {
+            if matches!(x, XDef::GeoDistance(def) if def.ranges.is_empty()) {
+                return Err(EsError::illegal(format!(
+                    "No [ranges] specified for the [{}] aggregation",
+                    d.name
+                )));
+            }
+            match ctx.mapping.get(field) {
+                None => p.unmapped = true,
+                Some(f) if matches!(f.ty, FType::GeoPoint) => {
+                    p.geo = Some((st.seg.dv(f.col)?, st.seg.dv(f.col + 1)?));
+                }
+                Some(f) => return Err(unsupported_field(f, x.type_name())),
             }
         }
         XDef::AutoDate(def) => {
@@ -885,6 +921,20 @@ fn row_terms(dv: &Dv, multi: Option<&crate::index::MultiCol>, row: u32) -> Vec<T
     keys
 }
 
+/// The point of a row as Elasticsearch's doc values hold it: (latitude, longitude).
+#[inline]
+fn geo_point(xp: &XPrep, row: u32) -> Option<(f64, f64)> {
+    let (la, lo) = xp.geo.as_ref()?;
+    Some(crate::geo::quantize(la.f64(row as usize)?, lo.f64(row as usize)?))
+}
+
+/// The buckets of a grid a shard keeps: the fullest ones, of equally full ones those of the larger cell
+/// number.
+fn top_cells(map: &mut BMap, n: usize) {
+    map.sort_by(|ka, a, kb, b| b.count.cmp(&a.count).then(cmp_key(kb, ka)));
+    map.truncate(n);
+}
+
 /// One row of an aggregation of this module.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn collect(
@@ -962,6 +1012,32 @@ pub(super) fn collect(
                         sift_down(rows, parent, &better);
                     }
                 }
+            }
+        }
+        (XDef::GeoDistance(def), XSt::Buckets(map)) => {
+            let Some((lat, lon)) = geo_point(xp, row) else {
+                return Ok(());
+            };
+            let distance = def.distance(lat, lon);
+            for (i, (_, from, to)) in def.ranges.iter().enumerate() {
+                if distance < *from || to.is_some_and(|to| distance >= to) {
+                    continue;
+                }
+                let b = map.entry(TKey::I(i as i64)).or_insert_with(|| new_bucket(d));
+                b.count += 1;
+                for (i, sd) in d.subs.iter().enumerate() {
+                    collect_one(sd, &mut subs[i], &mut b.subs[i], row, score, ctx, st)?;
+                }
+            }
+        }
+        (XDef::GeoGrid(def), XSt::Buckets(map)) => {
+            let Some(cell) = geo_point(xp, row).and_then(|(lat, lon)| def.cell(lat, lon)) else {
+                return Ok(());
+            };
+            let b = map.entry(TKey::I(cell)).or_insert_with(|| new_bucket(d));
+            b.count += 1;
+            for (i, sd) in d.subs.iter().enumerate() {
+                collect_one(sd, &mut subs[i], &mut b.subs[i], row, score, ctx, st)?;
             }
         }
         (XDef::AutoDate(def), XSt::Auto(auto)) => {
@@ -1601,7 +1677,12 @@ fn sig_shard<'d>(d: &'d AggDef, def: &SigDef, sig: &mut SigSt, ctx: &ShardCtx<'_
 /// The state a shard sends: `walk` finishes the states of the sub-aggregations of a bucket.
 pub(super) fn finish_shard(_d: &AggDef, x: &XDef, s: &mut XSt, _single: bool, walk: &mut dyn FnMut(&mut [St])) {
     match (x, s) {
-        (_, XSt::Buckets(map)) => map.values_mut().for_each(|b| walk(&mut b.subs)),
+        (x, XSt::Buckets(map)) => {
+            if let XDef::GeoGrid(def) = x {
+                top_cells(map, def.shard_size);
+            }
+            map.values_mut().for_each(|b| walk(&mut b.subs))
+        }
         (_, XSt::Sampler { bucket, .. }) => walk(&mut bucket.subs),
         (_, XSt::Sig(sig)) => {
             for part in sig.parts.iter_mut() {
@@ -1872,6 +1953,54 @@ pub(super) fn render(d: &AggDef, x: &XDef, s: XSt, cx: &RenderCx<'_>) -> EsResul
             for (k, b) in list {
                 let mut o = Map::new();
                 key_into(&mut o, &k, fty, format);
+                o.insert("doc_count".into(), json!(b.count));
+                render_subs(&d.subs, b.subs, cx, &mut o)?;
+                out.push(o);
+            }
+            apply_pipelines(&d.subs, &mut out)?;
+            json!({ "buckets": out })
+        }
+        (XDef::GeoDistance(def), XSt::Buckets(mut map)) => {
+            cx.budget.add(def.ranges.len())?;
+            let mut out = Vec::with_capacity(def.ranges.len());
+            let mut keyed = Map::new();
+            for (i, (key, from, to)) in def.ranges.iter().enumerate() {
+                let b = map.swap_remove(&TKey::I(i as i64)).unwrap_or_else(|| new_bucket(d));
+                let key = key.clone().unwrap_or_else(|| {
+                    let low = if *from == 0.0 { "*".into() } else { fmt_num(*from) };
+                    format!("{low}-{}", to.map_or("*".into(), fmt_num))
+                });
+                let mut o = Map::new();
+                if !def.keyed {
+                    o.insert("key".into(), J::String(key.clone()));
+                }
+                o.insert("from".into(), json!(from));
+                if let Some(to) = to {
+                    o.insert("to".into(), json!(to));
+                }
+                o.insert("doc_count".into(), json!(b.count));
+                render_subs(&d.subs, b.subs, cx, &mut o)?;
+                if def.keyed {
+                    keyed.insert(key, J::Object(o));
+                } else {
+                    out.push(o);
+                }
+            }
+            if def.keyed {
+                json!({ "buckets": keyed })
+            } else {
+                apply_pipelines(&d.subs, &mut out)?;
+                json!({ "buckets": out })
+            }
+        }
+        (XDef::GeoGrid(def), XSt::Buckets(mut map)) => {
+            top_cells(&mut map, def.size);
+            cx.budget.add(map.len())?;
+            let mut out = Vec::with_capacity(map.len());
+            for (k, b) in map {
+                let TKey::I(cell) = k else { continue };
+                let mut o = Map::new();
+                o.insert("key".into(), J::String(def.key(cell)));
                 o.insert("doc_count".into(), json!(b.count));
                 render_subs(&d.subs, b.subs, cx, &mut o)?;
                 out.push(o);

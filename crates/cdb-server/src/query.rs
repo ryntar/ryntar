@@ -221,6 +221,21 @@ pub enum Q {
         rings: Vec<Vec<Vec<(f64, f64)>>>,
         relation: String,
     },
+    /// `geo_grid`: points of a geohash cell or of a map tile
+    GeoGrid {
+        field: String,
+        cell: crate::geo::GridCell,
+        ignore_unmapped: bool,
+        boost: f32,
+    },
+    /// `geo_shape` with a `circle`: points by their relation to the circle of `meters` around (lat, lon)
+    GeoCircle {
+        field: String,
+        lat: f64,
+        lon: f64,
+        meters: f64,
+        relation: String,
+    },
     /// `geo_distance`: points within `meters` of (lat, lon)
     GeoDistance {
         field: String,
@@ -354,6 +369,13 @@ fn geo_field<'a>(name: &str, body: &'a J, options: &[&str]) -> EsResult<(String,
         )));
     }
     Ok((f.clone(), p))
+}
+
+/// The error of a GeoJSON shape that was read whole and cannot be built.
+fn geojson_error(typ: &str, why: String) -> EsError {
+    let mut e = EsError::x_content("Failed to build [geojson] after last required field arrived");
+    e.extra = vec![("caused_by".into(), serde_json::json!({"type": typ, "reason": why}))];
+    e
 }
 
 /// The less common options of `multi_match`.
@@ -1041,8 +1063,6 @@ fn parse_plain(v: &J) -> EsResult<Q> {
             let shape = p
                 .get("shape")
                 .ok_or_else(|| EsError::parsing("[geo_shape] requires [shape] or [indexed_shape]"))?;
-            let rings =
-                crate::index::parse_shape(shape).ok_or_else(|| EsError::parsing("failed to parse geo_shape shape"))?;
             let relation = p
                 .get("relation")
                 .and_then(|x| x.as_str())
@@ -1051,7 +1071,100 @@ fn parse_plain(v: &J) -> EsResult<Q> {
             if !matches!(relation.as_str(), "intersects" | "disjoint" | "within" | "contains") {
                 return Err(EsError::illegal(format!("Unknown shape operation [{relation}]")));
             }
+            let kind = shape.get("type").and_then(|t| t.as_str()).unwrap_or("");
+            if kind.eq_ignore_ascii_case("circle") {
+                let (lat, lon) = shape
+                    .get("coordinates")
+                    .and_then(crate::geo::parse_point)
+                    .ok_or_else(|| EsError::parsing("failed to parse geo_shape shape"))?;
+                let meters = match shape.get("radius") {
+                    None => {
+                        let mut e = geojson_error("parse_exception", "radius is not specified".into());
+                        e.inner = Some(Box::new(EsError::new(
+                            400,
+                            "parse_exception",
+                            "radius is not specified",
+                        )));
+                        return Err(e);
+                    }
+                    Some(J::String(r)) => match crate::geo::parse_distance(&J::String(r.clone())) {
+                        Some(m) if m >= 0.0 => m,
+                        Some(m) => {
+                            return Err(geojson_error(
+                                "illegal_argument_exception",
+                                format!("Circle radius [{m:?}] cannot be negative"),
+                            ))
+                        }
+                        None => {
+                            let mut e = EsError::x_content("[geojson] failed to parse field [radius]");
+                            e.extra = vec![(
+                                "caused_by".into(),
+                                serde_json::json!({"type": "number_format_exception", "reason": format!("For input string: \"{r}\"")}),
+                            )];
+                            return Err(e);
+                        }
+                    },
+                    Some(other) => {
+                        let token = match other {
+                            J::Number(_) => "VALUE_NUMBER",
+                            J::Bool(_) => "VALUE_BOOLEAN",
+                            J::Null => "VALUE_NULL",
+                            J::Array(_) => "START_ARRAY",
+                            _ => "START_OBJECT",
+                        };
+                        return Err(EsError::x_content(format!(
+                            "[geojson] radius doesn't support values of type: {token}"
+                        )));
+                    }
+                };
+                return Ok(Q::GeoCircle {
+                    field,
+                    lat,
+                    lon,
+                    meters,
+                    relation,
+                });
+            }
+            let rings =
+                crate::index::parse_shape(shape).ok_or_else(|| EsError::parsing("failed to parse geo_shape shape"))?;
             Q::GeoShape { field, rings, relation }
+        }
+        "geo_grid" => {
+            let (field, p) = geo_field(name, body, &["ignore_unmapped"])?;
+            let bad = |why: String| {
+                EsError::new(
+                    400,
+                    "parse_exception",
+                    format!("failed to parse [geo_grid] query. {why}"),
+                )
+            };
+            let mut grids = p.as_object().into_iter().flatten();
+            let (grid, id) = grids.next().ok_or_else(|| bad("grid name not provided".into()))?;
+            if let Some((other, _)) = grids.next() {
+                return Err(EsError::parsing(format!(
+                    "failed to parse [geo_grid] query. unexpected field [{other}]"
+                )));
+            }
+            let id = id.as_str().unwrap_or("");
+            let cell = match grid.as_str() {
+                "geohash" => {
+                    let (cell, len) = crate::geo::geohash_parse(id).map_err(EsError::illegal)?;
+                    crate::geo::GridCell::Hash(cell, len)
+                }
+                "geotile" => crate::geo::GridCell::tile(id).map_err(EsError::illegal)?,
+                "geohex" => {
+                    return Err(EsError::illegal(
+                        "[geo_grid] query does not support the [geohex] grid on this server",
+                    ))
+                }
+                other => return Err(bad(format!("Invalid grid name [{other}]"))),
+            };
+            Q::GeoGrid {
+                field,
+                cell,
+                ignore_unmapped: body.get("ignore_unmapped").and_then(|x| x.as_bool()).unwrap_or(false),
+                boost: boost_of(body),
+            }
         }
         "geo_polygon" => {
             // deprecated in Elasticsearch in favour of geo_shape, which is what it runs as
@@ -1273,7 +1386,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
             )
         }
         "knn" => Q::Knn(Arc::new(crate::vectors::parse_knn(body, false)?.0)),
-        other @ ("has_child" | "has_parent" | "parent_id" | "geo_grid" | "rank_feature" | "percolate" | "semantic"
+        other @ ("has_child" | "has_parent" | "parent_id" | "rank_feature" | "percolate" | "semantic"
         | "sparse_vector" | "text_expansion" | "shape") => {
             return Err(EsError::unsupported(format!("query [{other}]")))
         }
@@ -2123,6 +2236,93 @@ impl<'a> ShardCtx<'a> {
                     }
                 }
                 filt(docs, *boost)
+            }
+            Q::GeoGrid {
+                field,
+                cell,
+                ignore_unmapped,
+                boost,
+            } => {
+                let shard_error = |why: String| EsError::new(400, "query_shard_exception", why);
+                let mut docs = RoaringBitmap::new();
+                match self.field(field) {
+                    None if *ignore_unmapped => {}
+                    None => return Err(shard_error(format!("failed to find geo field [{field}]"))),
+                    Some(f) if matches!(f.ty, FType::GeoPoint) => {
+                        let rect = cell.encoded().map_err(|why| {
+                            let mut e = shard_error(format!("failed to create query: {why}"));
+                            e.extra = vec![(
+                                "caused_by".into(),
+                                serde_json::json!({"type": "illegal_argument_exception", "reason": why}),
+                            )];
+                            e
+                        })?;
+                        let (la, lo) = (st.seg.dv(f.col)?, st.seg.dv(f.col + 1)?);
+                        for r in 0..rows {
+                            if !st.live(r) {
+                                continue;
+                            }
+                            if let (Some(lat), Some(lon)) = (la.f64(r as usize), lo.f64(r as usize)) {
+                                if crate::geo::GridCell::holds(&rect, lat, lon) {
+                                    docs.insert(r);
+                                }
+                            }
+                        }
+                    }
+                    Some(f) => {
+                        return Err(shard_error(format!(
+                            "Field [{field}] is of unsupported type [{}] for [geo_grid] query",
+                            f.ty.name()
+                        )))
+                    }
+                }
+                filt(docs, *boost)
+            }
+            Q::GeoCircle {
+                field,
+                lat,
+                lon,
+                meters,
+                relation,
+            } => {
+                let mut docs = RoaringBitmap::new();
+                match self.field(field) {
+                    None => {}
+                    Some(f) if matches!(f.ty, FType::GeoPoint) => {
+                        // a point in the circle intersects it and is within it; no point contains a circle
+                        let (la, lo) = (st.seg.dv(f.col)?, st.seg.dv(f.col + 1)?);
+                        let band = meters / 111_194.9 + 1e-9;
+                        for r in 0..rows {
+                            if !st.live(r) {
+                                continue;
+                            }
+                            if let (Some(y), Some(x)) = (la.f64(r as usize), lo.f64(r as usize)) {
+                                let inside =
+                                    (y - lat).abs() <= band && crate::geo::haversine_m(*lat, *lon, y, x) <= *meters;
+                                let hit = match relation.as_str() {
+                                    "contains" => false,
+                                    "disjoint" => !inside,
+                                    _ => inside,
+                                };
+                                if hit {
+                                    docs.insert(r);
+                                }
+                            }
+                        }
+                    }
+                    Some(f) => {
+                        return Err(EsError::new(
+                            400,
+                            "query_shard_exception",
+                            format!(
+                                "a [circle] in a [geo_shape] query is supported on geo_point fields only by this \
+                                 server; [{field}] is of type [{}]",
+                                f.ty.name()
+                            ),
+                        ))
+                    }
+                }
+                filt(docs, 1.0)
             }
             Q::GeoShape { field, rings, relation } => {
                 let mut docs = RoaringBitmap::new();

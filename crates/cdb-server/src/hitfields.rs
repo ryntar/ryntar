@@ -780,7 +780,8 @@ pub fn describe(q: &Q) -> String {
         ),
         Q::QueryString { .. } => "query_string".into(),
         Q::GeoBox { field, .. } => format!("{field}:geo_bounding_box"),
-        Q::GeoShape { field, .. } => format!("{field}:geo_shape"),
+        Q::GeoShape { field, .. } | Q::GeoCircle { field, .. } => format!("{field}:geo_shape"),
+        Q::GeoGrid { field, .. } => format!("{field}:geo_grid"),
         Q::GeoDistance {
             field,
             lat,

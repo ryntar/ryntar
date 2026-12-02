@@ -1,0 +1,303 @@
+//! The definitions of the geo bucket aggregations: `geo_distance`, `geohash_grid`, `geotile_grid`. Their
+//! buckets are collected in `ext`.
+use super::ext::{known_fields, x_field_error};
+use crate::error::{EsError, EsResult};
+use crate::geo;
+use serde_json::Value as J;
+
+/// `geo_distance`: ranges of the distance of a point to an origin.
+#[derive(Debug)]
+pub struct DistDef {
+    pub field: String,
+    lat: f64,
+    lon: f64,
+    /// units in a meter
+    per_meter: f64,
+    plane: bool,
+    pub keyed: bool,
+    /// (key, from, to), in the order of the response
+    pub ranges: Vec<(Option<String>, f64, Option<f64>)>,
+}
+
+impl DistDef {
+    pub fn parse(name: &str, v: &J) -> EsResult<DistDef> {
+        const KIND: &str = "geo_distance";
+        known_fields(
+            KIND,
+            v,
+            &["field", "origin", "ranges", "unit", "distance_type", "keyed"],
+        )?;
+        let unit = match v.get("unit") {
+            None => 1.0,
+            Some(u) => u
+                .as_str()
+                .and_then(geo::unit_meters)
+                .ok_or_else(|| x_field_error(KIND, "unit", format!("No distance unit match [{}]", text(u))))?,
+        };
+        let plane = match v.get("distance_type") {
+            None => false,
+            Some(t) => match t.as_str().map(|s| s.to_ascii_lowercase()).as_deref() {
+                Some("arc") => false,
+                Some("plane") => true,
+                _ => {
+                    return Err(x_field_error(
+                        KIND,
+                        "distance_type",
+                        format!("No geo distance for [{}]", text(t)),
+                    ))
+                }
+            },
+        };
+        let mut ranges = Vec::new();
+        for r in v.get("ranges").and_then(|r| r.as_array()).into_iter().flatten() {
+            let bound = |k: &str| r.get(k).and_then(|x| x.as_f64());
+            let key = r.get("key").and_then(|k| k.as_str()).map(str::to_string);
+            ranges.push((key, bound("from").unwrap_or(0.0), bound("to")));
+        }
+        ranges.sort_by(|a, b| {
+            let to = |r: &(Option<String>, f64, Option<f64>)| r.2.unwrap_or(f64::INFINITY);
+            a.1.total_cmp(&b.1).then(to(a).total_cmp(&to(b)))
+        });
+        let field = required_field(v)?;
+        let origin = v
+            .get("origin")
+            .ok_or_else(|| EsError::request(format!("Aggregation [{name}] must define an [origin].")))?;
+        let (lat, lon) = geo::parse_point(origin)
+            .ok_or_else(|| x_field_error(KIND, "origin", format!("unsupported format for an origin: {origin}")))?;
+        Ok(DistDef {
+            field,
+            lat,
+            lon,
+            per_meter: 1.0 / unit,
+            plane,
+            keyed: v.get("keyed").and_then(|k| k.as_bool()).unwrap_or(false),
+            ranges,
+        })
+    }
+
+    /// The distance of a point to the origin, in the unit of the ranges.
+    #[inline]
+    pub fn distance(&self, lat: f64, lon: f64) -> f64 {
+        let meters = if self.plane {
+            geo::plane_m(self.lat, self.lon, lat, lon)
+        } else {
+            geo::haversine_m(self.lat, self.lon, lat, lon)
+        };
+        meters * self.per_meter
+    }
+}
+
+fn text(v: &J) -> String {
+    v.as_str().map_or_else(|| v.to_string(), str::to_string)
+}
+
+fn required_field(v: &J) -> EsResult<String> {
+    v.get("field")
+        .and_then(|f| f.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| EsError::request("Required one of fields [field], but none were specified."))
+}
+
+/// The tiles of a zoom a bounding box takes in (Elasticsearch's `GeoTileBoundedPredicate`).
+#[derive(Debug, Clone, Copy)]
+struct TileBox {
+    left: u32,
+    right: u32,
+    min_y: u32,
+    max_y: u32,
+}
+
+/// `geohash_grid` and `geotile_grid`: a bucket per cell of a grid.
+#[derive(Debug)]
+pub struct GridDef {
+    pub field: String,
+    pub tile: bool,
+    pub precision: u32,
+    pub size: usize,
+    pub shard_size: usize,
+    /// top, left, bottom, right
+    bounds: Option<[f64; 4]>,
+    tiles: Option<TileBox>,
+}
+
+impl GridDef {
+    pub fn parse(kind: &str, name: &str, v: &J) -> EsResult<GridDef> {
+        let tile = kind == "geotile_grid";
+        known_fields(kind, v, &["field", "precision", "size", "shard_size", "bounds"])?;
+        let whole = |x: &J| match x {
+            J::Number(n) => n.as_i64(),
+            J::String(s) => s.trim().parse::<i64>().ok(),
+            _ => None,
+        };
+        let precision = match v.get("precision") {
+            None if tile => 7,
+            None => 5,
+            Some(p) => {
+                let n = match (whole(p), tile) {
+                    (Some(n), _) => n,
+                    // the cells of a geohash grid may be given by their size
+                    (None, false) if p.is_string() && geo::parse_distance(p).is_some_and(|m| m >= 0.0) => {
+                        geo::geohash_len_for(geo::parse_distance(p).unwrap_or(0.0)) as i64
+                    }
+                    (None, _) => {
+                        let mut e = x_field_error(kind, "precision", format!("For input string: \"{}\"", text(p)));
+                        e.extra[0].1["type"] = "number_format_exception".into();
+                        return Err(e);
+                    }
+                };
+                let (low, high, what) = if tile {
+                    (0, 29, "geotile_grid")
+                } else {
+                    (1, 12, "geohash aggregation")
+                };
+                if n < low || n > high {
+                    return Err(x_field_error(
+                        kind,
+                        "precision",
+                        format!("Invalid {what} precision of {n}. Must be between {low} and {high}."),
+                    ));
+                }
+                n as u32
+            }
+        };
+        let count = |key: &str| -> EsResult<Option<usize>> {
+            match v.get(key) {
+                None => Ok(None),
+                Some(x) => match whole(x) {
+                    Some(n) if n > 0 => Ok(Some(n as usize)),
+                    _ => Err(x_field_error(
+                        kind,
+                        key,
+                        format!(
+                            "[{}] must be greater than 0. Found [{}] in [{name}]",
+                            camel(key),
+                            text(x)
+                        ),
+                    )),
+                },
+            }
+        };
+        let size = count("size")?.unwrap_or(10_000);
+        let shard_size = match count("shard_size")? {
+            Some(n) => n.max(size),
+            // the size a shard returns when none is asked for (`BucketUtils.suggestShardSideQueueSize`)
+            None => (size as f64 * 1.5 + 10.0).min(i32::MAX as f64) as usize,
+        };
+        let bounds = match v.get("bounds") {
+            None => None,
+            Some(b) => Some(parse_bounds(b).ok_or_else(|| {
+                x_field_error(
+                    kind,
+                    "bounds",
+                    "failed to parse bounding box. [top_left] and [bottom_right] are expected".into(),
+                )
+            })?),
+        };
+        // (tiles that only touch the box are left out, as in Elasticsearch)
+        let tiles = bounds.filter(|_| tile).map(|[top, left, bottom, right]| {
+            let n = 1u32 << precision;
+            let (x0, y0) = (geo::tile_x(left, n), geo::tile_y(top, n));
+            let (_, _, first_south, first_east) = geo::tile_rect(precision, x0, y0);
+            let (x1, y1) = (geo::tile_x(right, n), geo::tile_y(bottom, n));
+            let (last_north, last_west, _, _) = geo::tile_rect(precision, x1, y1);
+            TileBox {
+                left: if first_east == left { x0 + 1 } else { x0 },
+                min_y: if first_south == top { y0 + 1 } else { y0 },
+                right: if last_west == right { x1 } else { x1 + 1 },
+                max_y: if last_north == bottom { y1 } else { y1 + 1 },
+            }
+        });
+        Ok(GridDef {
+            field: required_field(v)?,
+            tile,
+            precision,
+            size,
+            shard_size,
+            bounds,
+            tiles,
+        })
+    }
+
+    /// The cell a point (as the doc values hold it) is counted in, when the bounds take it.
+    #[inline]
+    pub fn cell(&self, lat: f64, lon: f64) -> Option<i64> {
+        if self.tile {
+            let n = 1u32 << self.precision;
+            let (x, y) = (geo::tile_x(lon, n), geo::tile_y(lat, n));
+            if let (Some([top, left, bottom, right]), Some(t)) = (self.bounds, self.tiles) {
+                let inside = t.min_y <= y
+                    && t.max_y > y
+                    && if right < left {
+                        t.left <= x || t.right > x
+                    } else {
+                        t.left <= x && t.right > x
+                    };
+                if !inside && !in_bounds(lat, lon, top, left, bottom, right) {
+                    return None;
+                }
+            }
+            return Some((x as i64) << 29 | y as i64);
+        }
+        let cell = geo::geohash_cell(lat, lon, self.precision);
+        if let Some([top, left, bottom, right]) = self.bounds {
+            if !in_bounds(lat, lon, top, left, bottom, right) {
+                let (min_lat, max_lat, min_lon, max_lon) = geo::geohash_rect(cell, self.precision);
+                // (cells that only touch the box are left out, as in Elasticsearch)
+                let inside = bottom < max_lat
+                    && top > min_lat
+                    && if right < left {
+                        left < max_lon || right > min_lon
+                    } else {
+                        left < max_lon && right > min_lon
+                    };
+                if !inside {
+                    return None;
+                }
+            }
+        }
+        // (the number Elasticsearch orders the cells by: the bits, then the length)
+        Some((cell << 4 | self.precision as u64) as i64)
+    }
+
+    /// The key of a cell as the response prints it.
+    pub fn key(&self, cell: i64) -> String {
+        if self.tile {
+            format!("{}/{}/{}", self.precision, cell >> 29, cell & ((1 << 29) - 1))
+        } else {
+            geo::geohash_text(cell as u64 >> 4, self.precision)
+        }
+    }
+}
+
+fn camel(key: &str) -> &str {
+    if key == "shard_size" {
+        "shardSize"
+    } else {
+        key
+    }
+}
+
+/// Whether a bounding box holds a point, its edges included.
+fn in_bounds(lat: f64, lon: f64, top: f64, left: f64, bottom: f64, right: f64) -> bool {
+    lat >= bottom
+        && lat <= top
+        && if left <= right {
+            lon >= left && lon <= right
+        } else {
+            lon >= left || lon <= right
+        }
+}
+
+/// A bounding box as top, left, bottom, right.
+fn parse_bounds(b: &J) -> Option<[f64; 4]> {
+    if let (Some(tl), Some(br)) = (b.get("top_left"), b.get("bottom_right")) {
+        let ((top, left), (bottom, right)) = (geo::parse_point(tl)?, geo::parse_point(br)?);
+        return Some([top, left, bottom, right]);
+    }
+    if let (Some(tr), Some(bl)) = (b.get("top_right"), b.get("bottom_left")) {
+        let ((top, right), (bottom, left)) = (geo::parse_point(tr)?, geo::parse_point(bl)?);
+        return Some([top, left, bottom, right]);
+    }
+    let n = |k: &str| b.get(k).and_then(|x| x.as_f64());
+    Some([n("top")?, n("left")?, n("bottom")?, n("right")?])
+}

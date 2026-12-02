@@ -85,8 +85,18 @@ impl EsError {
                 "failed_shards".into(),
                 json!([{"shard": 0, "index": index, "node": "coredb-0", "reason": J::Object(cause.clone())}]),
             ),
-            ("caused_by".into(), J::Object(cause)),
         ];
+        // Elasticsearch names the cause of the first failed shard, unless it is one of its own exceptions; a
+        // Java exception is reported once more inside itself
+        match inner.typ.as_str() {
+            "query_shard_exception" => {}
+            "illegal_argument_exception" if !cause.contains_key("caused_by") => {
+                let mut outer = cause.clone();
+                outer.insert("caused_by".into(), J::Object(cause));
+                e.extra.push(("caused_by".into(), J::Object(outer)));
+            }
+            _ => e.extra.push(("caused_by".into(), J::Object(cause))),
+        }
         e.inner = Some(Box::new(inner));
         e
     }
@@ -103,10 +113,12 @@ impl EsError {
 
     pub fn to_json(&self) -> J {
         let cause = self.cause();
-        let root = match &self.inner {
+        // (a root cause is printed without its own cause)
+        let mut root = match &self.inner {
             Some(i) => i.cause(),
             None => cause.clone(),
         };
+        root.remove("caused_by");
         let mut top = serde_json::Map::new();
         top.insert("root_cause".into(), J::Array(vec![J::Object(root)]));
         top.extend(cause);

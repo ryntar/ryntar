@@ -7,9 +7,8 @@ requests.
 ## 1. Rally against coredb — done in test mode (2026-12-03)
 
 `esrally race --pipeline=benchmark-only` completes against a server built from `main` on `geonames`, `http_logs`,
-`pmc`, `nested`, `dense_vector` without errors and on `nyc_taxis` and `geopoint` with the failing operations
-listed in `compatibility.md`, section "Rally" (all are missing features: `auto_date_histogram`, ES|QL, geo
-grids, the `geo_distance` aggregation, the `circle` shape of the `geo_shape` query).
+`pmc`, `nested`, `dense_vector`, `nyc_taxis` without errors and on `geopoint` with 35 of 62 operations failing
+(`compatibility.md`, section "Rally"): only ES|QL and the H3 grid (`geohex`), which are not planned.
 
 * Added for it: the `expression` script language and `.lat` / `.lon`, `[0]`, `decayGeoGauss` in scripts,
   `_stats?level=shards`, the tasks API with `_forcemerge?wait_for_completion=false`, `dfs.knn` in `profile`,
@@ -24,16 +23,16 @@ grids, the `geo_distance` aggregation, the `circle` shape of the `geo_shape` que
   hangs, fetch the file with `curl` into `~/.rally/benchmarks/data/<track>/`.
 * The server does not count indexing / merge / refresh time, so those lines of Rally's summary are zero.
 
-## 2. Missing aggregations — about 10-15% done, unverified
+## 2. Missing aggregations — partly done (2026-12-03)
 
-Branch `wip/missing-aggregations` (one commit on top of `main`): the first lines of `rare_terms`, a new
-`crates/cdb-server/src/aggs/` directory and edits in five files. It builds; no test, comparison or benchmark was
-run on it. Treat it as a sketch — starting again from `main` is as reasonable as continuing it.
+Done and compared with the reference: `rare_terms`, `top_metrics`, `sampler` / `diversified_sampler`,
+`significant_terms`, `auto_date_histogram` (the former `wip/missing-aggregations` branch, merged), `geo_distance`,
+`geohash_grid`, `geotile_grid`; with them the `geo_grid` query and the `circle` shape of `geo_shape` on points.
+The code is in `crates/cdb-server/src/aggs/` (`ext.rs`, `autodate.rs`, `sig.rs`, `geoagg.rs`).
 
-Order that was planned: `rare_terms`, `top_metrics`, `sampler` / `diversified_sampler`, `significant_terms`,
-`auto_date_histogram`, `geohash_grid` / `geotile_grid` (and making `geo_bounds` / `geo_centroid` print the
-reference's numbers: it aggregates quantised doc values), then the cheap ones (`matrix_stats`, `t_test`,
-`string_stats`, `rate`, numeric `format`).
+Left: making `geo_bounds` / `geo_centroid` print the reference's numbers (it aggregates quantised doc values;
+`geo::quantize` is there for it), then the cheap ones (`matrix_stats`, `t_test`, `string_stats`, `rate`, numeric
+`format`); arrays of `geo_point` values in one document are still refused at indexing.
 
 ## 3. Not started
 

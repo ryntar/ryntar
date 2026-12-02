@@ -2536,7 +2536,9 @@ fn query_type(q: &Q) -> &'static str {
         Q::MultiTerm { .. } | Q::Prefix { .. } => "MultiTermQueryConstantScoreBlendedWrapper",
         Q::Fuzzy { .. } => "FuzzyQuery",
         Q::Ids(_) => "TermInSetQuery",
-        Q::GeoBox { .. } | Q::GeoShape { .. } | Q::GeoDistance { .. } => "IndexOrDocValuesQuery",
+        Q::GeoBox { .. } | Q::GeoShape { .. } | Q::GeoDistance { .. } | Q::GeoGrid { .. } | Q::GeoCircle { .. } => {
+            "IndexOrDocValuesQuery"
+        }
         Q::Named { query, .. } | Q::Tolerant { query, .. } => query_type(query),
         Q::Boosting { .. } => "FunctionScoreQuery",
         Q::TermsSet { .. } => "CoveringQuery",
