@@ -37,6 +37,8 @@ struct Options {
     /// `conflicts=proceed`: count version conflicts and go on
     proceed: bool,
     refresh: bool,
+    /// ingest pipeline the written documents go through
+    pipeline: Option<String>,
 }
 
 impl Options {
@@ -77,6 +79,7 @@ impl Options {
             max_docs,
             proceed,
             refresh: matches!(req.param("refresh"), Some("" | "true")),
+            pipeline: req.param("pipeline").map(String::from),
         })
     }
 }
@@ -153,7 +156,7 @@ fn bulk(srv: &Server, lines: &str, s: &mut Stats, o: &Options) -> EsResult<bool>
     let req = Request {
         method: "POST".into(),
         path: "/_bulk".into(),
-        query: vec![],
+        query: o.pipeline.iter().map(|p| ("pipeline".to_string(), p.clone())).collect(),
         headers: vec![],
         body: lines.as_bytes().to_vec(),
     };
@@ -207,7 +210,7 @@ fn condition(hit: &J) -> String {
     )
 }
 
-fn meta(action: &str, index: &J, id: &J, extra: &str) -> String {
+fn meta_line(action: &str, index: &J, id: &J, extra: &str) -> String {
     let sep = if extra.is_empty() { "" } else { "," };
     format!("{{\"{action}\":{{\"_index\":{index},\"_id\":{id}{sep}{extra}}}}}\n")
 }
@@ -220,11 +223,16 @@ fn take(hits: &[J], o: &Options, seen: u64) -> usize {
     }
 }
 
-fn no_script(body: &J) -> EsResult<()> {
-    if body.get("script").is_some() {
-        return Err(EsError::unsupported("scripts that modify documents (ctx._source)"));
+/// The script of a by-query request, with a stored script resolved; compiled once to fail early.
+fn script_of(srv: &Server, body: &J) -> EsResult<Option<J>> {
+    match body.get("script") {
+        None | Some(J::Null) => Ok(None),
+        Some(def) => {
+            let def = srv.script_def(def)?;
+            crate::painless::parse(&def)?;
+            Ok(Some(def))
+        }
     }
-    Ok(())
 }
 
 fn refresh(srv: &Server, index: &str, o: &Options) {
@@ -254,7 +262,7 @@ pub fn delete_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
         s.total += n as u64;
         let mut lines = String::with_capacity(n * 96);
         for h in &hits[..n] {
-            lines.push_str(&meta("delete", &h["_index"], &h["_id"], &condition(h)));
+            lines.push_str(&meta_line("delete", &h["_index"], &h["_id"], &condition(h)));
         }
         let go_on = n == 0 || bulk(srv, &lines, &mut s, &o)?;
         Ok(go_on && o.max_docs.is_none_or(|m| seen < m))
@@ -266,7 +274,7 @@ pub fn delete_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
 pub fn update_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Response> {
     let t0 = Instant::now();
     let body = crate::api::body_json(req)?;
-    no_script(&body)?;
+    let script = script_of(srv, &body)?;
     let query = crate::querystring::from_url(&req.query)
         .or_else(|| body.get("query").cloned())
         .unwrap_or_else(|| json!({"match_all": {}}));
@@ -280,9 +288,35 @@ pub fn update_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
         s.total += n as u64;
         let mut lines = String::new();
         for h in &hits[..n] {
-            lines.push_str(&meta("index", &h["_index"], &h["_id"], &condition(h)));
-            lines.push_str(&h["_source"].to_string());
-            lines.push('\n');
+            let source = match &script {
+                None => Some(h["_source"].clone()),
+                Some(def) => {
+                    let meta = [
+                        ("_index", h["_index"].clone()),
+                        ("_id", h["_id"].clone()),
+                        ("_version", h["_version"].clone()),
+                    ];
+                    match crate::painless::run_update(def, h["_source"].clone(), &meta, "index")?.0 {
+                        crate::painless::Outcome::Index(src) => Some(src),
+                        crate::painless::Outcome::Delete => {
+                            lines.push_str(&meta_line("delete", &h["_index"], &h["_id"], &condition(h)));
+                            None
+                        }
+                        crate::painless::Outcome::Noop => {
+                            s.noops += 1;
+                            None
+                        }
+                    }
+                }
+            };
+            if let Some(source) = source {
+                lines.push_str(&meta_line("index", &h["_index"], &h["_id"], &condition(h)));
+                lines.push_str(&source.to_string());
+                lines.push('\n');
+            }
+        }
+        if lines.is_empty() {
+            return Ok(o.max_docs.is_none_or(|m| seen < m));
         }
         let go_on = n == 0 || bulk(srv, &lines, &mut s, &o)?;
         Ok(go_on && o.max_docs.is_none_or(|m| seen < m))
@@ -294,7 +328,7 @@ pub fn update_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
 pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
     let t0 = Instant::now();
     let body = crate::api::body_json(req)?;
-    no_script(&body)?;
+    let script = script_of(srv, &body)?;
     let missing = |what: &str| {
         EsError::new(
             400,
@@ -307,9 +341,7 @@ pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
     if source.get("remote").is_some() {
         return Err(EsError::unsupported("reindex from a remote cluster"));
     }
-    if dest.get("pipeline").is_some() {
-        return Err(EsError::unsupported("ingest pipelines"));
-    }
+    let pipeline = dest.get("pipeline").and_then(|x| x.as_str()).map(String::from);
     let from = match source.get("index") {
         Some(J::String(s)) => s.clone(),
         Some(J::Array(a)) => a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(","),
@@ -341,7 +373,10 @@ pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
     ) {
         return Err(EsError::unsupported("reindex with an external version_type"));
     }
-    let o = Options::parse(req, &body, source.get("size").and_then(|x| x.as_u64()))?;
+    let mut o = Options::parse(req, &body, source.get("size").and_then(|x| x.as_u64()))?;
+    if pipeline.is_some() {
+        o.pipeline = pipeline;
+    }
     let mut search = json!({"query": source.get("query").cloned().unwrap_or_else(|| json!({"match_all": {}}))});
     if let Some(filter) = source.get("_source") {
         search["_source"] = filter.clone();
@@ -355,11 +390,41 @@ pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
         s.total += n as u64;
         let mut lines = String::new();
         for h in &hits[..n] {
-            lines.push_str(&meta(action, &to_json, &h["_id"], ""));
-            lines.push_str(&h["_source"].to_string());
-            lines.push('\n');
+            let Some(def) = &script else {
+                lines.push_str(&meta_line(action, &to_json, &h["_id"], ""));
+                lines.push_str(&h["_source"].to_string());
+                lines.push('\n');
+                continue;
+            };
+            // the script sees the document as it will be written: it may change the destination and the id
+            let meta = [
+                ("_index", to_json.clone()),
+                ("_id", h["_id"].clone()),
+                ("_version", h["_version"].clone()),
+            ];
+            let (outcome, ctx) = crate::painless::run_update(def, h["_source"].clone(), &meta, action)?;
+            let (dest, id) = (&ctx["_index"], &ctx["_id"]);
+            if !dest.is_string() || !(id.is_string() || id.is_null()) {
+                return Err(EsError::illegal(
+                    "ctx._index must be a string and ctx._id a string or null",
+                ));
+            }
+            match outcome {
+                crate::painless::Outcome::Index(src) => {
+                    if id.is_null() {
+                        // no id: the destination assigns one
+                        lines.push_str(&format!("{{\"{action}\":{{\"_index\":{dest}}}}}\n"));
+                    } else {
+                        lines.push_str(&meta_line(action, dest, id, ""));
+                    }
+                    lines.push_str(&src.to_string());
+                    lines.push('\n');
+                }
+                crate::painless::Outcome::Delete => lines.push_str(&meta_line("delete", dest, id, "")),
+                crate::painless::Outcome::Noop => s.noops += 1,
+            }
         }
-        let go_on = n == 0 || bulk(srv, &lines, &mut s, &o)?;
+        let go_on = lines.is_empty() || bulk(srv, &lines, &mut s, &o)?;
         Ok(go_on && o.max_docs.is_none_or(|m| seen < m))
     })?;
     refresh(srv, to, &o);

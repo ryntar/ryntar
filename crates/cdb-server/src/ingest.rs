@@ -1,0 +1,1253 @@
+//! Ingest pipelines: documents are transformed by a list of processors before they are indexed.
+//!
+//! A document in a pipeline is `{"_index", "_id", "_source": {...}, "_ingest": {"timestamp"}}`. Processors
+//! address fields of `_source` by dotted path (`a.b`); `_index`, `_id`, `_routing` and `_ingest.*` are the
+//! metadata. Values may be templates (`{{field}}`).
+use crate::api::{body_json, ok, Server};
+use crate::error::{EsError, EsResult};
+use crate::http::{Request, Response};
+use serde_json::{json, Map, Value as J};
+
+/// Nested `pipeline` processors a document may go through.
+const MAX_PIPELINE_DEPTH: usize = 10;
+
+fn bad(reason: impl Into<String>) -> EsError {
+    EsError::new(400, "parse_exception", reason.into())
+}
+
+fn failed(reason: impl Into<String>) -> EsError {
+    EsError::illegal(reason.into())
+}
+
+/// What became of a document.
+pub enum Ingested {
+    /// no pipeline applies
+    Unchanged,
+    Doc {
+        index: String,
+        id: Option<String>,
+        source: Vec<u8>,
+    },
+    /// a `drop` processor removed the document
+    Dropped,
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// fields of a document
+
+const METADATA: [&str; 6] = ["_index", "_id", "_routing", "_version", "_version_type", "_ingest"];
+
+/// Splits a path into the object it starts from (`_source`, or the document itself for metadata) and the
+/// keys below it.
+fn locate(path: &str) -> (bool, Vec<&str>) {
+    let path = path
+        .strip_prefix("_source.")
+        .or_else(|| path.strip_prefix("ctx."))
+        .unwrap_or(path);
+    let parts: Vec<&str> = path.split('.').collect();
+    (METADATA.contains(&parts[0]), parts)
+}
+
+fn get<'a>(doc: &'a J, path: &str) -> Option<&'a J> {
+    let (meta, parts) = locate(path);
+    let mut cur = if meta { doc } else { &doc["_source"] };
+    for p in parts {
+        cur = match cur {
+            J::Object(o) => o.get(p)?,
+            J::Array(a) => a.get(p.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+    }
+    Some(cur)
+}
+
+fn set(doc: &mut J, path: &str, value: J) -> EsResult<()> {
+    let (meta, parts) = locate(path);
+    let mut cur = if meta { doc } else { &mut doc["_source"] };
+    for (i, p) in parts.iter().enumerate() {
+        let last = i + 1 == parts.len();
+        match cur {
+            J::Object(o) => {
+                if last {
+                    o.insert((*p).to_string(), value);
+                    return Ok(());
+                }
+                let next = o.entry((*p).to_string()).or_insert_with(|| json!({}));
+                if next.is_null() {
+                    *next = json!({});
+                }
+                cur = next;
+            }
+            J::Array(a) => {
+                let idx: usize = p.parse().map_err(|_| {
+                    failed(format!(
+                        "[{p}] is not an integer, cannot be used as an index as part of path [{path}]"
+                    ))
+                })?;
+                let len = a.len();
+                let slot = a.get_mut(idx).ok_or_else(|| {
+                    failed(format!(
+                        "[{idx}] is out of bounds for array with length [{len}] as part of path [{path}]"
+                    ))
+                })?;
+                if last {
+                    *slot = value;
+                    return Ok(());
+                }
+                cur = slot;
+            }
+            other => {
+                return Err(failed(format!(
+                    "cannot set [{p}] with parent object of type [{}] as part of path [{path}]",
+                    type_name(other)
+                )))
+            }
+        }
+    }
+    Ok(())
+}
+
+fn remove(doc: &mut J, path: &str) -> Option<J> {
+    let (meta, parts) = locate(path);
+    let mut cur = if meta { doc } else { &mut doc["_source"] };
+    for p in &parts[..parts.len() - 1] {
+        cur = match cur {
+            J::Object(o) => o.get_mut(*p)?,
+            J::Array(a) => a.get_mut(p.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+    }
+    match cur {
+        J::Object(o) => o.shift_remove(parts[parts.len() - 1]),
+        _ => None,
+    }
+}
+
+fn type_name(v: &J) -> &'static str {
+    match v {
+        J::Null => "null",
+        J::Bool(_) => "java.lang.Boolean",
+        J::Number(n) if n.is_f64() => "java.lang.Double",
+        J::Number(_) => "java.lang.Integer",
+        J::String(_) => "java.lang.String",
+        J::Array(_) => "java.util.ArrayList",
+        J::Object(_) => "java.util.HashMap",
+    }
+}
+
+fn text(v: &J) -> String {
+    match v {
+        J::String(s) => s.clone(),
+        J::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+/// A template: `{{field}}` and `{{{field}}}` are replaced by the field's value.
+fn render(template: &str, doc: &J) -> String {
+    if !template.contains("{{") {
+        return template.to_string();
+    }
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let triple = rest[start..].starts_with("{{{");
+        let (open, close) = if triple { (3, "}}}") } else { (2, "}}") };
+        match rest[start + open..].find(close) {
+            Some(end) => {
+                let name = rest[start + open..start + open + end].trim();
+                if let Some(v) = get(doc, name) {
+                    out.push_str(&text(v));
+                }
+                rest = &rest[start + open + end + close.len()..];
+            }
+            None => {
+                out.push_str(&rest[start..]);
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// A configured value: strings are templates, the rest is taken as it is.
+fn render_value(v: &J, doc: &J) -> J {
+    match v {
+        J::String(s) => J::String(render(s, doc)),
+        J::Array(a) => J::Array(a.iter().map(|x| render_value(x, doc)).collect()),
+        J::Object(o) => J::Object(o.iter().map(|(k, x)| (k.clone(), render_value(x, doc))).collect()),
+        other => other.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// processors
+
+enum Step {
+    Next,
+    Drop,
+}
+
+struct Cx<'a> {
+    srv: &'a Server,
+    depth: usize,
+}
+
+fn opt_str<'a>(cfg: &'a J, key: &str) -> Option<&'a str> {
+    cfg.get(key).and_then(|x| x.as_str())
+}
+
+fn need_str<'a>(kind: &str, cfg: &'a J, key: &str) -> EsResult<&'a str> {
+    opt_str(cfg, key).ok_or_else(|| bad(format!("[{key}] required property is missing")).with_processor(kind))
+}
+
+fn flag(cfg: &J, key: &str, default: bool) -> bool {
+    cfg.get(key).and_then(|x| x.as_bool()).unwrap_or(default)
+}
+
+trait Tagged {
+    fn with_processor(self, kind: &str) -> Self;
+}
+
+impl Tagged for EsError {
+    fn with_processor(mut self, kind: &str) -> Self {
+        self.extra.push(("processor_type".into(), J::String(kind.into())));
+        self
+    }
+}
+
+/// The value of a field a processor reads; `None` when it is absent and that is acceptable.
+fn read<'a>(doc: &'a J, field: &str, ignore_missing: bool) -> EsResult<Option<&'a J>> {
+    match get(doc, field) {
+        Some(J::Null) | None if ignore_missing => Ok(None),
+        Some(J::Null) => Err(failed(format!("field [{field}] is null, cannot process it."))),
+        None => Err(failed(format!("field [{field}] not present as part of path [{field}]"))),
+        Some(v) => Ok(Some(v)),
+    }
+}
+
+/// Applies `f` to a string field (or to each string of an array), writing to `target_field`.
+fn map_string(doc: &mut J, cfg: &J, kind: &str, f: impl Fn(&str) -> EsResult<J>) -> EsResult<()> {
+    let field = need_str(kind, cfg, "field")?;
+    let Some(v) = read(doc, field, flag(cfg, "ignore_missing", false))? else {
+        return Ok(());
+    };
+    let one = |x: &J| -> EsResult<J> {
+        match x {
+            J::String(s) => f(s),
+            other => Err(failed(format!(
+                "field [{field}] of type [{}] cannot be cast to [java.lang.String]",
+                type_name(other)
+            ))),
+        }
+    };
+    let out = match v {
+        J::Array(a) => J::Array(a.iter().map(one).collect::<EsResult<_>>()?),
+        other => one(other)?,
+    };
+    set(doc, opt_str(cfg, "target_field").unwrap_or(field), out)
+}
+
+fn convert(v: &J, to: &str, field: &str) -> EsResult<J> {
+    let fail = || failed(format!("unable to convert [{}] to {to}", text(v)));
+    let s = text(v);
+    Ok(match to {
+        "integer" | "long" => match v {
+            J::Number(n) if n.is_i64() || n.is_u64() => v.clone(),
+            J::Number(n) => J::from(n.as_f64().unwrap_or(0.0) as i64),
+            _ => {
+                let t = s.trim();
+                let parsed = match t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                    Some(hex) => i64::from_str_radix(hex, 16).ok(),
+                    None => t.parse::<i64>().ok(),
+                };
+                J::from(parsed.ok_or_else(fail)?)
+            }
+        },
+        "float" | "double" => match v {
+            J::Number(n) => serde_json::Number::from_f64(n.as_f64().unwrap_or(0.0))
+                .map(J::Number)
+                .unwrap_or(J::Null),
+            _ => serde_json::Number::from_f64(s.trim().parse::<f64>().map_err(|_| fail())?)
+                .map(J::Number)
+                .ok_or_else(fail)?,
+        },
+        "boolean" => match s.to_ascii_lowercase().as_str() {
+            "true" => J::Bool(true),
+            "false" => J::Bool(false),
+            _ => {
+                return Err(failed(format!(
+                    "[{s}] is not a boolean value, cannot convert to boolean"
+                )))
+            }
+        },
+        "string" => J::String(s),
+        "auto" => {
+            if let Ok(i) = s.trim().parse::<i64>() {
+                J::from(i)
+            } else if let Ok(f) = s.trim().parse::<f64>() {
+                serde_json::Number::from_f64(f).map(J::Number).unwrap_or(J::String(s))
+            } else if s == "true" || s == "false" {
+                J::Bool(s == "true")
+            } else {
+                J::String(s)
+            }
+        }
+        other => {
+            return Err(bad(format!(
+                "[type] type [{other}] not supported, cannot convert field [{field}].",
+            )))
+        }
+    })
+}
+
+/// `{{field}}`-less dissect: `%{a} %{b}` with literal delimiters; `%{}` and `%{?name}` skip, `%{+name}` appends.
+fn dissect(pattern: &str, input: &str, sep: &str) -> EsResult<Vec<(String, String)>> {
+    // split the pattern into literals and keys
+    let mut parts: Vec<(String, Option<String>)> = Vec::new();
+    let mut rest = pattern;
+    while !rest.is_empty() {
+        match rest.find("%{") {
+            Some(0) => {
+                let end = rest
+                    .find('}')
+                    .ok_or_else(|| bad("Unable to parse pattern: missing [}]"))?;
+                parts.push((String::new(), Some(rest[2..end].to_string())));
+                rest = &rest[end + 1..];
+            }
+            Some(i) => {
+                parts.push((rest[..i].to_string(), None));
+                rest = &rest[i..];
+            }
+            None => {
+                parts.push((rest.to_string(), None));
+                rest = "";
+            }
+        }
+    }
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut pos = 0usize;
+    let mismatch = || {
+        failed(format!(
+            "Unable to find match for dissect pattern: {pattern} against source: {input}"
+        ))
+    };
+    let mut i = 0;
+    while i < parts.len() {
+        match &parts[i] {
+            (lit, None) => {
+                if !input[pos..].starts_with(lit.as_str()) {
+                    return Err(mismatch());
+                }
+                pos += lit.len();
+            }
+            (_, Some(key)) => {
+                // the value runs up to the next literal (or to the end)
+                let next_lit = parts[i + 1..]
+                    .iter()
+                    .find_map(|p| p.1.is_none().then_some(p.0.as_str()));
+                let end = match (next_lit, parts.get(i + 1)) {
+                    (Some(lit), Some((_, None))) => pos + input[pos..].find(lit).ok_or_else(mismatch)?,
+                    (_, Some((_, Some(_)))) => {
+                        return Err(bad("Unable to parse pattern: two keys need a delimiter between them"))
+                    }
+                    _ => input.len(),
+                };
+                let value = &input[pos..end];
+                pos = end;
+                let key = key.trim_end_matches("->");
+                if let Some(name) = key.strip_prefix('+') {
+                    match out.iter_mut().find(|(k, _)| k == name) {
+                        Some((_, v)) => {
+                            v.push_str(sep);
+                            v.push_str(value);
+                        }
+                        None => out.push((name.to_string(), value.to_string())),
+                    }
+                } else if !key.is_empty() && !key.starts_with('?') {
+                    out.push((key.to_string(), value.to_string()));
+                }
+                // `->` swallows repeated delimiters after the value
+                if parts[i].1.as_deref().is_some_and(|k| k.ends_with("->")) {
+                    if let Some(lit) = next_lit.filter(|l| !l.is_empty()) {
+                        while input[pos..].starts_with(lit) && input[pos + lit.len()..].starts_with(lit) {
+                            pos += lit.len();
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    if pos != input.len() {
+        return Err(mismatch());
+    }
+    Ok(out)
+}
+
+/// The condition of a processor (`if`): a Painless expression over the document.
+fn condition(src: &str, doc: &J) -> EsResult<bool> {
+    let program = crate::painless::compile(src)?;
+    // ctx is the source with the metadata next to its fields, as in an ingest script
+    let mut ctx = doc["_source"].as_object().cloned().unwrap_or_default();
+    for k in METADATA {
+        if let Some(v) = doc.get(k) {
+            ctx.insert(k.to_string(), v.clone());
+        }
+    }
+    match program
+        .run(vec![("ctx", crate::painless::V::from_json(&J::Object(ctx)))])?
+        .to_json()
+    {
+        J::Bool(b) => Ok(b),
+        other => Err(failed(format!("[if] must return a boolean, got [{other}]"))),
+    }
+}
+
+fn run_processors(list: &[J], doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
+    for p in list {
+        let (kind, cfg) = p
+            .as_object()
+            .and_then(|o| o.iter().next())
+            .ok_or_else(|| bad("a processor must be an object with one key"))?;
+        if let Some(cond) = opt_str(cfg, "if") {
+            if !condition(cond, doc)? {
+                continue;
+            }
+        }
+        match run_one(kind, cfg, doc, cx) {
+            Ok(Step::Drop) => return Ok(Step::Drop),
+            Ok(Step::Next) => {}
+            Err(e) => {
+                if flag(cfg, "ignore_failure", false) {
+                    continue;
+                }
+                match cfg.get("on_failure").and_then(|x| x.as_array()) {
+                    Some(handlers) => {
+                        let _ = set(doc, "_ingest.on_failure_message", J::String(e.reason.clone()));
+                        let _ = set(doc, "_ingest.on_failure_processor_type", J::String(kind.clone()));
+                        if let Some(tag) = opt_str(cfg, "tag") {
+                            let _ = set(doc, "_ingest.on_failure_processor_tag", J::String(tag.into()));
+                        }
+                        if let Step::Drop = run_processors(handlers, doc, cx)? {
+                            return Ok(Step::Drop);
+                        }
+                    }
+                    None => return Err(e.with_processor(kind)),
+                }
+            }
+        }
+    }
+    Ok(Step::Next)
+}
+
+fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
+    let ignore_missing = flag(cfg, "ignore_missing", false);
+    match kind {
+        "set" => {
+            let field = render(need_str(kind, cfg, "field")?, doc);
+            let value = match (cfg.get("value"), opt_str(cfg, "copy_from")) {
+                (Some(v), None) => render_value(v, doc),
+                (None, Some(from)) => get(doc, from).cloned().unwrap_or(J::Null),
+                _ => return Err(bad("[value] required property is missing")),
+            };
+            if !flag(cfg, "override", true) && get(doc, &field).is_some_and(|v| !v.is_null()) {
+                return Ok(Step::Next);
+            }
+            if flag(cfg, "ignore_empty_value", false) && (value.is_null() || value.as_str() == Some("")) {
+                return Ok(Step::Next);
+            }
+            set(doc, &field, value)?;
+        }
+        "remove" => {
+            if let Some(keep) = cfg.get("keep") {
+                let keep: Vec<String> = match keep {
+                    J::String(s) => vec![s.clone()],
+                    J::Array(a) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
+                    _ => vec![],
+                };
+                if let Some(src) = doc["_source"].as_object_mut() {
+                    src.retain(|k, _| keep.iter().any(|f| f == k || f.starts_with(&format!("{k}."))));
+                }
+                return Ok(Step::Next);
+            }
+            let fields: Vec<String> = match cfg.get("field") {
+                Some(J::String(s)) => vec![s.clone()],
+                Some(J::Array(a)) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
+                _ => return Err(bad("[field] required property is missing")),
+            };
+            for f in fields {
+                let f = render(&f, doc);
+                if remove(doc, &f).is_none() && !ignore_missing {
+                    return Err(failed(format!("field [{f}] not present as part of path [{f}]")));
+                }
+            }
+        }
+        "rename" => {
+            let (from, to) = (
+                render(need_str(kind, cfg, "field")?, doc),
+                render(need_str(kind, cfg, "target_field")?, doc),
+            );
+            if get(doc, &from).is_none() {
+                if ignore_missing {
+                    return Ok(Step::Next);
+                }
+                return Err(failed(format!("field [{from}] doesn't exist")));
+            }
+            if get(doc, &to).is_some() && !flag(cfg, "override", false) {
+                return Err(failed(format!("field [{to}] already exists")));
+            }
+            let v = remove(doc, &from).unwrap_or(J::Null);
+            set(doc, &to, v)?;
+        }
+        "convert" => {
+            let field = need_str(kind, cfg, "field")?;
+            let to = need_str(kind, cfg, "type")?;
+            let Some(v) = read(doc, field, ignore_missing)? else {
+                return Ok(Step::Next);
+            };
+            let out = match v {
+                J::Array(a) => J::Array(a.iter().map(|x| convert(x, to, field)).collect::<EsResult<_>>()?),
+                other => convert(other, to, field)?,
+            };
+            set(doc, opt_str(cfg, "target_field").unwrap_or(field), out)?;
+        }
+        "lowercase" => map_string(doc, cfg, kind, |s| Ok(J::String(s.to_lowercase())))?,
+        "uppercase" => map_string(doc, cfg, kind, |s| Ok(J::String(s.to_uppercase())))?,
+        "trim" => map_string(doc, cfg, kind, |s| Ok(J::String(s.trim().to_string())))?,
+        "urldecode" => map_string(doc, cfg, kind, |s| {
+            let mut out = Vec::with_capacity(s.len());
+            let b = s.as_bytes();
+            let mut i = 0;
+            while i < b.len() {
+                match b[i] {
+                    b'%' if i + 3 <= b.len() => match u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                        Ok(v) => {
+                            out.push(v);
+                            i += 2;
+                        }
+                        Err(_) => out.push(b'%'),
+                    },
+                    b'+' => out.push(b' '),
+                    c => out.push(c),
+                }
+                i += 1;
+            }
+            Ok(J::String(String::from_utf8_lossy(&out).into_owned()))
+        })?,
+        "html_strip" => map_string(doc, cfg, kind, |s| {
+            let mut out = String::with_capacity(s.len());
+            let mut in_tag = false;
+            for c in s.chars() {
+                match c {
+                    '<' => in_tag = true,
+                    '>' if in_tag => in_tag = false,
+                    c if !in_tag => out.push(c),
+                    _ => {}
+                }
+            }
+            Ok(J::String(out))
+        })?,
+        "bytes" => map_string(doc, cfg, kind, |s| {
+            let t = s.trim().to_ascii_lowercase();
+            let split = t.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(t.len());
+            let n: f64 = t[..split].trim().parse().map_err(|_| {
+                failed(format!(
+                    "failed to parse setting [{s}] with value [{s}] as a size in bytes"
+                ))
+            })?;
+            let mult = match t[split..].trim() {
+                "" | "b" => 1.0,
+                "k" | "kb" => 1024.0,
+                "m" | "mb" => 1024.0 * 1024.0,
+                "g" | "gb" => 1024.0 * 1024.0 * 1024.0,
+                "t" | "tb" => 1024.0f64.powi(4),
+                "p" | "pb" => 1024.0f64.powi(5),
+                other => return Err(failed(format!("failed to parse [{s}]: unknown unit [{other}]"))),
+            };
+            Ok(J::from((n * mult) as i64))
+        })?,
+        "gsub" => {
+            let re = regex::Regex::new(need_str(kind, cfg, "pattern")?)
+                .map_err(|e| bad(format!("[pattern] Invalid regex pattern. {e}")))?;
+            let replacement = need_str(kind, cfg, "replacement")?
+                .replace("$", "$$")
+                .replace("\\", "$");
+            map_string(doc, cfg, kind, |s| {
+                Ok(J::String(re.replace_all(s, replacement.as_str()).into_owned()))
+            })?
+        }
+        "split" => {
+            let re = regex::Regex::new(need_str(kind, cfg, "separator")?)
+                .map_err(|e| bad(format!("[separator] Invalid regex pattern. {e}")))?;
+            let keep_trailing = flag(cfg, "preserve_trailing", false);
+            map_string(doc, cfg, kind, |s| {
+                let mut parts: Vec<&str> = re.split(s).collect();
+                if !keep_trailing {
+                    while parts.last() == Some(&"") && parts.len() > 1 {
+                        parts.pop();
+                    }
+                }
+                Ok(J::Array(parts.into_iter().map(|p| J::String(p.to_string())).collect()))
+            })?
+        }
+        "join" => {
+            let field = need_str(kind, cfg, "field")?;
+            let sep = need_str(kind, cfg, "separator")?;
+            let v = get(doc, field)
+                .ok_or_else(|| failed(format!("field [{field}] not present as part of path [{field}]")))?;
+            let a = v.as_array().ok_or_else(|| {
+                failed(format!(
+                    "field [{field}] of type [{}] cannot be cast to [java.util.List]",
+                    type_name(v)
+                ))
+            })?;
+            let joined = a.iter().map(text).collect::<Vec<_>>().join(sep);
+            set(doc, opt_str(cfg, "target_field").unwrap_or(field), J::String(joined))?;
+        }
+        "append" => {
+            let field = render(need_str(kind, cfg, "field")?, doc);
+            let value = render_value(
+                cfg.get("value")
+                    .ok_or_else(|| bad("[value] required property is missing"))?,
+                doc,
+            );
+            let add: Vec<J> = match value {
+                J::Array(a) => a,
+                other => vec![other],
+            };
+            let mut list = match get(doc, &field) {
+                None | Some(J::Null) => Vec::new(),
+                Some(J::Array(a)) => a.clone(),
+                Some(other) => vec![other.clone()],
+            };
+            let allow_duplicates = flag(cfg, "allow_duplicates", true);
+            for v in add {
+                if allow_duplicates || !list.contains(&v) {
+                    list.push(v);
+                }
+            }
+            set(doc, &field, J::Array(list))?;
+        }
+        "date" => {
+            let field = need_str(kind, cfg, "field")?;
+            let formats: Vec<&str> = cfg
+                .get("formats")
+                .and_then(|x| x.as_array())
+                .ok_or_else(|| bad("[formats] required property is missing"))?
+                .iter()
+                .filter_map(|x| x.as_str())
+                .collect();
+            let v = get(doc, field)
+                .cloned()
+                .ok_or_else(|| failed(format!("field [{field}] not present as part of path [{field}]")))?;
+            let zone = match opt_str(cfg, "timezone") {
+                Some(z) => crate::tz::Zone::parse(z).ok_or_else(|| failed(format!("unknown time-zone ID: {z}")))?,
+                None => crate::tz::Zone::UTC,
+            };
+            let mut parsed = None;
+            for f in &formats {
+                let format = match *f {
+                    "ISO8601" => "strict_date_optional_time",
+                    "UNIX" => "epoch_second",
+                    "UNIX_MS" => "epoch_millis",
+                    other => other,
+                };
+                let opts = crate::datemath::DateOpts {
+                    format: Some(format.to_string()),
+                    zone: zone.clone(),
+                    now: 0,
+                };
+                let candidate = match (&v, format) {
+                    (J::String(s), "epoch_second") => s.trim().parse::<f64>().ok().map(|x| (x * 1000.0) as i64),
+                    (J::String(s), "epoch_millis") => s.trim().parse::<i64>().ok(),
+                    (J::Number(n), "epoch_second") => n.as_f64().map(|x| (x * 1000.0) as i64),
+                    (J::Number(n), "epoch_millis") => n.as_i64(),
+                    (J::String(s), _) if !s.starts_with("now") && !s.contains("||") => {
+                        crate::datemath::resolve(&J::String(s.clone()), false, &opts).ok()
+                    }
+                    _ => None,
+                };
+                if candidate.is_some() {
+                    parsed = candidate;
+                    break;
+                }
+            }
+            let ms = parsed.ok_or_else(|| failed(format!("unable to parse date [{}]", text(&v))))?;
+            let out_format = opt_str(cfg, "output_format");
+            let rendered = crate::datemath::format_date(out_format, ms, &crate::tz::Zone::UTC);
+            set(
+                doc,
+                opt_str(cfg, "target_field").unwrap_or("@timestamp"),
+                J::String(rendered),
+            )?;
+        }
+        "script" => {
+            let def = cx.srv.script_def(cfg)?;
+            let (program, params) = crate::painless::parse(&def)?;
+            // ctx: the source fields with the metadata next to them
+            let mut ctx = doc["_source"].as_object().cloned().unwrap_or_default();
+            for k in METADATA {
+                if let Some(v) = doc.get(k) {
+                    ctx.insert(k.to_string(), v.clone());
+                }
+            }
+            let ctx = crate::painless::V::from_json(&J::Object(ctx));
+            program.run(vec![
+                ("ctx", ctx.clone()),
+                ("params", crate::painless::V::from_json(&params)),
+            ])?;
+            let J::Object(mut after) = ctx.to_json() else {
+                return Err(failed("ctx must stay an object"));
+            };
+            for k in METADATA {
+                match after.shift_remove(k) {
+                    Some(v) => doc[k] = v,
+                    None => {
+                        if let Some(o) = doc.as_object_mut() {
+                            o.shift_remove(k);
+                        }
+                    }
+                }
+            }
+            doc["_source"] = J::Object(after);
+        }
+        "drop" => return Ok(Step::Drop),
+        "fail" => {
+            let message = render(need_str(kind, cfg, "message")?, doc);
+            return Err(EsError::new(500, "fail_processor_exception", message));
+        }
+        "pipeline" => {
+            let name = render(need_str(kind, cfg, "name")?, doc);
+            if cx.depth >= MAX_PIPELINE_DEPTH {
+                return Err(failed(format!(
+                    "Max pipeline depth [{MAX_PIPELINE_DEPTH}] exceeded when calling pipeline [{name}]"
+                )));
+            }
+            match cx.srv.meta("pipelines").get(&name) {
+                Some(p) => {
+                    let inner = Cx {
+                        srv: cx.srv,
+                        depth: cx.depth + 1,
+                    };
+                    return run_pipeline(p, doc, &inner);
+                }
+                None if flag(cfg, "ignore_missing_pipeline", false) => {}
+                None => {
+                    return Err(failed(format!(
+                        "Pipeline processor configured for non-existent pipeline [{name}]"
+                    )))
+                }
+            }
+        }
+        "foreach" => {
+            let field = need_str(kind, cfg, "field")?;
+            let inner = cfg
+                .get("processor")
+                .ok_or_else(|| bad("[processor] required property is missing"))?;
+            let Some(v) = read(doc, field, ignore_missing)? else {
+                return Ok(Step::Next);
+            };
+            let items = v.as_array().cloned().ok_or_else(|| {
+                failed(format!(
+                    "field [{field}] of type [{}] cannot be cast to [java.util.List]",
+                    type_name(v)
+                ))
+            })?;
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                set(doc, "_ingest._value", item)?;
+                run_processors(std::slice::from_ref(inner), doc, cx)?;
+                out.push(get(doc, "_ingest._value").cloned().unwrap_or(J::Null));
+            }
+            remove(doc, "_ingest._value");
+            set(doc, field, J::Array(out))?;
+        }
+        "json" => {
+            let field = need_str(kind, cfg, "field")?;
+            let Some(v) = read(doc, field, false)? else {
+                return Ok(Step::Next);
+            };
+            let parsed: J = match v {
+                J::String(s) => serde_json::from_str(s).map_err(|e| failed(format!("Unrecognized token: {e}")))?,
+                other => other.clone(),
+            };
+            if flag(cfg, "add_to_root", false) {
+                let o = parsed
+                    .as_object()
+                    .ok_or_else(|| failed("cannot add non-map fields to root of document"))?;
+                for (k, x) in o {
+                    set(doc, k, x.clone())?;
+                }
+            } else {
+                set(doc, opt_str(cfg, "target_field").unwrap_or(field), parsed)?;
+            }
+        }
+        "kv" => {
+            let field = need_str(kind, cfg, "field")?;
+            let (field_split, value_split) = (need_str(kind, cfg, "field_split")?, need_str(kind, cfg, "value_split")?);
+            let fs = regex::Regex::new(field_split).map_err(|e| bad(format!("[field_split] {e}")))?;
+            let vs = regex::Regex::new(value_split).map_err(|e| bad(format!("[value_split] {e}")))?;
+            let Some(v) = read(doc, field, ignore_missing)? else {
+                return Ok(Step::Next);
+            };
+            let s = text(v);
+            let prefix = opt_str(cfg, "prefix").unwrap_or("");
+            let target = opt_str(cfg, "target_field");
+            let wanted = |k: &str| -> bool {
+                let list = |key: &str| cfg.get(key).and_then(|x| x.as_array());
+                list("include_keys").is_none_or(|a| a.iter().any(|x| x.as_str() == Some(k)))
+                    && !list("exclude_keys").is_some_and(|a| a.iter().any(|x| x.as_str() == Some(k)))
+            };
+            for pair in fs.split(&s) {
+                let mut kv = vs.splitn(pair, 2);
+                let (Some(k), Some(val)) = (kv.next(), kv.next()) else {
+                    return Err(failed(format!(
+                        "field [{field}] does not contain value_split [{value_split}]"
+                    )));
+                };
+                if !wanted(k) {
+                    continue;
+                }
+                let path = match target {
+                    Some(t) => format!("{t}.{prefix}{k}"),
+                    None => format!("{prefix}{k}"),
+                };
+                set(doc, &path, J::String(val.to_string()))?;
+            }
+        }
+        "dissect" => {
+            let field = need_str(kind, cfg, "field")?;
+            let pattern = need_str(kind, cfg, "pattern")?;
+            let Some(v) = read(doc, field, ignore_missing)? else {
+                return Ok(Step::Next);
+            };
+            let s = text(v);
+            for (k, val) in dissect(pattern, &s, opt_str(cfg, "append_separator").unwrap_or(""))? {
+                set(doc, &k, J::String(val))?;
+            }
+        }
+        "csv" => {
+            let field = need_str(kind, cfg, "field")?;
+            let targets: Vec<&str> = match cfg.get("target_fields") {
+                Some(J::Array(a)) => a.iter().filter_map(|x| x.as_str()).collect(),
+                Some(J::String(s)) => vec![s.as_str()],
+                _ => return Err(bad("[target_fields] required property is missing")),
+            };
+            let sep = opt_str(cfg, "separator").unwrap_or(",").chars().next().unwrap_or(',');
+            let quote = opt_str(cfg, "quote").unwrap_or("\"").chars().next().unwrap_or('"');
+            let Some(v) = read(doc, field, ignore_missing)? else {
+                return Ok(Step::Next);
+            };
+            let s = text(v);
+            let mut cells = Vec::new();
+            let (mut cur, mut quoted) = (String::new(), false);
+            let mut chars = s.chars().peekable();
+            while let Some(c) = chars.next() {
+                if c == quote {
+                    if quoted && chars.peek() == Some(&quote) {
+                        cur.push(quote);
+                        chars.next();
+                    } else {
+                        quoted = !quoted;
+                    }
+                } else if c == sep && !quoted {
+                    cells.push(std::mem::take(&mut cur));
+                } else {
+                    cur.push(c);
+                }
+            }
+            cells.push(cur);
+            let trim = flag(cfg, "trim", false);
+            for (name, cell) in targets.iter().zip(cells) {
+                let cell = if trim { cell.trim().to_string() } else { cell };
+                if cell.is_empty() {
+                    if let Some(e) = cfg.get("empty_value") {
+                        set(doc, name, e.clone())?;
+                    }
+                } else {
+                    set(doc, name, J::String(cell))?;
+                }
+            }
+        }
+        "dot_expander" => {
+            let field = need_str(kind, cfg, "field")?;
+            let fields: Vec<String> = if field == "*" {
+                doc["_source"]
+                    .as_object()
+                    .map(|o| o.keys().filter(|k| k.contains('.')).cloned().collect())
+                    .unwrap_or_default()
+            } else {
+                vec![field.to_string()]
+            };
+            for f in fields {
+                if let Some(v) = doc["_source"].as_object_mut().and_then(|o| o.shift_remove(&f)) {
+                    set(doc, &f, v)?;
+                }
+            }
+        }
+        "sort" => {
+            let field = need_str(kind, cfg, "field")?;
+            let desc = opt_str(cfg, "order") == Some("desc");
+            let v = get(doc, field)
+                .ok_or_else(|| failed(format!("field [{field}] not present as part of path [{field}]")))?;
+            let mut a = v.as_array().cloned().ok_or_else(|| {
+                failed(format!(
+                    "field [{field}] of type [{}] cannot be cast to [java.util.List]",
+                    type_name(v)
+                ))
+            })?;
+            a.sort_by(|x, y| match (x.as_f64(), y.as_f64()) {
+                (Some(p), Some(q)) => p.partial_cmp(&q).unwrap_or(std::cmp::Ordering::Equal),
+                _ => text(x).cmp(&text(y)),
+            });
+            if desc {
+                a.reverse();
+            }
+            set(doc, opt_str(cfg, "target_field").unwrap_or(field), J::Array(a))?;
+        }
+        other => {
+            return Err(bad(format!("No processor type exists with name [{other}]")));
+        }
+    }
+    Ok(Step::Next)
+}
+
+fn run_pipeline(pipeline: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
+    let empty = Vec::new();
+    let processors = pipeline.get("processors").and_then(|x| x.as_array()).unwrap_or(&empty);
+    match run_processors(processors, doc, cx) {
+        Ok(step) => Ok(step),
+        Err(e) => match pipeline.get("on_failure").and_then(|x| x.as_array()) {
+            Some(handlers) => {
+                let _ = set(doc, "_ingest.on_failure_message", J::String(e.reason.clone()));
+                if let Some((_, kind)) = e.extra.iter().find(|(k, _)| k == "processor_type") {
+                    let _ = set(doc, "_ingest.on_failure_processor_type", kind.clone());
+                }
+                run_processors(handlers, doc, cx)
+            }
+            None => Err(e),
+        },
+    }
+}
+
+const KNOWN: [&str; 26] = [
+    "set",
+    "remove",
+    "rename",
+    "convert",
+    "lowercase",
+    "uppercase",
+    "trim",
+    "urldecode",
+    "html_strip",
+    "bytes",
+    "gsub",
+    "split",
+    "join",
+    "append",
+    "date",
+    "script",
+    "drop",
+    "fail",
+    "pipeline",
+    "foreach",
+    "json",
+    "kv",
+    "dissect",
+    "csv",
+    "dot_expander",
+    "sort",
+];
+
+/// Checks a pipeline definition: its shape and that every processor type exists.
+fn validate(def: &J) -> EsResult<()> {
+    let o = def.as_object().ok_or_else(|| bad("a pipeline must be an object"))?;
+    for k in o.keys() {
+        if !matches!(
+            k.as_str(),
+            "description" | "processors" | "on_failure" | "version" | "_meta" | "deprecated"
+        ) {
+            return Err(bad(format!(
+                "pipeline [{k}] doesn't support one or more provided configuration parameters [{k}]"
+            )));
+        }
+    }
+    fn check(list: Option<&J>, what: &str) -> EsResult<()> {
+        let Some(list) = list else { return Ok(()) };
+        let a = list
+            .as_array()
+            .ok_or_else(|| bad(format!("[{what}] property isn't a list")))?;
+        for p in a {
+            let (kind, cfg) = p
+                .as_object()
+                .filter(|o| o.len() == 1)
+                .and_then(|o| o.iter().next())
+                .ok_or_else(|| bad("a processor must be an object with exactly one key"))?;
+            if !KNOWN.contains(&kind.as_str()) {
+                return Err(bad(format!("No processor type exists with name [{kind}]")).with_processor(kind));
+            }
+            if !cfg.is_object() {
+                return Err(bad(format!("processor [{kind}] must be configured with an object")));
+            }
+            if let Some(c) = cfg.get("if").and_then(|x| x.as_str()) {
+                crate::painless::compile(c)?;
+            }
+            if kind == "script" && cfg.get("id").is_none() {
+                crate::painless::parse(cfg)?;
+            }
+            if kind == "foreach" {
+                check(cfg.get("processor").map(|p| json!([p])).as_ref(), "processor")?;
+            }
+            check(cfg.get("on_failure"), "on_failure")?;
+        }
+        Ok(())
+    }
+    if !o.contains_key("processors") {
+        return Err(bad("[processors] required property is missing"));
+    }
+    check(o.get("processors"), "processors")?;
+    check(o.get("on_failure"), "on_failure")
+}
+
+fn new_doc(index: &str, id: Option<&str>, source: J) -> J {
+    let now = crate::datemath::format_date(None, crate::util::now_ms() as i64, &crate::tz::Zone::UTC);
+    let mut d = Map::new();
+    d.insert("_index".into(), J::String(index.into()));
+    d.insert("_id".into(), id.map_or(J::Null, |i| J::String(i.into())));
+    d.insert("_source".into(), source);
+    d.insert("_ingest".into(), json!({ "timestamp": now }));
+    J::Object(d)
+}
+
+/// The pipelines that apply to a document written to `index`: the one named in the request (or the index's
+/// `default_pipeline`), then the index's `final_pipeline`.
+fn pipelines_for(srv: &Server, requested: Option<&str>, index: &str) -> Vec<String> {
+    let setting = |key: &str| -> Option<String> {
+        let cat = srv.cat();
+        let i = cat.indices.get(index)?;
+        let s = i.settings.read().ok()?;
+        s.raw
+            .get(key)
+            .and_then(|x| x.as_str())
+            .filter(|p| !p.is_empty() && *p != "_none")
+            .map(String::from)
+    };
+    let mut out = Vec::new();
+    match requested {
+        Some("_none") => {}
+        Some(p) => out.push(p.to_string()),
+        None => out.extend(setting("index.default_pipeline")),
+    }
+    out.extend(setting("index.final_pipeline"));
+    out
+}
+
+/// Whether any pipeline can apply to a write request without one named in it: some index has a default or
+/// final pipeline. Lets the write paths skip ingest entirely in the common case.
+pub fn any_index_pipeline(srv: &Server) -> bool {
+    srv.cat().indices.values().any(|i| {
+        i.settings
+            .read()
+            .is_ok_and(|s| s.raw.get("index.default_pipeline").is_some() || s.raw.get("index.final_pipeline").is_some())
+    })
+}
+
+/// Runs the pipelines that apply to one document.
+pub fn apply(
+    srv: &Server,
+    requested: Option<&str>,
+    index: &str,
+    id: Option<&str>,
+    source: &[u8],
+) -> EsResult<Ingested> {
+    let names = pipelines_for(srv, requested, index);
+    if names.is_empty() {
+        return Ok(Ingested::Unchanged);
+    }
+    let src: J = serde_json::from_slice(source)
+        .map_err(|e| EsError::document_parsing(format!("[1:{}] failed to parse: {e}", e.column())))?;
+    let mut doc = new_doc(index, id, src);
+    let stored = srv.meta("pipelines");
+    let cx = Cx { srv, depth: 0 };
+    for name in names {
+        let p = stored
+            .get(&name)
+            .ok_or_else(|| EsError::illegal(format!("pipeline with id [{name}] does not exist")))?;
+        if let Step::Drop = run_pipeline(p, &mut doc, &cx)? {
+            return Ok(Ingested::Dropped);
+        }
+    }
+    let index = doc["_index"]
+        .as_str()
+        .ok_or_else(|| failed("_index must be a string"))?
+        .to_string();
+    let id = match &doc["_id"] {
+        J::String(s) => Some(s.clone()),
+        J::Null => None,
+        other => Some(other.to_string()),
+    };
+    let source = serde_json::to_vec(&doc["_source"]).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
+    Ok(Ingested::Doc { index, id, source })
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// API
+
+/// `PUT|GET|DELETE /_ingest/pipeline[/{id}]`, `POST /_ingest/pipeline[/{id}]/_simulate`.
+pub fn route(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> {
+    match (req.method.as_str(), parts) {
+        ("GET" | "POST", ["_simulate"]) => simulate(srv, req, None),
+        ("GET" | "POST", [id, "_simulate"]) => simulate(srv, req, Some(id)),
+        ("PUT", [id]) => {
+            let body = body_json(req)?;
+            validate(&body)?;
+            if let Some(v) = req.param("if_version").and_then(|x| x.parse::<i64>().ok()) {
+                let current = srv.meta("pipelines").get(*id).and_then(|p| p["version"].as_i64());
+                if current != Some(v) {
+                    return Err(EsError::illegal(format!(
+                        "version conflict, required version [{v}] for pipeline [{id}] but current version is [{}]",
+                        current.map_or("null".to_string(), |c| c.to_string())
+                    )));
+                }
+            }
+            srv.meta_put("pipelines", id, body)?;
+            ok(json!({"acknowledged": true}))
+        }
+        ("GET", []) => ok(J::Object(srv.meta("pipelines").into_iter().collect())),
+        ("GET", [pattern]) => {
+            let found: Map<String, J> = srv
+                .meta("pipelines")
+                .into_iter()
+                .filter(|(name, _)| pattern.split(',').any(|p| p == name || crate::util::wildcard(p, name)))
+                .collect();
+            if found.is_empty() && !pattern.contains('*') {
+                return Ok(Response::json(404, b"{}".to_vec()));
+            }
+            ok(J::Object(found))
+        }
+        ("DELETE", [pattern]) => {
+            let names: Vec<String> = srv
+                .meta("pipelines")
+                .into_keys()
+                .filter(|name| *pattern == name || crate::util::wildcard(pattern, name))
+                .collect();
+            if names.is_empty() && !pattern.contains('*') {
+                return Err(EsError::new(
+                    404,
+                    "resource_not_found_exception",
+                    format!("pipeline [{pattern}] is missing"),
+                ));
+            }
+            for n in names {
+                srv.meta_delete("pipelines", &n)?;
+            }
+            ok(json!({"acknowledged": true}))
+        }
+        (m, _) => Err(EsError::new(
+            405,
+            "illegal_argument_exception",
+            format!("Incorrect HTTP method for uri [{}] and method [{m}]", req.path),
+        )),
+    }
+}
+
+fn simulate(srv: &Server, req: &Request, id: Option<&str>) -> EsResult<Response> {
+    let body = body_json(req)?;
+    let pipeline = match (id, body.get("pipeline")) {
+        (Some(id), _) => srv.meta("pipelines").get(id).cloned().ok_or_else(|| {
+            EsError::new(
+                404,
+                "resource_not_found_exception",
+                format!("pipeline [{id}] does not exist"),
+            )
+        })?,
+        (None, Some(p)) => {
+            validate(p)?;
+            p.clone()
+        }
+        (None, None) => return Err(bad("required property [pipeline] is missing")),
+    };
+    let docs = body
+        .get("docs")
+        .and_then(|x| x.as_array())
+        .ok_or_else(|| bad("[docs] required property is missing"))?;
+    let cx = Cx { srv, depth: 0 };
+    let mut out = Vec::with_capacity(docs.len());
+    for d in docs {
+        let source = d
+            .get("_source")
+            .cloned()
+            .ok_or_else(|| bad("[_source] required property is missing"))?;
+        let mut doc = new_doc(
+            d.get("_index").and_then(|x| x.as_str()).unwrap_or("_index"),
+            Some(d.get("_id").and_then(|x| x.as_str()).unwrap_or("_id")),
+            source,
+        );
+        doc["_version"] = json!("-3");
+        out.push(match run_pipeline(&pipeline, &mut doc, &cx) {
+            Ok(Step::Drop) => J::Null,
+            Ok(Step::Next) => json!({ "doc": doc }),
+            Err(e) => json!({ "error": e.to_json()["error"] }),
+        });
+    }
+    ok(json!({ "docs": out }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn field_paths_and_templates() {
+        let mut doc = new_doc(
+            "i",
+            Some("1"),
+            json!({"a": {"b": 1}, "list": [{"x": 1}], "name": "Ann"}),
+        );
+        assert_eq!(get(&doc, "a.b"), Some(&json!(1)));
+        assert_eq!(get(&doc, "_source.a.b"), Some(&json!(1)));
+        assert_eq!(get(&doc, "list.0.x"), Some(&json!(1)));
+        assert_eq!(get(&doc, "_index"), Some(&json!("i")));
+        assert!(get(&doc, "a.zz").is_none());
+        set(&mut doc, "a.c.d", json!("deep")).unwrap();
+        set(&mut doc, "_index", json!("other")).unwrap();
+        assert_eq!(doc["_source"]["a"], json!({"b": 1, "c": {"d": "deep"}}));
+        assert_eq!(doc["_index"], json!("other"));
+        assert!(set(&mut doc, "name.sub", json!(1)).is_err());
+        assert_eq!(remove(&mut doc, "a.b"), Some(json!(1)));
+        assert_eq!(remove(&mut doc, "a.b"), None);
+        assert_eq!(render("{{name}} in {{{_index}}} {{missing}}!", &doc), "Ann in other !");
+        assert_eq!(render("no template", &doc), "no template");
+    }
+
+    #[test]
+    fn dissect_patterns() {
+        let d = |p: &str, s: &str| dissect(p, s, " ").map(|v| v.into_iter().collect::<Vec<_>>());
+        assert_eq!(
+            d(
+                "%{ip} - %{user} [%{ts}] \"%{verb} %{path}\"",
+                "1.2.3.4 - bob [now] \"GET /x\""
+            )
+            .unwrap(),
+            vec![
+                ("ip", "1.2.3.4"),
+                ("user", "bob"),
+                ("ts", "now"),
+                ("verb", "GET"),
+                ("path", "/x")
+            ]
+            .into_iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect::<Vec<_>>()
+        );
+        assert_eq!(d("%{a} %{} %{?skip} %{b}", "1 2 3 4").unwrap().len(), 2);
+        assert_eq!(
+            d("%{+n} %{+n}", "John Smith").unwrap(),
+            vec![("n".to_string(), "John Smith".to_string())]
+        );
+        assert!(d("%{a}:%{b}", "no delimiter").is_err());
+    }
+}

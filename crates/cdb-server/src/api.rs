@@ -505,6 +505,8 @@ impl Server {
             ("POST", [idx, "_delete_by_query"]) => crate::byquery::delete_by_query(self, req, idx),
             ("POST", [idx, "_update_by_query"]) => crate::byquery::update_by_query(self, req, idx),
             ("POST", ["_reindex"]) => crate::byquery::reindex(self, req),
+            (_, ["_scripts", id]) | (_, ["_scripts", id, _]) => self.stored_script(req, id),
+            (_, ["_ingest", "pipeline", rest @ ..]) => crate::ingest::route(self, req, rest),
             ("POST", ["_index_template", "_simulate_index", name]) => ok(self.templates().simulate(name)),
             (_, ["_index_template"]) => self.template_api(req, crate::templates::Kind::Index, None),
             (_, ["_index_template", name]) => self.template_api(req, crate::templates::Kind::Index, Some(name)),
@@ -1271,6 +1273,168 @@ impl Server {
         Ok((id, o))
     }
 
+    /// A script definition with a stored script (`{"id": ...}`) replaced by its source.
+    pub(crate) fn script_def(&self, def: &J) -> EsResult<J> {
+        let Some(id) = def.get("id").and_then(|x| x.as_str()) else {
+            return Ok(def.clone());
+        };
+        let stored = self.meta("scripts").get(id).cloned().ok_or_else(|| {
+            EsError::new(
+                404,
+                "resource_not_found_exception",
+                format!("unable to find script [{id}] in cluster state"),
+            )
+        })?;
+        let mut out = stored;
+        if let Some(p) = def.get("params") {
+            out["params"] = p.clone();
+        }
+        Ok(out)
+    }
+
+    /// `_update` with a script: the script changes `ctx._source` and may turn the update into a deletion or
+    /// into nothing (`ctx.op`). Like a partial update, the write is conditional on the version it read.
+    fn scripted_update(&self, index: &Index, id: &str, body: &J, script: &J) -> EsResult<crate::index::OpOutcome> {
+        let def = self.script_def(script)?;
+        let current = index.get_doc(id, true)?;
+        let shard = util::shard_for_id(id, index.shard_count());
+        let (source, based_on, op, version) = match &current {
+            Some((src, seq, ver)) => (
+                serde_json::from_slice::<J>(src).map_err(|e| EsError::new(500, "exception", e.to_string()))?,
+                Some((*seq, crate::index::PRIMARY_TERM)),
+                "index",
+                *ver,
+            ),
+            None => match body.get("upsert") {
+                // the upsert document is indexed as it is, unless the script is asked to shape it
+                Some(up) if body.get("scripted_upsert").and_then(|x| x.as_bool()).unwrap_or(false) => {
+                    (up.clone(), None, "create", 0)
+                }
+                Some(up) => {
+                    let bytes = serde_json::to_vec(up).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
+                    let parsed = index.parse_doc(up)?;
+                    return index.index_doc(id.to_string(), Arc::from(bytes), parsed, true, None);
+                }
+                None => {
+                    let mut e = EsError::new(404, "document_missing_exception", format!("[{id}]: document missing"));
+                    e.extra = vec![
+                        ("index_uuid".into(), J::String(index.uuid.clone())),
+                        ("shard".into(), J::String(shard.to_string())),
+                        ("index".into(), J::String(index.name.clone())),
+                    ];
+                    return Err(e);
+                }
+            },
+        };
+        let meta = [
+            ("_index", J::String(index.name.clone())),
+            ("_id", J::String(id.to_string())),
+            ("_version", json!(version)),
+        ];
+        let (outcome, _) = crate::painless::run_update(&def, source, &meta, op)?;
+        match outcome {
+            crate::painless::Outcome::Index(src) => {
+                let bytes = serde_json::to_vec(&src).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
+                let parsed = index.parse_doc(&src)?;
+                let mut o = index.index_doc(id.to_string(), Arc::from(bytes), parsed, based_on.is_none(), based_on)?;
+                if o.version > 1 {
+                    o.result = OpResult::Updated;
+                }
+                Ok(o)
+            }
+            crate::painless::Outcome::Delete => match based_on {
+                Some(cas) => index.delete_doc_cas(id, Some(cas)),
+                None => Ok(crate::index::OpOutcome {
+                    result: OpResult::Noop,
+                    version: 0,
+                    seq_no: 0,
+                    shard,
+                }),
+            },
+            crate::painless::Outcome::Noop => Ok(crate::index::OpOutcome {
+                result: OpResult::Noop,
+                version,
+                seq_no: current.as_ref().map_or(0, |c| c.1),
+                shard,
+            }),
+        }
+    }
+
+    /// `PUT|POST|GET|DELETE /_scripts/{id}`: stored scripts.
+    fn stored_script(&self, req: &Request, id: &str) -> EsResult<Response> {
+        match req.method.as_str() {
+            "PUT" | "POST" => {
+                let body = body_json(req)?;
+                let script = body.get("script").filter(|s| s.is_object()).ok_or_else(|| {
+                    EsError::parsing("[script] is required: {\"script\": {\"lang\": ..., \"source\": ...}}")
+                })?;
+                let source = script
+                    .get("source")
+                    .and_then(|x| x.as_str())
+                    .ok_or_else(|| EsError::illegal("must specify source for stored script"))?;
+                let lang = script.get("lang").and_then(|x| x.as_str()).unwrap_or("painless");
+                match lang {
+                    // compile now: a script that cannot be compiled is not stored
+                    "painless" => {
+                        crate::painless::compile(source)?;
+                    }
+                    "mustache" => {}
+                    other => return Err(EsError::illegal(format!("script_lang not supported [{other}]"))),
+                }
+                let mut stored = json!({"lang": lang, "source": source});
+                if let Some(o) = script.get("options") {
+                    stored["options"] = o.clone();
+                }
+                self.meta_put("scripts", id, stored)?;
+                ok(json!({"acknowledged": true}))
+            }
+            "GET" => match self.meta("scripts").get(id) {
+                Some(s) => ok(json!({"_id": id, "found": true, "script": s})),
+                None => Ok(Response::json(
+                    404,
+                    serde_json::to_vec(&json!({"_id": id, "found": false})).unwrap_or_default(),
+                )),
+            },
+            "DELETE" => {
+                if self.meta_delete("scripts", id)? {
+                    ok(json!({"acknowledged": true}))
+                } else {
+                    Err(EsError::new(
+                        404,
+                        "resource_not_found_exception",
+                        format!("stored script [{id}] does not exist and cannot be deleted"),
+                    ))
+                }
+            }
+            m => Err(EsError::new(
+                405,
+                "illegal_argument_exception",
+                format!(
+                    "Incorrect HTTP method for uri [{}] and method [{m}], allowed: [GET, PUT, POST, DELETE]",
+                    req.path
+                ),
+            )),
+        }
+    }
+
+    /// Removes a cluster-wide document; `false` when there was none.
+    pub(crate) fn meta_delete(&self, section: &str, name: &str) -> EsResult<bool> {
+        if !self.meta(section).contains_key(name) {
+            return Ok(false);
+        }
+        match self.node.get() {
+            Some(n) => {
+                n.propose_sync(json!({"op": "meta_delete", "section": section, "name": name}))?;
+            }
+            None => {
+                if let Some(m) = self.cat_mut().meta.get_mut(section) {
+                    m.remove(name);
+                }
+            }
+        }
+        Ok(true)
+    }
+
     /// Partial update. Read–merge–write is made atomic by compare-and-set on the sequence number the merge was
     /// based on (a concurrent creation is caught by `create`), exactly like Elasticsearch: a concurrent change
     /// yields 409 version_conflict_engine_exception, retried up to `retry_on_conflict` times.
@@ -1291,8 +1455,8 @@ impl Server {
     }
 
     fn update_once(&self, index: &Index, id: &str, body: &J) -> EsResult<crate::index::OpOutcome> {
-        if body.get("script").is_some() {
-            return Err(EsError::unsupported("scripted updates"));
+        if let Some(script) = body.get("script") {
+            return self.scripted_update(index, id, body, script);
         }
         let doc = body.get("doc");
         let upsert = body.get("upsert");
@@ -1375,6 +1539,10 @@ impl Server {
             Option<(u64, u64)>,
         );
         let mut ops: Vec<Op> = Vec::new();
+        // (position of the action, its `pipeline`)
+        let mut op_pipelines: Vec<(usize, String)> = Vec::new();
+        // documents rewritten by a pipeline: (index, id, source); the actions borrow the sources from here
+        let mut replaced: Vec<Option<(String, Option<String>, Vec<u8>)>> = Vec::new();
         while let Some(line) = lines.next() {
             let meta: J = serde_json::from_slice(line).map_err(|e| {
                 EsError::illegal(format!(
@@ -1407,16 +1575,65 @@ impl Server {
                 other => return Err(EsError::illegal(format!("Malformed action/metadata line [{}], expected one of [create, delete, index, update] but found [{other}]", ops.len() + 1))),
             };
             let retry = m.get("retry_on_conflict").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+            if let Some(p) = m.get("pipeline").and_then(|x| x.as_str()) {
+                op_pipelines.push((ops.len(), p.to_string()));
+            }
             ops.push((action.clone(), idx, id, src, retry, Self::cas_meta(m)?));
         }
+        // ingest pipelines: named in the request, in an action, or set on an index. Most requests have none,
+        // and then nothing below runs.
+        let mut dropped: Vec<bool> = Vec::new();
+        let mut ingest_errors: Vec<Option<EsError>> = Vec::new();
+        if req.param("pipeline").is_some() || !op_pipelines.is_empty() || crate::ingest::any_index_pipeline(self) {
+            dropped = vec![false; ops.len()];
+            ingest_errors = (0..ops.len()).map(|_| None).collect();
+            replaced.resize_with(ops.len(), || None);
+            for (i, (action, idx, id, src, _, _)) in ops.iter().enumerate() {
+                let (true, Some(source)) = (matches!(action.as_str(), "index" | "create"), src) else {
+                    continue;
+                };
+                let requested = op_pipelines
+                    .iter()
+                    .find(|(at, _)| *at == i)
+                    .map(|(_, p)| p.as_str())
+                    .or(req.param("pipeline"));
+                match crate::ingest::apply(self, requested, idx, id.as_deref(), source) {
+                    Ok(crate::ingest::Ingested::Unchanged) => {}
+                    Ok(crate::ingest::Ingested::Doc { index, id, source }) => replaced[i] = Some((index, id, source)),
+                    Ok(crate::ingest::Ingested::Dropped) => dropped[i] = true,
+                    Err(e) => ingest_errors[i] = Some(e),
+                }
+            }
+        }
+        let ops: Vec<Op> = ops
+            .into_iter()
+            .enumerate()
+            .map(
+                |(i, (action, idx, id, src, retry, cas))| match replaced.get(i).and_then(|r| r.as_ref()) {
+                    Some((index, new_id, source)) => (
+                        action,
+                        index.clone(),
+                        new_id.clone(),
+                        Some(source.as_slice()),
+                        retry,
+                        cas,
+                    ),
+                    None => (action, idx, id, src, retry, cas),
+                },
+            )
+            .collect();
+        let skipped = |i: usize| dropped.get(i) == Some(&true) || ingest_errors.get(i).is_some_and(|e| e.is_some());
         // parse documents in parallel; apply in order
         type Prepared = EsResult<(Arc<Index>, Option<crate::index::ParsedDoc>)>;
         let prepared: Vec<Prepared> = self.pool.install(|| {
             use rayon::prelude::*;
             ops.par_iter()
-                .map(|(action, idx, _, src, _, _)| {
+                .enumerate()
+                .map(|(i, (action, idx, _, src, _, _))| {
                     let index = self.write_target(idx)?;
                     let parsed = match (action.as_str(), src) {
+                        // dropped or failed in a pipeline: nothing to parse
+                        _ if skipped(i) => None,
                         ("index" | "create", Some(s)) => {
                             let v: J = serde_json::from_slice(s).map_err(|e| {
                                 EsError::document_parsing(format!("[1:{}] failed to parse: {e}", e.column()))
@@ -1434,8 +1651,19 @@ impl Server {
                 })
                 .collect()
         });
-        for ((action, idx, id, src, retry, cas), prep) in ops.iter().zip(prepared) {
+        for (i, ((action, idx, id, src, retry, cas), prep)) in ops.iter().zip(prepared).enumerate() {
+            if dropped.get(i) == Some(&true) {
+                // a `drop` processor: the item is acknowledged and nothing is written
+                items.push(json!({ action.as_str(): {
+                    "_index": idx, "_id": id.as_deref().unwrap_or("auto-generated"), "_version": -3, "result": "noop",
+                    "_shards": {"total": 0, "successful": 0, "failed": 0}, "status": 200
+                }}));
+                continue;
+            }
             let res: EsResult<(Arc<Index>, String, crate::index::OpOutcome, u16)> = (|| {
+                if let Some(e) = ingest_errors.get_mut(i).and_then(|e| e.take()) {
+                    return Err(e);
+                }
                 let (index, parsed) = prep?;
                 match action.as_str() {
                     "index" | "create" => {
@@ -1509,12 +1737,30 @@ impl Server {
     }
 
     fn index_one(&self, req: &Request, idx: &str, id: Option<&&str>, create: bool) -> EsResult<Response> {
-        let index = self.write_target(idx)?;
         let create = create || req.param("op_type") == Some("create");
+        // an ingest pipeline may rewrite the document, send it elsewhere or drop it
+        let mut target = (idx.to_string(), id.map(|s| s.to_string()));
+        let mut rewritten: Option<Vec<u8>> = None;
+        if req.param("pipeline").is_some() || crate::ingest::any_index_pipeline(self) {
+            match crate::ingest::apply(self, req.param("pipeline"), idx, id.copied(), &req.body)? {
+                crate::ingest::Ingested::Unchanged => {}
+                crate::ingest::Ingested::Doc { index, id, source } => {
+                    target = (index, id);
+                    rewritten = Some(source);
+                }
+                crate::ingest::Ingested::Dropped => {
+                    return ok(json!({
+                        "_index": idx, "_id": target.1.as_deref().unwrap_or("auto-generated"), "_version": -3,
+                        "result": "noop", "_shards": {"total": 0, "successful": 0, "failed": 0}
+                    }));
+                }
+            }
+        }
+        let index = self.write_target(&target.0)?;
         let (id, o) = self.do_index(
             &index,
-            id.map(|s| s.to_string()),
-            &req.body,
+            target.1,
+            rewritten.as_deref().unwrap_or(&req.body),
             create,
             Self::cas_param(req)?,
         )?;
@@ -3572,7 +3818,7 @@ mod server_tests {
             r#"{"source":{"index":"src"},"dest":{"index":"src"}}"#,
             r#"{"source":{"index":"src"}}"#,
             r#"{"source":{"index":"src","remote":{"host":"http://x"}},"dest":{"index":"y"}}"#,
-            r#"{"source":{"index":"src"},"dest":{"index":"y"},"script":{"source":"ctx._source.a = 1"}}"#,
+            r#"{"source":{"index":"src"},"dest":{"index":"y"},"script":{"source":"ctx._source.a ="}}"#,
         ] {
             assert_eq!(call(&s, "POST", "/_reindex", bad).0, 400, "{bad}");
         }
@@ -5448,6 +5694,171 @@ mod server_tests {
             .0,
             400
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn scripted_updates_and_stored_scripts() {
+        let (s, dir) = server();
+        call(&s, "PUT", "/su/_doc/1?refresh=true", r#"{"n":1,"tags":["a"],"k":"a"}"#);
+        let update = |id: &str, body: J| call(&s, "POST", &format!("/su/_update/{id}?refresh=true"), &body.to_string());
+        let source = |id: &str| call(&s, "GET", &format!("/su/_doc/{id}"), "").1["_source"].clone();
+        // the script changes the document; parameters come with it
+        let (st, r) = update(
+            "1",
+            json!({"script": {"source": "ctx._source.n += params.by; ctx._source.tags.add('b')", "params": {"by": 2}}}),
+        );
+        assert_eq!((st, &r["result"], &r["_version"]), (200, &json!("updated"), &json!(2)));
+        assert_eq!(source("1"), json!({"n": 3, "tags": ["a", "b"], "k": "a"}));
+        // ctx.op: nothing happens, or the document goes
+        assert_eq!(
+            update("1", json!({"script": "ctx.op = 'noop'"})).1["result"],
+            json!("noop")
+        );
+        assert_eq!(
+            update("1", json!({"script": "ctx.op = 'none'; ctx._source.n = 99"})).1["result"],
+            json!("noop")
+        );
+        assert_eq!(source("1")["n"], json!(3));
+        assert_eq!(
+            update("1", json!({"script": "if (ctx._source.n > 2) { ctx.op = 'delete' }"})).1["result"],
+            json!("deleted")
+        );
+        assert_eq!(call(&s, "GET", "/su/_doc/1", "").0, 404);
+        // upsert: the document is created as given; the script runs on the next update
+        let up = json!({"script": "ctx._source.n += 1", "upsert": {"n": 10}});
+        assert_eq!(update("2", up.clone()).1["result"], json!("created"));
+        assert_eq!(source("2"), json!({"n": 10}));
+        assert_eq!(update("2", up).1["result"], json!("updated"));
+        assert_eq!(source("2"), json!({"n": 11}));
+        // scripted_upsert: the script shapes the new document too
+        let (_, r) = update(
+            "3",
+            json!({"scripted_upsert": true, "upsert": {},
+            "script": "ctx._source.n = (ctx._source.n ?: 0) + 5; ctx._source.made = ctx.op"}),
+        );
+        assert_eq!(r["result"], json!("created"));
+        assert_eq!(source("3"), json!({"n": 5, "made": "create"}));
+        // errors
+        assert_eq!(update("404", json!({"script": "ctx._source.n = 1"})).0, 404);
+        let (st, e) = update("2", json!({"script": "ctx._source.n +="}));
+        assert_eq!((st, &e["error"]["type"]), (400, &json!("script_exception")));
+        let (st, e) = update("2", json!({"script": "ctx._source.nope.deep = 1"}));
+        assert_eq!((st, &e["error"]["type"]), (400, &json!("script_exception")));
+        assert_eq!(update("2", json!({"script": "ctx.op = 'explode'"})).0, 400);
+        assert_eq!(source("2"), json!({"n": 11}));
+        // stored scripts
+        let put = call(
+            &s,
+            "PUT",
+            "/_scripts/inc",
+            r#"{"script":{"lang":"painless","source":"ctx._source.n += params.by"}}"#,
+        );
+        assert_eq!(put.1, json!({"acknowledged": true}));
+        assert_eq!(
+            call(&s, "GET", "/_scripts/inc", "").1,
+            json!({"_id": "inc", "found": true, "script": {"lang": "painless", "source": "ctx._source.n += params.by"}})
+        );
+        assert_eq!(
+            update("2", json!({"script": {"id": "inc", "params": {"by": 9}}})).1["result"],
+            json!("updated")
+        );
+        assert_eq!(source("2"), json!({"n": 20}));
+        assert_eq!(
+            call(
+                &s,
+                "PUT",
+                "/_scripts/bad",
+                r#"{"script":{"lang":"painless","source":"1 +"}}"#
+            )
+            .0,
+            400
+        );
+        assert_eq!(call(&s, "DELETE", "/_scripts/inc", "").0, 200);
+        assert_eq!(call(&s, "GET", "/_scripts/inc", "").0, 404);
+        assert_eq!(call(&s, "DELETE", "/_scripts/inc", "").0, 404);
+        assert_eq!(update("2", json!({"script": {"id": "inc"}})).0, 404);
+        // in a bulk request, per item
+        let bulk = "{\"update\":{\"_index\":\"su\",\"_id\":\"2\"}}\n{\"script\":{\"source\":\"ctx._source.n = 1\"}}\n{\"update\":{\"_index\":\"su\",\"_id\":\"3\"}}\n{\"script\":\"ctx.op = 'delete'\"}\n";
+        let (_, r) = call(&s, "POST", "/_bulk?refresh=true", bulk);
+        assert_eq!(
+            (&r["items"][0]["update"]["result"], &r["items"][1]["update"]["result"]),
+            (&json!("updated"), &json!("deleted"))
+        );
+        assert_eq!(source("2"), json!({"n": 1}));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn by_query_operations_with_scripts() {
+        let (s, dir) = server();
+        let mut bulk = String::new();
+        for (i, k) in ["a", "b", "c", "a"].iter().enumerate() {
+            bulk.push_str(&format!(
+                "{{\"index\":{{\"_index\":\"bq\",\"_id\":\"{i}\"}}}}\n{{\"k\":\"{k}\",\"n\":{i}}}\n"
+            ));
+        }
+        call(&s, "POST", "/_bulk?refresh=true", &bulk);
+        // one script: change some documents, delete others, leave the rest
+        let script = "if (ctx._source.k == 'a') { ctx._source.n += 100 } else if (ctx._source.k == 'b') { ctx.op = 'delete' } else { ctx.op = 'noop' }";
+        let (st, r) = call(
+            &s,
+            "POST",
+            "/bq/_update_by_query?refresh=true",
+            &json!({"script": {"source": script}}).to_string(),
+        );
+        assert_eq!(st, 200, "{r}");
+        assert_eq!(
+            (&r["total"], &r["updated"], &r["deleted"], &r["noops"]),
+            (&json!(4), &json!(2), &json!(1), &json!(1))
+        );
+        assert_eq!(
+            call(&s, "GET", "/bq/_doc/0", "").1["_source"],
+            json!({"k": "a", "n": 100})
+        );
+        assert_eq!(call(&s, "GET", "/bq/_doc/1", "").0, 404);
+        assert_eq!(
+            call(&s, "GET", "/bq/_doc/2", "").1["_source"],
+            json!({"k": "c", "n": 2})
+        );
+        assert_eq!(
+            call(&s, "POST", "/bq/_update_by_query", r#"{"script":"ctx._source.n +="}"#).0,
+            400
+        );
+        // reindex: the script may change the document, its id, or drop it
+        let script = "if (ctx._source.k == 'c') { ctx.op = 'noop' } else { ctx._source.copied = true; ctx._id = 'x-' + ctx._id }";
+        let (st, r) = call(
+            &s,
+            "POST",
+            "/_reindex?refresh=true",
+            &json!({"source": {"index": "bq"}, "dest": {"index": "bq2"}, "script": {"source": script}}).to_string(),
+        );
+        assert_eq!(st, 200, "{r}");
+        assert_eq!(
+            (&r["total"], &r["created"], &r["noops"]),
+            (&json!(3), &json!(2), &json!(1))
+        );
+        assert_eq!(
+            call(&s, "GET", "/bq2/_doc/x-0", "").1["_source"],
+            json!({"k": "a", "n": 100, "copied": true})
+        );
+        assert_eq!(call(&s, "GET", "/bq2/_doc/0", "").0, 404);
+        assert_eq!(call(&s, "GET", "/bq2/_count", "").1["count"], json!(2));
+        // a stored script works here too
+        call(
+            &s,
+            "PUT",
+            "/_scripts/mark",
+            r#"{"script":{"lang":"painless","source":"ctx._source.mark = params.m"}}"#,
+        );
+        let (_, r) = call(
+            &s,
+            "POST",
+            "/bq2/_update_by_query?refresh=true",
+            r#"{"script":{"id":"mark","params":{"m":7}}}"#,
+        );
+        assert_eq!(r["updated"], json!(2));
+        assert_eq!(call(&s, "GET", "/bq2/_doc/x-3", "").1["_source"]["mark"], json!(7));
         let _ = std::fs::remove_dir_all(dir);
     }
 }
