@@ -4017,6 +4017,135 @@ mod server_tests {
     }
 
     #[test]
+    fn aggregation_gaps_follow_elasticsearch() {
+        let (s, dir) = server();
+        let map = r#"{"settings":{"number_of_shards":1},"mappings":{"properties":{"k":{"type":"keyword"},
+            "tags":{"type":"keyword"},"n":{"type":"integer"},"ns":{"type":"integer"},
+            "d":{"type":"date","format":"yyyy/MM/dd"}}}}"#;
+        assert_eq!(call(&s, "PUT", "/g", map).0, 200);
+        let docs = [
+            r#"{"k":"a","tags":["x","y"],"n":1,"ns":[1,7],"d":"2023/01/10"}"#,
+            r#"{"k":"a","tags":"x","n":6,"ns":[12],"d":"2023/02/10"}"#,
+            r#"{"k":"b","tags":["y","z"],"n":11,"d":"2023/02/20"}"#,
+            r#"{"tags":"z","n":12,"ns":[3,4],"d":"2023/04/01"}"#,
+            r#"{"k":"c","n":22}"#,
+        ];
+        let mut body = String::new();
+        for (i, d) in docs.iter().enumerate() {
+            body.push_str(&format!("{{\"index\":{{\"_id\":\"{i}\"}}}}\n{d}\n"));
+        }
+        assert_eq!(call(&s, "POST", "/g/_bulk?refresh=true", &body).0, 200);
+        let agg = |spec: J| {
+            let (status, v) = call(
+                &s,
+                "POST",
+                "/g/_search",
+                &json!({"size": 0, "aggs": {"x": spec}}).to_string(),
+            );
+            assert_eq!(status, 200, "{v}");
+            v["aggregations"]["x"].clone()
+        };
+        let counts = |v: &J| -> Vec<(String, u64)> {
+            v["buckets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|b| (b["key"].to_string(), b["doc_count"].as_u64().unwrap()))
+                .collect()
+        };
+        // a composite source over an array: a bucket per value
+        let v = agg(json!({"composite": {"sources": [{"t": {"terms": {"field": "tags"}}}]}}));
+        let got: Vec<u64> = v["buckets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["doc_count"].as_u64().unwrap())
+            .collect();
+        assert_eq!(got, vec![2, 2, 2]);
+        // multi_terms: every combination, `missing`, and the documents of the buckets cut off
+        let v = agg(json!({"multi_terms": {"size": 2, "terms": [{"field": "k", "missing": "-"}, {"field": "tags"}]}}));
+        assert_eq!(v["buckets"][0]["key"], json!(["a", "x"]));
+        assert_eq!(v["buckets"][0]["doc_count"], json!(2));
+        assert_eq!(v["sum_other_doc_count"], json!(3));
+        // min_doc_count 0: terms of the index without a document in the query
+        let (_, v) = call(
+            &s,
+            "POST",
+            "/g/_search",
+            r#"{"size":0,"query":{"term":{"k":"c"}},"aggs":{"x":{"terms":{"field":"k","min_doc_count":0}}}}"#,
+        );
+        assert_eq!(
+            counts(&v["aggregations"]["x"]),
+            vec![
+                ("\"c\"".to_string(), 1),
+                ("\"a\"".to_string(), 0),
+                ("\"b\"".to_string(), 0)
+            ]
+        );
+        // buckets below min_doc_count are not "other" documents
+        let v = agg(json!({"terms": {"field": "k", "min_doc_count": 2}}));
+        assert_eq!((counts(&v).len(), &v["sum_other_doc_count"]), (1, &json!(0)));
+        // cardinality counts the `missing` value; the `missing` aggregation with one is empty
+        assert_eq!(
+            agg(json!({"cardinality": {"field": "k", "missing": "zz"}}))["value"],
+            json!(4)
+        );
+        assert_eq!(
+            agg(json!({"cardinality": {"field": "k", "missing": "a"}}))["value"],
+            json!(3)
+        );
+        assert_eq!(
+            agg(json!({"missing": {"field": "k", "missing": "q"}}))["doc_count"],
+            json!(0)
+        );
+        // histogram: order, and hard bounds on a plain field (by bucket)
+        let v = agg(json!({"histogram": {"field": "n", "interval": 10, "order": {"_count": "desc"}}}));
+        assert_eq!(
+            counts(&v),
+            vec![("0.0".into(), 2), ("10.0".into(), 2), ("20.0".into(), 1)]
+        );
+        let v = agg(json!({"histogram": {"field": "n", "interval": 10, "hard_bounds": {"min": 10, "max": 15}}}));
+        assert_eq!(counts(&v), vec![("10.0".into(), 2)]);
+        // dates are printed by the format of the field, or of the aggregation
+        let v = agg(json!({"date_histogram": {"field": "d", "calendar_interval": "month", "min_doc_count": 1}}));
+        assert_eq!(v["buckets"][0]["key_as_string"], json!("2023/01/01"));
+        let v = agg(json!({"date_range": {"field": "d", "ranges": [{"from": "2023/02/01"}]}}));
+        assert_eq!(v["buckets"][0]["key"], json!("2023/02/01-*"));
+        assert_eq!(v["buckets"][0]["doc_count"], json!(3));
+        assert_eq!(
+            agg(json!({"max": {"field": "d", "format": "yyyy-MM"}}))["value_as_string"],
+            json!("2023-04")
+        );
+        // top_hits: the best score, doc values, the largest value of an array in a descending sort
+        let v =
+            agg(json!({"top_hits": {"size": 1, "_source": false, "docvalue_fields": ["n"], "sort": [{"ns": "desc"}]}}));
+        assert_eq!(v["hits"]["hits"][0]["_id"], json!("1"));
+        assert_eq!(v["hits"]["hits"][0]["fields"]["n"], json!([6]));
+        assert_eq!(v["hits"]["max_score"], J::Null);
+        assert_eq!(agg(json!({"top_hits": {"size": 1}}))["hits"]["max_score"], json!(1.0));
+        // refusals as Elasticsearch words them
+        let fail = |spec: J| {
+            call(
+                &s,
+                "POST",
+                "/g/_search",
+                &json!({"size": 0, "aggs": {"x": spec}}).to_string(),
+            )
+        };
+        let (status, v) = fail(json!({"terms": {"field": "k", "order": {"nope": "asc"}}}));
+        assert_eq!(
+            (status, &v["error"]["root_cause"][0]["type"]),
+            (400, &json!("invalid_path"))
+        );
+        let (status, v) = fail(json!({"geohex_grid": {"field": "k"}}));
+        assert_eq!((status, &v["error"]["type"]), (403, &json!("security_exception")));
+        let (status, _) =
+            fail(json!({"date_histogram": {"field": "d", "calendar_interval": "month", "format": "bogus_q"}}));
+        assert_eq!(status, 400);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
     fn statistical_date_and_composite_aggregations() {
         let (s, dir) = server();
         let map = r#"{"settings":{"number_of_shards":2},"mappings":{"properties":{"g":{"type":"keyword"},"n":{"type":"long"},"v":{"type":"double"},"d":{"type":"date"}}}}"#;

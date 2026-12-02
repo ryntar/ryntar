@@ -2,7 +2,7 @@
 //! value hash (MurmurHash3 x64_128 h1 for strings, BitMixer.mix64 for numbers), linear counting of
 //! encoded 25-bit hashes up to the threshold `(2^p / 4) * 0.75`, then HLL registers and the estimate
 //! `m * ln(m / zero registers)`, as long as it is not above the empirical threshold for p.
-//! Bias correction (bias tables) is not implemented: it is only needed for estimates above the threshold (see compatibility.md).
+//! Above that threshold the raw estimate is corrected with the empirical bias tables (`hll_tables`).
 
 const P2: u32 = 25;
 
@@ -96,14 +96,51 @@ const THRESHOLDS: [u64; 15] = [
     10, 20, 40, 80, 220, 400, 900, 1800, 3100, 6500, 11500, 20000, 50000, 120000, 350000,
 ];
 
-/// Estimate of the number of distinct values from their 64-bit hashes.
+/// Number of nearest raw estimates the bias is interpolated over.
+const BIAS_K: usize = 6;
+
+/// `m * ln(m / v)`: the linear-counting estimate for `v` empty slots out of `m`.
+fn linear_counting(m: f64, v: f64) -> u64 {
+    (m * (m / v).ln()).round() as u64
+}
+
+/// The bias of a raw estimate `e` at precision `p`: a weighted mean over the nearest table entries, with
+/// the weights paired to the entries the way `AbstractHyperLogLog.estimateBias` pairs them.
+fn estimate_bias(e: f64, p: u32) -> f64 {
+    let raw = crate::hll_tables::RAW_ESTIMATE_DATA[(p - 4) as usize];
+    let bias = crate::hll_tables::BIAS_DATA[(p - 4) as usize];
+    let mut weights = [0.0f64; BIAS_K];
+    let mut index = bias.len() - BIAS_K;
+    for (i, r) in raw.iter().enumerate() {
+        let w = 1.0 / (r - e).abs();
+        let j = i % BIAS_K;
+        if w.is_infinite() {
+            return bias[i];
+        } else if weights[j] >= w {
+            index = i - BIAS_K;
+            break;
+        }
+        weights[j] = w;
+    }
+    let (mut weight_sum, mut bias_sum) = (0.0, 0.0);
+    for (i, w) in weights.iter().enumerate() {
+        bias_sum += w * bias[index + i];
+        weight_sum += w;
+    }
+    bias_sum / weight_sum
+}
+
+/// Estimate of the number of distinct values from their 64-bit hashes. Up to the linear-counting threshold
+/// of the precision the distinct 25-bit encoded hashes are counted (and corrected for their collisions);
+/// beyond it the registers give the estimate, with the bias correction of HyperLogLog++.
 pub fn estimate(hashes: &[u64], p: u32) -> u64 {
     let lc_threshold = (((1usize << p) / 4) as f64 * 0.75) as usize;
     let mut enc: Vec<u32> = hashes.iter().map(|h| encode(*h, p)).collect();
     enc.sort_unstable();
     enc.dedup();
     if enc.len() <= lc_threshold {
-        return enc.len() as u64;
+        let slots = (1u64 << P2) as f64;
+        return linear_counting(slots, slots - enc.len() as f64);
     }
     let m = 1usize << p;
     let mut reg = vec![0u8; m];
@@ -112,21 +149,33 @@ pub fn estimate(hashes: &[u64], p: u32) -> u64 {
         let run = 1 + (h << p).leading_zeros().min(64 - p);
         reg[idx] = reg[idx].max(run as u8);
     }
-    let zeros = reg.iter().filter(|r| **r == 0).count();
-    if zeros > 0 {
-        let lc = (m as f64 * (m as f64 / zeros as f64).ln()).round() as u64;
-        if lc <= THRESHOLDS[(p - 4) as usize] {
-            return lc;
-        }
-    }
-    let alpha = match p {
+    let mf = m as f64;
+    // (the reference has constants for 16 and 32 registers only; 64 take the general formula)
+    let alpha_mm = match p {
         4 => 0.673,
         5 => 0.697,
-        6 => 0.709,
-        _ => 0.7213 / (1.0 + 1.079 / m as f64),
+        _ => 0.7213 / (1.0 + 1.079 / mf),
+    } * mf
+        * mf;
+    // (summed in register order, as the reference does)
+    let mut inv = 0.0f64;
+    let mut zeros = 0usize;
+    for r in &reg {
+        inv += 1.0 / (1u64 << r) as f64;
+        zeros += (*r == 0) as usize;
+    }
+    let e1 = alpha_mm / inv;
+    let e2 = if e1 <= 5.0 * mf { e1 - estimate_bias(e1, p) } else { e1 };
+    let h = if zeros != 0 {
+        linear_counting(mf, zeros as f64)
+    } else {
+        e2.round() as u64
     };
-    let inv: f64 = reg.iter().map(|r| 1.0 / (1u64 << r) as f64).sum();
-    (alpha * m as f64 * m as f64 / inv).round() as u64
+    if h <= THRESHOLDS[(p - 4) as usize] {
+        h
+    } else {
+        e2.round() as u64
+    }
 }
 
 #[cfg(test)]
@@ -140,5 +189,38 @@ mod tests {
         assert_eq!(precision_from_threshold(1000), 13);
         let hs: Vec<u64> = (0..100u64).map(mix64).collect();
         assert_eq!(estimate(&hs, 14), 100);
+    }
+
+    /// Estimates of `HyperLogLogPlusPlus` of Elasticsearch 9.5.7 after collecting `mix64(1..=n)`: one line per
+    /// precision, `n:estimate` pairs.
+    #[rustfmt::skip]
+    const ORACLE: &[(u32, &str)] = &[
+        (4, "1:1 2:2 3:3 4:3 5:5 6:6 8:9 10:11 13:13 17:18 23:18 31:21 42:30 57:43 78:75 106:111 145:139 198:159 271:181 371:200 508:308 695:682 952:1541 1304:1827 1786:2650 2446:3039 3351:5502 4590:5680 6288:6519 8614:7650 11801:9504 16167:12490 22148:14185 30342:18912 41568:30597 56948:43929"),
+        (5, "1:1 2:2 3:3 4:4 5:5 6:6 8:8 10:11 13:13 17:18 23:20 31:24 42:36 57:53 78:78 106:102 145:130 198:166 271:209 371:245 508:324 695:585 952:1188 1304:1564 1786:2572 2446:3215 3351:4266 4590:5523 6288:7549 8614:9272 11801:11610 16167:15733 22148:19645 30342:27991 41568:40636 56948:53210"),
+        (6, "1:1 2:2 3:3 4:4 5:5 6:6 8:8 10:10 13:13 17:18 23:20 31:24 42:37 57:50 78:67 106:101 145:146 198:202 271:266 371:348 508:438 695:661 952:1061 1304:1329 1786:1961 2446:2785 3351:3961 4590:6052 6288:7552 8614:8745 11801:11244 16167:14991 22148:21031 30342:30583 41568:39520 56948:55960"),
+        (7, "1:1 2:2 3:3 4:4 5:5 6:6 8:8 10:10 13:13 17:17 23:23 31:28 42:38 57:52 78:70 106:99 145:148 198:203 271:283 371:379 508:478 695:679 952:1005 1304:1335 1786:1880 2446:2592 3351:3958 4590:5726 6288:7188 8614:9310 11801:12619 16167:16016 22148:22803 30342:31998 41568:40536 56948:55493"),
+        (8, "1:1 2:2 3:3 4:4 5:5 6:6 8:8 10:10 13:13 17:17 23:23 31:31 42:42 57:56 78:75 106:102 145:142 198:198 271:271 371:381 508:503 695:686 952:951 1304:1272 1786:1829 2446:2596 3351:3639 4590:5225 6288:6955 8614:9129 11801:12107 16167:15641 22148:21625 30342:30812 41568:41168 56948:56851"),
+        (9, "1:1 2:2 3:3 4:4 5:5 6:6 8:8 10:10 13:13 17:17 23:23 31:31 42:42 57:57 78:78 106:106 145:150 198:210 271:279 371:379 508:521 695:697 952:991 1304:1311 1786:1810 2446:2451 3351:3432 4590:4918 6288:6325 8614:8577 11801:11684 16167:15537 22148:21054 30342:29194 41568:40633 56948:55389"),
+        (10, "1:1 2:2 3:3 4:4 5:5 6:6 8:8 10:10 13:13 17:17 23:23 31:31 42:42 57:57 78:78 106:106 145:145 198:205 271:275 371:369 508:509 695:696 952:963 1304:1334 1786:1779 2446:2460 3351:3401 4590:4780 6288:6253 8614:8752 11801:11547 16167:16133 22148:22273 30342:31012 41568:43406 56948:59282"),
+        (11, "1:1 2:2 3:3 4:4 5:5 6:6 8:8 10:10 13:13 17:17 23:23 31:31 42:42 57:57 78:78 106:106 145:145 198:198 271:271 371:371 508:509 695:686 952:959 1304:1307 1786:1779 2446:2418 3351:3372 4590:4616 6288:6170 8614:8493 11801:11398 16167:15818 22148:22105 30342:30447 41568:42389 56948:58018"),
+        (12, "1:1 2:2 3:3 4:4 5:5 6:6 8:8 10:10 13:13 17:17 23:23 31:31 42:42 57:57 78:78 106:106 145:145 198:198 271:271 371:371 508:508 695:695 952:956 1304:1308 1786:1773 2446:2412 3351:3290 4590:4531 6288:6164 8614:8474 11801:11556 16167:15753 22148:21753 30342:29780 41568:41455 56948:56754"),
+        (13, "1:1 2:2 3:3 4:4 5:5 6:6 8:8 10:10 13:13 17:17 23:23 31:31 42:42 57:57 78:78 106:106 145:145 198:198 271:271 371:371 508:508 695:695 952:952 1304:1304 1786:1778 2446:2436 3351:3313 4590:4550 6288:6184 8614:8494 11801:11669 16167:16053 22148:22117 30342:30248 41568:41351 56948:57239"),
+        (14, "1:1 2:2 3:3 4:4 5:5 6:6 8:8 10:10 13:13 17:17 23:23 31:31 42:42 57:57 78:78 106:106 145:145 198:198 271:271 371:371 508:508 695:695 952:952 1304:1304 1786:1786 2446:2446 3351:3333 4590:4563 6288:6215 8614:8497 11801:11804 16167:16128 22148:21896 30342:30174 41568:41525 56948:57108"),
+        (15, "1:1 2:2 3:3 4:4 5:5 6:6 8:8 10:10 13:13 17:17 23:23 31:31 42:42 57:57 78:78 106:106 145:145 198:198 271:271 371:371 508:508 695:695 952:952 1304:1304 1786:1786 2446:2446 3351:3351 4590:4590 6288:6272 8614:8590 11801:11761 16167:16074 22148:22434 30342:29803 41568:41622 56948:57088"),
+        (16, "1:1 2:2 3:3 4:4 5:5 6:6 8:8 10:10 13:13 17:17 23:23 31:31 42:42 57:57 78:78 106:106 145:145 198:198 271:271 371:371 508:508 695:695 952:952 1304:1304 1786:1786 2446:2446 3351:3351 4590:4590 6288:6288 8614:8614 11801:11802 16167:16156 22148:22214 30342:30373 41568:41670 56948:57772"),
+        (17, "1:1 2:2 3:3 4:4 5:5 6:6 8:8 10:10 13:13 17:17 23:23 31:31 42:42 57:57 78:78 106:106 145:145 198:198 271:271 371:371 508:508 695:695 952:952 1304:1304 1786:1786 2446:2446 3351:3351 4590:4590 6288:6288 8614:8614 11801:11802 16167:16168 22148:22146 30342:30406 41568:41665 56948:57099"),
+        (18, "1:1 2:2 3:3 4:4 5:5 6:6 8:8 10:10 13:13 17:17 23:23 31:31 42:42 57:57 78:78 106:106 145:145 198:198 271:271 371:371 508:508 695:695 952:952 1304:1304 1786:1786 2446:2446 3351:3351 4590:4590 6288:6288 8614:8614 11801:11802 16167:16168 22148:22146 30342:30343 41568:41569 56948:57005"),
+    ];
+
+    #[test]
+    fn estimates_match_the_reference_at_every_precision() {
+        for (p, pairs) in ORACLE {
+            for pair in pairs.split(' ') {
+                let (n, want) = pair.split_once(':').unwrap();
+                let (n, want): (u64, u64) = (n.parse().unwrap(), want.parse().unwrap());
+                let hs: Vec<u64> = (1..=n).map(mix64).collect();
+                assert_eq!(estimate(&hs, *p), want, "precision {p}, {n} values");
+            }
+        }
     }
 }

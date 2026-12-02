@@ -478,6 +478,88 @@ const DAYS: [&str; 7] = [
     "Sunday",
 ];
 
+/// The named formats `format_date` prints by a pattern.
+fn named_pattern(name: &str) -> Option<&'static str> {
+    Some(match name.strip_prefix("strict_").unwrap_or(name) {
+        "date" => "yyyy-MM-dd",
+        "year" => "yyyy",
+        "year_month" => "yyyy-MM",
+        "year_month_day" => "yyyy-MM-dd",
+        "basic_date" => "yyyyMMdd",
+        "basic_date_time" => "yyyyMMdd'T'HHmmss.SSSXX",
+        "basic_date_time_no_millis" => "yyyyMMdd'T'HHmmssXX",
+        "date_hour" => "yyyy-MM-dd'T'HH",
+        "date_hour_minute" => "yyyy-MM-dd'T'HH:mm",
+        "date_hour_minute_second_millis" | "date_hour_minute_second_fraction" => "yyyy-MM-dd'T'HH:mm:ss.SSS",
+        "hour" => "HH",
+        "hour_minute" => "HH:mm",
+        "hour_minute_second" => "HH:mm:ss",
+        "hour_minute_second_millis" | "hour_minute_second_fraction" => "HH:mm:ss.SSS",
+        "time" => "HH:mm:ss.SSSXXX",
+        "time_no_millis" => "HH:mm:ssXXX",
+        "t_time" => "'T'HH:mm:ss.SSSXXX",
+        "t_time_no_millis" => "'T'HH:mm:ssXXX",
+        "basic_time" => "HHmmss.SSSXX",
+        "basic_time_no_millis" => "HHmmssXX",
+        "basic_t_time" => "'T'HHmmss.SSSXX",
+        "basic_t_time_no_millis" => "'T'HHmmssXX",
+        _ => return None,
+    })
+}
+
+/// Whether `format_date` can print by a format of an aggregation (every pattern of a `||` list is checked,
+/// as Elasticsearch builds them all): `Err` carries the reason of the `illegal_argument_exception`.
+pub fn check_format(format: &str) -> Result<(), String> {
+    const ISO: [&str; 9] = [
+        "strict_date_optional_time",
+        "date_optional_time",
+        "date_time",
+        "strict_date_time",
+        "strict_date_optional_time_nanos",
+        "date_time_no_millis",
+        "strict_date_time_no_millis",
+        "date_hour_minute_second",
+        "strict_date_hour_minute_second",
+    ];
+    const NOT_PRINTED: [&str; 14] = [
+        "basic_ordinal_date",
+        "basic_ordinal_date_time",
+        "basic_ordinal_date_time_no_millis",
+        "basic_week_date",
+        "basic_week_date_time",
+        "basic_week_date_time_no_millis",
+        "ordinal_date",
+        "ordinal_date_time",
+        "ordinal_date_time_no_millis",
+        "week_date",
+        "week_date_time",
+        "week_date_time_no_millis",
+        "weekyear",
+        "iso8601",
+    ];
+    for p in format.split("||").map(str::trim) {
+        if ISO.contains(&p) || matches!(p, "epoch_millis" | "epoch_second") || named_pattern(p).is_some() {
+            continue;
+        }
+        let bare = p.strip_prefix("strict_").unwrap_or(p);
+        if NOT_PRINTED.contains(&bare) || bare.starts_with("weekyear_") {
+            return Err(format!(
+                "not supported by this server: the date format [{p}] in an aggregation"
+            ));
+        }
+        // a pattern: the letters `DateTimeFormatter` defines
+        let mut quoted = false;
+        for c in p.chars() {
+            if c == '\'' {
+                quoted = !quoted;
+            } else if !quoted && c.is_ascii_alphabetic() && !"GuyDMLdgQqYwWEecFaBhKkHmsSAnNVvzOXxZp".contains(c) {
+                return Err(format!("Invalid format: [{format}]: Unknown pattern letter: {c}"));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Formats an instant for output (`key_as_string`, `from_as_string`): in the given zone, by a named format
 /// or a Java-style pattern (the first of a `||` list). Without a format — `strict_date_optional_time`.
 pub fn format_date(format: Option<&str>, utc: i64, zone: &crate::tz::Zone) -> String {
@@ -512,11 +594,7 @@ pub fn format_date(format: Option<&str>, utc: i64, zone: &crate::tz::Zone) -> St
         Some("date_hour_minute_second" | "strict_date_hour_minute_second") => return iso(false, false),
         Some("epoch_millis") => return utc.to_string(),
         Some("epoch_second") => return utc.div_euclid(1000).to_string(),
-        Some("date" | "strict_date") => "yyyy-MM-dd",
-        Some("year" | "strict_year") => "yyyy",
-        Some("year_month" | "strict_year_month") => "yyyy-MM",
-        Some("basic_date") => "yyyyMMdd",
-        Some(p) => p,
+        Some(p) => named_pattern(p).unwrap_or(p),
     };
     let off = zone.offset_at(utc);
     let offset = |colon: bool, minutes: bool, z: bool| -> String {

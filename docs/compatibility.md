@@ -364,19 +364,23 @@ Differences from Elasticsearch:
 
 ## Aggregations
 
-`terms` (`size`, `shard_size`, `order` by `_count`/`_key`/sub-metric, `min_doc_count`, `missing`, `include` /
+`terms` (`size`, `shard_size`, `order` by `_count`/`_key`/sub-metric, `min_doc_count` — with `0`, every term of
+the shard gets a bucket, as in ES —, `missing`, `include` /
 `exclude` as a regular expression, a list of values or a partition, by `_index`),
 `sum`, `min`, `max`, `avg`, `value_count`, `stats`, `extended_stats` (`sigma`), `cardinality`
-(`precision_threshold`, HLL++ as in ES), `percentiles` (`percents`, `keyed`, `tdigest.compression`),
-`percentile_ranks`, `missing`, `histogram`, `date_histogram` (`fixed_interval`, `calendar_interval` minute…year,
-`time_zone` — offsets and IANA names with daylight saving, `format`, `extended_bounds`, `keyed`; `hard_bounds`
-on range fields only), `range`
+(`precision_threshold`, `missing`; HyperLogLog++ with the linear counting and the bias correction of ES: the same
+value as ES at every precision), `percentiles` (`percents`, `keyed`, `tdigest.compression`),
+`percentile_ranks`, `missing`, `histogram` (`order`, `hard_bounds`), `date_histogram` (`fixed_interval`, `calendar_interval` minute…year,
+`time_zone` — offsets and IANA names with daylight saving, `format`, `extended_bounds`, `keyed`, `order`,
+`hard_bounds`), `range`
 (`keyed`), `date_range` (date math, `format`, `time_zone`), `ip_range` (`from` / `to`, `mask`, `key`, `keyed`,
 `missing`), `ip_prefix` (`prefix_length`, `is_ipv6`, `append_prefix_length`, `keyed`, `min_doc_count`,
 `missing`), `composite` (sources `terms`, `histogram`,
-`date_histogram`; `size`, `after`, `order`, `missing_bucket`), `multi_terms` (`size`, `shard_size`,
-`min_doc_count`, `order` by `_count` / `_key`), `filter`, `filters`, `global`, `top_hits` (`size`, `from`,
-`sort`, `_source`), `median_absolute_deviation`, `boxplot`, `weighted_avg` (`missing`), `geo_bounds`
+`date_histogram`; `size`, `after`, `order`, `missing_bucket`; a source over an array gives a bucket per value),
+`multi_terms` (`size`, `shard_size`, `min_doc_count`, `missing`, `order` by `_count` / `_key` / sub-metric; a
+bucket per combination of the values of arrays), `filter`, `filters`, `global`, `top_hits` (`size`, `from`,
+`sort` — every sort a search takes —, `_source`, `docvalue_fields`, `fields`, `script_fields`, `version`,
+`seq_no_primary_term`, `max_score`), `median_absolute_deviation`, `boxplot`, `weighted_avg` (`missing`), `geo_bounds`
 (`wrap_longitude`), `geo_centroid`, `nested` and `reverse_nested` (see "Nested"), nested aggregations.
 
 Pipeline aggregations: `bucket_script`, `bucket_sort` (`sort`, `from`, `size`, `gap_policy`), `bucket_selector`,
@@ -394,12 +398,33 @@ is exact — linear interpolation between the two closest ranks; beyond that a t
 bounded size, whose answers are approximate and, as in Elasticsearch, not bit-identical between runs with a
 different shard layout.
 
-Not supported: `significant_terms`, `rare_terms`, `sampler`, `auto_date_histogram`,
-`variable_width_histogram`, `adjacency_matrix`, the geo grids and `geo_distance`,
-`scripted_metric`, `top_metrics`, `string_stats`, `matrix_stats`, `cumulative_cardinality`, scripts in place of
-a field, the `hdr` percentile method, custom `moving_fn` scripts, composite sources over arrays (a document
-counts once, by its smallest value) and the `geotile_grid` source. `weighted_avg`, `geo_bounds` and
-`geo_centroid` read the first value of a multi-valued field.
+Dates in aggregation responses (`key_as_string`, `from_as_string`, `value_as_string`, the keys of a
+`multi_terms`) are printed by the `format` of the aggregation, else by the format of the field's mapping; the
+bounds of a `date_range` without a `format` are read by the format of the field. An unknown pattern letter in a
+`format` is refused as in ES. An `order` naming a sub-aggregation that does not exist, or a multi-value metric
+without a metric name, fails with `invalid_path`.
+
+Refused with a clear error (400 `not supported by this server`): `significant_terms`, `significant_text`,
+`rare_terms`, `sampler`, `diversified_sampler`, `random_sampler`, `auto_date_histogram`,
+`variable_width_histogram`, `adjacency_matrix`, `geohash_grid`, `geotile_grid`, `geo_distance`,
+`scripted_metric`, `top_metrics`, `string_stats`, `matrix_stats`, `t_test`, `rate`, `cumulative_cardinality`,
+`moving_percentiles`, `children` / `parent`, `time_series`, scripts in place of a field, the `hdr` percentile
+method, custom `moving_fn` scripts, the `geotile_grid` composite source, and in a `top_hits`: `highlight`,
+`explain`, `track_scores`, and `fields` / `docvalue_fields` for hits that are nested objects. The aggregations
+Elasticsearch gives only under a paid licence (`geohex_grid`, `geo_line`, `categorize_text`,
+`frequent_item_sets`, `bucket_count_ks_test`, `bucket_correlation`, `change_point`) answer 403
+`security_exception`, as the reference does.
+
+Known deviations in what is supported: a `format` on a numeric field (a Java `DecimalFormat` pattern) is
+ignored, and `extended_stats` over a date field has no `*_as_string` members; a `composite` under a `terms`
+aggregation is computed where ES refuses it; metrics over a keyword field give null where ES refuses the field;
+`geo_bounds` and `geo_centroid` work on the coordinates as given, where ES rounds them to its 32-bit doc values
+(differences from the 8th decimal), and read the first value of a multi-valued field, as `weighted_avg` does;
+`doc_count_error_upper_bound` per bucket (`show_term_doc_count_error`) is not reported; the `_doc` sort values
+and the tie order of equal hits in a `top_hits` follow this server's document order, which is that of ES only
+until segments merge; `docvalue_fields` of a `geo_point` prints GeoJSON, as `fields` does. The `script_fields` of a
+`top_hits` are computed for every document collected, not only for the hits returned, so a script that fails on
+some document of the bucket fails the request.
 
 ## Painless (subset)
 
@@ -491,7 +516,9 @@ BM25 with Lucene arithmetic (float, SmallFloat norms, k1 + 1 in the weight) — 
    node keeps `number_of_replicas` > 0 unassigned and reports `yellow`, as single-node ES does. `_reindex`-style
    APIs, filtered aliases and cross-cluster features are absent in both modes.
 6. **Results with several segments in a shard**: the metric summation order is the same as ES's for one segment;
-   after `_forcemerge?max_num_segments=1` (as in the bench) the match is exact.
+   after `_forcemerge?max_num_segments=1` (as in the bench) the match is exact when the merged segment keeps
+   the documents in the order they were indexed. Floating-point sums of sub-aggregations reduced over several
+   shards (for example under `composite`) can differ in the last digit.
 7. **Stricter than Elasticsearch by design**: HTTP framing (see the HTTP table), deadlines for slow clients, the
    limit on open points in time, and the role required for an unclassified write endpoint (`admin`).
    A document id may contain a slash when it is sent encoded (`%2F`), as in Elasticsearch.

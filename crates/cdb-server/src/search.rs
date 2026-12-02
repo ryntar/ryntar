@@ -969,6 +969,27 @@ enum KeySrc {
     Nested(Vec<SK>, SK, SK),
 }
 
+/// The sort keys of the rows of one segment, for a caller outside the hit collection (`top_hits`).
+pub struct SegKeys(Vec<KeySrc>);
+
+impl SegKeys {
+    pub fn new(specs: &[SortSpec], ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<SegKeys> {
+        Ok(SegKeys(key_sources(specs, ctx, st)?))
+    }
+
+    /// The keys of a row; `doc` is its position in the shard (the key of a `_doc` sort).
+    pub fn of(&self, row: u32, score: f32, doc: i64) -> EsResult<Vec<SK>> {
+        let keys = make_keys(&self.0, row, score, doc, doc);
+        key_errors(&self.0)?;
+        Ok(keys)
+    }
+}
+
+/// A sort key as the `sort` array of a hit prints it.
+pub fn sort_key_json(k: &SK) -> J {
+    sort_value_json(k)
+}
+
 /// The runtime error a script sort hit on this segment, if any.
 fn key_errors(srcs: &[KeySrc]) -> EsResult<()> {
     for s in srcs {
@@ -2357,8 +2378,9 @@ pub fn search_with(
             Err(e) => {
                 let (index, shard, node) = exec.describe(i);
                 failures.push(json!({"shard": shard, "index": index, "node": node, "reason": {"type": e.typ, "reason": e.reason}}));
-                // query errors (an invalid query) are the same on all shards — returned immediately
-                if e.status == 400 {
+                // query errors (an invalid query, a feature the licence does not cover) are the same on all
+                // shards — returned immediately
+                if e.status == 400 || e.status == 403 {
                     return Err(e);
                 }
                 first_err.get_or_insert(e);

@@ -20,6 +20,7 @@ mod error;
 mod geo;
 mod hitfields;
 mod hll;
+mod hll_tables;
 mod http;
 mod index;
 mod ingest;
