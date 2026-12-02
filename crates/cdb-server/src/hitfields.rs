@@ -195,7 +195,7 @@ pub fn source_values<'a>(v: &'a J, path: &str, out: &mut Vec<&'a J>) {
 }
 
 /// As [`source_values`], with every explicit `null` standing for `null` (the `null_value` of the field).
-fn source_values_or<'a>(v: &'a J, path: &str, null: &'a J, out: &mut Vec<&'a J>) {
+pub(crate) fn source_values_or<'a>(v: &'a J, path: &str, null: &'a J, out: &mut Vec<&'a J>) {
     fn leaves_or<'a>(v: &'a J, null: &'a J, out: &mut Vec<&'a J>) {
         match v {
             J::Array(a) => a.iter().for_each(|x| leaves_or(x, null, out)),
@@ -318,6 +318,7 @@ fn source_path(f: &FieldDef) -> &str {
 /// `fields`: values of the requested fields read from `_source` and presented by their mapped type. Every value
 /// is an array. `sorted` gives `docvalue_fields` semantics: values in doc-values order, text fields refused.
 /// Values that cannot be presented (a range with a `null` bound) go to `ignored`, as they are in `_source`.
+#[cfg(test)]
 pub fn source_fields(
     mapping: &Mapping,
     src: &J,
@@ -326,11 +327,53 @@ pub fn source_fields(
     out: &mut Map<String, J>,
     ignored: &mut Map<String, J>,
 ) -> EsResult<()> {
+    source_fields_at(mapping, src, reqs, doc_values, None, out, ignored)
+}
+
+/// [`source_fields`] for a hit at a level: `scope` — the nested path of a hit that is a nested object, whose
+/// `src` is the object put back at its path. Doc values exist at the level a field is stored at only; the
+/// `fields` of nested fields are grouped by nested object (see `nested::group_fields`).
+pub fn source_fields_at(
+    mapping: &Mapping,
+    src: &J,
+    reqs: &[FieldReq],
+    doc_values: bool,
+    scope: Option<&str>,
+    out: &mut Map<String, J>,
+    ignored: &mut Map<String, J>,
+) -> EsResult<()> {
+    let has_nested = !mapping.nested.is_empty();
+    let mut grouped: Vec<(&FieldDef, Option<&str>)> = Vec::new();
     for r in reqs {
         for f in mapping.matching(&r.pattern) {
             // internal subfields of search_as_you_type are not fields of the document
             if f.shingle != 0 {
                 continue;
+            }
+            if has_nested {
+                if doc_values && !f.ty.is_text() && !f.in_scope(scope) {
+                    continue;
+                }
+                if !doc_values && f.nested.is_some() {
+                    if matches!(
+                        f.ty,
+                        FType::Range(_) | FType::GeoPoint | FType::GeoShape | FType::DenseVector(_)
+                    ) {
+                        return Err(EsError::illegal(format!(
+                            "not supported by this server: [fields] of field [{}] of type [{}] inside a nested object",
+                            f.path,
+                            f.type_name()
+                        )));
+                    }
+                    if matches!(f.ty, FType::Ip) && r.format.is_some() {
+                        return Err(EsError::illegal(format!(
+                            "error fetching [{0}]: Field [{0}] of type [ip] doesn't support formats.",
+                            f.path
+                        )));
+                    }
+                    grouped.push((f, r.format.as_deref()));
+                    continue;
+                }
             }
             if doc_values && f.ty.is_text() {
                 if r.pattern.contains('*') {
@@ -392,6 +435,11 @@ pub fn source_fields(
             out.insert(f.path.clone(), J::Array(vals));
         }
     }
+    if !grouped.is_empty() {
+        let present =
+            |f: &FieldDef, v: &J, format: Option<&str>| -> Vec<J> { typed_value(f, v, format).into_iter().collect() };
+        crate::nested::group_fields(mapping, src, &grouped, &present, out);
+    }
     Ok(())
 }
 
@@ -448,8 +496,8 @@ fn sort_doc_values(ty: &FType, vals: &mut Vec<J>) {
 // explain
 
 /// Evaluations of sub-queries on a segment, kept while the hits of one page are explained.
-pub struct Explainer<'a> {
-    ctx: &'a ShardCtx<'a>,
+pub struct Explainer<'c, 'a> {
+    ctx: &'c ShardCtx<'a>,
     cache: std::collections::HashMap<(usize, usize), Arc<crate::query::Res>>,
 }
 
@@ -457,8 +505,8 @@ fn node(value: f32, description: impl Into<String>, details: Vec<J>) -> J {
     json!({"value": crate::search::score_json(value), "description": description.into(), "details": details})
 }
 
-impl<'a> Explainer<'a> {
-    pub fn new(ctx: &'a ShardCtx<'a>) -> Self {
+impl<'c, 'a> Explainer<'c, 'a> {
+    pub fn new(ctx: &'c ShardCtx<'a>) -> Self {
         Explainer {
             ctx,
             cache: std::collections::HashMap::new(),
@@ -575,6 +623,7 @@ impl<'a> Explainer<'a> {
                 }
                 None => node(score, describe(q), vec![]),
             },
+            Q::Nested(n) => crate::nested::explain(self.ctx, n, st, row, score)?,
             other => node(score, describe(other), vec![]),
         })
     }
@@ -724,6 +773,7 @@ pub fn describe(q: &Q) -> String {
         Q::Positional(p, _) => format!("{}:positional", p.field),
         Q::Knn(knn) => format!("KnnVectorQuery:{}", knn.field),
         Q::KnnDocs(_) => "within top k documents".into(),
+        Q::Nested(n) => format!("ToParentBlockJoinQuery ({})", describe(&n.query)),
     }
 }
 

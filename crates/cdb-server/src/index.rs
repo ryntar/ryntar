@@ -54,6 +54,30 @@ pub struct ParsedDoc {
     /// a column received values from several places (`copy_to`, the keys of a flattened object): the values
     /// have to be regrouped before the document is stored
     mixed: bool,
+    /// the objects of `nested` arrays directly inside this document (or nested object), in source order;
+    /// each is a row of the table of its path (see `nested`)
+    pub nested: Vec<NestedDoc>,
+    /// values a `copy_to` sends from this nested object to a field of an enclosing level: (target, values)
+    up_copies: Vec<(String, J)>,
+    /// the document is receiving the fields of a nested object a second time (`include_in_parent`,
+    /// `include_in_root`)
+    copying: bool,
+}
+
+/// One object of a `nested` array: a row of the table of `path`. Of the row, only the parsed fields and the
+/// source (the object itself) are used.
+#[derive(Clone, Debug)]
+pub struct NestedDoc {
+    pub path: String,
+    pub row: PendingDoc,
+}
+
+/// What parsing one document has to carry across its nested objects.
+struct NestState<'s> {
+    /// nested objects created so far (`index.mapping.nested_objects.limit`)
+    count: u64,
+    /// objects of `include_in_root` levels below the first, parsed into the document at the end
+    root_copies: Vec<(String, &'s serde_json::Map<String, J>)>,
 }
 
 impl ParsedDoc {
@@ -312,24 +336,29 @@ fn sorted_dict<'a>(values: impl Iterator<Item = &'a [u8]>) -> Vec<&'a [u8]> {
 /// Multi-value structures of a segment by column.
 pub type MultiCols = HashMap<u32, Arc<MultiCol>>;
 
-/// Segment meta file: `SegMeta`, then — only when the segment has multi-valued rows or vectors — the
-/// multi-value structures, then — only when it has vectors — the directory of its vector file. Files written
+/// Segment meta file: `SegMeta`, then — only when the segment has multi-valued rows, vectors or nested
+/// objects — the multi-value structures, then — only when it has vectors or nested objects — the directory of
+/// its vector file, then — only when it has nested objects — the directory of their tables. Files written
 /// before these existed simply end earlier.
-fn encode_meta(meta: &SegMeta, multi: &MultiCols, vectors: &[VecDir]) -> EsResult<Vec<u8>> {
+fn encode_meta(meta: &SegMeta, multi: &MultiCols, vectors: &[VecDir], nested: &[NestedTable]) -> EsResult<Vec<u8>> {
     let e = |e: bincode::Error| EsError::new(500, "exception", e.to_string());
     let mut out = bincode::serialize(meta).map_err(e)?;
-    if !multi.is_empty() || !vectors.is_empty() {
+    if !multi.is_empty() || !vectors.is_empty() || !nested.is_empty() {
         let mut cols: Vec<(u32, &MultiCol)> = multi.iter().map(|(c, m)| (*c, &**m)).collect();
         cols.sort_by_key(|c| c.0);
         out.extend(bincode::serialize(&cols).map_err(e)?);
     }
-    if !vectors.is_empty() {
+    if !vectors.is_empty() || !nested.is_empty() {
         out.extend(bincode::serialize(vectors).map_err(e)?);
+    }
+    if !nested.is_empty() {
+        let dirs: Vec<&NestedDir> = nested.iter().map(|t| &t.dir).collect();
+        out.extend(bincode::serialize(&dirs).map_err(e)?);
     }
     Ok(out)
 }
 
-fn decode_meta(raw: &[u8], base: &str) -> EsResult<(SegMeta, MultiCols, Vec<VecDir>)> {
+fn decode_meta(raw: &[u8], base: &str) -> EsResult<(SegMeta, MultiCols, Vec<VecDir>, Vec<NestedDir>)> {
     let bad = |e: bincode::Error| EsError::new(500, "corrupt_index_exception", format!("segment meta [{base}]: {e}"));
     let mut cur = std::io::Cursor::new(raw);
     let meta: SegMeta = bincode::deserialize_from(&mut cur).map_err(bad)?;
@@ -351,9 +380,14 @@ fn decode_meta(raw: &[u8], base: &str) -> EsResult<(SegMeta, MultiCols, Vec<VecD
     if (cur.position() as usize) < raw.len() {
         vectors = bincode::deserialize_from(&mut cur).map_err(bad)?;
     }
-    Ok((meta, multi, vectors))
+    let mut nested: Vec<NestedDir> = Vec::new();
+    if (cur.position() as usize) < raw.len() {
+        nested = bincode::deserialize_from(&mut cur).map_err(bad)?;
+    }
+    Ok((meta, multi, vectors, nested))
 }
 
+#[derive(Clone, Debug)]
 pub struct PendingDoc {
     pub id: String,
     pub source: Arc<[u8]>,
@@ -525,8 +559,50 @@ pub struct Seg {
     pub multi: MultiCols,
     /// directory of the vector file `{base}.vec` (empty — the segment has no vectors and no such file)
     pub vectors: Vec<VecDir>,
+    /// the tables of the nested objects of the rows, one per nested path that has objects here (empty —
+    /// none, as in every segment of an index without `nested` fields). An enclosing path comes before the
+    /// paths inside it.
+    pub nested: Vec<NestedTable>,
+    /// set when the segment is itself such a table: its rows are nested objects, not documents
+    pub child: Option<Box<ChildOf>>,
     storage: Arc<dyn Storage>,
     cache: Arc<BlockCache>,
+}
+
+/// What a table of nested objects is a table of.
+#[derive(Clone, Debug)]
+pub struct ChildOf {
+    /// the nested path
+    pub path: String,
+    /// prefix of the file suffixes of the table: its files are `{base}.{tag}seg`, `{base}.{tag}src`, ...
+    pub tag: String,
+}
+
+/// A table of nested objects in the meta file of the segment of their documents.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+pub struct NestedDir {
+    pub path: String,
+    pub tag: String,
+    /// row of the document of every object; never decreases, the objects of a document are together
+    pub root: Vec<u32>,
+    /// for a path inside another nested path: the index of the table of the enclosing path and, per object,
+    /// the row of the object it is in there (never decreases either)
+    pub parent: Option<(u32, Vec<u32>)>,
+}
+
+/// The nested objects of one path of a segment: a segment of their own (columns, text indices, the objects
+/// themselves as `_source`) and where each object belongs.
+pub struct NestedTable {
+    pub dir: NestedDir,
+    pub seg: Arc<Seg>,
+}
+
+/// Path of a segment file: `{base}.{ext}`, for a table of nested objects `{base}.{tag}{ext}`.
+fn seg_file(base: &str, child: Option<&ChildOf>, ext: &str) -> String {
+    match child {
+        None => format!("{base}.{ext}"),
+        Some(c) => format!("{base}.{}{ext}", c.tag),
+    }
 }
 
 /// How many `Seg` objects in the process are open over the files of each segment. Files are deleted when
@@ -535,11 +611,11 @@ pub struct Seg {
 static OPEN_SEGS: std::sync::LazyLock<Mutex<HashMap<String, usize>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn seg_opened(base: &str) {
+fn seg_opened(base: &str, child: Option<&ChildOf>) {
     *OPEN_SEGS
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .entry(base.to_string())
+        .entry(seg_file(base, child, ""))
         .or_default() += 1;
 }
 
@@ -547,13 +623,14 @@ impl Drop for Seg {
     fn drop(&mut self) {
         {
             let mut m = OPEN_SEGS.lock().unwrap_or_else(|p| p.into_inner());
-            let last = match m.get_mut(&self.base) {
+            let key = seg_file(&self.base, self.child.as_deref(), "");
+            let last = match m.get_mut(&key) {
                 Some(n) if *n > 1 => {
                     *n -= 1;
                     false
                 }
                 _ => {
-                    m.remove(&self.base);
+                    m.remove(&key);
                     true
                 }
             };
@@ -563,10 +640,8 @@ impl Drop for Seg {
         }
         if let Some((dir, name)) = self.base.rsplit_once('/') {
             if let Ok(list) = self.storage.list(dir) {
-                for f in list
-                    .iter()
-                    .filter(|x| x.starts_with(&format!("{name}.tx")) || x.contains(&format!("{name}.tx")))
-                {
+                let texts = seg_file(name, self.child.as_deref(), "tx");
+                for f in list.iter().filter(|x| x.starts_with(&texts) || x.contains(&texts)) {
                     let p = if f.contains('/') {
                         f.clone()
                     } else {
@@ -576,7 +651,9 @@ impl Drop for Seg {
                 }
             }
         }
-        let _ = self.storage.delete(&format!("{}.meta", self.base));
+        let _ = self
+            .storage
+            .delete(&seg_file(&self.base, self.child.as_deref(), "meta"));
         if !self.vectors.is_empty() {
             let _ = self.storage.delete(&format!("{}.vec", self.base));
         }
@@ -688,12 +765,15 @@ impl Seg {
     }
 
     /// Suffixes of the files the segment consists of (what a copy of the segment has to carry).
-    pub fn file_suffixes(&self) -> &'static [&'static str] {
-        if self.vectors.is_empty() {
-            &["seg", "src", "meta"]
-        } else {
-            &["seg", "src", "meta", "vec"]
+    pub fn file_suffixes(&self) -> Vec<String> {
+        let mut out: Vec<String> = ["seg", "src", "meta"].iter().map(|s| s.to_string()).collect();
+        if !self.vectors.is_empty() {
+            out.push("vec".into());
         }
+        for t in &self.nested {
+            out.extend(["seg", "src", "meta"].iter().map(|s| format!("{}{s}", t.dir.tag)));
+        }
+        out
     }
 
     /// The vectors of a `dense_vector` column (`None` — no row of the segment has one), decoded once and
@@ -767,6 +847,14 @@ impl Seg {
 
     /// String values of field `path` of row `row` from `_source` (None — no such field).
     pub fn text_values(&self, path: &str, row: u32) -> EsResult<Option<Vec<String>>> {
+        // the source of a nested object is the object: paths inside it are relative to its own
+        let path = match &self.child {
+            None => path,
+            Some(c) => match path.strip_prefix(c.path.as_str()).and_then(|p| p.strip_prefix('.')) {
+                Some(rest) => rest,
+                None => return Ok(None),
+            },
+        };
         let src = self.source(row)?;
         let v: J = serde_json::from_slice(&src).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
         let mut out = Vec::new();
@@ -792,7 +880,7 @@ impl Seg {
     }
 
     fn text_path(&self, col: u32) -> String {
-        format!("{}.tx{col}c", self.base)
+        seg_file(&self.base, self.child.as_deref(), &format!("tx{col}c"))
     }
 
     /// Text index from disk (built during a merge or on the first query).
@@ -818,6 +906,15 @@ impl Seg {
 
     /// Build a text index from `_source` (values are read from disk, only the index stays in memory).
     fn build_text(&self, f: &FieldDef, reg: &Registry) -> EsResult<TextField> {
+        if (f.nested.is_some() || self.child.is_some()) && !f.in_scope(self.child.as_deref().map(|c| c.path.as_str())) {
+            // the field belongs to another level (a nested object, or the document): no row here has it
+            return TextField::build(
+                f,
+                reg,
+                Some(&TextVals::from_rows(vec![None; self.rows as usize])),
+                self.rows,
+            );
+        }
         let mut rows = Vec::with_capacity(self.rows as usize);
         for r in 0..self.rows {
             let mut values = self.text_values(&f.source_path, r)?;
@@ -867,9 +964,47 @@ impl SegState {
 pub struct ShardSnapshot {
     pub segs: Vec<SegState>,
     pub version: u64,
+    /// the tables of nested objects of the segments, as one snapshot per nested path (built on first use)
+    nested: std::sync::OnceLock<Vec<(String, Arc<ShardSnapshot>)>>,
 }
 
 impl ShardSnapshot {
+    pub fn new(segs: Vec<SegState>, version: u64) -> Self {
+        ShardSnapshot {
+            segs,
+            version,
+            nested: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// The nested objects of `path` in this snapshot: their tables as the segments of a snapshot (`None` —
+    /// no segment has such objects).
+    pub fn nested_snap(&self, path: &str) -> Option<&Arc<ShardSnapshot>> {
+        self.nested
+            .get_or_init(|| {
+                let mut by_path: Vec<(String, Vec<SegState>)> = Vec::new();
+                for st in &self.segs {
+                    for t in &st.seg.nested {
+                        let state = SegState {
+                            seg: t.seg.clone(),
+                            deletes: None,
+                        };
+                        match by_path.iter_mut().find(|(p, _)| *p == t.dir.path) {
+                            Some((_, list)) => list.push(state),
+                            None => by_path.push((t.dir.path.clone(), vec![state])),
+                        }
+                    }
+                }
+                by_path
+                    .into_iter()
+                    .map(|(p, segs)| (p, Arc::new(ShardSnapshot::new(segs, self.version))))
+                    .collect()
+            })
+            .iter()
+            .find(|(p, _)| p == path)
+            .map(|(_, s)| s)
+    }
+
     pub fn docs(&self) -> u64 {
         self.segs.iter().map(|s| s.live_count()).sum()
     }
@@ -1208,13 +1343,38 @@ impl Index {
             ));
         };
         let mut out = ParsedDoc::default();
-        // set when an array of objects was flattened: one column may then have received values several times
-        let mut flattened = false;
-        let mut stack: Vec<(String, &serde_json::Map<String, J>)> = vec![(String::new(), root)];
-        // most mappings have neither: the two checks then cost nothing per key
-        let (has_disabled, has_flattened) = {
+        let mut state = NestState {
+            count: 0,
+            root_copies: Vec::new(),
+        };
+        self.parse_into(String::new(), root, &mut out, None, &mut state)?;
+        // the fields of `include_in_root` objects from deeper levels
+        for (path, obj) in std::mem::take(&mut state.root_copies) {
+            out.copying = true;
+            self.parse_into(path, obj, &mut out, None, &mut state)?;
+            out.copying = false;
+            out.mixed = true;
+        }
+        self.finish_doc(&mut out, None)?;
+        Ok(out)
+    }
+
+    /// Parses the fields of an object into `out`: the document, or (`scope`) the nested object of that path.
+    /// An array of objects that is not `nested` is flattened into `out` (`out.mixed`: one column may then
+    /// have received values several times).
+    fn parse_into<'s>(
+        &self,
+        prefix: String,
+        obj: &'s serde_json::Map<String, J>,
+        out: &mut ParsedDoc,
+        scope: Option<&str>,
+        state: &mut NestState<'s>,
+    ) -> EsResult<()> {
+        let mut stack: Vec<(String, &serde_json::Map<String, J>)> = vec![(prefix, obj)];
+        // most mappings have none of these: the checks then cost nothing per key
+        let (has_disabled, has_flattened, has_nested) = {
             let m = self.mapping();
-            (!m.disabled.is_empty(), !m.flattened.is_empty())
+            (!m.disabled.is_empty(), !m.flattened.is_empty(), !m.nested.is_empty())
         };
         while let Some((prefix, obj)) = stack.pop() {
             for (k, v) in obj {
@@ -1223,18 +1383,30 @@ impl Index {
                 } else {
                     format!("{prefix}.{k}")
                 };
+                if has_nested {
+                    if self.mapping().nested.contains_key(&path) {
+                        if !(has_disabled && self.mapping().disabled.contains(&path)) {
+                            self.index_nested(&path, v, out, scope, state, &mut stack)?;
+                        }
+                        continue;
+                    }
+                    // a second pass over a nested object takes the fields this level holds too
+                    if out.copying && self.mapping().get(&path).is_some_and(|f| !f.in_scope(scope)) {
+                        continue;
+                    }
+                }
                 // `enabled: false` and binary fields are kept in `_source` only
                 if has_disabled && self.mapping().disabled.contains(&path) {
                     continue;
                 }
                 if has_flattened && self.mapping().flattened.contains(&path) {
-                    self.index_flattened(&path, v, &mut out)?;
+                    self.index_flattened(&path, v, out)?;
                     continue;
                 }
                 let known = self.mapping().get(&path).is_some();
                 if !known {
                     if let J::Object(o) = v {
-                        let mut as_field = false;
+                        let (mut as_field, mut as_nested) = (false, false);
                         if self.mapping().objects.contains(&path)
                             || !self.mapping().fields.keys().any(|f| f.starts_with(&format!("{path}.")))
                         {
@@ -1246,10 +1418,13 @@ impl Index {
                                 m.dynamic_field(&path, v)?;
                                 // a dynamic template may map the object as a field that is written as one
                                 as_field = m.get(&path).is_some();
+                                as_nested = m.nested.contains_key(&path);
                             }
                         }
-                        if as_field {
-                            self.index_value(&path, v, &mut out)?;
+                        if as_nested {
+                            self.index_nested(&path, v, out, scope, state, &mut stack)?;
+                        } else if as_field {
+                            self.index_value(&path, v, out)?;
                         } else {
                             stack.push((path, o));
                         }
@@ -1282,7 +1457,12 @@ impl Index {
                                 if m.get(&path).is_some() {
                                     // mapped by a dynamic template as a field that is written as an object
                                     drop(m);
-                                    self.index_value(&path, v, &mut out)?;
+                                    self.index_value(&path, v, out)?;
+                                    continue;
+                                }
+                                if m.nested.contains_key(&path) {
+                                    drop(m);
+                                    self.index_nested(&path, v, out, scope, state, &mut stack)?;
                                     continue;
                                 }
                             }
@@ -1298,7 +1478,7 @@ impl Index {
                                 }
                             }
                         }
-                        flattened = true;
+                        out.mixed = true;
                         continue;
                     }
                     let mut m = self
@@ -1326,13 +1506,22 @@ impl Index {
                         continue;
                     }
                 }
-                self.index_value(&path, v, &mut out)?;
+                self.index_value(&path, v, out)?;
             }
         }
+        Ok(())
+    }
+
+    /// Completes a parsed document or nested object (`scope`): constants, the order of multiple values.
+    fn finish_doc(&self, out: &mut ParsedDoc, scope: Option<&str>) -> EsResult<()> {
         // a constant_keyword is a value of every document, written or not
         {
             let m = self.mapping();
             for (path, col, value) in &m.constants {
+                // (every document has it, or every nested object of the level the field is at)
+                if !(m.nested.is_empty() && scope.is_none()) && !m.get(path).is_some_and(|f| f.in_scope(scope)) {
+                    continue;
+                }
                 match out.vals.iter().find(|(c, _)| c == col) {
                     None => out.vals.push((*col, Val::S(value.clone()))),
                     Some((_, Val::S(given))) if given == value => {}
@@ -1344,13 +1533,110 @@ impl Index {
                 }
             }
         }
-        if flattened || out.mixed {
+        if out.mixed {
             out.regroup()?;
         }
         if out.ranges {
-            crate::ranges::split_columns(&mut out);
+            crate::ranges::split_columns(out);
         }
-        Ok(out)
+        Ok(())
+    }
+
+    /// The value of a `nested` field: every object becomes a nested object of `out` — a row of the table of
+    /// `path` — parsed on its own, so that its fields are matched together. `include_in_parent` and
+    /// `include_in_root` parse the object a second time into the enclosing level, as an array of plain
+    /// objects is.
+    #[cold]
+    #[inline(never)]
+    fn index_nested<'s>(
+        &self,
+        path: &str,
+        v: &'s J,
+        out: &mut ParsedDoc,
+        scope: Option<&str>,
+        state: &mut NestState<'s>,
+        stack: &mut Vec<(String, &'s serde_json::Map<String, J>)>,
+    ) -> EsResult<()> {
+        let items: Vec<&'s J> = match v {
+            J::Array(a) => a.iter().collect(),
+            x => vec![x],
+        };
+        if out.copying {
+            // the level above is taking the fields of this one: its objects are read as plain objects
+            for item in items {
+                if let J::Object(o) = item {
+                    stack.push((path.to_string(), o));
+                }
+            }
+            return Ok(());
+        }
+        let def = self.mapping().nested.get(path).cloned().unwrap_or_default();
+        let limit = crate::nested::objects_limit(&self.settings);
+        for item in items {
+            let o = match item {
+                J::Null => continue,
+                J::Object(o) => o,
+                _ => {
+                    return Err(EsError::document_parsing(format!(
+                        "[1:1] object mapping for [{path}] tried to parse field [{path}] as object, but found a concrete value"
+                    )))
+                }
+            };
+            state.count += 1;
+            if state.count > limit {
+                return Err(EsError::document_parsing(format!(
+                    "[1:1] The number of nested documents has exceeded the allowed limit of [{limit}]. This limit can be set by changing the [index.mapping.nested_objects.limit] index level setting."
+                )));
+            }
+            let mut child = ParsedDoc::default();
+            self.parse_into(path.to_string(), o, &mut child, Some(path), state)?;
+            self.finish_doc(&mut child, Some(path))?;
+            // (`_ignored` is a field of the document)
+            out.ignored.append(&mut child.ignored);
+            for (target, values) in std::mem::take(&mut child.up_copies) {
+                // a `copy_to` out of the object: into this level if the target is here, else further up
+                let here = self
+                    .mapping()
+                    .get(&target)
+                    .is_some_and(|t| t.nested.as_deref() == scope);
+                if here {
+                    self.index_value_from(&target, &values, out, false)?;
+                    out.mixed = true;
+                } else {
+                    out.up_copies.push((target, values));
+                }
+            }
+            let source = serde_json::to_vec(item).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
+            out.nested.push(NestedDoc {
+                path: path.to_string(),
+                row: PendingDoc {
+                    id: String::new(),
+                    source: Arc::from(source),
+                    doc: child,
+                    seq_no: 0,
+                    version: 0,
+                },
+            });
+            if def.include_in_parent {
+                out.copying = true;
+                let copied = self.parse_into(path.to_string(), o, out, scope, state);
+                out.copying = false;
+                out.mixed = true;
+                copied?;
+            }
+            if def.include_in_root && !(def.include_in_parent && scope.is_none()) {
+                if scope.is_none() {
+                    out.copying = true;
+                    let copied = self.parse_into(path.to_string(), o, out, None, state);
+                    out.copying = false;
+                    out.mixed = true;
+                    copied?;
+                } else {
+                    state.root_copies.push((path.to_string(), o));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// A `flattened` object: every leaf is a keyword value of the field itself and of the hidden field of
@@ -1456,6 +1742,13 @@ impl Index {
                             t.copy_from.push(source);
                         }
                     }
+                }
+                if f.nested.is_some() && self.mapping().get(target).is_some_and(|t| t.nested != f.nested) {
+                    // the target is at an enclosing level: delivered there once, by the object's own pass
+                    if !out.copying {
+                        out.up_copies.push((target.clone(), copied.clone()));
+                    }
+                    continue;
                 }
                 self.index_value_from(target, &copied, out, false)?;
                 out.mixed = true;
@@ -1659,6 +1952,9 @@ impl Index {
                 .iter()
                 .map(|(_, v)| if let Val::S(x) = v { x.len() } else { 0 })
                 .sum::<usize>();
+        if !doc.nested.is_empty() {
+            w.pending_bytes += crate::nested::pending_bytes(&doc);
+        }
         w.pending.push(PendingDoc {
             id: id.clone(),
             source,
@@ -1864,10 +2160,7 @@ impl Index {
         w.dirty = false;
         // manifest — before swapping the snapshot: deleting old files (segment Drop) does not get ahead of it
         self.write_local_manifest(shard.id, &segs, w.published_seq)?;
-        let snap = Arc::new(ShardSnapshot {
-            segs,
-            version: cur.version + 1,
-        });
+        let snap = Arc::new(ShardSnapshot::new(segs, cur.version + 1));
         *shard
             .snap
             .write()
@@ -1977,19 +2270,47 @@ impl Index {
                 std::cmp::Ordering::Equal
             });
         }
-        let n = rows.len();
         let base = format!("{}/{shard}/seg-{seg_id:08}", self.uuid);
+        // the nested objects of the kept rows follow them into tables of the merged segment
+        let nested = if segs.iter().any(|st| !st.seg.nested.is_empty()) {
+            crate::nested::merge_tables(self, &base, seg_id, segs, &rows)?
+        } else {
+            Vec::new()
+        };
+        self.merge_rows(&base, None, seg_id, segs, &rows, nested).map(Some)
+    }
+
+    /// Writes the given rows of segments, in this order, as one segment (`child` — as a table of nested
+    /// objects, whose rows have no `_id` and no version).
+    pub(crate) fn merge_rows(
+        &self,
+        base: &str,
+        child: Option<ChildOf>,
+        seg_id: u64,
+        segs: &[SegState],
+        rows: &[(u32, u32)],
+        nested: Vec<NestedTable>,
+    ) -> EsResult<Seg> {
+        let mapping = self.mapping().clone();
+        let n = rows.len();
+        let file = |ext: &str| seg_file(base, child.as_ref(), ext);
         let mut w = SegmentWriter::create(
             &*self.storage,
-            &format!("{base}.seg"),
+            &file("seg"),
             WriteOpts {
                 block_rows: 8192,
                 compression: Compression::Lz4,
             },
         )?;
         let mut ids = StrVec::with_capacity(n, n * 16);
-        for &(si, r) in &rows {
-            ids.push(segs[si as usize].seg.ids[r as usize].as_bytes());
+        for &(si, r) in rows {
+            ids.push(
+                segs[si as usize]
+                    .seg
+                    .ids
+                    .get(r as usize)
+                    .map_or(&b""[..], |id| id.as_bytes()),
+            );
         }
         w.write_keyword(
             0,
@@ -2030,7 +2351,7 @@ impl Index {
                 match ty {
                     FType::Keyword { .. } | FType::Ip => {
                         let mut sv = StrVec::with_capacity(n, 0);
-                        for &(si, r) in &rows {
+                        for &(si, r) in rows {
                             sv.push(dvs[si as usize].str(r as usize).unwrap_or("").as_bytes());
                         }
                         if !has_mv {
@@ -2131,10 +2452,10 @@ impl Index {
         let vectors = if vec_cols.is_empty() {
             Vec::new()
         } else {
-            crate::vectors::write_merged(&*self.storage, &base, segs, &rows, &vec_cols)?
+            crate::vectors::write_merged(&*self.storage, base, segs, rows, &vec_cols)?
         };
         // _source: blocks of 32 documents / 32 KB, as when building
-        let src_path = format!("{base}.src");
+        let src_path = file("src");
         let mut sw = self.storage.create(&src_path)?;
         let mut src_blocks = Vec::new();
         let mut pos = 0u64;
@@ -2174,14 +2495,21 @@ impl Index {
                 ignored.insert(row as u32, v.clone());
             }
         }
-        let ids_vec: Vec<Box<str>> = rows
-            .iter()
-            .map(|&(si, r)| segs[si as usize].seg.ids[r as usize].clone())
-            .collect();
-        let vers: Vec<(u64, u64)> = rows
-            .iter()
-            .map(|&(si, r)| segs[si as usize].seg.vers.get(r as usize).copied().unwrap_or((1, 0)))
-            .collect();
+        // (nested objects have neither an `_id` nor a version of their own)
+        let ids_vec: Vec<Box<str>> = match &child {
+            Some(_) => Vec::new(),
+            None => rows
+                .iter()
+                .map(|&(si, r)| segs[si as usize].seg.ids[r as usize].clone())
+                .collect(),
+        };
+        let vers: Vec<(u64, u64)> = match &child {
+            Some(_) => Vec::new(),
+            None => rows
+                .iter()
+                .map(|&(si, r)| segs[si as usize].seg.vers.get(r as usize).copied().unwrap_or((1, 0)))
+                .collect(),
+        };
         let meta = SegMeta {
             rows: n as u32,
             ids: ids_vec.clone(),
@@ -2190,16 +2518,16 @@ impl Index {
             ignored: ignored.clone(),
             shapes: shapes.clone(),
         };
-        let mb = encode_meta(&meta, &multi, &vectors)?;
-        let mut mw = self.storage.create(&format!("{base}.meta"))?;
+        let mb = encode_meta(&meta, &multi, &vectors, &nested)?;
+        let mut mw = self.storage.create(&file("meta"))?;
         mw.write_all(&mb)?;
         mw.finish()?;
-        let reader = SegmentReader::open(self.storage.clone(), &format!("{base}.seg"), self.cache.clone())?;
+        let reader = SegmentReader::open(self.storage.clone(), &file("seg"), self.cache.clone())?;
         let id_map = ids_vec.iter().enumerate().map(|(r, s)| (s.clone(), r as u32)).collect();
-        seg_opened(&base);
-        Ok(Some(Seg {
+        seg_opened(base, child.as_ref());
+        Ok(Seg {
             id: seg_id,
-            base: base.clone(),
+            base: base.to_string(),
             vers,
             rows: n as u32,
             reader,
@@ -2211,24 +2539,48 @@ impl Index {
             shapes,
             multi,
             vectors,
+            nested,
+            child: child.map(Box::new),
             storage: self.storage.clone(),
             cache: self.cache.clone(),
-        }))
+        })
     }
 
     /// Build a segment from documents. Returns the segment and the row order (document number in the input).
     fn build_segment(&self, shard: u32, seg_id: u64, docs: Vec<&PendingDoc>) -> EsResult<(Seg, Vec<usize>)> {
         let order = self.sort_order(&docs);
-        let n = docs.len();
         let base = format!("{}/{shard}/seg-{seg_id:08}", self.uuid);
+        // the nested objects of the documents go to tables of their own, in the order of the rows
+        let nested = if docs.iter().any(|d| !d.doc.nested.is_empty()) {
+            crate::nested::build_tables(self, &base, seg_id, &docs, &order)?
+        } else {
+            Vec::new()
+        };
+        let seg = self.build_rows(&base, None, seg_id, &docs, &order, nested)?;
+        Ok((seg, order))
+    }
+
+    /// Writes documents, in the given order, as a segment (`child` — nested objects as a table of them,
+    /// whose rows have no `_id` and no version).
+    pub(crate) fn build_rows(
+        &self,
+        base: &str,
+        child: Option<ChildOf>,
+        seg_id: u64,
+        docs: &[&PendingDoc],
+        order: &[usize],
+        nested: Vec<NestedTable>,
+    ) -> EsResult<Seg> {
+        let n = docs.len();
+        let file = |ext: &str| seg_file(base, child.as_ref(), ext);
         let opts = WriteOpts {
             block_rows: 8192,
             compression: Compression::Lz4,
         };
-        let mut w = SegmentWriter::create(&*self.storage, &format!("{base}.seg"), opts)?;
+        let mut w = SegmentWriter::create(&*self.storage, &file("seg"), opts)?;
         // _id
         let mut ids = StrVec::with_capacity(n, n * 16);
-        for &i in &order {
+        for &i in order {
             ids.push(docs[i].id.as_bytes());
         }
         w.write_keyword(
@@ -2384,10 +2736,10 @@ impl Index {
         let vectors = if vec_fields.is_empty() {
             Vec::new()
         } else {
-            crate::vectors::write_built(&*self.storage, &base, n, &vec_fields)?
+            crate::vectors::write_built(&*self.storage, base, n, &vec_fields)?
         };
         // _source in blocks
-        let src_path = format!("{base}.src");
+        let src_path = file("src");
         let mut sw = self.storage.create(&src_path)?;
         let mut src_blocks = Vec::new();
         let mut pos = 0u64;
@@ -2429,10 +2781,17 @@ impl Index {
                 ignored.insert(row as u32, v);
             }
         }
-        let reader = SegmentReader::open(self.storage.clone(), &format!("{base}.seg"), self.cache.clone())?;
-        let ids_vec: Vec<Box<str>> = order.iter().map(|&i| docs[i].id.clone().into_boxed_str()).collect();
+        let reader = SegmentReader::open(self.storage.clone(), &file("seg"), self.cache.clone())?;
+        // (nested objects have neither an `_id` nor a version of their own)
+        let ids_vec: Vec<Box<str>> = match &child {
+            Some(_) => Vec::new(),
+            None => order.iter().map(|&i| docs[i].id.clone().into_boxed_str()).collect(),
+        };
         let id_map = ids_vec.iter().enumerate().map(|(r, s)| (s.clone(), r as u32)).collect();
-        let vers: Vec<(u64, u64)> = order.iter().map(|&i| (docs[i].version, docs[i].seq_no)).collect();
+        let vers: Vec<(u64, u64)> = match &child {
+            Some(_) => Vec::new(),
+            None => order.iter().map(|&i| (docs[i].version, docs[i].seq_no)).collect(),
+        };
         let meta = SegMeta {
             rows: n as u32,
             ids: ids_vec.clone(),
@@ -2441,14 +2800,14 @@ impl Index {
             ignored: ignored.clone(),
             shapes: shapes.clone(),
         };
-        let mb = encode_meta(&meta, &multi, &vectors)?;
-        let mut mw = self.storage.create(&format!("{base}.meta"))?;
+        let mb = encode_meta(&meta, &multi, &vectors, &nested)?;
+        let mut mw = self.storage.create(&file("meta"))?;
         mw.write_all(&mb)?;
         mw.finish()?;
-        seg_opened(&base);
+        seg_opened(base, child.as_ref());
         let seg = Seg {
             id: seg_id,
-            base: base.clone(),
+            base: base.to_string(),
             vers,
             rows: n as u32,
             reader,
@@ -2460,10 +2819,12 @@ impl Index {
             shapes,
             multi,
             vectors,
+            nested,
+            child: child.map(Box::new),
             storage: self.storage.clone(),
             cache: self.cache.clone(),
         };
-        Ok((seg, order))
+        Ok(seg)
     }
 
     /// Merge the segments of each shard into at most `max` (documents are rebuilt from `_source`).
@@ -2500,9 +2861,12 @@ impl Index {
                     .mapping()
                     .fields
                     .values()
-                    .filter(|f| f.ty.is_text())
+                    .filter(|f| f.ty.is_text() && f.in_scope(None))
                     .cloned()
                     .collect();
+                if !seg.nested.is_empty() {
+                    crate::nested::prebuild_text(self, seg)?;
+                }
                 let res: Vec<EsResult<()>> = {
                     use rayon::prelude::*;
                     fields
@@ -2534,10 +2898,8 @@ impl Index {
             *shard
                 .snap
                 .write()
-                .map_err(|_| EsError::new(500, "exception", "snapshot lock"))? = Arc::new(ShardSnapshot {
-                segs,
-                version: cur.version + 1,
-            });
+                .map_err(|_| EsError::new(500, "exception", "snapshot lock"))? =
+                Arc::new(ShardSnapshot::new(segs, cur.version + 1));
         }
         Ok(())
     }
@@ -2823,19 +3185,32 @@ impl Index {
 
     /// Open a segment from files in local storage (after download).
     pub fn open_segment(&self, id: u64, base: &str) -> EsResult<(Seg, Vec<(u64, u64)>)> {
-        let raw = self.storage.read_at(
-            &format!("{base}.meta"),
-            0,
-            self.storage.size(&format!("{base}.meta"))? as usize,
-        )?;
-        let (m, multi, vectors) = decode_meta(&raw, base)?;
+        self.open_rows(id, base, None)
+    }
+
+    /// Opens a segment, or (`child`) a table of nested objects of one, with the tables of its own.
+    fn open_rows(&self, id: u64, base: &str, child: Option<ChildOf>) -> EsResult<(Seg, Vec<(u64, u64)>)> {
+        let file = |ext: &str| seg_file(base, child.as_ref(), ext);
+        let raw = self
+            .storage
+            .read_at(&file("meta"), 0, self.storage.size(&file("meta"))? as usize)?;
+        let (m, multi, vectors, dirs) = decode_meta(&raw, base)?;
         if !vectors.is_empty() {
             self.has_vectors.store(true, Ordering::Relaxed);
         }
-        let reader = SegmentReader::open(self.storage.clone(), &format!("{base}.seg"), self.cache.clone())?;
+        let mut nested = Vec::with_capacity(dirs.len());
+        for dir in dirs {
+            let of = ChildOf {
+                path: dir.path.clone(),
+                tag: dir.tag.clone(),
+            };
+            let seg = Arc::new(self.open_rows(id, base, Some(of))?.0);
+            nested.push(NestedTable { dir, seg });
+        }
+        let reader = SegmentReader::open(self.storage.clone(), &file("seg"), self.cache.clone())?;
         let id_map = m.ids.iter().enumerate().map(|(r, s)| (s.clone(), r as u32)).collect();
         let vers = m.vers.clone();
-        seg_opened(base);
+        seg_opened(base, child.as_ref());
         let seg = Seg {
             id,
             base: base.to_string(),
@@ -2845,11 +3220,13 @@ impl Index {
             ids: m.ids,
             id_map,
             src_blocks: m.src_blocks,
-            src_path: format!("{base}.src"),
+            src_path: file("src"),
             ignored: m.ignored,
             shapes: m.shapes,
             multi,
             vectors,
+            nested,
+            child: child.map(Box::new),
             storage: self.storage.clone(),
             cache: self.cache.clone(),
         };
@@ -2909,10 +3286,7 @@ impl Index {
         self.write_local_manifest(shard, &[], 0)?;
         *sh.snap
             .write()
-            .map_err(|_| EsError::new(500, "exception", "snapshot lock"))? = Arc::new(ShardSnapshot {
-            segs: vec![],
-            version: ver,
-        });
+            .map_err(|_| EsError::new(500, "exception", "snapshot lock"))? = Arc::new(ShardSnapshot::new(vec![], ver));
         Ok(())
     }
 
@@ -3056,10 +3430,7 @@ impl Index {
         self.write_local_manifest(shard, &states, upto.min(w.next_seq.saturating_sub(1)))?;
         *sh.snap
             .write()
-            .map_err(|_| EsError::new(500, "exception", "snapshot lock"))? = Arc::new(ShardSnapshot {
-            segs: states,
-            version: ver,
-        });
+            .map_err(|_| EsError::new(500, "exception", "snapshot lock"))? = Arc::new(ShardSnapshot::new(states, ver));
         Ok(())
     }
 
@@ -3231,8 +3602,8 @@ mod multi_tests {
     fn meta_without_multi_values_is_the_old_format() {
         // a segment without arrays is written byte for byte as before multi-valued fields existed
         let old = bincode::serialize(&meta()).unwrap();
-        assert_eq!(encode_meta(&meta(), &MultiCols::new(), &[]).unwrap(), old);
-        let (m, multi, vectors) = decode_meta(&old, "seg").unwrap();
+        assert_eq!(encode_meta(&meta(), &MultiCols::new(), &[], &[]).unwrap(), old);
+        let (m, multi, vectors, _) = decode_meta(&old, "seg").unwrap();
         assert!(vectors.is_empty());
         assert_eq!((m.rows, m.ids.len(), multi.len()), (3, 3, 0));
     }
@@ -3247,8 +3618,8 @@ mod multi_tests {
         );
         let mut multi = MultiCols::new();
         multi.insert(4, Arc::new(col.clone()));
-        let raw = encode_meta(&meta(), &multi, &[]).unwrap();
-        let (_, back, _) = decode_meta(&raw, "seg").unwrap();
+        let raw = encode_meta(&meta(), &multi, &[], &[]).unwrap();
+        let (_, back, _, _) = decode_meta(&raw, "seg").unwrap();
         assert_eq!(*back[&4], col);
         // a truncated tail is an error, never a silently single-valued segment
         assert!(decode_meta(&raw[..raw.len() - 3], "seg").is_err());
@@ -3259,7 +3630,48 @@ mod multi_tests {
         };
         let mut bad = MultiCols::new();
         bad.insert(4, Arc::new(broken));
-        assert!(decode_meta(&encode_meta(&meta(), &bad, &[]).unwrap(), "seg").is_err());
+        assert!(decode_meta(&encode_meta(&meta(), &bad, &[], &[]).unwrap(), "seg").is_err());
+    }
+
+    #[test]
+    fn nested_directory_follows_the_vector_directory() {
+        let seg_meta = SegMeta {
+            rows: 0,
+            ids: vec![],
+            vers: vec![],
+            src_blocks: vec![],
+            ignored: HashMap::new(),
+            shapes: HashMap::new(),
+        };
+        let dirs = vec![
+            NestedDir {
+                path: "a".into(),
+                tag: "n0".into(),
+                root: vec![0, 0, 2],
+                parent: None,
+            },
+            NestedDir {
+                path: "a.c".into(),
+                tag: "n1".into(),
+                root: vec![0, 2],
+                parent: Some((0, vec![1, 2])),
+            },
+        ];
+        // written as the meta file writes it: the (empty) lists of multi-values and vectors keep their place
+        let e = |e: bincode::Error| e.to_string();
+        let mut raw = bincode::serialize(&meta()).map_err(e).unwrap();
+        raw.extend(bincode::serialize(&Vec::<(u32, MultiCol)>::new()).unwrap());
+        raw.extend(bincode::serialize(&Vec::<VecDir>::new()).unwrap());
+        raw.extend(bincode::serialize(&dirs).unwrap());
+        let (m, multi, vectors, nested) = decode_meta(&raw, "seg").unwrap();
+        assert_eq!((m.rows, multi.len(), vectors.len()), (3, 0, 0));
+        assert_eq!(nested, dirs);
+        assert!(decode_meta(&raw[..raw.len() - 1], "seg").is_err());
+        // a segment without nested objects is written as before they existed
+        assert_eq!(
+            encode_meta(&seg_meta, &MultiCols::new(), &[], &[]).unwrap(),
+            bincode::serialize(&seg_meta).unwrap()
+        );
     }
 
     #[test]
@@ -3275,16 +3687,16 @@ mod multi_tests {
             len: 40,
         };
         // without multi-valued rows the directory still has its place after an (empty) list of them
-        let raw = encode_meta(&meta(), &MultiCols::new(), std::slice::from_ref(&dir)).unwrap();
-        let (m, multi, vectors) = decode_meta(&raw, "seg").unwrap();
+        let raw = encode_meta(&meta(), &MultiCols::new(), std::slice::from_ref(&dir), &[]).unwrap();
+        let (m, multi, vectors, _) = decode_meta(&raw, "seg").unwrap();
         assert_eq!(
             (m.rows, multi.len(), vectors.as_slice()),
             (3, 0, std::slice::from_ref(&dir))
         );
         let mut multi = MultiCols::new();
         multi.insert(4, Arc::new(MultiCol::build(&[(0u32, 5i64)], MvVals::I)));
-        let raw = encode_meta(&meta(), &multi, std::slice::from_ref(&dir)).unwrap();
-        let (_, back, vectors) = decode_meta(&raw, "seg").unwrap();
+        let raw = encode_meta(&meta(), &multi, std::slice::from_ref(&dir), &[]).unwrap();
+        let (_, back, vectors, _) = decode_meta(&raw, "seg").unwrap();
         assert_eq!((back.len(), vectors), (1, vec![dir]));
         assert!(decode_meta(&raw[..raw.len() - 2], "seg").is_err());
     }

@@ -30,6 +30,8 @@ pub enum SortField {
     Geo(Arc<GeoSort>),
     /// `_script`: the value a script computes for the document
     Script(Arc<ScriptSort>),
+    /// a field of nested objects, with the `nested` context that selects the objects (see `nested`)
+    Nested(Arc<crate::nested::NestedSort>),
 }
 
 #[derive(Debug)]
@@ -198,6 +200,11 @@ pub struct SearchReq {
     /// request body; a `knn` section searches this way, as in Elasticsearch): the segments of every shard,
     /// by index uuid.
     pub dfs: Option<Arc<AllSegments>>,
+    /// the nested queries of `query` and `post_filter` that ask for `inner_hits` (empty for most requests)
+    pub inner: Vec<Arc<crate::nested::NestedQ>>,
+    /// `query` or `post_filter` has a nested query: its paths are checked on every shard, with or without
+    /// documents
+    pub has_nested: bool,
 }
 
 /// The segments of all shards of a request, by index uuid.
@@ -326,6 +333,9 @@ fn parse_geo_sort(m: &Map<String, J>) -> EsResult<SortSpec> {
 }
 
 fn parse_script_sort(m: &Map<String, J>) -> EsResult<SortSpec> {
+    if m.contains_key("nested") {
+        return Err(EsError::unsupported("sort option [nested] of a [_script] sort"));
+    }
     let script = m
         .get("script")
         .ok_or_else(|| EsError::parsing("[_script] requires [script]"))?;
@@ -371,6 +381,21 @@ fn parse_sort_item(v: &J) -> EsResult<SortSpec> {
                     Some(x) => missing_value = Some(x.clone()),
                 }
                 mode = parse_sort_mode(m)?;
+                if let Some(n) = m.get("nested") {
+                    let nested = crate::nested::parse_sort(name, n)?;
+                    return Ok(SortSpec {
+                        field: SortField::Nested(Arc::new(nested)),
+                        desc,
+                        missing_first,
+                        missing_value,
+                        mode,
+                    });
+                }
+                if let Some(k) = m.keys().find(|k| matches!(k.as_str(), "nested_path" | "nested_filter")) {
+                    return Err(EsError::x_content(format!(
+                        "[field_sort] unknown field [{k}] did you mean [nested]?"
+                    )));
+                }
                 for k in m.keys() {
                     if !matches!(
                         k.as_str(),
@@ -753,7 +778,15 @@ impl SearchReq {
                 })
             }
         };
+        let post_filter = o.get("post_filter").map(query::parse).transpose()?;
+        let mut inner = Vec::new();
+        let mut has_nested = crate::nested::collect_inner(&query, &mut inner);
+        if let Some(pf) = &post_filter {
+            has_nested |= crate::nested::collect_inner(pf, &mut inner);
+        }
         Ok(SearchReq {
+            inner,
+            has_nested,
             query,
             from,
             size,
@@ -765,7 +798,7 @@ impl SearchReq {
             highlight,
             aggs: o.get("aggs").or(o.get("aggregations")).cloned(),
             track_scores: o.get("track_scores").and_then(|x| x.as_bool()).unwrap_or(false),
-            post_filter: o.get("post_filter").map(query::parse).transpose()?,
+            post_filter,
             cursor: None,
             version: flag("version")?,
             seq_no: flag("seq_no_primary_term")?,
@@ -885,7 +918,7 @@ fn key_rank(k: &SK) -> u8 {
 }
 
 /// The "missing" value for numeric fields, as in ES.
-fn missing_num(s: &SortSpec, is_long: bool) -> EsResult<SK> {
+pub(crate) fn missing_num(s: &SortSpec, is_long: bool) -> EsResult<SK> {
     if let Some(v) = &s.missing_value {
         let f = match v {
             J::Number(n) => n.as_f64(),
@@ -931,6 +964,9 @@ enum KeySrc {
         std::sync::Mutex<Option<EsError>>,
     ),
     Missing(SK),
+    /// A field of nested objects: the key of every row, computed from its objects when the segment is
+    /// prepared, then a key of the kind of the keys and the key of a row without a value.
+    Nested(Vec<SK>, SK, SK),
 }
 
 /// The runtime error a script sort hit on this segment, if any.
@@ -979,8 +1015,19 @@ fn key_sources(specs: &[SortSpec], ctx: &ShardCtx<'_>, st: &SegState) -> EsResul
                 sc.clone(),
                 std::sync::Mutex::new(None),
             ),
+            SortField::Nested(ns) => {
+                let (keys, like, missing) = crate::nested::sort_keys(ctx, st, s, ns)?;
+                KeySrc::Nested(keys, like, missing)
+            }
             SortField::Field(name) => match ctx.mapping.get(name) {
                 None => KeySrc::Missing(missing_num(s, false).unwrap_or(SK::S(None))),
+                Some(f) if f.nested.is_some() && crate::nested::sort_needs_context(ctx, f) => {
+                    return Err(EsError::new(
+                        400,
+                        "query_shard_exception",
+                        format!("it is mandatory to set the [nested] context on the nested sort field: [{name}]."),
+                    ))
+                }
                 Some(f) if f.ty.is_text() => {
                     return Err(EsError::illegal(format!(
                         "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [{name}] in order to load field data by uninverting the inverted index. Note that this can use significant memory."
@@ -1068,7 +1115,7 @@ fn make_key(k: &KeySrc, row: u32, score: f32, doc: i64, shard_doc: i64) -> SK {
             _ => SK::S(dv.str_arc(row as usize).or_else(|| m.clone())),
         },
         KeySrc::Missing(m) => m.clone(),
-        KeySrc::Agg(..) | KeySrc::Geo(..) | KeySrc::Script(..) => make_key_rare(k, row, score),
+        KeySrc::Agg(..) | KeySrc::Geo(..) | KeySrc::Script(..) | KeySrc::Nested(..) => make_key_rare(k, row, score),
     }
 }
 
@@ -1078,6 +1125,7 @@ fn make_key(k: &KeySrc, row: u32, score: f32, doc: i64, shard_doc: i64) -> SK {
 #[inline(never)]
 fn make_key_rare(k: &KeySrc, row: u32, score: f32) -> SK {
     match k {
+        KeySrc::Nested(keys, _, missing) => keys.get(row as usize).unwrap_or(missing).clone(),
         KeySrc::Agg(dv, mv, mode, int, m) => {
             let Some(first) = dv.f64(row as usize) else {
                 return m.clone();
@@ -1208,6 +1256,7 @@ fn after_for_segment(specs: &[SortSpec], after: &[SK], srcs: &[KeySrc]) -> EsRes
             SortField::ShardDoc => "_shard_doc",
             SortField::Geo(_) => "_geo_distance",
             SortField::Script(_) => "_script",
+            SortField::Nested(n) => n.field.as_str(),
         };
         EsError::illegal(format!("Failed to parse search_after value for field [{field}]."))
     };
@@ -1236,6 +1285,7 @@ fn after_for_segment(specs: &[SortSpec], after: &[SK], srcs: &[KeySrc]) -> EsRes
                 KeySrc::Geo(..) => (SK::F(0.0), Some(SK::F(f64::INFINITY))),
                 KeySrc::Script(_, sc, _) => (if sc.string { SK::S(None) } else { SK::F(0.0) }, None),
                 KeySrc::Missing(m) => (m.clone(), Some(m.clone())),
+                KeySrc::Nested(_, like, m) => (like.clone(), Some(m.clone())),
             };
             Ok(match (a, &like) {
                 (SK::S(None), _) => missing.unwrap_or(SK::S(None)),
@@ -1384,6 +1434,9 @@ pub fn run_shard(
         Some(a) => Some(aggs::ShardAggs::new(a, &ctx)?),
         None => None,
     };
+    if req.has_nested {
+        crate::nested::check_request(req, &mapping)?;
+    }
     let boost = req.index_boost(&t.index.name);
     let plain = req.plain(&t.index.name);
     let (mut seen, mut terminated, mut timed_out) = (0u64, false, false);
@@ -2465,6 +2518,7 @@ fn query_type(q: &Q) -> &'static str {
         Q::DistanceFeature { .. } => "DistanceFeatureQuery",
         Q::Pinned { .. } => "DisjunctionMaxQuery",
         Q::Knn(_) | Q::KnnDocs(_) => "KnnScoreDocQuery",
+        Q::Nested(_) => "ESToParentBlockJoinQuery",
         Q::MoreLikeThis(_) => "BooleanQuery",
         Q::Positional(..) => "SpanNearQuery",
     }
@@ -2539,8 +2593,38 @@ fn collapse_inner_hits(
 
 /// Fetch phase: `_source`, sort values, highlighting, and the per-hit extras (`fields`, `_explanation`, ...).
 pub fn fetch(targets: &[Target], page: &[Cand], req: &SearchReq, specs: &[SortSpec]) -> EsResult<Vec<J>> {
+    let views: Vec<FetchTarget<'_>> = targets
+        .iter()
+        .map(|t| FetchTarget {
+            index: &t.index,
+            shard: t.shard,
+            snap: &t.snap,
+        })
+        .collect();
+    fetch_in(&views, page, req, specs, None, &Default::default())
+}
+
+/// What hits are fetched from: a shard snapshot, or the tables of a nested path of one.
+pub(crate) struct FetchTarget<'a> {
+    pub index: &'a Index,
+    pub shard: u32,
+    pub snap: &'a ShardSnapshot,
+}
+
+/// The fetch phase proper. `nest` — the hits are nested objects (the `inner_hits` of a nested query): they
+/// are identified by their document and position, and their `_source` is the object.
+pub(crate) fn fetch_in(
+    targets: &[FetchTarget<'_>],
+    page: &[Cand],
+    req: &SearchReq,
+    specs: &[SortSpec],
+    nest: Option<&crate::nested::HitLevel<'_, '_>>,
+    inner_cache: &crate::nested::InnerCache,
+) -> EsResult<Vec<J>> {
     let mut hits = Vec::with_capacity(page.len());
-    let scored = !req.explicit_sort || req.track_scores || specs.iter().any(|s| matches!(s.field, SortField::Score));
+    // (sorted `inner_hits` report no score)
+    let scored = !req.explicit_sort
+        || (nest.is_none() && (req.track_scores || specs.iter().any(|s| matches!(s.field, SortField::Score))));
     let source_wanted = match req.stored {
         Stored::Default => !matches!(req.source, SourceFilter::None),
         Stored::Nothing => false,
@@ -2569,11 +2653,16 @@ pub fn fetch(targets: &[Target], page: &[Cand], req: &SearchReq, specs: &[SortSp
             h.insert("_node".into(), J::String(crate::obs::node_id().to_string()));
         }
         h.insert("_index".into(), J::String(t.index.name.clone()));
-        if req.stored != Stored::Nothing {
+        if let Some(level) = nest {
+            level.identity(st, c.row, &mut h)?;
+        } else if req.stored != Stored::Nothing {
             h.insert("_id".into(), J::String(st.seg.ids[c.row as usize].to_string()));
         }
         if req.version || req.seq_no {
-            let (version, seq) = st.seg.vers.get(c.row as usize).copied().unwrap_or((1, 0));
+            let (version, seq) = match nest {
+                Some(level) => level.version(st, c.row),
+                None => st.seg.vers.get(c.row as usize).copied().unwrap_or((1, 0)),
+            };
             if req.version {
                 h.insert("_version".into(), json!(version));
             }
@@ -2590,18 +2679,24 @@ pub fn fetch(targets: &[Target], page: &[Cand], req: &SearchReq, specs: &[SortSp
         let mut parsed: Option<J> = None;
         if source_wanted || req.highlight.is_some() || extras {
             let raw = st.seg.source(c.row)?;
+            // (a nested object is put back at its path: field names and source patterns are full paths)
             let parse = |raw: &[u8]| -> EsResult<J> {
-                serde_json::from_slice(raw).map_err(|e| EsError::new(500, "exception", e.to_string()))
+                let v: J = serde_json::from_slice(raw).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
+                Ok(match nest {
+                    Some(level) => level.wrap(v),
+                    None => v,
+                })
             };
             if extras {
                 parsed = Some(parse(&raw)?);
             }
             // an index with vector fields returns `_source` without them, or with them read back
-            let vectors = if source_wanted && t.index.has_vectors.load(std::sync::atomic::Ordering::Relaxed) {
-                crate::vectors::hit_source(&t.index, &raw, &req.source, req.exclude_vectors)?
-            } else {
-                None
-            };
+            let vectors =
+                if source_wanted && nest.is_none() && t.index.has_vectors.load(std::sync::atomic::Ordering::Relaxed) {
+                    crate::vectors::hit_source(t.index, &raw, &req.source, req.exclude_vectors)?
+                } else {
+                    None
+                };
             if let Some(src) = vectors {
                 h.insert("_source".into(), src);
             } else if source_wanted {
@@ -2623,8 +2718,14 @@ pub fn fetch(targets: &[Target], page: &[Cand], req: &SearchReq, specs: &[SortSp
                             Some(p) => p.clone(),
                             None => parse(&raw)?,
                         };
-                        if let Some(x) = filter_source(&src, f) {
-                            h.insert("_source".into(), x);
+                        match (filter_source(&src, f), nest) {
+                            (x, Some(level)) => {
+                                h.insert("_source".into(), level.unwrap(x));
+                            }
+                            (Some(x), None) => {
+                                h.insert("_source".into(), x);
+                            }
+                            (None, None) => {}
                         }
                     }
                 }
@@ -2636,19 +2737,42 @@ pub fn fetch(targets: &[Target], page: &[Cand], req: &SearchReq, specs: &[SortSp
         if extras || !req.script_fields.is_empty() || req.collapse.is_some() || req.explain {
             let mapping = t.index.mapping();
             if let Some(src) = &parsed {
-                crate::hitfields::source_fields(&mapping, src, &req.fields, false, &mut fields, &mut ignored)?;
-                crate::hitfields::source_fields(&mapping, src, &req.docvalue_fields, true, &mut fields, &mut ignored)?;
+                let scope = nest.map(|level| level.path);
+                crate::hitfields::source_fields_at(
+                    &mapping,
+                    src,
+                    &req.fields,
+                    false,
+                    scope,
+                    &mut fields,
+                    &mut ignored,
+                )?;
+                crate::hitfields::source_fields_at(
+                    &mapping,
+                    src,
+                    &req.docvalue_fields,
+                    true,
+                    scope,
+                    &mut fields,
+                    &mut ignored,
+                )?;
             }
             if !req.script_fields.is_empty() || req.explain {
-                let ctx = ShardCtx::new(&t.index, &t.snap, &mapping, true);
-                for (name, sc) in &req.script_fields {
-                    let bind = crate::hitfields::SegBinding::new(&sc.prog.fields(), &ctx, st)?;
-                    let v = sc.prog.eval(&sc.params, &bind.row(c.row, c.score))?;
-                    fields.insert(name.clone(), J::Array(vec![v.to_json()]));
-                }
-                if req.explain {
-                    let mut ex = crate::hitfields::Explainer::new(&ctx);
-                    h.insert("_explanation".into(), ex.explain(&req.query, c.seg, st, c.row)?);
+                let mut at = |ctx: &ShardCtx<'_>| -> EsResult<()> {
+                    for (name, sc) in &req.script_fields {
+                        let bind = crate::hitfields::SegBinding::new(&sc.prog.fields(), ctx, st)?;
+                        let v = sc.prog.eval(&sc.params, &bind.row(c.row, c.score))?;
+                        fields.insert(name.clone(), J::Array(vec![v.to_json()]));
+                    }
+                    if req.explain {
+                        let mut ex = crate::hitfields::Explainer::new(ctx);
+                        h.insert("_explanation".into(), ex.explain(&req.query, c.seg, st, c.row)?);
+                    }
+                    Ok(())
+                };
+                match nest {
+                    Some(level) => at(level.ctx)?,
+                    None => at(&ShardCtx::new(t.index, t.snap, &mapping, true))?,
                 }
             }
             if let (Some(col), Some(group)) = (&req.collapse, c.keys.get(specs.len())) {
@@ -2657,7 +2781,10 @@ pub fn fetch(targets: &[Target], page: &[Cand], req: &SearchReq, specs: &[SortSp
                     (SK::I(x), Some(FType::Boolean)) => J::Bool(*x != 0),
                     (k, _) => sort_value_json(k),
                 };
-                fields.insert(col.field.clone(), J::Array(vec![v]));
+                // (a field of nested objects has no value in the document, and no entry here)
+                if !mapping.get(&col.field).is_some_and(|f| !f.in_scope(None)) {
+                    fields.insert(col.field.clone(), J::Array(vec![v]));
+                }
             }
         }
         if !fields.is_empty() {
@@ -2668,17 +2795,23 @@ pub fn fetch(targets: &[Target], page: &[Cand], req: &SearchReq, specs: &[SortSp
         }
         if !named.is_empty() {
             let mapping = t.index.mapping();
-            let ctx = ShardCtx::new(&t.index, &t.snap, &mapping, false);
             let mut matched = Vec::new();
-            for (i, (name, q)) in named.iter().enumerate() {
-                let key = (i, c.shard_idx, c.seg);
-                let rows = match named_rows.entry(key) {
-                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(e) => e.insert(ctx.eval(q, st, false)?.docs),
-                };
-                if rows.contains(c.row) {
-                    matched.push(J::String(name.to_string()));
+            let mut at = |ctx: &ShardCtx<'_>| -> EsResult<()> {
+                for (i, (name, q)) in named.iter().enumerate() {
+                    let key = (i, c.shard_idx, c.seg);
+                    let rows = match named_rows.entry(key) {
+                        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(e) => e.insert(ctx.eval(q, st, false)?.docs),
+                    };
+                    if rows.contains(c.row) {
+                        matched.push(J::String(name.to_string()));
+                    }
                 }
+                Ok(())
+            };
+            match nest {
+                Some(level) => at(level.ctx)?,
+                None => at(&ShardCtx::new(t.index, t.snap, &mapping, false))?,
             }
             if !matched.is_empty() {
                 h.insert("matched_queries".into(), J::Array(matched));
@@ -2686,14 +2819,20 @@ pub fn fetch(targets: &[Target], page: &[Cand], req: &SearchReq, specs: &[SortSp
         }
         if let Some(hl) = &req.highlight {
             let mapping = t.index.mapping();
-            let ctx = ShardCtx::new(&t.index, &t.snap, &mapping, false);
             let mut hm = Map::new();
-            for (pat, opts) in &hl.fields {
-                for f in mapping.matching(pat) {
-                    if let Some(frags) = highlight_field(&ctx, st, c.row, f, req, hl, opts)? {
-                        hm.insert(f.path.clone(), J::Array(frags.into_iter().map(J::String).collect()));
+            let mut at = |ctx: &ShardCtx<'_>| -> EsResult<()> {
+                for (pat, opts) in &hl.fields {
+                    for f in mapping.matching(pat) {
+                        if let Some(frags) = highlight_field(ctx, st, c.row, f, req, hl, opts)? {
+                            hm.insert(f.path.clone(), J::Array(frags.into_iter().map(J::String).collect()));
+                        }
                     }
                 }
+                Ok(())
+            };
+            match nest {
+                Some(level) => at(level.ctx)?,
+                None => at(&ShardCtx::new(t.index, t.snap, &mapping, false))?,
             }
             if !hm.is_empty() {
                 h.insert("highlight".into(), J::Object(hm));
@@ -2714,9 +2853,74 @@ pub fn fetch(targets: &[Target], page: &[Cand], req: &SearchReq, specs: &[SortSp
                 },
             );
         }
+        if !req.inner.is_empty() {
+            let inner = match nest {
+                Some(level) => crate::nested::inner_hits(level.ctx, t.shard, st, c.row, &req.inner, inner_cache)?,
+                None => {
+                    let mapping = t.index.mapping();
+                    let mut ctx = ShardCtx::new(t.index, t.snap, &mapping, true);
+                    if let Some(dfs) = &req.dfs {
+                        ctx.stat_segs = dfs.0.get(&t.index.uuid).cloned();
+                    }
+                    crate::nested::inner_hits(&ctx, t.shard, st, c.row, &req.inner, inner_cache)?
+                }
+            };
+            h.insert("inner_hits".into(), J::Object(inner));
+        }
         hits.push(J::Object(h));
     }
     Ok(hits)
+}
+
+/// The hits of one `inner_hits` definition for one hit: of the nested objects `rows` of a table (those of
+/// the hit that matched, with their scores), the page the definition asks for, fetched as hits.
+pub(crate) fn nested_page(
+    t: &crate::nested::Table<'_>,
+    shard: u32,
+    rows: &RoaringBitmap,
+    scores: Option<&[f32]>,
+    req: &SearchReq,
+    cache: &crate::nested::InnerCache,
+) -> EsResult<J> {
+    let specs = effective_specs(req);
+    let srcs = key_sources(&specs, &t.ctx, &t.st)?;
+    let mut max_score = f32::NEG_INFINITY;
+    let mut cands: Vec<Cand> = Vec::with_capacity(rows.len() as usize);
+    for row in rows {
+        let score = scores.map_or(f32::NAN, |s| s[row as usize]);
+        if score > max_score {
+            max_score = score;
+        }
+        cands.push(Cand {
+            keys: make_keys(&srcs, row, score, row as i64, row as i64),
+            shard_idx: 0,
+            seg: 0,
+            row,
+            score,
+            doc: row as i64,
+        });
+    }
+    key_errors(&srcs)?;
+    let total = cands.len();
+    cands.sort_by(|a, b| cand_cmp(&specs, a, b));
+    let page: Vec<Cand> = cands.into_iter().skip(req.from).take(req.size).collect();
+    let snap = ShardSnapshot::new(vec![t.st.clone()], 0);
+    let target = FetchTarget {
+        index: t.ctx.index,
+        shard,
+        snap: &snap,
+    };
+    let level = crate::nested::HitLevel {
+        path: t.ctx.scope_path().unwrap_or_default(),
+        ctx: &t.ctx,
+    };
+    let hits = fetch_in(&[target], &page, req, &specs, Some(&level), cache)?;
+    let show_max = req.size > 0 && (!req.explicit_sort || req.track_scores);
+    Ok(json!({"hits": {
+        "total": {"value": total, "relation": "eq"},
+        "max_score": if show_max && max_score.is_finite() { score_json(max_score) } else { J::Null },
+        "hits": hits,
+    }}))
 }
 
 fn highlight_field(

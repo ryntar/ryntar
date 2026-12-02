@@ -135,6 +135,14 @@ pub struct FieldDef {
     /// An internal field (a key of a `flattened` object): not printed, not matched by patterns.
     #[serde(default)]
     pub hidden: bool,
+    /// The innermost `nested` object the field is in: its values are stored per nested object, in the table
+    /// of that path (see `nested`), and not with the document.
+    #[serde(default)]
+    pub nested: Option<String>,
+    /// The enclosing levels that hold the values too (`include_in_parent`, `include_in_root`): paths of
+    /// nested objects, the empty string for the document itself.
+    #[serde(default)]
+    pub also: Vec<String>,
 }
 
 /// One step of a keyword normalizer.
@@ -173,6 +181,17 @@ impl FieldDef {
     pub fn type_name(&self) -> &str {
         self.declared.as_deref().unwrap_or(self.ty.name())
     }
+
+    /// Whether the values of the field are stored at a level: `None` — with the document, `Some(path)` — in
+    /// the table of that nested path.
+    pub fn in_scope(&self, scope: Option<&str>) -> bool {
+        match (&self.nested, scope) {
+            (None, None) => true,
+            (None, Some(_)) => false,
+            (Some(own), Some(s)) if own == s => true,
+            (Some(_), s) => self.also.iter().any(|a| a == s.unwrap_or("")),
+        }
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
@@ -204,6 +223,20 @@ pub struct Mapping {
     /// (set from the index settings when the index is opened)
     #[serde(default)]
     pub vectors_in_source: bool,
+    /// `nested` objects by path (empty for most mappings)
+    #[serde(default)]
+    pub nested: BTreeMap<String, NestedDef>,
+}
+
+/// A `nested` object: every element of its array is matched on its own.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct NestedDef {
+    /// the fields are also indexed with the enclosing nested object (or the document)
+    pub include_in_parent: bool,
+    /// the fields are also indexed with the document
+    pub include_in_root: bool,
+    /// `dynamic` of the object, when it sets one
+    pub dynamic: Option<Dynamic>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq)]
@@ -272,7 +305,9 @@ impl Mapping {
             .filter(|f| !self.fields.contains_key(&f.path))
             .collect();
         add.sort_by_key(|f| f.col);
-        let changed = !add.is_empty() || other.objects.iter().any(|o| !self.objects.contains(o));
+        let changed = !add.is_empty()
+            || other.objects.iter().any(|o| !self.objects.contains(o))
+            || other.nested.keys().any(|n| !self.nested.contains_key(n));
         for f in add {
             let mut d = f.clone();
             d.col = self.alloc(Self::cols_for(&d.ty));
@@ -280,6 +315,14 @@ impl Mapping {
         }
         for o in &other.objects {
             self.objects.insert(o.clone());
+        }
+        for (path, def) in &other.nested {
+            if !self.nested.contains_key(path) {
+                self.nested.insert(path.clone(), def.clone());
+                if let Some(d) = other.declared.get(path) {
+                    self.declared.insert(path.clone(), d.clone());
+                }
+            }
         }
         // an alias shares the column of its target, whatever column the other side had for it
         let aliases: Vec<(String, String)> = self
@@ -367,6 +410,16 @@ impl Mapping {
             return Ok(());
         }
         let col = self.alloc(Self::cols_for(&ty));
+        let (nested, also) = if self.nested.is_empty() {
+            (None, Vec::new())
+        } else {
+            self.nested_scope(path)
+        };
+        if nested.is_some() && matches!(ty, FType::DenseVector(_)) {
+            return Err(EsError::mapper_parsing(format!(
+                "not supported by this server: field [{path}] of type [dense_vector] inside a [nested] object"
+            )));
+        }
         self.fields.insert(
             path.to_string(),
             FieldDef {
@@ -389,8 +442,184 @@ impl Mapping {
                 token_count: None,
                 alias_of: None,
                 hidden: false,
+                nested,
+                also,
             },
         );
+        Ok(())
+    }
+
+    /// The nested paths a field or object path lies in, outermost first.
+    pub fn nested_chain<'a>(&'a self, path: &str) -> Vec<&'a str> {
+        let mut out = Vec::new();
+        for (i, _) in path.match_indices('.') {
+            if let Some((k, _)) = self.nested.get_key_value(&path[..i]) {
+                out.push(k.as_str());
+            }
+        }
+        out
+    }
+
+    /// For a field path: the innermost nested path it lies in, and the enclosing levels that receive its
+    /// values as well. A level receives what the level below it holds when that one is `include_in_parent`;
+    /// the document receives what an `include_in_root` level holds.
+    fn nested_scope(&self, path: &str) -> (Option<String>, Vec<String>) {
+        let chain = self.nested_chain(path);
+        if chain.is_empty() {
+            return (None, Vec::new());
+        }
+        let k = chain.len();
+        // held[i]: level i holds the values (0 — the document, i — chain[i - 1])
+        let mut held = vec![false; k + 1];
+        held[k] = true;
+        for i in (1..=k).rev() {
+            if !held[i] {
+                continue;
+            }
+            let def = &self.nested[chain[i - 1]];
+            if def.include_in_parent {
+                held[i - 1] = true;
+            }
+            if def.include_in_root {
+                held[0] = true;
+            }
+        }
+        let also = (0..k)
+            .filter(|i| held[*i])
+            .map(|i| {
+                if i == 0 {
+                    String::new()
+                } else {
+                    chain[i - 1].to_string()
+                }
+            })
+            .collect();
+        (Some(chain[k - 1].to_string()), also)
+    }
+
+    /// `dynamic` in force for a new field at `path`: that of the innermost nested object that sets one,
+    /// otherwise that of the mapping.
+    fn dynamic_at(&self, path: &str) -> (Dynamic, Option<&str>) {
+        for n in self.nested_chain(path).into_iter().rev() {
+            if let Some(d) = self.nested[n].dynamic {
+                return (d, Some(n));
+            }
+        }
+        (self.dynamic, None)
+    }
+
+    /// Declares (or declares again) a `nested` object and checks its parameters.
+    fn declare_nested(&mut self, path: &str, o: &Map<String, J>) -> EsResult<()> {
+        let flag = |k: &str| -> EsResult<Option<bool>> {
+            match o.get(k) {
+                None => Ok(None),
+                Some(J::Bool(b)) => Ok(Some(*b)),
+                Some(J::String(s)) if s == "true" => Ok(Some(true)),
+                Some(J::String(s)) if s == "false" => Ok(Some(false)),
+                Some(_) => Err(EsError::mapper_parsing(format!(
+                    "Failed to parse mapping: Could not convert [{path}.{k}] to boolean"
+                ))),
+            }
+        };
+        for (k, x) in o {
+            if !matches!(
+                k.as_str(),
+                "type" | "properties" | "include_in_parent" | "include_in_root" | "dynamic" | "enabled"
+            ) {
+                let name = path.rsplit('.').next().unwrap_or(path);
+                return Err(EsError::mapper_parsing(format!(
+                    "Failed to parse mapping: Mapping definition for [{name}] has unsupported parameters:  [{k} : {}]",
+                    match x {
+                        J::String(s) => s.clone(),
+                        other => other.to_string(),
+                    }
+                )));
+            }
+        }
+        let dynamic = match o.get("dynamic") {
+            None => None,
+            Some(J::Bool(true)) => Some(Dynamic::True),
+            Some(J::Bool(false)) => Some(Dynamic::False),
+            Some(J::String(s)) if s == "true" => Some(Dynamic::True),
+            Some(J::String(s)) if s == "false" => Some(Dynamic::False),
+            Some(J::String(s)) if s == "strict" => Some(Dynamic::Strict),
+            Some(other) => {
+                return Err(EsError::mapper_parsing(format!(
+                    "not supported by this server: [dynamic] value [{other}] of the nested object [{path}]"
+                )))
+            }
+        };
+        let (in_parent, in_root) = (flag("include_in_parent")?, flag("include_in_root")?);
+        match self.nested.get_mut(path) {
+            Some(old) => {
+                for (k, given, current) in [
+                    ("include_in_parent", in_parent, old.include_in_parent),
+                    ("include_in_root", in_root, old.include_in_root),
+                ] {
+                    if given.is_some_and(|g| g != current) {
+                        return Err(EsError::new(
+                            500,
+                            "mapper_exception",
+                            format!("the [{k}] parameter can't be updated on a nested object mapping"),
+                        ));
+                    }
+                }
+                if dynamic.is_some() {
+                    old.dynamic = dynamic;
+                }
+            }
+            None => {
+                // an object or a field that exists cannot become nested
+                let prefix = format!("{path}.");
+                if self.fields.contains_key(path)
+                    || self.objects.contains(path)
+                    || self
+                        .fields
+                        .range(prefix.clone()..)
+                        .next()
+                        .is_some_and(|(k, _)| k.starts_with(&prefix))
+                {
+                    return Err(EsError::illegal(format!(
+                        "can't merge a non-nested mapping [{path}] with a nested mapping"
+                    )));
+                }
+                self.nested.insert(
+                    path.to_string(),
+                    NestedDef {
+                        include_in_parent: in_parent.unwrap_or(false),
+                        include_in_root: in_root.unwrap_or(false),
+                        dynamic,
+                    },
+                );
+            }
+        }
+        // printed back: the type, and the parameters that are not at their default
+        let def = &self.nested[path];
+        let mut printed = Map::new();
+        printed.insert("type".into(), json!("nested"));
+        if def.include_in_parent {
+            printed.insert("include_in_parent".into(), json!(true));
+        }
+        if def.include_in_root {
+            printed.insert("include_in_root".into(), json!(true));
+        }
+        if let Some(d) = def.dynamic {
+            let name = match d {
+                Dynamic::True => "true",
+                Dynamic::False => "false",
+                Dynamic::Strict => "strict",
+            };
+            printed.insert("dynamic".into(), json!(name));
+        }
+        let enabled = o
+            .get("enabled")
+            .or_else(|| self.declared.get(path).and_then(|d| d.get("enabled")));
+        if enabled == Some(&J::Bool(false)) {
+            printed.insert("enabled".into(), json!(false));
+            self.disabled.insert(path.to_string());
+        }
+        self.declared.insert(path.to_string(), J::Object(printed));
+        self.objects.insert(path.to_string());
         Ok(())
     }
 
@@ -428,6 +657,17 @@ impl Mapping {
                     def.copy_to.clear();
                     self.fields.insert(path.clone(), def);
                 }
+                None if declared_type == "nested" || self.nested.contains_key(&path) => {
+                    if declared_type != "nested" {
+                        return Err(EsError::illegal(format!(
+                            "can't merge a non-nested mapping [{path}] with a nested mapping"
+                        )));
+                    }
+                    self.declare_nested(&path, v.as_object().unwrap_or(&Map::new()))?;
+                    if let Some(p) = v.get("properties").and_then(|p| p.as_object()) {
+                        self.merge_properties(&path, p)?;
+                    }
+                }
                 None => {
                     // an object; its options (or the whole definition of a binary field) are kept for output
                     let mut opts = v.as_object().cloned().unwrap_or_default();
@@ -446,6 +686,11 @@ impl Mapping {
                     if let Some(p) = v.get("properties").and_then(|p| p.as_object()) {
                         self.merge_properties(&path, p)?;
                     }
+                }
+                Some(_) if self.nested.contains_key(&path) => {
+                    return Err(EsError::illegal(format!(
+                        "can't merge a non-nested mapping [{path}] with a nested mapping"
+                    )));
                 }
                 Some(ty) => {
                     let sayt = matches!(ty, FType::SearchAsYouType { .. });
@@ -615,6 +860,22 @@ impl Mapping {
             .flat_map(|f| f.copy_to.iter().map(|t| (f.source_path.clone(), t.clone())))
             .collect();
         for (source, target) in links {
+            // a value may be copied to the nested object it is in or to an enclosing level, nowhere else
+            if !self.nested.is_empty() {
+                let to = self.fields.get(&target).and_then(|t| t.nested.as_deref());
+                let from = self.fields.get(&source).and_then(|s| s.nested.as_deref());
+                let inside = |inner: &str, outer: &str| {
+                    inner == outer || inner.strip_prefix(outer).is_some_and(|r| r.starts_with('.'))
+                };
+                if let Some(to) = to {
+                    if !from.is_some_and(|f| inside(f, to)) {
+                        return Err(EsError::illegal(format!(
+                            "Illegal combination of [copy_to] and [nested] mappings: [copy_to] may only copy data to the current nested document or any of its parents, however one [copy_to] directive is trying to copy data from nested object [{}] to [{to}]",
+                            from.unwrap_or("null")
+                        )));
+                    }
+                }
+            }
             // (a target that is not mapped yet is mapped by the first value it receives)
             if let Some(t) = self.fields.get_mut(&target) {
                 if !t.copy_from.contains(&source) {
@@ -709,8 +970,24 @@ impl Mapping {
 
     /// Type for a new field from a document value (dynamic: true), taking dynamic_templates into account.
     pub fn dynamic_field(&mut self, path: &str, v: &J) -> EsResult<Option<()>> {
-        match self.dynamic {
+        let (dynamic, within) = if self.nested.is_empty() {
+            (self.dynamic, None)
+        } else {
+            self.dynamic_at(path)
+        };
+        match dynamic {
             Dynamic::False => return Ok(None),
+            Dynamic::Strict if within.is_some() => {
+                let name = path.rsplit('.').next().unwrap_or(path);
+                return Err(EsError::new(
+                    400,
+                    "strict_dynamic_mapping_exception",
+                    format!(
+                        "[1:1] mapping set to strict, dynamic introduction of [{name}] within [{}] is not allowed",
+                        within.unwrap_or_default()
+                    ),
+                ));
+            }
             Dynamic::Strict => {
                 let name = path.rsplit('.').next().unwrap_or(path);
                 return Err(EsError::new(
@@ -807,6 +1084,11 @@ impl Mapping {
     /// Checks the fields of `index.sort.field` against the mapping: range and vector fields have no order.
     pub fn check_index_sort(&self, sort: &[(String, bool)]) -> EsResult<()> {
         for (field, _) in sort {
+            if let Some(nested) = self.get(field).and_then(|f| f.nested.as_deref()) {
+                return Err(EsError::illegal(format!(
+                    "cannot apply index sort to field [{field}] under nested object [{nested}]"
+                )));
+            }
             match self.get(field).map(|f| &f.ty) {
                 Some(FType::Range(_)) => return Err(crate::ranges::no_sort(field)),
                 Some(FType::DenseVector(_)) => return Err(crate::vectors::no_sort(field)),

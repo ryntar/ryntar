@@ -95,7 +95,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
   `date` (the `format` of the field is what documents and queries are read by), `boolean`, `geo_point`,
   `geo_shape`, `scaled_float` (`scaling_factor`), `unsigned_long`, `date_nanos`, `wildcard`, `match_only_text`,
   `constant_keyword`, `token_count`, `flattened` (queries on the field and on `field.key`), `binary`, `ip`,
-  `dense_vector` (see "Vectors and kNN search")
+  `dense_vector` (see "Vectors and kNN search"), `nested` (see "Nested")
   and the range types `integer_range`, `long_range`, `float_range`, `double_range`, `date_range`, `ip_range`
   (see below), field `alias`; dotted fields and objects; `_mapping` prints the declared types and parameters
   back;
@@ -104,7 +104,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
   `ignore_above`; object `enabled: false`; mapping `_meta`; `index`, `doc_values`, `store`, `coerce` and the
   like are kept and printed but do not change behaviour;
 * stored with the precision of a wider type: `unsigned_long` (as a signed 64-bit integer) and `date_nanos` (as
-  milliseconds); `nested` objects are indexed like `object` (flattened arrays), so the `nested` query is absent;
+  milliseconds);
 * `ip`: IPv4 and IPv6 literals as Elasticsearch reads them (IPv4-mapped forms are IPv4, a zone id is dropped),
   arrays, `null_value`, `ignore_malformed`; `term` / `terms` / `match` with an address or a CIDR block, `range`
   (IPv4 ordered inside the IPv6 space), `exists`, `query_string` / `simple_query_string` terms and ranges;
@@ -226,7 +226,7 @@ in every field it can be a value of. A syntax error is 400 `query_shard_exceptio
 `simple_query_string`: `+ | -`, `"phrase"`, `prefix*`, `( )`, `term~N`, `"phrase"~N`; `fields`,
 `default_operator`, `analyzer`, `lenient`, `minimum_should_match`; never a syntax error.
 
-Not supported — a "not supported" error: `nested`, `has_child` / `has_parent` / `parent_id`,
+Not supported — a "not supported" error: `has_child` / `has_parent` / `parent_id`,
 `percolate`, `rank_feature`, `geo_grid`, `field_masking_span`, `span_multi` over `fuzzy`, intervals `fuzzy`
 and `use_field`; `query_string` types `cross_fields`, `phrase_prefix`, `bool_prefix`; `simple_query_string`
 `flags` and `quote_field_suffix`.
@@ -238,6 +238,59 @@ the same formulas (sloppy-phrase frequency, interval saturation) over this serve
 
 Limits (ES defaults): 4096 clauses per query (`indices.query.bool.max_clause_count`), nesting depth 30
 (`indices.query.bool.max_nested_depth`), 65536 values in `terms` (`index.max_terms_count`).
+
+## Nested
+
+Every object of a `nested` array is indexed on its own, so a query can require several conditions of the same
+object. The objects of a segment live in tables next to it, one per nested path (their own columns, text
+indices and `_source`, plus the row of the document — and of the enclosing object — of every object); the
+documents themselves hold no value of a nested field. An index without nested fields has no table and is
+unaffected. Compared with Elasticsearch 9.5.7 on one and three shards, with several segments, after updates and
+deletes, after a force merge and after a restart (`scripts/bench_nested.py` measures it).
+
+* Mapping: `type: nested` with `properties`, `include_in_parent`, `include_in_root` (the fields are indexed
+  with the enclosing object or the document too, level by level as in Elasticsearch), `dynamic` (`true`,
+  `false`, `strict`), `enabled: false`; nested inside nested; a dynamic template may map an object as nested.
+  `index.mapping.nested_fields.limit` (50) and `index.mapping.nested_objects.limit` (10000) with the ES errors.
+  An object cannot become nested or the reverse, `include_in_parent` / `include_in_root` cannot change, and a
+  `copy_to` may only go to the same nested object or to an enclosing level — refused as in ES.
+* Documents: an array of objects, a single object, `null` and empty arrays; `_source` is untouched. Updates,
+  deletes, `_update_by_query`, `_delete_by_query` and merges keep the objects with their document.
+* At the document level a nested field has no value: `term`, `match`, `exists`, `query_string`, aggregations,
+  `docvalue_fields` and scripts see nothing (unless `include_in_parent` / `include_in_root` put the values
+  there), and a sort by it needs the `nested` context — all as in ES.
+* The `nested` query: `path`, `query`, `score_mode` (`avg`, `sum`, `min`, `max`, `none`; scores are summed in
+  double precision per document as Lucene's block join does), `boost`, `ignore_unmapped`, `_name`; nested inside
+  nested, and a deeper path directly (`items.parts` from the document); any query inside, including `bool` with
+  `must_not`, `exists` on the path, `ids`, `query_string`, `function_score`, `script_score`. BM25 statistics of a
+  nested field are those of the nested objects of the shard (and of the documents too when the field is
+  included in them), as Lucene computes them over its nested documents.
+* `inner_hits`: default name (the path) and `name`, `from`, `size` (window up to 100), `sort`, `_source`
+  (patterns are full paths, the result is the object), `fields` (grouped by object), `docvalue_fields`,
+  `highlight`, `explain`, `version`, `script_fields`, `stored_fields`, `track_scores`; `_nested` with the
+  field and offset of every level; `inner_hits` of a nested query inside the inner query; named queries of the
+  inner query in the `matched_queries` of the inner hits.
+* Sorting: `{"field": {"order", "mode", "missing", "nested": {"path", "filter", "max_children", "nested": {...}}}}`
+  with the modes `min`, `max`, `sum`, `avg` (`median` is refused, as in ES).
+* Aggregations: `nested` and `reverse_nested` (with and without `path`), with any aggregation inside; `top_hits`
+  inside `nested` returns the objects with their `_nested` position.
+* `fields` returns nested fields grouped by object under the outermost nested path, as ES does; highlighting
+  works through a nested query; `collapse` on a nested field groups every document under `null`, as in ES.
+
+Differences and what is refused:
+
+* A `nested` query, aggregation or sort whose path does not lie inside the nested path it is used in (a
+  sibling path, or an enclosing one) is refused with 400. Elasticsearch runs it: Lucene pairs such objects with
+  whatever enclosing object follows them in the index, which depends on the order of the fields in `_source`.
+* `_explanation` of a nested query has the Lucene wording, but the object numbers and ranges in it are rows of
+  this server's tables, not Lucene document numbers (also inside `explain` of documents of an index with nested
+  fields: Elasticsearch counts the nested objects in its document numbers).
+* Refused with a clear error: `dense_vector` inside a nested object (and so kNN over nested vectors), `dynamic:
+  runtime` on a nested object, `collapse` inside `inner_hits`, `max_children` of a nested sort that has
+  further levels, `nested` in `_geo_distance` and `_script` sorts, a nested sort on `ip`, `geo_point` or
+  `geo_shape` fields, and `fields` of range and geo fields inside nested objects.
+* Cluster mode: the tables are part of the segment files that are published and installed, and the per-shard
+  results travel as before, but this has not been run against a multi-node cluster.
 
 ## Vectors and kNN search
 
@@ -324,7 +377,7 @@ on range fields only), `range`
 `date_histogram`; `size`, `after`, `order`, `missing_bucket`), `multi_terms` (`size`, `shard_size`,
 `min_doc_count`, `order` by `_count` / `_key`), `filter`, `filters`, `global`, `top_hits` (`size`, `from`,
 `sort`, `_source`), `median_absolute_deviation`, `boxplot`, `weighted_avg` (`missing`), `geo_bounds`
-(`wrap_longitude`), `geo_centroid`, nested aggregations.
+(`wrap_longitude`), `geo_centroid`, `nested` and `reverse_nested` (see "Nested"), nested aggregations.
 
 Pipeline aggregations: `bucket_script`, `bucket_sort` (`sort`, `from`, `size`, `gap_policy`), `bucket_selector`,
 `cumulative_sum`, `derivative` (`unit`), `serial_diff` (`lag`), `moving_fn` (`window`, `shift`; the predefined
@@ -342,7 +395,7 @@ bounded size, whose answers are approximate and, as in Elasticsearch, not bit-id
 different shard layout.
 
 Not supported: `significant_terms`, `rare_terms`, `sampler`, `auto_date_histogram`,
-`variable_width_histogram`, `adjacency_matrix`, `nested`, the geo grids and `geo_distance`,
+`variable_width_histogram`, `adjacency_matrix`, the geo grids and `geo_distance`,
 `scripted_metric`, `top_metrics`, `string_stats`, `matrix_stats`, `cumulative_cardinality`, scripts in place of
 a field, the `hdr` percentile method, custom `moving_fn` scripts, composite sources over arrays (a document
 counts once, by its smallest value) and the `geotile_grid` source. `weighted_avg`, `geo_bounds` and
@@ -431,7 +484,7 @@ BM25 with Lucene arithmetic (float, SmallFloat norms, k1 + 1 in the weight) — 
 3. **Arrays** of keyword, numeric, date and boolean values and arrays of objects are supported with the
    Elasticsearch doc-values semantics (ADR-0033): any value matches a query, sorting takes the smallest value
    ascending and the largest descending, metrics see every value, a bucket counts a document once. Not
-   supported: arrays of `geo_point` and the `nested` type (arrays of objects are flattened).
+   supported: arrays of `geo_point`. Arrays of objects are flattened unless the field is `nested`.
 4. **`reason` texts** in errors match in meaning and type, but not always verbatim (for example, the position `[1:17]`
    in a field parse error).
 5. **Cluster mode** (`--masters`) places replicas and survives the loss of a data node (ADR-0032). A single

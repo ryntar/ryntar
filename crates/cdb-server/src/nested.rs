@@ -1,0 +1,1647 @@
+//! The `nested` field type: every object of a nested array is matched on its own.
+//!
+//! Storage. The nested objects of the rows of a segment live in tables next to it, one per nested path that
+//! has objects: a table is a segment of its own (`{base}.{tag}seg`, `.{tag}src`, `.{tag}meta` — the columns
+//! of the fields of that path, their text indices, and each object as the `_source` of its row) plus, in
+//! the meta file of the segment, the row of the document of every object and, for a path inside another
+//! nested path, the row of the enclosing object in its table. Objects are stored in the order of their
+//! documents, so the objects of a document (or of an enclosing object) are one contiguous range of rows.
+//! The rows of the segment itself hold no value of a nested field (unless `include_in_parent` /
+//! `include_in_root` copy it there): everything that reads documents is unaware of nested objects, and an
+//! index without nested fields has no table and pays nothing.
+//!
+//! Search. A `nested` query, aggregation or sort evaluates its inner part on the tables as on ordinary
+//! segments — through a [`ShardCtx`] whose snapshot is the tables of the path — and joins the result to the
+//! enclosing level with the row arrays. Term statistics of a nested field are those of the tables of the
+//! shard, which is what Lucene computes over its nested documents.
+use crate::error::{EsError, EsResult};
+use crate::index::{
+    ChildOf, Index, NestedDir, NestedDoc, NestedTable, ParsedDoc, PendingDoc, Seg, SegState, ShardSnapshot,
+};
+use crate::mapping::{Mapping, Settings};
+use crate::query::{Res, ShardCtx, Q};
+use roaring::RoaringBitmap;
+use serde_json::{json, Map, Value as J};
+use std::borrow::Cow;
+use std::sync::Arc;
+
+// ------------------------------------------------------------------ settings and limits
+
+fn limit_of(settings: &Settings, key: &str, default: u64) -> u64 {
+    match settings.raw.get(key) {
+        Some(J::Number(n)) => n.as_u64().unwrap_or(default),
+        Some(J::String(s)) => s.parse().unwrap_or(default),
+        _ => default,
+    }
+}
+
+/// `index.mapping.nested_objects.limit`: nested objects one document may hold, over all its nested fields.
+pub fn objects_limit(settings: &std::sync::RwLock<Settings>) -> u64 {
+    match settings.read() {
+        Ok(s) => limit_of(&s, "index.mapping.nested_objects.limit", 10_000),
+        Err(_) => 10_000,
+    }
+}
+
+/// `index.mapping.nested_fields.limit`: distinct nested paths of a mapping.
+pub fn check_fields_limit(mapping: &Mapping, settings: &Settings) -> EsResult<()> {
+    if mapping.nested.is_empty() {
+        return Ok(());
+    }
+    let limit = limit_of(settings, "index.mapping.nested_fields.limit", 50);
+    if mapping.nested.len() as u64 > limit {
+        return Err(EsError::illegal(format!(
+            "Limit of nested fields [{limit}] has been exceeded"
+        )));
+    }
+    Ok(())
+}
+
+/// Memory estimate of the nested objects of a buffered document.
+pub fn pending_bytes(doc: &ParsedDoc) -> usize {
+    doc.nested
+        .iter()
+        .map(|n| {
+            n.row.source.len() + 96 + (n.row.doc.vals.len() + n.row.doc.extra.len()) * 48 + pending_bytes(&n.row.doc)
+        })
+        .sum()
+}
+
+// ------------------------------------------------------------------ tables: build, merge
+
+/// Rows of `rows` (which never decreases) equal to `parent`: the objects of one document or enclosing object.
+#[inline]
+pub fn children(rows: &[u32], parent: u32) -> std::ops::Range<usize> {
+    let start = rows.partition_point(|r| *r < parent);
+    let len = rows[start..].partition_point(|r| *r == parent);
+    start..start + len
+}
+
+/// The tables of the nested objects of documents that become the rows of a segment, `order[row]` being the
+/// document of a row.
+pub(crate) fn build_tables(
+    index: &Index,
+    base: &str,
+    seg_id: u64,
+    docs: &[&PendingDoc],
+    order: &[usize],
+) -> EsResult<Vec<NestedTable>> {
+    struct Acc<'d> {
+        path: String,
+        rows: Vec<&'d PendingDoc>,
+        root: Vec<u32>,
+        parent: Option<(u32, Vec<u32>)>,
+    }
+    fn walk<'d>(list: &'d [NestedDoc], root: u32, parent: Option<(u32, u32)>, tabs: &mut Vec<Acc<'d>>) {
+        for nd in list {
+            let ti = match tabs.iter().position(|t| t.path == nd.path) {
+                Some(i) => i,
+                None => {
+                    tabs.push(Acc {
+                        path: nd.path.clone(),
+                        rows: Vec::new(),
+                        root: Vec::new(),
+                        parent: parent.map(|(t, _)| (t, Vec::new())),
+                    });
+                    tabs.len() - 1
+                }
+            };
+            let row = tabs[ti].rows.len() as u32;
+            tabs[ti].rows.push(&nd.row);
+            tabs[ti].root.push(root);
+            if let (Some((_, p)), Some(acc)) = (parent, tabs[ti].parent.as_mut()) {
+                acc.1.push(p);
+            }
+            walk(&nd.row.doc.nested, root, Some((ti as u32, row)), tabs);
+        }
+    }
+    let mut tabs: Vec<Acc<'_>> = Vec::new();
+    for (row, &i) in order.iter().enumerate() {
+        walk(&docs[i].doc.nested, row as u32, None, &mut tabs);
+    }
+    let mut out = Vec::with_capacity(tabs.len());
+    for (ti, t) in tabs.into_iter().enumerate() {
+        let of = ChildOf {
+            path: t.path.clone(),
+            tag: format!("n{ti}"),
+        };
+        let tag = of.tag.clone();
+        let identity: Vec<usize> = (0..t.rows.len()).collect();
+        let seg = index.build_rows(base, Some(of), seg_id, &t.rows, &identity, Vec::new())?;
+        out.push(NestedTable {
+            dir: NestedDir {
+                path: t.path,
+                tag,
+                root: t.root,
+                parent: t.parent,
+            },
+            seg: Arc::new(seg),
+        });
+    }
+    Ok(out)
+}
+
+/// The tables of a merged segment whose rows are `rows` — (input segment, row) — of `segs`: the objects of
+/// the kept rows, renumbered.
+pub(crate) fn merge_tables(
+    index: &Index,
+    base: &str,
+    seg_id: u64,
+    segs: &[SegState],
+    rows: &[(u32, u32)],
+) -> EsResult<Vec<NestedTable>> {
+    // an enclosing path is a proper prefix of the paths inside it: shorter paths first
+    let mut paths: Vec<&str> = Vec::new();
+    for st in segs {
+        for t in &st.seg.nested {
+            if !paths.contains(&t.dir.path.as_str()) {
+                paths.push(&t.dir.path);
+            }
+        }
+    }
+    paths.sort_by_key(|p| (p.len(), *p));
+    // per path already written: (path, index of its table in the output, old row → new row per input)
+    let mut done: Vec<(&str, u32, Vec<Vec<u32>>)> = Vec::new();
+    let mut out: Vec<NestedTable> = Vec::new();
+    for path in paths {
+        let tables: Vec<Option<&NestedTable>> = segs
+            .iter()
+            .map(|st| st.seg.nested.iter().find(|t| t.dir.path == path))
+            .collect();
+        let mut inputs: Vec<SegState> = Vec::new();
+        let input_of: Vec<u32> = tables
+            .iter()
+            .map(|t| match t {
+                Some(t) => {
+                    inputs.push(SegState {
+                        seg: t.seg.clone(),
+                        deletes: None,
+                    });
+                    inputs.len() as u32 - 1
+                }
+                None => u32::MAX,
+            })
+            .collect();
+        let mut maps: Vec<Vec<u32>> = tables
+            .iter()
+            .map(|t| vec![u32::MAX; t.map_or(0, |t| t.seg.rows as usize)])
+            .collect();
+        let mut new_rows: Vec<(u32, u32)> = Vec::new();
+        let mut root: Vec<u32> = Vec::new();
+        let mut parent: Option<(u32, Vec<u32>)> = None;
+        for (new_root, &(si, r)) in rows.iter().enumerate() {
+            let Some(t) = tables[si as usize] else { continue };
+            for c in children(&t.dir.root, r) {
+                maps[si as usize][c] = new_rows.len() as u32;
+                new_rows.push((input_of[si as usize], c as u32));
+                root.push(new_root as u32);
+                if let Some((pt, prow)) = &t.dir.parent {
+                    let ppath = segs[si as usize].seg.nested[*pt as usize].dir.path.as_str();
+                    let (_, pi, pmaps) = done.iter().find(|d| d.0 == ppath).ok_or_else(|| {
+                        EsError::new(500, "corrupt_index_exception", format!("nested table [{ppath}]"))
+                    })?;
+                    parent
+                        .get_or_insert_with(|| (*pi, Vec::new()))
+                        .1
+                        .push(pmaps[si as usize][prow[c] as usize]);
+                }
+            }
+        }
+        if new_rows.is_empty() {
+            continue;
+        }
+        let of = ChildOf {
+            path: path.to_string(),
+            tag: format!("n{}", out.len()),
+        };
+        let tag = of.tag.clone();
+        let seg = index.merge_rows(base, Some(of), seg_id, &inputs, &new_rows, Vec::new())?;
+        done.push((path, out.len() as u32, maps));
+        out.push(NestedTable {
+            dir: NestedDir {
+                path: path.to_string(),
+                tag,
+                root,
+                parent,
+            },
+            seg: Arc::new(seg),
+        });
+    }
+    Ok(out)
+}
+
+/// Builds the text indices of the tables of a merged segment ahead of the first query.
+pub(crate) fn prebuild_text(index: &Index, seg: &Seg) -> EsResult<()> {
+    for t in &seg.nested {
+        let fields: Vec<crate::mapping::FieldDef> = index
+            .mapping()
+            .fields
+            .values()
+            .filter(|f| f.ty.is_text() && f.in_scope(Some(&t.dir.path)))
+            .cloned()
+            .collect();
+        t.seg.prebuild_text(&fields, &index.analyzers)?;
+    }
+    Ok(())
+}
+
+/// For every row of table `ti` of a segment: the row of the object (or document) it is in at `scope` —
+/// `None` for the document, otherwise an enclosing nested path.
+pub(crate) fn join_rows<'s>(seg: &'s Seg, ti: usize, scope: Option<&str>) -> EsResult<Cow<'s, [u32]>> {
+    let t = &seg.nested[ti];
+    let Some(scope) = scope else {
+        return Ok(Cow::Borrowed(&t.dir.root));
+    };
+    let outside = || {
+        EsError::new(
+            500,
+            "exception",
+            format!("nested path [{}] is not inside [{scope}]", t.dir.path),
+        )
+    };
+    let (mut pt, first) = t.dir.parent.as_ref().ok_or_else(outside)?;
+    let mut rows: Cow<'s, [u32]> = Cow::Borrowed(first);
+    loop {
+        let p = &seg.nested[pt as usize];
+        if p.dir.path == scope {
+            return Ok(rows);
+        }
+        let (next, up) = p.dir.parent.as_ref().ok_or_else(outside)?;
+        rows = Cow::Owned(rows.iter().map(|r| up[*r as usize]).collect());
+        pt = *next;
+    }
+}
+
+/// Whether `path` is a nested path strictly inside `scope` (any nested path is inside the document).
+pub(crate) fn inside(path: &str, scope: Option<&str>) -> bool {
+    match scope {
+        None => true,
+        Some(s) => path.strip_prefix(s).is_some_and(|r| r.starts_with('.')),
+    }
+}
+
+// ------------------------------------------------------------------ the level a context evaluates at
+
+/// Set on a [`ShardCtx`] whose segments are the tables of a nested path.
+pub struct Scope<'a> {
+    pub path: String,
+    /// the snapshot of the documents
+    pub root: &'a ShardSnapshot,
+    /// the segments of the documents of all shards, when term statistics are taken over them
+    pub root_stats: Option<Arc<Vec<SegState>>>,
+}
+
+impl<'a> ShardCtx<'a> {
+    /// The nested path this context evaluates at (`None` — documents).
+    pub(crate) fn scope_path(&self) -> Option<&str> {
+        self.scope.as_ref().map(|s| s.path.as_str())
+    }
+
+    /// The snapshot of the documents.
+    pub(crate) fn root_snap(&self) -> &'a ShardSnapshot {
+        match &self.scope {
+            Some(s) => s.root,
+            None => self.snap,
+        }
+    }
+
+    /// The segment of the documents a segment of this context belongs to (itself, at the document level).
+    pub(crate) fn root_seg(&self, st: &SegState) -> Option<&'a SegState> {
+        self.root_snap().segs.iter().find(|s| s.seg.id == st.seg.id)
+    }
+
+    /// The context of the tables of `path` (`None` — no segment of the shard has such objects). Created once
+    /// per request, so that the statistics it gathers serve every segment.
+    pub(crate) fn child_ctx(&self, path: &str) -> Option<Arc<ShardCtx<'a>>> {
+        if let Some((_, c)) = self.kids.lock().ok()?.iter().find(|(p, _)| p == path) {
+            return Some(c.clone());
+        }
+        let root = self.root_snap();
+        let snap: &'a ShardSnapshot = root.nested_snap(path)?;
+        let root_stats = match &self.scope {
+            Some(s) => s.root_stats.clone(),
+            None => self.stat_segs.clone(),
+        };
+        let mut ctx = ShardCtx::new(self.index, snap, self.mapping, self.scores);
+        ctx.knn.k = self.knn.k;
+        ctx.stat_segs = root_stats.as_ref().map(|all| {
+            let tables = all.iter().flat_map(|st| {
+                st.seg.nested.iter().filter(|t| t.dir.path == path).map(|t| SegState {
+                    seg: t.seg.clone(),
+                    deletes: None,
+                })
+            });
+            Arc::new(tables.collect())
+        });
+        ctx.scope = Some(Scope {
+            path: path.to_string(),
+            root,
+            root_stats,
+        });
+        let ctx = Arc::new(ctx);
+        if let Ok(mut kids) = self.kids.lock() {
+            kids.push((path.to_string(), ctx.clone()));
+        }
+        Some(ctx)
+    }
+
+    /// The table of `path` for a segment of this context, with the context it is evaluated in and, per
+    /// object, the row of this context's segment it belongs to. `None` — the segment has no such objects.
+    pub(crate) fn table(&self, path: &str, st: &SegState) -> EsResult<Option<Table<'a>>> {
+        let Some(root) = self.root_seg(st) else { return Ok(None) };
+        let Some(ti) = root.seg.nested.iter().position(|t| t.dir.path == path) else {
+            return Ok(None);
+        };
+        let Some(ctx) = self.child_ctx(path) else {
+            return Ok(None);
+        };
+        Ok(Some(Table {
+            ctx,
+            st: SegState {
+                seg: root.seg.nested[ti].seg.clone(),
+                deletes: None,
+            },
+            join: join_rows(&root.seg, ti, self.scope_path())?,
+        }))
+    }
+}
+
+/// A table of nested objects seen from an enclosing level.
+pub struct Table<'a> {
+    pub ctx: Arc<ShardCtx<'a>>,
+    pub st: SegState,
+    /// row of the enclosing level per object; never decreases
+    pub join: Cow<'a, [u32]>,
+}
+
+fn not_nested(path: &str) -> EsError {
+    EsError::new(
+        400,
+        "query_shard_exception",
+        format!("[nested] failed to find nested object under path [{path}]"),
+    )
+}
+
+/// A nested path used inside another one it does not lie in. Lucene pairs such objects with whatever
+/// enclosing object follows them in the index, which depends on the order of the fields in the source.
+fn not_inside(what: &str, path: &str, scope: &str) -> EsError {
+    EsError::illegal(format!(
+        "not supported by this server: [{what}] with path [{path}] inside the nested path [{scope}] it is not a part of"
+    ))
+}
+
+// ------------------------------------------------------------------ the `nested` query
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ScoreMode {
+    Avg,
+    Sum,
+    Min,
+    Max,
+    None,
+}
+
+impl ScoreMode {
+    fn lucene_name(self) -> &'static str {
+        match self {
+            ScoreMode::Avg => "Avg",
+            ScoreMode::Sum => "Total",
+            ScoreMode::Min => "Min",
+            ScoreMode::Max => "Max",
+            ScoreMode::None => "None",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct NestedQ {
+    pub path: String,
+    pub query: Q,
+    pub mode: ScoreMode,
+    pub ignore_unmapped: bool,
+    pub boost: f32,
+    pub inner_hits: Option<InnerHits>,
+}
+
+/// `inner_hits` of a nested query: the objects that matched, per hit.
+#[derive(Debug)]
+pub struct InnerHits {
+    pub name: String,
+    /// page, sort and fetch options, as a search request whose query is the inner query (and whose own
+    /// `inner` are the `inner_hits` of the nested queries inside it)
+    pub req: crate::search::SearchReq,
+}
+
+/// Parses the body of a `nested` query.
+pub fn parse_query(body: &J) -> EsResult<Q> {
+    let o = body
+        .as_object()
+        .ok_or_else(|| EsError::parsing("[nested] query malformed, no start_object after query name"))?;
+    for k in o.keys() {
+        if !matches!(
+            k.as_str(),
+            "path" | "query" | "score_mode" | "ignore_unmapped" | "boost" | "_name" | "inner_hits"
+        ) {
+            return Err(EsError::parsing(format!("[nested] query does not support [{k}]")));
+        }
+    }
+    let path = o
+        .get("path")
+        .and_then(|p| p.as_str())
+        .ok_or_else(|| EsError::illegal("[nested] requires 'path' field"))?
+        .to_string();
+    let query = crate::query::parse_inner(
+        o.get("query")
+            .ok_or_else(|| EsError::illegal("[nested] requires 'query' field"))?,
+    )?;
+    let mode = match o.get("score_mode").and_then(|m| m.as_str()) {
+        None | Some("avg") => ScoreMode::Avg,
+        Some("sum") => ScoreMode::Sum,
+        Some("min") => ScoreMode::Min,
+        Some("max") => ScoreMode::Max,
+        Some("none") => ScoreMode::None,
+        Some(other) => {
+            return Err(EsError::illegal(format!(
+                "No score mode for child query [{other}] found"
+            )))
+        }
+    };
+    let flag = |k: &str| match o.get(k) {
+        Some(J::Bool(b)) => *b,
+        Some(J::String(s)) => s == "true",
+        _ => false,
+    };
+    let inner_hits = match o.get("inner_hits") {
+        None => None,
+        Some(def) => Some(parse_inner_hits(def, &path, &query)?),
+    };
+    Ok(Q::Nested(Arc::new(NestedQ {
+        path,
+        query,
+        mode,
+        ignore_unmapped: flag("ignore_unmapped"),
+        boost: o.get("boost").and_then(|b| b.as_f64()).unwrap_or(1.0) as f32,
+        inner_hits,
+    })))
+}
+
+fn parse_inner_hits(def: &J, path: &str, query: &Q) -> EsResult<InnerHits> {
+    let o = def
+        .as_object()
+        .ok_or_else(|| EsError::x_content("[inner_hits] must be an object"))?;
+    let mut body = Map::new();
+    for (k, v) in o {
+        match k.as_str() {
+            "name" | "ignore_unmapped" => {}
+            "from"
+            | "size"
+            | "sort"
+            | "_source"
+            | "highlight"
+            | "explain"
+            | "version"
+            | "seq_no_primary_term"
+            | "track_scores"
+            | "fields"
+            | "docvalue_fields"
+            | "script_fields"
+            | "stored_fields" => {
+                body.insert(k.clone(), v.clone());
+            }
+            "collapse" => {
+                return Err(EsError::illegal(
+                    "not supported by this server: [collapse] in the [inner_hits] of a nested query",
+                ))
+            }
+            _ => return Err(EsError::x_content(format!("[inner_hits] unknown field [{k}]"))),
+        }
+    }
+    body.entry("size").or_insert(json!(3));
+    let mut req = crate::search::SearchReq::parse(&J::Object(body), &[])?;
+    if req.seq_no {
+        // (the reference fails every shard with this, as a server error)
+        return Err(EsError::shard_failure(
+            EsError::new(
+                500,
+                "unsupported_operation_exception",
+                "nested documents are not assigned sequence numbers",
+            ),
+            "",
+        ));
+    }
+    req.query = query.clone();
+    req.inner.clear();
+    collect_inner(query, &mut req.inner);
+    Ok(InnerHits {
+        name: o.get("name").and_then(|n| n.as_str()).unwrap_or(path).to_string(),
+        req,
+    })
+}
+
+/// The nested queries with `inner_hits` of a query, down to (not into) the first nested query on every
+/// branch: a nested query without `inner_hits` hides those inside it, as in Elasticsearch.
+/// Returns whether the query has a nested query at all.
+pub fn collect_inner(q: &Q, out: &mut Vec<Arc<NestedQ>>) -> bool {
+    match q {
+        Q::Nested(n) => {
+            if n.inner_hits.is_some() {
+                out.push(n.clone());
+            }
+            true
+        }
+        // (nothing a `must_not` clause matches is in a hit)
+        Q::Bool {
+            must,
+            filter,
+            should,
+            must_not,
+            ..
+        } => {
+            let mut any = false;
+            for c in must.iter().chain(filter).chain(should) {
+                any |= collect_inner(c, out);
+            }
+            any | must_not.iter().any(has_nested)
+        }
+        other => {
+            let mut any = false;
+            for c in other.children() {
+                any |= collect_inner(c, out);
+            }
+            any
+        }
+    }
+}
+
+fn has_nested(q: &Q) -> bool {
+    matches!(q, Q::Nested(_)) || q.children().into_iter().any(has_nested)
+}
+
+/// What a shard checks of the nested queries of a request before it looks at its segments (it may have
+/// none): the paths, and the `inner_hits` definitions.
+#[cold]
+#[inline(never)]
+pub fn check_request(req: &crate::search::SearchReq, mapping: &Mapping) -> EsResult<()> {
+    fn paths(q: &Q, mapping: &Mapping, scope: Option<&str>) -> EsResult<()> {
+        let Q::Nested(n) = q else {
+            return q.children().into_iter().try_for_each(|c| paths(c, mapping, scope));
+        };
+        if !mapping.nested.contains_key(&n.path) {
+            return if n.ignore_unmapped {
+                Ok(())
+            } else {
+                Err(not_nested(&n.path))
+            };
+        }
+        if let Some(s) = scope {
+            if !inside(&n.path, scope) {
+                return Err(not_inside("nested", &n.path, s));
+            }
+        }
+        paths(&n.query, mapping, Some(&n.path))
+    }
+    paths(&req.query, mapping, None)?;
+    if let Some(pf) = &req.post_filter {
+        paths(pf, mapping, None)?;
+    }
+    check_inner(&req.inner)
+}
+
+/// Checks the `inner_hits` of a request on a shard: names are unique at a level, windows are bounded.
+fn check_inner(list: &[Arc<NestedQ>]) -> EsResult<()> {
+    let mut seen: Vec<&str> = Vec::new();
+    for n in list {
+        let Some(ih) = &n.inner_hits else { continue };
+        if seen.contains(&ih.name.as_str()) {
+            return Err(EsError::illegal(format!(
+                "[inner_hits] already contains an entry for key [{}]",
+                ih.name
+            )));
+        }
+        seen.push(&ih.name);
+        let window = ih.req.from + ih.req.size;
+        if window > crate::query::limits::MAX_INNER_RESULT_WINDOW {
+            return Err(EsError::illegal(format!(
+                "Inner result window is too large, the inner hit definition's [{}]'s from + size must be less than or equal to: [{}] but was [{window}]. This limit can be set by changing the [index.max_inner_result_window] index level setting.",
+                ih.name,
+                crate::query::limits::MAX_INNER_RESULT_WINDOW
+            )));
+        }
+        check_inner(&ih.req.inner)?;
+    }
+    Ok(())
+}
+
+impl<'a> ShardCtx<'a> {
+    /// Evaluates a `nested` query on a segment of this context: the inner query on the objects of the
+    /// path, then one row per enclosing object (or document) that has a matching object, scored from the
+    /// scores of its objects.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn eval_nested(&self, n: &NestedQ, st: &SegState, need: bool) -> EsResult<Res> {
+        let rows = st.seg.rows as usize;
+        let mut out = Res {
+            docs: RoaringBitmap::new(),
+            scores: need.then(|| vec![0f32; rows]),
+        };
+        if !self.mapping.nested.contains_key(&n.path) {
+            if n.ignore_unmapped {
+                return Ok(out);
+            }
+            return Err(not_nested(&n.path));
+        }
+        if let Some(scope) = self.scope_path() {
+            if !inside(&n.path, Some(scope)) {
+                return Err(not_inside("nested", &n.path, scope));
+            }
+        }
+        let Some(t) = self.table(&n.path, st)? else {
+            return Ok(out);
+        };
+        let scored = need && n.mode != ScoreMode::None;
+        let res = t.ctx.eval(&n.query, &t.st, scored)?;
+        let child_scores = res.scores.as_deref().filter(|_| scored);
+        // objects arrive in row order, those of one parent together
+        let mut it = res.docs.iter().peekable();
+        while let Some(c) = it.next() {
+            let parent = t.join[c as usize];
+            let first = child_scores.map_or(0.0, |s| s[c as usize]);
+            // the score is accumulated in double precision and rounded once, as Lucene's block join does
+            let mut acc = first as f64;
+            let mut count = 1u32;
+            while let Some(&next) = it.peek() {
+                if t.join[next as usize] != parent {
+                    break;
+                }
+                it.next();
+                count += 1;
+                let s = child_scores.map_or(0.0, |s| s[next as usize]);
+                match n.mode {
+                    ScoreMode::Avg | ScoreMode::Sum => acc += s as f64,
+                    ScoreMode::Min => acc = acc.min(s as f64),
+                    ScoreMode::Max => acc = acc.max(s as f64),
+                    ScoreMode::None => {}
+                }
+            }
+            if n.mode == ScoreMode::Avg {
+                acc /= count as f64;
+            }
+            out.docs.insert(parent);
+            if let Some(scores) = out.scores.as_mut() {
+                scores[parent as usize] = if n.mode == ScoreMode::None {
+                    0.0
+                } else {
+                    acc as f32 * n.boost
+                };
+            }
+        }
+        Ok(out)
+    }
+
+    /// A query on `_id` at a nested level: an object has the `_id` of its document.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn nested_ids(&self, q: &Q, st: &SegState) -> EsResult<RoaringBitmap> {
+        let mut docs = RoaringBitmap::new();
+        let Some(root) = self.root_seg(st) else { return Ok(docs) };
+        let Some(ti) = root.seg.nested.iter().position(|t| Arc::ptr_eq(&t.seg, &st.seg)) else {
+            return Ok(docs);
+        };
+        let root_ctx = ShardCtx::new(self.index, self.root_snap(), self.mapping, false);
+        let matched = root_ctx.eval(q, root, false)?.docs;
+        for (row, r) in root.seg.nested[ti].dir.root.iter().enumerate() {
+            if matched.contains(*r) {
+                docs.insert(row as u32);
+            }
+        }
+        Ok(docs)
+    }
+}
+
+/// `_explanation` of a nested query for a row it matches, in the words of Lucene's block join. The object
+/// numbers are rows of the table of the path (Lucene prints document numbers of its own).
+pub(crate) fn explain(ctx: &ShardCtx<'_>, n: &NestedQ, st: &SegState, row: u32, value: f32) -> EsResult<J> {
+    let mut best: Option<(f32, u32)> = None;
+    let (mut count, mut range) = (0u32, (0usize, 0usize));
+    let mut detail = Vec::new();
+    if let Some(t) = ctx.table(&n.path, st)? {
+        let mine = children(&t.join, row);
+        range = (mine.start, mine.end.saturating_sub(1));
+        let res = t.ctx.eval(&n.query, &t.st, true)?;
+        for c in mine {
+            if res.docs.contains(c as u32) {
+                count += 1;
+                let s = res.scores.as_ref().map_or(0.0, |s| s[c]);
+                if best.is_none_or(|(b, _)| s > b) {
+                    best = Some((s, c as u32));
+                }
+            }
+        }
+        if let Some((_, c)) = best {
+            detail.push(crate::hitfields::Explainer::new(&t.ctx).explain(&n.query, 0, &t.st, c)?);
+        }
+    }
+    Ok(json!({
+        "value": crate::search::score_json(value),
+        "description": format!(
+            "Score based on {count} child docs in range from {} to {}, using score mode {}",
+            range.0,
+            range.1,
+            n.mode.lucene_name()
+        ),
+        "details": detail,
+    }))
+}
+
+// ------------------------------------------------------------------ inner hits
+
+/// The inner queries evaluated while fetching a page, by (nested query, table): once per segment, however
+/// many hits of the segment are on the page.
+pub type InnerCache = std::cell::RefCell<std::collections::HashMap<(usize, usize), Arc<Res>>>;
+
+/// The level hits are fetched at when they are nested objects.
+pub(crate) struct HitLevel<'c, 'a> {
+    /// the nested path
+    pub path: &'c str,
+    /// the context of its tables
+    pub ctx: &'c ShardCtx<'a>,
+}
+
+impl HitLevel<'_, '_> {
+    /// `_id` and `_nested` of an object: the `_id` of its document, and its position — the nested field and
+    /// the index of the object in it, level by level from the document down.
+    pub(crate) fn identity(&self, st: &SegState, row: u32, h: &mut Map<String, J>) -> EsResult<()> {
+        let (id, nested) = identity(self.ctx, st, row)?;
+        h.insert("_id".into(), J::String(id));
+        h.insert("_nested".into(), nested);
+        Ok(())
+    }
+
+    /// (version, seq_no) of the document of an object.
+    pub(crate) fn version(&self, st: &SegState, row: u32) -> (u64, u64) {
+        let Some(root) = self.ctx.root_seg(st) else {
+            return (1, 0);
+        };
+        let Some(t) = root.seg.nested.iter().find(|t| Arc::ptr_eq(&t.seg, &st.seg)) else {
+            return (1, 0);
+        };
+        let doc = t.dir.root.get(row as usize).copied().unwrap_or(0);
+        root.seg.vers.get(doc as usize).copied().unwrap_or((1, 0))
+    }
+
+    /// The object put back at its path: `{"a": {"c": object}}` for the path `a.c`.
+    pub(crate) fn wrap(&self, object: J) -> J {
+        let mut v = object;
+        for name in self.path.rsplit('.') {
+            let mut m = Map::new();
+            m.insert(name.to_string(), v);
+            v = J::Object(m);
+        }
+        v
+    }
+
+    /// The reverse of [`HitLevel::wrap`], after `_source` filtering: what is left of the object (an empty
+    /// object when nothing is).
+    pub(crate) fn unwrap(&self, wrapped: Option<J>) -> J {
+        let mut v = wrapped.unwrap_or(J::Null);
+        for name in self.path.split('.') {
+            v = match v {
+                J::Object(mut m) => m.remove(name).unwrap_or(J::Null),
+                _ => J::Null,
+            };
+        }
+        match v {
+            J::Null => json!({}),
+            other => other,
+        }
+    }
+}
+
+/// `_id` of the document of a nested object, and its `_nested` position.
+pub(crate) fn identity(ctx: &ShardCtx<'_>, st: &SegState, row: u32) -> EsResult<(String, J)> {
+    let lost = || EsError::new(500, "exception", "nested object without its segment");
+    let root = ctx.root_seg(st).ok_or_else(lost)?;
+    let tables = &root.seg.nested;
+    let mut ti = tables
+        .iter()
+        .position(|t| Arc::ptr_eq(&t.seg, &st.seg))
+        .ok_or_else(lost)?;
+    let mut row = row;
+    let id = root.seg.ids[tables[ti].dir.root[row as usize] as usize].to_string();
+    // from the object up to the document
+    let mut nested = J::Null;
+    loop {
+        let t = &tables[ti];
+        let (siblings, name, up) = match &t.dir.parent {
+            None => (&t.dir.root, t.dir.path.as_str(), None),
+            Some((pt, prow)) => {
+                let parent = &tables[*pt as usize].dir.path;
+                (
+                    prow,
+                    &t.dir.path[parent.len() + 1..],
+                    Some((*pt as usize, prow[row as usize])),
+                )
+            }
+        };
+        let offset = row as usize - children(siblings, siblings[row as usize]).start;
+        let mut m = Map::new();
+        m.insert("field".into(), json!(name));
+        m.insert("offset".into(), json!(offset));
+        if !nested.is_null() {
+            m.insert("_nested".into(), nested);
+        }
+        nested = J::Object(m);
+        match up {
+            Some((pt, prow)) => {
+                ti = pt;
+                row = prow;
+            }
+            None => break,
+        }
+    }
+    Ok((id, nested))
+}
+
+/// `inner_hits` of a hit — row `row` of a segment of `ctx`: for every nested query with a definition, the
+/// objects of the hit that match its inner query.
+#[cold]
+#[inline(never)]
+pub(crate) fn inner_hits(
+    ctx: &ShardCtx<'_>,
+    shard: u32,
+    st: &SegState,
+    row: u32,
+    list: &[Arc<NestedQ>],
+    cache: &InnerCache,
+) -> EsResult<Map<String, J>> {
+    let mut out = Map::new();
+    for n in list {
+        let Some(ih) = &n.inner_hits else { continue };
+        if !ctx.mapping.nested.contains_key(&n.path) {
+            continue;
+        }
+        let empty = json!({"hits": {"total": {"value": 0, "relation": "eq"}, "max_score": null, "hits": []}});
+        let Some(t) = ctx.table(&n.path, st)? else {
+            out.insert(ih.name.clone(), empty);
+            continue;
+        };
+        let key = (Arc::as_ptr(n) as usize, Arc::as_ptr(&t.st.seg) as usize);
+        let cached = cache.borrow().get(&key).cloned();
+        let res = match cached {
+            Some(r) => r,
+            None => {
+                let r = Arc::new(t.ctx.eval(&n.query, &t.st, true)?);
+                cache.borrow_mut().insert(key, r.clone());
+                r
+            }
+        };
+        let mine = children(&t.join, row);
+        let mut rows = RoaringBitmap::new();
+        rows.insert_range(mine.start as u32..mine.end as u32);
+        rows &= &res.docs;
+        out.insert(
+            ih.name.clone(),
+            crate::search::nested_page(&t, shard, &rows, res.scores.as_deref(), &ih.req, cache)?,
+        );
+    }
+    Ok(out)
+}
+
+// ------------------------------------------------------------------ sorting by a nested field
+
+/// The `nested` context of a sort: the path of the objects whose values count, level by level, each with
+/// an optional filter on the objects of the level.
+#[derive(Debug)]
+pub struct NestedSort {
+    pub field: String,
+    pub levels: Vec<(String, Option<Q>)>,
+    /// only the first objects that have a value count
+    pub max_children: Option<usize>,
+    /// `max_children` was given below the first level (refused when the sort is prepared, as the
+    /// reference refuses it on the shard)
+    pub max_children_below: bool,
+}
+
+pub(crate) fn parse_sort(field: &str, v: &J) -> EsResult<NestedSort> {
+    let bad = || EsError::x_content("[field_sort] failed to parse field [nested]");
+    let mut levels = Vec::new();
+    let (mut max_children, mut max_children_below) = (None, false);
+    let mut cur = Some(v);
+    while let Some(level) = cur {
+        let o = level.as_object().ok_or_else(bad)?;
+        if o.keys()
+            .any(|k| !matches!(k.as_str(), "path" | "filter" | "max_children" | "nested"))
+        {
+            return Err(bad());
+        }
+        let path = o.get("path").and_then(|p| p.as_str()).ok_or_else(bad)?;
+        let filter = o.get("filter").map(crate::query::parse).transpose()?;
+        if let Some(m) = o.get("max_children") {
+            max_children_below |= !levels.is_empty();
+            if levels.is_empty() && o.contains_key("nested") {
+                return Err(EsError::illegal(
+                    "not supported by this server: [max_children] of a nested sort that has further levels",
+                ));
+            }
+            max_children = Some(m.as_u64().ok_or_else(bad)? as usize);
+        }
+        levels.push((path.to_string(), filter));
+        cur = o.get("nested");
+    }
+    Ok(NestedSort {
+        field: field.to_string(),
+        levels,
+        max_children,
+        max_children_below,
+    })
+}
+
+/// Whether a sort by a field of nested objects must say which objects count: at the document level, unless
+/// every nested object the field is in copies its fields to the document (`include_in_root`).
+#[cold]
+#[inline(never)]
+pub(crate) fn sort_needs_context(ctx: &ShardCtx<'_>, f: &crate::mapping::FieldDef) -> bool {
+    ctx.scope.is_none()
+        && ctx
+            .mapping
+            .nested_chain(&f.path)
+            .iter()
+            .any(|p| !ctx.mapping.nested[*p].include_in_root)
+}
+
+/// The sort key of every row of a segment for a sort by a field of nested objects, a key of the kind of
+/// these keys, and the key of a row none of whose selected objects has a value.
+#[cold]
+#[inline(never)]
+pub(crate) fn sort_keys(
+    ctx: &ShardCtx<'_>,
+    st: &SegState,
+    spec: &crate::search::SortSpec,
+    ns: &NestedSort,
+) -> EsResult<(Vec<crate::search::SK>, crate::search::SK, crate::search::SK)> {
+    use crate::index::{Dv, MvVals};
+    use crate::mapping::FType;
+    use crate::search::{missing_num, SortMode, SK};
+    if ns.max_children_below {
+        return Err(EsError::new(
+            400,
+            "query_shard_exception",
+            "max_children is only supported on top level of nested sort",
+        ));
+    }
+    let mut scope = ctx.scope_path().map(str::to_string);
+    for (path, _) in &ns.levels {
+        if !ctx.mapping.nested.contains_key(path) {
+            return Err(not_nested(path));
+        }
+        if !inside(path, scope.as_deref()) {
+            return Err(not_inside("nested sort", path, scope.as_deref().unwrap_or_default()));
+        }
+        scope = Some(path.clone());
+    }
+    let last = ns.levels.last().map(|l| l.0.as_str()).unwrap_or_default();
+    let rows = st.seg.rows as usize;
+    let Some(f) = ctx.mapping.get(&ns.field) else {
+        let m = missing_num(spec, false).unwrap_or(SK::S(None));
+        return Ok((Vec::new(), m.clone(), m));
+    };
+    let mode = match spec.mode {
+        Some(SortMode::Median) => return Err(EsError::illegal("Unsupported sort mode: MEDIAN")),
+        Some(m) => m,
+        None if spec.desc => SortMode::Max,
+        None => SortMode::Min,
+    };
+    let unsupported = |what: &str| {
+        EsError::illegal(format!(
+            "not supported by this server: a nested sort on field [{}] of type [{what}]",
+            ns.field
+        ))
+    };
+    let (like, missing) = match &f.ty {
+        t if t.is_text() => {
+            return Err(EsError::illegal(format!(
+                "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [{}] in order to load field data by uninverting the inverted index. Note that this can use significant memory.",
+                ns.field
+            )))
+        }
+        FType::Range(_) => return Err(crate::ranges::no_sort(&ns.field)),
+        FType::DenseVector(_) => return Err(crate::vectors::no_sort(&ns.field)),
+        FType::Ip | FType::GeoPoint | FType::GeoShape => return Err(unsupported(f.ty.name())),
+        FType::Keyword { .. } => {
+            if matches!(mode, SortMode::Sum | SortMode::Avg) {
+                return Err(EsError::illegal(format!(
+                    "sort mode [{}] is not supported for field [{}] of type [keyword]: use [min] or [max]",
+                    format!("{mode:?}").to_lowercase(),
+                    ns.field
+                )));
+            }
+            let m = spec
+                .missing_value
+                .as_ref()
+                .map(|v| Arc::from(v.as_str().map(String::from).unwrap_or_else(|| v.to_string())));
+            (SK::S(None), SK::S(m))
+        }
+        t if t.is_float() => (SK::F(0.0), missing_num(spec, false)?),
+        t => {
+            // a field of a 32-bit type sorts as one: its "missing" keys are the bounds of that type
+            let narrow = matches!(t, FType::Integer | FType::Short | FType::Byte) && spec.missing_value.is_none();
+            let m = match missing_num(spec, true)? {
+                SK::I(i64::MAX) if narrow => SK::I(i32::MAX as i64),
+                SK::I(i64::MIN) if narrow => SK::I(i32::MIN as i64),
+                other => other,
+            };
+            (SK::I(0), m)
+        }
+    };
+    let mut keys = vec![missing.clone(); rows];
+    if !f.in_scope(Some(last)) {
+        return Ok((keys, like, missing));
+    }
+    // the objects of the last level that pass the filters of all levels
+    let mut allowed: Option<RoaringBitmap> = None;
+    let mut level: Option<Table<'_>> = None;
+    for (path, filter) in &ns.levels {
+        let next = match &level {
+            None => ctx.table(path, st)?,
+            Some(up) => up.ctx.table(path, &up.st)?,
+        };
+        let Some(next) = next else {
+            return Ok((keys, like, missing));
+        };
+        let mut pass = match filter {
+            Some(q) => Some(next.ctx.eval(q, &next.st, false)?.docs),
+            None => None,
+        };
+        if let Some(up) = &allowed {
+            // an object counts only if the object it is in does
+            let own = pass.take();
+            let mut kept = RoaringBitmap::new();
+            for (c, p) in next.join.iter().enumerate() {
+                if up.contains(*p) && own.as_ref().is_none_or(|o| o.contains(c as u32)) {
+                    kept.insert(c as u32);
+                }
+            }
+            pass = Some(kept);
+        }
+        allowed = pass;
+        level = Some(next);
+    }
+    let Some(t) = ctx.table(last, st)? else {
+        return Ok((keys, like, missing));
+    };
+    let dv = t.st.seg.dv(f.col)?;
+    let multi = t.st.seg.multi.get(&f.col);
+    let max_children = ns.max_children.unwrap_or(usize::MAX);
+    let n = t.st.seg.rows as usize;
+    let mut c = 0usize;
+    while c < n {
+        let parent = t.join[c];
+        let end = c + t.join[c..].partition_point(|p| *p == parent);
+        // over the values of the selected objects of this parent
+        let (mut count, mut values) = (0usize, 0usize);
+        let (mut sum, mut lo, mut hi) = (0f64, f64::INFINITY, f64::NEG_INFINITY);
+        let (mut isum, mut ilo, mut ihi) = (0i64, i64::MAX, i64::MIN);
+        let (mut slo, mut shi): (Option<Arc<str>>, Option<Arc<str>>) = (None, None);
+        for row in c..end {
+            if allowed.as_ref().is_some_and(|a| !a.contains(row as u32)) || !dv.has(row) {
+                continue;
+            }
+            count += 1;
+            if count > max_children {
+                break;
+            }
+            let more = multi.map(|m| m.range(row as u32)).unwrap_or(0..0);
+            match (&like, &*dv) {
+                (SK::S(_), Dv::K { dict, codes, .. }) => {
+                    // codes follow the order of the values
+                    let first = codes[row];
+                    let last = match multi.map(|m| &m.vals) {
+                        Some(MvVals::K(v)) if !more.is_empty() => v[more.end - 1],
+                        _ => first,
+                    };
+                    let (a, b) = (&dict[first as usize], &dict[last as usize]);
+                    if slo.as_ref().is_none_or(|x| a.as_bytes() < x.as_bytes()) {
+                        slo = Some(a.clone());
+                    }
+                    if shi.as_ref().is_none_or(|x| b.as_bytes() > x.as_bytes()) {
+                        shi = Some(b.clone());
+                    }
+                }
+                (SK::I(_), _) => {
+                    let first = dv.i64(row).unwrap_or(0);
+                    let rest: &[i64] = match multi.map(|m| &m.vals) {
+                        Some(MvVals::I(v)) => &v[more],
+                        _ => &[],
+                    };
+                    ilo = ilo.min(first);
+                    ihi = ihi.max(rest.last().copied().unwrap_or(first));
+                    isum = isum
+                        .wrapping_add(first)
+                        .wrapping_add(rest.iter().fold(0i64, |a, x| a.wrapping_add(*x)));
+                    values += 1 + rest.len();
+                }
+                _ => {
+                    let first = dv.f64(row).unwrap_or(0.0);
+                    let rest: &[f64] = match multi.map(|m| &m.vals) {
+                        Some(MvVals::F(v)) => &v[more],
+                        _ => &[],
+                    };
+                    lo = lo.min(first);
+                    hi = hi.max(rest.last().copied().unwrap_or(first));
+                    sum += first + rest.iter().sum::<f64>();
+                    values += 1 + rest.len();
+                }
+            }
+        }
+        if count > 0 {
+            keys[parent as usize] = match &like {
+                SK::S(_) => SK::S(if mode == SortMode::Max { shi } else { slo }),
+                SK::I(_) => SK::I(match mode {
+                    SortMode::Max => ihi,
+                    SortMode::Sum => isum,
+                    // (rounded half up, as the reference rounds the average of integers)
+                    SortMode::Avg => (isum as f64 / values.max(1) as f64 + 0.5).floor() as i64,
+                    _ => ilo,
+                }),
+                _ => SK::F(match mode {
+                    SortMode::Max => hi,
+                    SortMode::Sum => sum,
+                    SortMode::Avg => sum / values.max(1) as f64,
+                    _ => lo,
+                }),
+            };
+        }
+        c = end;
+    }
+    Ok((keys, like, missing))
+}
+
+// ------------------------------------------------------------------ `fields` of nested objects
+
+/// `fields` values of nested fields, grouped as Elasticsearch returns them: under the outermost nested path
+/// one object per nested object that has a value, its fields by their path inside it, the nested paths
+/// inside it grouped the same way. `fields` — the requested fields that lie in a nested object, with the
+/// function that presents a `_source` value of each.
+pub(crate) fn group_fields(
+    mapping: &Mapping,
+    src: &J,
+    fields: &[(&crate::mapping::FieldDef, Option<&str>)],
+    present: &dyn Fn(&crate::mapping::FieldDef, &J, Option<&str>) -> Vec<J>,
+    out: &mut Map<String, J>,
+) {
+    fn level(
+        mapping: &Mapping,
+        holder: &J,
+        path: &str,
+        fields: &[(&crate::mapping::FieldDef, Option<&str>)],
+        present: &dyn Fn(&crate::mapping::FieldDef, &J, Option<&str>) -> Vec<J>,
+    ) -> Vec<J> {
+        let mut objects: Vec<&J> = Vec::new();
+        match holder {
+            J::Array(a) => objects.extend(a.iter().filter(|x| x.is_object())),
+            J::Object(_) => objects.push(holder),
+            _ => {}
+        }
+        // the nested paths directly inside this one that hold requested fields
+        let mut inner: Vec<&str> = Vec::new();
+        for (f, _) in fields {
+            let chain = mapping.nested_chain(&f.path);
+            if let Some(i) = chain.iter().position(|p| *p == path) {
+                if let Some(next) = chain.get(i + 1) {
+                    if !inner.contains(next) {
+                        inner.push(next);
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for o in objects {
+            let mut m = Map::new();
+            for (f, format) in fields {
+                if f.nested.as_deref() != Some(path) {
+                    continue;
+                }
+                let source = if f.source_path.is_empty() {
+                    &f.path
+                } else {
+                    &f.source_path
+                };
+                let Some(rel) = source.strip_prefix(path).and_then(|r| r.strip_prefix('.')) else {
+                    continue;
+                };
+                let mut raw = Vec::new();
+                match &f.null_value {
+                    Some(null) => crate::hitfields::source_values_or(o, rel, null, &mut raw),
+                    None => crate::hitfields::source_values(o, rel, &mut raw),
+                }
+                let vals: Vec<J> = raw.into_iter().flat_map(|v| present(f, v, *format)).collect();
+                if !vals.is_empty() {
+                    m.insert(f.path[path.len() + 1..].to_string(), J::Array(vals));
+                }
+            }
+            for sub in &inner {
+                let rel = &sub[path.len() + 1..];
+                let mut holders = Vec::new();
+                holders_at(o, rel, &mut holders);
+                let mut objects = Vec::new();
+                for h in holders {
+                    objects.extend(level(mapping, h, sub, fields, present));
+                }
+                if !objects.is_empty() {
+                    m.insert(rel.to_string(), J::Array(objects));
+                }
+            }
+            if !m.is_empty() {
+                out.push(J::Object(m));
+            }
+        }
+        out
+    }
+    /// The values at a path of plain objects (arrays of them are crossed), not descended into.
+    fn holders_at<'v>(v: &'v J, path: &str, out: &mut Vec<&'v J>) {
+        match v {
+            J::Array(a) => a.iter().for_each(|x| holders_at(x, path, out)),
+            J::Object(o) => {
+                if let Some(x) = o.get(path) {
+                    out.push(x);
+                }
+                for (i, _) in path.match_indices('.') {
+                    if let Some(x) = o.get(&path[..i]) {
+                        holders_at(x, &path[i + 1..], out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut tops: Vec<&str> = Vec::new();
+    for (f, _) in fields {
+        if let Some(top) = mapping.nested_chain(&f.path).first() {
+            if !tops.contains(top) {
+                tops.push(top);
+            }
+        }
+    }
+    for top in tops {
+        let mut holders = Vec::new();
+        holders_at(src, top, &mut holders);
+        let mut objects = Vec::new();
+        for h in holders {
+            objects.extend(level(mapping, h, top, fields, present));
+        }
+        if !objects.is_empty() {
+            out.insert(top.to_string(), J::Array(objects));
+        }
+    }
+}
+
+// ------------------------------------------------------------------ term statistics across levels
+
+/// The segments term statistics of a field are taken over when its values are held at several levels
+/// (`include_in_parent`, `include_in_root`): Lucene has one field for all of them, so documents and nested
+/// objects count together.
+#[cold]
+#[inline(never)]
+pub(crate) fn stat_segments(ctx: &ShardCtx<'_>, f: &crate::mapping::FieldDef) -> Vec<SegState> {
+    let roots: Vec<SegState> = match &ctx.scope {
+        Some(s) => match &s.root_stats {
+            Some(all) => all.to_vec(),
+            None => s.root.segs.clone(),
+        },
+        None => match &ctx.stat_segs {
+            Some(all) => all.to_vec(),
+            None => ctx.snap.segs.clone(),
+        },
+    };
+    let mut out = Vec::new();
+    for level in f.nested.iter().chain(f.also.iter()) {
+        if level.is_empty() {
+            out.extend(roots.iter().cloned());
+            continue;
+        }
+        for st in &roots {
+            out.extend(st.seg.nested.iter().filter(|t| t.dir.path == *level).map(|t| SegState {
+                seg: t.seg.clone(),
+                deletes: None,
+            }));
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------------ aggregations
+
+/// The level the sub-aggregations of a `nested` or `reverse_nested` aggregation are collected at, for one
+/// segment.
+pub(crate) struct AggLevel<'a> {
+    pub ctx: Arc<ShardCtx<'a>>,
+    pub st: SegState,
+    /// `nested`: per object of the path, the row it belongs to at the level of the aggregation (never
+    /// decreases). `reverse_nested`: per object of the level of the aggregation, its row at the target.
+    pub join: Cow<'a, [u32]>,
+}
+
+/// `nested` aggregation: the objects of `path` (`None` — the path is not nested, or the segment has none).
+pub(crate) fn agg_down<'a>(ctx: &ShardCtx<'a>, st: &SegState, path: &str) -> EsResult<Option<AggLevel<'a>>> {
+    if !ctx.mapping.nested.contains_key(path) {
+        return Ok(None);
+    }
+    if let Some(scope) = ctx.scope_path() {
+        if !inside(path, Some(scope)) {
+            return Err(not_inside("nested aggregation", path, scope));
+        }
+    }
+    Ok(ctx.table(path, st)?.map(|t| AggLevel {
+        ctx: t.ctx,
+        st: t.st,
+        join: t.join,
+    }))
+}
+
+/// `reverse_nested` aggregation: from the objects of the level of `ctx` back to their documents, or to the
+/// objects of the enclosing nested `path` they are in.
+pub(crate) fn agg_up<'a>(ctx: &ShardCtx<'a>, st: &SegState, path: Option<&str>, name: &str) -> EsResult<AggLevel<'a>> {
+    let Some(scope) = ctx.scope_path() else {
+        return Err(EsError::illegal(format!(
+            "Reverse nested aggregation [{name}] can only be used inside a [nested] aggregation"
+        )));
+    };
+    if let Some(p) = path {
+        if !ctx.mapping.nested.contains_key(p) || !inside(scope, Some(p)) {
+            return Err(EsError::illegal(format!(
+                "Reverse nested path [{p}] is not a parent of the current nested scope [{scope}]"
+            )));
+        }
+    }
+    let lost = || EsError::new(500, "exception", "nested object without its segment");
+    let root = ctx.root_seg(st).ok_or_else(lost)?;
+    let ti = root
+        .seg
+        .nested
+        .iter()
+        .position(|t| Arc::ptr_eq(&t.seg, &st.seg))
+        .ok_or_else(lost)?;
+    let mut root_ctx = ShardCtx::new(ctx.index, ctx.root_snap(), ctx.mapping, ctx.scores);
+    root_ctx.stat_segs = ctx.scope.as_ref().and_then(|s| s.root_stats.clone());
+    let (up_ctx, up_st) = match path {
+        None => (Arc::new(root_ctx), root.clone()),
+        Some(p) => {
+            let t = root_ctx.table(p, root)?.ok_or_else(lost)?;
+            (t.ctx, t.st)
+        }
+    };
+    Ok(AggLevel {
+        ctx: up_ctx,
+        st: up_st,
+        join: join_rows(&root.seg, ti, path)?,
+    })
+}
+
+/// A `top_hits` hit that is a nested object: `_id` of its document, its `_nested` position, and its
+/// `_source` — the object, filtered by patterns that are full paths.
+#[cold]
+#[inline(never)]
+pub(crate) fn top_hit(
+    ctx: &ShardCtx<'_>,
+    st: &SegState,
+    row: u32,
+    raw: &[u8],
+    source: &crate::search::SourceFilter,
+) -> EsResult<(String, J, J)> {
+    let (id, nested) = identity(ctx, st, row)?;
+    let object: J = serde_json::from_slice(raw).unwrap_or(J::Null);
+    let src = match source {
+        crate::search::SourceFilter::All => object,
+        crate::search::SourceFilter::None => J::Null,
+        filter => {
+            let level = HitLevel {
+                path: ctx.scope_path().unwrap_or_default(),
+                ctx,
+            };
+            level.unwrap(crate::search::filter_source(&level.wrap(object), filter))
+        }
+    };
+    Ok((id, nested, src))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cdb_format::storage::{LocalFs, Storage};
+    use cdb_format::BlockCache;
+
+    fn index(dir: &std::path::Path) -> Index {
+        let storage: Arc<dyn Storage> = Arc::new(LocalFs::new(dir).expect("fs"));
+        let budget = cdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
+        let cache = BlockCache::new(16 << 20, budget);
+        let mapping = Mapping::from_json(&json!({"properties": {
+            "t": {"type": "keyword"},
+            "a": {"type": "nested", "properties": {
+                "k": {"type": "keyword"},
+                "c": {"type": "nested", "properties": {"z": {"type": "keyword"}}}}},
+            "p": {"type": "nested", "include_in_parent": true, "properties": {"k": {"type": "keyword"}}}}}))
+        .expect("mapping");
+        let settings = Settings::parse(&J::Null, "nested-test".into(), 0).expect("settings");
+        Index::new("n", settings, mapping, storage, cache).expect("index")
+    }
+
+    fn put(index: &Index, id: &str, doc: J) {
+        let parsed = index.parse_doc(&doc).expect("parse");
+        let source: Arc<[u8]> = Arc::from(doc.to_string().into_bytes());
+        index
+            .index_doc(id.to_string(), source, parsed, false, None)
+            .expect("index");
+    }
+
+    /// (path, document rows, rows in the enclosing table, keyword column of the table) of every table.
+    fn tables(seg: &Seg, cols: &[(&str, u32)]) -> Vec<(String, Vec<u32>, Option<Vec<u32>>, Vec<String>)> {
+        seg.nested
+            .iter()
+            .map(|t| {
+                let col = cols.iter().find(|c| c.0 == t.dir.path).map(|c| c.1).unwrap_or(0);
+                let dv = t.seg.dv(col).expect("column");
+                let values = (0..t.seg.rows as usize)
+                    .map(|r| dv.str(r).unwrap_or("-").to_string())
+                    .collect();
+                (
+                    t.dir.path.clone(),
+                    t.dir.root.clone(),
+                    t.dir.parent.as_ref().map(|p| p.1.clone()),
+                    values,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn children_are_the_rows_of_one_parent() {
+        let rows = [0, 0, 2, 2, 2, 5];
+        assert_eq!(children(&rows, 0), 0..2);
+        assert_eq!(children(&rows, 1), 2..2);
+        assert_eq!(children(&rows, 2), 2..5);
+        assert_eq!(children(&rows, 5), 5..6);
+        assert_eq!(children(&rows, 9), 6..6);
+        assert_eq!(children(&[], 0), 0..0);
+    }
+
+    #[test]
+    fn scopes_follow_include_flags() {
+        let m = Mapping::from_json(&json!({"properties": {
+            "x": {"type": "keyword"},
+            "a": {"type": "nested", "include_in_parent": true, "properties": {
+                "k": {"type": "keyword"},
+                "b": {"type": "nested", "include_in_parent": true, "properties": {
+                    "k": {"type": "keyword"},
+                    "c": {"type": "nested", "properties": {"k": {"type": "keyword"}}},
+                    "d": {"type": "nested", "include_in_root": true, "properties": {"k": {"type": "keyword"}}}}}}}}}))
+        .expect("mapping");
+        let scope = |path: &str| {
+            let f = m.get(path).expect("field");
+            (f.nested.clone().unwrap_or_default(), f.also.clone())
+        };
+        assert_eq!(scope("x"), (String::new(), vec![]));
+        assert_eq!(scope("a.k"), ("a".to_string(), vec![String::new()]));
+        // held by `a` through `b`, and by the document through `a`
+        assert_eq!(
+            scope("a.b.k"),
+            ("a.b".to_string(), vec![String::new(), "a".to_string()])
+        );
+        assert_eq!(scope("a.b.c.k"), ("a.b.c".to_string(), vec![]));
+        assert_eq!(scope("a.b.d.k"), ("a.b.d".to_string(), vec![String::new()]));
+        assert!(m.get("a.b.k").expect("field").in_scope(Some("a")));
+        assert!(!m.get("a.b.c.k").expect("field").in_scope(None));
+        assert!(!m.get("x").expect("field").in_scope(Some("a")));
+        assert_eq!(m.nested_chain("a.b.c.k"), vec!["a", "a.b", "a.b.c"]);
+    }
+
+    #[test]
+    fn tables_survive_flush_merge_and_reopen() {
+        let dir = std::env::temp_dir().join(format!("cdb-nested-{}", crate::util::new_id()));
+        let idx = index(&dir);
+        let (ak, cz, pk) = {
+            let m = idx.mapping();
+            (
+                m.get("a.k").unwrap().col,
+                m.get("a.c.z").unwrap().col,
+                m.get("p.k").unwrap().col,
+            )
+        };
+        let cols = [("a", ak), ("a.c", cz), ("p", pk)];
+        put(
+            &idx,
+            "1",
+            json!({"t": "one", "a": [{"k": "a0", "c": [{"z": "z0"}, {"z": "z1"}]}, {"k": "a1", "c": {"z": "z2"}}]}),
+        );
+        put(&idx, "2", json!({"t": "two", "p": [{"k": "p0"}, {"k": "p1"}]}));
+        put(
+            &idx,
+            "3",
+            json!({"t": "three", "a": [null, {"k": "a2"}, {"k": "a3", "c": [{"z": "z3"}]}], "p": {"k": "p2"}}),
+        );
+        idx.refresh().expect("refresh");
+        put(&idx, "4", json!({"t": "four", "a": {"k": "a4", "c": [{"z": "z4"}]}}));
+        idx.refresh().expect("refresh");
+        let segs = idx.shard_segments(0);
+        assert_eq!(segs.len(), 2);
+        let first = tables(&segs[0].0, &cols);
+        assert_eq!(
+            first,
+            vec![
+                (
+                    "a".to_string(),
+                    vec![0, 0, 2, 2],
+                    None,
+                    vec!["a0".into(), "a1".into(), "a2".into(), "a3".into()]
+                ),
+                (
+                    "a.c".to_string(),
+                    vec![0, 0, 0, 2],
+                    Some(vec![0, 0, 1, 3]),
+                    vec!["z0".into(), "z1".into(), "z2".into(), "z3".into()]
+                ),
+                (
+                    "p".to_string(),
+                    vec![1, 1, 2],
+                    None,
+                    vec!["p0".into(), "p1".into(), "p2".into()]
+                ),
+            ]
+        );
+        // the documents hold no value of a nested field, except what `include_in_parent` copies there
+        let root = &segs[0].0;
+        assert!((0..3).all(|r| !root.dv(ak).unwrap().has(r)));
+        assert_eq!(root.dv(pk).unwrap().str(1), Some("p0"));
+        assert_eq!(
+            root.file_suffixes(),
+            [
+                "seg", "src", "meta", "n0seg", "n0src", "n0meta", "n1seg", "n1src", "n1meta", "n2seg", "n2src",
+                "n2meta"
+            ]
+        );
+        // the source of an object is the object
+        assert_eq!(&*root.nested[1].seg.source(2).unwrap(), br#"{"z":"z2"}"#);
+        drop(segs);
+
+        // document 1 goes away: the merge drops its objects and renumbers the rest
+        idx.delete_doc_cas("1", None).expect("delete");
+        idx.refresh().expect("refresh");
+        idx.force_merge(1).expect("merge");
+        let segs = idx.shard_segments(0);
+        assert_eq!(segs.len(), 1);
+        let merged = tables(&segs[0].0, &cols);
+        assert_eq!(
+            merged,
+            vec![
+                (
+                    "a".to_string(),
+                    vec![1, 1, 2],
+                    None,
+                    vec!["a2".into(), "a3".into(), "a4".into()]
+                ),
+                (
+                    "p".to_string(),
+                    vec![0, 0, 1],
+                    None,
+                    vec!["p0".into(), "p1".into(), "p2".into()]
+                ),
+                (
+                    "a.c".to_string(),
+                    vec![1, 2],
+                    Some(vec![1, 2]),
+                    vec!["z3".into(), "z4".into()]
+                ),
+            ]
+        );
+        assert_eq!(&*join_rows(&segs[0].0, 2, None).unwrap(), &[1, 2]);
+        assert_eq!(&*join_rows(&segs[0].0, 2, Some("a")).unwrap(), &[1, 2]);
+        assert!(join_rows(&segs[0].0, 1, Some("a")).is_err());
+
+        // opened again from its files, the segment has the same tables
+        let (again, _) = idx.open_segment(segs[0].0.id, &segs[0].0.base).expect("open");
+        assert_eq!(tables(&again, &cols), merged);
+        assert_eq!(&*again.nested[0].seg.source(0).unwrap(), br#"{"k":"a2"}"#);
+        drop(again);
+        drop(segs);
+        drop(idx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nested_objects_are_limited_per_document() {
+        let dir = std::env::temp_dir().join(format!("cdb-nested-{}", crate::util::new_id()));
+        let idx = index(&dir);
+        if let Ok(mut s) = idx.settings.write() {
+            s.update(&json!({"index.mapping.nested_objects.limit": 2}))
+                .expect("settings");
+        }
+        assert!(idx.parse_doc(&json!({"a": [{"k": "x"}, {"k": "y", "c": []}]})).is_ok());
+        let e = idx
+            .parse_doc(&json!({"a": [{"k": "x", "c": [{"z": "1"}]}, {"k": "y"}]}))
+            .unwrap_err();
+        assert_eq!(e.typ, "document_parsing_exception");
+        let e = idx.parse_doc(&json!({"a": [1]})).unwrap_err();
+        assert_eq!(e.typ, "document_parsing_exception");
+        drop(idx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -29,6 +29,7 @@ mod lattice;
 mod mapping;
 mod mlt;
 mod multiterm;
+mod nested;
 mod nori;
 mod objstore;
 mod obs;

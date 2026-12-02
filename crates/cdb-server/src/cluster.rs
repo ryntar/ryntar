@@ -1623,7 +1623,7 @@ impl Node {
                 None => {
                     // new segment: upload each file as a stream, crc32 computed on the way (memory = one buffer)
                     let mut fl = Vec::new();
-                    for &ext in seg.file_suffixes() {
+                    for ext in seg.file_suffixes() {
                         let path = format!("{}.{ext}", seg.base);
                         let size = index.storage().size(&path).map_err(EsError::from)?;
                         let mut cr = objstore::CrcReader {
@@ -2556,6 +2556,7 @@ fn create_index_cmd(n: &Node, name: &str, b: &J) -> EsResult<J> {
         None => Mapping::new(),
     };
     mapping.check_index_sort(&settings.sort)?;
+    crate::nested::check_fields_limit(&mapping, &settings)?;
     let mut body = b.clone();
     if let Some(o) = body.as_object_mut() {
         o.remove("mappings");
@@ -2624,6 +2625,9 @@ fn put_mapping(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
         copy.update(&b)?;
         let analysis = i.settings.read().map(|s| s.analysis.clone()).unwrap_or(J::Null);
         copy.resolve(&analysis)?;
+        if let Ok(settings) = i.settings.read() {
+            crate::nested::check_fields_limit(&copy, &settings)?;
+        }
         n.propose_sync(json!({"op": "mapping_merge", "name": i.name, "mapping": copy, "replace": copy}))?;
     }
     ok(json!({"acknowledged": true}))

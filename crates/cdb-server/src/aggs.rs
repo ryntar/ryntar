@@ -342,6 +342,14 @@ pub enum Kind {
     Pipe(Arc<crate::pipeline::Pipe>),
     /// `global`: every document of the index, whatever the query
     Global,
+    /// `nested`: the nested objects of a path of the documents (or enclosing objects) of the bucket
+    Nested {
+        path: String,
+    },
+    /// `reverse_nested`: back from nested objects to their documents, or to the enclosing objects of `path`
+    ReverseNested {
+        path: Option<String>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1121,6 +1129,18 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                     }
                     Kind::Global
                 }
+                "nested" => Kind::Nested {
+                    path: v
+                        .get("path")
+                        .and_then(|p| p.as_str())
+                        .ok_or_else(|| {
+                            EsError::parsing(format!("Missing [path] field for nested aggregation [{name}]"))
+                        })?
+                        .to_string(),
+                },
+                "reverse_nested" => Kind::ReverseNested {
+                    path: v.get("path").and_then(|p| p.as_str()).map(String::from),
+                },
                 "terms" => Kind::Terms {
                     field: field_of(v, k)?,
                     size: num("size").unwrap_or(10) as usize,
@@ -1729,9 +1749,17 @@ pub enum St {
         pending: Vec<Vec<(TKey, Bucket)>>,
     },
     One(Box<Bucket>),
+    /// the bucket of a `reverse_nested`, and the last row collected into it (segment, row): the objects of
+    /// one parent arrive together, and the parent counts once
+    Rev(Box<Bucket>, #[serde(skip)] (usize, u32)),
     Many(Vec<Bucket>),
     Hist(BTreeMap<i64, Bucket>, Vec<Vec<(i64, Bucket)>>),
-    Top(#[serde(with = "top_wire")] Vec<(Vec<crate::search::SK>, J, f32, String, String)>),
+    /// The best hits so far — (sort keys, `_source`, score, index, `_id`, `_nested` of a nested object or
+    /// null) — and the number of documents collected.
+    Top(
+        #[serde(with = "top_wire")] Vec<(Vec<crate::search::SK>, J, f32, String, String, J)>,
+        u64,
+    ),
     None,
 }
 
@@ -1749,10 +1777,17 @@ fn new_state(d: &AggDef) -> St {
             truncated_len: 0,
             pending: Vec::new(),
         },
-        Kind::Missing { .. } | Kind::Filter(_) => St::One(Box::new(Bucket {
+        Kind::Missing { .. } | Kind::Filter(_) | Kind::Nested { .. } => St::One(Box::new(Bucket {
             count: 0,
             subs: d.subs.iter().map(new_state).collect(),
         })),
+        Kind::ReverseNested { .. } => St::Rev(
+            Box::new(Bucket {
+                count: 0,
+                subs: d.subs.iter().map(new_state).collect(),
+            }),
+            (0, 0),
+        ),
         Kind::Filters { named, .. } => St::Many(
             named
                 .iter()
@@ -1781,7 +1816,7 @@ fn new_state(d: &AggDef) -> St {
                 .collect(),
         ),
         Kind::Histogram { .. } => St::Hist(BTreeMap::new(), Vec::new()),
-        Kind::TopHits { .. } => St::Top(Vec::new()),
+        Kind::TopHits { .. } => St::Top(Vec::new(), 0),
         Kind::Composite { .. } | Kind::MultiTerms { .. } | Kind::IpPrefix { .. } => St::Comp(CompMap::default()),
         Kind::Nums { op, .. } => St::Nums(op.start()),
         Kind::BucketScript { .. } | Kind::BucketSort { .. } | Kind::Pipe(_) => St::None,
@@ -1793,7 +1828,10 @@ fn new_state(d: &AggDef) -> St {
 }
 
 /// Node prepared for a segment: columns and precomputed filters.
-struct Prep {
+struct Prep<'a> {
+    /// `nested` / `reverse_nested`: the level the sub-aggregations are collected at (`None` — the segment
+    /// has no such objects)
+    nest: Option<Box<crate::nested::AggLevel<'a>>>,
     dv: Option<Arc<Dv>>,
     field: Option<FieldDef>,
     docs: Vec<RoaringBitmap>,
@@ -1815,7 +1853,7 @@ struct Prep {
     /// of the segment has several ranges — so its rows leave the single-value path with the one check
     /// that path already makes.
     range: Option<Arc<RangeAgg>>,
-    subs: Vec<Prep>,
+    subs: Vec<Prep<'a>>,
 }
 
 /// The field of an aggregation on a range field, in one segment.
@@ -1833,7 +1871,10 @@ pub struct ShardAggs {
     types: HashMap<String, FType>,
 }
 
-fn prep(d: &AggDef, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Prep> {
+fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>> {
+    if let Kind::Nested { .. } | Kind::ReverseNested { .. } = &d.kind {
+        return prep_nested(d, ctx, st);
+    }
     let field_name = match &d.kind {
         Kind::Terms { field, .. }
         | Kind::Metric { field, .. }
@@ -1993,6 +2034,7 @@ fn prep(d: &AggDef, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Prep> {
         None => field.as_ref().and_then(|f| st.seg.multi.get(&f.col).cloned()),
     };
     Ok(Prep {
+        nest: None,
         comp,
         skip: is_pipeline(&d.kind),
         range,
@@ -2005,6 +2047,40 @@ fn prep(d: &AggDef, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Prep> {
         seen: Vec::new(),
         const_key,
         subs: d.subs.iter().map(|s| prep(s, ctx, st)).collect::<EsResult<_>>()?,
+    })
+}
+
+/// `nested` and `reverse_nested`: the sub-aggregations are prepared at the level they are collected at.
+#[cold]
+#[inline(never)]
+fn prep_nested<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>> {
+    let nest = match &d.kind {
+        Kind::Nested { path } => crate::nested::agg_down(ctx, st, path)?,
+        Kind::ReverseNested { path } => Some(crate::nested::agg_up(ctx, st, path.as_deref(), &d.name)?),
+        _ => None,
+    };
+    let subs = match &nest {
+        Some(level) => d
+            .subs
+            .iter()
+            .map(|s| prep(s, &level.ctx, &level.st))
+            .collect::<EsResult<_>>()?,
+        None => Vec::new(),
+    };
+    Ok(Prep {
+        nest: nest.map(Box::new),
+        comp: Vec::new(),
+        skip: false,
+        range: None,
+        multi: None,
+        dv: None,
+        field: None,
+        docs: Vec::new(),
+        root: false,
+        slots: Vec::new(),
+        seen: Vec::new(),
+        const_key: None,
+        subs,
     })
 }
 
@@ -2185,6 +2261,30 @@ fn collect_rare(
             b.count += 1;
             for (i, sd) in d.subs.iter().enumerate() {
                 collect_one(sd, &mut p.subs[i], &mut b.subs[i], row, score, ctx, st)?;
+            }
+        }
+        (Kind::Nested { .. }, St::One(b)) => {
+            let Prep { nest, subs, .. } = p;
+            let Some(level) = nest else { return Ok(()) };
+            for c in crate::nested::children(&level.join, row) {
+                b.count += 1;
+                for (i, sd) in d.subs.iter().enumerate() {
+                    collect_one(sd, &mut subs[i], &mut b.subs[i], c as u32, score, &level.ctx, &level.st)?;
+                }
+            }
+        }
+        (Kind::ReverseNested { .. }, St::Rev(b, last)) => {
+            let Prep { nest, subs, .. } = p;
+            let Some(level) = nest else { return Ok(()) };
+            let up = level.join[r];
+            let seg = Arc::as_ptr(&level.st.seg) as usize;
+            if last.0 == seg && up < last.1 {
+                return Ok(());
+            }
+            *last = (seg, up + 1);
+            b.count += 1;
+            for (i, sd) in d.subs.iter().enumerate() {
+                collect_one(sd, &mut subs[i], &mut b.subs[i], up, score, &level.ctx, &level.st)?;
             }
         }
         (Kind::Nums { op, missing, .. }, St::Nums(acc)) => {
@@ -2916,8 +3016,9 @@ fn collect_primary(
                 exclude_vectors,
                 ..
             },
-            St::Top(list),
+            St::Top(list, seen),
         ) => {
+            *seen += 1;
             let mapping = ctx.mapping;
             let mut keys = Vec::new();
             for s in sort {
@@ -2948,6 +3049,16 @@ fn collect_primary(
                 });
             }
             let raw = st.seg.source(row)?;
+            if st.seg.child.is_some() {
+                // a nested object: identified by its document and position, its source is the object
+                let (id, nested, src) = crate::nested::top_hit(ctx, st, row, &raw, source)?;
+                list.push((keys, src, score, ctx.index.name.clone(), id, nested));
+                if list.len() > (from + size) * 4 + 64 {
+                    list.sort_by(|a, b| crate::search::cmp_keys(sort, &a.0, &b.0));
+                    list.truncate(from + size);
+                }
+                return Ok(());
+            }
             let vectors = if ctx.index.has_vectors.load(std::sync::atomic::Ordering::Relaxed) {
                 crate::vectors::hit_source(ctx.index, &raw, source, *exclude_vectors)?
             } else {
@@ -2960,7 +3071,14 @@ fn collect_primary(
                     crate::search::filter_source(&src, source).unwrap_or(J::Null)
                 }
             };
-            list.push((keys, src, score, ctx.index.name.clone(), st.seg.ids[r].to_string()));
+            list.push((
+                keys,
+                src,
+                score,
+                ctx.index.name.clone(),
+                st.seg.ids[r].to_string(),
+                J::Null,
+            ));
             if list.len() > (from + size) * 4 + 64 {
                 list.sort_by(|a, b| crate::search::cmp_keys(sort, &a.0, &b.0));
                 list.truncate(from + size);
@@ -3151,7 +3269,7 @@ impl ShardAggs {
                             walk(&d.subs, &mut b.subs, single);
                         }
                     }
-                    (_, St::One(b)) => walk(&d.subs, &mut b.subs, single),
+                    (_, St::One(b)) | (_, St::Rev(b, _)) => walk(&d.subs, &mut b.subs, single),
                     (_, St::Many(bs)) => {
                         for b in bs {
                             walk(&d.subs, &mut b.subs, single);
@@ -3352,14 +3470,17 @@ fn merge_state(d: &AggDef, into: &mut St, from: St, plain: bool) {
             list.sort_by(|a, b| cmp_key(&a.0, &b.0));
             pending.push(list);
         }
-        (St::One(a), St::One(b)) => merge_bucket(&d.subs, a, *b, plain),
+        (St::One(a), St::One(b)) | (St::Rev(a, _), St::Rev(b, _)) => merge_bucket(&d.subs, a, *b, plain),
         (St::Many(a), St::Many(b)) => {
             for (x, y) in a.iter_mut().zip(b) {
                 merge_bucket(&d.subs, x, y, true);
             }
         }
         (St::Hist(_, pending), St::Hist(b, _)) => pending.push(b.into_iter().collect()),
-        (St::Top(a), St::Top(b)) => a.extend(b),
+        (St::Top(a, seen), St::Top(b, more)) => {
+            a.extend(b);
+            *seen += more;
+        }
         _ => {}
     }
 }
@@ -3498,7 +3619,7 @@ fn finalize(d: &AggDef, s: &mut St) {
         }
         St::Terms { buckets, .. } => buckets.values_mut().for_each(|b| finalize_subs(&d.subs, &mut b.subs)),
         St::Hist(h, _) => h.values_mut().for_each(|b| finalize_subs(&d.subs, &mut b.subs)),
-        St::One(b) => finalize_subs(&d.subs, &mut b.subs),
+        St::One(b) | St::Rev(b, _) => finalize_subs(&d.subs, &mut b.subs),
         St::Many(bs) => bs.iter_mut().for_each(|b| finalize_subs(&d.subs, &mut b.subs)),
         St::Comp(map) => map.values_mut().for_each(|b| finalize_subs(&d.subs, &mut b.subs)),
         _ => {}
@@ -3909,7 +4030,8 @@ fn render(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
             apply_pipelines(&d.subs, &mut out)?;
             json!({"doc_count_error_upper_bound": if error == u64::MAX { -1i64 } else { error as i64 }, "sum_other_doc_count": other, "buckets": out})
         }
-        (Kind::Missing { .. } | Kind::Filter(_) | Kind::Global, St::One(b)) => {
+        (Kind::Missing { .. } | Kind::Filter(_) | Kind::Global | Kind::Nested { .. }, St::One(b))
+        | (Kind::ReverseNested { .. }, St::Rev(b, _)) => {
             let mut o = Map::new();
             o.insert("doc_count".into(), json!(b.count));
             render_subs(&d.subs, b.subs, cx, &mut o)?;
@@ -4188,16 +4310,21 @@ fn render(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                 ip_sorts,
                 ..
             },
-            St::Top(mut list),
+            St::Top(mut list, total),
         ) => {
-            let total = list.len();
             list.sort_by(|a, b| crate::search::cmp_keys(sort, &a.0, &b.0).then(a.4.cmp(&b.4)));
             let hits: Vec<J> = list
                 .into_iter()
                 .skip(*from)
                 .take(*size)
-                .map(|(keys, src, score, idx, id)| {
-                    let mut h = json!({"_index": idx, "_id": id, "_score": if sort.is_empty() { crate::search::score_json(score) } else { J::Null }, "_source": src});
+                .map(|(keys, src, score, idx, id, nested)| {
+                    let mut h = json!({"_index": idx, "_id": id, "_score": if sort.is_empty() { crate::search::score_json(score) } else { J::Null }});
+                    if !src.is_null() {
+                        h["_source"] = src;
+                    }
+                    if !nested.is_null() {
+                        h["_nested"] = nested;
+                    }
                     if !sort.is_empty() {
                         h["sort"] = J::Array(keys.iter().enumerate().map(|(i, k)| match k {
                             crate::search::SK::F(f) => num_json(*f),
@@ -4419,16 +4546,28 @@ impl ShardAggs {
 mod top_wire {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use serde_json::Value as J;
-    type Row = (Vec<crate::search::SK>, J, f32, String, String);
+    type Row = (Vec<crate::search::SK>, J, f32, String, String, J);
     pub fn serialize<S: Serializer>(v: &[Row], s: S) -> Result<S::Ok, S::Error> {
-        let w: Vec<(&Vec<crate::search::SK>, String, f32, &String, &String)> =
-            v.iter().map(|r| (&r.0, r.1.to_string(), r.2, &r.3, &r.4)).collect();
+        let w: Vec<(&Vec<crate::search::SK>, String, f32, &String, &String, String)> = v
+            .iter()
+            .map(|r| (&r.0, r.1.to_string(), r.2, &r.3, &r.4, r.5.to_string()))
+            .collect();
         w.serialize(s)
     }
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Row>, D::Error> {
-        let w: Vec<(Vec<crate::search::SK>, String, f32, String, String)> = Vec::deserialize(d)?;
+        let w: Vec<(Vec<crate::search::SK>, String, f32, String, String, String)> = Vec::deserialize(d)?;
         Ok(w.into_iter()
-            .map(|r| (r.0, serde_json::from_str(&r.1).unwrap_or(J::Null), r.2, r.3, r.4))
+            .map(|r| {
+                let nested = serde_json::from_str(&r.5).unwrap_or(J::Null);
+                (
+                    r.0,
+                    serde_json::from_str(&r.1).unwrap_or(J::Null),
+                    r.2,
+                    r.3,
+                    r.4,
+                    nested,
+                )
+            })
             .collect())
     }
 }

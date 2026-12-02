@@ -281,6 +281,9 @@ pub enum Q {
     Knn(Arc<crate::vectors::KnnQ>),
     /// the documents a clause of the `knn` section of a search has found over all shards, with their scores
     KnnDocs(Arc<crate::vectors::KnnDocs>),
+    /// `nested`: documents (or enclosing nested objects) one of whose nested objects matches a query
+    /// (see `nested`)
+    Nested(Arc<crate::nested::NestedQ>),
 }
 
 impl Q {
@@ -303,6 +306,7 @@ impl Q {
             Q::ScriptScore { query, .. } | Q::Named { query, .. } | Q::Tolerant { query, .. } => vec![query],
             Q::Pinned { organic, .. } => vec![organic],
             Q::Knn(knn) => knn.filter.iter().collect(),
+            Q::Nested(n) => vec![&n.query],
             _ => vec![],
         }
     }
@@ -321,6 +325,10 @@ impl Q {
         let mut out = Vec::new();
         if let Q::Named { name, query } = self {
             out.push((name.as_str(), &**query));
+        }
+        // (the names inside a nested query belong to its objects, not to the document)
+        if let Q::Nested(_) = self {
+            return out;
         }
         for c in self.children() {
             out.extend(c.named());
@@ -443,7 +451,7 @@ fn check_limits(q: &Q, depth: usize, clauses: &mut usize) -> EsResult<()> {
         Q::DisMax { queries, .. } => nested(&[queries], clauses),
         Q::ConstantScore { filter, .. } => nested(&[std::slice::from_ref(&**filter)], clauses),
         Q::Named { query, .. } | Q::Tolerant { query, .. } => check_limits(query, depth, clauses),
-        Q::Boosting { .. } | Q::FunctionScore(_) | Q::ScriptScore { .. } | Q::Pinned { .. } => {
+        Q::Boosting { .. } | Q::FunctionScore(_) | Q::ScriptScore { .. } | Q::Pinned { .. } | Q::Nested(_) => {
             if depth + 1 > limits::MAX_NESTED_DEPTH {
                 return Err(EsError::illegal(format!(
                     "The nested depth of the query exceeds the maximum nested depth for bool queries set in [indices.query.bool.max_nested_depth] which is [{}]",
@@ -759,6 +767,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 boost: boost_of(body),
             }
         }
+        "nested" => crate::nested::parse_query(body)?,
         "constant_score" => Q::ConstantScore {
             filter: Box::new(parse_q(
                 body.get("filter")
@@ -1264,8 +1273,8 @@ fn parse_plain(v: &J) -> EsResult<Q> {
             )
         }
         "knn" => Q::Knn(Arc::new(crate::vectors::parse_knn(body, false)?.0)),
-        other @ ("nested" | "has_child" | "has_parent" | "parent_id" | "geo_grid" | "rank_feature" | "percolate"
-        | "semantic" | "sparse_vector" | "text_expansion" | "shape") => {
+        other @ ("has_child" | "has_parent" | "parent_id" | "geo_grid" | "rank_feature" | "percolate" | "semantic"
+        | "sparse_vector" | "text_expansion" | "shape") => {
             return Err(EsError::unsupported(format!("query [{other}]")))
         }
         other => return Err(EsError::parsing(format!("unknown query [{other}]"))),
@@ -1291,9 +1300,9 @@ pub struct ShardCtx<'a> {
     pub snap: &'a ShardSnapshot,
     pub mapping: &'a Mapping,
     pub scores: bool,
-    /// (column, value) → (doc frequency, docs with the field) of a keyword term over the whole shard:
-    /// computed once per request, not once per segment
-    kw_stats: std::sync::Mutex<HashMap<(u32, Box<str>), (u64, u64)>>,
+    /// (column, value) → (doc frequency, docs with the field, values of the field) of a keyword term over
+    /// the whole shard: computed once per request, not once per segment
+    kw_stats: std::sync::Mutex<HashMap<(u32, Box<str>), (u64, u64, u64)>>,
     /// Expansions of fuzzy and prefix terms over the shard dictionary, by a key describing the expansion:
     /// (term, weight) list and the blended document frequency. Built once per request — every segment of the
     /// shard reuses it.
@@ -1306,6 +1315,10 @@ pub struct ShardCtx<'a> {
     /// The segments term statistics are taken over when not those of the shard: all shards of the index
     /// (set for a search that scores with index-wide statistics, see `SearchReq::dfs`).
     pub stat_segs: Option<Arc<Vec<SegState>>>,
+    /// set when the segments of the context are the tables of a nested path (see `nested`)
+    pub(crate) scope: Option<crate::nested::Scope<'a>>,
+    /// the contexts of the nested paths evaluated from this one
+    pub(crate) kids: std::sync::Mutex<Vec<(String, Arc<ShardCtx<'a>>)>>,
 }
 
 /// A term expanded over the dictionaries of all segments of the shard.
@@ -1461,6 +1474,8 @@ impl<'a> ShardCtx<'a> {
             expanded: std::sync::Mutex::new(HashMap::new()),
             knn: Default::default(),
             stat_segs: None,
+            scope: None,
+            kids: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -1470,6 +1485,16 @@ impl<'a> ShardCtx<'a> {
         match &self.stat_segs {
             Some(all) => all,
             None => &self.snap.segs,
+        }
+    }
+
+    /// The same for a field: one that nested objects copy to an enclosing level has its values at several.
+    #[inline]
+    fn stat_segments_of(&self, f: &FieldDef) -> std::borrow::Cow<'_, [SegState]> {
+        if f.also.is_empty() {
+            std::borrow::Cow::Borrowed(self.stat_segments())
+        } else {
+            std::borrow::Cow::Owned(crate::nested::stat_segments(self, f))
         }
     }
 
@@ -1486,9 +1511,13 @@ impl<'a> ShardCtx<'a> {
             Res { docs, scores }
         };
         if let Some((docs, boost)) = self.id_query(q, st)? {
+            if self.scope.is_some() {
+                return Ok(filt(self.nested_ids(q, st)?, boost));
+            }
             return Ok(filt(docs, boost));
         }
         Ok(match q {
+            Q::Nested(n) => return self.eval_nested(n, st, need),
             Q::MatchAll(b) => filt(all_rows(st), *b),
             Q::MatchNone => Res {
                 docs: RoaringBitmap::new(),
@@ -1669,6 +1698,9 @@ impl<'a> ShardCtx<'a> {
                 filt(docs, *boost)
             }
             Q::Ids(ids) => {
+                if self.scope.is_some() {
+                    return Ok(filt(self.nested_ids(q, st)?, 1.0));
+                }
                 let mut docs = RoaringBitmap::new();
                 for id in ids {
                     if let Some(&r) = st.seg.id_map.get(id.as_str()) {
@@ -2395,7 +2427,7 @@ impl<'a> ShardCtx<'a> {
         let v = value_text(value);
         let key = (f.col, Box::<str>::from(v.as_str()));
         let cached = self.kw_stats.lock().ok().and_then(|m| m.get(&key).copied());
-        let (df, dc) = match cached {
+        let (df, dc, values) = match cached {
             Some(s) => s,
             None => {
                 let s = self.keyword_term_stats(f, &v)?;
@@ -2405,14 +2437,16 @@ impl<'a> ShardCtx<'a> {
                 s
             }
         };
-        let sim = Bm25::new(boost, idf(df, dc), dc, dc);
+        // a keyword has no norms (every document counts as one term long), but the average length is that
+        // of the field: its values per document
+        let sim = Bm25::new(boost, idf(df, dc), dc, values);
         Ok(sim.score(1.0, 1))
     }
 
-    fn keyword_term_stats(&self, f: &FieldDef, v: &str) -> EsResult<(u64, u64)> {
+    fn keyword_term_stats(&self, f: &FieldDef, v: &str) -> EsResult<(u64, u64, u64)> {
         use crate::index::Dv;
-        let (mut df, mut dc) = (0u64, 0u64);
-        for st in self.stat_segments() {
+        let (mut df, mut dc, mut more) = (0u64, 0u64, 0u64);
+        for st in self.stat_segments_of(f).iter() {
             let dv = st.seg.dv(f.col)?;
             let Dv::K { codes, valid, dict } = &*dv else { continue };
             // the dictionary is sorted: a binary search, not a scan
@@ -2421,9 +2455,12 @@ impl<'a> ShardCtx<'a> {
                 .ok()
                 .map(|c| c as u32);
             // documents holding the term among their further values count too
-            if let (Some(code), Some(m)) = (code, st.seg.multi.get(&f.col)) {
+            if let Some(m) = st.seg.multi.get(&f.col) {
                 if let crate::index::MvVals::K(mv) = &m.vals {
-                    df += m.iter().filter(|(_, r)| mv[r.clone()].contains(&code)).count() as u64;
+                    more += mv.len() as u64;
+                    if let Some(code) = code {
+                        df += m.iter().filter(|(_, r)| mv[r.clone()].contains(&code)).count() as u64;
+                    }
                 }
             }
             match valid {
@@ -2441,7 +2478,7 @@ impl<'a> ShardCtx<'a> {
                 }
             }
         }
-        Ok((df, dc))
+        Ok((df, dc, dc + more))
     }
 
     /// Search analyzer for a field.
@@ -2500,7 +2537,7 @@ impl<'a> ShardCtx<'a> {
 
     pub(crate) fn field_stats(&self, f: &FieldDef) -> EsResult<(u64, u64)> {
         let (mut dc, mut ttf) = (0, 0);
-        for st in self.stat_segments() {
+        for st in self.stat_segments_of(f).iter() {
             let tf = st.seg.text_field(f, &self.index.analyzers)?;
             dc += tf.doc_count;
             ttf += tf.sum_ttf;
@@ -2510,7 +2547,7 @@ impl<'a> ShardCtx<'a> {
 
     pub(crate) fn doc_freq(&self, f: &FieldDef, term: &str) -> EsResult<u64> {
         let mut df = 0;
-        for st in self.stat_segments() {
+        for st in self.stat_segments_of(f).iter() {
             let tf = st.seg.text_field(f, &self.index.analyzers)?;
             df += tf.term(term).map_or(0, |p| p.docs.len() as u64);
         }
@@ -3287,7 +3324,7 @@ impl<'a> ShardCtx<'a> {
             let (mut df, mut doc_count) = (0u64, 0u64);
             if need {
                 for (t, _) in &terms {
-                    let (d, dc) = self.keyword_term_stats(f, t)?;
+                    let (d, dc, _) = self.keyword_term_stats(f, t)?;
                     df = df.max(d);
                     doc_count = dc;
                 }
@@ -3854,6 +3891,7 @@ pub fn highlight_terms(q: &Q, field: &str, ctx: &ShardCtx<'_>, out: &mut Vec<Str
             }
         }
         Q::ConstantScore { filter, .. } => highlight_terms(filter, field, ctx, out)?,
+        Q::Nested(n) => highlight_terms(&n.query, field, ctx, out)?,
         Q::Term { field: f, value, .. } if f == field => out.push(value_text(value)),
         Q::Match {
             field: f,

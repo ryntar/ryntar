@@ -1034,6 +1034,7 @@ impl Server {
             None => Mapping::new(),
         };
         mapping.check_index_sort(&settings.sort)?;
+        crate::nested::check_fields_limit(&mapping, &settings)?;
         if mapping.fields.len() > settings.total_fields_limit {
             return Err(EsError::illegal(format!(
                 "Limit of total fields [{}] has been exceeded",
@@ -1128,6 +1129,9 @@ impl Server {
             copy.update(&body)?;
             let analysis = i.settings.read().map(|s| s.analysis.clone()).unwrap_or(J::Null);
             copy.resolve(&analysis)?;
+            if let Ok(settings) = i.settings.read() {
+                crate::nested::check_fields_limit(&copy, &settings)?;
+            }
             *m = copy;
         }
         ok(json!({"acknowledged": true}))
@@ -2857,11 +2861,12 @@ mod server_tests {
             "/x/_search",
             r#"{"query":{"nested":{"path":"a","query":{"match_all":{}}}}}"#,
         );
+        // (the index has no nested field at that path)
         assert_eq!(st, 400);
-        assert!(e["error"]["reason"]
+        assert!(e["error"]["root_cause"][0]["reason"]
             .as_str()
             .unwrap_or("")
-            .starts_with("not supported by this server"));
+            .starts_with("[nested] failed to find nested object under path [a]"));
         assert_eq!(
             call(&s, "POST", "/x/_search", "{bad").1["error"]["type"],
             json!("x_content_parse_exception")
@@ -6711,6 +6716,281 @@ mod server_tests {
             .map(|h| h["_id"].as_str().unwrap())
             .collect();
         assert_eq!(ids, ["1", "4", "5"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn nested_objects() {
+        let (s, dir) = server();
+        let post = |s: &Server, path: &str, body: J| call(s, "POST", path, &body.to_string());
+        let mapping = json!({"settings": {"number_of_shards": 1}, "mappings": {"properties": {
+            "t": {"type": "keyword"},
+            "a": {"type": "nested", "properties": {
+                "k": {"type": "keyword"}, "n": {"type": "integer"}, "x": {"type": "text"},
+                "c": {"type": "nested", "properties": {"z": {"type": "keyword"}, "m": {"type": "long"}}}}},
+            "p": {"type": "nested", "include_in_parent": true, "properties": {"k": {"type": "keyword"}}},
+            "o": {"properties": {"k": {"type": "keyword"}, "n": {"type": "integer"}}}}}});
+        assert_eq!(call(&s, "PUT", "/n", &mapping.to_string()).0, 200);
+        let m = call(&s, "GET", "/n/_mapping", "").1;
+        let props = &m["n"]["mappings"]["properties"];
+        assert_eq!(props["a"]["type"], json!("nested"));
+        assert_eq!(props["a"]["properties"]["c"]["type"], json!("nested"));
+        assert_eq!(props["p"]["include_in_parent"], json!(true));
+        // a nested object stays one, an object stays one
+        for (body, status) in [
+            (json!({"properties": {"o": {"type": "nested"}}}), 400),
+            (
+                json!({"properties": {"a": {"properties": {"q": {"type": "keyword"}}}}}),
+                400,
+            ),
+            (
+                json!({"properties": {"a": {"type": "nested", "include_in_root": true}}}),
+                500,
+            ),
+            (
+                json!({"properties": {"a": {"type": "nested", "properties": {"q": {"type": "keyword"}}}}}),
+                200,
+            ),
+        ] {
+            assert_eq!(call(&s, "PUT", "/n/_mapping", &body.to_string()).0, status, "{body}");
+        }
+        let docs = [
+            json!({"t": "one", "a": [{"k": "x", "n": 1, "x": "quick brown fox", "c": [{"z": "p", "m": 1}, {"z": "q", "m": 2}]},
+                                     {"k": "y", "n": 2, "x": "lazy dog", "c": [{"z": "r", "m": 3}]}],
+                   "p": [{"k": "a"}, {"k": "b"}], "o": [{"k": "x", "n": 1}, {"k": "y", "n": 2}]}),
+            json!({"t": "two", "a": {"k": "x", "n": 5, "x": "quick fox"}, "p": null}),
+            json!({"t": "three", "a": [{"k": "y", "n": 7, "c": {"z": "p", "m": 9}}, null]}),
+            json!({"t": "four"}),
+        ];
+        for (i, d) in docs.iter().enumerate() {
+            // two segments: documents 1-2 and 3-4
+            let refresh = if i % 2 == 1 { "?refresh" } else { "" };
+            let (st, r) = call(&s, "PUT", &format!("/n/_doc/{}{refresh}", i + 1), &d.to_string());
+            assert_eq!(st, 201, "{r}");
+        }
+        let ids = |r: &J| -> Vec<String> {
+            let mut v: Vec<String> = r["hits"]["hits"]
+                .as_array()
+                .map(|a| a.iter().map(|h| h["_id"].as_str().unwrap_or("").to_string()).collect())
+                .unwrap_or_default();
+            v.sort();
+            v
+        };
+        let nested = |path: &str, q: J| json!({"nested": {"path": path, "query": q}});
+        let both = |a: J, b: J| json!({"bool": {"must": [a, b]}});
+        let checks = |s: &Server, stage: &str| {
+            let find = |q: J| {
+                let (st, r) = post(s, "/n/_search", json!({"query": q, "_source": false}));
+                assert_eq!(st, 200, "{stage}: {r}");
+                ids(&r)
+            };
+            // the two conditions hold for one object of document 1, and for no object of document 3
+            let same = both(json!({"term": {"a.k": "x"}}), json!({"term": {"a.n": 1}}));
+            assert_eq!(find(nested("a", same)), ["1"], "{stage}");
+            let cross = both(json!({"term": {"a.k": "y"}}), json!({"term": {"a.n": 1}}));
+            assert!(find(nested("a", cross)).is_empty(), "{stage}");
+            // an array of plain objects is flattened: the same conditions match across objects
+            assert_eq!(
+                find(both(json!({"term": {"o.k": "y"}}), json!({"term": {"o.n": 1}}))),
+                ["1"],
+                "{stage}"
+            );
+            // the documents themselves hold no value of a nested field, unless it is included in the parent
+            assert!(find(json!({"term": {"a.k": "x"}})).is_empty(), "{stage}");
+            assert!(find(json!({"exists": {"field": "a"}})).is_empty(), "{stage}");
+            assert!(find(json!({"match": {"a.x": "quick"}})).is_empty(), "{stage}");
+            assert_eq!(find(json!({"term": {"p.k": "b"}})), ["1"], "{stage}");
+            // `must_not` inside (an object that is not x) and outside (no object is x)
+            let not_x = json!({"bool": {"must_not": [{"term": {"a.k": "x"}}]}});
+            assert_eq!(find(nested("a", not_x)), ["1", "3"], "{stage}");
+            assert_eq!(
+                find(json!({"bool": {"must_not": [nested("a", json!({"term": {"a.k": "x"}}))]}})),
+                ["3", "4"],
+                "{stage}"
+            );
+            // the second level, directly and through the first
+            assert_eq!(
+                find(nested("a.c", json!({"term": {"a.c.z": "p"}}))),
+                ["1", "3"],
+                "{stage}"
+            );
+            let deep = both(
+                json!({"term": {"a.k": "y"}}),
+                nested("a.c", json!({"term": {"a.c.z": "p"}})),
+            );
+            assert_eq!(find(nested("a", deep)), ["3"], "{stage}");
+            assert_eq!(
+                post(
+                    s,
+                    "/n/_search",
+                    json!({"query": nested("zz", json!({"match_all": {}}))})
+                )
+                .0,
+                400
+            );
+            // scores of the objects: one object each, BM25 over the three objects that have the field
+            let (_, r) = post(
+                s,
+                "/n/_search",
+                json!({"query": {"nested": {"path": "a", "query": {"match": {"a.x": "quick"}}, "score_mode": "max",
+                       "inner_hits": {"_source": ["a.n"]}}}, "_source": false}),
+            );
+            let hits = r["hits"]["hits"].as_array().unwrap();
+            assert_eq!(hits.len(), 2, "{stage}: {r}");
+            assert_eq!(hits[0]["_id"], json!("2"), "{stage}");
+            assert!(
+                (hits[0]["_score"].as_f64().unwrap() - 0.49917626).abs() < 1e-6,
+                "{stage}: {r}"
+            );
+            assert!(
+                (hits[1]["_score"].as_f64().unwrap() - 0.42081726).abs() < 1e-6,
+                "{stage}: {r}"
+            );
+            let inner = &hits[1]["inner_hits"]["a"]["hits"];
+            assert_eq!(inner["total"]["value"], json!(1), "{stage}");
+            assert_eq!(inner["hits"][0]["_id"], json!("1"), "{stage}");
+            assert_eq!(
+                inner["hits"][0]["_nested"],
+                json!({"field": "a", "offset": 0}),
+                "{stage}"
+            );
+            assert_eq!(inner["hits"][0]["_source"], json!({"n": 1}), "{stage}");
+            // inner hits of the second level carry both positions
+            let (_, r) = post(
+                s,
+                "/n/_search",
+                json!({"query": {"nested": {"path": "a.c", "query": {"range": {"a.c.m": {"gte": 2}}},
+                       "inner_hits": {"sort": [{"a.c.m": "desc"}], "size": 1}}}, "sort": [{"t": "asc"}]}),
+            );
+            let hits = r["hits"]["hits"].as_array().unwrap();
+            assert_eq!(ids(&r), ["1", "3"], "{stage}");
+            let top = &hits[0]["inner_hits"]["a.c"]["hits"];
+            assert_eq!(top["total"]["value"], json!(2), "{stage}");
+            assert_eq!(
+                top["hits"][0]["_nested"],
+                json!({"field": "a", "offset": 1, "_nested": {"field": "c", "offset": 0}}),
+                "{stage}"
+            );
+            assert_eq!(top["hits"][0]["_source"], json!({"z": "r", "m": 3}), "{stage}");
+            // aggregations over the objects, and back to the documents
+            let (st, r) = post(
+                s,
+                "/n/_search",
+                json!({"size": 0, "aggs": {
+                    "root": {"terms": {"field": "a.k"}},
+                    "n": {"nested": {"path": "a"}, "aggs": {
+                        "k": {"terms": {"field": "a.k", "order": {"_key": "asc"}}, "aggs": {
+                            "mx": {"max": {"field": "a.n"}}, "docs": {"reverse_nested": {}}}},
+                        "c": {"nested": {"path": "a.c"}, "aggs": {
+                            "sum": {"sum": {"field": "a.c.m"}},
+                            "up": {"reverse_nested": {"path": "a"}}}},
+                        "top": {"top_hits": {"size": 1, "sort": [{"a.n": "desc"}]}}}}}}),
+            );
+            assert_eq!(st, 200, "{stage}: {r}");
+            let a = &r["aggregations"];
+            assert_eq!(a["root"]["buckets"], json!([]), "{stage}");
+            assert_eq!(a["n"]["doc_count"], json!(4), "{stage}");
+            let k = a["n"]["k"]["buckets"].as_array().unwrap();
+            assert_eq!(
+                (
+                    &k[0]["key"],
+                    &k[0]["doc_count"],
+                    &k[0]["mx"]["value"],
+                    &k[0]["docs"]["doc_count"]
+                ),
+                (&json!("x"), &json!(2), &json!(5.0), &json!(2)),
+                "{stage}"
+            );
+            assert_eq!((&k[1]["key"], &k[1]["doc_count"]), (&json!("y"), &json!(2)), "{stage}");
+            assert_eq!(a["n"]["c"]["doc_count"], json!(4), "{stage}");
+            assert_eq!(a["n"]["c"]["sum"]["value"], json!(15.0), "{stage}");
+            assert_eq!(a["n"]["c"]["up"]["doc_count"], json!(3), "{stage}");
+            let top = &a["n"]["top"]["hits"];
+            assert_eq!(top["total"]["value"], json!(4), "{stage}");
+            assert_eq!(top["hits"][0]["_id"], json!("3"), "{stage}");
+            assert_eq!(top["hits"][0]["_nested"], json!({"field": "a", "offset": 0}), "{stage}");
+            // sorting by a field of the objects
+            let (_, r) = post(
+                s,
+                "/n/_search",
+                json!({"_source": false, "sort": [{"a.n": {"order": "desc", "mode": "sum",
+                       "nested": {"path": "a", "filter": {"term": {"a.k": "y"}}}}}]}),
+            );
+            let order: Vec<(String, J)> = r["hits"]["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|h| (h["_id"].as_str().unwrap().to_string(), h["sort"][0].clone()))
+                .collect();
+            assert_eq!(
+                order[..2],
+                [("3".to_string(), json!(7)), ("1".to_string(), json!(2))],
+                "{stage}"
+            );
+            assert_eq!(order[2].1, json!(i32::MIN), "{stage}");
+            assert_eq!(
+                post(s, "/n/_search", json!({"sort": [{"a.n": "asc"}]})).0,
+                400,
+                "{stage}"
+            );
+            // `fields` are grouped by object
+            let (_, r) = post(
+                s,
+                "/n/_search",
+                json!({"query": {"term": {"t": "three"}}, "_source": false, "fields": ["a.k", "a.c.*"]}),
+            );
+            assert_eq!(
+                r["hits"]["hits"][0]["fields"],
+                json!({"a": [{"k": ["y"], "c": [{"z": ["p"], "m": [9]}]}]}),
+                "{stage}"
+            );
+        };
+        checks(&s, "two segments");
+        assert_eq!(call(&s, "POST", "/n/_forcemerge?max_num_segments=1", "").0, 200);
+        checks(&s, "merged");
+
+        // the same data directory opened again (the first server stays alive: a segment that is dropped
+        // takes its files with it)
+        let mut last = String::new();
+        s.save_catalog(&mut last).unwrap();
+        let first = s;
+        let storage: Arc<dyn Storage> = Arc::new(cdb_format::storage::LocalFs::new(&dir).expect("fs"));
+        let budget = cdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
+        let cache = BlockCache::new(64 << 20, budget.clone());
+        let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().expect("pool"));
+        let conf = ServerConf {
+            version: "9.5.7".into(),
+            cluster_name: "t".into(),
+            node_name: "n".into(),
+        };
+        let s = Server::new(conf, storage, cache, pool, budget);
+        assert_eq!(s.load_catalog().unwrap(), 1);
+        checks(&s, "reopened");
+        drop(first);
+
+        // an update replaces the objects of a document, a delete removes them
+        let (st, _) = call(
+            &s,
+            "PUT",
+            "/n/_doc/2?refresh",
+            &json!({"t": "two", "a": [{"k": "w", "n": 50}, {"k": "y", "n": 60}]}).to_string(),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(call(&s, "DELETE", "/n/_doc/3?refresh", "").0, 200);
+        let find = |q: J| ids(&post(&s, "/n/_search", json!({"query": q, "_source": false})).1);
+        assert_eq!(find(nested("a", json!({"term": {"a.k": "x"}}))), ["1"]);
+        assert_eq!(find(nested("a", json!({"term": {"a.k": "y"}}))), ["1", "2"]);
+        assert_eq!(find(nested("a", json!({"range": {"a.n": {"gte": 50}}}))), ["2"]);
+        let (_, r) = post(
+            &s,
+            "/n/_search",
+            json!({"size": 0, "aggs": {"n": {"nested": {"path": "a"}, "aggs": {"s": {"sum": {"field": "a.n"}}}}}}),
+        );
+        assert_eq!(r["aggregations"]["n"]["doc_count"], json!(4));
+        assert_eq!(r["aggregations"]["n"]["s"]["value"], json!(113.0));
+        assert_eq!(call(&s, "POST", "/n/_forcemerge?max_num_segments=1", "").0, 200);
+        assert_eq!(find(nested("a", json!({"term": {"a.k": "y"}}))), ["1", "2"]);
+        assert_eq!(find(nested("a.c", json!({"exists": {"field": "a.c.z"}}))), ["1"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
