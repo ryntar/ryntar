@@ -263,11 +263,23 @@ pub fn validate(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<Re
     ok(out)
 }
 
-/// The family a type reports as in field capabilities, and whether it can be searched and aggregated.
-fn caps_of(ty: &FType) -> (&'static str, bool, bool) {
-    match ty {
+/// The type a field reports in field capabilities, and whether it can be searched and aggregated.
+fn caps_of(f: &crate::mapping::FieldDef) -> (&'static str, bool, bool) {
+    // declared names are a closed set, so they can be reported as static strings
+    let declared = match f.declared.as_deref() {
+        Some("scaled_float") => Some("scaled_float"),
+        Some("date_nanos") => Some("date_nanos"),
+        Some("wildcard") => Some("wildcard"),
+        Some("constant_keyword") => Some("constant_keyword"),
+        Some("unsigned_long") => Some("unsigned_long"),
+        Some("flattened") => Some("flattened"),
+        Some("token_count") => Some("integer"),
+        Some("match_only_text") => Some("text"),
+        _ => None,
+    };
+    match &f.ty {
         FType::Text { .. } | FType::SearchAsYouType { .. } => ("text", true, false),
-        other => (other.name(), true, true),
+        other => (declared.unwrap_or(other.name()), true, true),
     }
 }
 
@@ -340,11 +352,11 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
     for i in &indices {
         let m = i.mapping();
         for f in m.fields.values() {
-            // internal subfields of search_as_you_type are not reported
-            if f.shingle != 0 || !wanted(&f.path) {
+            // internal subfields (search_as_you_type, keys of flattened objects) are not reported
+            if f.shingle != 0 || f.hidden || !wanted(&f.path) {
                 continue;
             }
-            let (ty, searchable, aggregatable) = caps_of(&f.ty);
+            let (ty, searchable, aggregatable) = caps_of(f);
             add(&f.path, ty, searchable, aggregatable, &i.name);
         }
         for o in &m.objects {

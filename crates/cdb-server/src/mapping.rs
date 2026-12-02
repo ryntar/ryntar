@@ -82,6 +82,83 @@ pub struct FieldDef {
     /// `index: false` from the mapping (kept for output; search over such fields is not restricted)
     #[allow(dead_code)]
     pub index: bool,
+    /// The type as declared when it is stored as another one (`scaled_float` as a double, `wildcard` as a
+    /// keyword, ...): `_mapping` prints the declared name.
+    #[serde(default)]
+    pub declared: Option<String>,
+    /// Parameters that are printed back in `_mapping` as given.
+    #[serde(default)]
+    pub extra: BTreeMap<String, J>,
+    /// `null_value`: what an explicit `null` is indexed as
+    #[serde(default)]
+    pub null_value: Option<J>,
+    /// `copy_to`: fields that also receive the values of this one
+    #[serde(default)]
+    pub copy_to: Vec<String>,
+    /// Source paths whose values are copied into this field (the other side of `copy_to`).
+    #[serde(default)]
+    pub copy_from: Vec<String>,
+    /// `ignore_malformed`: a value that does not parse is skipped (and the field listed in `_ignored`)
+    #[serde(default)]
+    pub ignore_malformed: bool,
+    /// `normalizer` of a keyword field, by name, and the operations it stands for
+    #[serde(default)]
+    pub normalizer: Option<String>,
+    #[serde(default)]
+    pub norm_ops: Vec<NormOp>,
+    /// `scaling_factor` of a `scaled_float`: values are rounded to a multiple of its reciprocal
+    #[serde(default)]
+    pub scaling: Option<f64>,
+    /// `constant_keyword`: the value every document has
+    #[serde(default)]
+    pub constant: Option<String>,
+    /// `token_count`: the analyzer whose tokens are counted
+    #[serde(default)]
+    pub token_count: Option<String>,
+    /// A field alias: the path it stands for. The definition is a copy of the target's.
+    #[serde(default)]
+    pub alias_of: Option<String>,
+    /// An internal field (a key of a `flattened` object): not printed, not matched by patterns.
+    #[serde(default)]
+    pub hidden: bool,
+}
+
+/// One step of a keyword normalizer.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq)]
+pub enum NormOp {
+    Lowercase,
+    Uppercase,
+    AsciiFolding,
+    Trim,
+}
+
+impl FieldDef {
+    /// A keyword value as the field's normalizer stores and searches it.
+    pub fn normalize<'a>(&self, s: &'a str) -> std::borrow::Cow<'a, str> {
+        if self.norm_ops.is_empty() {
+            return std::borrow::Cow::Borrowed(s);
+        }
+        let mut out = s.to_string();
+        for op in &self.norm_ops {
+            out = match op {
+                NormOp::Lowercase => out.to_lowercase(),
+                NormOp::Uppercase => out.to_uppercase(),
+                NormOp::Trim => out.trim().to_string(),
+                NormOp::AsciiFolding => {
+                    use unicode_normalization::UnicodeNormalization;
+                    out.nfd()
+                        .filter(|c| !unicode_normalization::char::is_combining_mark(*c))
+                        .collect()
+                }
+            };
+        }
+        std::borrow::Cow::Owned(out)
+    }
+
+    /// Type name as `_mapping` prints it.
+    pub fn type_name(&self) -> &str {
+        self.declared.as_deref().unwrap_or(self.ty.name())
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
@@ -93,6 +170,22 @@ pub struct Mapping {
     pub dynamic: Dynamic,
     pub dynamic_templates: Vec<(String, J)>,
     next_col: u32,
+    /// Declarations that are not indexable fields, printed back in `_mapping`: objects with options
+    /// (`nested`, `flattened`, `enabled`, `dynamic`), `binary` fields. Path → definition without `properties`.
+    #[serde(default)]
+    pub declared: BTreeMap<String, J>,
+    /// Objects whose content is not indexed (`enabled: false`) and `binary` fields.
+    #[serde(default)]
+    pub disabled: std::collections::BTreeSet<String>,
+    /// `flattened` fields: every leaf below is a keyword
+    #[serde(default)]
+    pub flattened: std::collections::BTreeSet<String>,
+    /// `_meta` of the mapping
+    #[serde(default)]
+    pub meta: Option<J>,
+    /// `constant_keyword` fields with a value: (path, column, value) — every document has them
+    #[serde(default)]
+    pub constants: Vec<(String, u32, String)>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq)]
@@ -136,6 +229,19 @@ impl Mapping {
         for o in &other.objects {
             self.objects.insert(o.clone());
         }
+        // an alias shares the column of its target, whatever column the other side had for it
+        let aliases: Vec<(String, String)> = self
+            .fields
+            .values()
+            .filter_map(|f| f.alias_of.clone().map(|t| (f.path.clone(), t)))
+            .collect();
+        for (alias, target) in aliases {
+            if let Some(col) = self.fields.get(&target).map(|t| t.col) {
+                if let Some(a) = self.fields.get_mut(&alias) {
+                    a.col = col;
+                }
+            }
+        }
         changed
     }
 
@@ -172,7 +278,9 @@ impl Mapping {
             "boolean" => FType::Boolean,
             "geo_point" => FType::GeoPoint,
             "geo_shape" | "shape" => FType::GeoShape,
-            "object" | "nested" | "flattened" => return Ok(None),
+            "flattened" => FType::Keyword { ignore_above: None },
+            "token_count" => FType::Integer,
+            "object" | "nested" | "binary" | "alias" => return Ok(None),
             other => {
                 return Err(EsError::mapper_parsing(format!(
                     "No handler for type [{other}] declared on field [{path}]"
@@ -211,6 +319,19 @@ impl Mapping {
                 source_path: source_path.to_string(),
                 shingle,
                 index: true,
+                declared: None,
+                extra: BTreeMap::new(),
+                null_value: None,
+                copy_to: Vec::new(),
+                copy_from: Vec::new(),
+                ignore_malformed: false,
+                normalizer: None,
+                norm_ops: Vec::new(),
+                scaling: None,
+                constant: None,
+                token_count: None,
+                alias_of: None,
+                hidden: false,
             },
         );
         Ok(())
@@ -229,9 +350,42 @@ impl Mapping {
                     "Expected map for property [fields] on field [{name}] but got a class java.lang.String"
                 )));
             }
+            let declared_type = v.get("type").and_then(|t| t.as_str()).unwrap_or("object");
             match Self::parse_type(&path, v)? {
+                None if declared_type == "alias" => {
+                    let target = v.get("path").and_then(|x| x.as_str()).ok_or_else(|| {
+                        EsError::mapper_parsing(format!("Field [path] is required on field alias [{path}]"))
+                    })?;
+                    let mut def = self.fields.get(target).cloned().ok_or_else(|| {
+                        EsError::mapper_parsing(format!(
+                            "Invalid [path] value [{target}] for field alias [{name}]: an alias must refer to an existing field in the mappings."
+                        ))
+                    })?;
+                    if def.alias_of.is_some() {
+                        return Err(EsError::mapper_parsing(format!(
+                            "Invalid [path] value [{target}] for field alias [{name}]: an alias cannot refer to another alias."
+                        )));
+                    }
+                    def.path = path.clone();
+                    def.alias_of = Some(target.to_string());
+                    def.copy_to.clear();
+                    self.fields.insert(path.clone(), def);
+                }
                 None => {
-                    self.objects.insert(path.clone());
+                    // an object; its options (or the whole definition of a binary field) are kept for output
+                    let mut opts = v.as_object().cloned().unwrap_or_default();
+                    opts.remove("properties");
+                    if declared_type == "binary" || opts.get("enabled") == Some(&J::Bool(false)) {
+                        self.disabled.insert(path.clone());
+                    }
+                    if declared_type == "binary" {
+                        self.declared.insert(path.clone(), J::Object(opts));
+                    } else {
+                        if opts.keys().any(|k| k != "type") || declared_type != "object" {
+                            self.declared.insert(path.clone(), J::Object(opts));
+                        }
+                        self.objects.insert(path.clone());
+                    }
                     if let Some(p) = v.get("properties").and_then(|p| p.as_object()) {
                         self.merge_properties(&path, p)?;
                     }
@@ -243,6 +397,10 @@ impl Mapping {
                         _ => String::new(),
                     };
                     self.add_field(&path, ty, &path, 0)?;
+                    self.apply_options(&path, v)?;
+                    if declared_type == "flattened" {
+                        self.flattened.insert(path.clone());
+                    }
                     if sayt {
                         for (suffix, sh) in [("._2gram", 2u8), ("._3gram", 3), ("._index_prefix", 255)] {
                             self.add_field(
@@ -261,11 +419,178 @@ impl Mapping {
                             let sp = format!("{path}.{sub}");
                             if let Some(st) = Self::parse_type(&sp, sv)? {
                                 self.add_field(&sp, st, &path, 0)?;
+                                self.apply_options(&sp, sv)?;
                             }
                         }
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Records the options of a field definition that change how values are indexed or printed.
+    fn apply_options(&mut self, path: &str, v: &J) -> EsResult<()> {
+        let Some(o) = v.as_object() else { return Ok(()) };
+        let declared = o.get("type").and_then(|t| t.as_str()).unwrap_or("object");
+        let mut copy_to: Vec<String> = Vec::new();
+        {
+            let Some(def) = self.fields.get_mut(path) else {
+                return Ok(());
+            };
+            if def.ty.name() != declared {
+                def.declared = Some(declared.to_string());
+            }
+            for (k, x) in o {
+                match k.as_str() {
+                    // printed from the typed definition, or handled by the caller
+                    "type" | "fields" | "properties" | "analyzer" | "search_analyzer" | "ignore_above" | "format" => {}
+                    "null_value" => {
+                        def.null_value = Some(x.clone()).filter(|n| !n.is_null());
+                        def.extra.insert(k.clone(), x.clone());
+                    }
+                    "copy_to" => {
+                        copy_to = match x {
+                            J::String(s) => vec![s.clone()],
+                            J::Array(a) => a.iter().filter_map(|s| s.as_str().map(String::from)).collect(),
+                            _ => {
+                                return Err(EsError::mapper_parsing(format!(
+                                    "[copy_to] of field [{path}] must be a field name or a list of names"
+                                )))
+                            }
+                        };
+                        def.extra.insert(k.clone(), x.clone());
+                    }
+                    "ignore_malformed" => {
+                        def.ignore_malformed = x.as_bool().or_else(|| x.as_str().map(|s| s == "true")).unwrap_or(false);
+                        def.extra.insert(k.clone(), x.clone());
+                    }
+                    "normalizer" => {
+                        if !matches!(def.ty, FType::Keyword { .. }) {
+                            return Err(EsError::mapper_parsing(format!(
+                                "unknown parameter [normalizer] on mapper [{path}] of type [{declared}]"
+                            )));
+                        }
+                        def.normalizer = x.as_str().map(String::from);
+                        def.extra.insert(k.clone(), x.clone());
+                    }
+                    "scaling_factor" if declared == "scaled_float" => {
+                        let f = x.as_f64().filter(|f| *f > 0.0).ok_or_else(|| {
+                            EsError::mapper_parsing(format!("[scaling_factor] must be a positive number, got [{x}]"))
+                        })?;
+                        def.scaling = Some(f);
+                        def.extra.insert(k.clone(), x.clone());
+                    }
+                    "value" if declared == "constant_keyword" => {
+                        def.constant = Some(match x {
+                            J::String(s) => s.clone(),
+                            other => other.to_string(),
+                        });
+                        def.extra.insert(k.clone(), x.clone());
+                    }
+                    "index" => {
+                        def.index = x.as_bool().unwrap_or(true);
+                        def.extra.insert(k.clone(), x.clone());
+                    }
+                    _ => {
+                        def.extra.insert(k.clone(), x.clone());
+                    }
+                }
+            }
+            if declared == "scaled_float" && def.scaling.is_none() {
+                return Err(EsError::mapper_parsing(
+                    "Failed to parse mapping: Field [scaling_factor] is required",
+                ));
+            }
+            if declared == "token_count" {
+                def.token_count = Some(
+                    o.get("analyzer")
+                        .and_then(|a| a.as_str())
+                        .ok_or_else(|| {
+                            EsError::mapper_parsing(format!("Analyzer must be set for field [{path}] but wasn't."))
+                        })?
+                        .to_string(),
+                );
+                def.extra.insert("analyzer".into(), json!(def.token_count));
+            }
+            def.copy_to = copy_to.clone();
+        }
+        // the targets learn where their values come from (text targets read them from `_source`)
+        let source = self.fields.get(path).map(|d| d.source_path.clone()).unwrap_or_default();
+        for target in copy_to {
+            if let Some(t) = self.fields.get_mut(&target) {
+                if !t.copy_from.contains(&source) {
+                    t.copy_from.push(source.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Links `copy_to` targets declared after their sources, and resolves normalizers against the analysis
+    /// settings of the index. Called whenever the mapping or the settings change.
+    pub fn resolve(&mut self, analysis: &J) -> EsResult<()> {
+        let links: Vec<(String, String)> = self
+            .fields
+            .values()
+            .flat_map(|f| f.copy_to.iter().map(|t| (f.source_path.clone(), t.clone())))
+            .collect();
+        for (source, target) in links {
+            // (a target that is not mapped yet is mapped by the first value it receives)
+            if let Some(t) = self.fields.get_mut(&target) {
+                if !t.copy_from.contains(&source) {
+                    t.copy_from.push(source);
+                }
+            }
+        }
+        self.constants = self
+            .fields
+            .values()
+            .filter(|f| f.alias_of.is_none())
+            .filter_map(|f| f.constant.clone().map(|c| (f.path.clone(), f.col, c)))
+            .collect();
+        for f in self.fields.values_mut() {
+            let Some(name) = &f.normalizer else { continue };
+            let def = analysis.get("normalizer").and_then(|n| n.get(name));
+            f.norm_ops = match (name.as_str(), def) {
+                ("lowercase", None) => vec![NormOp::Lowercase],
+                (_, Some(d)) => {
+                    let mut ops = Vec::new();
+                    for filter in d.get("filter").and_then(|x| x.as_array()).into_iter().flatten() {
+                        ops.push(match filter.as_str() {
+                            Some("lowercase") => NormOp::Lowercase,
+                            Some("uppercase") => NormOp::Uppercase,
+                            Some("asciifolding") => NormOp::AsciiFolding,
+                            Some("trim") => NormOp::Trim,
+                            other => {
+                                return Err(EsError::illegal(format!(
+                                    "Custom normalizer [{name}] may not use filter [{}]",
+                                    other.unwrap_or("?")
+                                )))
+                            }
+                        });
+                    }
+                    ops
+                }
+                (_, None) => {
+                    return Err(EsError::mapper_parsing(format!(
+                        "normalizer [{name}] of field [{}] not found",
+                        f.path
+                    )))
+                }
+            };
+        }
+        Ok(())
+    }
+
+    /// A hidden keyword field for a key of a `flattened` object (created when the key is first seen).
+    pub fn flattened_key(&mut self, path: &str, root: &str) -> EsResult<()> {
+        if self.fields.contains_key(path) {
+            return Ok(());
+        }
+        self.add_field(path, FType::Keyword { ignore_above: None }, root, 0)?;
+        if let Some(f) = self.fields.get_mut(path) {
+            f.hidden = true;
         }
         Ok(())
     }
@@ -293,6 +618,9 @@ impl Mapping {
                     }
                 }
             }
+        }
+        if let Some(meta) = m.get("_meta") {
+            self.meta = Some(meta.clone()).filter(|x| !x.is_null());
         }
         if let Some(p) = m.get("properties").and_then(|p| p.as_object()) {
             self.merge_properties("", p)?;
@@ -404,17 +732,28 @@ impl Mapping {
         }
         self.fields
             .values()
-            .filter(|f| crate::util::wildcard(pattern, &f.path))
+            .filter(|f| !f.hidden && crate::util::wildcard(pattern, &f.path))
             .collect()
     }
 
     /// Representation for GET _mapping (close to what ES stores).
     pub fn to_json(&self) -> J {
         let mut root = Map::new();
-        let top: Vec<&FieldDef> = self.fields.values().filter(|f| f.source_path == f.path).collect();
+        let top: Vec<&FieldDef> = self
+            .fields
+            .values()
+            .filter(|f| (f.source_path == f.path || f.alias_of.is_some()) && !f.hidden)
+            .collect();
         for f in top {
+            if let Some(target) = &f.alias_of {
+                insert_path(&mut root, &f.path, json!({"type": "alias", "path": target}));
+                continue;
+            }
             let mut def = Map::new();
-            def.insert("type".into(), J::String(f.ty.name().into()));
+            def.insert("type".into(), J::String(f.type_name().into()));
+            for (k, x) in &f.extra {
+                def.insert(k.clone(), x.clone());
+            }
             match &f.ty {
                 FType::Keyword { ignore_above: Some(n) } => {
                     def.insert("ignore_above".into(), json!(n));
@@ -441,13 +780,18 @@ impl Mapping {
             let subs: Vec<&FieldDef> = self
                 .fields
                 .values()
-                .filter(|s| s.source_path == f.path && s.path != f.path && s.shingle == 0)
+                .filter(|s| {
+                    s.source_path == f.path && s.path != f.path && s.shingle == 0 && !s.hidden && s.alias_of.is_none()
+                })
                 .collect();
             if !subs.is_empty() {
                 let mut fs = Map::new();
                 for s in subs {
                     let mut sd = Map::new();
-                    sd.insert("type".into(), J::String(s.ty.name().into()));
+                    sd.insert("type".into(), J::String(s.type_name().into()));
+                    for (k, x) in &s.extra {
+                        sd.insert(k.clone(), x.clone());
+                    }
                     match &s.ty {
                         FType::Keyword { ignore_above: Some(n) } => {
                             sd.insert("ignore_above".into(), json!(n));
@@ -463,7 +807,14 @@ impl Mapping {
             }
             insert_path(&mut root, &f.path, J::Object(def));
         }
+        // objects with options and the declarations that hold no indexed field
+        for (path, opts) in &self.declared {
+            merge_declared(&mut root, path, opts);
+        }
         let mut m = Map::new();
+        if let Some(meta) = &self.meta {
+            m.insert("_meta".into(), meta.clone());
+        }
         if self.dynamic != Dynamic::True {
             m.insert(
                 "dynamic".into(),
@@ -484,6 +835,33 @@ impl Mapping {
             m.insert("properties".into(), J::Object(root));
         }
         J::Object(m)
+    }
+}
+
+/// Puts the options of an object (or a whole non-indexed field) at its place in the `properties` tree,
+/// keeping the `properties` the fields below it have put there.
+fn merge_declared(root: &mut Map<String, J>, path: &str, opts: &J) {
+    let (head, rest) = match path.split_once('.') {
+        Some((h, r)) => (h, Some(r)),
+        None => (path, None),
+    };
+    let e = root.entry(head.to_string()).or_insert_with(|| json!({}));
+    let Some(o) = e.as_object_mut() else { return };
+    match rest {
+        Some(r) => {
+            let props = o.entry("properties").or_insert_with(|| json!({}));
+            if let Some(p) = props.as_object_mut() {
+                merge_declared(p, r, opts);
+            }
+        }
+        None => {
+            // options first, then the properties already collected
+            let mut merged = opts.as_object().cloned().unwrap_or_default();
+            for (k, v) in o.iter() {
+                merged.insert(k.clone(), v.clone());
+            }
+            *o = merged;
+        }
     }
 }
 

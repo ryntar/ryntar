@@ -1316,7 +1316,7 @@ fn num_value(v: &J) -> Option<f64> {
 fn core_value(f: &FieldDef, v: &J) -> EsResult<Option<Value>> {
     Ok(match &f.ty {
         FType::Keyword { .. } => Some(Value::Str(match v {
-            J::String(s) => s.clone().into_bytes(),
+            J::String(s) => f.normalize(s).into_owned().into_bytes(),
             J::Bool(b) => b.to_string().into_bytes(),
             J::Number(n) => n.to_string().into_bytes(),
             _ => {
@@ -1326,7 +1326,9 @@ fn core_value(f: &FieldDef, v: &J) -> EsResult<Option<Value>> {
                 )))
             }
         })),
-        FType::Date { .. } => parse_date(v).map(Value::I64),
+        FType::Date { format } => crate::index::parse_date_as(v, format)
+            .or_else(|| parse_date(v))
+            .map(Value::I64),
         FType::Boolean => match v {
             J::Bool(b) => Some(Value::I64(*b as i64)),
             J::String(s) if s == "true" => Some(Value::I64(1)),
@@ -1459,11 +1461,29 @@ impl<'a> ShardCtx<'a> {
                         match x {
                             None => Ok(None),
                             Some(v) => match &f.ty {
-                                FType::Keyword { .. } => Ok(Some(Value::Str(value_text(v).into_bytes()))),
-                                FType::Date { .. } => Ok(Some(Value::I64(
-                                    crate::datemath::resolve(v, up, date)
-                                        .map_err(|e| EsError::new(400, "parse_exception", e))?,
-                                ))),
+                                FType::Keyword { .. } => {
+                                    Ok(Some(Value::Str(f.normalize(&value_text(v)).into_owned().into_bytes())))
+                                }
+                                FType::Date { format } => {
+                                    // without a `format` of its own the query reads dates as the field does
+                                    let own;
+                                    let opts: &crate::datemath::DateOpts = if date.format.is_none()
+                                        && format != "strict_date_optional_time||epoch_millis"
+                                    {
+                                        own = crate::datemath::DateOpts {
+                                            format: Some(format.clone()),
+                                            zone: date.zone.clone(),
+                                            now: date.now,
+                                        };
+                                        &own
+                                    } else {
+                                        date
+                                    };
+                                    Ok(Some(Value::I64(
+                                        crate::datemath::resolve(v, up, opts)
+                                            .map_err(|e| EsError::new(400, "parse_exception", e))?,
+                                    )))
+                                }
                                 t if t.is_numeric() => Ok(Some(Value::F64(num_value(v).ok_or_else(|| {
                                     EsError::new(
                                         400,

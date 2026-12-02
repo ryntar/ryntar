@@ -93,7 +93,18 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 
 * types: `keyword` (`ignore_above` → `_ignored`), `text` (analyzer / search_analyzer, multi-fields), `search_as_you_type`
   (`_2gram`, `_3gram`, `_index_prefix`), `long`, `integer`, `short`, `byte`, `double`, `float`, `half_float`,
-  `date` (ES default formats and `epoch_millis`), `boolean`, `geo_point`, `geo_shape`; dotted fields and objects;
+  `date` (the `format` of the field is what documents and queries are read by), `boolean`, `geo_point`,
+  `geo_shape`, `scaled_float` (`scaling_factor`), `unsigned_long`, `date_nanos`, `wildcard`, `match_only_text`,
+  `constant_keyword`, `token_count`, `flattened` (queries on the field and on `field.key`), `binary`, field
+  `alias`; dotted fields and objects; `_mapping` prints the declared types and parameters back;
+* field parameters: `null_value`, `copy_to`, `ignore_malformed` (the field is listed in `_ignored`), `normalizer`
+  (custom with `lowercase` / `uppercase` / `asciifolding` / `trim`, and the built-in `lowercase`), `fields`,
+  `ignore_above`; object `enabled: false`; mapping `_meta`; `index`, `doc_values`, `store`, `coerce` and the
+  like are kept and printed but do not change behaviour;
+* stored with the precision of a wider type: `unsigned_long` (as a signed 64-bit integer) and `date_nanos` (as
+  milliseconds); `nested` objects are indexed like `object` (flattened arrays), so the `nested` query is absent;
+* not supported — rejected at mapping time: `ip`, `version`, the range types, `dense_vector`, `completion`,
+  `join`, `rank_feature(s)`, `percolator`, `histogram`, the Cartesian `point`;
 * dynamic mapping as in ES (string → text + keyword(256), integer → long, fractional → float), `dynamic: false/strict`,
   `dynamic_templates` (`match`, `path_match`, `match_mapping_type`);
 * settings: `number_of_shards`, `number_of_replicas`, `refresh_interval` (including `-1` and `null`), `max_result_window`,

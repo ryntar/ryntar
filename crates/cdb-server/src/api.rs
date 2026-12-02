@@ -1123,6 +1123,8 @@ impl Server {
                 .map_err(|_| EsError::new(500, "exception", "mapping lock"))?;
             let mut copy = m.clone();
             copy.update(&body)?;
+            let analysis = i.settings.read().map(|s| s.analysis.clone()).unwrap_or(J::Null);
+            copy.resolve(&analysis)?;
             *m = copy;
         }
         ok(json!({"acknowledged": true}))
@@ -5275,6 +5277,177 @@ mod server_tests {
         );
         assert_eq!(r["m"]["sum_other_doc_count"], json!(0));
         assert_eq!(bad(json!({"m": {"multi_terms": {"terms": [{"field": "k"}]}}})), 400);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn mapping_options_and_declared_types() {
+        let (s, dir) = server();
+        let props = json!({
+            "sf": {"type": "scaled_float", "scaling_factor": 100},
+            "dn": {"type": "date_nanos"},
+            "w": {"type": "wildcard"},
+            "ck": {"type": "constant_keyword", "value": "prod"},
+            "ul": {"type": "unsigned_long"},
+            "mot": {"type": "match_only_text"},
+            "kn": {"type": "keyword", "null_value": "NULL"},
+            "nn": {"type": "long", "null_value": -1},
+            "src": {"type": "text", "copy_to": ["all", "allk"], "fields": {"len": {"type": "token_count", "analyzer": "standard"}}},
+            "all": {"type": "text"},
+            "allk": {"type": "keyword"},
+            "im": {"type": "long", "ignore_malformed": true},
+            "df": {"type": "date", "format": "yyyy/MM/dd HH:mm:ss||epoch_millis"},
+            "ni": {"type": "keyword", "index": false, "doc_values": false},
+            "o": {"type": "object", "enabled": false},
+            "kl": {"type": "keyword", "normalizer": "lc"},
+            "bin": {"type": "binary"},
+            "fl": {"type": "flattened"},
+            "kna": {"type": "alias", "path": "kn"},
+            "nest": {"type": "nested", "properties": {"x": {"type": "long"}}}
+        });
+        let (st, r) = call(
+            &s,
+            "PUT",
+            "/m",
+            &json!({"settings": {"analysis": {"normalizer": {"lc": {"type": "custom", "filter": ["lowercase", "asciifolding"]}}}},
+                "mappings": {"dynamic": "strict", "_meta": {"v": 1}, "properties": props}})
+            .to_string(),
+        );
+        assert_eq!(st, 200, "{r}");
+        // the mapping prints what was declared
+        let (_, r) = call(&s, "GET", "/m/_mapping", "");
+        let m = &r["m"]["mappings"];
+        assert_eq!((&m["_meta"], &m["dynamic"]), (&json!({"v": 1}), &json!("strict")));
+        let p = &m["properties"];
+        assert_eq!(p["sf"], json!({"type": "scaled_float", "scaling_factor": 100}));
+        for (field, ty) in [
+            ("dn", "date_nanos"),
+            ("w", "wildcard"),
+            ("ul", "unsigned_long"),
+            ("mot", "match_only_text"),
+            ("fl", "flattened"),
+            ("bin", "binary"),
+        ] {
+            assert_eq!(p[field]["type"], json!(ty), "{field}");
+        }
+        assert_eq!(p["ck"], json!({"type": "constant_keyword", "value": "prod"}));
+        assert_eq!(p["kn"], json!({"type": "keyword", "null_value": "NULL"}));
+        assert_eq!(p["src"]["copy_to"], json!(["all", "allk"]));
+        assert_eq!(
+            p["src"]["fields"]["len"],
+            json!({"type": "token_count", "analyzer": "standard"})
+        );
+        assert_eq!(p["im"]["ignore_malformed"], json!(true));
+        assert_eq!(p["ni"], json!({"type": "keyword", "doc_values": false, "index": false}));
+        assert_eq!(p["o"], json!({"type": "object", "enabled": false}));
+        assert_eq!(p["kl"]["normalizer"], json!("lc"));
+        assert_eq!(p["kna"], json!({"type": "alias", "path": "kn"}));
+        assert_eq!(p["nest"]["type"], json!("nested"));
+        assert_eq!(p["nest"]["properties"]["x"]["type"], json!("long"));
+        let doc = json!({
+            "sf": 1.239, "dn": "2026-01-01T00:00:00.123456789Z", "w": "hello world", "ul": 123, "mot": "some text",
+            "kn": null, "nn": [null, 5], "src": "copied words here", "im": "oops", "df": "2026/01/02 03:04:05",
+            "ni": "a", "o": {"x": {"y": 1}}, "kl": "MiXéD", "bin": "aGVsbG8=",
+            "fl": {"a": {"b": "deep", "n": 7}, "tags": ["t1", "t2"]}, "nest": [{"x": 1}, {"x": 2}]
+        });
+        let (st, r) = call(&s, "PUT", "/m/_doc/1?refresh=true", &doc.to_string());
+        assert_eq!(st, 201, "{r}");
+        let count = |q: J| {
+            let (st, r) = call(&s, "POST", "/m/_search", &json!({"query": q}).to_string());
+            assert_eq!(st, 200, "{r}");
+            r["hits"]["total"]["value"].as_u64().unwrap()
+        };
+        // null_value: an explicit null is searchable as the substitute, and through the alias too
+        assert_eq!(count(json!({"term": {"kn": "NULL"}})), 1);
+        assert_eq!(count(json!({"term": {"kna": "NULL"}})), 1);
+        assert_eq!(count(json!({"terms": {"nn": [-1]}})), 1);
+        assert_eq!(count(json!({"term": {"nn": 5}})), 1);
+        // copy_to: into a text field and a keyword field
+        assert_eq!(count(json!({"match": {"all": "copied"}})), 1);
+        assert_eq!(count(json!({"term": {"allk": "copied words here"}})), 1);
+        assert_eq!(count(json!({"range": {"src.len": {"gte": 3, "lte": 3}}})), 1);
+        // the date is read by the format of the field, and nothing else is accepted
+        assert_eq!(
+            count(json!({"range": {"df": {"gte": "2026/01/02 00:00:00", "lt": "2026/01/03 00:00:00"}}})),
+            1
+        );
+        assert_eq!(call(&s, "PUT", "/m/_doc/x", r#"{"df":"2026-01-02"}"#).0, 400);
+        assert_eq!(
+            call(&s, "PUT", "/m/_doc/x?refresh=true", r#"{"df":1767312000000}"#).0,
+            201
+        );
+        // normalizer: the stored and the searched value are both normalized
+        assert_eq!(count(json!({"term": {"kl": "MIXED"}})), 1);
+        let (_, r) = call(
+            &s,
+            "POST",
+            "/m/_search",
+            r#"{"size":0,"aggs":{"k":{"terms":{"field":"kl"}}}}"#,
+        );
+        assert_eq!(r["aggregations"]["k"]["buckets"][0]["key"], json!("mixed"));
+        // scaled_float keeps two decimals with factor 100
+        assert_eq!(count(json!({"range": {"sf": {"gte": 1.24, "lte": 1.24}}})), 1);
+        // the malformed value is left out and reported; the constant belongs to every document
+        let (_, r) = call(&s, "POST", "/m/_search", r#"{"query":{"ids":{"values":["1"]}}}"#);
+        assert_eq!(r["hits"]["hits"][0]["_ignored"], json!(["im"]));
+        assert_eq!(count(json!({"exists": {"field": "im"}})), 0);
+        assert_eq!(count(json!({"term": {"ck": "prod"}})), 2);
+        assert_eq!(call(&s, "PUT", "/m/_doc/y", r#"{"ck":"dev"}"#).0, 400);
+        assert_eq!(call(&s, "PUT", "/m/_doc/y", r#"{"ck":"prod"}"#).0, 201);
+        // a disabled object and a binary field stay in _source only; an alias cannot be written
+        assert_eq!(count(json!({"exists": {"field": "o.x.y"}})), 0);
+        assert_eq!(
+            call(&s, "GET", "/m/_doc/1", "").1["_source"]["o"],
+            json!({"x": {"y": 1}})
+        );
+        assert_eq!(call(&s, "PUT", "/m/_doc/z", r#"{"kna":"v"}"#).0, 400);
+        assert_eq!(call(&s, "PUT", "/m/_doc/z", r#"{"unknown":1}"#).0, 400);
+        // flattened: every leaf is a keyword of the field and of its key
+        assert_eq!(count(json!({"term": {"fl.a.b": "deep"}})), 1);
+        assert_eq!(count(json!({"term": {"fl.a.n": "7"}})), 1);
+        assert_eq!(count(json!({"term": {"fl": "t2"}})), 1);
+        assert_eq!(count(json!({"terms": {"fl.tags": ["t1", "zz"]}})), 1);
+        assert_eq!(count(json!({"term": {"fl.a.b": "t1"}})), 0);
+        assert_eq!(
+            count(json!({"exists": {"field": "fl.a"}})) + count(json!({"exists": {"field": "fl"}})),
+            1
+        );
+        let (_, r) = call(&s, "GET", "/m/_mapping", "");
+        assert_eq!(r["m"]["mappings"]["properties"]["fl"], json!({"type": "flattened"}));
+        // field capabilities report declared types and leave the internals out
+        let (_, r) = call(&s, "GET", "/m/_field_caps?fields=*", "");
+        assert!(r["fields"]["sf"].get("scaled_float").is_some());
+        assert!(r["fields"]["fl"].get("flattened").is_some());
+        assert!(r["fields"].get("fl.a.b").is_none());
+        assert!(r["fields"]["kna"].get("keyword").is_some());
+        // a normalizer must exist
+        let (st, _) = call(
+            &s,
+            "PUT",
+            "/bad",
+            r#"{"mappings":{"properties":{"k":{"type":"keyword","normalizer":"nope"}}}}"#,
+        );
+        assert_eq!(st, 400);
+        assert_eq!(
+            call(
+                &s,
+                "PUT",
+                "/bad2",
+                r#"{"mappings":{"properties":{"a":{"type":"alias","path":"zz"}}}}"#
+            )
+            .0,
+            400
+        );
+        assert_eq!(
+            call(
+                &s,
+                "PUT",
+                "/bad3",
+                r#"{"mappings":{"properties":{"a":{"type":"scaled_float"}}}}"#
+            )
+            .0,
+            400
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

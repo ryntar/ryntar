@@ -2621,6 +2621,8 @@ fn put_mapping(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
     for i in n.server.cat().resolve(expr, false)? {
         let mut copy = i.mapping().clone();
         copy.update(&b)?;
+        let analysis = i.settings.read().map(|s| s.analysis.clone()).unwrap_or(J::Null);
+        copy.resolve(&analysis)?;
         n.propose_sync(json!({"op": "mapping_merge", "name": i.name, "mapping": copy, "replace": copy}))?;
     }
     ok(json!({"acknowledged": true}))

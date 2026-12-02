@@ -43,6 +43,9 @@ pub struct ParsedDoc {
     /// the further values of multi-valued fields, ascending within a column
     pub extra: Vec<(u32, Val)>,
     pub ignored: Vec<String>,
+    /// a column received values from several places (`copy_to`, the keys of a flattened object): the values
+    /// have to be regrouped before the document is stored
+    mixed: bool,
 }
 
 impl ParsedDoc {
@@ -753,7 +756,14 @@ impl Seg {
     fn build_text(&self, f: &FieldDef, reg: &Registry) -> EsResult<TextField> {
         let mut rows = Vec::with_capacity(self.rows as usize);
         for r in 0..self.rows {
-            rows.push(self.text_values(&f.source_path, r)?);
+            let mut values = self.text_values(&f.source_path, r)?;
+            // values other fields copy into this one
+            for source in &f.copy_from {
+                if let Some(more) = self.text_values(source, r)? {
+                    values.get_or_insert_with(Vec::new).extend(more);
+                }
+            }
+            rows.push(values);
         }
         let vals = TextVals::from_rows(rows);
         TextField::build(f, reg, Some(&vals), self.rows)
@@ -923,6 +933,41 @@ pub fn parse_date(v: &J) -> Option<i64> {
     }
 }
 
+/// A date value read by the `format` of its field. The default format takes ISO-8601 and epoch
+/// milliseconds; another one takes exactly what it describes.
+pub fn parse_date_as(v: &J, format: &str) -> Option<i64> {
+    if format == "strict_date_optional_time||epoch_millis" || format.is_empty() {
+        return parse_date(v);
+    }
+    let formats: Vec<&str> = format.split("||").map(str::trim).collect();
+    match v {
+        J::Number(n) => {
+            let x = n.as_i64().or_else(|| n.as_f64().map(|f| f as i64))?;
+            if formats.contains(&"epoch_millis") {
+                Some(x)
+            } else if formats.contains(&"epoch_second") {
+                Some(x * 1000)
+            } else {
+                None
+            }
+        }
+        J::String(s) => {
+            let s = s.trim();
+            // date math belongs to queries, not to documents
+            if s.starts_with("now") || s.contains("||") {
+                return None;
+            }
+            let opts = crate::datemath::DateOpts {
+                format: Some(format.to_string()),
+                zone: crate::tz::Zone::UTC,
+                now: 0,
+            };
+            crate::datemath::resolve(&J::String(s.to_string()), false, &opts).ok()
+        }
+        _ => None,
+    }
+}
+
 pub fn parse_date_str(s: &str) -> Option<i64> {
     let s = s.trim();
     if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit() || b == b'-') && !s[1..].contains('-') {
@@ -1019,10 +1064,11 @@ impl Index {
     pub fn new(
         name: &str,
         settings: Settings,
-        mapping: Mapping,
+        mut mapping: Mapping,
         storage: Arc<dyn Storage>,
         cache: Arc<BlockCache>,
     ) -> EsResult<Index> {
+        mapping.resolve(&settings.analysis)?;
         let analyzers = Registry::from_settings(&settings.analysis)?;
         // all mapping analyzers must exist
         for f in mapping.fields.values() {
@@ -1095,6 +1141,11 @@ impl Index {
         // set when an array of objects was flattened: one column may then have received values several times
         let mut flattened = false;
         let mut stack: Vec<(String, &serde_json::Map<String, J>)> = vec![(String::new(), root)];
+        // most mappings have neither: the two checks then cost nothing per key
+        let (has_disabled, has_flattened) = {
+            let m = self.mapping();
+            (!m.disabled.is_empty(), !m.flattened.is_empty())
+        };
         while let Some((prefix, obj)) = stack.pop() {
             for (k, v) in obj {
                 let path = if prefix.is_empty() {
@@ -1102,6 +1153,14 @@ impl Index {
                 } else {
                     format!("{prefix}.{k}")
                 };
+                // `enabled: false` and binary fields are kept in `_source` only
+                if has_disabled && self.mapping().disabled.contains(&path) {
+                    continue;
+                }
+                if has_flattened && self.mapping().flattened.contains(&path) {
+                    self.index_flattened(&path, v, &mut out)?;
+                    continue;
+                }
                 let known = self.mapping().get(&path).is_some();
                 if !known {
                     if let J::Object(o) = v {
@@ -1184,15 +1243,83 @@ impl Index {
                 self.index_value(&path, v, &mut out)?;
             }
         }
-        if flattened {
+        // a constant_keyword is a value of every document, written or not
+        {
+            let m = self.mapping();
+            for (path, col, value) in &m.constants {
+                match out.vals.iter().find(|(c, _)| c == col) {
+                    None => out.vals.push((*col, Val::S(value.clone()))),
+                    Some((_, Val::S(given))) if given == value => {}
+                    Some(_) => {
+                        return Err(EsError::document_parsing(format!(
+                            "[1:1] failed to parse field [{path}] of type [constant_keyword] in document. [constant_keyword] field [{path}] only accepts values that are equal to the value defined in the mappings [{value}]"
+                        )))
+                    }
+                }
+            }
+        }
+        if flattened || out.mixed {
             out.regroup()?;
         }
         Ok(out)
     }
 
+    /// A `flattened` object: every leaf is a keyword value of the field itself and of the hidden field of
+    /// its key (`field.key.subkey`), which is created when the key is first seen.
+    fn index_flattened(&self, root: &str, v: &J, out: &mut ParsedDoc) -> EsResult<()> {
+        fn leaves(prefix: &str, v: &J, out: &mut Vec<(String, J)>) {
+            match v {
+                J::Object(o) => {
+                    for (k, x) in o {
+                        leaves(&format!("{prefix}.{k}"), x, out);
+                    }
+                }
+                J::Array(a) => a.iter().for_each(|x| leaves(prefix, x, out)),
+                J::Null => {}
+                other => out.push((prefix.to_string(), other.clone())),
+            }
+        }
+        let mut found = Vec::new();
+        leaves(root, v, &mut found);
+        if found.is_empty() {
+            return Ok(());
+        }
+        // values per key, and all of them together for the field itself
+        let mut by_key: std::collections::BTreeMap<String, Vec<J>> = Default::default();
+        let mut all = Vec::with_capacity(found.len());
+        for (key, value) in found {
+            all.push(value.clone());
+            by_key.entry(key).or_default().push(value);
+        }
+        for (key, values) in by_key {
+            if key != root {
+                if self.mapping().get(&key).is_none() {
+                    self.mapping
+                        .write()
+                        .map_err(|_| EsError::new(500, "exception", "mapping lock"))?
+                        .flattened_key(&key, root)?;
+                }
+                self.index_value(&key, &J::Array(values), out)?;
+            }
+        }
+        out.mixed = true;
+        self.index_value(root, &J::Array(all), out)
+    }
+
     fn index_value(&self, path: &str, v: &J, out: &mut ParsedDoc) -> EsResult<()> {
+        self.index_value_from(path, v, out, true)
+    }
+
+    /// Indexes a value into a field. `follow` — whether the field's own `copy_to` applies (a value that
+    /// arrived by `copy_to` is not copied further).
+    fn index_value_from(&self, path: &str, v: &J, out: &mut ParsedDoc, follow: bool) -> EsResult<()> {
         let mapping = self.mapping();
         let Some(f) = mapping.get(path) else { return Ok(()) };
+        if follow && f.alias_of.is_some() {
+            return Err(EsError::document_parsing(format!(
+                "[1:1] Cannot write to a field alias [{path}]."
+            )));
+        }
         // subfields (multi-fields) are in the BTreeMap right after "path."
         let prefix = format!("{path}.");
         let subs: Vec<FieldDef> = mapping
@@ -1200,20 +1327,45 @@ impl Index {
             .range(prefix.clone()..)
             .take_while(|(k, _)| k.starts_with(&prefix))
             .map(|(_, s)| s)
-            .filter(|s| s.source_path == path)
+            // (the keys of a flattened object are fields of their own, not multi-fields of the object)
+            .filter(|s| s.source_path == path && !s.hidden && s.alias_of.is_none())
             .cloned()
             .collect();
         let f = f.clone();
         drop(mapping);
+        // an explicit null is indexed as the field's `null_value`, if it has one
+        let null = f.null_value.as_ref();
         let values: Vec<&J> = match v {
-            J::Array(a) if !matches!(f.ty, FType::GeoPoint) || a.first().is_some_and(|x| !x.is_number()) => {
-                a.iter().filter(|x| !x.is_null()).collect()
-            }
-            J::Null => vec![],
+            J::Array(a) if !matches!(f.ty, FType::GeoPoint) || a.first().is_some_and(|x| !x.is_number()) => a
+                .iter()
+                .filter_map(|x| if x.is_null() { null } else { Some(x) })
+                .collect(),
+            J::Null => null.into_iter().collect(),
             x => vec![x],
         };
         if values.is_empty() {
             return Ok(());
+        }
+        if follow && !f.copy_to.is_empty() {
+            let copied = J::Array(values.iter().map(|x| (*x).clone()).collect());
+            for target in &f.copy_to {
+                if self.mapping().get(target).is_none() {
+                    // an unmapped target is mapped by the first value it receives, like any new field
+                    let mut m = self
+                        .mapping
+                        .write()
+                        .map_err(|_| EsError::new(500, "exception", "mapping lock"))?;
+                    if m.get(target).is_none() {
+                        m.dynamic_field(target, values[0])?;
+                        let source = f.source_path.clone();
+                        if let Some(t) = m.fields.get_mut(target) {
+                            t.copy_from.push(source);
+                        }
+                    }
+                }
+                self.index_value_from(target, &copied, out, false)?;
+                out.mixed = true;
+            }
         }
         for def in std::iter::once(&f).chain(subs.iter()) {
             if def.ty.is_text() {
@@ -1240,70 +1392,97 @@ impl Index {
                         def.path
                     ))
                 };
-                let val = match &def.ty {
-                    FType::Keyword { ignore_above } => {
-                        let s = match x {
-                            J::String(s) => s.clone(),
-                            J::Bool(b) => b.to_string(),
-                            J::Number(n) => n.to_string(),
-                            _ => return Err(bad("keyword")),
-                        };
-                        if ignore_above.is_some_and(|n| s.chars().count() > n) {
-                            out.ignored.push(def.path.clone());
-                            continue;
+                // a count of tokens instead of the value itself
+                if let Some(analyzer) = &def.token_count {
+                    if let J::String(text) = x {
+                        got.push(Val::I(self.analyzers.get(analyzer)?.terms(text).len() as i64));
+                    }
+                    continue;
+                }
+                let mut ignored_above = false;
+                let converted = (|| -> EsResult<Option<Val>> {
+                    Ok(Some(match &def.ty {
+                        FType::Keyword { ignore_above } => {
+                            let s = match x {
+                                J::String(s) => s.clone(),
+                                J::Bool(b) => b.to_string(),
+                                J::Number(n) => n.to_string(),
+                                _ => return Err(bad("keyword")),
+                            };
+                            if ignore_above.is_some_and(|n| s.chars().count() > n) {
+                                ignored_above = true;
+                                return Ok(None);
+                            }
+                            Val::S(s)
                         }
-                        Val::S(s)
-                    }
-                    t if t.is_integer() && !matches!(t, FType::Date { .. } | FType::Boolean) => {
-                        let n = match x {
-                            J::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f.trunc() as i64)),
-                            J::String(s) => s
-                                .trim()
-                                .parse::<i64>()
-                                .ok()
-                                .or_else(|| s.trim().parse::<f64>().ok().map(|f| f.trunc() as i64)),
-                            _ => None,
-                        };
-                        Val::I(n.ok_or_else(|| bad(t.name()))?)
-                    }
-                    FType::Date { .. } => Val::I(parse_date(x).ok_or_else(|| bad("date"))?),
-                    FType::Boolean => Val::I(match x {
-                        J::Bool(b) => *b as i64,
-                        J::String(s) if s == "true" => 1,
-                        J::String(s) if s == "false" || s.is_empty() => 0,
-                        _ => return Err(bad("boolean")),
-                    }),
-                    t if t.is_float() => {
-                        let f = json_f64(x).ok_or_else(|| bad(t.name()))?;
-                        Val::F(match t {
-                            FType::Float => f as f32 as f64,
-                            FType::HalfFloat => f as f32 as f64,
-                            _ => f,
-                        })
-                    }
-                    FType::GeoPoint => {
-                        let (lat, lon) = parse_point(x).ok_or_else(|| bad("geo_point"))?;
-                        Val::Geo(lat, lon)
-                    }
-                    FType::GeoShape => {
-                        let polys = parse_shape(x).ok_or_else(|| bad("geo_shape"))?;
-                        let (mut a, mut b, mut c, mut d) =
-                            (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
-                        for p in &polys {
-                            for r in p {
-                                for (lon, lat) in r {
-                                    a = a.min(*lat);
-                                    b = b.max(*lat);
-                                    c = c.min(*lon);
-                                    d = d.max(*lon);
+                        t if t.is_integer() && !matches!(t, FType::Date { .. } | FType::Boolean) => {
+                            let n = match x {
+                                J::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f.trunc() as i64)),
+                                J::String(s) => s
+                                    .trim()
+                                    .parse::<i64>()
+                                    .ok()
+                                    .or_else(|| s.trim().parse::<f64>().ok().map(|f| f.trunc() as i64)),
+                                _ => None,
+                            };
+                            Val::I(n.ok_or_else(|| bad(t.name()))?)
+                        }
+                        FType::Date { format } => Val::I(parse_date_as(x, format).ok_or_else(|| bad("date"))?),
+                        FType::Boolean => Val::I(match x {
+                            J::Bool(b) => *b as i64,
+                            J::String(s) if s == "true" => 1,
+                            J::String(s) if s == "false" || s.is_empty() => 0,
+                            _ => return Err(bad("boolean")),
+                        }),
+                        t if t.is_float() => {
+                            let f = json_f64(x).ok_or_else(|| bad(t.name()))?;
+                            Val::F(match t {
+                                FType::Float => f as f32 as f64,
+                                FType::HalfFloat => f as f32 as f64,
+                                _ => f,
+                            })
+                        }
+                        FType::GeoPoint => {
+                            let (lat, lon) = parse_point(x).ok_or_else(|| bad("geo_point"))?;
+                            Val::Geo(lat, lon)
+                        }
+                        FType::GeoShape => {
+                            let polys = parse_shape(x).ok_or_else(|| bad("geo_shape"))?;
+                            let (mut a, mut b, mut c, mut d) =
+                                (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+                            for p in &polys {
+                                for r in p {
+                                    for (lon, lat) in r {
+                                        a = a.min(*lat);
+                                        b = b.max(*lat);
+                                        c = c.min(*lon);
+                                        d = d.max(*lon);
+                                    }
                                 }
                             }
+                            Val::Shape([a, b, c, d], Arc::new(polys))
                         }
-                        Val::Shape([a, b, c, d], Arc::new(polys))
+                        _ => return Ok(None),
+                    }))
+                })();
+                if ignored_above {
+                    out.ignored.push(def.path.clone());
+                }
+                match converted {
+                    Ok(Some(Val::S(text))) if !def.norm_ops.is_empty() => {
+                        got.push(Val::S(def.normalize(&text).into_owned()))
                     }
-                    _ => continue,
-                };
-                got.push(val);
+                    Ok(Some(Val::F(x))) => got.push(Val::F(match def.scaling {
+                        // a scaled_float keeps what its scaling factor can represent
+                        Some(factor) => (x * factor).round() / factor,
+                        None => x,
+                    })),
+                    Ok(Some(val)) => got.push(val),
+                    Ok(None) => {}
+                    // the malformed value is left out; the document is still indexed
+                    Err(_) if def.ignore_malformed => out.ignored.push(def.path.clone()),
+                    Err(e) => return Err(e),
+                }
             }
             if got.len() > 1 {
                 // doc-values order, as in Lucene: keywords are a sorted set, numbers a sorted list with repeats
@@ -1726,7 +1905,11 @@ impl Index {
         drop(ids);
         let mut multi = MultiCols::new();
         let mut shapes = HashMap::new();
-        for d in mapping.fields.values().filter(|f| !f.ty.is_text()) {
+        for d in mapping
+            .fields
+            .values()
+            .filter(|f| !f.ty.is_text() && f.alias_of.is_none())
+        {
             let ncols = match d.ty {
                 FType::GeoPoint => 2,
                 FType::GeoShape => 4,
@@ -1948,7 +2131,12 @@ impl Index {
         )?;
         // columns by mapping fields
         let mapping = self.mapping();
-        let defs: Vec<FieldDef> = mapping.fields.values().filter(|f| !f.ty.is_text()).cloned().collect();
+        let defs: Vec<FieldDef> = mapping
+            .fields
+            .values()
+            .filter(|f| !f.ty.is_text() && f.alias_of.is_none())
+            .cloned()
+            .collect();
         drop(mapping);
         let mut col_rows: HashMap<u32, Vec<Option<&Val>>> = HashMap::new();
         for (row, &i) in order.iter().enumerate() {
