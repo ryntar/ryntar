@@ -2555,6 +2555,7 @@ fn create_index_cmd(n: &Node, name: &str, b: &J) -> EsResult<J> {
         Some(m) => Mapping::from_json(m)?,
         None => Mapping::new(),
     };
+    mapping.check_index_sort(&settings.sort)?;
     let mut body = b.clone();
     if let Some(o) = body.as_object_mut() {
         o.remove("mappings");

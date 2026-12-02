@@ -37,6 +37,7 @@ mod pipeline;
 mod query;
 mod querystring;
 mod raft;
+mod ranges;
 mod rewrite;
 mod scorefn;
 mod script;

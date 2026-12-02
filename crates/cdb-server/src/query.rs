@@ -105,6 +105,8 @@ pub enum Q {
         boost: f32,
         /// how date bounds are read: `format`, `time_zone`, and the instant `now` stands for
         date: Arc<crate::datemath::DateOpts>,
+        /// how the ranges of a range field have to stand to the range of the query (other fields ignore it)
+        relation: crate::ranges::Relation,
     },
     Exists {
         field: String,
@@ -627,6 +629,10 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 }
             }
             let nn = |x: Option<J>| x.filter(|v| !v.is_null());
+            let relation = match p.get("relation").and_then(|x| x.as_str()) {
+                Some(name) => crate::ranges::Relation::parse(name)?,
+                None => Default::default(),
+            };
             Q::Range {
                 field,
                 gt: nn(gt),
@@ -635,6 +641,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 lte: nn(lte),
                 boost: boost_of(p),
                 date,
+                relation,
             }
         }
         "exists" => Q::Exists {
@@ -1466,14 +1473,21 @@ impl<'a> ShardCtx<'a> {
                 scores: need.then(|| vec![0.0; rows as usize]),
             },
             Q::Term { field, value, boost } => {
-                if let Some(f) = self.field(field).filter(|f| f.ty.is_text()) {
+                let Some(f) = self.field(field) else {
+                    return Ok(filt(RoaringBitmap::new(), *boost));
+                };
+                if f.ty.is_text() {
                     return self.text_terms(st, f, &[vec![value_text(value)]], false, *boost, need);
                 }
-                let docs = self.pred(st, field, |f| match f.ty {
+                if let FType::Range(kind) = &f.ty {
+                    let docs = crate::ranges::terms_docs(st, f, kind, &[value]).map_err(|e| self.range_error(e))?;
+                    return Ok(filt(docs, *boost));
+                }
+                let docs = self.pred(st, f, |f| match f.ty {
                     FType::Ip => ip_term_pred(f, value).map(Some),
                     _ => Ok(core_value(f, value)?.map(|v| Pred::Eq(f.col, v))),
                 })?;
-                if need && matches!(self.field(field).map(|f| &f.ty), Some(FType::Keyword { .. })) {
+                if need && matches!(f.ty, FType::Keyword { .. }) {
                     // term over keyword in query context: BM25 without norms (freq = 1, length = 1)
                     let s = self.keyword_term_score(field, value, *boost)?;
                     let scores = Some(const_scores(&docs, rows, s));
@@ -1482,7 +1496,15 @@ impl<'a> ShardCtx<'a> {
                 filt(docs, *boost)
             }
             Q::Terms { field, values, boost } => {
-                let docs = self.pred(st, field, |f| {
+                let Some(f) = self.field(field) else {
+                    return Ok(filt(RoaringBitmap::new(), *boost));
+                };
+                if let FType::Range(kind) = &f.ty {
+                    let values: Vec<&J> = values.iter().collect();
+                    let docs = crate::ranges::terms_docs(st, f, kind, &values).map_err(|e| self.range_error(e))?;
+                    return Ok(filt(docs, *boost));
+                }
+                let docs = self.pred(st, f, |f| {
                     if matches!(f.ty, FType::Ip) {
                         return ip_terms_pred(f, values).map(Some);
                     }
@@ -1504,8 +1526,19 @@ impl<'a> ShardCtx<'a> {
                 lte,
                 boost,
                 date,
+                relation,
             } => {
-                let docs = self.pred(st, field, |f| {
+                let Some(f) = self.field(field) else {
+                    return Ok(filt(RoaringBitmap::new(), *boost));
+                };
+                if let FType::Range(kind) = &f.ty {
+                    let lo = gte.as_ref().map(|v| (v, true)).or(gt.as_ref().map(|v| (v, false)));
+                    let hi = lte.as_ref().map(|v| (v, true)).or(lt.as_ref().map(|v| (v, false)));
+                    let docs = crate::ranges::range_docs(st, f, kind, lo, hi, *relation, date)
+                        .map_err(|e| self.range_error(e))?;
+                    return Ok(filt(docs, *boost));
+                }
+                let docs = self.pred(st, f, |f| {
                     // `up` — the bound rounds up (gt, lte): date math and incomplete dates
                     let conv = |x: &Option<J>, up: bool| -> EsResult<Option<Value>> {
                         match x {
@@ -1769,7 +1802,11 @@ impl<'a> ShardCtx<'a> {
                 let mut resolved: Vec<(String, f32)> = Vec::new();
                 for (f, b) in fields {
                     for d in self.mapping.matching(f) {
-                        if d.shingle == 0 && (d.ty.is_text() || d.ty.is_keyword_column()) {
+                        if d.shingle == 0
+                            && (d.ty.is_text()
+                                || d.ty.is_keyword_column()
+                                || (matches!(d.ty, FType::Range(_)) && self.range_in_fields(d, f, query)))
+                        {
                             resolved.push((d.path.clone(), *b));
                         } else if d.shingle != 0 && !f.contains('*') {
                             // an internal subfield is searched only when it is named
@@ -2090,15 +2127,33 @@ impl<'a> ShardCtx<'a> {
         })
     }
 
+    /// Whether a range field found by the field pattern `pattern` of a `multi_match` is searched: always
+    /// when it is named, and by a pattern when the query text is a value of its type.
+    #[cold]
+    #[inline(never)]
+    fn range_in_fields(&self, f: &FieldDef, pattern: &str, text: &str) -> bool {
+        let FType::Range(kind) = &f.ty else { return false };
+        !pattern.contains('*')
+            || crate::datemath::DateOpts::new(None, None).is_ok_and(|date| crate::ranges::fits(f, kind, text, &date))
+    }
+
+    /// A date that cannot be read fails the shard, as in Elasticsearch.
+    #[cold]
+    fn range_error(&self, e: EsError) -> EsError {
+        if e.typ == "parse_exception" {
+            EsError::shard_failure(e, &self.index.name)
+        } else {
+            e
+        }
+    }
+
+    /// Rows of a segment in which the field has a value the predicate built by `mk` accepts.
     fn pred(
         &self,
         st: &SegState,
-        field: &str,
+        f: &FieldDef,
         mk: impl Fn(&FieldDef) -> EsResult<Option<Pred>>,
     ) -> EsResult<RoaringBitmap> {
-        let Some(f) = self.field(field) else {
-            return Ok(RoaringBitmap::new());
-        };
         match mk(f)? {
             Some(p) => {
                 let mut docs = st.view().filter(&p).map_err(EsError::from)?;
@@ -2736,17 +2791,21 @@ impl<'a> ShardCtx<'a> {
         let Some(f) = self.field(field) else { return Ok(none()) };
         if !f.ty.is_text() {
             // match over keyword/number — a term query
-            if matches!(f.ty, FType::Ip) && !matches!(fuzz, Fuzz::None | Fuzz::Fixed(0)) {
+            if matches!(f.ty, FType::Ip | FType::Range(_)) && !matches!(fuzz, Fuzz::None | Fuzz::Fixed(0)) {
                 return Err(EsError::new(
                     400,
                     "query_shard_exception",
                     format!(
                         "failed to create query: Can only use fuzzy queries on keyword and text fields - not on \
-                         [{field}] which is of type [ip]"
+                         [{field}] which is of type [{}]",
+                        f.ty.name()
                     ),
                 ));
             }
-            if f.ty.is_keyword_column() || f.ty.is_numeric() || matches!(f.ty, FType::Date { .. } | FType::Boolean) {
+            if f.ty.is_keyword_column()
+                || f.ty.is_numeric()
+                || matches!(f.ty, FType::Date { .. } | FType::Boolean | FType::Range(_))
+            {
                 return self.eval(
                     &Q::Term {
                         field: field.into(),
@@ -3407,8 +3466,8 @@ impl<'a> ShardCtx<'a> {
         };
         let Some(f) = self.field(field) else { return Ok(none()) };
         if !f.ty.is_text() {
-            if matches!(f.ty, FType::Ip) {
-                // an address is one term
+            if matches!(f.ty, FType::Ip | FType::Range(_)) {
+                // an address is one term, and so is a point of a range field
                 let value = J::String(query.into());
                 return self.eval(
                     &Q::Term {

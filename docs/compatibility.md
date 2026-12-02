@@ -95,6 +95,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
   `date` (the `format` of the field is what documents and queries are read by), `boolean`, `geo_point`,
   `geo_shape`, `scaled_float` (`scaling_factor`), `unsigned_long`, `date_nanos`, `wildcard`, `match_only_text`,
   `constant_keyword`, `token_count`, `flattened` (queries on the field and on `field.key`), `binary`, `ip`
+  and the range types `integer_range`, `long_range`, `float_range`, `double_range`, `date_range`, `ip_range`
   (see below), field `alias`; dotted fields and objects; `_mapping` prints the declared types and parameters
   back;
 * field parameters: `null_value`, `copy_to`, `ignore_malformed` (the field is listed in `_ignored`), `normalizer`
@@ -116,7 +117,36 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
   regular-expression terms of a query string on an `ip` field match nothing where ES fails the request, the
   `format` and `numeric_type` options of a sort and `format` of `terms` are ignored where ES fails the request,
   `_explanation` describes a term as `field:address`;
-* not supported — rejected at mapping time: `version`, the range types, `dense_vector`, `completion`,
+* range types: a value is an object of `gt` / `gte` / `lt` / `lte` (any subset, read in order, `null` bounds,
+  open ends), for `ip_range` also a CIDR block; arrays of ranges; numbers given as strings and fractions of
+  integer bounds are coerced unless `coerce: false`; `date_range` reads its `format` and date math (no `now`),
+  rounding incomplete dates by the side of the bound. Exclusive bounds become inclusive as in ES (integers
+  step by one and wrap at the ends of the type, floating-point numbers step to the next number, addresses
+  fail past the first or last one); a range whose lower bound is above the upper one fails the document.
+  Parameters `coerce`, `index`, `doc_values`, `store`, `format` / `locale` (dates), `meta`, `copy_to` are
+  checked and printed as ES prints them. Queries: `range` with `relation` `intersects` (default), `within`,
+  `contains` (`format` and `time_zone` for dates), `term` (a point inside a range; for `ip_range` an address,
+  a CIDR block is refused as in ES), `terms`, `exists`, the `match` family, `query_string` and
+  `simple_query_string` terms and ranges; a document with several ranges matches by any one of them.
+  `prefix`, `wildcard`, `regexp`, fuzzy queries, sorting, `collapse`, `index.sort` and `index: false` searches
+  fail as in ES. `fields` prints every bound parsed by the type (dates by the mapping or the requested
+  format, a CIDR block with its address in canonical form) and lists ranges with a `null` bound under
+  `ignored_field_values`. Aggregations: `value_count`, `cardinality` and `missing` take the ranges of a
+  document as one value; `histogram` (numeric and date ranges) and `date_histogram` (date ranges) count a
+  document in every bucket one of its ranges covers, with `hard_bounds`; the other aggregations refuse the
+  field with the ES error. Scripts can ask `doc['f'].size()`; reading the value fails as in ES. Differences:
+  `docvalue_fields` is refused (ES prints the internal binary encoding as text, or fails, depending on the
+  bytes); a histogram over a range that is open or wider than 1,048,576 buckets fails with
+  `too_many_buckets_exception` (ES runs into its request circuit breaker, 429); `cardinality` above
+  `precision_threshold` is an estimate over different hashes than ES's; a multi-field under a range field and
+  `copy_to` fail every document that has a value (as in ES for `copy_to` and for sub-fields that cannot read
+  an object; a range-typed sub-field, which ES would index, fails too); `stored_fields` does not print
+  stored ranges; `_explanation` describes the query as `field:[from TO to]`; a `missing` parameter on the
+  `missing` aggregation is ignored where ES fails the request; `more_like_this` over a range field matches
+  nothing where ES fails the request; a year or year-month date of a bound that rounds up (`lte: 2020`)
+  rounds to the end of the year or month, as for `date` fields here, where ES rounds to the end of the
+  first day;
+* not supported — rejected at mapping time: `version`, `dense_vector`, `completion`,
   `join`, `rank_feature(s)`, `percolator`, `histogram`, the Cartesian `point`;
 * dynamic mapping as in ES (string → text + keyword(256), integer → long, fractional → float), `dynamic: false/strict`,
   `dynamic_templates` (`match`, `path_match`, `match_mapping_type`);
@@ -215,7 +245,8 @@ Limits (ES defaults): 4096 clauses per query (`indices.query.bool.max_clause_cou
 `sum`, `min`, `max`, `avg`, `value_count`, `stats`, `extended_stats` (`sigma`), `cardinality`
 (`precision_threshold`, HLL++ as in ES), `percentiles` (`percents`, `keyed`, `tdigest.compression`),
 `percentile_ranks`, `missing`, `histogram`, `date_histogram` (`fixed_interval`, `calendar_interval` minute…year,
-`time_zone` — offsets and IANA names with daylight saving, `format`, `extended_bounds`, `keyed`), `range`
+`time_zone` — offsets and IANA names with daylight saving, `format`, `extended_bounds`, `keyed`; `hard_bounds`
+on range fields only), `range`
 (`keyed`), `date_range` (date math, `format`, `time_zone`), `ip_range` (`from` / `to`, `mask`, `key`, `keyed`,
 `missing`), `ip_prefix` (`prefix_length`, `is_ipv6`, `append_prefix_length`, `keyed`, `min_doc_count`,
 `missing`), `composite` (sources `terms`, `histogram`,

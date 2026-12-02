@@ -901,6 +901,7 @@ impl Expander<'_> {
             FType::Date { .. } => crate::datemath::resolve(&json!(v), false, &self.opts.date).is_ok(),
             FType::Boolean => matches!(v, "true" | "false"),
             FType::Ip => crate::ip::parse(v).is_some() || (v.contains('/') && crate::ip::cidr(v).is_ok()),
+            FType::Range(kind) => crate::ranges::fits(f, kind, v, &self.opts.date),
             t if t.is_numeric() => v.trim().parse::<f64>().is_ok(),
             _ => true,
         }
@@ -934,7 +935,8 @@ impl Expander<'_> {
         if self.fits(f, v) {
             return Ok(Some(J::String(v.to_string())));
         }
-        if self.skip_misfits.get() {
+        // (a range field is skipped by any clause its value does not fit, as in Elasticsearch)
+        if self.skip_misfits.get() || matches!(f.ty, FType::Range(_)) {
             return Ok(None);
         }
         Err(EsError::new(
@@ -1067,6 +1069,7 @@ impl Expander<'_> {
                     lte: pick(&hi, true),
                     boost: 1.0,
                     date: o.date.clone(),
+                    relation: Default::default(),
                 }))
             })?,
             Node::Bool(clauses) => {

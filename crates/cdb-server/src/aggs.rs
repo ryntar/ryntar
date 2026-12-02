@@ -216,6 +216,8 @@ pub enum Kind {
         precision: u32,
         /// the values are keys of an `ip` field (set by `bind_ip`)
         ip: bool,
+        /// the request gives a `missing` value (a range field refuses it)
+        has_missing: bool,
     },
     ExtStats {
         field: String,
@@ -257,6 +259,11 @@ pub enum Kind {
         /// `extended_bounds`: the range empty buckets are generated for, beyond the data (instants for a
         /// date histogram)
         bounds: Option<(f64, f64)>,
+        /// `hard_bounds` (min, max): what the ranges of a range field are cut to before they are spread over
+        /// buckets (instants for a date histogram)
+        hard_bounds: (Option<f64>, Option<f64>),
+        /// the request gives a `missing` value (a range field refuses it)
+        has_missing: bool,
         keyed: bool,
     },
     Range {
@@ -1142,6 +1149,7 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                             .min(40_000),
                     ),
                     ip: false,
+                    has_missing: v.get("missing").is_some_and(|m| !m.is_null()),
                 },
                 "extended_stats" => {
                     let sigma = v.get("sigma").and_then(|x| x.as_f64()).unwrap_or(2.0);
@@ -1414,8 +1422,44 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                             }
                         }
                     };
+                    let hard_bounds = match v.get("hard_bounds") {
+                        None => (None, None),
+                        Some(b) => {
+                            let opts =
+                                crate::datemath::DateOpts::new(format.as_deref(), None).map_err(EsError::illegal)?;
+                            let side = |key: &str| -> EsResult<Option<f64>> {
+                                match b.get(key) {
+                                    None | Some(J::Null) => Ok(None),
+                                    Some(x) if !date => x
+                                        .as_f64()
+                                        .map(Some)
+                                        .ok_or_else(|| EsError::parsing("[hard_bounds] must be numbers")),
+                                    Some(x) => crate::datemath::resolve(x, false, &opts)
+                                        .map(|instant| Some(instant as f64))
+                                        .map_err(|e| EsError::new(400, "parse_exception", e)),
+                                }
+                            };
+                            (side("min")?, side("max")?)
+                        }
+                    };
+                    if let (Some((lo, hi)), true) = (bounds, v.get("hard_bounds").is_some()) {
+                        if hard_bounds.0.is_some_and(|min| lo < min) || hard_bounds.1.is_some_and(|max| hi > max) {
+                            let text = |x: Option<f64>| x.map_or("null".to_string(), |x| format!("{x:?}"));
+                            let given = |key: &str| v["extended_bounds"].get(key).filter(|x| !x.is_null()).map(|_| ());
+                            return Err(EsError::illegal(format!(
+                                "Extended bounds have to be inside hard bounds, hard bounds: [{}--{}], extended bounds: \
+                                 [{}--{}]",
+                                text(hard_bounds.0),
+                                text(hard_bounds.1),
+                                text(given("min").map(|_| lo)),
+                                text(given("max").map(|_| hi)),
+                            )));
+                        }
+                    }
                     Kind::Histogram {
                         field: field_of(v, k)?,
+                        hard_bounds,
+                        has_missing: v.get("missing").is_some_and(|m| !m.is_null()),
                         interval,
                         offset: v.get("offset").and_then(|x| x.as_f64()).unwrap_or(0.0) + cal_offset,
                         min_doc_count: num("min_doc_count").unwrap_or(0),
@@ -1764,7 +1808,17 @@ struct Prep {
     comp: Vec<Arc<Dv>>,
     /// a pipeline aggregation: computed after the reduce, nothing to collect per row
     skip: bool,
+    /// the columns of a range field. Such a field always has `multi` set — an empty structure when no row
+    /// of the segment has several ranges — so its rows leave the single-value path with the one check
+    /// that path already makes.
+    range: Option<Arc<RangeAgg>>,
     subs: Vec<Prep>,
+}
+
+/// The field of an aggregation on a range field, in one segment.
+struct RangeAgg {
+    kind: crate::ranges::RangeKind,
+    cols: crate::ranges::RangeCols,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -1800,6 +1854,8 @@ fn prep(d: &AggDef, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Prep> {
         }
         if matches!(f.ty, FType::Ip) {
             ip_field_check(d, f)?;
+        } else if let FType::Range(kind) = &f.ty {
+            range_field_check(d, f, kind)?;
         } else if let Kind::IpRange { .. } | Kind::IpPrefix { .. } = &d.kind {
             return Err(EsError::illegal(format!(
                 "Field [{}] of type [{}] is not supported for aggregation [{}]",
@@ -1823,6 +1879,16 @@ fn prep(d: &AggDef, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Prep> {
             .iter()
             .map(|(_, q)| Ok(ctx.eval(q, st, false)?.docs))
             .collect::<EsResult<_>>()?,
+        Kind::TopHits { sort, .. } => {
+            for s in sort {
+                if let crate::search::SortField::Field(name) = &s.field {
+                    if matches!(ctx.mapping.get(name).map(|f| &f.ty), Some(FType::Range(_))) {
+                        return Err(crate::ranges::no_sort(name));
+                    }
+                }
+            }
+            vec![]
+        }
         _ => vec![],
     };
     let const_key = (field_name == Some("_index")).then(|| TKey::S(Arc::from(ctx.index.name.as_str())));
@@ -1876,6 +1942,15 @@ fn prep(d: &AggDef, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Prep> {
                         f.path, ctx.index.name
                     )))
                 }
+                Some(f) if matches!(f.ty, FType::Range(_)) => {
+                    let agg = match (&d.kind, &s.kind) {
+                        (Kind::MultiTerms { .. }, _) => "multi_terms",
+                        (_, CompKind::Terms) => "terms",
+                        (_, CompKind::Histogram { .. }) => "histogram",
+                        _ => "date_histogram",
+                    };
+                    return Err(crate::ranges::no_such_agg(f, agg));
+                }
                 Some(f) if matches!(f.ty, FType::Ip) && !matches!(s.kind, CompKind::Terms) => {
                     let agg = if matches!(s.kind, CompKind::Histogram { .. }) {
                         "histogram"
@@ -1889,10 +1964,31 @@ fn prep(d: &AggDef, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Prep> {
             });
         }
     }
+    let range = match &field {
+        Some(f) => range_agg(f, st)?,
+        None => None,
+    };
+    let multi = match &range {
+        Some(_) => Some(
+            st.seg
+                .multi
+                .get(&field.as_ref().map_or(0, |f| f.col))
+                .cloned()
+                .unwrap_or_else(|| {
+                    Arc::new(crate::index::MultiCol {
+                        rows: Vec::new(),
+                        offs: vec![0],
+                        vals: crate::index::MvVals::I(Vec::new()),
+                    })
+                }),
+        ),
+        None => field.as_ref().and_then(|f| st.seg.multi.get(&f.col).cloned()),
+    };
     Ok(Prep {
         comp,
         skip: is_pipeline(&d.kind),
-        multi: field.as_ref().and_then(|f| st.seg.multi.get(&f.col).cloned()),
+        range,
+        multi,
         dv,
         field,
         docs,
@@ -2206,12 +2302,190 @@ fn collect_multi(
     ctx: &ShardCtx<'_>,
     st: &SegState,
 ) -> EsResult<()> {
+    if let Some(range) = p.range.clone() {
+        return collect_range(d, p, s, row, score, ctx, st, &range);
+    }
     collect_primary(d, p, s, row, score, ctx, st)?;
     if let Some(m) = p.multi.clone() {
         let range = m.range(row);
         if !range.is_empty() {
             collect_extra(d, p, s, row, score, ctx, st, &m, range)?;
         }
+    }
+    Ok(())
+}
+
+/// The columns of a field of an aggregation, when it is a range field.
+fn range_agg(f: &FieldDef, st: &SegState) -> EsResult<Option<Arc<RangeAgg>>> {
+    let FType::Range(kind) = &f.ty else { return Ok(None) };
+    Ok(Some(Arc::new(RangeAgg {
+        kind: kind.clone(),
+        cols: crate::ranges::RangeCols::open(st, f)?,
+    })))
+}
+
+/// What aggregations do with a range field, as in Elasticsearch: `value_count`, `cardinality` and `missing`
+/// see the ranges of a document as one value, a histogram takes numeric ranges and a date histogram date
+/// ranges; everything else refuses the field.
+#[cold]
+#[inline(never)]
+fn range_field_check(d: &AggDef, f: &FieldDef, kind: &crate::ranges::RangeKind) -> EsResult<()> {
+    use crate::ranges::RangeKind;
+    const NO_MISSING: &str =
+        "Can't apply missing values on a class org.elasticsearch.search.aggregations.support.ValuesSource$Range";
+    let name = match &d.kind {
+        Kind::Metric {
+            kind: MetricKind::ValueCount,
+            missing,
+            ..
+        } => {
+            crate::ranges::check_doc_values(f)?;
+            return match missing {
+                Some(_) => Err(EsError::illegal(NO_MISSING)),
+                None => Ok(()),
+            };
+        }
+        Kind::Cardinality { has_missing: true, .. } | Kind::Histogram { has_missing: true, .. } => {
+            crate::ranges::check_doc_values(f)?;
+            return Err(EsError::illegal(NO_MISSING));
+        }
+        Kind::Cardinality { .. } | Kind::Missing { .. } => return crate::ranges::check_doc_values(f),
+        Kind::Histogram { date, .. } => {
+            crate::ranges::check_doc_values(f)?;
+            return match (date, kind) {
+                (true, RangeKind::Date { .. }) => Ok(()),
+                (true, _) => Err(EsError::illegal(format!(
+                    "Expected date range type but found range type [{}]",
+                    kind.name()
+                ))),
+                (false, RangeKind::Ip) => Err(EsError::illegal(format!(
+                    "Expected numeric range type but found non-numeric range [{}]",
+                    kind.name()
+                ))),
+                (false, _) => Ok(()),
+            };
+        }
+        Kind::Metric { kind, .. } => match kind {
+            MetricKind::Sum => "sum",
+            MetricKind::Min => "min",
+            MetricKind::Max => "max",
+            MetricKind::Avg => "avg",
+            MetricKind::Stats | MetricKind::ValueCount => "stats",
+        },
+        Kind::Terms { .. } => "terms",
+        Kind::ExtStats { .. } => "extended_stats",
+        Kind::Percentiles { shape, ranks, .. } => match shape {
+            PctShape::Mad => "median_absolute_deviation",
+            PctShape::Boxplot => "boxplot",
+            _ if *ranks => "percentile_ranks",
+            _ => "percentiles",
+        },
+        Kind::Range { date: Some(_), .. } => "date_range",
+        Kind::Range { .. } => "range",
+        Kind::IpRange { .. } => "ip_range",
+        Kind::IpPrefix { .. } => "ip_prefix",
+        _ => return Ok(()),
+    };
+    Err(crate::ranges::no_such_agg(f, name))
+}
+
+/// A row of a range field. The ranges of a document are one value for `value_count` and `cardinality`; a
+/// histogram counts the document once in every bucket one of its ranges covers.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn collect_range(
+    d: &AggDef,
+    p: &mut Prep,
+    s: &mut St,
+    row: u32,
+    score: f32,
+    ctx: &ShardCtx<'_>,
+    st: &SegState,
+    range: &RangeAgg,
+) -> EsResult<()> {
+    match (&d.kind, &mut *s) {
+        (Kind::Metric { .. }, St::Met(m)) => {
+            if range.cols.has(row) {
+                m.count += 1;
+            }
+        }
+        (Kind::Cardinality { .. }, St::Card(set)) => {
+            if let Some(key) = range.cols.row_key(row) {
+                set.insert(TKey::S(key));
+            }
+        }
+        (
+            Kind::Histogram {
+                interval,
+                offset,
+                months,
+                zone,
+                hard_bounds,
+                ..
+            },
+            St::Hist(h, _),
+        ) => {
+            let mut spans = Vec::new();
+            range.cols.row_numbers(&range.kind, row, &mut spans);
+            let max = limits::MAX_SHARD_HISTOGRAM_BUCKETS;
+            // a zone cuts buckets on its wall clock
+            let local = |v: f64| match zone {
+                Some(z) => z.to_local(v as i64) as f64,
+                None => v,
+            };
+            // the bucket keys of the document, each once
+            let mut keys: Vec<i64> = Vec::new();
+            for (from, to) in spans {
+                let from = hard_bounds.0.map_or(from, |min| from.max(min));
+                let to = hard_bounds.1.map_or(to, |max| to.min(max));
+                if from > to {
+                    continue;
+                }
+                // (the smallest calendar bucket is a month of 28 days)
+                let width = if *months > 0 {
+                    *months as f64 * 28.0 * 86_400_000.0
+                } else {
+                    *interval
+                };
+                if !((to - from) / width < max as f64) {
+                    // an open range, or one too wide for the interval: Elasticsearch runs out of memory here
+                    return Err(limits::too_many_buckets(max));
+                }
+                if *months > 0 {
+                    let mut key = crate::util_fmt::month_floor(local(from) as i64, *months);
+                    let last = crate::util_fmt::month_floor(local(to) as i64, *months);
+                    while key <= last {
+                        keys.push(f2key(key as f64));
+                        key = crate::util_fmt::add_months(key, *months);
+                    }
+                } else {
+                    let mut index = ((local(from) - offset) / interval).floor();
+                    let last = ((local(to) - offset) / interval).floor();
+                    while index <= last {
+                        keys.push(f2key(index * interval + offset));
+                        index += 1.0;
+                    }
+                }
+            }
+            keys.sort_unstable();
+            keys.dedup();
+            for key in keys {
+                if h.len() >= max && !h.contains_key(&key) {
+                    return Err(limits::too_many_buckets(max));
+                }
+                let b = h.entry(key).or_insert_with(|| Bucket {
+                    count: 0,
+                    subs: d.subs.iter().map(new_state).collect(),
+                });
+                b.count += 1;
+                for (i, sd) in d.subs.iter().enumerate() {
+                    collect_one(sd, &mut p.subs[i], &mut b.subs[i], row, score, ctx, st)?;
+                }
+            }
+        }
+        // `missing`, which only asks whether the row has a value
+        _ => collect_primary(d, p, s, row, score, ctx, st)?,
     }
     Ok(())
 }
@@ -3753,6 +4027,7 @@ fn render(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                 format,
                 bounds,
                 keyed,
+                ..
             },
             St::Hist(h, _),
         ) => {
@@ -3803,7 +4078,17 @@ fn render(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                 entries = filled;
             }
             let _ = is_date(d, None);
-            let as_date = *date || matches!(ty(field), Some(FType::Date { .. }));
+            // a date range field prints keys as dates too, by the format of its mapping
+            let field_type = ty(field);
+            let numeric_key = !*date && matches!(field_type, Some(FType::Range(_)));
+            let (as_date, format) = match field_type {
+                Some(FType::Range(crate::ranges::RangeKind::Date { format: mapped })) => {
+                    let mapped = Some(mapped).filter(|m| !m.starts_with("strict_date_optional_time"));
+                    (true, format.clone().or(mapped))
+                }
+                Some(FType::Date { .. }) => (true, format.clone()),
+                _ => (*date, format.clone()),
+            };
             for (k, b) in entries {
                 if b.count < *min_doc_count {
                     continue;
@@ -3819,7 +4104,8 @@ fn render(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                         crate::datemath::format_date(format.as_deref(), instant, zone)
                     };
                     o.insert("key_as_string".into(), J::String(text));
-                    o.insert("key".into(), json!(instant));
+                    // (a numeric histogram over a date range keeps its fractional key)
+                    o.insert("key".into(), if numeric_key { json!(k) } else { json!(instant) });
                 } else {
                     o.insert("key".into(), json!(k));
                 }

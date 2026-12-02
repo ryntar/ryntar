@@ -1033,6 +1033,7 @@ impl Server {
             Some(m) => Mapping::from_json(m)?,
             None => Mapping::new(),
         };
+        mapping.check_index_sort(&settings.sort)?;
         if mapping.fields.len() > settings.total_fields_limit {
             return Err(EsError::illegal(format!(
                 "Limit of total fields [{}] has been exceeded",
@@ -2053,7 +2054,11 @@ impl Server {
             // ES wraps shard execution errors in search_phase_execution_exception
             if matches!(
                 e.typ.as_str(),
-                "illegal_argument_exception" | "script_exception" | "query_shard_exception"
+                "illegal_argument_exception"
+                    | "script_exception"
+                    | "query_shard_exception"
+                    | "null_pointer_exception"
+                    | "unsupported_operation_exception"
             ) {
                 EsError::shard_failure(e, targets.first().map(|t| t.index.name.as_str()).unwrap_or(""))
             } else {
@@ -6140,6 +6145,249 @@ mod server_tests {
         ] {
             assert_eq!(status(json!({"size": 0, "aggs": {"x": agg}})), 400, "{agg}");
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn range_fields() {
+        let (s, dir) = server();
+        let put = |path: &str, body: J| call(&s, "PUT", path, &body.to_string());
+        // parameters: unknown ones are refused, defaults are not printed, `coerce` is printed when given
+        let bad = |def: J| put("/bad", json!({"mappings": {"properties": {"r": def}}})).0;
+        assert_eq!(bad(json!({"type": "integer_range", "null_value": 1})), 400);
+        assert_eq!(bad(json!({"type": "ip_range", "format": "yyyy"})), 400);
+        assert_eq!(bad(json!({"type": "long_range", "coerce": "maybe"})), 400);
+        let sorted =
+            json!({"settings": {"index.sort.field": "r"}, "mappings": {"properties": {"r": {"type": "long_range"}}}});
+        assert_eq!(put("/bad", sorted).0, 400);
+        let (st, r) = put(
+            "/rg",
+            json!({"settings": {"number_of_shards": 2}, "mappings": {"properties": {
+                "ir": {"type": "integer_range", "index": true, "store": "false"},
+                "lr": {"type": "long_range", "coerce": true},
+                "fr": {"type": "float_range"},
+                "dt": {"type": "date_range", "format": "strict_date_optional_time||epoch_millis"},
+                "ipr": {"type": "ip_range"},
+                "ni": {"type": "double_range", "index": false},
+                "n": {"type": "long"}
+            }}}),
+        );
+        assert_eq!(st, 200, "{r}");
+        let p = &call(&s, "GET", "/rg/_mapping", "").1["rg"]["mappings"]["properties"];
+        assert_eq!(p["ir"], json!({"type": "integer_range"}));
+        assert_eq!(p["lr"], json!({"type": "long_range", "coerce": true}));
+        assert_eq!(p["dt"], json!({"type": "date_range"}));
+        assert_eq!(p["ni"], json!({"type": "double_range", "index": false}));
+
+        let docs = [
+            json!({"n": 1, "ir": {"gte": 1, "lte": 10}, "lr": {"gt": 5, "lt": 10}, "fr": {"gte": 1.5, "lt": 2.5},
+                   "dt": {"gte": "2020-01-01", "lte": "2020-12-31"}, "ipr": "10.0.0.0/8"}),
+            json!({"n": 2, "ir": {"gte": "5", "lte": "20"}, "ipr": {"gte": "192.168.0.1", "lte": "192.168.0.200"}}),
+            json!({"n": 3, "ir": [{"gte": 1, "lte": 2}, {"gte": 100, "lte": 200}],
+                   "ipr": ["::1/128", {"gt": "10.0.0.1", "lt": "10.0.0.9"}]}),
+            json!({"n": 4, "ir": {}, "lr": {"gte": null, "lte": 5}, "ipr": null, "dt": {"gt": "2020-06-01"}}),
+            json!({"n": 5, "fr": {"gte": -1, "lt": 0}, "ni": {"gte": 1, "lte": 2}}),
+        ];
+        for (i, d) in docs.iter().enumerate() {
+            // two segments per shard: the first documents are refreshed on their own
+            let refresh = if i == 2 || i == docs.len() - 1 {
+                "?refresh=true"
+            } else {
+                ""
+            };
+            let (st, r) = put(&format!("/rg/_doc/{}{refresh}", i + 1), d.clone());
+            assert_eq!(st, 201, "{r}");
+        }
+        // a value that is not a range fails the document
+        for d in [
+            json!({"ir": {"gte": 10, "lte": 5}}),
+            json!({"ir": {"gt": 5, "lt": 6}}),
+            json!({"ir": 5}),
+            json!({"ir": {"from": 1}}),
+            json!({"dt": {"gte": "now-1d"}}),
+            json!({"ipr": "10.0.0.1"}),
+            json!({"ipr": {"gt": "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"}}),
+        ] {
+            let (st, r) = put("/rg/_doc/x", d);
+            assert_eq!(
+                (st, &r["error"]["type"]),
+                (400, &json!("document_parsing_exception")),
+                "{r}"
+            );
+        }
+        assert_eq!(
+            call(&s, "GET", "/rg/_doc/2", "").1["_source"]["ir"],
+            json!({"gte": "5", "lte": "20"})
+        );
+
+        let search = |body: J| {
+            let (st, r) = call(&s, "POST", "/rg/_search", &body.to_string());
+            assert_eq!(st, 200, "{body} -> {r}");
+            r
+        };
+        let ids = |query: J| -> Vec<String> {
+            let r = search(json!({"query": query, "sort": ["n"], "_source": false, "size": 20}));
+            let hits = r["hits"]["hits"].as_array().unwrap();
+            hits.iter().map(|h| h["_id"].as_str().unwrap().to_string()).collect()
+        };
+        let status = |body: J| call(&s, "POST", "/rg/_search", &body.to_string()).0;
+        let none: [&str; 0] = [];
+        let checks = |merged: bool| {
+            // term: a point inside one of the ranges of the document
+            assert_eq!(ids(json!({"term": {"ir": 1}})), ["1", "3", "4"], "merged: {merged}");
+            assert_eq!(ids(json!({"term": {"ir": "150"}})), ["3", "4"]);
+            assert_eq!(ids(json!({"terms": {"ir": [20, 150]}})), ["2", "3", "4"]);
+            assert_eq!(ids(json!({"term": {"lr": 6}})), ["1"]);
+            assert_eq!(ids(json!({"term": {"lr": 5}})), ["4"]);
+            assert_eq!(ids(json!({"term": {"lr": 10}})), none);
+            // `lt 0` of a float range ends below both zeros
+            assert_eq!(ids(json!({"term": {"fr": 0}})), none);
+            assert_eq!(ids(json!({"term": {"fr": -0.5}})), ["5"]);
+            assert_eq!(ids(json!({"term": {"fr": 2.4999998}})), ["1"]);
+            // dates round by the side of the bound: `lte` to the end of the day, `gt` past it
+            assert_eq!(ids(json!({"term": {"dt": "2020-12-31T23:59:59.999Z"}})), ["1", "4"]);
+            assert_eq!(ids(json!({"term": {"dt": "2020-06-01T23:59:59.999Z"}})), ["1"]);
+            assert_eq!(ids(json!({"term": {"dt": "2020-06-02"}})), ["1", "4"]);
+            assert_eq!(ids(json!({"term": {"ipr": "10.0.0.2"}})), ["1", "3"]);
+            assert_eq!(ids(json!({"term": {"ipr": "10.0.0.1"}})), ["1"]);
+            assert_eq!(ids(json!({"match": {"ipr": "0:0::1"}})), ["3"]);
+            assert_eq!(ids(json!({"exists": {"field": "ipr"}})), ["1", "2", "3"]);
+            // range: by relation; a multi-valued document matches by any one of its ranges
+            assert_eq!(ids(json!({"range": {"ir": {"gte": 3, "lte": 4}}})), ["1", "4"]);
+            assert_eq!(
+                ids(json!({"range": {"ir": {"gte": 3, "lte": 4, "relation": "within"}}})),
+                none
+            );
+            assert_eq!(
+                ids(json!({"range": {"ir": {"gte": 0, "lte": 15, "relation": "WITHIN"}}})),
+                ["1", "3"]
+            );
+            assert_eq!(
+                ids(json!({"range": {"ir": {"gte": 0, "lte": 250, "relation": "within"}}})),
+                ["1", "2", "3"]
+            );
+            assert_eq!(
+                ids(json!({"range": {"ir": {"gte": 3, "lte": 4, "relation": "contains"}}})),
+                ["1", "4"]
+            );
+            assert_eq!(
+                ids(json!({"range": {"ir": {"gte": 1, "lte": 150, "relation": "contains"}}})),
+                ["4"]
+            );
+            assert_eq!(ids(json!({"range": {"ir": {"gt": 10, "lt": 11}}})), none);
+            assert_eq!(ids(json!({"range": {"ir": {"gt": 2147483647}}})), ["1", "2", "3", "4"]);
+            assert_eq!(
+                ids(json!({"range": {"ir": {"relation": "contains"}}})),
+                ["1", "2", "3", "4"]
+            );
+            assert_eq!(
+                ids(json!({"range": {"dt": {"gte": "01/07/2020", "lte": "01/07/2020", "format": "dd/MM/yyyy"}}})),
+                ["1", "4"]
+            );
+            assert_eq!(
+                ids(json!({"range": {"ipr": {"gte": "10.0.0.3", "lte": "10.0.0.4", "relation": "contains"}}})),
+                ["1", "3"]
+            );
+            assert_eq!(
+                ids(json!({"query_string": {"query": "ir:[11 TO 30] AND ipr:\"192.168.0.7\""}})),
+                ["2"]
+            );
+        };
+        checks(false);
+        // what is refused
+        for q in [
+            json!({"term": {"ir": 3.7}}),
+            json!({"term": {"ir": "abc"}}),
+            json!({"term": {"ipr": "10.0.0.0/30"}}),
+            json!({"term": {"ni": 1}}),
+            json!({"range": {"ir": {"gte": 11, "lte": 10}}}),
+            json!({"range": {"ir": {"gte": 1, "relation": "disjoint"}}}),
+            json!({"range": {"ir": {"gte": 1, "relation": "nearby"}}}),
+            json!({"range": {"dt": {"gte": "yesterday"}}}),
+            json!({"prefix": {"ir": "1"}}),
+            json!({"match": {"ir": {"query": 3, "fuzziness": 1}}}),
+        ] {
+            assert_eq!(status(json!({"query": q})), 400, "{q}");
+        }
+        assert_eq!(status(json!({"sort": ["ir"]})), 400);
+        assert_eq!(status(json!({"collapse": {"field": "ir"}})), 400);
+        assert_eq!(status(json!({"docvalue_fields": ["ir"]})), 400);
+        assert_eq!(status(json!({"fields": [{"field": "ir", "format": "0"}]})), 500);
+
+        // fields: every bound parsed and printed by the type; a range with a null bound is reported as ignored
+        let r = search(json!({"fields": ["ir", "lr", "fr", "dt", "ipr"], "sort": ["n"], "_source": false}));
+        let hit = |i: usize| &r["hits"]["hits"][i];
+        assert_eq!(
+            hit(0)["fields"],
+            json!({
+                "ir": [{"gte": 1, "lte": 10}],
+                "lr": [{"lt": 10, "gt": 5}],
+                "fr": [{"lt": 2.5, "gte": 1.5}],
+                "dt": [{"gte": "2020-01-01T00:00:00.000Z", "lte": "2020-12-31T00:00:00.000Z"}],
+                "ipr": ["10.0.0.0/8"]
+            })
+        );
+        assert_eq!(hit(1)["fields"]["ir"], json!([{"gte": 5, "lte": 20}]));
+        assert_eq!(
+            hit(2)["fields"]["ipr"],
+            json!(["::1/128", {"lt": "10.0.0.9", "gt": "10.0.0.1"}])
+        );
+        assert_eq!(
+            hit(3)["fields"],
+            json!({"ir": [{}], "dt": [{"gt": "2020-06-01T00:00:00.000Z"}]})
+        );
+        assert_eq!(hit(3)["ignored_field_values"], json!({"lr": [{"gte": null, "lte": 5}]}));
+
+        // aggregations: the ranges of a document are one value; a histogram counts it in every bucket it covers
+        let aggs = |a: J| search(json!({"size": 0, "aggs": a}))["aggregations"].clone();
+        let a = aggs(json!({
+            "v": {"value_count": {"field": "ir"}},
+            "c": {"cardinality": {"field": "ir"}},
+            "m": {"missing": {"field": "ir"}},
+            "h": {"histogram": {"field": "ir", "interval": 5, "hard_bounds": {"min": 0, "max": 20}}},
+            "d": {"date_histogram": {"field": "dt", "calendar_interval": "month",
+                                     "hard_bounds": {"min": "2020-11-01", "max": "2020-12-31"}}}
+        }));
+        assert_eq!(a["v"]["value"], 4);
+        assert_eq!(a["c"]["value"], 4);
+        assert_eq!(a["m"]["doc_count"], 1);
+        let counts = |name: &str| -> Vec<(J, u64)> {
+            let buckets = a[name]["buckets"].as_array().unwrap();
+            buckets
+                .iter()
+                .map(|b| (b["key"].clone(), b["doc_count"].as_u64().unwrap()))
+                .collect()
+        };
+        assert_eq!(
+            counts("h"),
+            [
+                (json!(0.0), 3),
+                (json!(5.0), 3),
+                (json!(10.0), 3),
+                (json!(15.0), 2),
+                (json!(20.0), 2)
+            ]
+        );
+        assert_eq!(
+            counts("d"),
+            [(json!(1604188800000i64), 2), (json!(1606780800000i64), 2)]
+        );
+        assert_eq!(a["d"]["buckets"][0]["key_as_string"], "2020-11-01T00:00:00.000Z");
+        for agg in [
+            json!({"terms": {"field": "ir"}}),
+            json!({"sum": {"field": "lr"}}),
+            json!({"histogram": {"field": "ipr", "interval": 5}}),
+            json!({"date_histogram": {"field": "ir", "fixed_interval": "1d"}}),
+            json!({"value_count": {"field": "ir", "missing": 1}}),
+            // an open range without hard bounds has no end of buckets
+            json!({"histogram": {"field": "ir", "interval": 5}}),
+        ] {
+            assert_eq!(status(json!({"size": 0, "aggs": {"x": agg}})), 400, "{agg}");
+        }
+
+        // the two columns and the further ranges of a document survive a merge
+        assert_eq!(call(&s, "POST", "/rg/_forcemerge?max_num_segments=1", "").0, 200);
+        checks(true);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

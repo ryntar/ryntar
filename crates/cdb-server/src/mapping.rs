@@ -32,6 +32,8 @@ pub enum FType {
     GeoShape,
     /// IPv4/IPv6 address: a keyword column of fixed-width keys in address order (see `ip`)
     Ip,
+    /// A range of numbers, dates or addresses: two columns, the inclusive bounds (see `ranges`)
+    Range(crate::ranges::RangeKind),
 }
 
 impl FType {
@@ -52,6 +54,7 @@ impl FType {
             FType::GeoPoint => "geo_point",
             FType::GeoShape => "geo_shape",
             FType::Ip => "ip",
+            FType::Range(kind) => kind.name(),
         }
     }
     /// Stored in a keyword (dictionary) column: keywords proper and `ip` keys.
@@ -80,7 +83,7 @@ pub struct FieldDef {
     pub path: String,
     pub ty: FType,
     /// Core column (doc values). geo_point has two columns: `col` (lat) and `col + 1` (lon);
-    /// geo_shape has four (min_lat, max_lat, min_lon, max_lon).
+    /// geo_shape has four (min_lat, max_lat, min_lon, max_lon); a range field has two (lower and upper bound).
     pub col: u32,
     /// For a multi-field: path of the parent field (values are taken from it).
     pub source_path: String,
@@ -323,17 +326,20 @@ impl Mapping {
             "flattened" => FType::Keyword { ignore_above: None },
             "token_count" => FType::Integer,
             "object" | "nested" | "binary" | "alias" => return Ok(None),
-            other => {
-                return Err(EsError::mapper_parsing(format!(
-                    "No handler for type [{other}] declared on field [{path}]"
-                )))
-            }
+            other => match crate::ranges::RangeKind::of_type(other, || date_format(v)) {
+                Some(kind) => FType::Range(kind),
+                None => {
+                    return Err(EsError::mapper_parsing(format!(
+                        "No handler for type [{other}] declared on field [{path}]"
+                    )))
+                }
+            },
         }))
     }
 
     fn cols_for(ty: &FType) -> u32 {
         match ty {
-            FType::GeoPoint => 2,
+            FType::GeoPoint | FType::Range(_) => 2,
             FType::GeoShape => 4,
             _ => 1,
         }
@@ -550,6 +556,9 @@ impl Mapping {
             }
             if declared == "ip" {
                 ip_options(path, o, &mut def.extra)?;
+            }
+            if let FType::Range(kind) = &def.ty {
+                crate::ranges::mapping_options(path, kind, o, &mut def.extra)?;
             }
             if declared == "scaled_float" && def.scaling.is_none() {
                 return Err(EsError::mapper_parsing(
@@ -779,6 +788,16 @@ impl Mapping {
         self.fields.get(path)
     }
 
+    /// Checks the fields of `index.sort.field` against the mapping: a range field has no order.
+    pub fn check_index_sort(&self, sort: &[(String, bool)]) -> EsResult<()> {
+        for (field, _) in sort {
+            if matches!(self.get(field).map(|f| &f.ty), Some(FType::Range(_))) {
+                return Err(crate::ranges::no_sort(field));
+            }
+        }
+        Ok(())
+    }
+
     /// Fields matching a pattern (`desc_*`, `metric_name._2gram`).
     pub fn matching(&self, pattern: &str) -> Vec<&FieldDef> {
         if !pattern.contains('*') {
@@ -826,7 +845,9 @@ impl Mapping {
                 FType::SearchAsYouType { analyzer } if analyzer != "standard" => {
                     def.insert("analyzer".into(), json!(analyzer));
                 }
-                FType::Date { format } if format != "strict_date_optional_time||epoch_millis" => {
+                FType::Date { format } | FType::Range(crate::ranges::RangeKind::Date { format })
+                    if format != "strict_date_optional_time||epoch_millis" =>
+                {
                     def.insert("format".into(), json!(format));
                 }
                 _ => {}

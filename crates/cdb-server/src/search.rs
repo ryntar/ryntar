@@ -947,6 +947,7 @@ fn key_sources(specs: &[SortSpec], ctx: &ShardCtx<'_>, st: &SegState) -> EsResul
                         "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [{name}] in order to load field data by uninverting the inverted index. Note that this can use significant memory."
                     )));
                 }
+                Some(f) if matches!(f.ty, FType::Range(_)) => return Err(crate::ranges::no_sort(name)),
                 Some(f) => {
                     let dv = st.seg.dv(f.col)?;
                     let multi = st.seg.multi.get(&f.col);
@@ -2540,11 +2541,13 @@ pub fn fetch(targets: &[Target], page: &[Cand], req: &SearchReq, specs: &[SortSp
             }
         }
         let mut fields = Map::new();
+        // values of requested fields that cannot be presented
+        let mut ignored = Map::new();
         if extras || !req.script_fields.is_empty() || req.collapse.is_some() || req.explain {
             let mapping = t.index.mapping();
             if let Some(src) = &parsed {
-                crate::hitfields::source_fields(&mapping, src, &req.fields, false, &mut fields)?;
-                crate::hitfields::source_fields(&mapping, src, &req.docvalue_fields, true, &mut fields)?;
+                crate::hitfields::source_fields(&mapping, src, &req.fields, false, &mut fields, &mut ignored)?;
+                crate::hitfields::source_fields(&mapping, src, &req.docvalue_fields, true, &mut fields, &mut ignored)?;
             }
             if !req.script_fields.is_empty() || req.explain {
                 let ctx = ShardCtx::new(&t.index, &t.snap, &mapping, true);
@@ -2569,6 +2572,9 @@ pub fn fetch(targets: &[Target], page: &[Cand], req: &SearchReq, specs: &[SortSp
         }
         if !fields.is_empty() {
             h.insert("fields".into(), J::Object(fields));
+        }
+        if !ignored.is_empty() {
+            h.insert("ignored_field_values".into(), J::Object(ignored));
         }
         if !named.is_empty() {
             let mapping = t.index.mapping();

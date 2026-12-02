@@ -22,6 +22,8 @@ enum Col {
     Str(Arc<Dv>, Option<Arc<MultiCol>>),
     /// `ip` keys, read as the addresses they stand for
     Ip(Arc<Dv>, Option<Arc<MultiCol>>),
+    /// the lower bounds of a range field: a script can ask whether a document has a value, not read it
+    Range(Arc<Dv>, String),
 }
 
 impl SegBinding {
@@ -40,6 +42,7 @@ impl SegBinding {
                             crate::ip::check_doc_values(f)?;
                             Col::Ip(dv, mv)
                         }
+                        FType::Range(_) => Col::Range(dv, f.path.clone()),
                         FType::Boolean => Col::Bool(dv, mv),
                         _ => Col::Num(dv, mv),
                     }
@@ -84,6 +87,7 @@ impl DocView for RowDoc<'_> {
             Col::Bool(dv, _) => dv.i64(r).map_or(Val::Null, |x| Val::Bool(x != 0)),
             Col::Str(dv, _) => dv.str(r).map_or(Val::Null, |s| Val::Str(s.to_string())),
             Col::Ip(dv, _) => dv.str(r).map_or(Val::Null, |s| Val::Str(crate::ip::key_text(s))),
+            Col::Range(_, path) => return Err(crate::ranges::no_script_values(path)),
             Col::Unmapped | Col::Text => Val::Null,
         })
     }
@@ -97,6 +101,8 @@ impl DocView for RowDoc<'_> {
                     0
                 }
             }
+            // (the ranges of a document are one value)
+            Col::Range(dv, _) => dv.has(self.row as usize) as usize,
             Col::Unmapped | Col::Text => 0,
         })
     }
@@ -269,6 +275,7 @@ fn typed_value(f: &FieldDef, v: &J, format: Option<&str>) -> Option<J> {
         }
         FType::GeoShape => v.clone(),
         FType::Ip => J::String(crate::ip::format(&crate::ip::parse(v.as_str()?)?)),
+        FType::Range(kind) => crate::ranges::fetch_value(f, kind, v, format)?,
     })
 }
 
@@ -283,12 +290,14 @@ fn source_path(f: &FieldDef) -> &str {
 
 /// `fields`: values of the requested fields read from `_source` and presented by their mapped type. Every value
 /// is an array. `sorted` gives `docvalue_fields` semantics: values in doc-values order, text fields refused.
+/// Values that cannot be presented (a range with a `null` bound) go to `ignored`, as they are in `_source`.
 pub fn source_fields(
     mapping: &Mapping,
     src: &J,
     reqs: &[FieldReq],
     doc_values: bool,
     out: &mut Map<String, J>,
+    ignored: &mut Map<String, J>,
 ) -> EsResult<()> {
     for r in reqs {
         for f in mapping.matching(&r.pattern) {
@@ -319,6 +328,10 @@ pub fn source_fields(
                 if doc_values {
                     crate::ip::check_doc_values(f)?;
                 }
+            }
+            if let FType::Range(kind) = &f.ty {
+                crate::ranges::fetch(f, kind, src, r.format.as_deref(), doc_values, out, ignored)?;
+                continue;
             }
             let mut raw = Vec::new();
             if matches!(f.ty, FType::GeoPoint | FType::GeoShape) {
@@ -705,7 +718,7 @@ mod tests {
             format: None,
         }];
         let mut out = Map::new();
-        source_fields(&mapping, &src, &all, false, &mut out).unwrap();
+        source_fields(&mapping, &src, &all, false, &mut out, &mut Map::new()).unwrap();
         assert_eq!(
             J::Object(out),
             json!({
@@ -734,7 +747,7 @@ mod tests {
             },
         ];
         let mut out = Map::new();
-        source_fields(&mapping, &src, &reqs, true, &mut out).unwrap();
+        source_fields(&mapping, &src, &reqs, true, &mut out, &mut Map::new()).unwrap();
         assert_eq!(
             J::Object(out),
             json!({"k": ["a", "b"], "n": [3, 5, 7], "d": ["86400000", "1767312000000"], "t.raw": ["Hello"]})
@@ -743,7 +756,7 @@ mod tests {
             pattern: "t".into(),
             format: None,
         }];
-        assert!(source_fields(&mapping, &src, &text, true, &mut Map::new()).is_err());
+        assert!(source_fields(&mapping, &src, &text, true, &mut Map::new(), &mut Map::new()).is_err());
     }
 
     #[test]

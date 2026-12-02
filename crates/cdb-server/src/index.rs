@@ -32,6 +32,9 @@ pub enum Val {
     Geo(f64, f64),
     /// geo_shape: bounding rectangle (min_lat, max_lat, min_lon, max_lon) and the rings themselves (lon, lat)
     Shape([f64; 4], Arc<Vec<Vec<Vec<(f64, f64)>>>>),
+    /// a value of a range field, lower and upper bound, until the document is complete: the bounds then go
+    /// to the two columns of the field (see `ranges::split_columns`)
+    Range(Box<[Val; 2]>),
 }
 
 /// Parsed document: doc-values by column and ignored fields
@@ -43,6 +46,8 @@ pub struct ParsedDoc {
     /// the further values of multi-valued fields, ascending within a column
     pub extra: Vec<(u32, Val)>,
     pub ignored: Vec<String>,
+    /// the document has values of range fields, still as [`Val::Range`]
+    pub ranges: bool,
     /// a column received values from several places (`copy_to`, the keys of a flattened object): the values
     /// have to be regrouped before the document is stored
     mixed: bool,
@@ -89,6 +94,7 @@ impl Val {
             (Val::I(x), Val::I(y)) => x.cmp(y),
             (Val::F(x), Val::F(y)) => x.total_cmp(y),
             (Val::S(x), Val::S(y)) => x.as_bytes().cmp(y.as_bytes()),
+            (Val::Range(x), Val::Range(y)) => Val::cmp_scalar(&x[0], &y[0]).then_with(|| Val::cmp_scalar(&x[1], &y[1])),
             _ => std::cmp::Ordering::Equal,
         }
     }
@@ -1167,6 +1173,7 @@ impl Index {
                 let known = self.mapping().get(&path).is_some();
                 if !known {
                     if let J::Object(o) = v {
+                        let mut as_field = false;
                         if self.mapping().objects.contains(&path)
                             || !self.mapping().fields.keys().any(|f| f.starts_with(&format!("{path}.")))
                         {
@@ -1176,9 +1183,15 @@ impl Index {
                                 .map_err(|_| EsError::new(500, "exception", "mapping lock"))?;
                             if !m.objects.contains(&path) {
                                 m.dynamic_field(&path, v)?;
+                                // a dynamic template may map the object as a field that is written as one
+                                as_field = m.get(&path).is_some();
                             }
                         }
-                        stack.push((path, o));
+                        if as_field {
+                            self.index_value(&path, v, &mut out)?;
+                        } else {
+                            stack.push((path, o));
+                        }
                         continue;
                     }
                     if v.is_null() {
@@ -1205,6 +1218,12 @@ impl Index {
                                 .map_err(|_| EsError::new(500, "exception", "mapping lock"))?;
                             if !m.objects.contains(&path) {
                                 m.dynamic_field(&path, probe)?;
+                                if m.get(&path).is_some() {
+                                    // mapped by a dynamic template as a field that is written as an object
+                                    drop(m);
+                                    self.index_value(&path, v, &mut out)?;
+                                    continue;
+                                }
                             }
                         }
                         for item in items {
@@ -1238,7 +1257,10 @@ impl Index {
                 if let J::Object(o) = v {
                     // an object in place of a declared field (geo_point/geo_shape are parsed below)
                     let ty = self.mapping().get(&path).map(|f| f.ty.clone());
-                    if !matches!(ty, Some(FType::GeoPoint | FType::GeoShape | FType::Ip)) {
+                    if !matches!(
+                        ty,
+                        Some(FType::GeoPoint | FType::GeoShape | FType::Ip | FType::Range(_))
+                    ) {
                         stack.push((path, o));
                         continue;
                     }
@@ -1263,6 +1285,9 @@ impl Index {
         }
         if flattened || out.mixed {
             out.regroup()?;
+        }
+        if out.ranges {
+            crate::ranges::split_columns(&mut out);
         }
         Ok(out)
     }
@@ -1336,6 +1361,9 @@ impl Index {
             .collect();
         let f = f.clone();
         drop(mapping);
+        if let FType::Range(kind) = &f.ty {
+            return crate::ranges::index_value(&f, kind, v, !subs.is_empty(), out);
+        }
         // an explicit null is indexed as the field's `null_value`, if it has one
         let null = f.null_value.as_ref();
         let values: Vec<&J> = match v {
@@ -1917,10 +1945,12 @@ impl Index {
             .values()
             .filter(|f| !f.ty.is_text() && f.alias_of.is_none())
         {
-            let ncols = match d.ty {
-                FType::GeoPoint => 2,
-                FType::GeoShape => 4,
-                _ => 1,
+            // (a range field is two columns of its bounds' type)
+            let (ncols, ty) = match &d.ty {
+                FType::GeoPoint => (2, &d.ty),
+                FType::GeoShape => (4, &d.ty),
+                FType::Range(kind) => (2, kind.column_type()),
+                ty => (1, ty),
             };
             for k in 0..ncols {
                 let col = d.col + k;
@@ -1933,7 +1963,7 @@ impl Index {
                 // the multi-value structures of the inputs for this column (none for most columns)
                 let mvs: Vec<Option<&Arc<MultiCol>>> = segs.iter().map(|st| st.seg.multi.get(&col)).collect();
                 let has_mv = mvs.iter().any(|m| m.is_some());
-                match &d.ty {
+                match ty {
                     FType::Keyword { .. } | FType::Ip => {
                         let mut sv = StrVec::with_capacity(n, 0);
                         for &(si, r) in &rows {
@@ -2138,12 +2168,18 @@ impl Index {
         )?;
         // columns by mapping fields
         let mapping = self.mapping();
-        let defs: Vec<FieldDef> = mapping
+        let mut defs: Vec<FieldDef> = Vec::new();
+        for f in mapping
             .fields
             .values()
             .filter(|f| !f.ty.is_text() && f.alias_of.is_none())
-            .cloned()
-            .collect();
+        {
+            match &f.ty {
+                // a range field is written as the two columns of its bounds
+                FType::Range(kind) => crate::ranges::push_column_defs(f, kind, &mut defs),
+                _ => defs.push(f.clone()),
+            }
+        }
         drop(mapping);
         let mut col_rows: HashMap<u32, Vec<Option<&Val>>> = HashMap::new();
         for (row, &i) in order.iter().enumerate() {
