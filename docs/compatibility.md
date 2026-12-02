@@ -240,6 +240,25 @@ Used by `script_fields`, `_script` sorting, `bucket_script`, the `script` and `s
 `function_score` and `terms_set`. Anything else is a "not supported" error. A script is limited to 65535 characters
 (`script.max_size_in_bytes`) and 200 levels of nesting.
 
+## Ingest pipelines
+
+`PUT` / `GET` / `DELETE _ingest/pipeline/{id}` (wildcards, `if_version`, creation and modification times; a pipeline
+that an index names as its default or final pipeline cannot be deleted), `_simulate` with an inline or a stored
+pipeline. Pipelines run on `_bulk` (request-level and per-action `pipeline`) and on single-document indexing:
+`?pipeline=`, `index.default_pipeline`, `index.final_pipeline`, `_none`; a pipeline may change `_index` and `_id`
+or drop the document. Stored in the cluster state in cluster mode.
+
+Processors: `set`, `remove` (`keep`), `rename`, `lowercase`, `uppercase`, `trim`, `convert`, `split`, `join`,
+`append`, `gsub`, `sort`, `json`, `kv`, `urldecode`, `html_strip`, `bytes`, `date`, `dissect`, `csv`,
+`dot_expander`, `fail`, `drop`, `script`, `foreach`, `pipeline`; `if` conditions, `on_failure`, `ignore_failure`,
+`ignore_missing`, `{{field}}` templates. Compared with Elasticsearch through `_simulate` on 92 processor
+configurations (88 agree; the rest are the processors listed below and the type of one JSON parse error) and
+through indexing with every way of naming a pipeline.
+
+Not implemented (a pipeline that uses one is refused): `grok`, `geoip`, `user_agent`, `fingerprint`, `uri_parts`,
+`community_id`, `registered_domain`, `network_direction`, `redact`, `reroute`, `enrich`, `inference`, `attachment`,
+`circle`, `set_security_user`.
+
 ## Text analysis
 
 Analyzers: `standard`, `simple`, `stop`, `whitespace`, `keyword`, `english`, `russian`, `german`, `spanish`,

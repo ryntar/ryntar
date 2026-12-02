@@ -250,6 +250,33 @@ fn map_string(doc: &mut J, cfg: &J, kind: &str, f: impl Fn(&str) -> EsResult<J>)
     set(doc, opt_str(cfg, "target_field").unwrap_or(field), out)
 }
 
+/// A replacement string of Java's `Matcher.replaceAll` in the syntax of the regex crate: `$1` and `${name}`
+/// are groups (a group number takes digits only), a backslash makes the next character literal.
+fn java_replacement(java: &str) -> String {
+    let mut out = String::with_capacity(java.len() + 8);
+    let mut chars = java.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some('$') => out.push_str("$$"),
+                Some(other) => out.push(other),
+                None => {}
+            },
+            '$' if chars.peek().is_some_and(|d| d.is_ascii_digit()) => {
+                out.push_str("${");
+                while let Some(d) = chars.next_if(|d| d.is_ascii_digit()) {
+                    out.push(d);
+                }
+                out.push('}');
+            }
+            '$' if chars.peek() == Some(&'{') => out.push('$'),
+            '$' => out.push_str("$$"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 fn convert(v: &J, to: &str, field: &str) -> EsResult<J> {
     let fail = || failed(format!("unable to convert [{}] to {to}", text(v)));
     let s = text(v);
@@ -295,6 +322,13 @@ fn convert(v: &J, to: &str, field: &str) -> EsResult<J> {
                 J::String(s)
             }
         }
+        // an address is checked and left as it is written
+        "ip" => {
+            if s.parse::<std::net::IpAddr>().is_err() {
+                return Err(failed(format!("'{s}' is not an IP string literal.")));
+            }
+            v.clone()
+        }
         other => {
             return Err(bad(format!(
                 "[type] type [{other}] not supported, cannot convert field [{field}].",
@@ -330,9 +364,11 @@ fn dissect(pattern: &str, input: &str, sep: &str) -> EsResult<Vec<(String, Strin
     let mut out: Vec<(String, String)> = Vec::new();
     let mut pos = 0usize;
     let mismatch = || {
-        failed(format!(
-            "Unable to find match for dissect pattern: {pattern} against source: {input}"
-        ))
+        EsError::new(
+            400,
+            "find_match",
+            format!("Unable to find match for dissect pattern: {pattern} against source: {input}"),
+        )
     };
     let mut i = 0;
     while i < parts.len() {
@@ -435,7 +471,7 @@ fn run_processors(list: &[J], doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                             return Ok(Step::Drop);
                         }
                     }
-                    None => return Err(e.with_processor(kind)),
+                    None => return Err(e),
                 }
             }
         }
@@ -456,7 +492,13 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             if !flag(cfg, "override", true) && get(doc, &field).is_some_and(|v| !v.is_null()) {
                 return Ok(Step::Next);
             }
-            if flag(cfg, "ignore_empty_value", false) && (value.is_null() || value.as_str() == Some("")) {
+            // only a value that was computed can come out empty: a template or a copied field
+            let computed = cfg.get("copy_from").is_some()
+                || cfg
+                    .get("value")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|v| v.contains("{{"));
+            if computed && flag(cfg, "ignore_empty_value", false) && (value.is_null() || value.as_str() == Some("")) {
                 return Ok(Step::Next);
             }
             set(doc, &field, value)?;
@@ -469,7 +511,10 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                     _ => vec![],
                 };
                 if let Some(src) = doc["_source"].as_object_mut() {
-                    src.retain(|k, _| keep.iter().any(|f| f == k || f.starts_with(&format!("{k}."))));
+                    // fields are removed by path, and a key with a dot in it is not reachable as one
+                    src.retain(|k, _| {
+                        k.contains('.') || keep.iter().any(|f| f == k || f.starts_with(&format!("{k}.")))
+                    });
                 }
                 return Ok(Step::Next);
             }
@@ -572,9 +617,7 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
         "gsub" => {
             let re = regex::Regex::new(need_str(kind, cfg, "pattern")?)
                 .map_err(|e| bad(format!("[pattern] Invalid regex pattern. {e}")))?;
-            let replacement = need_str(kind, cfg, "replacement")?
-                .replace("$", "$$")
-                .replace("\\", "$");
+            let replacement = java_replacement(need_str(kind, cfg, "replacement")?);
             map_string(doc, cfg, kind, |s| {
                 Ok(J::String(re.replace_all(s, replacement.as_str()).into_owned()))
             })?
@@ -677,7 +720,8 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             }
             let ms = parsed.ok_or_else(|| failed(format!("unable to parse date [{}]", text(&v))))?;
             let out_format = opt_str(cfg, "output_format");
-            let rendered = crate::datemath::format_date(out_format, ms, &crate::tz::Zone::UTC);
+            let rendered =
+                crate::datemath::format_date(Some(out_format.unwrap_or("yyyy-MM-dd'T'HH:mm:ss.SSSXXX")), ms, &zone);
             set(
                 doc,
                 opt_str(cfg, "target_field").unwrap_or("@timestamp"),
@@ -736,9 +780,11 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                 }
                 None if flag(cfg, "ignore_missing_pipeline", false) => {}
                 None => {
-                    return Err(failed(format!(
-                        "Pipeline processor configured for non-existent pipeline [{name}]"
-                    )))
+                    return Err(EsError::new(
+                        500,
+                        "illegal_state_exception",
+                        format!("Pipeline processor configured for non-existent pipeline [{name}]"),
+                    ))
                 }
             }
         }
@@ -992,6 +1038,27 @@ fn validate(def: &J) -> EsResult<()> {
             if !cfg.is_object() {
                 return Err(bad(format!("processor [{kind}] must be configured with an object")));
             }
+            // a processor is checked when the pipeline is stored, not when a document reaches it
+            let required: &[&str] = match kind.as_str() {
+                "set" | "lowercase" | "uppercase" | "trim" | "html_strip" | "urldecode" | "bytes" | "json" | "sort"
+                | "dot_expander" => &["field"],
+                "rename" => &["field", "target_field"],
+                "split" | "join" => &["field", "separator"],
+                "append" => &["field", "value"],
+                "gsub" => &["field", "pattern", "replacement"],
+                "convert" => &["field", "type"],
+                "date" => &["field", "formats"],
+                "dissect" => &["field", "pattern"],
+                "kv" => &["field", "field_split", "value_split"],
+                "csv" => &["field", "target_fields"],
+                "fail" => &["message"],
+                "pipeline" => &["name"],
+                "foreach" => &["field", "processor"],
+                _ => &[],
+            };
+            if let Some(missing) = required.iter().find(|k| cfg.get(**k).is_none_or(|v| v.is_null())) {
+                return Err(bad(format!("[{missing}] required property is missing")).with_processor(kind));
+            }
             if let Some(c) = cfg.get("if").and_then(|x| x.as_str()) {
                 crate::painless::compile(c)?;
             }
@@ -1113,6 +1180,26 @@ pub fn route(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> 
                     )));
                 }
             }
+            // the times it was first stored and last changed are kept with it
+            let mut body = body;
+            let now = crate::util::now_ms() as u64;
+            let stored = srv.meta("pipelines").get(*id).cloned();
+            // storing the same definition again changes nothing
+            if let Some(mut same) = stored.clone() {
+                if let Some(o) = same.as_object_mut() {
+                    o.remove("created_date_millis");
+                    o.remove("modified_date_millis");
+                }
+                if same == body {
+                    return ok(json!({"acknowledged": true}));
+                }
+            }
+            let created = stored
+                .as_ref()
+                .and_then(|p| p["created_date_millis"].as_u64())
+                .unwrap_or(now);
+            body["created_date_millis"] = json!(created);
+            body["modified_date_millis"] = json!(now);
             srv.meta_put("pipelines", id, body)?;
             ok(json!({"acknowledged": true}))
         }
@@ -1140,6 +1227,28 @@ pub fn route(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> 
                     "resource_not_found_exception",
                     format!("pipeline [{pattern}] is missing"),
                 ));
+            }
+            // a pipeline an index names in its settings cannot be deleted
+            for n in &names {
+                for (setting, what) in [("index.default_pipeline", "default"), ("index.final_pipeline", "final")] {
+                    let users: Vec<String> = srv
+                        .cat()
+                        .indices
+                        .iter()
+                        .filter(|(_, i)| {
+                            i.settings
+                                .read()
+                                .is_ok_and(|s| s.raw.get(setting).and_then(|v| v.as_str()) == Some(n.as_str()))
+                        })
+                        .map(|(name, _)| name.clone())
+                        .collect();
+                    if let Some(first) = users.first() {
+                        return Err(EsError::illegal(format!(
+                            "pipeline [{n}] cannot be deleted because it is the {what} pipeline for {} index(es) including [{first}]",
+                            users.len()
+                        )));
+                    }
+                }
             }
             for n in names {
                 srv.meta_delete("pipelines", &n)?;
