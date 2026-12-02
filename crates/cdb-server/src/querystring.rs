@@ -892,6 +892,12 @@ impl Expander<'_> {
                 out.len()
             )));
         }
+        // a vector field among the default fields, named and not lenient, refuses every word
+        if field.is_none() && !self.skip_misfits.get() {
+            if let Some((f, _)) = out.iter().find(|(f, _)| matches!(f.ty, FType::DenseVector(_))) {
+                return Err(crate::vectors::no_query(f, "match"));
+            }
+        }
         Ok(out)
     }
 
@@ -902,6 +908,8 @@ impl Expander<'_> {
             FType::Boolean => matches!(v, "true" | "false"),
             FType::Ip => crate::ip::parse(v).is_some() || (v.contains('/') && crate::ip::cidr(v).is_ok()),
             FType::Range(kind) => crate::ranges::fits(f, kind, v, &self.opts.date),
+            // nothing is a term of a vector
+            FType::DenseVector(_) => false,
             t if t.is_numeric() => v.trim().parse::<f64>().is_ok(),
             _ => true,
         }
@@ -935,8 +943,8 @@ impl Expander<'_> {
         if self.fits(f, v) {
             return Ok(Some(J::String(v.to_string())));
         }
-        // (a range field is skipped by any clause its value does not fit, as in Elasticsearch)
-        if self.skip_misfits.get() || matches!(f.ty, FType::Range(_)) {
+        // (range and vector fields are skipped by any clause whose value does not fit, as in Elasticsearch)
+        if self.skip_misfits.get() || matches!(f.ty, FType::Range(_) | FType::DenseVector(_)) {
             return Ok(None);
         }
         Err(EsError::new(

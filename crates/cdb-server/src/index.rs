@@ -9,6 +9,7 @@ use crate::error::{EsError, EsResult};
 use crate::mapping::{FType, FieldDef, Mapping, Settings};
 use crate::text::{TextField, TextVals};
 use crate::util;
+use crate::vectors::{VecCol, VecDir};
 use cdb_codec::compress::{self, Compression};
 use cdb_codec::Bitmap;
 use cdb_engine::scan::{Pred, SegmentView};
@@ -35,6 +36,8 @@ pub enum Val {
     /// a value of a range field, lower and upper bound, until the document is complete: the bounds then go
     /// to the two columns of the field (see `ranges::split_columns`)
     Range(Box<[Val; 2]>),
+    /// the vector of a `dense_vector` field, in its stored form
+    Vector(Arc<crate::vectors::VecVal>),
 }
 
 /// Parsed document: doc-values by column and ignored fields
@@ -309,20 +312,24 @@ fn sorted_dict<'a>(values: impl Iterator<Item = &'a [u8]>) -> Vec<&'a [u8]> {
 /// Multi-value structures of a segment by column.
 pub type MultiCols = HashMap<u32, Arc<MultiCol>>;
 
-/// Segment meta file: `SegMeta`, then — only when the segment has multi-valued rows — the multi-value
-/// structures. Files written before multi-valued fields existed simply end after the first part.
-fn encode_meta(meta: &SegMeta, multi: &MultiCols) -> EsResult<Vec<u8>> {
+/// Segment meta file: `SegMeta`, then — only when the segment has multi-valued rows or vectors — the
+/// multi-value structures, then — only when it has vectors — the directory of its vector file. Files written
+/// before these existed simply end earlier.
+fn encode_meta(meta: &SegMeta, multi: &MultiCols, vectors: &[VecDir]) -> EsResult<Vec<u8>> {
     let e = |e: bincode::Error| EsError::new(500, "exception", e.to_string());
     let mut out = bincode::serialize(meta).map_err(e)?;
-    if !multi.is_empty() {
+    if !multi.is_empty() || !vectors.is_empty() {
         let mut cols: Vec<(u32, &MultiCol)> = multi.iter().map(|(c, m)| (*c, &**m)).collect();
         cols.sort_by_key(|c| c.0);
         out.extend(bincode::serialize(&cols).map_err(e)?);
     }
+    if !vectors.is_empty() {
+        out.extend(bincode::serialize(vectors).map_err(e)?);
+    }
     Ok(out)
 }
 
-fn decode_meta(raw: &[u8], base: &str) -> EsResult<(SegMeta, MultiCols)> {
+fn decode_meta(raw: &[u8], base: &str) -> EsResult<(SegMeta, MultiCols, Vec<VecDir>)> {
     let bad = |e: bincode::Error| EsError::new(500, "corrupt_index_exception", format!("segment meta [{base}]: {e}"));
     let mut cur = std::io::Cursor::new(raw);
     let meta: SegMeta = bincode::deserialize_from(&mut cur).map_err(bad)?;
@@ -340,7 +347,11 @@ fn decode_meta(raw: &[u8], base: &str) -> EsResult<(SegMeta, MultiCols)> {
             multi.insert(c, Arc::new(m));
         }
     }
-    Ok((meta, multi))
+    let mut vectors = Vec::new();
+    if (cur.position() as usize) < raw.len() {
+        vectors = bincode::deserialize_from(&mut cur).map_err(bad)?;
+    }
+    Ok((meta, multi, vectors))
 }
 
 pub struct PendingDoc {
@@ -512,6 +523,8 @@ pub struct Seg {
     pub shapes: HashMap<String, Arc<Vec<Option<Arc<Vec<Vec<Vec<(f64, f64)>>>>>>>>,
     /// further values of multi-valued columns (empty for most segments)
     pub multi: MultiCols,
+    /// directory of the vector file `{base}.vec` (empty — the segment has no vectors and no such file)
+    pub vectors: Vec<VecDir>,
     storage: Arc<dyn Storage>,
     cache: Arc<BlockCache>,
 }
@@ -564,6 +577,9 @@ impl Drop for Seg {
             }
         }
         let _ = self.storage.delete(&format!("{}.meta", self.base));
+        if !self.vectors.is_empty() {
+            let _ = self.storage.delete(&format!("{}.vec", self.base));
+        }
         let _ = self.storage.delete(&self.src_path);
         let _ = self.storage.delete(self.reader.path());
         self.cache.purge_file(self.reader.file_id());
@@ -669,6 +685,45 @@ impl Seg {
             }
         };
         Ok(out)
+    }
+
+    /// Suffixes of the files the segment consists of (what a copy of the segment has to carry).
+    pub fn file_suffixes(&self) -> &'static [&'static str] {
+        if self.vectors.is_empty() {
+            &["seg", "src", "meta"]
+        } else {
+            &["seg", "src", "meta", "vec"]
+        }
+    }
+
+    /// The vectors of a `dense_vector` column (`None` — no row of the segment has one), decoded once and
+    /// kept in the structure cache.
+    pub fn vector_col(&self, col: u32) -> EsResult<Option<Arc<VecCol>>> {
+        let Some(dir) = self.vectors.iter().find(|d| d.col == col) else {
+            return Ok(None);
+        };
+        STRUCTS
+            .get_or_build((self.reader.file_id(), 12, col), || {
+                let c = crate::vectors::read_col(&*self.storage, &self.base, dir)?;
+                let w = c.bytes();
+                Ok((c, w))
+            })
+            .map(Some)
+    }
+
+    /// The same without putting the vectors into the cache (merge: each field is needed once).
+    pub fn vector_col_uncached(&self, col: u32) -> EsResult<Option<Arc<VecCol>>> {
+        let Some(dir) = self.vectors.iter().find(|d| d.col == col) else {
+            return Ok(None);
+        };
+        match STRUCTS.get::<VecCol>((self.reader.file_id(), 12, col)) {
+            Some(c) => Ok(Some(c)),
+            None => Ok(Some(Arc::new(crate::vectors::read_col(
+                &*self.storage,
+                &self.base,
+                dir,
+            )?))),
+        }
     }
 
     /// `_source` of a row (raw JSON bytes).
@@ -894,6 +949,9 @@ pub struct Index {
     cache: Arc<BlockCache>,
     /// Time of the last refresh (for refresh_interval).
     pub last_refresh: Mutex<std::time::Instant>,
+    /// The index has, or has had, a `dense_vector` field with values: `_source` is then looked at for
+    /// vectors before it is returned (see `vectors::hit_source`). Never reset.
+    pub has_vectors: std::sync::atomic::AtomicBool,
 }
 
 pub enum OpResult {
@@ -1092,6 +1150,8 @@ impl Index {
                 }
             }
         }
+        let has_vectors = mapping.fields.values().any(|f| matches!(f.ty, FType::DenseVector(_)));
+        mapping.vectors_in_source = crate::vectors::kept_in_source(&settings);
         let shards = (0..settings.shards)
             .map(|id| Shard {
                 id,
@@ -1121,6 +1181,7 @@ impl Index {
             storage,
             cache,
             last_refresh: Mutex::new(std::time::Instant::now()),
+            has_vectors: std::sync::atomic::AtomicBool::new(has_vectors),
         })
     }
 
@@ -1259,7 +1320,7 @@ impl Index {
                     let ty = self.mapping().get(&path).map(|f| f.ty.clone());
                     if !matches!(
                         ty,
-                        Some(FType::GeoPoint | FType::GeoShape | FType::Ip | FType::Range(_))
+                        Some(FType::GeoPoint | FType::GeoShape | FType::Ip | FType::Range(_) | FType::DenseVector(_))
                     ) {
                         stack.push((path, o));
                         continue;
@@ -1361,8 +1422,10 @@ impl Index {
             .collect();
         let f = f.clone();
         drop(mapping);
-        if let FType::Range(kind) = &f.ty {
-            return crate::ranges::index_value(&f, kind, v, !subs.is_empty(), out);
+        match &f.ty {
+            FType::Range(kind) => return crate::ranges::index_value(&f, kind, v, !subs.is_empty(), out),
+            FType::DenseVector(spec) => return crate::vectors::index_value(self, &f, spec, v, out),
+            _ => {}
         }
         // an explicit null is indexed as the field's `null_value`, if it has one
         let null = f.null_value.as_ref();
@@ -1940,6 +2003,7 @@ impl Index {
         drop(ids);
         let mut multi = MultiCols::new();
         let mut shapes = HashMap::new();
+        let mut vec_cols: Vec<u32> = Vec::new();
         for d in mapping
             .fields
             .values()
@@ -2043,6 +2107,10 @@ impl Index {
                     }
                 }
             }
+            if matches!(d.ty, FType::DenseVector(_)) {
+                // (the column copied above marks the rows that have a vector)
+                vec_cols.push(d.col);
+            }
             if matches!(d.ty, FType::GeoShape) {
                 let rings: Vec<Option<Arc<Vec<Rings>>>> = rows
                     .iter()
@@ -2060,6 +2128,11 @@ impl Index {
             }
         }
         w.finish()?;
+        let vectors = if vec_cols.is_empty() {
+            Vec::new()
+        } else {
+            crate::vectors::write_merged(&*self.storage, &base, segs, &rows, &vec_cols)?
+        };
         // _source: blocks of 32 documents / 32 KB, as when building
         let src_path = format!("{base}.src");
         let mut sw = self.storage.create(&src_path)?;
@@ -2117,7 +2190,7 @@ impl Index {
             ignored: ignored.clone(),
             shapes: shapes.clone(),
         };
-        let mb = encode_meta(&meta, &multi)?;
+        let mb = encode_meta(&meta, &multi, &vectors)?;
         let mut mw = self.storage.create(&format!("{base}.meta"))?;
         mw.write_all(&mb)?;
         mw.finish()?;
@@ -2137,6 +2210,7 @@ impl Index {
             ignored,
             shapes,
             multi,
+            vectors,
             storage: self.storage.clone(),
             cache: self.cache.clone(),
         }))
@@ -2196,6 +2270,7 @@ impl Index {
         }
         let mut multi = MultiCols::new();
         let mut shapes = HashMap::new();
+        let mut vec_fields: Vec<(&FieldDef, &Vec<Option<&Val>>)> = Vec::new();
         for d in &defs {
             let Some(vals) = col_rows.get(&d.col) else { continue };
             let valid = Bitmap::from_fn(n, |i| vals[i].is_some());
@@ -2270,6 +2345,11 @@ impl Index {
                         .collect();
                     shapes.insert(d.path.clone(), Arc::new(rings));
                 }
+                FType::DenseVector(_) => {
+                    // the column marks the rows that have a vector; the vectors go to the vector file
+                    w.write_i64(d.col, &vec![1i64; n], vref)?;
+                    vec_fields.push((d, vals));
+                }
                 t if t.is_float() => {
                     let x: Vec<f64> = vals
                         .iter()
@@ -2301,6 +2381,11 @@ impl Index {
             }
         }
         w.finish()?;
+        let vectors = if vec_fields.is_empty() {
+            Vec::new()
+        } else {
+            crate::vectors::write_built(&*self.storage, &base, n, &vec_fields)?
+        };
         // _source in blocks
         let src_path = format!("{base}.src");
         let mut sw = self.storage.create(&src_path)?;
@@ -2356,7 +2441,7 @@ impl Index {
             ignored: ignored.clone(),
             shapes: shapes.clone(),
         };
-        let mb = encode_meta(&meta, &multi)?;
+        let mb = encode_meta(&meta, &multi, &vectors)?;
         let mut mw = self.storage.create(&format!("{base}.meta"))?;
         mw.write_all(&mb)?;
         mw.finish()?;
@@ -2374,6 +2459,7 @@ impl Index {
             ignored,
             shapes,
             multi,
+            vectors,
             storage: self.storage.clone(),
             cache: self.cache.clone(),
         };
@@ -2742,7 +2828,10 @@ impl Index {
             0,
             self.storage.size(&format!("{base}.meta"))? as usize,
         )?;
-        let (m, multi) = decode_meta(&raw, base)?;
+        let (m, multi, vectors) = decode_meta(&raw, base)?;
+        if !vectors.is_empty() {
+            self.has_vectors.store(true, Ordering::Relaxed);
+        }
         let reader = SegmentReader::open(self.storage.clone(), &format!("{base}.seg"), self.cache.clone())?;
         let id_map = m.ids.iter().enumerate().map(|(r, s)| (s.clone(), r as u32)).collect();
         let vers = m.vers.clone();
@@ -2760,6 +2849,7 @@ impl Index {
             ignored: m.ignored,
             shapes: m.shapes,
             multi,
+            vectors,
             storage: self.storage.clone(),
             cache: self.cache.clone(),
         };
@@ -3141,8 +3231,9 @@ mod multi_tests {
     fn meta_without_multi_values_is_the_old_format() {
         // a segment without arrays is written byte for byte as before multi-valued fields existed
         let old = bincode::serialize(&meta()).unwrap();
-        assert_eq!(encode_meta(&meta(), &MultiCols::new()).unwrap(), old);
-        let (m, multi) = decode_meta(&old, "seg").unwrap();
+        assert_eq!(encode_meta(&meta(), &MultiCols::new(), &[]).unwrap(), old);
+        let (m, multi, vectors) = decode_meta(&old, "seg").unwrap();
+        assert!(vectors.is_empty());
         assert_eq!((m.rows, m.ids.len(), multi.len()), (3, 3, 0));
     }
 
@@ -3156,8 +3247,8 @@ mod multi_tests {
         );
         let mut multi = MultiCols::new();
         multi.insert(4, Arc::new(col.clone()));
-        let raw = encode_meta(&meta(), &multi).unwrap();
-        let (_, back) = decode_meta(&raw, "seg").unwrap();
+        let raw = encode_meta(&meta(), &multi, &[]).unwrap();
+        let (_, back, _) = decode_meta(&raw, "seg").unwrap();
         assert_eq!(*back[&4], col);
         // a truncated tail is an error, never a silently single-valued segment
         assert!(decode_meta(&raw[..raw.len() - 3], "seg").is_err());
@@ -3168,7 +3259,34 @@ mod multi_tests {
         };
         let mut bad = MultiCols::new();
         bad.insert(4, Arc::new(broken));
-        assert!(decode_meta(&encode_meta(&meta(), &bad).unwrap(), "seg").is_err());
+        assert!(decode_meta(&encode_meta(&meta(), &bad, &[]).unwrap(), "seg").is_err());
+    }
+
+    #[test]
+    fn vector_directory_follows_the_multi_values() {
+        let dir = VecDir {
+            col: 7,
+            elem: crate::vectors::Elem::Float,
+            width: 3,
+            count: 2,
+            dense: false,
+            mags: true,
+            off: 0,
+            len: 40,
+        };
+        // without multi-valued rows the directory still has its place after an (empty) list of them
+        let raw = encode_meta(&meta(), &MultiCols::new(), std::slice::from_ref(&dir)).unwrap();
+        let (m, multi, vectors) = decode_meta(&raw, "seg").unwrap();
+        assert_eq!(
+            (m.rows, multi.len(), vectors.as_slice()),
+            (3, 0, std::slice::from_ref(&dir))
+        );
+        let mut multi = MultiCols::new();
+        multi.insert(4, Arc::new(MultiCol::build(&[(0u32, 5i64)], MvVals::I)));
+        let raw = encode_meta(&meta(), &multi, std::slice::from_ref(&dir)).unwrap();
+        let (_, back, vectors) = decode_meta(&raw, "seg").unwrap();
+        assert_eq!((back.len(), vectors), (1, vec![dir]));
+        assert!(decode_meta(&raw[..raw.len() - 2], "seg").is_err());
     }
 
     #[test]

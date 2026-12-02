@@ -24,6 +24,8 @@ enum Col {
     Ip(Arc<Dv>, Option<Arc<MultiCol>>),
     /// the lower bounds of a range field: a script can ask whether a document has a value, not read it
     Range(Arc<Dv>, String),
+    /// the vectors of a `dense_vector` field, read by the vector functions
+    Vector(crate::vectors::ScriptVec),
 }
 
 impl SegBinding {
@@ -33,6 +35,10 @@ impl SegBinding {
             let col = match ctx.mapping.get(name) {
                 None => Col::Unmapped,
                 Some(f) if f.ty.is_text() => Col::Text,
+                Some(f) if matches!(f.ty, FType::DenseVector(_)) => match &f.ty {
+                    FType::DenseVector(spec) => Col::Vector(crate::vectors::ScriptVec::new(f, spec, st)?),
+                    _ => Col::Unmapped,
+                },
                 Some(f) => {
                     let dv = st.seg.dv(f.col)?;
                     let mv = st.seg.multi.get(&f.col).cloned();
@@ -88,6 +94,13 @@ impl DocView for RowDoc<'_> {
             Col::Str(dv, _) => dv.str(r).map_or(Val::Null, |s| Val::Str(s.to_string())),
             Col::Ip(dv, _) => dv.str(r).map_or(Val::Null, |s| Val::Str(crate::ip::key_text(s))),
             Col::Range(_, path) => return Err(crate::ranges::no_script_values(path)),
+            Col::Vector(_) => {
+                return Err(EsError::new(
+                    400,
+                    "script_exception",
+                    format!("runtime error: [{field}] is a vector field: read it with the vector functions"),
+                ))
+            }
             Col::Unmapped | Col::Text => Val::Null,
         })
     }
@@ -103,8 +116,20 @@ impl DocView for RowDoc<'_> {
             }
             // (the ranges of a document are one value)
             Col::Range(dv, _) => dv.has(self.row as usize) as usize,
+            Col::Vector(v) => v.has(self.row) as usize,
             Col::Unmapped | Col::Text => 0,
         })
+    }
+
+    fn vector(&self, field: &str) -> EsResult<(&crate::vectors::ScriptVec, u32)> {
+        match self.b.col(field)? {
+            Col::Vector(v) => Ok((v, self.row)),
+            _ => Err(EsError::new(
+                400,
+                "script_exception",
+                format!("runtime error: field [{field}] is not a [dense_vector] field"),
+            )),
+        }
     }
 
     fn has(&self, field: &str) -> bool {
@@ -276,6 +301,8 @@ fn typed_value(f: &FieldDef, v: &J, format: Option<&str>) -> Option<J> {
         FType::GeoShape => v.clone(),
         FType::Ip => J::String(crate::ip::format(&crate::ip::parse(v.as_str()?)?)),
         FType::Range(kind) => crate::ranges::fetch_value(f, kind, v, format)?,
+        // (a vector is fetched as a whole, see `source_fields`)
+        FType::DenseVector(_) => return None,
     })
 }
 
@@ -329,9 +356,17 @@ pub fn source_fields(
                     crate::ip::check_doc_values(f)?;
                 }
             }
-            if let FType::Range(kind) = &f.ty {
-                crate::ranges::fetch(f, kind, src, r.format.as_deref(), doc_values, out, ignored)?;
-                continue;
+            match &f.ty {
+                FType::Range(kind) => {
+                    crate::ranges::fetch(f, kind, src, r.format.as_deref(), doc_values, out, ignored)?;
+                    continue;
+                }
+                FType::DenseVector(spec) => {
+                    let stored = mapping.vectors_in_source;
+                    crate::vectors::fetch(f, spec, src, r.format.as_deref(), doc_values, stored, out)?;
+                    continue;
+                }
+                _ => {}
             }
             let mut raw = Vec::new();
             if matches!(f.ty, FType::GeoPoint | FType::GeoShape) {
@@ -687,6 +722,8 @@ pub fn describe(q: &Q) -> String {
         Q::Pinned { ids, organic } => format!("pinned(ids=[{}], organic={})", ids.join(", "), describe(organic)),
         Q::MoreLikeThis(_) => "more_like_this".into(),
         Q::Positional(p, _) => format!("{}:positional", p.field),
+        Q::Knn(knn) => format!("KnnVectorQuery:{}", knn.field),
+        Q::KnnDocs(_) => "within top k documents".into(),
     }
 }
 

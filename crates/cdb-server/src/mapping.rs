@@ -34,6 +34,9 @@ pub enum FType {
     Ip,
     /// A range of numbers, dates or addresses: two columns, the inclusive bounds (see `ranges`)
     Range(crate::ranges::RangeKind),
+    /// A vector: a column marking the documents that have one, the vectors in the segment's vector file
+    /// (see `vectors`)
+    DenseVector(crate::vectors::VecSpec),
 }
 
 impl FType {
@@ -55,6 +58,7 @@ impl FType {
             FType::GeoShape => "geo_shape",
             FType::Ip => "ip",
             FType::Range(kind) => kind.name(),
+            FType::DenseVector(_) => "dense_vector",
         }
     }
     /// Stored in a keyword (dictionary) column: keywords proper and `ip` keys.
@@ -196,6 +200,10 @@ pub struct Mapping {
     /// `constant_keyword` fields with a value: (path, column, value) — every document has them
     #[serde(default)]
     pub constants: Vec<(String, u32, String)>,
+    /// `index.mapping.exclude_source_vectors: false`: vectors stay in `_source` as they were written
+    /// (set from the index settings when the index is opened)
+    #[serde(default)]
+    pub vectors_in_source: bool,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq)]
@@ -325,6 +333,7 @@ impl Mapping {
             "ip" => FType::Ip,
             "flattened" => FType::Keyword { ignore_above: None },
             "token_count" => FType::Integer,
+            "dense_vector" => FType::DenseVector(crate::vectors::parse_spec(path, v)?),
             "object" | "nested" | "binary" | "alias" => return Ok(None),
             other => match crate::ranges::RangeKind::of_type(other, || date_format(v)) {
                 Some(kind) => FType::Range(kind),
@@ -466,6 +475,9 @@ impl Mapping {
                         for (sub, sv) in fs {
                             let sp = format!("{path}.{sub}");
                             if let Some(st) = Self::parse_type(&sp, sv)? {
+                                if matches!(st, FType::DenseVector(_)) {
+                                    return Err(crate::vectors::no_multifield(sub));
+                                }
                                 self.add_field(&sp, st, &path, 0)?;
                                 self.apply_options(&sp, sv)?;
                             }
@@ -486,6 +498,10 @@ impl Mapping {
             let Some(def) = self.fields.get_mut(path) else {
                 return Ok(());
             };
+            if matches!(def.ty, FType::DenseVector(_)) {
+                // a vector field has its own parameters, and none of them may change
+                return crate::vectors::mapping_options(path, o, def);
+            }
             if def.ty.name() != declared {
                 def.declared = Some(declared.to_string());
             }
@@ -788,11 +804,13 @@ impl Mapping {
         self.fields.get(path)
     }
 
-    /// Checks the fields of `index.sort.field` against the mapping: a range field has no order.
+    /// Checks the fields of `index.sort.field` against the mapping: range and vector fields have no order.
     pub fn check_index_sort(&self, sort: &[(String, bool)]) -> EsResult<()> {
         for (field, _) in sort {
-            if matches!(self.get(field).map(|f| &f.ty), Some(FType::Range(_))) {
-                return Err(crate::ranges::no_sort(field));
+            match self.get(field).map(|f| &f.ty) {
+                Some(FType::Range(_)) => return Err(crate::ranges::no_sort(field)),
+                Some(FType::DenseVector(_)) => return Err(crate::vectors::no_sort(field)),
+                _ => {}
             }
         }
         Ok(())

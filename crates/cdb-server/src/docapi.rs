@@ -30,7 +30,12 @@ fn source_params(spec: Option<&J>, req: &Request) -> EsResult<Vec<(String, Strin
     let mut out = Vec::new();
     match spec {
         None => {
-            for k in ["_source", "_source_includes", "_source_excludes"] {
+            for k in [
+                "_source",
+                "_source_includes",
+                "_source_excludes",
+                "_source_exclude_vectors",
+            ] {
                 if let Some(v) = req.param(k) {
                     out.push((k.to_string(), v.to_string()));
                 }

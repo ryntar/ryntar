@@ -1623,7 +1623,7 @@ impl Node {
                 None => {
                     // new segment: upload each file as a stream, crc32 computed on the way (memory = one buffer)
                     let mut fl = Vec::new();
-                    for ext in ["seg", "src", "meta"] {
+                    for &ext in seg.file_suffixes() {
                         let path = format!("{}.{ext}", seg.base);
                         let size = index.storage().size(&path).map_err(EsError::from)?;
                         let mut cr = objstore::CrcReader {

@@ -94,7 +94,8 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
   (`_2gram`, `_3gram`, `_index_prefix`), `long`, `integer`, `short`, `byte`, `double`, `float`, `half_float`,
   `date` (the `format` of the field is what documents and queries are read by), `boolean`, `geo_point`,
   `geo_shape`, `scaled_float` (`scaling_factor`), `unsigned_long`, `date_nanos`, `wildcard`, `match_only_text`,
-  `constant_keyword`, `token_count`, `flattened` (queries on the field and on `field.key`), `binary`, `ip`
+  `constant_keyword`, `token_count`, `flattened` (queries on the field and on `field.key`), `binary`, `ip`,
+  `dense_vector` (see "Vectors and kNN search")
   and the range types `integer_range`, `long_range`, `float_range`, `double_range`, `date_range`, `ip_range`
   (see below), field `alias`; dotted fields and objects; `_mapping` prints the declared types and parameters
   back;
@@ -146,7 +147,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
   nothing where ES fails the request; a year or year-month date of a bound that rounds up (`lte: 2020`)
   rounds to the end of the year or month, as for `date` fields here, where ES rounds to the end of the
   first day;
-* not supported — rejected at mapping time: `version`, `dense_vector`, `completion`,
+* not supported — rejected at mapping time: `version`, `completion`,
   `join`, `rank_feature(s)`, `percolator`, `histogram`, the Cartesian `point`;
 * dynamic mapping as in ES (string → text + keyword(256), integer → long, fractional → float), `dynamic: false/strict`,
   `dynamic_templates` (`match`, `path_match`, `match_mapping_type`);
@@ -225,7 +226,7 @@ in every field it can be a value of. A syntax error is 400 `query_shard_exceptio
 `simple_query_string`: `+ | -`, `"phrase"`, `prefix*`, `( )`, `term~N`, `"phrase"~N`; `fields`,
 `default_operator`, `analyzer`, `lenient`, `minimum_should_match`; never a syntax error.
 
-Not supported — a "not supported" error: `nested`, `has_child` / `has_parent` / `parent_id`, `knn`,
+Not supported — a "not supported" error: `nested`, `has_child` / `has_parent` / `parent_id`,
 `percolate`, `rank_feature`, `geo_grid`, `field_masking_span`, `span_multi` over `fuzzy`, intervals `fuzzy`
 and `use_field`; `query_string` types `cross_fields`, `phrase_prefix`, `bool_prefix`; `simple_query_string`
 `flags` and `quote_field_suffix`.
@@ -237,6 +238,76 @@ the same formulas (sloppy-phrase frequency, interval saturation) over this serve
 
 Limits (ES defaults): 4096 clauses per query (`indices.query.bool.max_clause_count`), nesting depth 30
 (`indices.query.bool.max_nested_depth`), 65536 values in `terms` (`index.max_terms_count`).
+
+## Vectors and kNN search
+
+**kNN search here is exact; in Elasticsearch it is approximate.** A query scores every vector of the shard
+that passes the filter (one pass over a contiguous array per segment, `O(vectors × dims)`) and keeps the best
+`k`. Elasticsearch searches an HNSW graph with `num_candidates` candidates per shard, so it may miss a nearer
+vector; where it does not (small shards, enough candidates), both return the same documents with the same
+scores. `num_candidates` is validated and otherwise ignored, `index_options` are validated and printed and
+do not change the search.
+
+* Mapping: `dense_vector` with `dims` (1–4096; set by the first document when left out), `element_type`
+  `float`, `byte`, `bit` (dims a multiple of 8, up to 32768), `index`, `similarity` (`cosine` by default,
+  `dot_product`, `l2_norm`, `max_inner_product`; `l2_norm` only for bits), `index_options` (`hnsw`,
+  `int8_hnsw`, `int4_hnsw`, `bbq_hnsw`, `flat`, `int8_flat`, `int4_flat`, `bbq_flat`, `bbq_disk` with `m`,
+  `ef_construction`, `confidence_interval`, `rescore_vector`), `meta`. `_mapping` prints the defaults ES
+  fills in (`int8_hnsw` below 384 dimensions, `bbq_hnsw` from 384, once the dimensions are known). The
+  parameter errors are those of ES; a vector field cannot be redefined differently.
+* Documents: an array of numbers; a base64 string of big-endian floats (4 or 2 bytes per dimension) for float
+  vectors; a hexadecimal or base64 string for byte and bit vectors (read as ES reads them: base64 when it
+  gives the expected length); `null`. Validation as in ES: dimensions, infinite values, zero length for
+  `cosine`, unit length for `dot_product` (squared length within 0.001 of 1), integers in [-128, 127], one
+  vector per field per document.
+* `_source`: as in ES 9.5.7, vectors are left out unless the request asks (`_source.exclude_vectors: false`,
+  `_source_exclude_vectors=false`, or an include pattern matching the field) or the index is created with
+  `index.mapping.exclude_source_vectors: false`. An indexed vector is then printed as ES reads it back from
+  its index: floats in single precision, a `cosine` vector as its normalised form times its length (the last
+  digit may differ from what was written, exactly as in ES), bytes as integers; a vector that is not indexed
+  as it was written. The same in `fields`, top hits, `GET`, `_mget`, `_source`; `docvalue_fields` prints the
+  decoded vector as one value. The stored `_source` itself is kept whole (updates, `ctx._source` see it).
+* The `knn` section of `_search` (an object or an array): `field`, `query_vector` (numbers, or hex for
+  bytes and bits), `k` (default `size`), `num_candidates`, `filter`, `similarity`, `boost`, `_name`,
+  `rescore_vector` (accepted: every score is exact already), `inner_hits` (accepted and without effect, as
+  in ES without nested fields). The nearest `k` of all shards join the documents of `query`, scores added;
+  paging, sorting, `post_filter`, `min_score`, aggregations, `collapse`, `rescore`, highlighting, `explain`
+  and scroll work on the combined result. Such a search scores text queries with the statistics of all
+  shards of the index, as ES does (it runs them as `dfs_query_then_fetch`). Retrievers `knn` and `standard`
+  (`query`, `filter`) are read as the request they stand for.
+* The `knn` query (anywhere in the query DSL): the nearest `k` of each shard (default: `size`, at most
+  `num_candidates`), `filter`, `similarity`, `boost`, `_name`. For the `flat` index types it matches every
+  vector that passes the filter and the similarity, as in ES.
+* Scores as Lucene computes them, in single precision: `cosine` and float `dot_product` `(1 + s) / 2`,
+  `l2_norm` `1 / (1 + d²)`, `max_inner_product` `s + 1` or `1 / (1 − s)` for negative `s`, byte
+  `dot_product` `0.5 + s / (32768 · dims)`, bits `(dims − hamming) / dims`. A `similarity` limit is in the
+  terms of the similarity (cosine, dot product, distance; bit differences for bits).
+* Scripts: `cosineSimilarity`, `dotProduct`, `l1norm`, `l2norm`, `hamming` of a list (or hex string)
+  parameter and a field name, in score scripts only (as in ES); `doc['f'].magnitude`,
+  `doc['f'].vectorValue[i]`, `doc['f'].size()`.
+* `exists` works; `term`, `terms`, `range`, the `match` family, `prefix` / `wildcard` / `regexp` / `fuzzy`,
+  sorting, `collapse`, `index.sort` and every aggregation refuse a vector field with the ES error.
+* Storage: the vectors of a segment are in its `.vec` file (per field one contiguous array, `cosine` vectors
+  normalised with their lengths), listed in the segment meta; the file follows the segment through flush,
+  merge, restart, and is uploaded and downloaded with it in cluster mode (replication, snapshots).
+
+Differences from Elasticsearch:
+
+* scores agree to about 1e-7 relative, not always to the last bit (the order of float additions differs);
+  documents with equal scores come in this server's document order;
+* a field with a quantised index type (the default `int8_hnsw` / `bbq_hnsw`, `int4_*`, `bbq_*`) is scored
+  from the full vectors here; ES scores from the quantised ones unless it rescores, so its scores for such a
+  field differ in the third or fourth digit;
+* **cluster mode**: the `knn` section of a search is refused (the `knn` query works: it is evaluated per
+  shard); the dimensions a first document gives a field without `dims` are recorded per node and not
+  published in the cluster mapping;
+* not supported (refused): `element_type: bfloat16`, `fields` and `copy_to` on a vector field,
+  `query_vector_builder`, retrievers other than `knn` and `standard` (`rrf`, `linear`, rescorers; `rrf` needs
+  a paid licence in ES), `inner_hits` of a `knn` query, loops over `vectorValue` and the other methods of
+  `doc['f']` in scripts, a change of `index_options` by a mapping update (ES allows some), `profile` has no
+  `dfs` section;
+* a search over several indices with a `knn` section takes term statistics per index, ES over all of them;
+* a decimal that lies exactly between two floats is rounded through double precision.
 
 ## Aggregations
 
@@ -282,7 +353,8 @@ counts once, by its smallest value) and the `geotile_grid` source. `weighted_avg
 A single expression: numbers, strings, `true/false/null`, arithmetic `+ - * / %` (`+` concatenates strings),
 comparisons, `&& || !`, ternary operator, `params.x` / `params['x']`, `doc['f'].value` / `doc.f.value` (numbers,
 booleans, keywords; a date is its epoch milliseconds, also as `.value.millis`), `doc['f'].size()`, `doc['f'].empty`,
-`doc.containsKey('f')`, `_score`, `bucket_script` path variables, `Math.abs/min/max/round/floor/ceil/sqrt/pow/log`.
+`doc.containsKey('f')`, `_score`, `bucket_script` path variables, `Math.abs/min/max/round/floor/ceil/sqrt/pow/log`,
+the vector functions (see "Vectors and kNN search"; a parameter may be a list of numbers).
 Used by `script_fields`, `_script` sorting, `bucket_script`, the `script` and `script_score` queries,
 `function_score` and `terms_set`. Anything else is a "not supported" error. A script is limited to 65535 characters
 (`script.max_size_in_bytes`) and 200 levels of nesting.

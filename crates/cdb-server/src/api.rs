@@ -499,7 +499,7 @@ impl Server {
             ("POST", [idx, "_doc"]) => self.index_one(req, idx, None, false),
             ("PUT" | "POST", [idx, "_create", id]) => self.index_one(req, idx, Some(id), true),
             ("GET" | "HEAD", [idx, "_doc", id]) => self.get_doc(req, idx, id),
-            ("GET", [idx, "_source", id]) => self.get_source(idx, id),
+            ("GET", [idx, "_source", id]) => self.get_source(req, idx, id),
             ("DELETE", [idx, "_doc", id]) => self.delete_one(req, idx, id),
             ("POST", [idx, "_update", id]) | ("POST", [idx, "_doc", id, "_update"]) => self.update_one(req, idx, id),
             ("POST", [idx, "_delete_by_query"]) => crate::byquery::delete_by_query(self, req, idx),
@@ -1846,7 +1846,14 @@ impl Server {
                     _ => search::SourceFilter::All,
                 };
                 let mut b = json!({"_index": index.name, "_id": id, "_version": ver, "_seq_no": seq, "_primary_term": 1, "found": true});
-                if let Some(s) = search::filter_source(&source, &filter) {
+                // an index with vector fields returns `_source` without them, or with them read back
+                let vectors = if index.has_vectors.load(std::sync::atomic::Ordering::Relaxed) {
+                    let exclude = req.param("_source_exclude_vectors").map(|x| x == "true");
+                    crate::vectors::hit_source(index, &src, &filter, exclude)?
+                } else {
+                    None
+                };
+                if let Some(s) = vectors.or_else(|| search::filter_source(&source, &filter)) {
                     b["_source"] = s;
                 }
                 return ok(b);
@@ -1859,9 +1866,15 @@ impl Server {
         ))
     }
 
-    fn get_source(&self, idx: &str, id: &str) -> EsResult<Response> {
+    fn get_source(&self, req: &Request, idx: &str, id: &str) -> EsResult<Response> {
         for index in self.cat().resolve(idx, false)? {
             if let Some((src, _, _)) = index.get_doc(id, true)? {
+                if index.has_vectors.load(std::sync::atomic::Ordering::Relaxed) {
+                    let exclude = req.param("_source_exclude_vectors").map(|x| x == "true");
+                    if let Some(s) = crate::vectors::hit_source(&index, &src, &search::SourceFilter::All, exclude)? {
+                        return ok(s);
+                    }
+                }
                 return Ok(Response::json(200, src.to_vec()));
             }
         }
@@ -1972,7 +1985,7 @@ impl Server {
         if let Some(o) = body.as_object_mut() {
             o.remove("pit");
         }
-        let sreq = SearchReq::parse(&body, &req.query)?;
+        let sreq = SearchReq::parse(&body, &req.query).map_err(|e| crate::vectors::request_error(e, idx.copied()))?;
         let targets = match &pit {
             Some(p) => {
                 if idx.is_some() {
@@ -2025,7 +2038,9 @@ impl Server {
                         .all(|t| t.index.settings.read().map(|s| s.request_cache).unwrap_or(true))
             }
         } && scroll.is_none()
-            && pit.is_none();
+            && pit.is_none()
+            // (a `knn` section runs two shard phases under one request text)
+            && sreq.knn.is_none();
         let cache_key = cache_on.then(|| {
             let mut params: Vec<&(String, String)> = req.query.iter().filter(|(k, _)| k != "request_cache").collect();
             params.sort();
@@ -6388,6 +6403,314 @@ mod server_tests {
         // the two columns and the further ranges of a document survive a merge
         assert_eq!(call(&s, "POST", "/rg/_forcemerge?max_num_segments=1", "").0, 200);
         checks(true);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `dense_vector`: mapping, indexing, the `knn` section and query, scripts, what `_source` shows; the
+    /// same after a merge and after reopening the data directory. Scores are those of Elasticsearch 9.5.7.
+    #[test]
+    fn dense_vectors() {
+        let (s, dir) = server();
+        let put = |s: &Server, path: &str, body: J| call(s, "PUT", path, &body.to_string());
+        let bad = |def: J| put(&s, "/bad", json!({"mappings": {"properties": {"v": def}}})).0;
+        assert_eq!(bad(json!({"type": "dense_vector", "dims": 0})), 400);
+        assert_eq!(
+            bad(json!({"type": "dense_vector", "element_type": "bit", "dims": 12})),
+            400
+        );
+        assert_eq!(
+            bad(json!({"type": "dense_vector", "index": false, "similarity": "cosine"})),
+            400
+        );
+        assert_eq!(
+            bad(json!({"type": "dense_vector", "dims": 3, "index_options": {"type": "int4_hnsw"}})),
+            400
+        );
+        assert_eq!(
+            bad(json!({"type": "keyword", "fields": {"v": {"type": "dense_vector"}}})),
+            400
+        );
+        let (st, r) = put(
+            &s,
+            "/vec",
+            json!({"settings": {"number_of_shards": 2}, "mappings": {"properties": {
+                "l": {"type": "dense_vector", "dims": 2, "similarity": "l2_norm", "index_options": {"type": "hnsw"}},
+                "c": {"type": "dense_vector"},
+                "b": {"type": "dense_vector", "dims": 2, "element_type": "byte", "similarity": "dot_product"},
+                "raw": {"type": "dense_vector", "dims": 2, "index": false},
+                "k": {"type": "keyword"}, "t": {"type": "text"}, "n": {"type": "integer"}
+            }}}),
+        );
+        assert_eq!(st, 200, "{r}");
+        let mapping = |s: &Server| call(s, "GET", "/vec/_mapping", "").1["vec"]["mappings"]["properties"].clone();
+        assert_eq!(
+            mapping(&s)["c"],
+            json!({"type": "dense_vector", "index": true, "similarity": "cosine"})
+        );
+        assert_eq!(
+            mapping(&s)["l"],
+            json!({"type": "dense_vector", "dims": 2, "index": true, "similarity": "l2_norm",
+                   "index_options": {"type": "hnsw", "m": 16, "ef_construction": 100}})
+        );
+        assert_eq!(
+            mapping(&s)["raw"],
+            json!({"type": "dense_vector", "dims": 2, "index": false})
+        );
+        // a vector field does not change
+        let update = put(
+            &s,
+            "/vec/_mapping",
+            json!({"properties": {"l": {"type": "dense_vector", "dims": 3}}}),
+        );
+        assert_eq!(update.0, 400, "{}", update.1);
+
+        // documents: (id, l, k, t); two refreshes — two segments per shard at most
+        let docs = [
+            (1, [0.0, 0.0], "a", "red fox"),
+            (2, [1.0, 0.0], "b", "blue fish"),
+            (3, [0.0, 2.0], "a", "blue fish"),
+            (4, [3.0, 3.0], "b", "red fox"),
+            (5, [-1.0, -1.0], "a", "blue fish"),
+            (6, [10.0, 0.0], "b", "blue fish"),
+        ];
+        for (half, refresh) in [(&docs[..3], "?refresh"), (&docs[3..], "?refresh")] {
+            for (id, l, k, t) in half {
+                let c = [l[0] + 0.5, l[1] + 1.0, 2.0];
+                let doc = json!({"n": id, "l": l, "c": c, "b": [*id, 10 - *id], "raw": [*id, 0.5], "k": k, "t": t});
+                assert_eq!(put(&s, &format!("/vec/_doc/{id}{refresh}"), doc).0, 201);
+            }
+        }
+        assert_eq!(
+            put(
+                &s,
+                "/vec/_doc/7?refresh",
+                json!({"n": 7, "k": "a", "t": "no vector", "l": null})
+            )
+            .0,
+            201
+        );
+        // the first vector gave `c` its dimensions, and with them the default index options
+        assert_eq!(
+            mapping(&s)["c"],
+            json!({"type": "dense_vector", "dims": 3, "index": true, "similarity": "cosine",
+                   "index_options": {"type": "int8_hnsw", "m": 16, "ef_construction": 100}})
+        );
+        for wrong in [
+            json!({"l": [1, 2, 3]}),
+            json!({"l": [1, "x"]}),
+            json!({"l": [1e39, 0]}),
+            json!({"c": [0, 0, 0]}),
+            json!({"c": [1, 2]}),
+            json!({"b": [1.5, 2]}),
+            json!({"b": [300, 2]}),
+            json!({"l": 5}),
+        ] {
+            assert_eq!(put(&s, "/vec/_doc/x", wrong.clone()).0, 400, "{wrong}");
+        }
+
+        let checks = |s: &Server, stage: &str| {
+            let search = |body: J| call(s, "POST", "/vec/_search", &body.to_string());
+            let hits = |body: J| -> Vec<(String, f64)> {
+                let (st, r) = search(body);
+                assert_eq!(st, 200, "{stage}: {r}");
+                r["hits"]["hits"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|h| {
+                        (
+                            h["_id"].as_str().unwrap().to_string(),
+                            h["_score"].as_f64().unwrap_or(f64::NAN),
+                        )
+                    })
+                    .collect()
+            };
+            let ids = |body: J| hits(body).into_iter().map(|h| h.0).collect::<Vec<_>>();
+            let near = |a: f64, b: f64| (a - b).abs() <= 1e-6 * b.abs();
+            // the knn section: the nearest k of all shards; l2_norm scores 1 / (1 + d²)
+            let knn = json!({"field": "l", "query_vector": [1, 1], "k": 3, "num_candidates": 10});
+            let got = hits(json!({"knn": knn}));
+            assert_eq!(
+                got.iter().map(|h| h.0.as_str()).collect::<Vec<_>>(),
+                ["2", "3", "1"],
+                "{stage}"
+            );
+            assert!(near(got[0].1, 0.5) && near(got[2].1, 1.0 / 3.0), "{stage}: {got:?}");
+            let (_, r) = search(json!({"knn": knn, "size": 1, "aggs": {"k": {"terms": {"field": "k"}}}}));
+            assert_eq!(r["hits"]["total"]["value"], 3, "{stage}");
+            assert_eq!(
+                r["aggregations"]["k"]["buckets"][0],
+                json!({"key": "a", "doc_count": 2}),
+                "{stage}"
+            );
+            // a filter is applied before the nearest are chosen; a similarity is a distance limit here
+            let filtered = json!({"field": "l", "query_vector": [1, 1], "k": 2, "filter": {"term": {"k": "b"}}});
+            assert_eq!(ids(json!({"knn": filtered})), ["2", "4"], "{stage}");
+            let within = json!({"field": "l", "query_vector": [1, 1], "k": 5, "similarity": 1.2});
+            assert_eq!(ids(json!({"knn": within})), ["2"], "{stage}");
+            // cosine: (1 + cos) / 2 over normalised vectors; a byte dot product: 0.5 + dot / (32768 · dims)
+            let cos = hits(json!({"knn": {"field": "c", "query_vector": [0.5, 1, 2], "k": 1}}));
+            assert!(cos[0].0 == "1" && near(cos[0].1, 1.0), "{stage}: {cos:?}");
+            let dot = hits(json!({"knn": {"field": "b", "query_vector": [10, 0], "k": 2}}));
+            assert!(
+                dot[0].0 == "6" && near(dot[0].1, 0.5 + 60.0 / 65536.0),
+                "{stage}: {dot:?}"
+            );
+            // with a query the scores add up, and every document of either part is a hit
+            let both = hits(
+                json!({"knn": {"field": "l", "query_vector": [0, 0], "k": 1, "boost": 2},
+                                   "query": {"match": {"t": "fox"}}}),
+            );
+            assert_eq!(
+                both.iter().map(|h| h.0.as_str()).collect::<Vec<_>>(),
+                ["1", "4"],
+                "{stage}"
+            );
+            assert!(both[0].1 > 2.0 && both[1].1 < 2.0, "{stage}: {both:?}");
+            // the knn query: the nearest k of each shard, among other clauses
+            let q = json!({"knn": {"field": "l", "query_vector": [1, 1], "k": 6}});
+            assert_eq!(hits(json!({"query": q, "size": 10})).len(), 6, "{stage}");
+            let must = json!({"bool": {"must": [q], "filter": [{"term": {"k": "a"}}]}});
+            assert_eq!(ids(json!({"query": must})), ["3", "1", "5"], "{stage}");
+            assert_eq!(
+                call(s, "POST", "/vec/_count", &json!({"query": q}).to_string()).1["count"],
+                6
+            );
+            // vector functions in a score script
+            let script = |source: &str, q: J| {
+                json!({"query": {"script_score": {"query": {"exists": {"field": "l"}},
+                       "script": {"source": source, "params": {"q": q}}}}, "size": 1})
+            };
+            let top = hits(script("1 / (1 + l2norm(params.q, 'l'))", json!([10, 0])));
+            assert!(top[0].0 == "6" && near(top[0].1, 1.0), "{stage}: {top:?}");
+            let top = hits(script(
+                "dotProduct(params.q, 'l') + doc['l'].magnitude + 10",
+                json!([1, 1]),
+            ));
+            assert!(top[0].0 == "6" && near(top[0].1, 30.0), "{stage}: {top:?}");
+            // (cos of (10.5, 1, 2) and (0.5, 1, 2) is 10.25 / sqrt(5.25 · 115.25))
+            let top = hits(script(
+                "cosineSimilarity(params.q, 'c') + l1norm(params.q, 'c')",
+                json!([0.5, 1, 2]),
+            ));
+            assert!(
+                top[0].0 == "6" && near(top[0].1, 10.0 + 10.25 / (5.25f64 * 115.25).sqrt()),
+                "{stage}: {top:?}"
+            );
+            assert_eq!(
+                search(script("dotProduct(params.q, 'l')", json!([1, 1, 1]))).0,
+                400,
+                "{stage}"
+            );
+            let unscored = json!({"sort": [{"_script": {"type": "number", "script": {
+                "source": "dotProduct(params.q, 'l')", "params": {"q": [1, 1]}}}}]});
+            assert_eq!(search(unscored).0, 400, "{stage}");
+            // `exists`, and what a vector field refuses
+            assert_eq!(
+                search(json!({"query": {"exists": {"field": "l"}}})).1["hits"]["total"]["value"],
+                6
+            );
+            for refused in [
+                json!({"query": {"term": {"l": 1}}}),
+                json!({"query": {"range": {"l": {"gte": 1}}}}),
+                json!({"query": {"match": {"l": "1"}}}),
+                json!({"sort": ["l"]}),
+                json!({"aggs": {"a": {"terms": {"field": "l"}}}}),
+                json!({"aggs": {"a": {"avg": {"field": "l"}}}}),
+                json!({"knn": {"field": "l", "query_vector": [1, 2, 3], "k": 1}}),
+                json!({"knn": {"field": "raw", "query_vector": [1, 2], "k": 1}}),
+                json!({"knn": {"field": "n", "query_vector": [1, 2], "k": 1}}),
+                json!({"knn": {"field": "l", "query_vector": [1, 2], "k": 3, "num_candidates": 2}}),
+                json!({"knn": {"field": "c", "query_vector": [0, 0, 0], "k": 1}}),
+            ] {
+                assert_eq!(search(refused.clone()).0, 400, "{stage}: {refused}");
+            }
+            assert!(ids(json!({"knn": {"field": "nope", "query_vector": [1], "k": 1}})).is_empty());
+            // `_source` leaves vectors out unless asked; indexed vectors read back in single precision (a
+            // cosine vector through its normalised form), a vector that is not indexed as it was written
+            let doc2 = json!({"query": {"ids": {"values": ["2"]}}});
+            let source = |extra: J| {
+                let mut body = doc2.clone();
+                body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+                search(body).1["hits"]["hits"][0].clone()
+            };
+            assert_eq!(
+                source(json!({}))["_source"],
+                json!({"n": 2, "k": "b", "t": "blue fish"}),
+                "{stage}"
+            );
+            assert_eq!(
+                source(json!({"_source": {"exclude_vectors": false}}))["_source"],
+                // (1.5 / |c| · |c| in single precision is not 1.5: the reference prints the same)
+                json!({"n": 2, "l": [1.0, 0.0], "c": [1.5000001, 1.0, 2.0], "b": [2, 8], "raw": [2, 0.5], "k": "b",
+                       "t": "blue fish"}),
+                "{stage}"
+            );
+            assert_eq!(
+                source(json!({"_source": ["l", "n"]}))["_source"],
+                json!({"n": 2, "l": [1.0, 0.0]})
+            );
+            assert_eq!(
+                source(json!({"_source": false, "fields": ["l", "b", "raw"], "docvalue_fields": ["c"]}))["fields"],
+                json!({"l": [1.0, 0.0], "b": [2, 8], "raw": [2, 0.5], "c": [[1.5000001, 1.0, 2.0]]}),
+                "{stage}"
+            );
+            assert_eq!(
+                call(s, "GET", "/vec/_doc/2", "").1["_source"],
+                json!({"n": 2, "k": "b", "t": "blue fish"})
+            );
+            assert_eq!(
+                call(s, "GET", "/vec/_doc/2?_source_exclude_vectors=false", "").1["_source"]["l"],
+                json!([1.0, 0.0])
+            );
+            assert_eq!(
+                call(s, "GET", "/vec/_source/7", "").1,
+                json!({"n": 7, "k": "a", "t": "no vector"})
+            );
+        };
+        checks(&s, "two segments");
+        assert_eq!(call(&s, "POST", "/vec/_forcemerge?max_num_segments=1", "").0, 200);
+        checks(&s, "merged");
+
+        // the same data directory opened again: vectors come from the segment files (the first server stays
+        // alive: a segment that is dropped takes its files with it)
+        let mut last = String::new();
+        s.save_catalog(&mut last).unwrap();
+        let first = s;
+        let storage: Arc<dyn Storage> = Arc::new(cdb_format::storage::LocalFs::new(&dir).expect("fs"));
+        let budget = cdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
+        let cache = BlockCache::new(64 << 20, budget.clone());
+        let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().expect("pool"));
+        let conf = ServerConf {
+            version: "9.5.7".into(),
+            cluster_name: "t".into(),
+            node_name: "n".into(),
+        };
+        let s = Server::new(conf, storage, cache, pool, budget);
+        assert_eq!(s.load_catalog().unwrap(), 1);
+        checks(&s, "reopened");
+        drop(first);
+
+        // an update replaces the vector, a delete removes it from the nearest
+        assert_eq!(
+            put(
+                &s,
+                "/vec/_doc/2?refresh",
+                json!({"n": 2, "l": [9, 9], "k": "b", "t": "moved"})
+            )
+            .0,
+            200
+        );
+        assert_eq!(call(&s, "DELETE", "/vec/_doc/3?refresh", "").0, 200);
+        let knn = json!({"knn": {"field": "l", "query_vector": [1, 1], "k": 3}, "_source": false});
+        let r = call(&s, "POST", "/vec/_search", &knn.to_string()).1;
+        let ids: Vec<&str> = r["hits"]["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["1", "4", "5"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -1,6 +1,8 @@
 //! A subset of painless: arithmetic, comparisons, logic, ternary operator, `params.x` / `params['x']`,
 //! `doc['f'].value` (numbers, dates as epoch milliseconds, booleans, keywords), `doc['f'].size()`,
-//! `doc['f'].empty`, `doc.containsKey('f')`, `_score`, `Math.*`. Everything else is a "not supported" error.
+//! `doc['f'].empty`, `doc.containsKey('f')`, `_score`, `Math.*`, the vector functions (`cosineSimilarity`,
+//! `dotProduct`, `l1norm`, `l2norm`, `hamming` of a list parameter and a `dense_vector` field,
+//! `doc['f'].magnitude`, `doc['f'].vectorValue[i]`). Everything else is a "not supported" error.
 use crate::error::{EsError, EsResult};
 use crate::query::limits;
 use serde_json::Value as J;
@@ -12,6 +14,8 @@ pub enum Val {
     Bool(bool),
     Str(String),
     Null,
+    /// a list of numbers (a parameter): the query vector of a vector function
+    List(std::sync::Arc<Vec<f64>>),
 }
 
 #[derive(Clone, Debug)]
@@ -31,6 +35,12 @@ enum E {
     Bin(Op, Box<E>, Box<E>),
     Tern(Box<E>, Box<E>, Box<E>),
     Call(String, Vec<E>),
+    /// a vector function of a query vector and the vector of a field
+    VecFn(crate::vectors::VecFn, Box<E>, String),
+    /// length of the vector of a field
+    VecMag(String),
+    /// an element of the vector of a field
+    VecElem(String, Box<E>),
 }
 
 /// A binary operator, resolved when the script is compiled.
@@ -102,6 +112,10 @@ pub trait DocView {
     }
     fn score(&self) -> f64 {
         0.0
+    }
+    /// The vectors of a `dense_vector` field and the row of the document among them.
+    fn vector(&self, _field: &str) -> EsResult<(&crate::vectors::ScriptVec, u32)> {
+        Err(unsupported("vector functions in this script context"))
     }
 }
 
@@ -390,6 +404,18 @@ impl Parser {
                             call(self)?;
                             return node(E::Bin(Op::Eq, Box::new(E::DocSize(f)), Box::new(E::Num(0.0))), 2);
                         }
+                        "magnitude" => return Ok((E::VecMag(f), 1)),
+                        "vectorValue" => {
+                            if !self.peek_op("[") {
+                                return Err(unsupported(
+                                    "doc[...].vectorValue as a whole (index it: vectorValue[i])",
+                                ));
+                            }
+                            self.i += 1;
+                            let (index, h) = self.expr()?;
+                            self.expect("]")?;
+                            return node(E::VecElem(f, Box::new(index)), h + 1);
+                        }
                         _ => return Err(unsupported("doc[...] methods other than .value, .size() and .empty")),
                     }
                     // a date value is its epoch milliseconds: the accessors that say so are accepted
@@ -435,7 +461,26 @@ impl Parser {
                     return node(E::Call(f, args), h + 1);
                 }
                 "return" => return self.expr(),
-                other => Err(unsupported(&format!("identifier [{other}]"))),
+                other => match crate::vectors::VecFn::parse(other) {
+                    // cosineSimilarity(params.q, 'field') and the like
+                    Some(func) if self.peek_op("(") => {
+                        self.i += 1;
+                        let (query, h) = self.expr()?;
+                        self.expect(",")?;
+                        let field = match self.t.get(self.i).cloned() {
+                            Some(T::Str(s)) => s,
+                            _ => {
+                                return Err(unsupported(
+                                    "a vector function whose second argument is not a field name",
+                                ))
+                            }
+                        };
+                        self.i += 1;
+                        self.expect(")")?;
+                        return node(E::VecFn(func, Box::new(query), field), h + 1);
+                    }
+                    _ => Err(unsupported(&format!("identifier [{other}]"))),
+                },
             },
             T::Op(o) => Err(EsError::new(
                 400,
@@ -480,6 +525,11 @@ fn num(v: &Val) -> EsResult<f64> {
             "script_exception",
             "runtime error: null value in arithmetic",
         )),
+        Val::List(_) => Err(EsError::new(
+            400,
+            "script_exception",
+            "runtime error: cannot apply arithmetic to a list",
+        )),
     }
 }
 
@@ -519,12 +569,52 @@ impl Program {
                     walk(b, out);
                 }
                 E::Call(_, args) => args.iter().for_each(|a| walk(a, out)),
+                E::VecFn(_, q, f) => {
+                    walk(q, out);
+                    if !out.contains(f) {
+                        out.push(f.clone());
+                    }
+                }
+                E::VecMag(f) => {
+                    if !out.contains(f) {
+                        out.push(f.clone());
+                    }
+                }
+                E::VecElem(f, i) => {
+                    walk(i, out);
+                    if !out.contains(f) {
+                        out.push(f.clone());
+                    }
+                }
                 E::Num(_) | E::Str(_) | E::Bool(_) | E::Null | E::Param(_) | E::Score => {}
             }
         }
         let mut out = Vec::new();
         walk(&self.e, &mut out);
         out
+    }
+
+    /// Refuses the vector functions: Elasticsearch has them in scripts that compute a score only (the
+    /// accessors of `doc['f']` are available everywhere).
+    pub fn without_vector_functions(self) -> EsResult<Program> {
+        fn walk(e: &E) -> bool {
+            match e {
+                E::VecFn(..) => true,
+                E::Un(_, x) | E::VecElem(_, x) => walk(x),
+                E::Bin(_, a, b) => walk(a) || walk(b),
+                E::Tern(c, a, b) => walk(c) || walk(a) || walk(b),
+                E::Call(_, args) => args.iter().any(walk),
+                _ => false,
+            }
+        }
+        if walk(&self.e) {
+            return Err(EsError::new(
+                400,
+                "script_exception",
+                crate::vectors::NOT_A_SCORE_SCRIPT,
+            ));
+        }
+        Ok(self)
     }
 
     /// Whether the script reads `_score`.
@@ -536,6 +626,7 @@ impl Program {
                 E::Bin(_, a, b) => walk(a) || walk(b),
                 E::Tern(c, a, b) => walk(c) || walk(a) || walk(b),
                 E::Call(_, args) => args.iter().any(walk),
+                E::VecFn(_, x, _) | E::VecElem(_, x) => walk(x),
                 _ => false,
             }
         }
@@ -554,6 +645,15 @@ impl Script {
     pub fn parse(v: &J) -> EsResult<Script> {
         let (prog, params) = parse_script(v)?;
         Ok(Script { prog, params })
+    }
+
+    /// A script that does not compute a score (see [`Program::without_vector_functions`]).
+    pub fn parse_plain(v: &J) -> EsResult<Script> {
+        let (prog, params) = parse_script(v)?;
+        Ok(Script {
+            prog: prog.without_vector_functions()?,
+            params,
+        })
     }
 }
 
@@ -588,7 +688,11 @@ pub fn parse_script(v: &J) -> EsResult<(Program, HashMap<String, Val>)> {
                 J::Bool(b) => Val::Bool(*b),
                 J::String(s) => Val::Str(s.clone()),
                 J::Null => Val::Null,
-                _ => return Err(unsupported("list and map parameters")),
+                // a list of numbers is a query vector
+                J::Array(a) if a.iter().all(|n| n.is_number()) => {
+                    Val::List(std::sync::Arc::new(a.iter().filter_map(|n| n.as_f64()).collect()))
+                }
+                _ => return Err(unsupported("map parameters and lists of anything but numbers")),
             },
         );
     }
@@ -603,6 +707,7 @@ impl Val {
             Val::Bool(b) => J::Bool(*b),
             Val::Str(s) => J::String(s.clone()),
             Val::Null => J::Null,
+            Val::List(l) => J::Array(l.iter().map(|x| Val::Num(*x).to_json()).collect()),
         }
     }
 }
@@ -684,6 +789,18 @@ fn ev(e: &E, p: &HashMap<String, Val>, doc: &dyn DocView) -> EsResult<Val> {
             },
             (x, y) => mixed_op(*op, x, y)?,
         },
+        E::VecFn(func, query, field) => {
+            let (vectors, row) = doc.vector(field)?;
+            Val::Num(vectors.call(*func, row, &ev(query, p, doc)?)?)
+        }
+        E::VecMag(field) => {
+            let (vectors, row) = doc.vector(field)?;
+            Val::Num(vectors.magnitude(row)?)
+        }
+        E::VecElem(field, index) => {
+            let (vectors, row) = doc.vector(field)?;
+            Val::Num(vectors.element(row, num(&ev(index, p, doc)?)?)?)
+        }
         E::Call(f, args) => {
             let a: Vec<f64> = args.iter().map(|x| num(&ev(x, p, doc)?)).collect::<EsResult<_>>()?;
             let g = |i: usize| a.get(i).copied().unwrap_or(f64::NAN);

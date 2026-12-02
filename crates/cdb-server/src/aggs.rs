@@ -285,6 +285,8 @@ pub enum Kind {
         from: usize,
         sort: Vec<crate::search::SortSpec>,
         source: crate::search::SourceFilter,
+        /// `_source.exclude_vectors` (see `SearchReq`)
+        exclude_vectors: Option<bool>,
         /// sort positions (as bits) whose keys are `ip` keys, printed as addresses (set by `bind_ip`)
         ip_sorts: u64,
     },
@@ -1543,6 +1545,7 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                         from: from as usize,
                         sort: req.sort,
                         source: req.source,
+                        exclude_vectors: req.exclude_vectors,
                         ip_sorts: 0,
                     }
                 }
@@ -1856,6 +1859,8 @@ fn prep(d: &AggDef, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Prep> {
             ip_field_check(d, f)?;
         } else if let FType::Range(kind) = &f.ty {
             range_field_check(d, f, kind)?;
+        } else if matches!(f.ty, FType::DenseVector(_)) {
+            return Err(vector_field_error(d, f));
         } else if let Kind::IpRange { .. } | Kind::IpPrefix { .. } = &d.kind {
             return Err(EsError::illegal(format!(
                 "Field [{}] of type [{}] is not supported for aggregation [{}]",
@@ -1941,6 +1946,9 @@ fn prep(d: &AggDef, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Prep> {
                         "Fielddata is disabled on [{}] in [{}]. Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead.",
                         f.path, ctx.index.name
                     )))
+                }
+                Some(f) if matches!(f.ty, FType::DenseVector(_)) => {
+                    return Err(crate::vectors::no_agg(&f.path, "composite", &d.name));
                 }
                 Some(f) if matches!(f.ty, FType::Range(_)) => {
                     let agg = match (&d.kind, &s.kind) {
@@ -2322,6 +2330,35 @@ fn range_agg(f: &FieldDef, st: &SegState) -> EsResult<Option<Arc<RangeAgg>>> {
         kind: kind.clone(),
         cols: crate::ranges::RangeCols::open(st, f)?,
     })))
+}
+
+/// No aggregation takes a vector field; the error names the aggregation the way Elasticsearch does.
+#[cold]
+#[inline(never)]
+fn vector_field_error(d: &AggDef, f: &FieldDef) -> EsError {
+    let agg = match &d.kind {
+        Kind::Metric { kind, .. } => match kind {
+            MetricKind::Sum => "sum",
+            MetricKind::Min => "min",
+            MetricKind::Max => "max",
+            MetricKind::Avg => "avg",
+            MetricKind::Stats => "stats",
+            MetricKind::ValueCount => "value_count",
+        },
+        Kind::Terms { .. } => "terms",
+        Kind::Cardinality { .. } => "cardinality",
+        Kind::Missing { .. } => "missing",
+        Kind::Histogram { date: true, .. } => "date_histogram",
+        Kind::Histogram { .. } => "histogram",
+        Kind::ExtStats { .. } => "extended_stats",
+        Kind::Percentiles { .. } => "percentiles",
+        Kind::Range { date: Some(_), .. } => "date_range",
+        Kind::Range { .. } => "range",
+        Kind::IpRange { .. } => "ip_range",
+        Kind::IpPrefix { .. } => "ip_prefix",
+        _ => "this",
+    };
+    crate::vectors::no_agg(&f.path, agg, &d.name)
 }
 
 /// What aggregations do with a range field, as in Elasticsearch: `value_count`, `cardinality` and `missing`
@@ -2876,6 +2913,7 @@ fn collect_primary(
                 from,
                 sort,
                 source,
+                exclude_vectors,
                 ..
             },
             St::Top(list),
@@ -2910,8 +2948,18 @@ fn collect_primary(
                 });
             }
             let raw = st.seg.source(row)?;
-            let src: J = serde_json::from_slice(&raw).unwrap_or(J::Null);
-            let src = crate::search::filter_source(&src, source).unwrap_or(J::Null);
+            let vectors = if ctx.index.has_vectors.load(std::sync::atomic::Ordering::Relaxed) {
+                crate::vectors::hit_source(ctx.index, &raw, source, *exclude_vectors)?
+            } else {
+                None
+            };
+            let src = match vectors {
+                Some(src) => src,
+                None => {
+                    let src: J = serde_json::from_slice(&raw).unwrap_or(J::Null);
+                    crate::search::filter_source(&src, source).unwrap_or(J::Null)
+                }
+            };
             list.push((keys, src, score, ctx.index.name.clone(), st.seg.ids[r].to_string()));
             if list.len() > (from + size) * 4 + 64 {
                 list.sort_by(|a, b| crate::search::cmp_keys(sort, &a.0, &b.0));
@@ -4243,7 +4291,7 @@ fn apply_pipelines(subs: &[AggDef], buckets: &mut Vec<Map<String, J>>) -> EsResu
                     let v = prog.eval(&params, &script::NoDoc)?;
                     let x = match v {
                         script::Val::Num(x) => x,
-                        script::Val::Bool(_) | script::Val::Null | script::Val::Str(_) => {
+                        script::Val::Bool(_) | script::Val::Null | script::Val::Str(_) | script::Val::List(_) => {
                             return Err(EsError::new(400, "aggregation_execution_exception", "buckets_path must reference either a number value or a single value numeric metric aggregation, got: [Boolean]"));
                         }
                     };

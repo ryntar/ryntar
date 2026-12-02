@@ -190,6 +190,23 @@ pub struct SearchReq {
     pub profile: bool,
     /// `timeout`: the instant after which shards stop and report what they have
     pub deadline: Option<Instant>,
+    /// the `knn` section: nearest-vector clauses whose documents join those of `query` (see `vectors`)
+    pub knn: Option<Arc<crate::vectors::KnnSearch>>,
+    /// `_source.exclude_vectors`: whether vectors are left out of `_source` (`None` — as the index is set up)
+    pub exclude_vectors: Option<bool>,
+    /// Term statistics are taken over all shards of an index instead of the shard alone (never set from a
+    /// request body; a `knn` section searches this way, as in Elasticsearch): the segments of every shard,
+    /// by index uuid.
+    pub dfs: Option<Arc<AllSegments>>,
+}
+
+/// The segments of all shards of a request, by index uuid.
+pub struct AllSegments(pub std::collections::HashMap<String, Arc<Vec<SegState>>>);
+
+impl std::fmt::Debug for AllSegments {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "AllSegments({} indices)", self.0.len())
+    }
 }
 
 /// `stored_fields`: no field of this server is stored apart from `_source`, so the option only decides
@@ -323,6 +340,7 @@ fn parse_script_sort(m: &Map<String, J>) -> EsResult<SortSpec> {
         None => return Err(EsError::parsing("[_script] requires [type]")),
     };
     let (prog, params) = crate::script::parse_script(script)?;
+    let prog = prog.without_vector_functions()?;
     Ok(SortSpec {
         field: SortField::Script(Arc::new(ScriptSort { prog, params, string })),
         desc: parse_order(m, false)?,
@@ -450,12 +468,23 @@ impl SearchReq {
                     | "profile"
                     | "stats"
                     | "ext"
+                    | "knn"
+                    | "retriever"
             ) {
                 return Err(EsError::parsing(format!("Unknown key for a START_OBJECT in [{k}].")));
             }
         }
         let param = |n: &str| params.iter().rev().find(|(k, _)| k == n).map(|(_, v)| v.clone());
-        let query = match o.get("query") {
+        // (a retriever is another spelling of `query` or of the `knn` section)
+        let retriever = match o.get("retriever") {
+            Some(r) => Some(crate::vectors::parse_retriever(r, o)?),
+            None => None,
+        };
+        let (query_def, knn_def) = match &retriever {
+            Some((q, k)) => (q.as_ref(), k.as_ref()),
+            None => (o.get("query"), o.get("knn")),
+        };
+        let query = match query_def {
             Some(q) => query::parse(q)?,
             None => Q::MatchAll(1.0),
         };
@@ -548,6 +577,7 @@ impl SearchReq {
                 .get("script")
                 .ok_or_else(|| EsError::parsing(format!("[script_fields] [{name}] requires [script]")))?;
             let (prog, params) = crate::script::parse_script(script)?;
+            let prog = prog.without_vector_functions()?;
             script_fields.push((
                 name.clone(),
                 Arc::new(ScriptSort {
@@ -751,6 +781,15 @@ impl SearchReq {
             indices_boost,
             profile: flag("profile")?,
             deadline,
+            knn: match knn_def {
+                Some(k) => crate::vectors::parse_section(k, size, query_def.is_some())?,
+                None => None,
+            },
+            exclude_vectors: match o.get("_source").and_then(|s| s.get("exclude_vectors")) {
+                Some(x) => Some(x == &J::Bool(true) || x.as_str() == Some("true")),
+                None => param("_source_exclude_vectors").map(|x| x == "true"),
+            },
+            dfs: None,
         })
     }
 
@@ -948,6 +987,7 @@ fn key_sources(specs: &[SortSpec], ctx: &ShardCtx<'_>, st: &SegState) -> EsResul
                     )));
                 }
                 Some(f) if matches!(f.ty, FType::Range(_)) => return Err(crate::ranges::no_sort(name)),
+                Some(f) if matches!(f.ty, FType::DenseVector(_)) => return Err(crate::vectors::no_sort(name)),
                 Some(f) => {
                     let dv = st.seg.dv(f.col)?;
                     let multi = st.seg.multi.get(&f.col);
@@ -1326,7 +1366,11 @@ pub fn run_shard(
 ) -> EsResult<ShardResult> {
     let mapping = t.index.mapping();
     let need_scores = req.needs_scores();
-    let ctx = ShardCtx::new(&t.index, &t.snap, &mapping, need_scores);
+    let mut ctx = ShardCtx::new(&t.index, &t.snap, &mapping, need_scores);
+    ctx.knn.k = req.size;
+    if let Some(dfs) = &req.dfs {
+        ctx.stat_segs = dfs.0.get(&t.index.uuid).cloned();
+    }
     // `search_after` gives the values of `ip` sorts as addresses; the keys are compared in their stored form
     let ip_after = match after {
         Some(a) => ip_after_keys(specs, a, &mapping)?,
@@ -2003,6 +2047,20 @@ pub trait ShardExec: Sync {
     fn fetch(&self, page: &[Cand], req: &SearchReq, specs: &[SortSpec]) -> EsResult<Vec<J>>;
     /// (index, shard number, node) — for describing failures
     fn describe(&self, i: usize) -> (String, u32, String);
+    /// Identity of a segment of a shard's snapshot that stays valid between two query phases of one
+    /// request; `None` — the executor does not hold the snapshots (remote copies), so a request cannot be
+    /// answered in two phases.
+    fn seg_key(&self, _shard: usize, _seg: usize) -> Option<usize> {
+        None
+    }
+    /// Whether [`ShardExec::seg_key`] is available.
+    fn pins_segments(&self) -> bool {
+        false
+    }
+    /// The segments of all shards of the request (`None` — not held by the executor).
+    fn all_segments(&self) -> Option<AllSegments> {
+        None
+    }
 }
 
 pub struct Local<'a>(pub &'a [Target], pub Option<String>);
@@ -2115,6 +2173,26 @@ impl ShardExec for Local<'_> {
             crate::obs::node_id().to_string(),
         )
     }
+    fn pins_segments(&self) -> bool {
+        true
+    }
+    fn all_segments(&self) -> Option<AllSegments> {
+        let mut by_index: std::collections::HashMap<String, Vec<SegState>> = Default::default();
+        for t in self.0 {
+            by_index
+                .entry(t.index.uuid.clone())
+                .or_default()
+                .extend(t.snap.segs.iter().cloned());
+        }
+        Some(AllSegments(
+            by_index.into_iter().map(|(k, v)| (k, Arc::new(v))).collect(),
+        ))
+    }
+    fn seg_key(&self, shard: usize, seg: usize) -> Option<usize> {
+        // the targets pin their snapshots: a segment is where it was for the whole request
+        let st = self.0.get(shard)?.snap.segs.get(seg)?;
+        Some(Arc::as_ptr(&st.seg) as usize)
+    }
 }
 
 /// Sort order of the request (by default — _score desc).
@@ -2148,6 +2226,9 @@ pub fn search_with(
     pool: &rayon::ThreadPool,
     allow_partial: bool,
 ) -> EsResult<(J, Vec<Cand>)> {
+    if let Some(knn) = &req.knn {
+        return crate::vectors::search(exec, req, knn, pool, allow_partial);
+    }
     let mut specs = req.sort.clone();
     if specs.is_empty() {
         specs.push(SortSpec::score());
@@ -2383,6 +2464,7 @@ fn query_type(q: &Q) -> &'static str {
         Q::Script { .. } => "ScriptQuery",
         Q::DistanceFeature { .. } => "DistanceFeatureQuery",
         Q::Pinned { .. } => "DisjunctionMaxQuery",
+        Q::Knn(_) | Q::KnnDocs(_) => "KnnScoreDocQuery",
         Q::MoreLikeThis(_) => "BooleanQuery",
         Q::Positional(..) => "SpanNearQuery",
     }
@@ -2514,7 +2596,15 @@ pub fn fetch(targets: &[Target], page: &[Cand], req: &SearchReq, specs: &[SortSp
             if extras {
                 parsed = Some(parse(&raw)?);
             }
-            if source_wanted {
+            // an index with vector fields returns `_source` without them, or with them read back
+            let vectors = if source_wanted && t.index.has_vectors.load(std::sync::atomic::Ordering::Relaxed) {
+                crate::vectors::hit_source(&t.index, &raw, &req.source, req.exclude_vectors)?
+            } else {
+                None
+            };
+            if let Some(src) = vectors {
+                h.insert("_source".into(), src);
+            } else if source_wanted {
                 match &req.source {
                     SourceFilter::All => {
                         // _source without parsing: the original bytes are inserted into the response as is (util::to_json_bytes)

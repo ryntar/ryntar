@@ -277,6 +277,10 @@ pub enum Q {
         name: String,
         query: Box<Q>,
     },
+    /// `knn`: the nearest vectors of the shard to a query vector (see `vectors`)
+    Knn(Arc<crate::vectors::KnnQ>),
+    /// the documents a clause of the `knn` section of a search has found over all shards, with their scores
+    KnnDocs(Arc<crate::vectors::KnnDocs>),
 }
 
 impl Q {
@@ -298,6 +302,7 @@ impl Q {
                 .collect(),
             Q::ScriptScore { query, .. } | Q::Named { query, .. } | Q::Tolerant { query, .. } => vec![query],
             Q::Pinned { organic, .. } => vec![organic],
+            Q::Knn(knn) => knn.filter.iter().collect(),
             _ => vec![],
         }
     }
@@ -1121,7 +1126,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 m.get("minimum_should_match"),
             ) {
                 (Some(f), None, None) => crate::scorefn::Required::Field(f.to_string()),
-                (None, Some(s), None) => crate::scorefn::Required::Script(crate::script::Script::parse(s)?),
+                (None, Some(s), None) => crate::scorefn::Required::Script(crate::script::Script::parse_plain(s)?),
                 (None, None, Some(v)) => crate::scorefn::Required::Fixed(v.clone()),
                 (None, None, None) => {
                     return Err(EsError::parsing(
@@ -1165,7 +1170,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 .ok_or_else(|| EsError::parsing("[script] query malformed"))?;
             only(name, o, &["script", "boost", "_name"])?;
             Q::Script {
-                script: Arc::new(crate::script::Script::parse(
+                script: Arc::new(crate::script::Script::parse_plain(
                     o.get("script")
                         .ok_or_else(|| EsError::illegal("script cannot be null"))?,
                 )?),
@@ -1258,8 +1263,9 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 boost,
             )
         }
-        other @ ("nested" | "has_child" | "has_parent" | "parent_id" | "geo_grid" | "rank_feature" | "knn"
-        | "percolate" | "semantic" | "sparse_vector" | "text_expansion" | "shape") => {
+        "knn" => Q::Knn(Arc::new(crate::vectors::parse_knn(body, false)?.0)),
+        other @ ("nested" | "has_child" | "has_parent" | "parent_id" | "geo_grid" | "rank_feature" | "percolate"
+        | "semantic" | "sparse_vector" | "text_expansion" | "shape") => {
             return Err(EsError::unsupported(format!("query [{other}]")))
         }
         other => return Err(EsError::parsing(format!("unknown query [{other}]"))),
@@ -1295,6 +1301,11 @@ pub struct ShardCtx<'a> {
     /// Query strings expanded against this index's mapping, by the address of the parsed syntax tree:
     /// expanded once per request, evaluated on every segment.
     expanded: std::sync::Mutex<HashMap<usize, Arc<Q>>>,
+    /// `knn` queries: the default `k` and the clauses already evaluated on this shard
+    pub knn: crate::vectors::KnnCtx,
+    /// The segments term statistics are taken over when not those of the shard: all shards of the index
+    /// (set for a search that scores with index-wide statistics, see `SearchReq::dfs`).
+    pub stat_segs: Option<Arc<Vec<SegState>>>,
 }
 
 /// A term expanded over the dictionaries of all segments of the shard.
@@ -1448,6 +1459,17 @@ impl<'a> ShardCtx<'a> {
             kw_stats: std::sync::Mutex::new(HashMap::new()),
             expansions: std::sync::Mutex::new(HashMap::new()),
             expanded: std::sync::Mutex::new(HashMap::new()),
+            knn: Default::default(),
+            stat_segs: None,
+        }
+    }
+
+    /// The segments BM25 statistics are computed over.
+    #[inline]
+    fn stat_segments(&self) -> &[SegState] {
+        match &self.stat_segs {
+            Some(all) => all,
+            None => &self.snap.segs,
         }
     }
 
@@ -1479,9 +1501,13 @@ impl<'a> ShardCtx<'a> {
                 if f.ty.is_text() {
                     return self.text_terms(st, f, &[vec![value_text(value)]], false, *boost, need);
                 }
-                if let FType::Range(kind) = &f.ty {
-                    let docs = crate::ranges::terms_docs(st, f, kind, &[value]).map_err(|e| self.range_error(e))?;
-                    return Ok(filt(docs, *boost));
+                match &f.ty {
+                    FType::Range(kind) => {
+                        let docs = crate::ranges::terms_docs(st, f, kind, &[value]).map_err(|e| self.range_error(e))?;
+                        return Ok(filt(docs, *boost));
+                    }
+                    FType::DenseVector(_) => return Err(crate::vectors::no_query(f, "term")),
+                    _ => {}
                 }
                 let docs = self.pred(st, f, |f| match f.ty {
                     FType::Ip => ip_term_pred(f, value).map(Some),
@@ -1499,10 +1525,14 @@ impl<'a> ShardCtx<'a> {
                 let Some(f) = self.field(field) else {
                     return Ok(filt(RoaringBitmap::new(), *boost));
                 };
-                if let FType::Range(kind) = &f.ty {
-                    let values: Vec<&J> = values.iter().collect();
-                    let docs = crate::ranges::terms_docs(st, f, kind, &values).map_err(|e| self.range_error(e))?;
-                    return Ok(filt(docs, *boost));
+                match &f.ty {
+                    FType::Range(kind) => {
+                        let values: Vec<&J> = values.iter().collect();
+                        let docs = crate::ranges::terms_docs(st, f, kind, &values).map_err(|e| self.range_error(e))?;
+                        return Ok(filt(docs, *boost));
+                    }
+                    FType::DenseVector(_) => return Err(crate::vectors::no_query(f, "term")),
+                    _ => {}
                 }
                 let docs = self.pred(st, f, |f| {
                     if matches!(f.ty, FType::Ip) {
@@ -1531,12 +1561,16 @@ impl<'a> ShardCtx<'a> {
                 let Some(f) = self.field(field) else {
                     return Ok(filt(RoaringBitmap::new(), *boost));
                 };
-                if let FType::Range(kind) = &f.ty {
-                    let lo = gte.as_ref().map(|v| (v, true)).or(gt.as_ref().map(|v| (v, false)));
-                    let hi = lte.as_ref().map(|v| (v, true)).or(lt.as_ref().map(|v| (v, false)));
-                    let docs = crate::ranges::range_docs(st, f, kind, lo, hi, *relation, date)
-                        .map_err(|e| self.range_error(e))?;
-                    return Ok(filt(docs, *boost));
+                match &f.ty {
+                    FType::Range(kind) => {
+                        let lo = gte.as_ref().map(|v| (v, true)).or(gt.as_ref().map(|v| (v, false)));
+                        let hi = lte.as_ref().map(|v| (v, true)).or(lt.as_ref().map(|v| (v, false)));
+                        let docs = crate::ranges::range_docs(st, f, kind, lo, hi, *relation, date)
+                            .map_err(|e| self.range_error(e))?;
+                        return Ok(filt(docs, *boost));
+                    }
+                    FType::DenseVector(_) => return Err(crate::vectors::no_query(f, "range")),
+                    _ => {}
                 }
                 let docs = self.pred(st, f, |f| {
                     // `up` — the bound rounds up (gt, lte): date math and incomplete dates
@@ -1805,7 +1839,9 @@ impl<'a> ShardCtx<'a> {
                         if d.shingle == 0
                             && (d.ty.is_text()
                                 || d.ty.is_keyword_column()
-                                || (matches!(d.ty, FType::Range(_)) && self.range_in_fields(d, f, query)))
+                                || (matches!(d.ty, FType::Range(_)) && self.range_in_fields(d, f, query))
+                                // (a vector field that is named is searched, and refuses)
+                                || (matches!(d.ty, FType::DenseVector(_)) && !f.contains('*')))
                         {
                             resolved.push((d.path.clone(), *b));
                         } else if d.shingle != 0 && !f.contains('*') {
@@ -1975,6 +2011,8 @@ impl<'a> ShardCtx<'a> {
                 filt(docs, 1.0)
             }
             Q::Named { query, .. } => return self.eval(query, st, scored),
+            Q::Knn(knn) => crate::vectors::eval_knn(self, knn, st, need)?,
+            Q::KnnDocs(docs) => crate::vectors::eval_docs(docs, st, need),
             Q::Boosting {
                 positive,
                 negative,
@@ -2374,7 +2412,7 @@ impl<'a> ShardCtx<'a> {
     fn keyword_term_stats(&self, f: &FieldDef, v: &str) -> EsResult<(u64, u64)> {
         use crate::index::Dv;
         let (mut df, mut dc) = (0u64, 0u64);
-        for st in &self.snap.segs {
+        for st in self.stat_segments() {
             let dv = st.seg.dv(f.col)?;
             let Dv::K { codes, valid, dict } = &*dv else { continue };
             // the dictionary is sorted: a binary search, not a scan
@@ -2462,7 +2500,7 @@ impl<'a> ShardCtx<'a> {
 
     pub(crate) fn field_stats(&self, f: &FieldDef) -> EsResult<(u64, u64)> {
         let (mut dc, mut ttf) = (0, 0);
-        for st in &self.snap.segs {
+        for st in self.stat_segments() {
             let tf = st.seg.text_field(f, &self.index.analyzers)?;
             dc += tf.doc_count;
             ttf += tf.sum_ttf;
@@ -2472,7 +2510,7 @@ impl<'a> ShardCtx<'a> {
 
     pub(crate) fn doc_freq(&self, f: &FieldDef, term: &str) -> EsResult<u64> {
         let mut df = 0;
-        for st in &self.snap.segs {
+        for st in self.stat_segments() {
             let tf = st.seg.text_field(f, &self.index.analyzers)?;
             df += tf.term(term).map_or(0, |p| p.docs.len() as u64);
         }
@@ -2815,6 +2853,9 @@ impl<'a> ShardCtx<'a> {
                     st,
                     need,
                 );
+            }
+            if matches!(f.ty, FType::DenseVector(_)) {
+                return Err(crate::vectors::no_query(f, "match"));
             }
             return Ok(none());
         }

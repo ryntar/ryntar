@@ -54,6 +54,7 @@ mod uax29;
 mod uax29_tables;
 mod util;
 mod util_fmt;
+mod vectors;
 
 use cdb_common::config::{parse_cli, Config};
 use cdb_common::log::{Level, Module};
