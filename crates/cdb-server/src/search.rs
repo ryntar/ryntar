@@ -1681,44 +1681,211 @@ pub fn filter_source(src: &J, f: &SourceFilter) -> Option<J> {
     match f {
         SourceFilter::All => Some(src.clone()),
         SourceFilter::None => None,
-        SourceFilter::Filter { includes, excludes } => Some(filter_obj(src, "", includes, excludes)),
+        SourceFilter::Filter { includes, excludes } => {
+            let mut path = String::new();
+            Some(filter_obj(src, &mut path, includes, excludes))
+        }
     }
 }
 
-fn filter_obj(v: &J, prefix: &str, inc: &[String], exc: &[String]) -> J {
+/// Whether `path` lies under `parent` (`a.b.c` under `a.b`).
+#[inline]
+fn under(path: &str, parent: &str) -> bool {
+    path.len() > parent.len() && path.as_bytes()[parent.len()] == b'.' && path.starts_with(parent)
+}
+
+/// The members of an object that the masks keep. `path` is the dotted path of the object (a buffer the
+/// member names are appended to, so that no string is built per member); an empty `inc` keeps everything.
+fn filter_obj(v: &J, path: &mut String, inc: &[String], exc: &[String]) -> J {
     let J::Object(m) = v else { return v.clone() };
     let mut out = Map::new();
+    let base = path.len();
     for (k, x) in m {
-        let p = if prefix.is_empty() {
-            k.clone()
-        } else {
-            format!("{prefix}.{k}")
-        };
-        if exc.iter().any(|e| crate::util::wildcard(e, &p)) {
-            continue;
+        if base > 0 {
+            path.push('.');
         }
-        let full = inc.is_empty()
-            || inc
-                .iter()
-                .any(|i| crate::util::wildcard(i, &p) || p.starts_with(&format!("{i}.")));
-        let deeper = inc.iter().any(|i| {
-            i.starts_with(&format!("{p}.")) || (i.contains('*') && crate::util::wildcard(i, &format!("{p}.x")))
-        });
-        if full {
-            let y = if x.is_object() {
-                filter_obj(x, &p, &[], exc)
-            } else {
-                x.clone()
-            };
+        path.push_str(k);
+        let kept = filter_member(x, path, inc, exc);
+        path.truncate(base);
+        if let Some(y) = kept {
             out.insert(k.clone(), y);
-        } else if deeper && x.is_object() {
-            let y = filter_obj(x, &p, inc, exc);
-            if y.as_object().is_some_and(|o| !o.is_empty()) {
-                out.insert(k.clone(), y);
-            }
         }
     }
     J::Object(out)
+}
+
+/// One member at `path`: its value as filtered, or `None` when the masks drop it.
+fn filter_member(x: &J, path: &mut String, inc: &[String], exc: &[String]) -> Option<J> {
+    if exc.iter().any(|e| crate::util::wildcard(e, path)) {
+        return None;
+    }
+    let full = inc.is_empty() || inc.iter().any(|i| crate::util::wildcard(i, path) || under(path, i));
+    if full {
+        // everything below is included; only the excludes can still remove something
+        return Some(match x {
+            _ if exc.is_empty() => x.clone(),
+            J::Object(_) => filter_obj(x, path, &[], exc),
+            J::Array(a) => J::Array(
+                a.iter()
+                    .map(|e| {
+                        if e.is_object() {
+                            filter_obj(e, path, &[], exc)
+                        } else {
+                            e.clone()
+                        }
+                    })
+                    .collect(),
+            ),
+            _ => x.clone(),
+        });
+    }
+    // an include may name something below this member: `a.b` under `a`, or a pattern that can match there
+    let len = path.len();
+    let mut deeper = inc.iter().any(|i| under(i, path));
+    if !deeper && inc.iter().any(|i| i.contains('*')) {
+        path.push_str(".x");
+        deeper = inc.iter().any(|i| i.contains('*') && crate::util::wildcard(i, path));
+        path.truncate(len);
+    }
+    if !deeper {
+        return None;
+    }
+    match x {
+        J::Object(_) => Some(filter_obj(x, path, inc, exc)).filter(|y| y.as_object().is_some_and(|o| !o.is_empty())),
+        // objects in an array are filtered one by one; those left empty are dropped
+        J::Array(a) => {
+            let items: Vec<J> = a
+                .iter()
+                .filter(|e| e.is_object())
+                .map(|e| filter_obj(e, path, inc, exc))
+                .filter(|y| y.as_object().is_some_and(|o| !o.is_empty()))
+                .collect();
+            (!items.is_empty()).then_some(J::Array(items))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod source_filter_tests {
+    use super::*;
+
+    /// The straightforward implementation (a string per member and per mask), kept as the reference.
+    fn reference(v: &J, prefix: &str, inc: &[String], exc: &[String]) -> J {
+        let J::Object(m) = v else { return v.clone() };
+        let mut out = Map::new();
+        for (k, x) in m {
+            let p = if prefix.is_empty() {
+                k.clone()
+            } else {
+                format!("{prefix}.{k}")
+            };
+            if exc.iter().any(|e| crate::util::wildcard(e, &p)) {
+                continue;
+            }
+            let full = inc.is_empty()
+                || inc
+                    .iter()
+                    .any(|i| crate::util::wildcard(i, &p) || p.starts_with(&format!("{i}.")));
+            let deeper = inc.iter().any(|i| {
+                i.starts_with(&format!("{p}.")) || (i.contains('*') && crate::util::wildcard(i, &format!("{p}.x")))
+            });
+            if full {
+                let y = if x.is_object() {
+                    reference(x, &p, &[], exc)
+                } else {
+                    x.clone()
+                };
+                out.insert(k.clone(), y);
+            } else if deeper && x.is_object() {
+                let y = reference(x, &p, inc, exc);
+                if y.as_object().is_some_and(|o| !o.is_empty()) {
+                    out.insert(k.clone(), y);
+                }
+            }
+        }
+        J::Object(out)
+    }
+
+    #[test]
+    fn masks_agree_with_the_reference_on_objects() {
+        let doc = json!({
+            "a": 1, "ab": {"c": 2, "cd": {"e": 3, "f": [1, 2]}}, "b": {"a": 4, "x.y": 5}, "long_name": "v",
+            "n": {"m": {"k": {"deep": true}}}, "arr": [1, 2, 3]
+        });
+        let masks = [
+            "a",
+            "ab",
+            "ab.c",
+            "ab.cd",
+            "ab.cd.e",
+            "a*",
+            "*.c",
+            "ab.*",
+            "*",
+            "b.x.y",
+            "n.m",
+            "n.*.k",
+            "n.m.k.deep",
+            "*.cd.f",
+            "long*",
+            "zz",
+            "ab.c*",
+            "*b",
+            "arr",
+        ];
+        // every pair of masks as includes, against none or one exclude
+        for i in 0..masks.len() {
+            for j in i..masks.len() {
+                for e in std::iter::once(None).chain(masks.iter().map(Some)) {
+                    let inc = vec![masks[i].to_string(), masks[j].to_string()];
+                    let exc: Vec<String> = e.iter().map(|x| x.to_string()).collect();
+                    let got = filter_source(
+                        &doc,
+                        &SourceFilter::Filter {
+                            includes: inc.clone(),
+                            excludes: exc.clone(),
+                        },
+                    );
+                    assert_eq!(
+                        got,
+                        Some(reference(&doc, "", &inc, &exc)),
+                        "includes {inc:?} excludes {exc:?}"
+                    );
+                }
+            }
+        }
+        let only_exc = SourceFilter::Filter {
+            includes: vec![],
+            excludes: vec!["ab.cd".into(), "*.a".into()],
+        };
+        assert_eq!(
+            filter_source(&doc, &only_exc),
+            Some(reference(&doc, "", &[], &["ab.cd".into(), "*.a".into()]))
+        );
+    }
+
+    #[test]
+    fn masks_reach_into_arrays_of_objects() {
+        let doc = json!({"items": [{"id": 1, "secret": "x", "tags": ["a"]}, {"id": 2}, 7], "other": 1});
+        let filter = |inc: &[&str], exc: &[&str]| {
+            filter_source(
+                &doc,
+                &SourceFilter::Filter {
+                    includes: inc.iter().map(|s| s.to_string()).collect(),
+                    excludes: exc.iter().map(|s| s.to_string()).collect(),
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(filter(&["items.id"], &[]), json!({"items": [{"id": 1}, {"id": 2}]}));
+        assert_eq!(filter(&["items.tags"], &[]), json!({"items": [{"tags": ["a"]}]}));
+        assert_eq!(
+            filter(&["items"], &["items.secret"]),
+            json!({"items": [{"id": 1, "tags": ["a"]}, {"id": 2}, 7]})
+        );
+        assert_eq!(filter(&["items.nope"], &[]), json!({}));
+    }
 }
 
 fn sort_value_json(k: &SK) -> J {

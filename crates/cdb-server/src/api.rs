@@ -5139,4 +5139,142 @@ mod server_tests {
         );
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    #[test]
+    fn pipeline_global_and_further_metric_aggregations() {
+        let (s, dir) = server();
+        seeded_options(&s);
+        let aggs = |query: J, aggs: J| {
+            let (st, r) = call(
+                &s,
+                "POST",
+                "/q/_search",
+                &json!({"size": 0, "query": query, "aggs": aggs}).to_string(),
+            );
+            assert_eq!(st, 200, "{r}");
+            r["aggregations"].clone()
+        };
+        let all = json!({"match_all": {}});
+        // by k: k0 holds documents 2, 4, 6 (n = 2 and 20, 4, 6), k1 holds 1, 3, 5
+        let by = |subs: J| {
+            let mut a = json!({"s": {"sum": {"field": "n"}}});
+            a.as_object_mut().unwrap().extend(subs.as_object().unwrap().clone());
+            json!({"terms": {"field": "k", "order": {"_key": "asc"}}, "aggs": a})
+        };
+        let r = aggs(
+            all.clone(),
+            json!({"by": by(json!({
+            "run": {"cumulative_sum": {"buckets_path": "s"}},
+            "step": {"derivative": {"buckets_path": "s"}},
+            "share": {"normalize": {"buckets_path": "s", "method": "percent_of_sum"}}}))}),
+        );
+        let b = &r["by"]["buckets"];
+        assert_eq!((&b[0]["s"]["value"], &b[1]["s"]["value"]), (&json!(32.0), &json!(9.0)));
+        assert_eq!(
+            (&b[0]["run"]["value"], &b[1]["run"]["value"]),
+            (&json!(32.0), &json!(41.0))
+        );
+        assert!(b[0].get("step").is_none());
+        assert_eq!(b[1]["step"]["value"], json!(-23.0));
+        assert_eq!(b[0]["share"]["value"], json!(32.0 / 41.0));
+        // bucket_selector drops buckets; sibling pipelines summarize the rest of the level
+        let r = aggs(
+            all.clone(),
+            json!({
+            "by": by(json!({"big": {"bucket_selector": {"buckets_path": {"x": "s"}, "script": "params.x > 10"}}})),
+            "plain": by(json!({})),
+            "avg": {"avg_bucket": {"buckets_path": "plain>s"}},
+            "top": {"max_bucket": {"buckets_path": "plain>s"}},
+            "low": {"min_bucket": {"buckets_path": "plain>_count"}},
+            "total": {"sum_bucket": {"buckets_path": "plain>s"}},
+            "st": {"stats_bucket": {"buckets_path": "plain>s"}},
+            "pct": {"percentiles_bucket": {"buckets_path": "plain>s", "percents": [50.0]}}}),
+        );
+        assert_eq!(r["by"]["buckets"].as_array().unwrap().len(), 1);
+        assert_eq!(r["by"]["buckets"][0]["key"], json!("k0"));
+        assert_eq!(r["avg"], json!({"value": 20.5}));
+        assert_eq!(r["top"], json!({"value": 32.0, "keys": ["k0"]}));
+        assert_eq!(r["low"], json!({"value": 3.0, "keys": ["k0", "k1"]}));
+        assert_eq!(r["total"], json!({"value": 41.0}));
+        assert_eq!(
+            r["st"],
+            json!({"count": 2, "min": 9.0, "max": 32.0, "avg": 20.5, "sum": 41.0})
+        );
+        assert_eq!(r["pct"]["values"]["50.0"], json!(32.0));
+        let bad = |a: J| call(&s, "POST", "/q/_search", &json!({"size": 0, "aggs": a}).to_string()).0;
+        assert_eq!(bad(json!({"x": {"cumulative_sum": {"buckets_path": "s"}}})), 400);
+        assert_eq!(bad(json!({"x": {"avg_bucket": {"buckets_path": "nope>s"}}})), 400);
+        // global ignores the query
+        let r = aggs(
+            json!({"term": {"k": "k1"}}),
+            json!({
+            "mine": {"value_count": {"field": "k"}},
+            "everything": {"global": {}, "aggs": {"c": {"value_count": {"field": "k"}}, "by": {"terms": {"field": "k"}}}}}),
+        );
+        assert_eq!(r["mine"]["value"], json!(3));
+        assert_eq!(
+            (&r["everything"]["doc_count"], &r["everything"]["c"]["value"]),
+            (&json!(6), &json!(6))
+        );
+        assert_eq!(r["everything"]["by"]["buckets"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            bad(json!({"t": {"terms": {"field": "k"}, "aggs": {"g": {"global": {}}}}})),
+            400
+        );
+        // the values of n are 1, 2, 20, 3, 4, 5, 6: median 4, absolute deviations 0 1 1 2 2 3 16
+        let r = aggs(
+            all.clone(),
+            json!({
+            "mad": {"median_absolute_deviation": {"field": "n"}},
+            "box": {"boxplot": {"field": "n"}},
+            "none": {"boxplot": {"field": "missing_field"}},
+            "wavg": {"weighted_avg": {"value": {"field": "n"}, "weight": {"field": "n"}}},
+            "wnone": {"weighted_avg": {"value": {"field": "n"}, "weight": {"field": "nope"}}},
+            "wmiss": {"weighted_avg": {"value": {"field": "n"}, "weight": {"field": "nope", "missing": 2}}},
+            "bounds": {"geo_bounds": {"field": "loc"}},
+            "center": {"geo_centroid": {"field": "loc"}},
+            "nowhere": {"geo_bounds": {"field": "elsewhere"}}}),
+        );
+        assert_eq!(r["mad"], json!({"value": 2.0}));
+        assert_eq!(
+            (&r["box"]["min"], &r["box"]["max"], &r["box"]["q2"]),
+            (&json!(1.0), &json!(20.0), &json!(4.0))
+        );
+        assert_eq!(r["box"]["lower"], json!(1.0));
+        assert!(r["box"]["upper"].as_f64().unwrap() <= 20.0 && r["box"]["q1"].as_f64().unwrap() < 4.0);
+        assert_eq!(r["none"]["min"], json!("Infinity"));
+        // the first value of each document is both value and weight: 91 / 21
+        assert_eq!(r["wavg"]["value"], json!(91.0 / 21.0));
+        assert_eq!(r["wnone"]["value"], J::Null);
+        assert_eq!(r["wmiss"]["value"], json!(3.5));
+        assert_eq!(
+            r["bounds"],
+            json!({"bounds": {"top_left": {"lat": 46.0, "lon": -70.0}, "bottom_right": {"lat": 41.0, "lon": -70.0}}})
+        );
+        assert_eq!(
+            r["center"],
+            json!({"location": {"lat": 43.5, "lon": -70.0}, "count": 6})
+        );
+        assert_eq!(r["nowhere"], json!({}));
+        assert_eq!(bad(json!({"x": {"geo_bounds": {"field": "k"}}})), 400);
+        // multi_terms: one bucket per combination of values
+        let r = aggs(
+            all,
+            json!({"m": {"multi_terms": {"terms": [{"field": "k"}, {"field": "b"}], "order": {"_key": "desc"}},
+            "aggs": {"mx": {"max": {"field": "n"}}}}}),
+        );
+        let b = &r["m"]["buckets"];
+        assert_eq!(b.as_array().unwrap().len(), 2);
+        assert_eq!(
+            (&b[0]["key"], &b[0]["key_as_string"], &b[0]["doc_count"]),
+            (&json!(["k1", false]), &json!("k1|false"), &json!(3))
+        );
+        assert_eq!(
+            (&b[1]["key"], &b[1]["mx"]["value"]),
+            (&json!(["k0", true]), &json!(20.0))
+        );
+        assert_eq!(r["m"]["sum_other_doc_count"], json!(0));
+        assert_eq!(bad(json!({"m": {"multi_terms": {"terms": [{"field": "k"}]}}})), 400);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

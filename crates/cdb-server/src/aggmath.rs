@@ -106,6 +106,38 @@ impl Digest {
         self.centroids = out;
     }
 
+    /// Smallest and largest value added (infinities for an empty sketch).
+    pub fn bounds(&self) -> (f64, f64) {
+        (self.min, self.max)
+    }
+
+    /// Median absolute deviation: the median of the distances of the values from their median.
+    pub fn mad(&mut self) -> Option<f64> {
+        let median = self.quantile(0.5)?;
+        let mut dev = Digest::new(self.compression);
+        for v in &self.vals {
+            dev.add((v - median).abs());
+        }
+        if !self.centroids.is_empty() {
+            dev.centroids = self.centroids.iter().map(|(m, w)| ((m - median).abs(), *w)).collect();
+            dev.compress();
+        }
+        dev.quantile(0.5)
+    }
+
+    /// The outermost values inside the fences `[lo, hi]` (the whiskers of a box plot). An approximate
+    /// sketch answers with the means of its outermost centroids inside the fences.
+    pub fn whiskers(&self, lo: f64, hi: f64) -> (f64, f64) {
+        let mut out = (f64::INFINITY, f64::NEG_INFINITY);
+        let points = self.vals.iter().copied().chain(self.centroids.iter().map(|c| c.0));
+        for v in points.chain([self.min, self.max]) {
+            if v >= lo && v <= hi {
+                out = (out.0.min(v), out.1.max(v));
+            }
+        }
+        out
+    }
+
     /// The value at quantile `q` (0..=1); `None` for an empty sketch.
     pub fn quantile(&mut self, q: f64) -> Option<f64> {
         let q = q.clamp(0.0, 1.0);

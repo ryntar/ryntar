@@ -182,6 +182,7 @@ pub enum Kind {
         keyed: bool,
         compression: f64,
         missing: Option<J>,
+        shape: PctShape,
     },
     Missing {
         field: String,
@@ -238,6 +239,115 @@ pub enum Kind {
         from: usize,
         size: Option<usize>,
     },
+    /// metrics accumulated in a few numbers over two columns: `weighted_avg`, `geo_bounds`, `geo_centroid`
+    Nums {
+        op: NumsOp,
+        /// value and weight fields, or the one point field
+        fields: Vec<String>,
+        missing: Vec<Option<f64>>,
+        /// `geo_bounds` `wrap_longitude`
+        wrap: bool,
+    },
+    /// `multi_terms`: buckets by the combination of the values of several fields
+    MultiTerms {
+        sources: Vec<CompSource>,
+        size: usize,
+        shard_size: Option<usize>,
+        min_doc_count: u64,
+        /// order by `_count` (true) or by `_key`, and whether descending
+        by_count: bool,
+        desc: bool,
+    },
+    /// the other pipeline aggregations (see `pipeline`)
+    Pipe(Arc<crate::pipeline::Pipe>),
+    /// `global`: every document of the index, whatever the query
+    Global,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NumsOp {
+    /// [Σ value·weight, Σ weight]
+    WeightedAvg,
+    /// [top, bottom, positive left, positive right, negative left, negative right]
+    GeoBounds,
+    /// [Σ lat, Σ lon, count]
+    GeoCentroid,
+}
+
+impl NumsOp {
+    fn start(self) -> Vec<f64> {
+        let (hi, lo) = (f64::INFINITY, f64::NEG_INFINITY);
+        match self {
+            NumsOp::WeightedAvg => vec![0.0, 0.0],
+            NumsOp::GeoBounds => vec![lo, hi, hi, lo, hi, lo],
+            NumsOp::GeoCentroid => vec![0.0, 0.0, 0.0],
+        }
+    }
+
+    /// One document: `a`, `b` are the value and the weight, or the latitude and the longitude.
+    #[inline]
+    fn add(self, acc: &mut [f64], a: f64, b: f64) {
+        match self {
+            NumsOp::WeightedAvg => {
+                acc[0] += a * b;
+                acc[1] += b;
+            }
+            NumsOp::GeoBounds => {
+                acc[0] = acc[0].max(a);
+                acc[1] = acc[1].min(a);
+                if b >= 0.0 {
+                    acc[2] = acc[2].min(b);
+                    acc[3] = acc[3].max(b);
+                } else {
+                    acc[4] = acc[4].min(b);
+                    acc[5] = acc[5].max(b);
+                }
+            }
+            NumsOp::GeoCentroid => {
+                acc[0] += a;
+                acc[1] += b;
+                acc[2] += 1.0;
+            }
+        }
+    }
+
+    fn merge(self, acc: &mut [f64], other: &[f64]) {
+        match self {
+            NumsOp::WeightedAvg | NumsOp::GeoCentroid => acc.iter_mut().zip(other).for_each(|(x, y)| *x += y),
+            NumsOp::GeoBounds => {
+                for (i, (x, y)) in acc.iter_mut().zip(other).enumerate() {
+                    // top and the right edges grow, bottom and the left edges shrink
+                    *x = if matches!(i, 0 | 3 | 5) { x.max(*y) } else { x.min(*y) };
+                }
+            }
+        }
+    }
+}
+
+/// What a digest-backed aggregation reports.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PctShape {
+    Percentiles,
+    /// `median_absolute_deviation`
+    Mad,
+    Boxplot,
+}
+
+/// Whether an aggregation is computed from the output of others (nothing is collected for it).
+fn is_pipeline(kind: &Kind) -> bool {
+    matches!(
+        kind,
+        Kind::BucketScript { .. } | Kind::BucketSort { .. } | Kind::Pipe(_)
+    )
+}
+
+/// Whether a pipeline needs the buckets of an enclosing aggregation.
+fn is_parent_pipeline(kind: &Kind) -> bool {
+    match kind {
+        Kind::BucketScript { .. } | Kind::BucketSort { .. } => true,
+        Kind::Pipe(p) => !p.is_sibling(),
+        _ => false,
+    }
 }
 
 /// One value source of a composite aggregation.
@@ -362,6 +472,16 @@ impl CompSource {
 
 /// Order of composite keys: source by source, each in its own direction; a missing value sorts first
 /// ascending and last descending (the Elasticsearch default `missing_order`).
+/// Orders `multi_terms` buckets: by count or by key, ties by key ascending.
+fn sort_multi(list: &mut [(Vec<Option<TKey>>, Bucket)], sources: &[CompSource], by_count: bool, desc: bool) {
+    list.sort_by(|a, b| {
+        let by_key = cmp_comp(sources, &a.0, &b.0);
+        let o = if by_count { a.1.count.cmp(&b.1.count) } else { by_key };
+        let o = if desc { o.reverse() } else { o };
+        o.then(by_key)
+    });
+}
+
 fn cmp_comp(sources: &[CompSource], a: &[Option<TKey>], b: &[Option<TKey>]) -> std::cmp::Ordering {
     for (i, s) in sources.iter().enumerate() {
         let o = match (&a[i], &b[i]) {
@@ -591,6 +711,13 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
             Some(s) => parse(s)?,
             None => vec![],
         };
+        if let Some(g) = subs.iter().find(|s| matches!(s.kind, Kind::Global)) {
+            return Err(EsError::new(
+                400,
+                "aggregation_initialization_exception",
+                format!("Aggregator [{}] of type [global] cannot accept sub-aggregations of its parents: a global aggregation can only be at the top level", g.name),
+            ));
+        }
         let mut kind = None;
         for (k, v) in b {
             if matches!(k.as_str(), "aggs" | "aggregations" | "meta") {
@@ -602,7 +729,19 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                 )));
             }
             let num = |key: &str| v.get(key).and_then(|x| x.as_u64());
+            if let Some(p) = crate::pipeline::parse(k, v)? {
+                kind = Some(Kind::Pipe(Arc::new(p)));
+                continue;
+            }
             kind = Some(match k.as_str() {
+                "global" => {
+                    if v.as_object().is_some_and(|o| !o.is_empty()) {
+                        return Err(EsError::parsing(format!(
+                            "Unexpected token in [{name}]: [global] takes no parameters"
+                        )));
+                    }
+                    Kind::Global
+                }
                 "terms" => Kind::Terms {
                     field: field_of(v, k)?,
                     size: num("size").unwrap_or(10) as usize,
@@ -694,9 +833,100 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                             .and_then(|x| x.as_f64())
                             .unwrap_or(crate::aggmath::DEFAULT_COMPRESSION),
                         missing: v.get("missing").cloned(),
+                        shape: PctShape::Percentiles,
                     }
                 }
                 "missing" => Kind::Missing { field: field_of(v, k)? },
+                "median_absolute_deviation" | "boxplot" => Kind::Percentiles {
+                    field: field_of(v, k)?,
+                    points: vec![],
+                    ranks: false,
+                    keyed: false,
+                    compression: v
+                        .get("compression")
+                        .and_then(|x| x.as_f64())
+                        .unwrap_or(if k == "boxplot" { 100.0 } else { 1000.0 }),
+                    missing: v.get("missing").cloned(),
+                    shape: if k == "boxplot" {
+                        PctShape::Boxplot
+                    } else {
+                        PctShape::Mad
+                    },
+                },
+                "weighted_avg" => {
+                    let part = |key: &str| -> EsResult<(String, Option<f64>)> {
+                        let o = v
+                            .get(key)
+                            .ok_or_else(|| EsError::parsing(format!("[weighted_avg] requires [{key}] in [{name}]")))?;
+                        if o.get("script").is_some() {
+                            return Err(EsError::unsupported("scripts in [weighted_avg] aggregations"));
+                        }
+                        Ok((
+                            o.get("field")
+                                .and_then(|f| f.as_str())
+                                .ok_or_else(|| EsError::parsing(format!("[weighted_avg] [{key}] requires [field]")))?
+                                .to_string(),
+                            o.get("missing").and_then(|x| x.as_f64()),
+                        ))
+                    };
+                    let (value, weight) = (part("value")?, part("weight")?);
+                    Kind::Nums {
+                        op: NumsOp::WeightedAvg,
+                        fields: vec![value.0, weight.0],
+                        missing: vec![value.1, weight.1],
+                        wrap: false,
+                    }
+                }
+                "geo_bounds" | "geo_centroid" => Kind::Nums {
+                    op: if k == "geo_bounds" {
+                        NumsOp::GeoBounds
+                    } else {
+                        NumsOp::GeoCentroid
+                    },
+                    fields: vec![field_of(v, k)?],
+                    missing: vec![None, None],
+                    wrap: v.get("wrap_longitude").and_then(|x| x.as_bool()).unwrap_or(true),
+                },
+                "multi_terms" => {
+                    let list = v
+                        .get("terms")
+                        .and_then(|x| x.as_array())
+                        .filter(|a| a.len() >= 2)
+                        .ok_or_else(|| {
+                            EsError::illegal(format!(
+                                "The [terms] parameter in the aggregation [{name}] must be present and have at least 2 fields or scripts."
+                            ))
+                        })?;
+                    let mut sources = Vec::with_capacity(list.len());
+                    for (i, t) in list.iter().enumerate() {
+                        sources.push(CompSource {
+                            name: i.to_string(),
+                            field: field_of(t, k)?,
+                            kind: CompKind::Terms,
+                            desc: false,
+                            missing_bucket: false,
+                        });
+                    }
+                    let order = parse_order(v.get("order"))?;
+                    let (by_count, desc) = match order.first() {
+                        Some((OrderKey::Count, d)) => (true, *d),
+                        Some((OrderKey::Key, d)) => (false, *d),
+                        Some((OrderKey::Path(p), _)) => {
+                            return Err(EsError::unsupported(format!(
+                                "[multi_terms] ordered by the sub-aggregation [{p}]"
+                            )))
+                        }
+                        None => (true, true),
+                    };
+                    Kind::MultiTerms {
+                        sources,
+                        size: num("size").unwrap_or(10) as usize,
+                        shard_size: num("shard_size").map(|x| x as usize),
+                        min_doc_count: num("min_doc_count").unwrap_or(1),
+                        by_count,
+                        desc,
+                    }
+                }
                 "filter" => Kind::Filter(query::parse(v)?),
                 "filters" => {
                     let f = v
@@ -1065,6 +1295,8 @@ pub enum St {
     Ext(crate::aggmath::ExtMet),
     Pct(crate::aggmath::Digest),
     Comp(CompMap),
+    /// a few accumulators of a `Kind::Nums` metric
+    Nums(Vec<f64>),
     Card(rustc_hash::FxHashSet<TKey>),
     Terms {
         buckets: BMap,
@@ -1119,8 +1351,13 @@ fn new_state(d: &AggDef) -> St {
         ),
         Kind::Histogram { .. } => St::Hist(BTreeMap::new(), Vec::new()),
         Kind::TopHits { .. } => St::Top(Vec::new()),
-        Kind::Composite { .. } => St::Comp(CompMap::default()),
-        Kind::BucketScript { .. } | Kind::BucketSort { .. } => St::None,
+        Kind::Composite { .. } | Kind::MultiTerms { .. } => St::Comp(CompMap::default()),
+        Kind::Nums { op, .. } => St::Nums(op.start()),
+        Kind::BucketScript { .. } | Kind::BucketSort { .. } | Kind::Pipe(_) => St::None,
+        Kind::Global => St::One(Box::new(Bucket {
+            count: 0,
+            subs: d.subs.iter().map(new_state).collect(),
+        })),
     }
 }
 
@@ -1141,6 +1378,8 @@ struct Prep {
     multi: Option<Arc<crate::index::MultiCol>>,
     /// columns of the sources of a composite aggregation
     comp: Vec<Arc<Dv>>,
+    /// a pipeline aggregation: computed after the reduce, nothing to collect per row
+    skip: bool,
     subs: Vec<Prep>,
 }
 
@@ -1188,7 +1427,47 @@ fn prep(d: &AggDef, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Prep> {
     };
     let const_key = (field_name == Some("_index")).then(|| TKey::S(Arc::from(ctx.index.name.as_str())));
     let mut comp = Vec::new();
-    if let Kind::Composite { sources, .. } = &d.kind {
+    if let Kind::Nums { op, fields, .. } = &d.kind {
+        match op {
+            NumsOp::WeightedAvg => {
+                for name in fields {
+                    comp.push(match ctx.mapping.get(name) {
+                        Some(f) if f.ty.is_numeric() => st.seg.dv(f.col)?,
+                        Some(f) => {
+                            return Err(EsError::illegal(format!(
+                                "Field [{name}] of type [{}] is not supported for aggregation [weighted_avg]",
+                                f.ty.name()
+                            )))
+                        }
+                        None => Arc::new(Dv::Missing),
+                    });
+                }
+            }
+            NumsOp::GeoBounds | NumsOp::GeoCentroid => match ctx.mapping.get(&fields[0]) {
+                Some(f) if matches!(f.ty, FType::GeoPoint) => {
+                    comp.push(st.seg.dv(f.col)?);
+                    comp.push(st.seg.dv(f.col + 1)?);
+                }
+                Some(f) => {
+                    return Err(EsError::illegal(format!(
+                        "Field [{}] of type [{}] is not supported for aggregation [{}]",
+                        fields[0],
+                        f.ty.name(),
+                        if *op == NumsOp::GeoBounds {
+                            "geo_bounds"
+                        } else {
+                            "geo_centroid"
+                        }
+                    )))
+                }
+                None => {
+                    comp.push(Arc::new(Dv::Missing));
+                    comp.push(Arc::new(Dv::Missing));
+                }
+            },
+        }
+    }
+    if let Kind::Composite { sources, .. } | Kind::MultiTerms { sources, .. } = &d.kind {
         for s in sources {
             comp.push(match ctx.mapping.get(&s.field) {
                 Some(f) if f.ty.is_text() => {
@@ -1204,6 +1483,7 @@ fn prep(d: &AggDef, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Prep> {
     }
     Ok(Prep {
         comp,
+        skip: is_pipeline(&d.kind),
         multi: field.as_ref().and_then(|f| st.seg.multi.get(&f.col).cloned()),
         dv,
         field,
@@ -1329,7 +1609,8 @@ fn fast_inner<I: Iterator<Item = u32>>(d: &AggDef, p: &mut Prep, s: &mut St, it:
                         kind, missing: None, ..
                     } if sd.subs.is_empty() => {
                         let col = NumCol::of(sp.dv.as_deref());
-                        if matches!(col, NumCol::None) {
+                        // a multi-valued metric column has values the dense loop does not see
+                        if matches!(col, NumCol::None) || sp.multi.is_some() {
                             return false;
                         }
                         subs.push((*kind, col));
@@ -1373,6 +1654,60 @@ fn fast_inner<I: Iterator<Item = u32>>(d: &AggDef, p: &mut Prep, s: &mut St, it:
     }
 }
 
+/// The aggregations that are not on the common path. Kept out of [`collect_primary`], which every row of
+/// every generic aggregation goes through: its size decides how well the compiler lays the hot arms out.
+#[cold]
+#[inline(never)]
+fn collect_rare(
+    d: &AggDef,
+    p: &mut Prep,
+    s: &mut St,
+    row: u32,
+    score: f32,
+    ctx: &ShardCtx<'_>,
+    st: &SegState,
+) -> EsResult<()> {
+    let r = row as usize;
+    match (&d.kind, s) {
+        (Kind::Global, St::One(b)) => {
+            b.count += 1;
+            for (i, sd) in d.subs.iter().enumerate() {
+                collect_one(sd, &mut p.subs[i], &mut b.subs[i], row, score, ctx, st)?;
+            }
+        }
+        (Kind::Nums { op, missing, .. }, St::Nums(acc)) => {
+            let a = p.comp[0].f64(r).or(missing[0]);
+            let b = p.comp[1].f64(r).or(missing[1]);
+            if let (Some(a), Some(b)) = (a, b) {
+                op.add(acc, a, b);
+            }
+        }
+        (Kind::MultiTerms { sources, .. }, St::Comp(map)) => {
+            let mut key: Vec<Option<TKey>> = Vec::with_capacity(sources.len());
+            for (s, dv) in sources.iter().zip(&p.comp) {
+                match s.key(dv, r) {
+                    Some(k) => key.push(Some(k)),
+                    // a document without one of the values is in no bucket
+                    None => return Ok(()),
+                }
+            }
+            if map.len() >= limits::MAX_SHARD_HISTOGRAM_BUCKETS && !map.contains_key(&key) {
+                return Err(limits::too_many_buckets(limits::MAX_SHARD_HISTOGRAM_BUCKETS));
+            }
+            let b = map.entry(key).or_insert_with(|| Bucket {
+                count: 0,
+                subs: d.subs.iter().map(new_state).collect(),
+            });
+            b.count += 1;
+            for (i, sd) in d.subs.iter().enumerate() {
+                collect_one(sd, &mut p.subs[i], &mut b.subs[i], row, score, ctx, st)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// One row against one aggregation. For a single-valued column — every column of a segment without arrays —
 /// this is exactly [`collect_primary`]: the check is one pointer test, inlined into the caller.
 #[inline(always)]
@@ -1385,6 +1720,9 @@ fn collect_one(
     ctx: &ShardCtx<'_>,
     st: &SegState,
 ) -> EsResult<()> {
+    if p.skip {
+        return Ok(());
+    }
     if p.multi.is_none() {
         return collect_primary(d, p, s, row, score, ctx, st);
     }
@@ -1835,7 +2173,8 @@ fn collect_primary(
                 list.truncate(from + size);
             }
         }
-        _ => {}
+        // everything else is uncommon and lives in `collect_rare`
+        (_, s) => return collect_rare(d, p, s, row, score, ctx, st),
     }
     Ok(())
 }
@@ -1869,6 +2208,18 @@ impl ShardAggs {
         // one dense loop over rows per aggregation, without matching on variants for every row
         let mut generic: Vec<usize> = Vec::new();
         for (i, d) in self.defs.iter().enumerate() {
+            if matches!(d.kind, Kind::Global) {
+                // every live row of the segment, not only those the query matched
+                let mut all = RoaringBitmap::new();
+                all.insert_range(0..st.seg.rows);
+                if let Some(del) = &st.deletes {
+                    all -= &**del;
+                }
+                for row in &all {
+                    collect_one(d, &mut preps[i], &mut self.states[i], row, 0.0, ctx, st)?;
+                }
+                continue;
+            }
             if !fast_collect(d, &mut preps[i], &mut self.states[i], docs, st.seg.rows) {
                 generic.push(i);
             }
@@ -1954,6 +2305,34 @@ impl ShardAggs {
                             u64::MAX // -1: unknown
                         };
                         *buckets = list.into_iter().collect();
+                    }
+                    (
+                        Kind::MultiTerms {
+                            sources,
+                            size,
+                            shard_size,
+                            by_count,
+                            desc,
+                            ..
+                        },
+                        St::Comp(map),
+                    ) => {
+                        let keep = shard_size
+                            .unwrap_or(if single {
+                                *size
+                            } else {
+                                (*size as f64 * 1.5 + 10.0) as usize
+                            })
+                            .max(*size);
+                        let mut list: Vec<(Vec<Option<TKey>>, Bucket)> = std::mem::take(map).into_iter().collect();
+                        sort_multi(&mut list, sources, *by_count, *desc);
+                        // ordered by key, every shard cuts at the same place; by count the cut is the usual
+                        // approximation of a terms aggregation
+                        list.truncate(keep);
+                        for (_, b) in list.iter_mut() {
+                            walk(&d.subs, &mut b.subs, single);
+                        }
+                        *map = list.into_iter().collect();
                     }
                     (Kind::Composite { sources, size, after }, St::Comp(map)) => {
                         // a shard sends only what can be on the page: its first `size` buckets after `after`
@@ -2137,6 +2516,11 @@ fn merge_state(d: &AggDef, into: &mut St, from: St, plain: bool) {
         }
         (St::Ext(a), St::Ext(b)) => a.merge(&b),
         (St::Pct(a), St::Pct(b)) => a.merge(b),
+        (St::Nums(a), St::Nums(b)) => {
+            if let Kind::Nums { op, .. } = &d.kind {
+                op.merge(a, &b);
+            }
+        }
         (
             St::Terms {
                 other, error, pending, ..
@@ -2505,6 +2889,116 @@ fn render(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
         }
         (
             Kind::Percentiles {
+                shape: PctShape::Mad, ..
+            },
+            St::Pct(mut dg),
+        ) => json!({"value": dg.mad().map_or(J::Null, num_json)}),
+        (
+            Kind::Percentiles {
+                shape: PctShape::Boxplot,
+                ..
+            },
+            St::Pct(mut dg),
+        ) => {
+            let (min, max) = dg.bounds();
+            match (dg.quantile(0.25), dg.quantile(0.5), dg.quantile(0.75)) {
+                (Some(q1), Some(q2), Some(q3)) => {
+                    let iqr = q3 - q1;
+                    let (lower, upper) = dg.whiskers(q1 - 1.5 * iqr, q3 + 1.5 * iqr);
+                    json!({
+                        "min": num_json(min), "max": num_json(max), "q1": num_json(q1), "q2": num_json(q2),
+                        "q3": num_json(q3), "lower": num_json(lower), "upper": num_json(upper)
+                    })
+                }
+                // no values: the extremes of an empty set and undefined quartiles, as Elasticsearch prints them
+                _ => json!({
+                    "min": "Infinity", "max": "-Infinity", "q1": "NaN", "q2": "NaN", "q3": "NaN",
+                    "lower": "NaN", "upper": "NaN"
+                }),
+            }
+        }
+        (Kind::Nums { op, wrap, .. }, St::Nums(acc)) => match op {
+            NumsOp::WeightedAvg => json!({"value": if acc[1] == 0.0 { J::Null } else { num_json(acc[0] / acc[1]) }}),
+            NumsOp::GeoCentroid => {
+                if acc[2] == 0.0 {
+                    json!({"count": 0})
+                } else {
+                    json!({"location": {"lat": acc[0] / acc[2], "lon": acc[1] / acc[2]}, "count": acc[2] as u64})
+                }
+            }
+            NumsOp::GeoBounds => {
+                if acc[0] == f64::NEG_INFINITY {
+                    json!({})
+                } else {
+                    let (pos_left, pos_right, neg_left, neg_right) = (acc[2], acc[3], acc[4], acc[5]);
+                    // the box may cross the date line when that makes it narrower
+                    let (left, right) = if pos_left.is_infinite() {
+                        (neg_left, neg_right)
+                    } else if neg_left.is_infinite() {
+                        (pos_left, pos_right)
+                    } else if *wrap && (pos_right - neg_left) > (180.0 - pos_left) + (neg_right + 180.0) {
+                        (pos_left, neg_right)
+                    } else {
+                        (neg_left, pos_right)
+                    };
+                    json!({"bounds": {"top_left": {"lat": acc[0], "lon": left}, "bottom_right": {"lat": acc[1], "lon": right}}})
+                }
+            }
+        },
+        (
+            Kind::MultiTerms {
+                sources,
+                size,
+                min_doc_count,
+                by_count,
+                desc,
+                ..
+            },
+            St::Comp(map),
+        ) => {
+            let mut list: Vec<(Vec<Option<TKey>>, Bucket)> = map.into_iter().collect();
+            list.retain(|(_, b)| b.count >= *min_doc_count);
+            sort_multi(&mut list, sources, *by_count, *desc);
+            let other: u64 = list.iter().skip(*size).map(|(_, b)| b.count).sum();
+            list.truncate(*size);
+            cx.budget.add(list.len())?;
+            let mut out = Vec::with_capacity(list.len());
+            for (k, b) in list {
+                // booleans and dates are keyed by their value and printed by their type
+                let mut keys = Vec::with_capacity(k.len());
+                let mut text = Vec::with_capacity(k.len());
+                for (s, v) in sources.iter().zip(&k) {
+                    match (v, ty(&s.field)) {
+                        (Some(TKey::I(i)), Some(FType::Boolean)) => {
+                            keys.push(J::Bool(*i != 0));
+                            text.push((*i != 0).to_string());
+                        }
+                        (Some(TKey::I(i)), Some(FType::Date { .. })) => {
+                            keys.push(json!(i));
+                            text.push(crate::util_fmt::date_string(*i));
+                        }
+                        _ => {
+                            let j = s.render(v);
+                            text.push(match &j {
+                                J::String(x) => x.clone(),
+                                other => other.to_string(),
+                            });
+                            keys.push(j);
+                        }
+                    }
+                }
+                let mut o = Map::new();
+                o.insert("key".into(), J::Array(keys));
+                o.insert("key_as_string".into(), J::String(text.join("|")));
+                o.insert("doc_count".into(), json!(b.count));
+                render_subs(&d.subs, b.subs, cx, &mut o)?;
+                out.push(o);
+            }
+            apply_pipelines(&d.subs, &mut out)?;
+            json!({"doc_count_error_upper_bound": 0, "sum_other_doc_count": other, "buckets": out})
+        }
+        (
+            Kind::Percentiles {
                 field,
                 points,
                 ranks,
@@ -2598,7 +3092,7 @@ fn render(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
             apply_pipelines(&d.subs, &mut out)?;
             json!({"doc_count_error_upper_bound": if error == u64::MAX { -1i64 } else { error as i64 }, "sum_other_doc_count": other, "buckets": out})
         }
-        (Kind::Missing { .. } | Kind::Filter(_), St::One(b)) => {
+        (Kind::Missing { .. } | Kind::Filter(_) | Kind::Global, St::One(b)) => {
             let mut o = Map::new();
             o.insert("doc_count".into(), json!(b.count));
             render_subs(&d.subs, b.subs, cx, &mut o)?;
@@ -2811,10 +3305,23 @@ fn fmt_num(v: f64) -> String {
 
 fn render_subs(subs: &[AggDef], states: Vec<St>, cx: &RenderCx<'_>, o: &mut Map<String, J>) -> EsResult<()> {
     for (d, s) in subs.iter().zip(states) {
-        if matches!(d.kind, Kind::BucketScript { .. } | Kind::BucketSort { .. }) {
+        if is_pipeline(&d.kind) {
             continue;
         }
         o.insert(d.name.clone(), render(d, s, cx)?);
+    }
+    sibling_pipelines(subs, o)
+}
+
+/// Sibling pipelines of a level, computed from the aggregations rendered next to them.
+fn sibling_pipelines(defs: &[AggDef], o: &mut Map<String, J>) -> EsResult<()> {
+    for d in defs {
+        if let Kind::Pipe(p) = &d.kind {
+            if p.is_sibling() {
+                let v = crate::pipeline::apply_sibling(p, o)?;
+                o.insert(d.name.clone(), v);
+            }
+        }
     }
     Ok(())
 }
@@ -2867,6 +3374,9 @@ fn apply_pipelines(subs: &[AggDef], buckets: &mut Vec<Map<String, J>>) -> EsResu
                     };
                     b.insert(d.name.clone(), json!({"value": num_json(x)}));
                 }
+            }
+            Kind::Pipe(p) if !p.is_sibling() => {
+                crate::pipeline::apply_parent(p, &d.name, buckets, &crate::pipeline::bucket_value)?;
             }
             Kind::BucketSort { sort, from, size } => {
                 if !sort.is_empty() {
@@ -2927,11 +3437,15 @@ pub fn reduce(spec: &J, mut shards: Vec<ShardAggs>) -> EsResult<J> {
     };
     let mut out = Map::new();
     for (d, s) in defs.iter().zip(states) {
-        if matches!(d.kind, Kind::BucketScript { .. } | Kind::BucketSort { .. }) {
+        if is_parent_pipeline(&d.kind) {
             return Err(EsError::new(400, "action_request_validation_exception", format!("Validation Failed: 1: bucket_script aggregation [{}] must be declared inside of another aggregation;", d.name)));
+        }
+        if is_pipeline(&d.kind) {
+            continue;
         }
         out.insert(d.name.clone(), render(d, s, &cx)?);
     }
+    sibling_pipelines(&defs, &mut out)?;
     Ok(J::Object(out))
 }
 
@@ -2951,6 +3465,13 @@ impl ShardAggs {
                 if let Some(f) = f {
                     if let Some(fd) = ctx.mapping.get(f) {
                         out.insert(f.clone(), fd.ty.clone());
+                    }
+                }
+                if let Kind::MultiTerms { sources, .. } = &d.kind {
+                    for s in sources {
+                        if let Some(fd) = ctx.mapping.get(&s.field) {
+                            out.insert(s.field.clone(), fd.ty.clone());
+                        }
                     }
                 }
                 walk(&d.subs, ctx, out);

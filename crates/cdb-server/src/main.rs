@@ -26,6 +26,7 @@ mod mlt;
 mod multiterm;
 mod objstore;
 mod obs;
+mod pipeline;
 mod query;
 mod querystring;
 mod raft;

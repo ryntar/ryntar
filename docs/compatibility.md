@@ -139,7 +139,7 @@ Positional queries: `span_term`, `span_near`, `span_or`, `span_not` (`pre`, `pos
 Search: `from`, `size`, `sort` (field asc/desc, `missing`, `mode` min / max / sum / avg / median, `_doc`,
 `_shard_doc`, `_score`, `_geo_distance` with `unit` / `mode` / `distance_type` / `ignore_unmapped`, `_script` of
 type number or string, multiple keys),
-`_source` (true/false/includes/excludes), `track_total_hits` (bool/number), `track_scores`, `search_after` (values of another JSON type are converted to the
+`_source` (true/false/includes/excludes; masks reach into arrays of objects), `track_total_hits` (bool/number), `track_scores`, `search_after` (values of another JSON type are converted to the
 sort field's type),
 `post_filter`, `highlight` (unified: `fields`, `pre_tags`/`post_tags`, `fragment_size`, `number_of_fragments`),
 `min_score` (applies to hits, the total and aggregations), `terminate_after` (`terminated_early` in the response),
@@ -193,8 +193,17 @@ Limits (ES defaults): 4096 clauses per query (`indices.query.bool.max_clause_cou
 `percentile_ranks`, `missing`, `histogram`, `date_histogram` (`fixed_interval`, `calendar_interval` minute…year,
 `time_zone` — offsets and IANA names with daylight saving, `format`, `extended_bounds`, `keyed`), `range`
 (`keyed`), `date_range` (date math, `format`, `time_zone`), `composite` (sources `terms`, `histogram`,
-`date_histogram`; `size`, `after`, `order`, `missing_bucket`), `filter`, `filters`, `top_hits` (`size`, `from`,
-`sort`, `_source`), nested aggregations, `bucket_script`, `bucket_sort` (`sort`, `from`, `size`, `gap_policy`).
+`date_histogram`; `size`, `after`, `order`, `missing_bucket`), `multi_terms` (`size`, `shard_size`,
+`min_doc_count`, `order` by `_count` / `_key`), `filter`, `filters`, `global`, `top_hits` (`size`, `from`,
+`sort`, `_source`), `median_absolute_deviation`, `boxplot`, `weighted_avg` (`missing`), `geo_bounds`
+(`wrap_longitude`), `geo_centroid`, nested aggregations.
+
+Pipeline aggregations: `bucket_script`, `bucket_sort` (`sort`, `from`, `size`, `gap_policy`), `bucket_selector`,
+`cumulative_sum`, `derivative` (`unit`), `serial_diff` (`lag`), `moving_fn` (`window`, `shift`; the predefined
+functions `MovingFunctions.max`, `min`, `sum`, `unweightedAvg`, `linearWeightedAvg`, `stdDev`, `ewma`),
+`normalize` (every method), and the sibling ones — `avg_bucket`, `max_bucket`, `min_bucket`, `sum_bucket`,
+`stats_bucket`, `extended_stats_bucket`, `percentiles_bucket` — with `buckets_path` through single-bucket
+aggregations (`agg>filter>metric`) and `gap_policy` skip / insert_zeros.
 At most 65536 buckets per response (`search.max_buckets`); `top_hits` window up to 100
 (`index.max_inner_result_window`). Buckets can be ordered by any metric, including `percentiles[99]` and
 `extended_stats.variance`.
@@ -204,9 +213,12 @@ is exact — linear interpolation between the two closest ranks; beyond that a t
 bounded size, whose answers are approximate and, as in Elasticsearch, not bit-identical between runs with a
 different shard layout.
 
-Not supported: `significant_terms`, `nested`, `geo_*`, `scripted_metric`, `median_absolute_deviation`, the
-`hdr` percentile method, composite sources over arrays (a document counts once, by its smallest value) and the
-`geotile_grid` source.
+Not supported: `significant_terms`, `rare_terms`, `sampler`, `auto_date_histogram`,
+`variable_width_histogram`, `adjacency_matrix`, `nested`, the geo grids and `geo_distance`, `ip_range`,
+`scripted_metric`, `top_metrics`, `string_stats`, `matrix_stats`, `cumulative_cardinality`, scripts in place of
+a field, the `hdr` percentile method, custom `moving_fn` scripts, composite sources over arrays (a document
+counts once, by its smallest value) and the `geotile_grid` source. `weighted_avg`, `geo_bounds` and
+`geo_centroid` read the first value of a multi-valued field.
 
 ## Painless (subset)
 
