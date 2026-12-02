@@ -13,8 +13,9 @@ You are continuing work on `coredb`, a Rust database that must be a request/resp
   `cdb-server` (HTTP API, cluster), `cdb-engine`, `cdb-format`, `cdb-codec`, `cdb-common`.
 * The parent folder `/Users/doni/Documents/elasticsearch` is a Go test stand, not a git repo: `bin/seed`,
   `bin/difftest`, `queries/` (498 requests), `golden/` (reference answers).
-* Read first: `coredb/docs/stopped-tasks.md` (what was in progress and what is left) and
-  `coredb/docs/compatibility.md` (what is supported, known differences). Third-party data and licences are in
+* Read first: `coredb/docs/stopped-tasks.md` (what was in progress, what is left, and the findings of the
+  production-readiness session) and `coredb/docs/compatibility.md` (what is supported, known differences).
+  Speed by request stage and the engine's headroom: `coredb/docs/latency-breakdown.md`. Third-party data and licences are in
   `coredb/THIRD-PARTY.md`.
 * State: the stand matches on 498 of 498. Done in the last sessions: dictionary analyzers (icu, smartcn,
   kuromoji, nori, thai), the standard tokenizer by Lucene's grammar, ingest pipelines, the `ip`, range,
@@ -23,13 +24,17 @@ You are continuing work on `coredb`, a Rust database that must be a request/resp
 ## What to do now, in this order
 
 1. **Make Elastic Rally run against coredb** (needed for the large-scale tests this weekend):
-   `esrally race --pipeline=benchmark-only --target-hosts=...`, track `geonames` in `--test-mode` first. Fix only
-   what Rally trips on — expected: the tasks API and possibly `_nodes/stats` fields. Then try `nyc_taxis`,
+   `esrally race --pipeline=benchmark-only --target-hosts=...`, track `geonames` in `--test-mode` first. Run it
+   against a server built from `main`, not the published 0.1.0 image (that one fails on a missing `jvm` section
+   which `main` already has); Rally 2.13.0 is at `~/.local/bin/esrally`. Fix only what Rally trips on —
+   expected: the tasks API and possibly `_nodes/stats` fields. Then try `nyc_taxis`,
    `http_logs`, `pmc`, `nested`, `geopoint`, `dense_vector` in test mode; where a track needs a feature that is a
    project of its own (`grok`, `auto_date_histogram`, geo grids), record which operation fails instead of
    implementing it. Fix the three stale lines listed in `stopped-tasks.md` and add a "Rally" section to
    `compatibility.md`.
-2. Only if the allowance remains: the missing aggregations (branch `wip/missing-aggregations` is an unverified
+2. The merge-policy defect (segments and file descriptors grow under overwrite, see `stopped-tasks.md` 3a) —
+   it is the one open reliability defect and it will distort a long Rally run.
+3. Only if the allowance remains: the missing aggregations (branch `wip/missing-aggregations` is an unverified
    sketch, about 10-15% done), then the rest of `stopped-tasks.md`.
 
 I have little usage allowance left. Be economical: no broad exploration, short tool output, no status messages
@@ -58,7 +63,8 @@ unless something is decided or finished, do not start work I did not list.
 
 * 16 GB Mac mini that crashes under memory pressure: `-j 3` for debug builds, `-j 2` for release, never two cargo
   commands at once, start servers with `--memory-limit 2GB`, stop the reference ES before a release build or a
-  seed. The disk fills up: delete data directories and build caches you create.
+  seed. The disk fills up (a few GB free): delete data directories and build caches you create; check `df -h`
+  before a seed, a release build or a Rally data download.
 * Reference Elasticsearch: `docker start esref` (127.0.0.1:9201, image `esbench-es:9.5.7` with the analysis
   plugins, disk watermarks disabled); stop it when not needed. Do not touch containers you did not start.
 * Run a server: `COREDB_DESTRUCTIVE_REQUIRES_NAME=false target/release/coredb-server --http-addr 127.0.0.1:9302
