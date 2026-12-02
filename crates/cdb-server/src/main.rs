@@ -48,6 +48,7 @@ mod smartcn;
 mod snapshot;
 mod spans;
 mod stem;
+mod tasks;
 mod templates;
 mod text;
 mod thai;

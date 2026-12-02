@@ -1234,6 +1234,7 @@ pub(crate) fn group_fields(
                     Some(null) => crate::hitfields::source_values_or(o, rel, null, &mut raw),
                     None => crate::hitfields::source_values(o, rel, &mut raw),
                 }
+                crate::hitfields::empty_strings_as_null(f, &mut raw);
                 let vals: Vec<J> = raw.into_iter().flat_map(|v| present(f, v, *format)).collect();
                 if !vals.is_empty() {
                     m.insert(f.path[path.len() + 1..].to_string(), J::Array(vals));

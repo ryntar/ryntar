@@ -4,28 +4,25 @@ Work was paused to save the usage allowance before the large-scale tests. This f
 and what is left. Everything verified is on `main`; the bench suite matches Elasticsearch 9.5.7 on 498 of 498
 requests.
 
-## 1. Rally against coredb — started, no code yet (highest priority)
+## 1. Rally against coredb — done in test mode (2026-12-03)
 
-Goal: `esrally race --pipeline=benchmark-only --target-hosts=<coredb>` completes, first on the `geonames` track in
-`--test-mode`, then `nyc_taxis`, `http_logs`, `pmc`, `nested`, `geopoint`, `dense_vector`.
+`esrally race --pipeline=benchmark-only` completes against a server built from `main` on `geonames`, `http_logs`,
+`pmc`, `nested`, `dense_vector` without errors and on `nyc_taxis` and `geopoint` with the failing operations
+listed in `compatibility.md`, section "Rally" (all are missing features: `auto_date_histogram`, ES|QL, geo
+grids, the `geo_distance` aggregation, the `circle` shape of the `geo_shape` query).
 
-* Nothing was changed in the code for this task. `docs/rally/geonames-es.md` holds a full `geonames` run against
-  Elasticsearch 9.5.7 (5,731 s); there is no coredb result yet.
-* One attempt was made, against the published image `ryntar/ryntar:0.1.0-alpine3.24`, not against `main`: Rally
-  2.13.0 failed after 31 s, before any load, with `KeyError: 'jvm'` at `esrally/telemetry.py:1967`
-  (`node["jvm"]["gc"]["collectors"]` read from `GET /_nodes/stats`). That image is older than `main`: `main`
-  already returns a `jvm` section with an empty `gc.collectors` (`admin.rs`), so build the server from `main` and
-  expect the first failure to be somewhere else. Rebuild and push the image once Rally passes.
-* Rally is installed for the user: `~/.local/bin/esrally` (`uv tool install --python 3.13 esrally`, 2.13.0). The
-  `geonames` data is downloaded (`~/.rally/benchmarks/data/geonames`, 3.6 GB). The command that was used:
-  `esrally race --track=geonames --pipeline=benchmark-only --target-hosts=localhost:9211
+* Added for it: the `expression` script language and `.lat` / `.lon`, `[0]`, `decayGeoGauss` in scripts,
+  `_stats?level=shards`, the tasks API with `_forcemerge?wait_for_completion=false`, `dfs.knn` in `profile`,
+  `on_disk_rescore`, an empty string as a null in numeric fields.
+* Not done: a full (not `--test-mode`) run against coredb. `docs/rally/geonames-es.md` is the Elasticsearch
+  side (5,731 s). Fix the merge policy (3a) first, or the numbers will be distorted.
+* How to run: start the server on an empty data directory, then
+  `esrally race --track=geonames --pipeline=benchmark-only --target-hosts=localhost:PORT
   --kill-running-processes --on-error=continue --report-format=markdown --report-file=docs/rally/<name>.md`.
-* Expected to be missing: the tasks API (`GET _tasks`, `_tasks/{id}`, `_cat/tasks`, `wait_for_completion=false`),
-  which Rally polls to wait for merges.
-* Known blockers per track, not to be implemented as part of this task: `http_logs` needs the `grok` ingest
-  processor, `nyc_taxis` needs `auto_date_histogram`, `geopoint` needs geo grids.
-* The stopped container `coredb-rally` (port 9211, volume `coredb_rally_data`) runs the 0.1.0 image and holds the
-  stand's small seed, not track data; remove both and start a container or a local binary built from `main`.
+  With `--on-error=continue` Rally does not log why an operation failed; rerun with `--on-error=abort` to see
+  the first error. Delete all indices between races of different tracks. If the download of a track's corpus
+  hangs, fetch the file with `curl` into `~/.rally/benchmarks/data/<track>/`.
+* The server does not count indexing / merge / refresh time, so those lines of Rally's summary are zero.
 
 ## 2. Missing aggregations — about 10-15% done, unverified
 
@@ -78,12 +75,7 @@ reference's numbers: it aggregates quantised doc values), then the cheap ones (`
 * **Machine state:** the Docker build cache was pruned; images `clickhouse/clickhouse-server` and
   `coredb-server:v14` were removed. `coredb/target/debug` is 17 GB — the first candidate when the disk fills.
 
-## 4. Stale lines in `compatibility.md`
-
-The API table still says that ingest pipelines and `script` in `_update` are unsupported, and the search section
-lists `knn` as unsupported. All three exist (see "Ingest pipelines", "Painless", "Vectors and kNN search").
-
-## 5. GitHub Actions
+## 4. GitHub Actions
 
 Both workflows (`ci.yml`, `docker.yml`) start only by hand (`workflow_dispatch`): automatic runs on every push
 used up the monthly allowance. Run `gh workflow run ci` before a release, and restore the triggers when the

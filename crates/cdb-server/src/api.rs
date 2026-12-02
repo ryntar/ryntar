@@ -433,14 +433,16 @@ impl Server {
             ("GET", ["_cluster", "state", metrics, idx]) => crate::admin::cluster_state(self, Some(metrics), Some(idx)),
             ("GET", ["_cluster", "stats"] | ["_cluster", "stats", "nodes", _]) => crate::admin::cluster_stats(self),
             ("GET", ["_cluster", "pending_tasks"]) => crate::admin::pending_tasks(),
+            ("GET", ["_tasks"]) => crate::tasks::list(self, req),
+            ("GET", ["_tasks", id]) => crate::tasks::get(id),
             ("GET" | "POST", ["_cluster", "allocation", "explain"]) => crate::admin::allocation_explain(self, req),
             ("GET", ["_license"]) => crate::admin::license(self),
             ("GET", ["_xpack"]) => crate::admin::xpack(self),
             ("GET", ["_resolve", "index", expr]) => crate::admin::resolve_index(self, expr),
-            ("GET", ["_stats"]) => crate::admin::stats(self, None, None),
-            ("GET", ["_stats", metric]) => crate::admin::stats(self, None, Some(metric)),
-            ("GET", [idx, "_stats"]) => crate::admin::stats(self, Some(idx), None),
-            ("GET", [idx, "_stats", metric]) => crate::admin::stats(self, Some(idx), Some(metric)),
+            ("GET", ["_stats"]) => crate::admin::stats(self, req, None, None),
+            ("GET", ["_stats", metric]) => crate::admin::stats(self, req, None, Some(metric)),
+            ("GET", [idx, "_stats"]) => crate::admin::stats(self, req, Some(idx), None),
+            ("GET", [idx, "_stats", metric]) => crate::admin::stats(self, req, Some(idx), Some(metric)),
             ("GET", ["_segments"]) => crate::admin::segments(self, None),
             ("GET", [idx, "_segments"]) => crate::admin::segments(self, Some(idx)),
             ("GET", ["_recovery"]) => crate::admin::recovery(self, None),
@@ -1175,11 +1177,26 @@ impl Server {
         let max: usize = req.param("max_num_segments").and_then(|x| x.parse().ok()).unwrap_or(1);
         let list = self.cat().resolve(expr.copied().unwrap_or("_all"), true)?;
         let n: usize = list.iter().map(|i| i.shard_count() as usize).sum();
-        // one index at a time: a merge materializes the whole shard, parallelism would multiply peak memory
-        for i in &list {
-            i.force_merge(max)?;
+        let merge = move || -> EsResult<J> {
+            // one index at a time: a merge materializes the whole shard, parallelism would multiply peak memory
+            for i in &list {
+                i.force_merge(max)?;
+            }
+            Ok(json!({"_shards": {"total": n * 2, "successful": n, "failed": 0}}))
+        };
+        match req.param("wait_for_completion") {
+            None | Some("true") | Some("") => ok(merge()?),
+            Some("false") => {
+                let names = expr.copied().unwrap_or("_all");
+                let description = format!(
+                    "Force-merge indices [{names}], maxSegments[{max}], onlyExpungeDeletes[false], flush[true]"
+                );
+                ok(json!({"task": crate::tasks::spawn("indices:admin/forcemerge", description, merge)?}))
+            }
+            Some(other) => Err(EsError::illegal(format!(
+                "Failed to parse value [{other}] as only [true] or [false] are allowed."
+            ))),
         }
-        ok(json!({"_shards": {"total": n * 2, "successful": n, "failed": 0}}))
     }
 
     /// Index for writing (created automatically, as with action.auto_create_index = true).

@@ -2,7 +2,10 @@
 //! `doc['f'].value` (numbers, dates as epoch milliseconds, booleans, keywords), `doc['f'].size()`,
 //! `doc['f'].empty`, `doc.containsKey('f')`, `_score`, `Math.*`, the vector functions (`cosineSimilarity`,
 //! `dotProduct`, `l1norm`, `l2norm`, `hamming` of a list parameter and a `dense_vector` field,
-//! `doc['f'].magnitude`, `doc['f'].vectorValue[i]`). Everything else is a "not supported" error.
+//! `doc['f'].magnitude`, `doc['f'].vectorValue[i]`), `doc['f'].lat` / `.lon` of a `geo_point`, the first value as
+//! `doc['f'][0]` / `((List)doc.f).get(0)`, `decayGeoGauss`. The `expression` language is the same grammar with
+//! bare functions (`abs`, `ln`, ...), `doc['f']` standing for the value and 0 for a missing value. Everything
+//! else is a "not supported" error.
 use crate::error::{EsError, EsResult};
 use crate::query::limits;
 use serde_json::Value as J;
@@ -26,6 +29,14 @@ enum E {
     Null,
     Param(String),
     Doc(String),
+    /// value of a field, 0 when the document has none (the `expression` language)
+    DocOr0(String),
+    /// all values of a field (`doc['f']` of painless): only its first element can be taken
+    DocList(String),
+    /// latitude (`true`) or longitude of a `geo_point` field; the last flag: 0 when the document has none
+    DocGeo(String, bool, bool),
+    /// `decayGeoGauss(origin, scale, offset, decay, doc['f'].value)`
+    GeoDecay(Box<GeoDecay>),
     /// number of values of a field in the document
     DocSize(String),
     /// whether the mapping has the field
@@ -41,6 +52,25 @@ enum E {
     VecMag(String),
     /// an element of the vector of a field
     VecElem(String, Box<E>),
+}
+
+#[derive(Clone, Debug)]
+struct GeoDecay {
+    /// origin, scale, offset, decay
+    args: [E; 4],
+    field: String,
+    /// the arguments are parameters and literals: they are resolved once, not per document
+    constant: bool,
+    resolved: std::sync::Arc<std::sync::OnceLock<GeoDecayConsts>>,
+}
+
+/// Origin (latitude, longitude), offset in meters and the scaling `0.5 * scale^2 / ln(decay)`.
+#[derive(Clone, Copy, Debug)]
+struct GeoDecayConsts {
+    lat: f64,
+    lon: f64,
+    offset: f64,
+    scaling: f64,
 }
 
 /// A binary operator, resolved when the script is compiled.
@@ -116,6 +146,10 @@ pub trait DocView {
     /// The vectors of a `dense_vector` field and the row of the document among them.
     fn vector(&self, _field: &str) -> EsResult<(&crate::vectors::ScriptVec, u32)> {
         Err(unsupported("vector functions in this script context"))
+    }
+    /// Latitude and longitude of the first point of a `geo_point` field; `None` when the document has none.
+    fn geo(&self, _field: &str) -> EsResult<Option<(f64, f64)>> {
+        Err(unsupported("geo_point values in this script context"))
     }
 }
 
@@ -207,7 +241,23 @@ struct Parser {
     i: usize,
     /// current recursion depth of the parser (parentheses, unary operators, casts, ternaries, call arguments)
     depth: usize,
+    /// the `expression` language instead of painless
+    expression: bool,
 }
+
+/// The functions of the `expression` language this server has, with the name `ev` knows them by.
+const EXPRESSION_FNS: [(&str, &str); 10] = [
+    ("abs", "abs"),
+    ("ceil", "ceil"),
+    ("exp", "exp"),
+    ("floor", "floor"),
+    ("ln", "log"),
+    ("log10", "log10"),
+    ("max", "max"),
+    ("min", "min"),
+    ("pow", "pow"),
+    ("sqrt", "sqrt"),
+];
 
 /// An expression together with the height of its tree. The height bounds the recursion of everything that
 /// walks the tree afterwards (`ev`, `Drop`), including long left-deep chains such as `a + b + c + ...`
@@ -289,6 +339,89 @@ impl Parser {
         }
         Ok((lhs, h))
     }
+    /// `(a, b, ...)` after a function name.
+    fn args(&mut self) -> EsResult<(Vec<E>, usize)> {
+        self.expect("(")?;
+        let mut args = Vec::new();
+        let mut h = 0;
+        if !self.peek_op(")") {
+            loop {
+                let (a, ha) = self.expr()?;
+                h = h.max(ha);
+                args.push(a);
+                if self.peek_op(",") {
+                    self.i += 1;
+                    continue;
+                }
+                break;
+            }
+        }
+        self.expect(")")?;
+        Ok((args, h))
+    }
+    /// `[0]` or `.get(0)` after the values of a field: the first value. Anything else passes through.
+    fn first_of_list(&mut self, parsed: Parsed) -> EsResult<Parsed> {
+        let E::DocList(f) = &parsed.0 else { return Ok(parsed) };
+        let index = if self.peek_op("[") {
+            self.i += 1;
+            let (index, _) = self.expr()?;
+            self.expect("]")?;
+            index
+        } else if self.peek_op(".") && matches!(self.t.get(self.i + 1), Some(T::Id(m)) if m == "get") {
+            self.i += 2;
+            self.expect("(")?;
+            let (index, _) = self.expr()?;
+            self.expect(")")?;
+            index
+        } else {
+            return Ok(parsed);
+        };
+        match index {
+            E::Num(0.0) => Ok((E::Doc(f.clone()), 1)),
+            _ => Err(unsupported("an index other than 0 into the values of a field")),
+        }
+    }
+    // (the two below are out of line: `unary_inner` recurses, and its frame must stay small)
+    /// The arguments of `decayGeoGauss`, after its name.
+    #[inline(never)]
+    fn geo_decay(&mut self) -> EsResult<Parsed> {
+        let (args, h) = self.args()?;
+        let Ok([origin, scale, offset, decay, E::Doc(field)]) = <[E; 5]>::try_from(args) else {
+            return Err(unsupported(
+                "decayGeoGauss other than (origin, scale, offset, decay, doc['field'].value)",
+            ));
+        };
+        let args = [origin, scale, offset, decay];
+        let constant = args.iter().all(|a| matches!(a, E::Param(_) | E::Num(_) | E::Str(_)));
+        node(
+            E::GeoDecay(Box::new(GeoDecay {
+                args,
+                field,
+                constant,
+                resolved: Default::default(),
+            })),
+            h + 1,
+        )
+    }
+    /// A function of the `expression` language with its arguments, after its name.
+    #[inline(never)]
+    fn expression_call(&mut self, name: &str) -> EsResult<Parsed> {
+        let Some((_, f)) = EXPRESSION_FNS.iter().find(|(n, _)| *n == name) else {
+            return Err(unsupported(&format!(
+                "the function [{name}] of the expression language"
+            )));
+        };
+        let (args, h) = self.args()?;
+        node(E::Call(f.to_string(), args), h + 1)
+    }
+    /// The value of a field: an error for a document without one in painless, 0 in an expression.
+    fn doc_value(&self, f: String) -> E {
+        if self.expression {
+            E::DocOr0(f)
+        } else {
+            E::Doc(f)
+        }
+    }
     fn unary(&mut self) -> EsResult<Parsed> {
         self.nested(Self::unary_inner)
     }
@@ -304,14 +437,14 @@ impl Parser {
             self.i += 1;
             // type cast: (double) x, (int) x
             if let (Some(T::Id(t)), Some(T::Op(c))) = (self.t.get(self.i), self.t.get(self.i + 1)) {
-                if c == ")" && matches!(t.as_str(), "double" | "float" | "int" | "long" | "def") {
+                if c == ")" && matches!(t.as_str(), "double" | "float" | "int" | "long" | "def" | "List") {
                     self.i += 2;
                     return self.unary();
                 }
             }
             let e = self.expr()?;
             self.expect(")")?;
-            return Ok(e);
+            return self.first_of_list(e);
         }
         let tok = self
             .t
@@ -381,7 +514,14 @@ impl Parser {
                             _ => return Err(unsupported("doc access")),
                         }
                     };
-                    self.expect(".")?;
+                    if !self.peek_op(".") {
+                        // the field itself: its value in an expression, the list of its values in painless
+                        if self.expression {
+                            return Ok((E::DocOr0(f), 1));
+                        }
+                        return self.first_of_list((E::DocList(f), 1));
+                    }
+                    self.i += 1;
                     let member = match self.t.get(self.i).cloned() {
                         Some(T::Id(v)) => v,
                         _ => return Err(unsupported("doc[...] access")),
@@ -404,6 +544,11 @@ impl Parser {
                             call(self)?;
                             return node(E::Bin(Op::Eq, Box::new(E::DocSize(f)), Box::new(E::Num(0.0))), 2);
                         }
+                        "lat" | "lon" => return Ok((E::DocGeo(f, member == "lat", self.expression), 1)),
+                        "get" => {
+                            self.i -= 2;
+                            return self.first_of_list((E::DocList(f), 1));
+                        }
                         "magnitude" => return Ok((E::VecMag(f), 1)),
                         "vectorValue" => {
                             if !self.peek_op("[") {
@@ -422,6 +567,10 @@ impl Parser {
                     loop {
                         match (self.t.get(self.i), self.t.get(self.i + 1)) {
                             (Some(T::Op(d)), Some(T::Id(m))) if d == "." => match m.as_str() {
+                                "lat" | "lon" => {
+                                    self.i += 2;
+                                    return Ok((E::DocGeo(f, m == "lat", self.expression), 1));
+                                }
                                 "millis" => self.i += 2,
                                 "getMillis" | "toInstant" | "toEpochMilli" => {
                                     self.i += 2;
@@ -432,7 +581,7 @@ impl Parser {
                             _ => break,
                         }
                     }
-                    Ok(E::Doc(f))
+                    Ok(self.doc_value(f))
                 }
                 "_score" => Ok(E::Score),
                 "Math" => {
@@ -442,22 +591,7 @@ impl Parser {
                         _ => return Err(unsupported("Math")),
                     };
                     self.i += 1;
-                    self.expect("(")?;
-                    let mut args = Vec::new();
-                    let mut h = 0;
-                    if !self.peek_op(")") {
-                        loop {
-                            let (a, ha) = self.expr()?;
-                            h = h.max(ha);
-                            args.push(a);
-                            if self.peek_op(",") {
-                                self.i += 1;
-                                continue;
-                            }
-                            break;
-                        }
-                    }
-                    self.expect(")")?;
+                    let (args, h) = self.args()?;
                     return node(E::Call(f, args), h + 1);
                 }
                 "return" => return self.expr(),
@@ -479,6 +613,8 @@ impl Parser {
                         self.expect(")")?;
                         return node(E::VecFn(func, Box::new(query), field), h + 1);
                     }
+                    _ if other == "decayGeoGauss" && self.peek_op("(") => return self.geo_decay(),
+                    _ if self.expression && self.peek_op("(") => return self.expression_call(other),
                     _ => Err(unsupported(&format!("identifier [{other}]"))),
                 },
             },
@@ -493,6 +629,11 @@ impl Parser {
 }
 
 pub fn compile(src: &str) -> EsResult<Program> {
+    compile_lang(src, false)
+}
+
+/// Compiles a painless script, or one in the `expression` language.
+pub fn compile_lang(src: &str, expression: bool) -> EsResult<Program> {
     if src.len() > limits::MAX_SCRIPT_SIZE {
         return Err(EsError::illegal(format!(
             "exceeded max allowed inline script size in bytes [{}] with size [{}]",
@@ -504,7 +645,12 @@ pub fn compile(src: &str) -> EsResult<Program> {
     while matches!(t.last(), Some(T::Op(o)) if o == ";") {
         t.pop();
     }
-    let mut p = Parser { t, i: 0, depth: 0 };
+    let mut p = Parser {
+        t,
+        i: 0,
+        depth: 0,
+        expression,
+    };
     let (e, _) = p.expr()?;
     if p.i != p.t.len() {
         return Err(unsupported("statements other than a single expression"));
@@ -553,9 +699,15 @@ impl Program {
     pub fn fields(&self) -> Vec<String> {
         fn walk(e: &E, out: &mut Vec<String>) {
             match e {
-                E::Doc(f) | E::DocSize(f) | E::DocHas(f) => {
+                E::Doc(f) | E::DocOr0(f) | E::DocList(f) | E::DocGeo(f, ..) | E::DocSize(f) | E::DocHas(f) => {
                     if !out.contains(f) {
                         out.push(f.clone());
+                    }
+                }
+                E::GeoDecay(g) => {
+                    g.args.iter().for_each(|a| walk(a, out));
+                    if !out.contains(&g.field) {
+                        out.push(g.field.clone());
                     }
                 }
                 E::Un(_, x) => walk(x, out),
@@ -600,6 +752,7 @@ impl Program {
         fn walk(e: &E) -> bool {
             match e {
                 E::VecFn(..) => true,
+                E::GeoDecay(g) => g.args.iter().any(walk),
                 E::Un(_, x) | E::VecElem(_, x) => walk(x),
                 E::Bin(_, a, b) => walk(a) || walk(b),
                 E::Tern(c, a, b) => walk(c) || walk(a) || walk(b),
@@ -627,6 +780,7 @@ impl Program {
                 E::Tern(c, a, b) => walk(c) || walk(a) || walk(b),
                 E::Call(_, args) => args.iter().any(walk),
                 E::VecFn(_, x, _) | E::VecElem(_, x) => walk(x),
+                E::GeoDecay(g) => g.args.iter().any(walk),
                 _ => false,
             }
         }
@@ -659,6 +813,7 @@ impl Script {
 
 /// `{"source": "...", "params": {...}}` or a bare string → compiled script and its parameters.
 pub fn parse_script(v: &J) -> EsResult<(Program, HashMap<String, Val>)> {
+    let mut expression = false;
     let src = match v {
         J::String(s) => s.as_str(),
         J::Object(o) => {
@@ -666,6 +821,7 @@ pub fn parse_script(v: &J) -> EsResult<(Program, HashMap<String, Val>)> {
                 if lang != "painless" && lang != "expression" {
                     return Err(EsError::illegal(format!("script_lang not supported [{lang}]")));
                 }
+                expression = lang == "expression";
             }
             if o.contains_key("id") {
                 return Err(EsError::unsupported("stored scripts"));
@@ -696,7 +852,7 @@ pub fn parse_script(v: &J) -> EsResult<(Program, HashMap<String, Val>)> {
             },
         );
     }
-    Ok((compile(src)?, params))
+    Ok((compile_lang(src, expression)?, params))
 }
 
 impl Val {
@@ -740,6 +896,57 @@ fn mixed_op(op: Op, x: Val, y: Val) -> EsResult<Val> {
     })
 }
 
+fn no_value(f: &str) -> EsError {
+    EsError::new(
+        400,
+        "script_exception",
+        format!("runtime error: A document doesn't have a value for a field! Use doc[<field>].size()==0 to check if a document is missing a field! [{f}]"),
+    )
+}
+
+/// The arguments of `decayGeoGauss` as the numbers the curve needs.
+fn geo_decay_consts(args: &[E; 4], p: &HashMap<String, Val>, doc: &dyn DocView) -> EsResult<GeoDecayConsts> {
+    let bad = |what: &str| EsError::illegal(format!("decayGeoGauss: malformed [{what}]"));
+    let meters = |v: Val, what: &str| -> EsResult<f64> {
+        match v {
+            Val::Num(x) => Ok(x),
+            Val::Str(s) => crate::geo::parse_distance(&J::String(s)).ok_or_else(|| bad(what)),
+            _ => Err(bad(what)),
+        }
+    };
+    let (lat, lon) = match ev(&args[0], p, doc)? {
+        Val::Str(s) => crate::geo::parse_point(&J::String(s)).ok_or_else(|| bad("origin"))?,
+        _ => return Err(bad("origin")),
+    };
+    let scale = meters(ev(&args[1], p, doc)?, "scale")?;
+    let offset = meters(ev(&args[2], p, doc)?, "offset")?;
+    let decay = num(&ev(&args[3], p, doc)?)?;
+    Ok(GeoDecayConsts {
+        lat,
+        lon,
+        offset,
+        scaling: 0.5 * scale * scale / decay.ln(),
+    })
+}
+
+/// `decayGeoGauss` of a document (out of line: `ev` recurses, and its frame must stay small).
+#[inline(never)]
+fn geo_decay_value(g: &GeoDecay, p: &HashMap<String, Val>, doc: &dyn DocView) -> EsResult<Val> {
+    let c = match g.resolved.get() {
+        Some(c) => *c,
+        None => {
+            let c = geo_decay_consts(&g.args, p, doc)?;
+            if g.constant {
+                let _ = g.resolved.set(c);
+            }
+            c
+        }
+    };
+    let (la, lo) = doc.geo(&g.field)?.ok_or_else(|| no_value(&g.field))?;
+    let distance = (crate::geo::haversine_m(c.lat, c.lon, la, lo) - c.offset).max(0.0);
+    Ok(Val::Num((0.5 * distance * distance / c.scaling).exp()))
+}
+
 fn ev(e: &E, p: &HashMap<String, Val>, doc: &dyn DocView) -> EsResult<Val> {
     Ok(match e {
         E::Num(n) => Val::Num(*n),
@@ -748,15 +955,26 @@ fn ev(e: &E, p: &HashMap<String, Val>, doc: &dyn DocView) -> EsResult<Val> {
         E::Null => Val::Null,
         E::Param(n) => p.get(n).cloned().unwrap_or(Val::Null),
         E::Doc(f) => match doc.value(f)? {
-            Val::Null => {
-                return Err(EsError::new(
-                    400,
-                    "script_exception",
-                    format!("runtime error: A document doesn't have a value for a field! Use doc[<field>].size()==0 to check if a document is missing a field! [{f}]"),
-                ))
-            }
+            Val::Null => return Err(no_value(f)),
             v => v,
         },
+        E::DocOr0(f) => match doc.value(f)? {
+            Val::Null => Val::Num(0.0),
+            v => v,
+        },
+        E::DocList(_) => {
+            return Err(EsError::new(
+                400,
+                "script_exception",
+                "runtime error: cannot apply arithmetic to the list of values of a field: take [0] or .value",
+            ))
+        }
+        E::DocGeo(f, lat, or_zero) => match doc.geo(f)? {
+            Some((la, lo)) => Val::Num(if *lat { la } else { lo }),
+            None if *or_zero => Val::Num(0.0),
+            None => return Err(no_value(f)),
+        },
+        E::GeoDecay(g) => geo_decay_value(g, p, doc)?,
         E::DocSize(f) => Val::Num(doc.count(f)? as f64),
         E::DocHas(f) => Val::Bool(doc.has(f)),
         E::Score => Val::Num(doc.score()),
@@ -951,5 +1169,51 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn geo_points_expressions_and_first_values() {
+        struct Place;
+        impl DocView for Place {
+            fn value(&self, field: &str) -> EsResult<Val> {
+                Ok(match field {
+                    "population" => Val::Num(-7.0),
+                    _ => Val::Null,
+                })
+            }
+            fn geo(&self, field: &str) -> EsResult<Option<(f64, f64)>> {
+                Ok((field == "location").then_some((52.37, 4.8951)))
+            }
+            fn score(&self) -> f64 {
+                2.0
+            }
+        }
+        let none = HashMap::new();
+        let run = |src: &str, expression: bool| compile_lang(src, expression).unwrap().eval(&none, &Place);
+        assert_eq!(
+            run(
+                "abs(doc['population']) + doc['location'].lon + ln(1) + doc['missing']",
+                true
+            )
+            .unwrap(),
+            Val::Num(7.0 + 4.8951)
+        );
+        assert_eq!(
+            run("Math.abs((int)((List)doc.population).get(0)) + doc.location.lat", false).unwrap(),
+            Val::Num(7.0 + 52.37)
+        );
+        assert_eq!(run("doc['population'][0] * _score", false).unwrap(), Val::Num(-14.0));
+        assert_eq!(run("doc['location'].value.lat", false).unwrap(), Val::Num(52.37));
+        // the origin itself scores 1, and the score at `scale` from the edge of `offset` is `decay`
+        let mut p = HashMap::new();
+        p.insert("o".to_string(), Val::Str("52.37, 4.8951".into()));
+        let at_origin = compile("decayGeoGauss(params.o, '500km', '0km', 0.1, doc['location'].value)").unwrap();
+        assert_eq!(at_origin.eval(&p, &Place).unwrap(), Val::Num(1.0));
+        assert_eq!(at_origin.fields(), vec!["location".to_string()]);
+        // painless has no bare functions and no implicit value of a field; an expression has no Math
+        assert!(compile("abs(1)").is_err());
+        assert!(run("doc['population'] + 1", false).is_err());
+        assert!(compile("doc['population'].get(1)").is_err());
+        assert!(compile_lang("log(1)", true).is_err());
     }
 }

@@ -306,6 +306,35 @@ fn index_options(path: &str, spec: &VecSpec, given: Option<&J>) -> EsResult<Opti
         out.insert("flat_index_threshold".into(), json!(-1));
         out.insert("default_visit_percentage".into(), json!(0.0));
     }
+    // printed after the options of the quantisation and before those of rescoring
+    if quantised && !bbq {
+        if let Some(c) = o.get("confidence_interval") {
+            out.insert("confidence_interval".into(), c.clone());
+        }
+    }
+    // Rescoring from disk has no meaning here (the search is exact); the option is checked and printed as
+    // Elasticsearch does.
+    if let Some(x) = o.get("on_disk_rescore") {
+        let on = match x {
+            J::Bool(b) => *b,
+            J::String(s) if s == "true" => true,
+            J::String(s) if s == "false" => false,
+            other => {
+                return Err(EsError::mapper_parsing(format!(
+                    "Failed to parse mapping: Failed to parse value [{}] as only [true] or [false] are allowed.",
+                    plain(other)
+                )))
+            }
+        };
+        if on {
+            if !((graph && quantised) || ty == "bbq_disk") {
+                return Err(EsError::mapper_parsing(
+                    "Failed to parse mapping: on_disk_rescore is only supported for indexed and quantized vector types",
+                ));
+            }
+            out.insert("on_disk_rescore".into(), json!(true));
+        }
+    }
     if bbq {
         out.insert("rescore_vector".into(), json!({"oversample": 3.0}));
     }
@@ -314,7 +343,7 @@ fn index_options(path: &str, spec: &VecSpec, given: Option<&J>) -> EsResult<Opti
     }
     for (k, x) in o {
         match k.as_str() {
-            "type" => {}
+            "type" | "on_disk_rescore" => {}
             "m" | "ef_construction" if graph => {
                 out.insert(k.clone(), json!(option_int(k, x)?));
             }
@@ -1507,6 +1536,8 @@ pub struct KnnQ {
     /// the least similarity (in the terms of the field's similarity) a document must have
     pub similarity: Option<f32>,
     pub boost: f32,
+    /// set when the search is profiled: the number of vectors scored, by segment (see `KnnDocs`)
+    pub scored: Option<Arc<Mutex<HashMap<usize, u64>>>>,
 }
 
 /// The nearest documents of a shard to a `knn` clause, per segment: rows ascending, and their scores.
@@ -1553,6 +1584,7 @@ pub fn parse_knn(body: &J, top: bool) -> EsResult<(KnnQ, Option<String>)> {
         filter: Vec::new(),
         similarity: None,
         boost: 1.0,
+        scored: None,
     };
     let mut name = None;
     let count = |k: &str, x: &J| -> EsResult<usize> {
@@ -1719,11 +1751,16 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
                     }
                 });
             }
+            let mut scored = 0u64;
             scan_scores(&col, spec, sim, &qv, allowed.as_ref(), |row, score| {
+                scored += 1;
                 if threshold.is_none_or(|t| score >= t) {
                     top.offer(score, base + row as i64, si, row);
                 }
             });
+            if let Some(Ok(mut counts)) = q.scored.as_ref().map(|c| c.lock()) {
+                *counts.entry(Arc::as_ptr(&st.seg) as usize).or_default() += scored;
+            }
         }
         base += st.seg.rows as i64;
     }
@@ -1875,16 +1912,35 @@ pub fn search(
         return Err(unsupported());
     }
     let mut should = Vec::with_capacity(knn.clauses.len() + 1);
+    // of a profiled search: per clause, the first pass's answer and the vectors it scored by segment
+    let mut profiles = Vec::new();
     for (clause, name) in &knn.clauses {
         if clause.boost < 0.0 {
             return Err(EsError::illegal("negative [boost] are not allowed in [knn]"));
         }
         let k = clause.k.unwrap_or(req.size);
         let mut first = SearchReq::parse(&json!({"size": k, "_source": false, "track_total_hits": false}), &[])?;
-        first.query = Q::Knn(clause.clone());
+        let scored = req.profile.then(|| Arc::new(Mutex::new(HashMap::new())));
+        first.query = Q::Knn(match &scored {
+            None => clause.clone(),
+            Some(_) => Arc::new(KnnQ {
+                field: clause.field.clone(),
+                vector: clause.vector.clone(),
+                k: clause.k,
+                num_candidates: clause.num_candidates,
+                filter: clause.filter.clone(),
+                similarity: clause.similarity,
+                boost: clause.boost,
+                scored: scored.clone(),
+            }),
+        });
+        first.profile = req.profile;
         first.deadline = req.deadline;
         first.indices_boost = req.indices_boost.clone();
-        let (_, nearest) = crate::search::search_with(exec, &first, pool, allow_partial)?;
+        let (first_out, nearest) = crate::search::search_with(exec, &first, pool, allow_partial)?;
+        if let Some(scored) = scored {
+            profiles.push((clause.clone(), first_out, scored));
+        }
         let mut docs = KnnDocs::default();
         for c in &nearest {
             let seg = exec.seg_key(c.shard_idx, c.seg).ok_or_else(unsupported)?;
@@ -1926,7 +1982,59 @@ pub fn search(
             boost: 1.0,
         }
     };
-    crate::search::search_with(exec, &second, pool, allow_partial)
+    let (mut out, page) = crate::search::search_with(exec, &second, pool, allow_partial)?;
+    if let Some(shards) = out.pointer_mut("/profile/shards").and_then(|s| s.as_array_mut()) {
+        for (i, shard) in shards.iter_mut().enumerate() {
+            let clauses: Vec<J> = profiles
+                .iter()
+                .map(|(clause, first_out, scored)| {
+                    // the segments of the shard are numbered from 0 without gaps
+                    let counts = scored.lock().map(|c| c.clone()).unwrap_or_default();
+                    let operations: u64 = (0..)
+                        .map_while(|seg| exec.seg_key(i, seg))
+                        .filter_map(|key| counts.get(&key))
+                        .sum();
+                    let nanos = first_out
+                        .pointer(&format!("/profile/shards/{i}/searches/0/query/0/time_in_nanos"))
+                        .cloned()
+                        .unwrap_or(json!(0));
+                    let mut query = first_out
+                        .pointer(&format!("/profile/shards/{i}/searches/0/query/0"))
+                        .cloned()
+                        .unwrap_or(json!({}));
+                    query["type"] = json!("ExactKnnQuery");
+                    query["description"] = json!(format!("exact scan of the vectors of [{}]", clause.field));
+                    json!({
+                        "vector_operations_count": operations,
+                        "query": [query],
+                        "rewrite_time": 0,
+                        "collector": [{"name": "TopScoreDocCollector", "reason": "search_top_hits", "time_in_nanos": nanos}]
+                    })
+                })
+                .collect();
+            let dfs = json!({
+                "statistics": {
+                    "type": "statistics", "description": "collect term statistics", "time_in_nanos": 0,
+                    "breakdown": {
+                        "term_statistics": 0, "collection_statistics": 0, "collection_statistics_count": 0,
+                        "create_weight": 0, "term_statistics_count": 0, "rewrite_count": 0,
+                        "create_weight_count": 1, "rewrite": 0
+                    }
+                },
+                "knn": clauses
+            });
+            // printed before the searches, as Elasticsearch does
+            if let Some(o) = shard.as_object_mut() {
+                let rest: Vec<(String, J)> = ["searches", "aggregations"]
+                    .iter()
+                    .filter_map(|k| o.remove(*k).map(|v| (k.to_string(), v)))
+                    .collect();
+                o.insert("dfs".into(), dfs);
+                o.extend(rest);
+            }
+        }
+    }
+    Ok((out, page))
 }
 
 // ------------------------------------------------------------------ what a vector field refuses

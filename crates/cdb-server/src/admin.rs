@@ -24,21 +24,42 @@ struct IndexNumbers {
     segments: u64,
 }
 
-fn numbers(srv: &Server, i: &Index) -> IndexNumbers {
-    let mut n = IndexNumbers {
+impl IndexNumbers {
+    const ZERO: IndexNumbers = IndexNumbers {
         docs: 0,
         deleted: 0,
         bytes: 0,
         segments: 0,
     };
-    for s in &i.shards {
-        for st in &s.snapshot().segs {
-            n.docs += st.live_count();
-            n.deleted += st.deletes.as_ref().map_or(0, |d| d.len());
-            n.bytes += srv.storage.size(st.seg.reader.path()).unwrap_or(0);
-            n.segments += 1;
-        }
+
+    fn add(&mut self, o: &IndexNumbers) {
+        self.docs += o.docs;
+        self.deleted += o.deleted;
+        self.bytes += o.bytes;
+        self.segments += o.segments;
     }
+}
+
+/// What each shard of an index holds on this node.
+fn shard_numbers(srv: &Server, i: &Index) -> Vec<IndexNumbers> {
+    i.shards
+        .iter()
+        .map(|s| {
+            let mut n = IndexNumbers::ZERO;
+            for st in &s.snapshot().segs {
+                n.docs += st.live_count();
+                n.deleted += st.deletes.as_ref().map_or(0, |d| d.len());
+                n.bytes += srv.storage.size(st.seg.reader.path()).unwrap_or(0);
+                n.segments += 1;
+            }
+            n
+        })
+        .collect()
+}
+
+fn numbers(srv: &Server, i: &Index) -> IndexNumbers {
+    let mut n = IndexNumbers::ZERO;
+    shard_numbers(srv, i).iter().for_each(|s| n.add(s));
     n
 }
 
@@ -166,8 +187,15 @@ fn stats_object(n: &IndexNumbers, shards: u64, metrics: &Option<Vec<&str>>) -> J
     J::Object(out)
 }
 
-/// `GET /_stats`, `/_stats/{metric}`, `/{index}/_stats`, `/{index}/_stats/{metric}`.
-pub fn stats(srv: &Server, expr: Option<&str>, metric: Option<&str>) -> EsResult<Response> {
+/// `GET /_stats`, `/_stats/{metric}`, `/{index}/_stats`, `/{index}/_stats/{metric}`; `level` is `cluster`,
+/// `indices` (the default) or `shards`.
+pub fn stats(srv: &Server, req: &Request, expr: Option<&str>, metric: Option<&str>) -> EsResult<Response> {
+    let level = req.param("level").unwrap_or("indices");
+    if !["cluster", "indices", "shards"].contains(&level) {
+        return Err(EsError::illegal(format!(
+            "level parameter must be one of [cluster] or [indices] or [shards] but was [{level}]"
+        )));
+    }
     const KNOWN: [&str; 18] = [
         "_all",
         "docs",
@@ -205,30 +233,41 @@ pub fn stats(srv: &Server, expr: Option<&str>, metric: Option<&str>) -> EsResult
         }
     };
     let list = srv.cat().resolve(expr.unwrap_or("_all"), true)?;
-    let mut total = IndexNumbers {
-        docs: 0,
-        deleted: 0,
-        bytes: 0,
-        segments: 0,
-    };
+    let mut total = IndexNumbers::ZERO;
     let mut indices = Map::new();
     let mut shard_total = 0u64;
     for i in &list {
-        let n = numbers(srv, i);
+        let per_shard = shard_numbers(srv, i);
+        let mut n = IndexNumbers::ZERO;
+        per_shard.iter().for_each(|s| n.add(s));
         let shards = i.shard_count() as u64;
         let s = stats_object(&n, shards, &metrics);
-        indices.insert(
-            i.name.clone(),
-            json!({"uuid": i.uuid, "health": health_of(i), "status": "open", "primaries": s, "total": s}),
-        );
-        total.docs += n.docs;
-        total.deleted += n.deleted;
-        total.bytes += n.bytes;
-        total.segments += n.segments;
+        let mut entry = json!({"uuid": i.uuid, "health": health_of(i), "status": "open", "primaries": s, "total": s});
+        if level == "shards" {
+            let mut by_shard = Map::new();
+            for (id, sn) in per_shard.iter().enumerate() {
+                let mut copy = Map::new();
+                copy.insert(
+                    "routing".to_string(),
+                    json!({"state": "STARTED", "primary": true, "node": crate::obs::node_id(), "relocating_node": null}),
+                );
+                if let J::Object(o) = stats_object(sn, 1, &metrics) {
+                    copy.extend(o);
+                }
+                by_shard.insert(id.to_string(), json!([copy]));
+            }
+            entry["shards"] = J::Object(by_shard);
+        }
+        indices.insert(i.name.clone(), entry);
+        total.add(&n);
         shard_total += shards;
     }
     let all = stats_object(&total, shard_total, &metrics);
-    ok(json!({"_shards": shards_header(&list), "_all": {"primaries": all, "total": all}, "indices": indices}))
+    let mut out = json!({"_shards": shards_header(&list), "_all": {"primaries": all, "total": all}});
+    if level != "cluster" {
+        out["indices"] = J::Object(indices);
+    }
+    ok(out)
 }
 
 /// `GET /_segments`, `/{index}/_segments`.

@@ -26,6 +26,8 @@ enum Col {
     Range(Arc<Dv>, String),
     /// the vectors of a `dense_vector` field, read by the vector functions
     Vector(crate::vectors::ScriptVec),
+    /// latitudes and longitudes of a `geo_point` field
+    Geo(Arc<Dv>, Arc<Dv>),
 }
 
 impl SegBinding {
@@ -39,6 +41,7 @@ impl SegBinding {
                     FType::DenseVector(spec) => Col::Vector(crate::vectors::ScriptVec::new(f, spec, st)?),
                     _ => Col::Unmapped,
                 },
+                Some(f) if matches!(f.ty, FType::GeoPoint) => Col::Geo(st.seg.dv(f.col)?, st.seg.dv(f.col + 1)?),
                 Some(f) => {
                     let dv = st.seg.dv(f.col)?;
                     let mv = st.seg.multi.get(&f.col).cloned();
@@ -101,8 +104,27 @@ impl DocView for RowDoc<'_> {
                     format!("runtime error: [{field}] is a vector field: read it with the vector functions"),
                 ))
             }
+            Col::Geo(..) => {
+                return Err(EsError::new(
+                    400,
+                    "script_exception",
+                    format!("runtime error: [{field}] is a geo_point field: read its .lat and .lon"),
+                ))
+            }
             Col::Unmapped | Col::Text => Val::Null,
         })
+    }
+
+    fn geo(&self, field: &str) -> EsResult<Option<(f64, f64)>> {
+        let r = self.row as usize;
+        match self.b.col(field)? {
+            Col::Geo(lat, lon) => Ok(lat.f64(r).zip(lon.f64(r))),
+            _ => Err(EsError::new(
+                400,
+                "script_exception",
+                format!("runtime error: field [{field}] is not a [geo_point] field"),
+            )),
+        }
     }
 
     fn count(&self, field: &str) -> EsResult<usize> {
@@ -117,6 +139,7 @@ impl DocView for RowDoc<'_> {
             // (the ranges of a document are one value)
             Col::Range(dv, _) => dv.has(self.row as usize) as usize,
             Col::Vector(v) => v.has(self.row) as usize,
+            Col::Geo(lat, _) => lat.has(self.row as usize) as usize,
             Col::Unmapped | Col::Text => 0,
         })
     }
@@ -216,6 +239,18 @@ pub(crate) fn source_values_or<'a>(v: &'a J, path: &str, null: &'a J, out: &mut 
             }
         }
         _ => {}
+    }
+}
+
+/// An empty string in a numeric field is a null (see the indexing of values): it stands for the `null_value`.
+pub(crate) fn empty_strings_as_null<'a>(f: &'a FieldDef, raw: &mut [&'a J]) {
+    let Some(null) = &f.null_value else { return };
+    if (f.ty.is_float() || f.ty.is_integer()) && !matches!(f.ty, FType::Date { .. } | FType::Boolean) {
+        for v in raw.iter_mut() {
+            if matches!(v, J::String(s) if s.is_empty()) {
+                *v = null;
+            }
+        }
     }
 }
 
@@ -422,6 +457,7 @@ pub fn source_fields_at(
             } else {
                 source_values(src, source_path(f), &mut raw);
             }
+            empty_strings_as_null(f, &mut raw);
             let mut vals: Vec<J> = raw
                 .into_iter()
                 .filter_map(|v| typed_value(f, v, r.format.as_deref()))

@@ -23,15 +23,8 @@ You are continuing work on `coredb`, a Rust database that must be a request/resp
 
 ## What to do now, in this order
 
-1. **Make Elastic Rally run against coredb** (needed for the large-scale tests this weekend):
-   `esrally race --pipeline=benchmark-only --target-hosts=...`, track `geonames` in `--test-mode` first. Run it
-   against a server built from `main`, not the published 0.1.0 image (that one fails on a missing `jvm` section
-   which `main` already has); Rally 2.13.0 is at `~/.local/bin/esrally`. Fix only what Rally trips on —
-   expected: the tasks API and possibly `_nodes/stats` fields. Then try `nyc_taxis`,
-   `http_logs`, `pmc`, `nested`, `geopoint`, `dense_vector` in test mode; where a track needs a feature that is a
-   project of its own (`grok`, `auto_date_histogram`, geo grids), record which operation fails instead of
-   implementing it. Fix the three stale lines listed in `stopped-tasks.md` and add a "Rally" section to
-   `compatibility.md`.
+1. Rally runs against coredb in `--test-mode` (see `compatibility.md`, "Rally", and `stopped-tasks.md` 1); a
+   full run is still to be done, after the next item.
 2. The merge-policy defect (segments and file descriptors grow under overwrite, see `stopped-tasks.md` 3a) —
    it is the one open reliability defect and it will distort a long Rally run.
 3. Only if the allowance remains: the missing aggregations (branch `wip/missing-aggregations` is an unverified

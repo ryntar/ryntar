@@ -1773,6 +1773,18 @@ impl Index {
             };
             let mut got: Vec<Val> = Vec::with_capacity(take);
             for &x in &values[..take] {
+                // an empty string is a null for a number (the coercion of Elasticsearch)
+                let x = if matches!(x, J::String(s) if s.is_empty())
+                    && (def.ty.is_float() || def.ty.is_integer())
+                    && !matches!(def.ty, FType::Date { .. } | FType::Boolean)
+                {
+                    match def.null_value.as_ref() {
+                        Some(null_value) => null_value,
+                        None => continue,
+                    }
+                } else {
+                    x
+                };
                 let bad = |t: &str| {
                     EsError::document_parsing(format!(
                         "[1:1] failed to parse field [{}] of type [{t}] in document",

@@ -68,12 +68,12 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | `PUT /{index}` (settings, mappings, aliases), `DELETE`, `HEAD`, `GET /{index}` | yes; index auto-creation on write; `DELETE` needs explicit names unless `COREDB_DESTRUCTIVE_REQUIRES_NAME=false` |
 | `GET/PUT /{index}/_mapping`, `GET/PUT /{index}/_settings` | yes (`refresh_interval`, `max_result_window`, `number_of_replicas`, etc.) |
 | `_bulk` (index / create / update / delete, per-item errors, `refresh`), `/{index}/_bulk` | yes |
-| `_doc` (PUT/POST/GET/HEAD/DELETE), `_create`, `_update` (`doc`, `doc_as_upsert`, `upsert`, `detect_noop`, `retry_on_conflict`), `_source` | yes; `script` in update — no |
-| `_refresh`, `_forcemerge?max_num_segments` | yes |
+| `_doc` (PUT/POST/GET/HEAD/DELETE), `_create`, `_update` (`doc`, `doc_as_upsert`, `upsert`, `detect_noop`, `retry_on_conflict`), `_source` | yes, including `script` in update (see "Painless") |
+| `_refresh`, `_forcemerge?max_num_segments` (`wait_for_completion=false` returns a task) | yes |
 | `_aliases` (add / remove / remove_index, atomic), `/{index}/_alias/{name}`, `GET _alias` | yes; filtered aliases and routing — no |
 | `_cat/indices`, `_cat/aliases`, `_cat/health`, `_cat/count`, `_cat/shards`, `_cat/segments`, `_cat/nodes`, `_cat/master`, `_cat/allocation`, `_cat/templates`, `_cat/component_templates`, `_cat/recovery`, `_cat/thread_pool` and the empty tables (`plugins`, `tasks`, `pending_tasks`, `nodeattrs`, `fielddata`, `repositories`, `snapshots`); `format=json`, `h=`, `v`, `s=`, `help` | yes |
 | `_mget` (`docs` / `ids`, per-document `_source`), `/{index}/_explain/{id}`, `_validate/query` (`explain`, `?q=`), `_field_caps` (`fields`, `types`, `index_filter`, `include_unmapped`), `/{index}/_terms_enum`, `/{index}/_termvectors[/{id}]` (stored or artificial document, `positions`, `offsets`, `term_statistics`, `field_statistics`) | yes |
-| `_stats` and `/{index}/_stats[/{metric}]`, `_segments`, `_recovery`, `_search_shards`, `_flush`, `_cache/clear`, `_resolve/index` | yes; `docs`, `store` and `segments` are measured, the operation counters this server does not keep are zero; `_flush` and `_cache/clear` are acknowledgements (segments are durable when published) |
+| `_stats` and `/{index}/_stats[/{metric}]` (`level=cluster\|indices\|shards`; a shard entry has `routing` and the statistics, without `commit`, `seq_no`, `retention_leases`, `shard_path`), `_segments`, `_recovery`, `_search_shards`, `_flush`, `_cache/clear`, `_resolve/index` | yes; `docs`, `store` and `segments` are measured, the operation counters this server does not keep are zero; `_flush` and `_cache/clear` are acknowledgements (segments are durable when published) |
 | `_cluster/settings` (persistent / transient, `flat_settings`, `include_defaults`, `null` resets), `_cluster/state[/{metrics}[/{index}]]`, `_cluster/stats`, `_cluster/pending_tasks`, `_cluster/allocation/explain`, `_nodes`, `_nodes/stats`, `_license`, `_xpack` | yes; cluster settings are stored and returned but do not change limits yet |
 | `_cluster/health` (`wait_for_status`, per index) | yes; in cluster mode `_cluster/state`, `_cat/nodes` and `_cat/shards` print the cluster's own routing state |
 | snapshots: `_snapshot/{repo}` (`fs` under `path.repo`, `gcs`), create / list / delete / `_restore` | cluster mode only |
@@ -83,10 +83,12 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | `_analyze` (analyzer, field, tokenizer + filter) | yes |
 | `preference=_shards:N` | yes |
 | `?q=` with `df`, `default_operator`, `analyzer`, `lenient` on `_search` and `_count` (replaces the query of the body) | yes |
-| `_delete_by_query`, `_update_by_query`, `_reindex` (`max_docs`, `conflicts`, `scroll_size` / `source.size`, `refresh`, `?q=`, `source._source`, `dest.op_type`) | yes; scripts, `wait_for_completion=false`, remote sources and pipelines — no |
+| `_delete_by_query`, `_update_by_query`, `_reindex` (`max_docs`, `conflicts`, `scroll_size` / `source.size`, `refresh`, `?q=`, `source._source`, `dest.op_type`) | yes, with scripts (see "Painless"); `wait_for_completion=false` and remote sources — no |
 | index templates: `_index_template`, `_component_template`, `_template` (PUT / GET / HEAD / DELETE, `?create`, `_simulate_index`), applied to explicit and automatic index creation | yes; data streams — no |
 | optimistic concurrency: `if_seq_no` + `if_primary_term` on `_doc`, `_create`, `DELETE` and bulk actions; `seq_no_primary_term` and `version` in search | yes |
-| ILM, `_sql`, `_eql`, ingest pipelines, the tasks API | no |
+| ingest pipelines | yes, see "Ingest pipelines" |
+| tasks: `GET /_tasks` (`actions`, `nodes`, `group_by`), `GET /_tasks/{id}` | yes, for the one operation that can run in the background: `_forcemerge?wait_for_completion=false`. Results of finished tasks are kept in memory (the last 1000) and are lost on restart; `_tasks/_cancel`, `_cat/tasks`, `wait_for_completion=false` of `_reindex` / `_update_by_query` / `_delete_by_query` — no |
+| ILM, `_sql`, `_eql`, ES\|QL (`_query`) | no |
 
 ## Indexes and mappings
 
@@ -99,6 +101,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
   and the range types `integer_range`, `long_range`, `float_range`, `double_range`, `date_range`, `ip_range`
   (see below), field `alias`; dotted fields and objects; `_mapping` prints the declared types and parameters
   back;
+* an empty string in a numeric field is a null, as in ES (no value, or the `null_value`)
 * field parameters: `null_value`, `copy_to`, `ignore_malformed` (the field is listed in `_ignored`), `normalizer`
   (custom with `lowercase` / `uppercase` / `asciifolding` / `trim`, and the built-in `lowercase`), `fields`,
   `ignore_above`; object `enabled: false`; mapping `_meta`; `index`, `doc_values`, `store`, `coerce` and the
@@ -203,8 +206,8 @@ BM25 breakdown of term scores in Lucene's wording; other queries are explained b
 `fields` and `docvalue_fields` (patterns, date `format`; values are read from `_source` and presented by the mapped
 type), `stored_fields` (`_none_`, or a list — only `_source` is stored), `script_fields`, `collapse` (keyword and
 numeric fields, `inner_hits`), `rescore` (query rescorer: `window_size`, weights, `score_mode`), `indices_boost`,
-`profile` (one entry per shard with the query-phase time; no per-clause breakdown), `stats` and `ext` (accepted).
-Not supported: `suggest`, `runtime_mappings`, `knn`, highlighter types other than `unified`.
+`profile` (one entry per shard with the query-phase time; no per-clause breakdown; with a `knn` section also `dfs.knn` per clause), `stats` and `ext` (accepted).
+The `knn` section: see "Vectors and kNN search". Not supported: `suggest`, `runtime_mappings`, highlighter types other than `unified`.
 
 Dates in `range`: date math (`now-1d/d`, `2026-01-01||+1M/M`; units `y M w d h H m s`), `format` (named formats
 and Java-style patterns, `||`-separated), `time_zone` (UTC offsets and IANA names such as `Europe/Berlin`, with daylight saving). Incomplete dates and `/unit` round down
@@ -305,7 +308,7 @@ do not change the search.
   `float`, `byte`, `bit` (dims a multiple of 8, up to 32768), `index`, `similarity` (`cosine` by default,
   `dot_product`, `l2_norm`, `max_inner_product`; `l2_norm` only for bits), `index_options` (`hnsw`,
   `int8_hnsw`, `int4_hnsw`, `bbq_hnsw`, `flat`, `int8_flat`, `int4_flat`, `bbq_flat`, `bbq_disk` with `m`,
-  `ef_construction`, `confidence_interval`, `rescore_vector`), `meta`. `_mapping` prints the defaults ES
+  `ef_construction`, `confidence_interval`, `rescore_vector`, `on_disk_rescore` — checked and printed as ES does, without effect), `meta`. `_mapping` prints the defaults ES
   fills in (`int8_hnsw` below 384 dimensions, `bbq_hnsw` from 384, once the dimensions are known). The
   parameter errors are those of ES; a vector field cannot be redefined differently.
 * Documents: an array of numbers; a base64 string of big-endian floats (4 or 2 bytes per dimension) for float
@@ -431,11 +434,21 @@ some document of the bucket fails the request.
 A single expression: numbers, strings, `true/false/null`, arithmetic `+ - * / %` (`+` concatenates strings),
 comparisons, `&& || !`, ternary operator, `params.x` / `params['x']`, `doc['f'].value` / `doc.f.value` (numbers,
 booleans, keywords; a date is its epoch milliseconds, also as `.value.millis`), `doc['f'].size()`, `doc['f'].empty`,
-`doc.containsKey('f')`, `_score`, `bucket_script` path variables, `Math.abs/min/max/round/floor/ceil/sqrt/pow/log`,
-the vector functions (see "Vectors and kNN search"; a parameter may be a list of numbers).
+`doc.containsKey('f')`, `_score`, `bucket_script` path variables,
+`Math.abs/min/max/round/floor/ceil/sqrt/pow/log/log10/exp`, the first value of a field as `doc['f'][0]`,
+`doc['f'].get(0)` or `((List)doc.f).get(0)` (another index is refused), `doc['f'].lat` / `.lon` of a `geo_point`
+(also after `.value`), `decayGeoGauss(origin, scale, offset, decay, doc['f'].value)`, the vector functions (see
+"Vectors and kNN search"; a parameter may be a list of numbers).
+`"lang": "expression"` is the same grammar where `doc['f']` is the value itself, a document without a value gives
+0, and the functions are bare: `abs`, `ceil`, `exp`, `floor`, `ln`, `log10`, `max`, `min`, `pow`, `sqrt`; other
+functions of the expression language are refused.
 Used by `script_fields`, `_script` sorting, `bucket_script`, the `script` and `script_score` queries,
 `function_score` and `terms_set`. Anything else is a "not supported" error. A script is limited to 65535 characters
 (`script.max_size_in_bytes`) and 200 levels of nesting.
+
+Scripts that change a document (`_update`, `_update_by_query`, `_reindex`, the ingest `script` processor) are a
+separate, statement-level implementation: declarations, assignment, `if` / `for` / `while`, list and map
+literals and methods, `ctx._source`, `ctx.op`, `params`; the module comment of `painless.rs` has the full list.
 
 ## Ingest pipelines
 
@@ -495,6 +508,32 @@ place in the filter list; this differs from the reference only when a filter tha
 shingles) is put before it.
 
 BM25 with Lucene arithmetic (float, SmallFloat norms, k1 + 1 in the weight) — `_score` matches ES to 1e-5.
+
+## Rally
+
+Elastic Rally 2.13.0 runs against this server: `esrally race --pipeline=benchmark-only --target-hosts=HOST:PORT
+--track=NAME`. Checked on 2026-12-03 in `--test-mode` (1,000 documents per corpus), default challenge of each
+track, on an empty server. Rally expects an empty cluster: several tracks search all indices, so indices left
+by another race make their queries fail.
+
+| track | result | operations that fail, and why |
+|---|---|---|
+| `geonames` | passes, 30 operations, no errors | — |
+| `http_logs` | passes, 31 operations, no errors | — (the default challenge has no `grok` pipeline; the challenges that have one will fail: no `grok` processor) |
+| `pmc` | passes, 7 operations, no errors | — |
+| `nested` | passes, 8 operations, no errors | — |
+| `dense_vector` | passes, 11 operations, no errors | — (recall is 1.0 by construction: the search is exact) |
+| `nyc_taxis` | finishes, 1 of 8 operations fails | `autohisto_agg`: no `auto_date_histogram` aggregation |
+| `geopoint` | finishes, 48 of 62 operations fail | all `*-esql` operations: no ES\|QL (`POST /_query`); `geoGrid_*`: no `geohash_grid` / `geotile_grid` / `geohex_grid`; `distanceRange`, `distanceFilterRange`: no `geo_distance` aggregation; `distanceFilterEQ`, `distanceFilterGTE`, `distanceFilter10kGTE`, `distanceFilterCount*`: the `geo_shape` query does not take a `circle` shape |
+
+What Rally reads besides the track's own requests: `_nodes/stats` and `_nodes` (telemetry), `_stats?level=shards`
+(summary), `_forcemerge?wait_for_completion=false` with `GET /_tasks/{id}` (tracks that merge in `polling`
+mode), `profile` of a search with a `knn` section (`dense_vector` reads `dfs.knn[].vector_operations_count`,
+here the number of vectors the exact scan scored).
+
+Numbers Rally prints that mean nothing here, because the server does not keep these counters: cumulative
+indexing, merge, refresh and flush times and counts, GC times, segment memory. Throughput, latency, service
+time, error rate, store size and segment count are real.
 
 ## Known differences
 
