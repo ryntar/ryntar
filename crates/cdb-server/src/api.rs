@@ -87,6 +87,17 @@ pub(crate) fn window_error(e: EsError, index: &str) -> EsError {
 
 /// Elasticsearch wraps the errors of shard execution in `search_phase_execution_exception`; a number a
 /// field cannot hold is a `query_shard_exception` "failed to create query" caused by it.
+/// Alias routing is not implemented: refused rather than ignored.
+fn check_alias_options(alias: &J) -> EsResult<()> {
+    match ["routing", "index_routing", "search_routing"]
+        .iter()
+        .find(|k| alias.get(**k).is_some())
+    {
+        Some(k) => Err(EsError::unsupported(format!("alias [{k}]"))),
+        None => Ok(()),
+    }
+}
+
 /// An alias filter must be a valid query.
 fn check_alias_filter(alias: &str, f: &J) -> EsResult<()> {
     SearchReq::parse(&json!({ "query": f }), &[])
@@ -989,7 +1000,10 @@ impl Server {
                                 t.clone(),
                                 AliasMeta {
                                     is_write: p.get("is_write_index").and_then(|x| x.as_bool()),
-                                    filter: p.get("filter").cloned(),
+                                    filter: {
+                                        check_alias_options(p)?;
+                                        p.get("filter").cloned()
+                                    },
                                 },
                             );
                         }
@@ -1037,6 +1051,7 @@ impl Server {
 
     fn put_alias(&self, idx: &str, name: &str, req: &Request) -> EsResult<Response> {
         let body = body_json(req)?;
+        check_alias_options(&body)?;
         if let Some(f) = body.get("filter") {
             check_alias_filter(name, f)?;
         }
@@ -1129,6 +1144,9 @@ impl Server {
             self.cache.clone(),
         )?);
         if let Some(a) = body.get("aliases").and_then(|x| x.as_object()) {
+            for ad in a.values() {
+                check_alias_options(ad)?;
+            }
             for (an, f) in a.iter().filter_map(|(an, ad)| Some((an, ad.get("filter")?))) {
                 check_alias_filter(an, f)?;
             }
