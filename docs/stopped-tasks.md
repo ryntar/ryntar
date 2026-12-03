@@ -13,15 +13,14 @@ requests.
 * Added for it: the `expression` script language and `.lat` / `.lon`, `[0]`, `decayGeoGauss` in scripts,
   `_stats?level=shards`, the tasks API with `_forcemerge?wait_for_completion=false`, `dfs.knn` in `profile`,
   `on_disk_rescore`, an empty string as a null in numeric fields.
-* Full run of `geonames` against coredb (2026-12-03, `docs/rally/geonames-coredb.md`, 5,003 s, no errors,
-  `--memory-limit 2GB`). The first run (5,157 s) was faster than Elasticsearch on 5 of 30 operations; the
-  search fixes of the same day (below) made it 12 of 30. Against `docs/rally/geonames-es.md` (90th percentile
-  service time), faster: `phrase`, `country_agg_*` 2.3-2.6x, `painless_*`, the `decay_geo_gauss_*` and
+* Full run of `geonames` against coredb (2026-12-03, `docs/rally/geonames-coredb.md`, 5,002 s, no errors,
+  `--memory-limit 2GB`, commit `c1cd92a`). The first run (5,157 s) was faster than Elasticsearch on 5 of 30
+  operations; the search fixes of the same day (below) made it 13 of 30. Against `docs/rally/geonames-es.md` (90th percentile
+  service time), faster: `scroll` 1.8x (103 ms vs 187 ms), `phrase`, `country_agg_*` 2.3-2.6x, `painless_*`, the `decay_geo_gauss_*` and
   `field_value_function_score` queries, `desc_sort_population`, the stats APIs. Still slower: the sorts other
   than those (14-19 ms vs 7-13 ms; Elasticsearch skips segments with BKD bounds / `can_match`), `large_terms`
   and its variants 1.2-1.3x (term dictionary lookups), `term` 4.1 vs 3.4 ms, `expression` 1.3x, bulk
-  indexing 93k vs 129k docs/s. `scroll` was 3x slower in that run (566 ms); fixed after it — 25 pages of
-  Rally's `sort=_doc` scroll now take 151 ms against 187 ms (not yet re-run in Rally).
+  indexing 92k vs 129k docs/s.
 * Search fixes found with that run (2026-12-03), each checked old binary against new on the full geonames
   index (1,700+ requests with identical responses), stand 498/498: match_all and `constant_score` take the
   first rows in shard order without scoring (34 → 3 ms); `_doc` sorts and scrolls start at the cursor's row
