@@ -36,6 +36,13 @@ pub struct Postings {
 pub const BLOCK: usize = 128;
 
 impl Postings {
+    /// Memory the postings take.
+    pub fn bytes(&self) -> usize {
+        (self.docs.len() + self.freqs.len() + self.pos_start.len() + self.positions.len()) * 4
+            + self.bmax.len() * 8
+            + std::mem::size_of::<Postings>()
+    }
+
     pub fn positions_of(&self, i: usize) -> &[u32] {
         &self.positions[self.pos_start[i] as usize..self.pos_start[i + 1] as usize]
     }
@@ -53,9 +60,11 @@ pub struct TextField {
     /// sorted terms
     pub terms: Vec<String>,
     /// postings per term: in memory right away (after build) or lazily from disk on first access to the term
-    postings: Vec<std::sync::OnceLock<Postings>>,
+    /// (boxed: a slot of a term nobody asked for costs a pointer, not an empty `Postings`)
+    postings: Vec<std::sync::OnceLock<Box<Postings>>>,
     lazy: Option<Lazy>,
-    lookup: HashMap<String, u32>,
+    /// the key of the index in [`crate::index::STRUCTS`], which is told of the postings loaded later
+    pub cache_key: std::sync::OnceLock<(u64, u8, u32)>,
     /// encoded length norm per row (0 — no field)
     pub norms: Vec<u8>,
     pub doc_count: u64,
@@ -117,8 +126,7 @@ impl TextField {
         let mut terms: Vec<String> = map.keys().cloned().collect();
         terms.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
         let mut postings = Vec::with_capacity(terms.len());
-        let mut lookup = HashMap::with_capacity(terms.len());
-        for (ti, t) in terms.iter().enumerate() {
+        for t in terms.iter() {
             let mut list = map.remove(t).unwrap_or_default();
             list.sort_by_key(|x| x.0);
             let mut p = Postings {
@@ -144,14 +152,13 @@ impl TextField {
                 let mn = chunk.iter().map(|d| norms[*d as usize]).min().unwrap_or(0);
                 p.bmax.push((mf, mn));
             }
-            postings.push(std::sync::OnceLock::from(p));
-            lookup.insert(t.clone(), ti as u32);
+            postings.push(std::sync::OnceLock::from(Box::new(p)));
         }
         Ok(TextField {
             terms,
             postings,
             lazy: None,
-            lookup,
+            cache_key: std::sync::OnceLock::new(),
             norms,
             doc_count,
             sum_ttf,
@@ -160,19 +167,17 @@ impl TextField {
         })
     }
 
-    /// Index memory estimate (cache weight): loaded postings or the file size for a lazy index.
+    /// Index memory estimate (cache weight): the dictionary and the postings in memory. The postings a lazy
+    /// index loads later are added to its weight as they come (see [`TextField::posting`]).
     pub fn bytes(&self) -> usize {
-        let t: usize = self.terms.iter().map(|s| s.len() * 2 + 64).sum();
+        // a term: its text, the `String`, and an allocation's overhead
+        let t: usize = self.terms.iter().map(|s| s.len() + 40).sum();
+        let slots = self.postings.len() * std::mem::size_of::<std::sync::OnceLock<Box<Postings>>>();
         let p: usize = match &self.lazy {
-            Some(l) => l.offs.iter().map(|o| o.1 as usize).sum(),
-            None => self
-                .postings
-                .iter()
-                .filter_map(|p| p.get())
-                .map(|p| (p.docs.len() + p.freqs.len() + p.pos_start.len() + p.positions.len()) * 4 + 96)
-                .sum(),
+            Some(l) => l.offs.len() * std::mem::size_of::<(u64, u32)>(),
+            None => self.postings.iter().filter_map(|p| p.get()).map(|p| p.bytes()).sum(),
         };
-        p + t + self.norms.len() + self.present.serialized_size()
+        p + t + slots + self.norms.len() + self.present.serialized_size()
     }
 
     /// Index file: [header length u64][header: terms, postings offsets, norms, statistics, present]
@@ -216,7 +221,6 @@ impl TextField {
         type Wire = (Vec<String>, Vec<(u64, u32)>, Vec<u8>, u64, u64, bool, Vec<u8>);
         let (terms, offs, norms, doc_count, sum_ttf, approximate, present): Wire =
             bincode::deserialize(&head).map_err(|x| bad(x.to_string()))?;
-        let lookup = terms.iter().enumerate().map(|(i, s)| (s.clone(), i as u32)).collect();
         let present = roaring::RoaringBitmap::deserialize_from(&present[..]).map_err(|x| bad(x.to_string()))?;
         let postings = (0..terms.len()).map(|_| std::sync::OnceLock::new()).collect();
         Ok(TextField {
@@ -228,7 +232,7 @@ impl TextField {
                 base: 8 + hl,
                 offs,
             }),
-            lookup,
+            cache_key: std::sync::OnceLock::new(),
             norms,
             doc_count,
             sum_ttf,
@@ -239,19 +243,27 @@ impl TextField {
 
     /// Postings of a term by number (lazy loading from disk).
     pub fn posting(&self, i: usize) -> &Postings {
-        self.postings[i].get_or_init(|| match &self.lazy {
-            Some(l) => l
-                .offs
-                .get(i)
-                .and_then(|(o, n)| l.storage.read_at(&l.path, l.base + o, *n as usize).ok())
-                .and_then(|b| bincode::deserialize(&b).ok())
-                .unwrap_or_default(),
-            None => Postings::default(),
+        self.postings[i].get_or_init(|| {
+            let p: Postings = match &self.lazy {
+                Some(l) => l
+                    .offs
+                    .get(i)
+                    .and_then(|(o, n)| l.storage.read_at(&l.path, l.base + o, *n as usize).ok())
+                    .and_then(|b| bincode::deserialize(&b).ok())
+                    .unwrap_or_default(),
+                None => Postings::default(),
+            };
+            if let Some(k) = self.cache_key.get() {
+                crate::index::STRUCTS.grow(*k, p.bytes());
+            }
+            Box::new(p)
         })
     }
 
     pub fn term(&self, t: &str) -> Option<&Postings> {
-        self.lookup.get(t).map(|i| self.posting(*i as usize))
+        // (the terms are sorted by their bytes)
+        let i = self.terms.binary_search_by(|x| x.as_bytes().cmp(t.as_bytes())).ok()?;
+        Some(self.posting(i))
     }
     /// Terms with a prefix (in dictionary order).
     pub fn prefix<'a>(&'a self, p: &'a str) -> impl Iterator<Item = (usize, &'a str)> + 'a {

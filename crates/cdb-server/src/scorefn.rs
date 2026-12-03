@@ -302,7 +302,8 @@ enum Bound<'a> {
         modifier: Modifier,
         missing: Option<f64>,
     },
-    Script(SegBinding, &'a Script),
+    /// the binding, the script compiled for the segment when it can be, the script
+    Script(SegBinding, Option<crate::script::Fast>, &'a Script),
     Random(u32),
     /// decay over a number or a date: |value - origin| in the units of the column
     DecayNum {
@@ -406,7 +407,11 @@ fn bind<'a>(f: &'a Func, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Bound<'a
                 }
             },
         },
-        FuncKind::Script(s) => Bound::Script(SegBinding::new(&s.prog.fields(), ctx, st)?, s),
+        FuncKind::Script(s) => {
+            let b = SegBinding::new(&s.prog.fields(), ctx, st)?;
+            let fast = s.prog.fast(&s.params, &|f| b.fast_col(f));
+            Bound::Script(b, fast, s)
+        }
         FuncKind::Random { seed } => Bound::Random(*seed),
         FuncKind::Decay {
             shape,
@@ -502,7 +507,13 @@ impl Bound<'_> {
                     Modifier::Reciprocal => 1.0 / v,
                 }
             }
-            Bound::Script(binding, s) => match s.prog.eval(&s.params, &binding.row(row, query_score))? {
+            Bound::Script(binding, fast, s) => match fast
+                .as_ref()
+                .and_then(|f| f.eval(row, query_score as f64))
+                .map_or_else(
+                    || s.prog.eval(&s.params, &binding.row(row, query_score)),
+                    |x| Ok(Val::Num(x)),
+                )? {
                 Val::Num(x) => x,
                 other => {
                     return Err(EsError::new(
@@ -638,12 +649,17 @@ pub fn eval_script_score(
         });
     }
     let binding = SegBinding::new(&script.prog.fields(), ctx, st)?;
+    let fast = script.prog.fast(&script.params, &|f| binding.fast_col(f));
     let mut docs = base.docs;
     let mut scores = vec![0f32; st.seg.rows as usize];
     let mut dropped: Vec<u32> = Vec::new();
     for row in &docs {
         let qs = base.scores.as_ref().map_or(0.0, |s| s[row as usize]);
-        let v = match script.prog.eval(&script.params, &binding.row(row, qs))? {
+        let quick = fast.as_ref().and_then(|f| f.eval(row, qs as f64));
+        let v = match quick.map_or_else(
+            || script.prog.eval(&script.params, &binding.row(row, qs)),
+            |x| Ok(Val::Num(x)),
+        )? {
             Val::Num(x) => x,
             other => {
                 return Err(EsError::new(

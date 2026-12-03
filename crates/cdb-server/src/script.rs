@@ -695,6 +695,12 @@ impl Program {
         ev(&self.e, params, doc)
     }
 
+    /// The script as arithmetic over the columns of one segment, when it is only arithmetic over numbers,
+    /// numeric fields, points and the score; `cols` gives the column of a field.
+    pub fn fast(&self, params: &HashMap<String, Val>, cols: &dyn Fn(&str) -> Option<FastCol>) -> Option<Fast> {
+        fast_node(&self.e, params, cols, 0).map(Fast)
+    }
+
     /// Fields of the document the script reads.
     pub fn fields(&self) -> Vec<String> {
         fn walk(e: &E, out: &mut Vec<String>) {
@@ -945,6 +951,161 @@ fn geo_decay_value(g: &GeoDecay, p: &HashMap<String, Val>, doc: &dyn DocView) ->
     let (la, lo) = doc.geo(&g.field)?.ok_or_else(|| no_value(&g.field))?;
     let distance = (crate::geo::haversine_m(c.lat, c.lon, la, lo) - c.offset).max(0.0);
     Ok(Val::Num((0.5 * distance * distance / c.scaling).exp()))
+}
+
+/// A column a [`Fast`] script reads.
+pub enum FastCol {
+    Num(std::sync::Arc<crate::index::Dv>),
+    /// latitudes and longitudes
+    Geo(std::sync::Arc<crate::index::Dv>, std::sync::Arc<crate::index::Dv>),
+}
+
+/// A script compiled for one segment: numbers only, the columns bound. [`Fast::eval`] answers `None` where
+/// the interpreter has more to say (a document without a value in painless): the row is then run by [`ev`],
+/// which gives the same number or the error.
+pub struct Fast(F);
+
+enum F {
+    C(f64),
+    Score,
+    /// a column; `true`: 0 for a document without a value (the `expression` language)
+    Col(std::sync::Arc<crate::index::Dv>, bool),
+    /// a point's latitude (`true`) or longitude, then the same flag
+    Geo(
+        std::sync::Arc<crate::index::Dv>,
+        std::sync::Arc<crate::index::Dv>,
+        bool,
+        bool,
+    ),
+    Neg(Box<F>),
+    Bin(Op, Box<F>, Box<F>),
+    Call(Math, Vec<F>),
+}
+
+/// The functions a [`Fast`] script calls.
+#[derive(Clone, Copy)]
+enum Math {
+    Max,
+    Min,
+    Abs,
+    Sqrt,
+    Ln,
+    Log10,
+    Exp,
+    Pow,
+    Round,
+    Floor,
+    Ceil,
+}
+
+fn fast_node(e: &E, p: &HashMap<String, Val>, cols: &dyn Fn(&str) -> Option<FastCol>, depth: usize) -> Option<F> {
+    if depth > 64 {
+        return None;
+    }
+    let sub = |x: &E| fast_node(x, p, cols, depth + 1).map(Box::new);
+    Some(match e {
+        E::Num(n) => F::C(*n),
+        E::Param(n) => match p.get(n) {
+            Some(Val::Num(x)) => F::C(*x),
+            _ => return None,
+        },
+        E::Doc(f) | E::DocOr0(f) => match cols(f)? {
+            FastCol::Num(dv) => F::Col(dv, matches!(e, E::DocOr0(_))),
+            FastCol::Geo(..) => return None,
+        },
+        E::DocGeo(f, lat, or_zero) => match cols(f)? {
+            FastCol::Geo(la, lo) => F::Geo(la, lo, *lat, *or_zero),
+            FastCol::Num(_) => return None,
+        },
+        E::Score => F::Score,
+        E::Un('-', x) => F::Neg(sub(x)?),
+        E::Bin(op @ (Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem), a, b) => F::Bin(*op, sub(a)?, sub(b)?),
+        E::Call(f, args) => {
+            let m = match f.as_str() {
+                "max" => Math::Max,
+                "min" => Math::Min,
+                "abs" => Math::Abs,
+                "sqrt" => Math::Sqrt,
+                "log" => Math::Ln,
+                "log10" => Math::Log10,
+                "exp" => Math::Exp,
+                "pow" => Math::Pow,
+                "round" => Math::Round,
+                "floor" => Math::Floor,
+                "ceil" => Math::Ceil,
+                _ => return None,
+            };
+            let a = args
+                .iter()
+                .map(|x| fast_node(x, p, cols, depth + 1))
+                .collect::<Option<Vec<F>>>()?;
+            F::Call(m, a)
+        }
+        _ => return None,
+    })
+}
+
+impl Fast {
+    #[inline]
+    pub fn eval(&self, row: u32, score: f64) -> Option<f64> {
+        fast_ev(&self.0, row as usize, score)
+    }
+}
+
+fn fast_ev(f: &F, r: usize, score: f64) -> Option<f64> {
+    Some(match f {
+        F::C(x) => *x,
+        F::Score => score,
+        F::Col(dv, or_zero) => match dv.f64(r) {
+            Some(x) => x,
+            None if *or_zero => 0.0,
+            None => return None,
+        },
+        F::Geo(la, lo, lat, or_zero) => match (la.f64(r), lo.f64(r)) {
+            (Some(a), Some(o)) => {
+                if *lat {
+                    a
+                } else {
+                    o
+                }
+            }
+            _ if *or_zero => 0.0,
+            _ => return None,
+        },
+        F::Neg(x) => -fast_ev(x, r, score)?,
+        F::Bin(op, a, b) => {
+            let (x, y) = (fast_ev(a, r, score)?, fast_ev(b, r, score)?);
+            match op {
+                Op::Add => x + y,
+                Op::Sub => x - y,
+                Op::Mul => x * y,
+                Op::Div => x / y,
+                _ => x % y,
+            }
+        }
+        F::Call(name, args) => {
+            let mut a = [f64::NAN; 2];
+            for (i, x) in args.iter().enumerate() {
+                let v = fast_ev(x, r, score)?;
+                if i < 2 {
+                    a[i] = v;
+                }
+            }
+            match name {
+                Math::Max => a[0].max(a[1]),
+                Math::Min => a[0].min(a[1]),
+                Math::Abs => a[0].abs(),
+                Math::Sqrt => a[0].sqrt(),
+                Math::Ln => a[0].ln(),
+                Math::Log10 => a[0].log10(),
+                Math::Exp => a[0].exp(),
+                Math::Pow => a[0].powf(a[1]),
+                Math::Round => (a[0] + 0.5).floor(),
+                Math::Floor => a[0].floor(),
+                Math::Ceil => a[0].ceil(),
+            }
+        }
+    })
 }
 
 fn ev(e: &E, p: &HashMap<String, Val>, doc: &dyn DocView) -> EsResult<Val> {

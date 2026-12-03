@@ -66,6 +66,15 @@ impl SegBinding {
         RowDoc { b: self, row, score }
     }
 
+    /// The column of a field as a compiled script reads it (see [`crate::script::Program::fast`]).
+    pub fn fast_col(&self, field: &str) -> Option<crate::script::FastCol> {
+        match self.cols.iter().find(|(n, _)| n == field)?.1 {
+            Col::Num(ref dv, _) => Some(crate::script::FastCol::Num(dv.clone())),
+            Col::Geo(ref la, ref lo) => Some(crate::script::FastCol::Geo(la.clone(), lo.clone())),
+            _ => None,
+        }
+    }
+
     fn col(&self, field: &str) -> EsResult<&Col> {
         match self.cols.iter().find(|(n, _)| n == field) {
             Some((_, Col::Unmapped)) | None => Err(EsError::new(

@@ -865,7 +865,8 @@ impl Seg {
 
     /// Text index of a field (built on first access).
     pub fn text_field(&self, f: &FieldDef, reg: &Registry) -> EsResult<Arc<TextField>> {
-        STRUCTS.get_or_build((self.reader.file_id(), 11, f.col), || {
+        let key = (self.reader.file_id(), 11, f.col);
+        STRUCTS.get_or_build(key, || {
             let t = match self.load_text(f.col)? {
                 Some(t) => t,
                 None => {
@@ -875,6 +876,7 @@ impl Seg {
                 }
             };
             let w = t.bytes();
+            let _ = t.cache_key.set(key);
             Ok((t, w))
         })
     }
@@ -3271,18 +3273,43 @@ impl StructCache {
                 g.1 -= old.1;
             }
             let cap = self.cap.load(Ordering::Relaxed);
-            while g.1 > cap && g.0.len() > 1 {
-                let Some(victim) = g.0.iter().filter(|e| *e.0 != k).min_by_key(|e| e.1 .2).map(|e| *e.0) else {
-                    break;
-                };
-                if let Some(old) = g.0.remove(&victim) {
-                    g.1 -= old.1;
-                    self.evictions.fetch_add(1, Ordering::Relaxed);
-                }
-            }
+            self.evict(&mut g, cap, k);
         }
         self.building.lock().unwrap_or_else(|p| p.into_inner()).remove(&k);
         Ok(v)
+    }
+
+    /// Evicts the least recently used entries but `keep` while the cache holds more than `cap` bytes.
+    #[allow(clippy::type_complexity)]
+    fn evict(
+        &self,
+        g: &mut (
+            HashMap<(u64, u8, u32), (Arc<dyn std::any::Any + Send + Sync>, usize, u64)>,
+            usize,
+            u64,
+        ),
+        cap: usize,
+        keep: (u64, u8, u32),
+    ) {
+        while g.1 > cap && g.0.len() > 1 {
+            let Some(victim) = g.0.iter().filter(|e| *e.0 != keep).min_by_key(|e| e.1 .2).map(|e| *e.0) else {
+                break;
+            };
+            if let Some(old) = g.0.remove(&victim) {
+                g.1 -= old.1;
+                self.evictions.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// An entry has grown by `n` bytes since it was built (a lazy index loaded more of itself).
+    pub fn grow(&self, k: (u64, u8, u32), n: usize) {
+        let mut g = self.map.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(e) = g.0.get_mut(&k) else { return };
+        e.1 += n;
+        g.1 += n;
+        let cap = self.cap.load(Ordering::Relaxed);
+        self.evict(&mut g, cap, k);
     }
 
     pub fn purge(&self, file: u64) {

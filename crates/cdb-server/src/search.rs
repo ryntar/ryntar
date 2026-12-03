@@ -1005,6 +1005,131 @@ fn key_errors(srcs: &[KeySrc]) -> EsResult<()> {
     Ok(())
 }
 
+/// Calls `f` for every row of `docs` in order; a segment whose rows all match is walked without the bitmap.
+#[inline]
+fn for_rows(docs: &RoaringBitmap, rows: u32, f: impl FnMut(u32)) {
+    if docs.len() == rows as u64 {
+        (0..rows).for_each(f);
+    } else {
+        docs.iter().for_each(f);
+    }
+}
+
+/// A sort by one column as a number per row whose ascending order is the order of the sort: the rows are
+/// compared without building their keys.
+enum Rank<'a> {
+    /// a long column and the value of the rows without one; `true`: descending
+    I(&'a Dv, i64, bool),
+    F(&'a Dv, f64, bool),
+    /// a keyword column with its sorted dictionary: the codes, and the rank of the rows without a value
+    K(&'a Dv, u64, bool),
+    /// the scores of the rows
+    Score(&'a [f32], bool),
+    /// a long column every row has a value in
+    Dense(&'a [i64], bool),
+}
+
+impl<'a> Rank<'a> {
+    fn of(src: &'a KeySrc, spec: &SortSpec, scores: Option<&'a [f32]>) -> Option<Rank<'a>> {
+        Some(match src {
+            KeySrc::Score => Rank::Score(scores?, spec.desc),
+            KeySrc::I(dv, SK::I(m)) => match &**dv {
+                Dv::I { vals, valid: None } => Rank::Dense(vals, spec.desc),
+                Dv::I { .. } => Rank::I(dv, *m, spec.desc),
+                _ => return None,
+            },
+            KeySrc::F(dv, SK::F(m)) if matches!(**dv, Dv::F { .. } | Dv::I { .. }) => Rank::F(dv, *m, spec.desc),
+            // a row without a value goes last (or first), whatever the direction
+            KeySrc::S(dv, None) if matches!(**dv, Dv::K { .. }) => {
+                Rank::K(dv, if spec.missing_first { 0 } else { u64::MAX }, spec.desc)
+            }
+            _ => return None,
+        })
+    }
+
+    /// The rank a `search_after` value has: rows ranked above it come after it. `None` when the value is not
+    /// of the column's kind (the rows are then compared by their keys).
+    fn floor(&self, after: &SK, spec: &SortSpec) -> Option<Option<u64>> {
+        let flip = |x: u64, desc: bool| if desc { !x } else { x };
+        Some(Some(match (self, after) {
+            (Rank::I(_, _, desc) | Rank::Dense(_, desc), SK::I(v)) => flip(*v as u64 ^ (1 << 63), *desc),
+            (Rank::F(_, _, desc), SK::F(v)) => {
+                let f = if *v == 0.0 {
+                    0.0
+                } else if v.is_nan() {
+                    f64::NAN
+                } else {
+                    *v
+                };
+                let b = f.to_bits();
+                flip(if b >> 63 == 1 { !b } else { b | 1 << 63 }, *desc)
+            }
+            (Rank::K(Dv::K { dict, .. }, _, desc), SK::S(Some(v))) => {
+                let v = v.as_bytes();
+                if *desc {
+                    // the codes of strings before the value rank above `1 + MAX - first code not before it`
+                    let p = dict.partition_point(|x| x.as_bytes() < v) as u64;
+                    1 + u32::MAX as u64 - p
+                } else {
+                    // the codes of strings after the value: from the first one not at or before it
+                    dict.partition_point(|x| x.as_bytes() <= v) as u64
+                }
+            }
+            // after a row without a value: every value comes after it when those rows go first, none otherwise
+            (Rank::K(..), SK::S(None)) => {
+                if spec.missing_first {
+                    0
+                } else {
+                    u64::MAX
+                }
+            }
+            _ => return None,
+        }))
+    }
+
+    #[inline]
+    fn of_row(&self, row: u32) -> u64 {
+        let r = row as usize;
+        let (x, desc) = match self {
+            Rank::Dense(vals, desc) => (vals[r] as u64 ^ (1 << 63), *desc),
+            Rank::I(dv, m, desc) => (dv.i64(r).unwrap_or(*m) as u64 ^ (1 << 63), *desc),
+            Rank::F(dv, m, desc) => {
+                let f = dv.f64(r).unwrap_or(*m);
+                // the order `cmp_f64` gives: -0 equals 0, NaN after everything
+                let f = if f == 0.0 {
+                    0.0
+                } else if f.is_nan() {
+                    f64::NAN
+                } else {
+                    f
+                };
+                let b = f.to_bits();
+                (if b >> 63 == 1 { !b } else { b | 1 << 63 }, *desc)
+            }
+            Rank::Score(s, desc) => {
+                let f = s[r];
+                // (-0 equals 0; a NaN is caught by `saw_nan`)
+                let f = if f == 0.0 { 0.0 } else { f };
+                let b = f.to_bits() as u64;
+                (if b >> 31 == 1 { !b & 0xffff_ffff } else { b | 1 << 31 }, *desc)
+            }
+            Rank::K(dv, missing, desc) => {
+                let Dv::K { codes, .. } = dv else { return *missing };
+                if !dv.has(r) {
+                    return *missing;
+                }
+                let c = codes[r] as u64;
+                return 1 + if *desc { u32::MAX as u64 - c } else { c };
+            }
+        };
+        if desc {
+            !x
+        } else {
+            x
+        }
+    }
+}
+
 fn key_sources(specs: &[SortSpec], ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Vec<KeySrc>> {
     let mut out = Vec::new();
     for s in specs {
@@ -1567,6 +1692,23 @@ pub fn run_shard(
         ) => *f == sf && *desc == sdesc && !*missing_first,
         _ => false,
     };
+    // the score of every matching row, when it is the same for all and the sort is by score alone (a
+    // `min_score` cuts all rows or none, so it changes nothing here)
+    let uniform = k > 0
+        && req.collapse.is_none()
+        && req.rescore.is_empty()
+        && specs.len() == 1
+        && matches!(specs[0].field, SortField::Score)
+        && specs[0].desc
+        && crate::query::uniform_score(&req.query).is_some();
+    // a sort by `_doc` alone without scores: rows win in doc order, as with equal scores (a scroll sorts so)
+    let doc_order = k > 0
+        && !need_scores
+        && req.collapse.is_none()
+        && req.rescore.is_empty()
+        && specs.len() == 1
+        && matches!(specs[0].field, SortField::Doc)
+        && !specs[0].desc;
     for (si, st) in t.snap.segs.iter().enumerate() {
         if !plain {
             if terminated {
@@ -1666,6 +1808,118 @@ pub fn run_shard(
                 && !srcs
                     .first()
                     .is_some_and(|s| matches!(s, KeySrc::FMax(..) | KeySrc::IMax(..) | KeySrc::SMax(..)));
+            // every row has the same score and the sort is by score: the first k rows win (equal keys go by doc
+            // order), and once k rows are held no later row can displace one
+            // a scroll goes on after the last hit it returned: with equal keys that is a position, the shard and
+            // the doc (see `Cursor::admits`)
+            let first_score = docs.min().and_then(|r| res.scores.as_ref().map(|s| s[r as usize]));
+            let from_row: Option<u32> = match &req.cursor {
+                None => Some(0),
+                Some(c) => match (&c.keys[..], first_score) {
+                    ([SK::Score(x)], Some(s)) if uniform && *x == s => Some(match c.shard_idx.cmp(&shard_idx) {
+                        Ordering::Less => 0,
+                        Ordering::Greater => u32::MAX,
+                        Ordering::Equal => (c.doc + 1 - doc_base).clamp(0, u32::MAX as i64) as u32,
+                    }),
+                    // by `_doc`: the docs after the cursor's, and its own doc number in the shards after its
+                    ([SK::I(d)], _) if doc_order => {
+                        let first = d + (shard_idx <= c.shard_idx) as i64;
+                        Some((first - doc_base).clamp(0, u32::MAX as i64) as u32)
+                    }
+                    _ => None,
+                },
+            };
+            if let (true, None, Some(from_row)) = (uniform || doc_order, after, from_row) {
+                if cands.len() < k {
+                    let sd = |row: u32| ((shard_idx as i64) << 32) | (doc_base + row as i64);
+                    for row in docs.range(from_row..).take(k - cands.len()) {
+                        let score = res.scores.as_ref().map_or(f32::NAN, |s| s[row as usize]);
+                        let doc = doc_base + row as i64;
+                        cands.push(Cand {
+                            keys: make_keys(&srcs, row, score, doc, sd(row)),
+                            shard_idx,
+                            seg: si,
+                            row,
+                            score,
+                            doc,
+                        });
+                    }
+                }
+                if let (Some(first), Some(s)) = (docs.min(), res.scores.as_ref()) {
+                    max_score = max_score.max(s[first as usize]);
+                }
+                key_errors(&srcs)?;
+                doc_base += st.seg.rows as i64;
+                continue;
+            }
+            // one key read from a column: every row is ranked by a number, ties go by row
+            let ranked = match (req.cursor.is_none() && !presorted, &srcs[..], specs) {
+                (true, [src], [spec]) => Rank::of(src, spec, res.scores.as_deref()),
+                _ => None,
+            };
+            // `search_after`: only the rows ranked after its value (an equal one is not after it)
+            let floor = match (&ranked, &after_seg) {
+                (Some(r), Some(a)) => r.floor(&a[0], &specs[0]),
+                (Some(_), None) => Some(None),
+                (None, _) => None,
+            };
+            let mut done = false;
+            if let (Some(rank), Some(floor)) = (ranked, floor) {
+                let mut sel: Vec<(u64, u32)> = Vec::new();
+                let mut thr = u64::MAX;
+                let (mut seg_max, mut nan) = (f32::NEG_INFINITY, false);
+                let scores = res.scores.as_deref();
+                for_rows(&docs, st.seg.rows, |row| {
+                    if let Some(s) = scores {
+                        let v = s[row as usize];
+                        seg_max = seg_max.max(v);
+                        nan |= v.is_nan();
+                    }
+                    let r = rank.of_row(row);
+                    if floor.is_some_and(|f| r <= f) {
+                        return;
+                    }
+                    // (a row ranked as the worst held one comes later, and loses)
+                    if r >= thr && sel.len() >= k {
+                        return;
+                    }
+                    sel.push((r, row));
+                    if sel.len() > 4 * k + 1024 {
+                        sel.select_nth_unstable(k - 1);
+                        sel.truncate(k);
+                        thr = sel.iter().map(|x| x.0).max().unwrap_or(u64::MAX);
+                    }
+                });
+                if sel.len() > k {
+                    sel.select_nth_unstable(k - 1);
+                    sel.truncate(k);
+                }
+                // a NaN score is equal to every score: such a segment goes the way of the keys
+                done = !(nan && matches!(rank, Rank::Score(..)));
+                if done {
+                    max_score = max_score.max(seg_max);
+                }
+                let sd = |row: u32| ((shard_idx as i64) << 32) | (doc_base + row as i64);
+                for (_, row) in sel.into_iter().filter(|_| done) {
+                    let score = res.scores.as_ref().map_or(f32::NAN, |s| s[row as usize]);
+                    let doc = doc_base + row as i64;
+                    cands.push(Cand {
+                        keys: make_keys(&srcs, row, score, doc, sd(row)),
+                        shard_idx,
+                        seg: si,
+                        row,
+                        score,
+                        doc,
+                    });
+                }
+                if cands.len() > 4 * k + 1024 {
+                    trim(&mut cands, specs, k);
+                }
+            }
+            if done {
+                doc_base += st.seg.rows as i64;
+                continue;
+            }
             if after.is_none() && req.cursor.is_none() && !presorted {
                 // top-k selection by rows: compare directly by columns (key by key, without a key vector
                 // per row); keys are created only for the k selected segment rows

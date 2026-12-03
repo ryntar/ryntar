@@ -1567,7 +1567,21 @@ fn all_rows(st: &SegState) -> RoaringBitmap {
     b
 }
 
+/// The score every document a query matches gets, when it is one and the same for all of them (before the
+/// boost of an index).
+pub fn uniform_score(q: &Q) -> Option<f32> {
+    match q {
+        Q::MatchAll(b) => Some(*b),
+        Q::ConstantScore { boost, .. } => Some(*boost),
+        _ => None,
+    }
+}
+
 fn const_scores(docs: &RoaringBitmap, rows: u32, v: f32) -> Vec<f32> {
+    // (every row matches: a query over all rows, as `match_all` is, needs no walk over the rows)
+    if docs.len() == rows as u64 {
+        return vec![v; rows as usize];
+    }
     let mut s = vec![0f32; rows as usize];
     for d in docs {
         s[d as usize] = v;
