@@ -531,6 +531,135 @@ fn only(name: &str, o: &serde_json::Map<String, J>, allowed: &[&str]) -> EsResul
 }
 
 /// Wraps a query in [`Q::Tolerant`] when its options ask for leniency or for `zero_terms_query: all`.
+/// The options of a `match` query.
+const MATCH_KEYS: &[&str] = &[
+    "query",
+    "analyzer",
+    "operator",
+    "fuzziness",
+    "prefix_length",
+    "max_expansions",
+    "minimum_should_match",
+    "fuzzy_transpositions",
+    "fuzzy_rewrite",
+    "lenient",
+    "zero_terms_query",
+    "auto_generate_synonyms_phrase_query",
+    "cutoff_frequency",
+    "boost",
+    "_name",
+];
+
+/// The queries Elasticsearch 9.5.7 knows by name: the candidates of its "did you mean".
+const QUERY_NAMES: &[&str] = &[
+    "bool",
+    "boosting",
+    "combined_fields",
+    "constant_score",
+    "dis_max",
+    "distance_feature",
+    "exists",
+    "field_masking_span",
+    "function_score",
+    "fuzzy",
+    "geo_bounding_box",
+    "geo_distance",
+    "geo_grid",
+    "geo_polygon",
+    "geo_shape",
+    "has_child",
+    "has_parent",
+    "ids",
+    "intervals",
+    "knn",
+    "match",
+    "match_all",
+    "match_bool_prefix",
+    "match_none",
+    "match_phrase",
+    "match_phrase_prefix",
+    "more_like_this",
+    "multi_match",
+    "nested",
+    "parent_id",
+    "percolate",
+    "pinned",
+    "prefix",
+    "query_string",
+    "range",
+    "rank_feature",
+    "regexp",
+    "rule",
+    "rule_query",
+    "script",
+    "script_score",
+    "semantic",
+    "shape",
+    "simple_query_string",
+    "span_containing",
+    "span_field_masking",
+    "span_first",
+    "span_gap",
+    "span_multi",
+    "span_near",
+    "span_not",
+    "span_or",
+    "span_term",
+    "span_within",
+    "sparse_vector",
+    "term",
+    "terms",
+    "terms_set",
+    "text_expansion",
+    "weighted_tokens",
+    "wildcard",
+    "wrapper",
+];
+
+/// "unknown query [x] did you mean [y]?", as Elasticsearch words it: the known names whose Levenshtein
+/// similarity (Lucene's: 1 − distance / longer length) is above 0.5, the closest first, then by name.
+fn unknown_query(name: &str) -> EsError {
+    let mut e = EsError::parsing(format!("unknown query [{name}]{}", did_you_mean(name, QUERY_NAMES)));
+    let mut cause = serde_json::Map::new();
+    cause.insert("type".into(), J::String("named_object_not_found_exception".into()));
+    cause.insert("reason".into(), J::String(format!("[{{pos}}] unknown field [{name}]")));
+    e.extra.push(("caused_by".into(), J::Object(cause)));
+    e.at_value(name)
+}
+
+pub(crate) fn did_you_mean(name: &str, candidates: &[&str]) -> String {
+    let lev = |a: &str, b: &str| -> usize {
+        let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+        let mut prev: Vec<usize> = (0..=b.len()).collect();
+        for i in 1..=a.len() {
+            let mut cur = vec![i; b.len() + 1];
+            for j in 1..=b.len() {
+                let cost = usize::from(a[i - 1] != b[j - 1]);
+                cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
+            }
+            prev = cur;
+        }
+        prev[b.len()]
+    };
+    let mut close: Vec<(f32, &str)> = candidates
+        .iter()
+        .map(|c| {
+            let longer = name.chars().count().max(c.chars().count()).max(1);
+            (1.0 - lev(name, c) as f32 / longer as f32, *c)
+        })
+        .filter(|(d, _)| *d > 0.5)
+        .collect();
+    close.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(b.1)));
+    match close.len() {
+        0 => String::new(),
+        1 => format!(" did you mean [{}]?", close[0].1),
+        _ => format!(
+            " did you mean any of [{}]?",
+            close.iter().map(|(_, c)| *c).collect::<Vec<_>>().join(", ")
+        ),
+    }
+}
+
 fn tolerant(q: Q, opts: &J) -> Q {
     let lenient = opts.get("lenient").and_then(|x| x.as_bool()).unwrap_or(false);
     let zero_terms_all = opts
@@ -804,6 +933,11 @@ fn parse_plain(v: &J) -> EsResult<Q> {
         },
         "match" => {
             let (field, p) = single_field(name, body)?;
+            if let J::Object(m) = p {
+                if let Some(k) = m.keys().find(|k| !MATCH_KEYS.contains(&k.as_str())) {
+                    return Err(EsError::parsing(format!("[match] query does not support [{k}]")).at_value(k));
+                }
+            }
             match p {
                 J::Object(m) => tolerant(
                     Q::Match {
@@ -1390,7 +1524,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
         | "sparse_vector" | "text_expansion" | "shape") => {
             return Err(EsError::unsupported(format!("query [{other}]")))
         }
-        other => return Err(EsError::parsing(format!("unknown query [{other}]"))),
+        other => return Err(unknown_query(other)),
     })
 }
 
@@ -1632,6 +1766,9 @@ impl<'a> ShardCtx<'a> {
                 return Ok(filt(self.nested_ids(q, st)?, boost));
             }
             return Ok(filt(docs, boost));
+        }
+        if let Some(r) = self.ignored_query(q, st, need)? {
+            return Ok(r);
         }
         Ok(match q {
             Q::Nested(n) => return self.eval_nested(n, st, need),
@@ -2449,6 +2586,63 @@ impl<'a> ShardCtx<'a> {
             }
             None => Ok(RoaringBitmap::new()),
         }
+    }
+
+    /// Queries over the `_ignored` metafield, answered from the segment's map of the fields each document
+    /// had ignored. `term` / `match` score as Lucene does on that field: BM25 without norms (the length of
+    /// a document is 1, the average length the number of entries per document that has any), statistics
+    /// over the shard; `terms`, `exists` and `prefix` score their boost. `None` — not about `_ignored`.
+    #[cold]
+    fn ignored_query(&self, q: &Q, st: &SegState, need: bool) -> EsResult<Option<Res>> {
+        const IGNORED: &str = "_ignored";
+        let rows = st.seg.rows;
+        let select = |keep: &dyn Fn(&str) -> bool| {
+            let mut docs = RoaringBitmap::new();
+            for (row, fields) in &st.seg.ignored {
+                if st.live(*row) && fields.iter().any(|f| keep(f)) {
+                    docs.insert(*row);
+                }
+            }
+            docs
+        };
+        let constant = |docs: RoaringBitmap, boost: f32| Res {
+            scores: need.then(|| const_scores(&docs, rows, boost)),
+            docs,
+        };
+        let scored = |term: String, boost: f32| -> Res {
+            let docs = select(&|f| f == term);
+            let scores = need.then(|| {
+                // (N, n, entries) over the shard
+                let (mut n_docs, mut df, mut entries) = (0u64, 0u64, 0u64);
+                for s in self.stat_segments().iter() {
+                    for fields in s.seg.ignored.values() {
+                        n_docs += 1;
+                        entries += fields.len() as u64;
+                        df += u64::from(fields.contains(&term));
+                    }
+                }
+                let idf = (1.0 + (n_docs as f64 - df as f64 + 0.5) / (df as f64 + 0.5)).ln() as f32;
+                let avgdl = (entries as f32 / n_docs.max(1) as f32).max(f32::MIN_POSITIVE);
+                let tf = 1.0 / (1.0 + 1.2 * (1.0 - 0.75 + 0.75 / avgdl));
+                const_scores(&docs, rows, boost * 2.2 * idf * tf)
+            });
+            Res { docs, scores }
+        };
+        Ok(Some(match q {
+            Q::Term { field, value, boost } if field == IGNORED => scored(value_text(value), *boost),
+            Q::Match {
+                field, query, boost, ..
+            } if field == IGNORED => scored(query.clone(), *boost),
+            Q::Terms { field, values, boost } if field == IGNORED => {
+                let wanted: Vec<String> = values.iter().map(value_text).collect();
+                constant(select(&|f| wanted.iter().any(|w| w == f)), *boost)
+            }
+            Q::Exists { field, boost } if field == IGNORED => constant(select(&|_| true), *boost),
+            Q::Prefix { field, value, boost } if field == IGNORED => {
+                constant(select(&|f| f.starts_with(value.as_str())), *boost)
+            }
+            _ => return Ok(None),
+        }))
     }
 
     /// Queries over the `_id` metafield, answered from the segment's id map (no column is involved).

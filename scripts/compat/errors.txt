@@ -1,0 +1,33 @@
+!DELETE /er
+!PUT /er {"mappings":{"properties":{"k":{"type":"keyword","ignore_above":3},"n":{"type":"long","ignore_malformed":true},"t":{"type":"text"}}}}
+!PUT /er/_doc/1?refresh=true {"k":"abcdef","n":"zz","t":"hello"}
+POST /er/_count {"query":{"bad_query":{}}}
+POST /er/_count {"query":{"term":{"n":"abc"}}}
+POST /er/_count {"query":{"match":{"t":{"bogus":1}}}}
+POST /er/_count {"size":3}
+POST /nope/_count {"query":{"match_all":{}}}
+GET /er/_count?q=t:(hello
+GET /er/_count?q=n:abc
+POST /er/_search {"query":{"query_string":{"query":"t:(hello"}}}
+POST /er/_search {"query":{"query_string":{"query":"hello AND"}}}
+POST /er/_search {"query":{"query_string":{"query":"t:\"hel"}}}
+POST /er/_search {"query":{"query_string":{"query":"n:abc"}}}
+POST /er/_search {"query":{"query_string":{"query":"t:[a TO"}}}
+GET /er/_search?q=t:(hello
+POST /er/_search {"query":{"simple_query_string":{"query":"t:(hello"}}}
+POST /er/_search {"query":{"match_all":{}},"fields":["*"]}
+GET /er/_doc/1
+POST /er/_search {"query":{"term":{"_ignored":"k"}}}
+!DELETE /er2
+!PUT /er2 {"mappings":{"properties":{"m":{"type":"long"},"d":{"type":"date"}}}}
+POST /er/_search {"query":{"bad_query":{}}}
+POST /er/_search {"query":{"matc":{}}}
+POST /er/_search {"query":{"match":{"t":{"bogus":1}}}}
+POST /er/_search {"query":{"term":{"n":"abc"}}}
+POST /er2/_search {"query":{"query_string":{"query":"m:abc"}}}
+POST /er2/_search {"query":{"query_string":{"query":"d:abc"}}}
+POST /er2/_search {"query":{"query_string":{"query":"m:abc","lenient":false}}}
+GET /er2/_count?q=m:abc
+POST /er/_search {"query":{"term":{"_ignored":"n"}}}
+POST /er/_search {"query":{"exists":{"field":"_ignored"}}}
+POST /er/_search {"size":0,"aggs":{"i":{"terms":{"field":"_ignored"}}}}

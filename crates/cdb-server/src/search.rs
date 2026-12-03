@@ -3232,6 +3232,27 @@ pub(crate) fn fetch_in(
                     &mut fields,
                     &mut ignored,
                 )?;
+                // the values of requested fields the document had ignored (`ignore_above`, `ignore_malformed`),
+                // as they are in `_source`
+                if nest.is_none() {
+                    if let Some(names) = st.seg.ignored.get(&c.row) {
+                        for name in names {
+                            if !req
+                                .fields
+                                .iter()
+                                .any(|r| r.pattern == *name || crate::util::wildcard(&r.pattern, name))
+                            {
+                                continue;
+                            }
+                            let path = mapping.get(name).map_or(name.as_str(), |f| f.source_path.as_str());
+                            let mut found = Vec::new();
+                            crate::hitfields::source_values(src, path, &mut found);
+                            if !found.is_empty() {
+                                ignored.insert(name.clone(), J::Array(found.into_iter().cloned().collect()));
+                            }
+                        }
+                    }
+                }
             }
             if !req.script_fields.is_empty() || req.explain {
                 let mut at = |ctx: &ShardCtx<'_>| -> EsResult<()> {

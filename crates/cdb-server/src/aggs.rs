@@ -2429,6 +2429,9 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
         }
         _ => vec![],
     };
+    if field_name == Some("_ignored") {
+        return Err(EsError::unsupported("aggregations on the [_ignored] field"));
+    }
     let const_key = (field_name == Some("_index")).then(|| TKey::S(Arc::from(ctx.index.name.as_str())));
     let mut comp = Vec::new();
     let mut mcomp = Vec::new();

@@ -85,6 +85,54 @@ pub(crate) fn window_error(e: EsError, index: &str) -> EsError {
     }
 }
 
+/// Elasticsearch wraps the errors of shard execution in `search_phase_execution_exception`; a number a
+/// field cannot hold is a `query_shard_exception` "failed to create query" caused by it.
+pub(crate) fn shard_error(e: EsError, targets: &[Target]) -> EsError {
+    if e.at_request {
+        return e;
+    }
+    let e = if e.typ == "number_format_exception" {
+        let mut q = EsError::new(
+            400,
+            "query_shard_exception",
+            format!("failed to create query: {}", e.reason),
+        );
+        let mut cause = serde_json::Map::new();
+        cause.insert("type".into(), J::String(e.typ.clone()));
+        cause.insert("reason".into(), J::String(e.reason.clone()));
+        q.extra.push(("caused_by".into(), J::Object(cause)));
+        q
+    } else {
+        e
+    };
+    if !matches!(
+        e.typ.as_str(),
+        "illegal_argument_exception"
+            | "script_exception"
+            | "query_shard_exception"
+            | "null_pointer_exception"
+            | "unsupported_operation_exception"
+    ) {
+        return e;
+    }
+    let mut e = e;
+    // a shard names its index in the errors of a query
+    if let Some(t) = targets.first() {
+        if e.typ == "query_shard_exception" && !e.extra.iter().any(|(k, _)| k == "index") {
+            // (before its cause, as Elasticsearch prints them)
+            let at = e
+                .extra
+                .iter()
+                .position(|(k, _)| k == "caused_by")
+                .unwrap_or(e.extra.len());
+            e.extra.insert(at, ("index".into(), J::String(t.index.name.clone())));
+            e.extra
+                .insert(at, ("index_uuid".into(), J::String(t.index.uuid.clone())));
+        }
+    }
+    EsError::shard_failure(e, targets.first().map(|t| t.index.name.as_str()).unwrap_or(""))
+}
+
 /// The window rule: `from + size` for a plain or `search_after` request, the batch size for a scroll
 /// (a scroll does not page with `from`).
 pub(crate) fn enforce_result_window(max: usize, req: &SearchReq, scroll: bool) -> EsResult<()> {
@@ -167,7 +215,8 @@ impl Server {
         let r = self.route(req);
         let mut resp = match r {
             Ok(r) => r,
-            Err(e) => {
+            Err(mut e) => {
+                e.place(&req.body);
                 crate::obs::count(
                     "errors_total",
                     &[("type", e.typ.as_str()), ("status", &e.status.to_string())],
@@ -491,6 +540,8 @@ impl Server {
             ("DELETE", ["_pit"]) => self.close_pit(req),
             ("GET" | "POST", ["_analyze"]) => self.analyze(req, None),
             ("GET" | "POST", [idx, "_analyze"]) => self.analyze(req, Some(idx)),
+            ("GET", [idx, "_mapping", "field", fields]) => crate::docapi::field_mapping(self, req, idx, fields),
+            ("GET", ["_mapping", "field", fields]) => crate::docapi::field_mapping(self, req, "_all", fields),
             ("GET", [idx, "_mapping"]) => self.get_mapping(idx),
             ("GET", ["_mapping"]) => self.get_mapping("_all"),
             ("PUT" | "POST", [idx, "_mapping"]) => self.put_mapping(idx, req),
@@ -2133,31 +2184,8 @@ impl Server {
                 return Ok(Response::json(200, body));
             }
         }
-        let (mut out, page) = search::search_cached(&targets, &sreq, &self.pool, cache_key).map_err(|e| {
-            // ES wraps shard execution errors in search_phase_execution_exception
-            if !e.at_request
-                && matches!(
-                    e.typ.as_str(),
-                    "illegal_argument_exception"
-                        | "script_exception"
-                        | "query_shard_exception"
-                        | "null_pointer_exception"
-                        | "unsupported_operation_exception"
-                )
-            {
-                let mut e = e;
-                // a shard names its index in the errors of a query
-                if let Some(t) = targets.first() {
-                    if e.typ == "query_shard_exception" && !e.extra.iter().any(|(k, _)| k == "index") {
-                        e.extra.push(("index_uuid".into(), J::String(t.index.uuid.clone())));
-                        e.extra.push(("index".into(), J::String(t.index.name.clone())));
-                    }
-                }
-                EsError::shard_failure(e, targets.first().map(|t| t.index.name.as_str()).unwrap_or(""))
-            } else {
-                e
-            }
-        })?;
+        let (mut out, page) =
+            search::search_cached(&targets, &sreq, &self.pool, cache_key).map_err(|e| shard_error(e, &targets))?;
         if let Some(ka) = scroll {
             let id = util::new_id();
             let mut scrolls = self
@@ -2357,10 +2385,8 @@ impl Server {
         let body = body_json(req)?;
         if let Some(o) = body.as_object() {
             if o.keys().any(|k| k != "query") {
-                return Err(EsError::parsing(format!(
-                    "request does not support [{}]",
-                    o.keys().find(|k| *k != "query").cloned().unwrap_or_default()
-                )));
+                let k = o.keys().find(|k| *k != "query").cloned().unwrap_or_default();
+                return Err(EsError::parsing(format!("request does not support [{k}]")).at_key(&k));
             }
         }
         let q = crate::querystring::from_url(&req.query)
@@ -2370,7 +2396,7 @@ impl Server {
         crate::rewrite::rewrite(self, &mut count_body, idx.copied())?;
         let sreq = SearchReq::parse(&count_body, &[])?;
         let targets = self.targets(idx.copied().unwrap_or("_all"), req)?;
-        let (out, _) = search::search(&targets, &sreq, &self.pool)?;
+        let (out, _) = search::search(&targets, &sreq, &self.pool).map_err(|e| shard_error(e, &targets))?;
         let n = out["hits"]["total"]["value"].as_u64().unwrap_or(0);
         ok(
             json!({"count": n, "_shards": {"total": targets.len(), "successful": targets.len(), "skipped": 0, "failed": 0}}),
@@ -4951,9 +4977,19 @@ mod server_tests {
         assert_eq!(r["fields"]["k"]["long"]["indices"], json!(["q2"]));
         assert_eq!(
             r["fields"]["t"],
-            json!({"text": {"type": "text", "metadata_field": false, "searchable": true, "aggregatable": false}})
+            json!({"text": {"type": "text", "metadata_field": false, "searchable": true, "aggregatable": false,
+                            "inference": false}})
         );
         assert_eq!(r["fields"]["_id"]["_id"]["metadata_field"], json!(true));
+        // filters, _mapping/field
+        let (_, r) = call(&s, "GET", "/q*/_field_caps?fields=*&filters=-metadata", "");
+        assert!(r["fields"].get("_id").is_none() && r["fields"].get("k").is_some());
+        assert_eq!(call(&s, "GET", "/q/_field_caps?fields=*&filters=bad", "").0, 400);
+        let (_, r) = call(&s, "GET", "/q2/_mapping/field/k,nope", "");
+        assert_eq!(
+            r,
+            json!({"q2": {"mappings": {"k": {"full_name": "k", "mapping": {"k": {"type": "long"}}}}}})
+        );
         assert!(r["fields"]["only"]["keyword"].get("indices").is_none());
         let (_, r) = call(
             &s,

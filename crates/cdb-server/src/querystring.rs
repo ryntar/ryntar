@@ -944,8 +944,16 @@ impl Expander<'_> {
             return Ok(Some(J::String(v.to_string())));
         }
         // (range and vector fields are skipped by any clause whose value does not fit, as in Elasticsearch)
-        if self.skip_misfits.get() || matches!(f.ty, FType::Range(_) | FType::DenseVector(_)) {
+        // (a field that ignores malformed values ignores them in a query too)
+        if self.skip_misfits.get() || f.ignore_malformed || matches!(f.ty, FType::Range(_) | FType::DenseVector(_)) {
             return Ok(None);
+        }
+        if f.ty.is_numeric() && !matches!(f.ty, FType::Date { .. } | FType::Boolean) {
+            return Err(EsError::new(
+                400,
+                "number_format_exception",
+                format!("For input string: \"{v}\""),
+            ));
         }
         Err(EsError::new(
             400,

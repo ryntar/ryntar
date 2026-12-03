@@ -288,6 +288,19 @@ fn caps_of(f: &crate::mapping::FieldDef) -> (&'static str, bool, bool) {
     }
 }
 
+/// Line and column (from 1) of the first `"key"` in a JSON body, as the parser of Elasticsearch reports an
+/// unknown key: the place of its opening quote.
+fn key_position(body: &[u8], key: &str) -> (usize, usize) {
+    let quoted = format!("\"{key}\"");
+    let Some(at) = body.windows(quoted.len()).position(|w| w == quoted.as_bytes()) else {
+        return (1, 1);
+    };
+    let before = &body[..at];
+    let line = 1 + before.iter().filter(|b| **b == b'\n').count();
+    let col = 1 + at - before.iter().rposition(|b| *b == b'\n').map_or(0, |p| p + 1);
+    (line, col)
+}
+
 /// `GET|POST /_field_caps`, `/{index}/_field_caps`.
 pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<Response> {
     if !matches!(req.method.as_str(), "GET" | "POST") {
@@ -307,6 +320,32 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
         }
     };
     let wanted = |name: &str| patterns.iter().any(|p| p == name || crate::util::wildcard(p, name));
+    // `filters`: `+metadata` keeps only metadata fields; `-metadata`, `-nested`, `-multifield`, `-parent`
+    // leave out metadata fields, fields inside nested objects, multi-fields, objects
+    if let Some(k) = body.as_object().and_then(|o| {
+        o.keys()
+            .find(|k| !matches!(k.as_str(), "fields" | "index_filter" | "runtime_mappings"))
+    }) {
+        let (line, col) = key_position(&req.body, k);
+        return Err(EsError::x_content(format!(
+            "[{line}:{col}] [field_caps_request] unknown field [{k}]"
+        )));
+    }
+    let filters: Vec<String> = req
+        .param("filters")
+        .map(|f| f.split(',').map(String::from).collect())
+        .unwrap_or_default();
+    for f in &filters {
+        if !matches!(
+            f.as_str(),
+            "+metadata" | "-metadata" | "-nested" | "-multifield" | "-parent"
+        ) {
+            return Err(EsError::illegal(format!("Unknown field caps filter [{f}]")));
+        }
+    }
+    let filter = |name: &str| filters.iter().any(|f| f == name);
+    let (only_meta, no_meta) = (filter("+metadata"), filter("-metadata"));
+    let (no_nested, no_multi, no_parent) = (filter("-nested"), filter("-multifield"), filter("-parent"));
     let types: Option<Vec<&str>> = req.param("types").map(|t| t.split(',').collect());
     let include_unmapped = req.flag("include_unmapped");
     let allow_none = req.param("allow_no_indices") != Some("false");
@@ -327,77 +366,113 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
         indices = kept;
     }
     let names: Vec<String> = indices.iter().map(|i| i.name.clone()).collect();
-    // field → type → (searchable, aggregatable, indices that map it so)
-    let mut fields: std::collections::BTreeMap<
-        String,
-        std::collections::BTreeMap<&'static str, (bool, bool, Vec<String>)>,
-    > = Default::default();
-    let mut add = |field: &str, ty: &'static str, searchable: bool, aggregatable: bool, index: &str| {
-        let e =
-            fields
-                .entry(field.to_string())
-                .or_default()
-                .entry(ty)
-                .or_insert((searchable, aggregatable, Vec::new()));
+    // field → type → (searchable, aggregatable, metadata, indices that map it so)
+    type Caps = (bool, bool, bool, Vec<String>);
+    let mut fields: std::collections::BTreeMap<String, std::collections::BTreeMap<&'static str, Caps>> =
+        Default::default();
+    let mut add = |field: &str, ty: &'static str, searchable: bool, aggregatable: bool, meta: bool, index: &str| {
+        let e = fields.entry(field.to_string()).or_default().entry(ty).or_insert((
+            searchable,
+            aggregatable,
+            meta,
+            Vec::new(),
+        ));
         e.0 &= searchable;
         e.1 &= aggregatable;
-        e.2.push(index.to_string());
+        e.3.push(index.to_string());
     };
-    const META: [(&str, bool, bool); 9] = [
-        ("_field_names", true, false),
-        ("_id", true, false),
-        ("_ignored", true, true),
-        ("_index", true, true),
-        ("_routing", true, false),
-        ("_seq_no", true, true),
-        ("_source", false, false),
-        ("_tier", true, true),
-        ("_version", false, true),
+    // the metadata fields of Elasticsearch 9.5.7: (name, type, searchable, aggregatable)
+    const META: [(&str, &str, bool, bool); 16] = [
+        ("_data_stream_timestamp", "_data_stream_timestamp", false, false),
+        ("_doc_count", "integer", false, false),
+        ("_feature", "_feature", false, false),
+        ("_field_names", "_field_names", true, false),
+        ("_id", "_id", true, false),
+        ("_ignored", "_ignored", true, true),
+        ("_ignored_source", "_ignored_source", false, false),
+        ("_index", "_index", true, true),
+        ("_index_mode", "_index_mode", true, true),
+        ("_inference_fields", "_inference_fields", false, false),
+        ("_nested_path", "_nested_path", true, false),
+        ("_routing", "_routing", true, false),
+        ("_seq_no", "_seq_no", true, true),
+        ("_source", "_source", false, false),
+        ("_tier", "keyword", true, true),
+        ("_version", "_version", false, true),
     ];
     for i in &indices {
         let m = i.mapping();
-        for f in m.fields.values() {
-            // internal subfields (search_as_you_type, keys of flattened objects) are not reported
-            if f.shingle != 0 || f.hidden || !wanted(&f.path) {
-                continue;
+        if !only_meta {
+            for f in m.fields.values() {
+                // internal subfields (search_as_you_type, keys of flattened objects) are not reported
+                if f.shingle != 0 || f.hidden || !wanted(&f.path) {
+                    continue;
+                }
+                if (no_nested && f.nested.is_some()) || (no_multi && f.source_path != f.path && f.alias_of.is_none()) {
+                    continue;
+                }
+                let (ty, searchable, aggregatable) = caps_of(f);
+                add(&f.path, ty, searchable, aggregatable, false, &i.name);
             }
-            let (ty, searchable, aggregatable) = caps_of(f);
-            add(&f.path, ty, searchable, aggregatable, &i.name);
-        }
-        for o in &m.objects {
-            if wanted(o) {
-                add(o, "object", false, false, &i.name);
+            if !no_parent {
+                // an object is listed when it matches, or when a field below it does
+                let below = |o: &str| {
+                    m.fields.values().any(|f| {
+                        f.shingle == 0
+                            && !f.hidden
+                            && f.path.starts_with(o)
+                            && f.path[o.len()..].starts_with('.')
+                            && wanted(&f.path)
+                    })
+                };
+                let parents: std::collections::BTreeSet<&String> = m.objects.iter().chain(m.nested.keys()).collect();
+                for o in parents {
+                    let in_nested = m.nested.keys().any(|n| o == n || o.starts_with(&format!("{n}.")));
+                    if (wanted(o) || below(o)) && !(no_nested && in_nested) {
+                        let ty = if m.nested.contains_key(o) { "nested" } else { "object" };
+                        add(o, ty, false, false, false, &i.name);
+                    }
+                }
             }
         }
-        for (name, searchable, aggregatable) in META {
-            if wanted(name) {
-                add(name, name, searchable, aggregatable, &i.name);
+        if !no_meta {
+            for (name, ty, searchable, aggregatable) in META {
+                if wanted(name) {
+                    add(name, ty, searchable, aggregatable, true, &i.name);
+                }
             }
         }
     }
     let mut out = Map::new();
     for (field, by_type) in fields {
-        let conflict = by_type.len() > 1;
-        let mapped: usize = by_type.values().map(|v| v.2.len()).sum();
+        let mapped: usize = by_type.values().map(|v| v.3.len()).sum();
+        let unmapped = include_unmapped && mapped < names.len();
+        // the indices are listed when the field is not the same everywhere
+        let seen: Vec<String> = by_type.values().flat_map(|v| v.3.iter().cloned()).collect();
+        let by_type: Vec<_> = by_type
+            .into_iter()
+            .filter(|(ty, _)| types.as_ref().is_none_or(|t| t.contains(ty)))
+            .collect();
+        let listed = by_type.len() > 1 || unmapped;
         let mut entry = Map::new();
-        for (ty, (searchable, aggregatable, mut in_indices)) in by_type {
-            if types.as_ref().is_some_and(|t| !t.contains(&ty)) {
-                continue;
-            }
+        for (ty, (searchable, aggregatable, meta, mut in_indices)) in by_type {
             let mut c = json!({
-                "type": ty, "metadata_field": field.starts_with('_'),
-                "searchable": searchable, "aggregatable": aggregatable
+                "type": ty, "metadata_field": meta,
+                "searchable": searchable, "aggregatable": aggregatable, "inference": false
             });
-            if conflict {
+            if listed {
                 in_indices.sort();
                 c["indices"] = json!(in_indices);
             }
             entry.insert(ty.to_string(), c);
         }
-        if include_unmapped && mapped < names.len() && !entry.is_empty() {
+        if unmapped && !entry.is_empty() {
+            let mut rest: Vec<&String> = names.iter().filter(|n| !seen.contains(n)).collect();
+            rest.sort();
             entry.insert(
                 "unmapped".into(),
-                json!({"type": "unmapped", "metadata_field": false, "searchable": false, "aggregatable": false}),
+                json!({"type": "unmapped", "metadata_field": false, "searchable": false, "aggregatable": false,
+                       "inference": false, "indices": rest}),
             );
         }
         if !entry.is_empty() {
@@ -405,6 +480,58 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
         }
     }
     ok(json!({"indices": names, "fields": out}))
+}
+
+/// `GET /{index}/_mapping/field/{fields}`: the definition of each field that matches, by its full path. A
+/// multi-field is found by `parent.sub`, an object field by its dotted path; an index without a match is
+/// listed with no mappings.
+pub fn field_mapping(srv: &Server, req: &Request, expr: &str, fields: &str) -> EsResult<Response> {
+    if req.flag("include_defaults") {
+        return Err(EsError::illegal(
+            "request [_mapping/field] contains unrecognized parameter: [include_defaults] is not supported by this server",
+        ));
+    }
+    let patterns: Vec<&str> = fields.split(',').collect();
+    let wanted = |name: &str| patterns.iter().any(|p| *p == name || crate::util::wildcard(p, name));
+    // (full path, last name, definition) in the order of the mapping
+    fn walk(prefix: &str, props: &Map<String, J>, out: &mut Vec<(String, String, J)>) {
+        for (name, def) in props {
+            let full = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}.{name}")
+            };
+            out.push((full.clone(), name.clone(), def.clone()));
+            if let Some(J::Object(sub)) = def.get("fields") {
+                for (s, d) in sub {
+                    out.push((format!("{full}.{s}"), s.clone(), d.clone()));
+                }
+            }
+            if let Some(J::Object(p)) = def.get("properties") {
+                walk(&full, p, out);
+            }
+        }
+    }
+    let mut out = Map::new();
+    for i in srv.cat().resolve(expr, true)? {
+        let m = i.mapping().to_json();
+        let mut all = Vec::new();
+        if let Some(J::Object(p)) = m.get("properties") {
+            walk("", p, &mut all);
+        }
+        let mut found = Map::new();
+        for (full, name, def) in all {
+            // objects are not fields: only their leaves are reported
+            if wanted(&full)
+                && def.get("properties").is_none()
+                && !matches!(def.get("type").and_then(|t| t.as_str()), Some("object" | "nested"))
+            {
+                found.insert(full.clone(), json!({"full_name": full, "mapping": {name: def}}));
+            }
+        }
+        out.insert(i.name.clone(), json!({"mappings": found}));
+    }
+    ok(J::Object(out))
 }
 
 /// `GET|POST /{index}/_terms_enum`: terms of a keyword field that start with a string.

@@ -11,6 +11,9 @@ pub struct EsError {
     pub inner: Option<Box<EsError>>,
     /// raised while the request was read, before any shard ran: reported as it is, not as a failed shard
     pub at_request: bool,
+    /// the key of the request body the error is about, and whether Elasticsearch points at its value or at
+    /// the key itself: the place becomes `line` / `col` once the body is known (`EsError::place`)
+    pub at: Option<(String, bool)>,
 }
 
 pub type EsResult<T> = Result<T, EsError>;
@@ -24,7 +27,45 @@ impl EsError {
             extra: vec![],
             inner: None,
             at_request: false,
+            at: None,
         }
+    }
+    /// The error is about the value of `key` in the request body.
+    pub fn at_value(mut self, key: &str) -> Self {
+        self.at = Some((key.to_string(), true));
+        self
+    }
+    /// The error is about the key itself.
+    pub fn at_key(mut self, key: &str) -> Self {
+        self.at = Some((key.to_string(), false));
+        self
+    }
+    /// Puts `line` and `col` of the key the error is about, found in the body (the first place `"key"` is a
+    /// key there); `{pos}` in the reason of a cause becomes `line:col`.
+    pub fn place(&mut self, body: &[u8]) {
+        let Some((key, value)) = self.at.take() else {
+            if let Some(i) = self.inner.as_mut() {
+                i.place(body);
+            }
+            return;
+        };
+        let Some((line, col)) = crate::error::position(body, &key, value) else {
+            return;
+        };
+        let pos = format!("{line}:{col}");
+        for (_, v) in self.extra.iter_mut() {
+            if let Some(J::String(r)) = v.get_mut("reason") {
+                *r = r.replace("{pos}", &pos);
+            }
+        }
+        // (before the cause, as Elasticsearch prints them)
+        let at = self
+            .extra
+            .iter()
+            .position(|(k, _)| k == "caused_by")
+            .unwrap_or(self.extra.len());
+        self.extra.insert(at, ("col".into(), json!(col)));
+        self.extra.insert(at, ("line".into(), json!(line)));
     }
     /// An `illegal_argument_exception` Elasticsearch raises while it reads the request.
     pub fn request(reason: impl Into<String>) -> Self {
@@ -140,5 +181,35 @@ impl From<cdb_common::Error> for EsError {
             E::NotFound(m) => EsError::new(404, "resource_not_found_exception", m),
             other => EsError::new(500, "exception", other.to_string()),
         }
+    }
+}
+
+/// Line and column (from 1) of the first `"key":` of a JSON body, or of the value after it.
+pub fn position(body: &[u8], key: &str, value: bool) -> Option<(usize, usize)> {
+    let quoted = format!("\"{key}\"");
+    let q = quoted.as_bytes();
+    let mut from = 0;
+    loop {
+        let at = from + body[from..].windows(q.len()).position(|w| w == q)?;
+        let mut end = at + q.len();
+        while end < body.len() && body[end].is_ascii_whitespace() {
+            end += 1;
+        }
+        if body.get(end) != Some(&b':') {
+            from = at + 1;
+            continue;
+        }
+        let mut target = at;
+        if value {
+            end += 1;
+            while end < body.len() && body[end].is_ascii_whitespace() {
+                end += 1;
+            }
+            target = end;
+        }
+        let before = &body[..target];
+        let line = 1 + before.iter().filter(|b| **b == b'\n').count();
+        let col = 1 + target - before.iter().rposition(|b| *b == b'\n').map_or(0, |p| p + 1);
+        return Some((line, col));
     }
 }

@@ -115,8 +115,15 @@ Left: making `geo_bounds` / `geo_centroid` print the reference's numbers (it agg
   tokenizer on rare characters (about 8,700 code points differ).
 * Cluster mode: the top-level `knn` section is refused; `nested`, vectors and ingest were not run on several
   nodes.
-* Small response differences collected during the `ip` work: `ignored_field_values`, `GET _mapping/field`,
-  `_field_caps` keys, error wrappers of `_count` and query-string parse errors.
+* Small response differences — mostly done (2026-12-03), checked against Elasticsearch with
+  `scripts/compat/cmp.py` on the request files beside it: `GET _mapping/field`; `_field_caps` with
+  `inference`, the full list of metadata fields, `filters`, `indices` of unmapped entries, parents of matched
+  fields, strict body keys; `_count` errors wrapped as in `_search`; a number a field cannot hold is a failed
+  shard; `line` / `col` and "did you mean" in query parsing errors; unknown `match` options; `query_string`
+  lenient on `ignore_malformed` fields; `term` / `terms` / `match` / `exists` / `prefix` on `_ignored`;
+  `ignored_field_values`. Left: the JavaCC wording of `query_string` syntax errors (and their nesting as a
+  failed shard), aggregations on `_ignored` (refused for now), errors of a query on an index without
+  documents (the query is never built there, so it does not fail).
 * 103 low-severity findings of the original audit.
 
 ## 3a. Findings of the production-readiness session (2026-12-02)
