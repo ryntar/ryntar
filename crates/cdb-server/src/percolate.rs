@@ -1,0 +1,303 @@
+//! `percolator` fields and the `percolate` query: documents that hold queries, found by the documents those
+//! queries match.
+//!
+//! A stored query is checked when it is indexed (it must parse, and name only mapped fields) and kept in
+//! `_source`. The `percolate` query is rewritten on the coordinator: the given documents are indexed into a
+//! temporary hidden index with the target's mapping, every stored query (at most `MAX_QUERIES`) runs against
+//! it, and the query becomes one over the ids of the queries that matched, each scored with its best score
+//! there. The slots of the documents each query matched are reported in `_percolator_document_slot`.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde_json::{json, Map, Value as J};
+
+use crate::api::Server;
+use crate::error::{EsError, EsResult};
+use crate::index::Index;
+
+const MAX_QUERIES: usize = 10_000;
+
+/// The slots each matching stored query matched: (index, id) → slots.
+pub type Slots = HashMap<(String, String), Vec<usize>>;
+
+fn wrap_doc_error(e: EsError) -> EsError {
+    let mut out = EsError::document_parsing(format!("[1:1] failed to parse: {}", e.reason));
+    out.extra.push(("caused_by".into(), J::Object(e.cause())));
+    out.inner = Some(Box::new(e));
+    out
+}
+
+/// Fields a query names (keys of leaf queries and `field` / `fields` values), for the mapping check.
+fn fields_of(q: &J, out: &mut Vec<String>) {
+    const COMPOUND: [&str; 8] = [
+        "bool",
+        "must",
+        "should",
+        "filter",
+        "must_not",
+        "dis_max",
+        "constant_score",
+        "boosting",
+    ];
+    let Some(o) = q.as_object() else {
+        if let J::Array(a) = q {
+            a.iter().for_each(|x| fields_of(x, out));
+        }
+        return;
+    };
+    for (k, v) in o {
+        match k.as_str() {
+            "match"
+            | "match_phrase"
+            | "match_phrase_prefix"
+            | "term"
+            | "terms"
+            | "range"
+            | "prefix"
+            | "wildcard"
+            | "regexp"
+            | "fuzzy"
+            | "match_bool_prefix" => {
+                if let Some(f) = v
+                    .as_object()
+                    .and_then(|m| m.keys().find(|k| !matches!(k.as_str(), "boost" | "_name")))
+                {
+                    out.push(f.clone());
+                }
+            }
+            "exists" => {
+                if let Some(f) = v.get("field").and_then(|f| f.as_str()) {
+                    out.push(f.to_string());
+                }
+            }
+            k if COMPOUND.contains(&k) || k == "queries" || k == "positive" || k == "negative" || k == "query" => {
+                fields_of(v, out)
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Checks a stored query when its document is indexed.
+pub fn check_query(index: &Index, v: &J) -> EsResult<()> {
+    if !v.is_object() {
+        return Err(wrap_doc_error(EsError::parsing(
+            "[_na] query malformed, must start with start_object",
+        )));
+    }
+    let mapping = index.mapping();
+    crate::query::parse(v).map_err(|mut e| {
+        // (positions are counted in the query itself here)
+        e.place(&serde_json::to_vec(v).unwrap_or_default());
+        wrap_doc_error(e)
+    })?;
+    let mut fields = Vec::new();
+    fields_of(v, &mut fields);
+    if let Some(f) = fields.iter().find(|f| mapping.get(f).is_none()) {
+        let mut e = EsError::new(
+            400,
+            "query_shard_exception",
+            format!("No field mapping can be found for the field with name [{f}]"),
+        );
+        e.extra.push(("index_uuid".into(), J::String(index.uuid.clone())));
+        e.extra.push(("index".into(), J::String(index.name.clone())));
+        return Err(wrap_doc_error(e));
+    }
+    Ok(())
+}
+
+fn shard_error(reason: String) -> EsError {
+    EsError::new(400, "query_shard_exception", reason)
+}
+
+fn source_of(h: &J) -> J {
+    match &h["_source"] {
+        J::String(s) if s.starts_with(crate::util::raw_mark()) => {
+            serde_json::from_str(&s[crate::util::raw_mark().len()..]).unwrap_or(J::Null)
+        }
+        v => v.clone(),
+    }
+}
+
+/// `percolate` → the stored queries that match the given documents; their slots go into `slots`.
+pub fn rewrite(srv: &Server, target: &str, body: &J, slots: &mut Slots) -> EsResult<J> {
+    let o = body
+        .as_object()
+        .ok_or_else(|| EsError::parsing("[percolate] query malformed, no start_object after query name"))?;
+    for k in o.keys() {
+        if !matches!(
+            k.as_str(),
+            "field"
+                | "document"
+                | "documents"
+                | "index"
+                | "id"
+                | "routing"
+                | "preference"
+                | "version"
+                | "name"
+                | "boost"
+                | "_name"
+        ) {
+            return Err(EsError::parsing(format!("[percolate] query does not support [{k}]")));
+        }
+    }
+    let field = o
+        .get("field")
+        .and_then(|f| f.as_str())
+        .ok_or_else(|| EsError::illegal("[field] is a required argument"))?;
+    let boost = o.get("boost").and_then(|b| b.as_f64()).unwrap_or(1.0);
+    let docs: Vec<J> = match (o.get("document"), o.get("documents"), o.get("id")) {
+        (Some(d), None, None) => vec![d.clone()],
+        (None, Some(J::Array(a)), None) => a.clone(),
+        (None, None, Some(id)) => {
+            let index = o.get("index").and_then(|i| i.as_str()).unwrap_or(target);
+            let id = id.as_str().map(String::from).unwrap_or_else(|| id.to_string());
+            let (status, v) = srv.call(
+                "GET",
+                &format!("/{index}/_doc/{}", crate::util::url_encode(&id)),
+                vec![],
+                &J::Null,
+            );
+            if status != 200 {
+                return Err(crate::docapi::error_of(status, &v));
+            }
+            vec![v["_source"].clone()]
+        }
+        _ => {
+            return Err(EsError::illegal(
+                "[document], [documents] or [id] must be specified, and only one of them",
+            ))
+        }
+    };
+    // the field must be a percolator field of the target
+    let indices = srv.cat().resolve(target, true)?;
+    let Some(first) = indices.first().cloned() else {
+        return Ok(json!({"match_none": {}}));
+    };
+    {
+        let m = first.mapping();
+        match m.get(field) {
+            Some(f) if f.declared.as_deref() == Some("percolator") => {}
+            Some(f) => {
+                return Err(shard_error(format!(
+                    "expected field [{field}] to be of type [percolator], but is of type [{}]",
+                    f.type_name()
+                )))
+            }
+            None => return Err(shard_error(format!("field [{field}] does not exist"))),
+        }
+    }
+    // a temporary index with the target's mapping (without percolator fields) and analysis
+    let (_, mapping) = srv.call("GET", &format!("/{}/_mapping", first.name), vec![], &J::Null);
+    let mut props = mapping[&first.name]["mappings"].clone();
+    if let Some(p) = props.get_mut("properties").and_then(|p| p.as_object_mut()) {
+        p.retain(|_, v| v.get("type").and_then(|t| t.as_str()) != Some("percolator"));
+    }
+    let (_, settings) = srv.call("GET", &format!("/{}/_settings", first.name), vec![], &J::Null);
+    let analysis = settings[&first.name]["settings"]["index"]["analysis"].clone();
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let temp = format!(
+        ".percolate-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    let mut create = json!({"mappings": props, "settings": {"index": {"number_of_shards": 1, "number_of_replicas": 0, "hidden": true}}});
+    if !analysis.is_null() {
+        create["settings"]["index"]["analysis"] = analysis;
+    }
+    srv.create_index_inner(&temp, &create)?;
+    let result = (|| -> EsResult<J> {
+        for (slot, d) in docs.iter().enumerate() {
+            let (status, v) = srv.call("PUT", &format!("/{temp}/_doc/{slot}"), vec![], d);
+            if status >= 400 {
+                return Err(crate::docapi::error_of(status, &v));
+            }
+        }
+        srv.call("POST", &format!("/{temp}/_refresh"), vec![], &J::Null);
+        // every stored query
+        let stored = srv.dispatch(
+            "POST",
+            &format!("/{target}/_search"),
+            vec![],
+            &json!({"size": MAX_QUERIES, "track_total_hits": MAX_QUERIES + 1, "query": {"exists": {"field": field}}, "sort": ["_doc"]}),
+        )?;
+        if stored["hits"]["total"]["value"].as_u64().unwrap_or(0) > MAX_QUERIES as u64 {
+            return Err(EsError::unsupported(format!(
+                "percolating over more than {MAX_QUERIES} stored queries"
+            )));
+        }
+        let mut found: Vec<(String, String, f64)> = Vec::new();
+        for h in stored["hits"]["hits"].as_array().into_iter().flatten() {
+            let src = source_of(h);
+            let Some(q) = value_at(&src, field) else { continue };
+            let res = srv.dispatch(
+                "POST",
+                &format!("/{temp}/_search"),
+                vec![],
+                &json!({"size": docs.len(), "query": q, "_source": false, "track_total_hits": false}),
+            )?;
+            let hits = res["hits"]["hits"].as_array().cloned().unwrap_or_default();
+            if hits.is_empty() {
+                continue;
+            }
+            let mut s: Vec<usize> = hits.iter().filter_map(|x| x["_id"].as_str()?.parse().ok()).collect();
+            s.sort_unstable();
+            let best = hits.iter().filter_map(|x| x["_score"].as_f64()).fold(0.0, f64::max);
+            let index = h["_index"].as_str().unwrap_or_default().to_string();
+            let id = h["_id"].as_str().unwrap_or_default().to_string();
+            slots.insert((index.clone(), id.clone()), s);
+            found.push((index, id, best));
+        }
+        if found.is_empty() {
+            return Ok(json!({"match_none": {}}));
+        }
+        let should: Vec<J> = found
+            .iter()
+            .map(|(index, id, s)| {
+                json!({"constant_score": {"filter": {"bool": {"filter": [{"ids": {"values": [id]}}, {"term": {"_index": index}}]}}, "boost": s * boost}})
+            })
+            .collect();
+        Ok(json!({"bool": {"should": should, "minimum_should_match": 1}}))
+    })();
+    let _ = srv.delete_index(&temp);
+    let mut q = result?;
+    if let Some(n) = o.get("_name") {
+        q = json!({"bool": {"must": [q], "_name": n}});
+    }
+    Ok(q)
+}
+
+/// Adds `_percolator_document_slot` to the hits of matching stored queries.
+pub fn fill_hits(out: &mut J, slots: &Slots) {
+    if slots.is_empty() {
+        return;
+    }
+    for h in out["hits"]["hits"].as_array_mut().into_iter().flatten() {
+        let key = (
+            h["_index"].as_str().unwrap_or_default().to_string(),
+            h["_id"].as_str().unwrap_or_default().to_string(),
+        );
+        if let Some(s) = slots.get(&key) {
+            let fields = h
+                .as_object_mut()
+                .map(|o| o.entry("fields").or_insert_with(|| J::Object(Map::new())));
+            if let Some(J::Object(f)) = fields {
+                f.insert("_percolator_document_slot".into(), json!(s));
+            }
+        }
+    }
+}
+
+/// The value at a dotted path of a document.
+fn value_at<'a>(src: &'a J, path: &str) -> Option<&'a J> {
+    if let Some(v) = src.get(path) {
+        return Some(v);
+    }
+    let mut cur = src;
+    for part in path.split('.') {
+        cur = cur.get(part)?;
+    }
+    Some(cur)
+}

@@ -34,7 +34,7 @@ fn mentions(body: &J) -> bool {
             J::Object(o) => o.iter().any(|(k, x)| {
                 matches!(
                     k.as_str(),
-                    "more_like_this" | "indexed_shape" | "has_child" | "has_parent" | "parent_id"
+                    "more_like_this" | "indexed_shape" | "has_child" | "has_parent" | "parent_id" | "percolate"
                 ) || (k == "terms" && x.as_object().is_some_and(|t| t.values().any(|f| f.is_object())))
                     || walk(x)
             }),
@@ -45,9 +45,19 @@ fn mentions(body: &J) -> bool {
     walk(body)
 }
 
-pub fn rewrite(srv: &Server, body: &mut J, default_index: Option<&str>) -> EsResult<()> {
+/// What a rewrite leaves for the response: the document slots of percolated queries.
+#[derive(Default)]
+pub struct Rewritten {
+    pub slots: crate::percolate::Slots,
+}
+
+pub fn rewrite(srv: &Server, body: &mut J, default_index: Option<&str>) -> EsResult<Rewritten> {
+    let mut out = Rewritten::default();
     if !mentions(body) {
-        return Ok(());
+        return Ok(out);
+    }
+    if let Some(q) = body.get_mut("query") {
+        percolate(srv, q, default_index, &mut out.slots, 0)?;
     }
     for key in ["query", "post_filter"] {
         if let Some(q) = body.get_mut(key) {
@@ -74,6 +84,37 @@ pub fn rewrite(srv: &Server, body: &mut J, default_index: Option<&str>) -> EsRes
             }
         }
         None => {}
+    }
+    Ok(out)
+}
+
+/// `percolate` queries anywhere in a query tree.
+fn percolate(
+    srv: &Server,
+    v: &mut J,
+    default_index: Option<&str>,
+    slots: &mut crate::percolate::Slots,
+    depth: usize,
+) -> EsResult<()> {
+    if depth > 64 {
+        return Ok(());
+    }
+    match v {
+        J::Object(o) if o.len() == 1 && o.contains_key("percolate") => {
+            let x = o["percolate"].clone();
+            *v = crate::percolate::rewrite(srv, default_index.unwrap_or("_all"), &x, slots)?;
+        }
+        J::Object(o) => {
+            for x in o.values_mut() {
+                percolate(srv, x, default_index, slots, depth + 1)?;
+            }
+        }
+        J::Array(a) => {
+            for x in a {
+                percolate(srv, x, default_index, slots, depth + 1)?;
+            }
+        }
+        _ => {}
     }
     Ok(())
 }

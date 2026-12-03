@@ -1823,6 +1823,11 @@ impl Index {
             Some("rank_features") => return self.index_rank_features(root, v, out),
             // (an object that is one value)
             Some("histogram") => return self.index_value(root, v, out),
+            Some("percolator") => {
+                // the query is kept in `_source`; one value marks the document for `exists`
+                crate::percolate::check_query(self, v)?;
+                return self.index_value(root, &J::String(String::new()), out);
+            }
             Some("join") => {
                 let def = self.mapping().get(root).cloned();
                 if let Some(def) = def {

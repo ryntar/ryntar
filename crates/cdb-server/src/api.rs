@@ -2217,14 +2217,14 @@ impl Server {
         let t0 = Instant::now();
         let mut body = self.search_body(req)?;
         // (a query the rewrite refuses fails on the shards, as in Elasticsearch: reported once they are known)
-        let rewritten = crate::rewrite::rewrite(self, &mut body, idx.copied());
-        if let Err(e) = rewritten {
-            if e.typ != "query_shard_exception" {
-                return Err(e);
+        let rewritten = match crate::rewrite::rewrite(self, &mut body, idx.copied()) {
+            Ok(r) => r,
+            Err(e) if e.typ == "query_shard_exception" => {
+                let targets = self.targets(idx.copied().unwrap_or("_all"), req)?;
+                return Err(shard_error(e, &targets));
             }
-            let targets = self.targets(idx.copied().unwrap_or("_all"), req)?;
-            return Err(shard_error(e, &targets));
-        }
+            Err(e) => return Err(e),
+        };
         let runtime = crate::runtime::rewrite(&mut body)?;
         let suggest = body.as_object_mut().and_then(|o| o.remove("suggest"));
         // a request with suggestions and no query finds no hits (Elasticsearch runs only the suggesters)
@@ -2347,6 +2347,7 @@ impl Server {
                 .map(|t| std::sync::Arc::new(t.index.mapping().clone()))
         };
         crate::runtime::fill_hits(&mut out, &runtime, &mapping_of, keep_source)?;
+        crate::percolate::fill_hits(&mut out, &rewritten.slots);
         if let Some(sg) = &suggest {
             out["suggest"] =
                 crate::suggest::run(self, idx.copied().unwrap_or("_all"), sg, body.get("_source"), &targets)?;

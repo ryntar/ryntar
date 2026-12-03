@@ -135,7 +135,13 @@ Left: making `geo_bounds` / `geo_centroid` print the reference's numbers (it agg
   `_index` (`term`, `terms`, `prefix`, `wildcard`) work, `scripts/compat/filtered-aliases.txt`; left: errors
   inside `bool` clause arrays are not wrapped in `[bool] failed to parse field [...]`, and alias
   `routing` is not applied.
-* Field types: `percolator`. `join` in part (2026-12-03, `join.rs`, `scripts/compat/join.txt`): relations,
+* Field types: `percolator` in part (2026-12-03, `percolate.rs`, `scripts/compat/percolator.txt`): stored
+  queries are checked at indexing; `percolate` with `document`, `documents` or `index`/`id` runs every stored
+  query (at most 10,000) against a temporary hidden index of the given documents and reports
+  `_percolator_document_slot`. Difference: Elasticsearch scores full-text stored queries with its in-memory
+  index (lower scores, about score / (k1 + 1)); here they are scored as in a regular index. Indexing errors
+  report positions within the query.
+  `join` in part (2026-12-03, `join.rs`, `scripts/compat/join.txt`): relations,
   checks at indexing (routing required for children), `has_child` (all score modes, `min_children` /
   `max_children`), `has_parent` (`score`), `parent_id`, rewritten on the coordinator over at most 10,000 inner
   matches (more is refused). Refused: `inner_hits`, the `children` / `parent` aggregations. Differences: the

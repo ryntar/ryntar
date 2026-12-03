@@ -357,7 +357,7 @@ impl Mapping {
             .unwrap_or("standard")
             .to_string();
         Ok(Some(match t {
-            "keyword" | "constant_keyword" | "wildcard" | "completion" | "join" => FType::Keyword {
+            "keyword" | "constant_keyword" | "wildcard" | "completion" | "join" | "percolator" => FType::Keyword {
                 ignore_above: v.get("ignore_above").and_then(|x| x.as_u64()).map(|x| x as usize),
             },
             "text" | "match_only_text" => FType::Text {
@@ -704,7 +704,10 @@ impl Mapping {
                     };
                     self.add_field(&path, ty, &path, 0)?;
                     self.apply_options(&path, v)?;
-                    if matches!(declared_type, "flattened" | "rank_features" | "histogram" | "join") {
+                    if matches!(
+                        declared_type,
+                        "flattened" | "rank_features" | "histogram" | "join" | "percolator"
+                    ) {
                         self.flattened.insert(path.clone());
                     }
                     if declared_type == "join" {
