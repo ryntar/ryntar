@@ -1,0 +1,26 @@
+!DELETE /vf
+!PUT /vf {"mappings":{"properties":{"v":{"type":"version"},"n":{"type":"integer"}}}}
+!POST /_bulk?refresh=true {"index":{"_index":"vf","_id":"1"}}\n{"v":"1.10.0","n":1}\n{"index":{"_index":"vf","_id":"2"}}\n{"v":"1.2.0","n":2}\n{"index":{"_index":"vf","_id":"3"}}\n{"v":"1.2.0-beta.2","n":3}\n{"index":{"_index":"vf","_id":"4"}}\n{"v":"2.0","n":4}\n{"index":{"_index":"vf","_id":"5"}}\n{"v":"banana","n":5}\n{"index":{"_index":"vf","_id":"6"}}\n{"v":["1.0.0+b1","3.0.0"],"n":6}\n
+GET /vf/_mapping
+POST /vf/_search {"sort":[{"v":"asc"},{"n":"asc"}]}
+POST /vf/_search {"sort":[{"v":"desc"}],"_source":false}
+POST /vf/_search {"query":{"range":{"v":{"gte":"1.2.0","lt":"2.0.0"}}},"sort":[{"n":"asc"}],"_source":false}
+POST /vf/_search {"query":{"term":{"v":"1.2.0"}},"_source":false}
+POST /vf/_search {"query":{"terms":{"v":["2.0","banana"]}},"sort":[{"n":"asc"}],"_source":false}
+POST /vf/_search {"query":{"prefix":{"v":"1.2"}},"sort":[{"n":"asc"}],"_source":false}
+POST /vf/_search {"query":{"wildcard":{"v":"*.0"}},"sort":[{"n":"asc"}],"_source":false}
+POST /vf/_search {"query":{"match":{"v":"2.0"}},"_source":false}
+POST /vf/_search {"size":0,"aggs":{"t":{"terms":{"field":"v"}}}}
+POST /vf/_search {"size":0,"aggs":{"t":{"terms":{"field":"v","order":{"_key":"asc"}}}}}
+POST /vf/_search {"size":0,"aggs":{"c":{"cardinality":{"field":"v"}},"m":{"value_count":{"field":"v"}}}}
+POST /vf/_search {"query":{"term":{"n":6}},"fields":["v"],"docvalue_fields":["v"],"_source":false}
+POST /vf/_search {"query":{"exists":{"field":"v"}},"size":0}
+POST /vf/_search {"size":0,"aggs":{"t":{"terms":{"field":"v","include":"1.*"}}}}
+POST /vf/_search {"size":0,"aggs":{"t":{"terms":{"field":"v","include":["2.0"]}}}}
+POST /vf/_search {"size":0,"aggs":{"t":{"composite":{"sources":[{"v":{"terms":{"field":"v"}}}]}}}}
+POST /vf/_search {"collapse":{"field":"v"},"sort":[{"n":"asc"}],"_source":false}
+POST /vf/_search {"size":0,"aggs":{"t":{"rare_terms":{"field":"v"}}}}
+POST /vf/_search {"size":0,"query":{"term":{"n":6}},"aggs":{"t":{"significant_terms":{"field":"v","min_doc_count":1}}}}
+POST /vf/_search {"sort":[{"v":"asc"}],"search_after":["1.2.0"],"_source":false}
+POST /vf/_search {"size":0,"aggs":{"m":{"min":{"field":"v"}}}}
+POST /vf/_search {"size":0,"aggs":{"t":{"terms":{"field":"v","missing":"0.0.1"}}}}

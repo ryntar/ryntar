@@ -52,6 +52,11 @@ impl SegBinding {
                             Col::Ip(dv, mv)
                         }
                         FType::Range(_) => Col::Range(dv, f.path.clone()),
+                        FType::Version => {
+                            return Err(EsError::illegal(
+                                "not supported by this server: [version] fields in scripts",
+                            ))
+                        }
                         FType::Boolean => Col::Bool(dv, mv),
                         _ => Col::Num(dv, mv),
                     }
@@ -344,6 +349,7 @@ fn typed_value(f: &FieldDef, v: &J, format: Option<&str>) -> Option<J> {
         }
         FType::GeoShape => v.clone(),
         FType::Ip => J::String(crate::ip::format(&crate::ip::parse(v.as_str()?)?)),
+        FType::Version => J::String(v.as_str()?.to_string()),
         FType::Range(kind) => crate::ranges::fetch_value(f, kind, v, format)?,
         // (a vector is fetched as a whole, see `source_fields`)
         FType::DenseVector(_) => return None,
@@ -518,6 +524,10 @@ fn sort_doc_values(ty: &FType, vals: &mut Vec<J>) {
                     .as_bytes()
                     .cmp(b.as_str().unwrap_or("").as_bytes())
             });
+            vals.dedup();
+        }
+        FType::Version => {
+            vals.sort_by_cached_key(|v| crate::version::key(v.as_str().unwrap_or("")));
             vals.dedup();
         }
         FType::Ip => {

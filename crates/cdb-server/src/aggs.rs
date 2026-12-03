@@ -191,6 +191,31 @@ impl TermFilter {
     }
 }
 
+impl TermFilter {
+    /// The filter of a terms aggregation over a `version` field: listed versions become keys; patterns
+    /// are refused, as Elasticsearch refuses them.
+    pub(crate) fn for_version(&self, agg: &str) -> EsResult<TermFilter> {
+        let keys = |set: &Option<TermSet>| -> EsResult<Option<TermSet>> {
+            match set {
+                None => Ok(None),
+                Some(TermSet::Pattern(_)) => Err(EsError::illegal(format!(
+                    "Aggregation [{agg}] cannot support regular expression style include/exclude settings as they \
+                     can only be applied to string fields. Use an array of values for include/exclude clauses"
+                ))),
+                Some(TermSet::Exact(values)) => Ok(Some(TermSet::Exact(
+                    values.iter().map(|v| crate::version::key(v)).collect(),
+                ))),
+            }
+        };
+        Ok(TermFilter {
+            include: keys(&self.include)?,
+            exclude: keys(&self.exclude)?,
+            partition: self.partition,
+            ip: false,
+        })
+    }
+}
+
 /// The bounds of a `date_range` as the request gives them.
 #[derive(Debug)]
 pub struct RawRanges {
@@ -1010,8 +1035,35 @@ fn bind_ip(defs: &mut [AggDef], ty: &dyn Fn(&str) -> Option<FType>) -> EsResult<
             .map(|a| J::String(crate::ip::key(&a)))
             .map_err(EsError::illegal)
     };
+    let is_version = |f: &str| matches!(ty(f), Some(FType::Version));
     for d in defs.iter_mut() {
         match &mut d.kind {
+            Kind::Terms {
+                field, missing, filter, ..
+            } if is_version(field) => {
+                // versions are stored as keys (see `version`)
+                if let Some(m) = missing {
+                    *m = J::String(crate::version::key(
+                        &m.as_str().map(String::from).unwrap_or_else(|| m.to_string()),
+                    ));
+                }
+                if let Some(f) = filter {
+                    *f = Arc::new(f.for_version(&d.name)?);
+                }
+            }
+            Kind::Composite { sources, .. } if sources.iter().any(|s| is_version(&s.field)) => {
+                return Err(EsError::unsupported("[composite] sources on [version] fields"));
+            }
+            Kind::MultiTerms { sources, .. } if sources.iter().any(|s| is_version(&s.field)) => {
+                return Err(EsError::unsupported("[multi_terms] on [version] fields"));
+            }
+            Kind::TopHits { sort, .. }
+                if sort
+                    .iter()
+                    .any(|s| matches!(&s.field, crate::search::SortField::Field(f) if is_version(f))) =>
+            {
+                return Err(EsError::unsupported("[top_hits] sorted on [version] fields"));
+            }
             Kind::Terms {
                 field, missing, filter, ..
             } if is_ip(field) => {
@@ -1165,6 +1217,37 @@ fn ip_field_check(d: &AggDef, f: &FieldDef) -> EsResult<()> {
         _ => return Ok(()),
     };
     Err(crate::ip::no_such_agg(&f.path, name))
+}
+
+/// Aggregations over `version` fields: those that count or group by the stored keys, which print them
+/// back as versions; numeric ones are refused as Elasticsearch refuses them, the others as not implemented.
+fn version_field_check(d: &AggDef, f: &FieldDef) -> EsResult<()> {
+    let numeric = match &d.kind {
+        Kind::Terms { .. } | Kind::Cardinality { .. } => return Ok(()),
+        Kind::Metric {
+            kind: MetricKind::ValueCount,
+            missing: None,
+            ..
+        } => return Ok(()),
+        Kind::Metric { kind, .. } => Some(match kind {
+            MetricKind::Sum => "sum",
+            MetricKind::Min => "min",
+            MetricKind::Max => "max",
+            MetricKind::Avg => "avg",
+            MetricKind::Stats | MetricKind::ValueCount => "stats",
+        }),
+        Kind::ExtStats { .. } => Some("extended_stats"),
+        Kind::Histogram { .. } => Some("histogram"),
+        Kind::Range { .. } => Some("range"),
+        _ => None,
+    };
+    Err(match numeric {
+        Some(name) => EsError::illegal(format!(
+            "Field [{}] of type [version] is not supported for aggregation [{name}]",
+            f.path
+        )),
+        None => EsError::unsupported(format!("aggregation [{}] on the [version] field [{}]", d.name, f.path)),
+    })
 }
 
 /// The value of an `ip_range` / `ip_prefix` aggregation's field in a row, with the values a multi-valued row
@@ -2390,6 +2473,8 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
         }
         if matches!(f.ty, FType::Ip) {
             ip_field_check(d, f)?;
+        } else if matches!(f.ty, FType::Version) {
+            version_field_check(d, f)?;
         } else if let FType::Range(kind) = &f.ty {
             range_field_check(d, f, kind)?;
         } else if matches!(f.ty, FType::DenseVector(_)) {
@@ -3095,7 +3180,11 @@ fn top_is_special(d: &AggDef, ctx: &ShardCtx<'_>, st: &SegState) -> bool {
                                 || !(f.ty.is_numeric()
                                     || matches!(
                                         f.ty,
-                                        FType::Keyword { .. } | FType::Ip | FType::Date { .. } | FType::Boolean
+                                        FType::Keyword { .. }
+                                            | FType::Ip
+                                            | FType::Version
+                                            | FType::Date { .. }
+                                            | FType::Boolean
                                     ))
                         }
                         None => true,
@@ -3878,7 +3967,9 @@ fn collect_primary(
                         Some(fd) => {
                             let dv = st.seg.dv(fd.col)?;
                             match &fd.ty {
-                                FType::Keyword { .. } | FType::Ip => crate::search::SK::S(dv.str(r).map(Arc::from)),
+                                FType::Keyword { .. } | FType::Ip | FType::Version => {
+                                    crate::search::SK::S(dv.str(r).map(Arc::from))
+                                }
                                 t if t.is_float() => {
                                     dv.f64(r)
                                         .map(crate::search::SK::F)
@@ -5014,6 +5105,9 @@ fn render(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                 match (&k, &fty) {
                     (TKey::S(s), Some(FType::Ip)) => {
                         o.insert("key".into(), J::String(crate::ip::key_text(s)));
+                    }
+                    (TKey::S(s), Some(FType::Version)) => {
+                        o.insert("key".into(), J::String(crate::version::text(s)));
                     }
                     (TKey::S(s), _) => {
                         o.insert("key".into(), J::String(s.to_string()));

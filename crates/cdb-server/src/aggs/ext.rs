@@ -591,6 +591,8 @@ pub(super) fn parse(kind: &str, name: &str, v: &J, subs: &[AggDef]) -> EsResult<
 /// How a metric of a `top_metrics` is read from its column.
 #[derive(Clone, Copy, PartialEq)]
 enum MetricCol {
+    /// `version` keys, printed as versions
+    Version,
     /// the average of the values, rounded: integers, dates, booleans
     Long,
     /// the average of the values
@@ -662,6 +664,7 @@ fn missing_key(missing: Option<&J>, f: Option<&FieldDef>) -> EsResult<Option<TKe
             let a = crate::ip::parse(s).ok_or_else(|| EsError::illegal(crate::ip::not_literal(s)))?;
             TKey::S(Arc::from(crate::ip::key(&a)))
         }
+        (J::String(s), Some(FType::Version)) => TKey::S(Arc::from(crate::version::key(s))),
         (J::String(s), Some(FType::Date { format })) => {
             let opts = crate::datemath::DateOpts::new(Some(format), None).map_err(EsError::illegal)?;
             TKey::I(crate::datemath::resolve(&json!(s), false, &opts).map_err(EsError::illegal)?)
@@ -771,6 +774,7 @@ pub(super) fn prep(d: &AggDef, x: &XDef, ctx: &ShardCtx<'_>, st: &SegState) -> E
                     Some(f) => {
                         let how = match &f.ty {
                             FType::Ip => MetricCol::Addr,
+                            FType::Version => MetricCol::Version,
                             FType::Keyword { .. } => MetricCol::Term,
                             FType::Date { .. } | FType::Boolean => MetricCol::Long,
                             t if t.is_float() => MetricCol::Double,
@@ -878,6 +882,7 @@ fn sig_filter(def: &SigDef, f: &FieldDef, agg: &str) -> EsResult<Option<Arc<Term
         (None, _) => None,
         (Some(flt), FType::Keyword { .. }) => Some(flt.clone()),
         (Some(flt), FType::Ip) => Some(Arc::new(flt.for_ip(agg)?)),
+        (Some(flt), FType::Version) => Some(Arc::new(flt.for_version(agg)?)),
         (Some(flt), _) => {
             if matches!(flt.include, Some(TermSet::Pattern(_))) || matches!(flt.exclude, Some(TermSet::Pattern(_))) {
                 return Err(EsError::illegal(format!(
@@ -1204,6 +1209,9 @@ fn metric_values(xp: &XPrep, row: u32) -> Vec<TmVal> {
                 MetricCol::Addr => dv
                     .str(r)
                     .map_or(TmVal::Null, |k| TmVal::S(Arc::from(crate::ip::key_text(k)))),
+                MetricCol::Version => dv
+                    .str(r)
+                    .map_or(TmVal::Null, |k| TmVal::S(Arc::from(crate::version::text(k)))),
                 MetricCol::Long => {
                     let Some(first) = dv.i64(r).or_else(|| dv.f64(r).map(|f| f as i64)) else {
                         return TmVal::Null;
@@ -1915,6 +1923,9 @@ fn key_into(o: &mut Map<String, J>, k: &TKey, fty: Option<&FType>, format: Optio
         (TKey::S(s), Some(FType::Ip)) => {
             o.insert("key".into(), J::String(crate::ip::key_text(s)));
         }
+        (TKey::S(s), Some(FType::Version)) => {
+            o.insert("key".into(), J::String(crate::version::text(s)));
+        }
         (TKey::S(s), _) => {
             o.insert("key".into(), J::String(s.to_string()));
         }
@@ -2048,6 +2059,7 @@ pub(super) fn render(d: &AggDef, x: &XDef, s: XSt, cx: &RenderCx<'_>) -> EsResul
                 .iter()
                 .map(|(k, ..)| match (k, fty) {
                     (TKey::S(s), FType::Ip) => crate::ip::key_text(s),
+                    (TKey::S(s), FType::Version) => crate::version::text(s),
                     (TKey::S(s), _) => s.to_string(),
                     (TKey::I(i), FType::Date { .. }) => date_text(format, *i),
                     (TKey::I(i), FType::Boolean) => (*i != 0).to_string(),

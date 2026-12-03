@@ -1724,6 +1724,7 @@ fn core_value(f: &FieldDef, v: &J) -> EsResult<Option<Value>> {
             }
         })),
         FType::Ip => Some(Value::Str(crate::ip::query_key(v)?.into_bytes())),
+        FType::Version => Some(Value::Str(crate::version::key(&value_text(v)).into_bytes())),
         FType::Date { format } => crate::index::parse_date_as(v, format)
             .or_else(|| parse_date(v))
             .map(Value::I64),
@@ -1932,8 +1933,16 @@ impl<'a> ShardCtx<'a> {
                     FType::Ip => ip_term_pred(f, value).map(Some),
                     _ => Ok(core_value(f, value)?.map(|v| Pred::Eq(f.col, v))),
                 })?;
-                if need && matches!(f.ty, FType::Keyword { .. }) {
+                if need && matches!(f.ty, FType::Keyword { .. } | FType::Version) {
                     // term over keyword in query context: BM25 without norms (freq = 1, length = 1)
+                    // (a version is looked up by its key)
+                    let key;
+                    let value = if matches!(f.ty, FType::Version) {
+                        key = J::String(crate::version::key(&value_text(value)));
+                        &key
+                    } else {
+                        value
+                    };
                     let s = self.keyword_term_score(field, value, *boost)?;
                     let scores = Some(const_scores(&docs, rows, s));
                     return Ok(Res { docs, scores });
@@ -2001,6 +2010,9 @@ impl<'a> ShardCtx<'a> {
                                     Ok(Some(Value::Str(f.normalize(&value_text(v)).into_owned().into_bytes())))
                                 }
                                 FType::Ip => ip_bound(f, v),
+                                FType::Version => {
+                                    Ok(Some(Value::Str(crate::version::key(&value_text(v)).into_bytes())))
+                                }
                                 FType::Date { format } => {
                                     // without a `format` of its own the query reads dates as the field does
                                     let own;
@@ -3805,6 +3817,16 @@ impl<'a> ShardCtx<'a> {
         }
         if matches!(f.ty, FType::Keyword { .. }) {
             return self.keyword_rows(st, f, |dict| m.matches(dict).map(|c| c as u32).collect());
+        }
+        if matches!(f.ty, FType::Version) {
+            // the dictionary holds keys: the pattern runs over the versions they stand for
+            return self.keyword_rows(st, f, |dict| {
+                dict.iter()
+                    .enumerate()
+                    .filter(|(_, k)| m.is_match(&crate::version::text(k.as_ref())))
+                    .map(|(i, _)| i as u32)
+                    .collect()
+            });
         }
         Err(EsError::new(
             400,

@@ -2019,6 +2019,10 @@ impl Index {
                             J::String(s) => Val::S(crate::ip::key(&crate::ip::parse(s).ok_or_else(|| bad("ip"))?)),
                             _ => return Err(bad("ip")),
                         },
+                        FType::Version => match x {
+                            J::String(s) => Val::S(crate::version::key(s)),
+                            _ => return Err(bad("version")),
+                        },
                         t if t.is_integer() && !matches!(t, FType::Date { .. } | FType::Boolean) => {
                             let n = match x {
                                 J::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f.trunc() as i64)),
@@ -2603,7 +2607,7 @@ impl Index {
                         (true, false) => std::cmp::Ordering::Less,
                         (true, true) => {
                             let o = match &d.ty {
-                                FType::Keyword { .. } | FType::Ip => da
+                                FType::Keyword { .. } | FType::Ip | FType::Version => da
                                     .str(ra)
                                     .unwrap_or("")
                                     .as_bytes()
@@ -2704,7 +2708,7 @@ impl Index {
                 let mvs: Vec<Option<&Arc<MultiCol>>> = segs.iter().map(|st| st.seg.multi.get(&col)).collect();
                 let has_mv = mvs.iter().any(|m| m.is_some());
                 match ty {
-                    FType::Keyword { .. } | FType::Ip => {
+                    FType::Keyword { .. } | FType::Ip | FType::Version => {
                         let mut sv = StrVec::with_capacity(n, 0);
                         for &(si, r) in rows {
                             sv.push(dvs[si as usize].str(r as usize).unwrap_or("").as_bytes());
@@ -2984,7 +2988,7 @@ impl Index {
             let vref = (!valid.all()).then_some(&valid);
             let extra = extra_rows.get(&d.col);
             match &d.ty {
-                FType::Keyword { .. } | FType::Ip => {
+                FType::Keyword { .. } | FType::Ip | FType::Version => {
                     let mut s = StrVec::with_capacity(n, 0);
                     for v in vals {
                         s.push(match v {

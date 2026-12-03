@@ -1344,13 +1344,14 @@ fn key_sources(specs: &[SortSpec], ctx: &ShardCtx<'_>, st: &SegState) -> EsResul
                     };
                     let mv = if largest { multi.cloned() } else { None };
                     match (&f.ty, mv) {
-                        (FType::Ip, _) if s.missing_value.is_some() => {
+                        (FType::Ip | FType::Version, _) if s.missing_value.is_some() => {
                             return Err(EsError::illegal(format!(
                                 "not supported by this server: a custom [missing] value of a sort on field \
-                                 [{name}] of type [ip]; use [_first] or [_last]"
+                                 [{name}] of type [{}]; use [_first] or [_last]",
+                                f.ty.name()
                             )))
                         }
-                        (FType::Keyword { .. } | FType::Ip, mv) => {
+                        (FType::Keyword { .. } | FType::Ip | FType::Version, mv) => {
                             if matches!(f.ty, FType::Ip) {
                                 crate::ip::check_doc_values(f)?;
                             }
@@ -2475,15 +2476,18 @@ mod source_filter_tests {
     }
 }
 
-/// The sort positions (as bits) whose keys are `ip` keys in this index.
+/// The sort positions (as bits) whose keys are `ip` keys in this index, and (bits 64 and up) those whose
+/// keys are `version` keys.
 #[cold]
 #[inline(never)]
-fn ip_sort_mask(specs: &[SortSpec], mapping: &crate::mapping::Mapping) -> u64 {
+fn ip_sort_mask(specs: &[SortSpec], mapping: &crate::mapping::Mapping) -> u128 {
     let mut mask = 0;
     for (i, s) in specs.iter().enumerate().take(64) {
         if let SortField::Field(name) = &s.field {
-            if matches!(mapping.get(name).map(|f| &f.ty), Some(FType::Ip)) {
-                mask |= 1 << i;
+            match mapping.get(name).map(|f| &f.ty) {
+                Some(FType::Ip) => mask |= 1 << i,
+                Some(FType::Version) => mask |= 1 << (64 + i),
+                _ => {}
             }
         }
     }
@@ -2493,9 +2497,10 @@ fn ip_sort_mask(specs: &[SortSpec], mapping: &crate::mapping::Mapping) -> u64 {
 /// Sort values of a hit when some of them are `ip` keys: those are printed as addresses.
 #[cold]
 #[inline(never)]
-fn ip_sort_values(keys: &[SK], n: usize, mask: u64) -> J {
+fn ip_sort_values(keys: &[SK], n: usize, mask: u128) -> J {
     let one = |(i, k): (usize, &SK)| match k {
         SK::S(Some(s)) if i < 64 && mask >> i & 1 == 1 => J::String(crate::ip::key_text(s)),
+        SK::S(Some(s)) if i < 64 && mask >> (64 + i) & 1 == 1 => J::String(crate::version::text(s)),
         k => sort_value_json(k),
     };
     J::Array(keys.iter().take(n).enumerate().map(one).collect())
@@ -2512,7 +2517,8 @@ fn ip_after_keys(specs: &[SortSpec], after: &[SK], mapping: &crate::mapping::Map
     }
     let mut out = after.to_vec();
     for (i, k) in out.iter_mut().enumerate().take(64) {
-        if mask >> i & 1 == 0 {
+        let version = mask >> (64 + i) & 1 == 1;
+        if mask >> i & 1 == 0 && !version {
             continue;
         }
         let text = match k {
@@ -2522,6 +2528,10 @@ fn ip_after_keys(specs: &[SortSpec], after: &[SK], mapping: &crate::mapping::Map
             SK::F(x) => x.to_string(),
             SK::Score(x) => x.to_string(),
         };
+        if version {
+            *k = SK::S(Some(Arc::from(crate::version::key(&text))));
+            continue;
+        }
         let a = crate::ip::parse(&text).ok_or_else(|| EsError::illegal(crate::ip::not_literal(&text)))?;
         *k = SK::S(Some(Arc::from(crate::ip::key(&a))));
     }
@@ -3120,7 +3130,7 @@ pub(crate) fn fetch_in(
     // per target: which sort positions hold `ip` keys (resolved on the first hit of the target; only sorts
     // by a field can)
     let field_sorts = req.explicit_sort && specs.iter().any(|s| matches!(s.field, SortField::Field(_)));
-    let mut ip_sorts: Vec<Option<u64>> = vec![None; if field_sorts { targets.len() } else { 0 }];
+    let mut ip_sorts: Vec<Option<u128>> = vec![None; if field_sorts { targets.len() } else { 0 }];
     for c in page {
         let t = &targets[c.shard_idx];
         let st = &t.snap.segs[c.seg];

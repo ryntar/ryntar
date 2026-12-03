@@ -32,6 +32,8 @@ pub enum FType {
     GeoShape,
     /// IPv4/IPv6 address: a keyword column of fixed-width keys in address order (see `ip`)
     Ip,
+    /// A software version: a keyword column of keys in version order (see `version`)
+    Version,
     /// A range of numbers, dates or addresses: two columns, the inclusive bounds (see `ranges`)
     Range(crate::ranges::RangeKind),
     /// A vector: a column marking the documents that have one, the vectors in the segment's vector file
@@ -57,13 +59,14 @@ impl FType {
             FType::GeoPoint => "geo_point",
             FType::GeoShape => "geo_shape",
             FType::Ip => "ip",
+            FType::Version => "version",
             FType::Range(kind) => kind.name(),
             FType::DenseVector(_) => "dense_vector",
         }
     }
     /// Stored in a keyword (dictionary) column: keywords proper and `ip` keys.
     pub fn is_keyword_column(&self) -> bool {
-        matches!(self, FType::Keyword { .. } | FType::Ip)
+        matches!(self, FType::Keyword { .. } | FType::Ip | FType::Version)
     }
     pub fn is_integer(&self) -> bool {
         matches!(
@@ -374,6 +377,7 @@ impl Mapping {
             "geo_point" => FType::GeoPoint,
             "geo_shape" | "shape" => FType::GeoShape,
             "ip" => FType::Ip,
+            "version" => FType::Version,
             "flattened" => FType::Keyword { ignore_above: None },
             "token_count" => FType::Integer,
             "dense_vector" => FType::DenseVector(crate::vectors::parse_spec(path, v)?),
