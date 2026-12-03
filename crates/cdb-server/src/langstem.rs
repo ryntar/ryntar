@@ -743,6 +743,137 @@ impl IdStem {
     }
 }
 
+/// A step of an RSLP stemmer (Lucene's `RSLPStemmerBase`).
+struct RslpStep {
+    min: usize,
+    suffixes: Vec<Vec<char>>,
+    rules: Vec<RslpRule>,
+}
+
+struct RslpRule {
+    suffix: Vec<char>,
+    min: usize,
+    replacement: Vec<char>,
+    /// exceptions: whole words (`whole`) or word endings
+    exceptions: Vec<Vec<char>>,
+    whole: bool,
+}
+
+fn ends_with(s: &[char], len: usize, x: &[char]) -> bool {
+    len >= x.len() && &s[len - x.len()..len] == x
+}
+
+impl RslpStep {
+    fn apply(&self, s: &mut Vec<char>, len: usize) -> usize {
+        if len < self.min {
+            return len;
+        }
+        if !self.suffixes.is_empty() && !self.suffixes.iter().any(|x| ends_with(s, len, x)) {
+            return len;
+        }
+        for r in &self.rules {
+            if len < r.suffix.len() + r.min || !ends_with(s, len, &r.suffix) {
+                continue;
+            }
+            let excepted = if r.whole {
+                r.exceptions.iter().any(|e| e[..] == s[..len])
+            } else {
+                r.exceptions.iter().any(|e| ends_with(s, len, e))
+            };
+            if excepted {
+                continue;
+            }
+            let end = len - r.suffix.len();
+            s.truncate(end);
+            s.extend_from_slice(&r.replacement);
+            return end + r.replacement.len();
+        }
+        len
+    }
+}
+
+fn rslp_steps(data: &str) -> std::collections::HashMap<String, RslpStep> {
+    let chars = |x: &str| -> Vec<Vec<char>> {
+        x.split(',')
+            .filter(|y| !y.is_empty())
+            .map(|y| y.chars().collect())
+            .collect()
+    };
+    let mut steps = std::collections::HashMap::new();
+    let mut current: Option<(String, RslpStep, bool)> = None;
+    for line in data.lines().filter(|l| !l.starts_with('#')) {
+        let f: Vec<&str> = line.split('\t').collect();
+        match f[0] {
+            "S" => {
+                if let Some((n, st, _)) = current.take() {
+                    steps.insert(n, st);
+                }
+                let step = RslpStep {
+                    min: f[2].parse().unwrap_or(0),
+                    suffixes: chars(f[4]),
+                    rules: Vec::new(),
+                };
+                current = Some((f[1].to_string(), step, f[3] == "1"));
+            }
+            "R" => {
+                if let Some((_, st, set)) = current.as_mut() {
+                    st.rules.push(RslpRule {
+                        suffix: f[1].chars().collect(),
+                        min: f[2].parse().unwrap_or(0),
+                        replacement: f[3].chars().collect(),
+                        exceptions: chars(f[4]),
+                        whole: *set,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some((n, st, _)) = current {
+        steps.insert(n, st);
+    }
+    steps
+}
+
+/// `GalicianStemmer` (RSLP-based).
+pub fn galician(w: &str) -> String {
+    static STEPS: std::sync::OnceLock<std::collections::HashMap<String, RslpStep>> = std::sync::OnceLock::new();
+    let steps = STEPS.get_or_init(|| rslp_steps(include_str!("../data/rslp/galician.tsv")));
+    let mut s: Vec<char> = w.chars().collect();
+    let mut len = s.len();
+    if len == 0 {
+        return String::new();
+    }
+    let step = |name: &str, s: &mut Vec<char>, len: usize| steps.get(name).map_or(len, |st| st.apply(s, len));
+    len = step("Plural", &mut s, len);
+    len = step("Unification", &mut s, len);
+    len = step("Adverb", &mut s, len);
+    loop {
+        let old = len;
+        len = step("Augmentative", &mut s, len);
+        if len == old {
+            break;
+        }
+    }
+    let old = len;
+    len = step("Noun", &mut s, len);
+    if len == old {
+        len = step("Verb", &mut s, len);
+    }
+    len = step("Vowel", &mut s, len);
+    s[..len]
+        .iter()
+        .map(|c| match c {
+            'á' => 'a',
+            'é' | 'ê' => 'e',
+            'í' => 'i',
+            'ó' => 'o',
+            'ú' => 'u',
+            c => *c,
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

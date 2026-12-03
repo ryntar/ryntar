@@ -1,0 +1,338 @@
+# Lucene's galician.rslp (Apache-2.0), one step (S name min type suffixes) or rule (R suffix min replacement exceptions) a line
+S	Plural	3	1	s
+R	ns	1	n	luns,furatapóns,furatapons
+R	ós	3	ón	
+R	ões	3	ón	
+R	ães	1	ão	mães,magalhães
+R	ais	2	al	cais,tais,mais,pais,ademais
+R	áis	2	al	cáis,táis,máis,páis,ademáis
+R	éis	2	el	
+R	eis	2	el	
+R	óis	2	ol	escornabóis
+R	ois	2	ol	escornabois
+R	ís	2	il	país
+R	is	2	il	menfis,pais,kinguis
+R	les	2	l	ingles,marselles,montreales,senegales,manizales,móstoles,nápoles
+R	res	3	r	petres,henares,cáceres,baleares,linares,londres,mieres,miraflores,mércores,venres,pires
+R	ces	2	z	
+R	zes	2	z	
+R	ises	3	z	
+R	ás	1	al	más
+R	ses	2	s	
+R	s	2		barbadés,barcelonés,cantonés,gabonés,llanés,medinés,escocés,escocês,francês,barcelonês,cantonês,macramés,reves,barcelones,cantones,gabones,llanes,magallanes,medines,escoces,frances,xoves,martes,aliás,pires,lápis,cais,mais,mas,menos,férias,pêsames,crúcis,país,cangas,atenas,asturias,canarias,filipinas,honduras,molucas,caldas,mascareñas,micenas,covarrubias,psoas,óculos,nupcias,xoves,martes,llanes
+S	Unification	0	0	
+R	íssimo	5	ísimo	
+R	íssima	5	ísima	
+R	aço	4	azo	
+R	aça	4	aza	
+R	uça	4	uza	
+R	lhar	2	llar	
+R	lher	2	ller	
+R	lhor	2	llor	
+R	lho	1	llo	
+R	nhar	2	ñar	
+R	nhor	2	ñor	
+R	nho	1	ño	
+R	nha	1	ña	
+R	ário	3	ario	
+R	ária	3	aria	
+R	able	2	ábel	
+R	ável	2	ábel	
+R	ible	2	íbel	
+R	ível	2	íbel	
+R	çom	2	ción	
+R	agem	2	axe	
+R	age	2	axe	
+R	ão	3	ón	
+R	ao	1	án	
+R	au	1	án	
+R	om	3	ón	
+R	m	2	n	
+S	Adverb	0	0	
+R	mente	4		experimente,vehemente,sedimente
+S	Augmentative	0	1	
+R	dísimo	5		
+R	dísima	5		
+R	bilísimo	3		
+R	bilísima	3		
+R	ísimo	3		
+R	ísima	3		
+R	ésimo	3		
+R	ésima	3		
+R	érrimo	4		
+R	érrima	4		
+R	ana	2		argana,banana,choupana,espadana,faciana,iguana,lantana,macana,membrana,mesana,nirvana,obsidiana,palangana,pavana,persiana,pestana,porcelana,pseudomembrana,roldana,sábana,salangana,saragana,ventana
+R	án	3		ademán,bardán,barregán,corricán,curricán,faisán,furacán,fustán,gabán,gabián,galán,gañán,lavacán,mazán,mourán,rabadán,serán,serrán,tabán,titán,tobogán,verán,volcán,volován
+R	azo	4		abrazo,espazo,andazo,bagazo,balazo,bandazo,cachazo,carazo,denazo,engazo,famazo,lampreazo,pantocazo,pedazo,preñazo,regazo,ribazo,sobrazo,terrazo,trompazo
+R	aza	3		alcarraza,ameaza,baraza,broucaza,burgaza,cabaza,cachaza,calaza,carpaza,carraza,coiraza,colmaza,fogaza,famaza,labaza,liñaza,melaza,mordaza,paraza,pinaza,rabaza,rapaza,trancaza
+R	allo	4		traballo
+R	alla	4		
+R	arra	3		cigarra,cinzarra
+R	astro	3		balastro,bimbastro,canastro,retropilastro
+R	astra	3		banastra,canastra,contrapilastra,piastra,pilastra
+R	ázio	3		topázio
+R	elo	4		bacelo,barrelo,bicarelo,biquelo,boquelo,botelo,bouquelo,cacarelo,cachelo,cadrelo,campelo,candelo,cantelo,carabelo,carambelo,caramelo,cercelo,cerebelo,chocarelo,coitelo,conchelo,corbelo,cotobelo,couselo,destelo,desvelo,esfácelo,fandelo,fardelo,farelo,farnelo,flabelo,ganchelo,garfelo,involucelo,mantelo,montelo,outerelo,padicelo,pesadelo,pinguelo,piquelo,rampelo,rastrelo,restelo,tornecelo,trabelo,restrelo,portelo,ourelo,zarapelo
+R	eta	3		arqueta,atleta,avoceta,baioneta,baldeta,banqueta,barraganeta,barreta,borleta,buceta,caceta,calceta,caldeta,cambeta,canaleta,caneta,carreta,cerceta,chaparreta,chapeta,chareta,chincheta,colcheta,cometa,corbeta,corveta,cuneta,desteta,espeta,espoleta,estafeta,esteta,faceta,falanxeta,frasqueta,gaceta,gabeta,galleta,garabeta,gaveta,glorieta,lagareta,lambeta,lanceta,libreta,maceta,macheta,maleta,malleta,mareta,marreta,meseta,mofeta,muleta,peseta,planeta,raqueta,regreta,saqueta,veleta,vendeta,viñeta
+R	ete	3		alfinete,ariete,bacinete,banquete,barallete,barrete,billete,binguelete,birrete,bonete,bosquete,bufete,burlete,cabalete,cacahuete,cavinete,capacete,carrete,casarete,casete,chupete,clarinete,colchete,colete,capete,curupete,disquete,estilete,falsete,ferrete,filete,gallardete,gobelete,inglete,machete,miquelete,molete,mosquete,piquete,ribete,rodete,rolete,roquete,sorvete,vedete,vendete
+R	ica	3		andarica,botánica,botica,dialéctica,dinámica,física,formica,gráfica,marica,túnica
+R	ico	3		conico,acetifico,acidifico
+R	exo	3		arpexo,arquexo,asexo,axexo,azulexo,badexo,bafexo,bocexo,bosquexo,boubexo,cacarexo,carrexo,cascarexo,castrexo,convexo,cotexo,desexo,despexo,forcexo,gabexo,gargarexo,gorgolexo,inconexo,manexo,merexo,narnexo,padexo,patexo,sopexo,varexo
+R	exa	3		airexa,bandexa,carrexa,envexa,igrexa,larexa,patexa,presexa,sobexa
+R	idão	3		
+R	iño	3	o	camiño,cariño,comiño,golfiño,padriño,sobriño,viciño,veciño
+R	iña	3	a	camariña,campiña,entreliña,espiña,fariña,moriña,valiña
+R	ito	3		
+R	ita	3		
+R	oide	3		anaroide,aneroide,asteroide,axoide,cardioide,celuloide,coronoide,discoide,espermatozoide,espiroide,esquizoide,esteroide,glenoide,linfoide,hemorroide,melaloide,sacaroide,tetraploide,varioloide
+R	ola	3		aixola,ampola,argola,arola,arteríola,bandola,bítola,bractéola,cachola,carambola,carapola,carola,carrandiola,catrapola,cebola,centola,champola,chatola,cirola,cítola,consola,corola,empola,escarola,esmola,estola,fitola,florícola,garañola,gárgola,garxola,glicocola,góndola,mariola,marola,michola,pirola,rebola,rupícola,saxícola,sémola,tachola,tómbola
+R	olo	3		arrolo,babiolo,cacharolo,caixarolo,carolo,carramolo,cascarolo,cirolo,codrolo,correolo,cotrolo,desconsolo,rebolo,repolo,subsolo,tixolo,tómbolo,torolo,trémolo,vacúolo,xermolo,zócolo
+R	ote	3		aigote,alcaiote,barbarote,balote,billote,cachote,camarote,capote,cebote,chichote,citote,cocorote,escote,gañote,garrote,gavote,lamote,lapote,larapote,lingote,lítote,magote,marrote,matalote,pandote,paparote,rebote,tagarote,zarrote
+R	ota	3		asíntota,caiota,cambota,chacota,compota,creosota,curota,derrota,díspota,gamota,maniota,pelota,picota,pillota,pixota,queirota,remota
+R	cho	3		abrocho,arrocho,carocho,falucho,bombacho,borracho,mostacho
+R	cha	3		borracha,carracha,estacha,garnacha,limacha,remolacha,abrocha
+R	uco	4		caduco,estuco,fachuco,malluco,saluco,trabuco
+R	uzo	3		carriñouzo,fachuzo,mañuzo,mestruzo,tapuzo
+R	uza	3		barruza,chamuza,chapuza,charamuza,conduza,deduza,desluza,entreluza,induza,reluza,seduza,traduza,trasluza
+R	uxa	3		caramuxa,carrabouxa,cartuxa,coruxa,curuxa,gaturuxa,maruxa,meruxa,miruxa,moruxa,muruxa,papuxa,rabuxa,trouxa
+R	uxo	3		caramuxo,carouxo,carrabouxo,curuxo,debuxo,ganduxo,influxo,negouxo,pertuxo,refluxo
+R	ello	3		alborello,artello,botello,cachafello,calello,casarello,cazabello,cercello,cocerello,concello,consello,desparello,escaravello,espello,fedello,fervello,gagafello,gorrobello,nortello,pendello,troupello,trebello
+R	ella	3		alborella,bertorella,bocatella,botella,calella,cercella,gadella,grosella,lentella,movella,nocella,noitevella,parella,pelella,percebella,segorella,sabella
+S	Noun	0	0	
+R	dade	3		acridade,calidade
+R	ificar	2		
+R	eiro	3		agoireiro,bardalleiro,braseiro,barreiro,canteiro,capoeiro,carneiro,carteiro,cinceiro,faroleiro,mareiro,preguiceiro,quinteiro,raposeiro,retranqueiro,regueiro,sineiro,troleiro,ventureiro
+R	eira	3		cabeleira,canteira,cocheira,folleira,milleira
+R	ario	3		armario,calcario,lionario,salario
+R	aria	3		cetaria,coronaria,fumaria,linaria,lunaria,parietaria,saponaria,serpentaria
+R	ístico	3		balístico,ensaístico
+R	ista	3		batista,ciclista,fadista,operista,tenista,verista
+R	ado	2		grado,agrado
+R	ato	2		agnato
+R	ido	3		cándido,cândido,consolido,decidido,duvido,marido,rápido
+R	ida	3		bastida,dúbida,dubida,duvida,ermida,éxida,guarida,lapicida,medida,morida
+R	ída	3		
+R	ido	3		
+R	udo	3		estudo,escudo
+R	uda	3		
+R	ada	3		abada,alhada,allada,pitada
+R	dela	3		cambadela,cavadela,forcadela,erisipidela,mortadela,espadela,fondedela,picadela,arandela,candela,cordela,escudela,pardela
+R	ela	3		canela,capela,cotela,cubela,curupela,escarapela,esparrela,estela,fardela,flanela,fornela,franela,gabela,gamela,gavela,glumela,granicela,lamela,lapela,malvela,manela,manganela,mexarela,micela,mistela,novela,ourela,panela,parcela,pasarela,patamela,patela,paxarela,pipela,pitela,postela,pubela,restela,sabela,salmonela,secuela,sentinela,soldanela,subela,temoncela,tesela,tixela,tramela,trapela,varela,vitela,xanela,xestela
+R	ábel	2		afábel,fiábel
+R	íbel	2		críbel,imposíbel,posíbel,fisíbel,falíbel
+R	nte	3		alimente,adiante,acrescente,elefante,frequente,freqüente,gigante,instante,oriente,permanente,posante,possante,restaurante
+R	ncia	3		
+R	nza	3		
+R	acia	3		acracia,audacia,falacia,farmacia
+R	icia	3		caricia,delicia,ledicia,malicia,milicia,noticia,pericia,presbicia,primicia,regalicia,sevicia,tiricia
+R	iza	3		alvariza,baliza,cachiza,caniza,cañiza,carbaliza,carriza,chamariza,chapiza,fraguiza,latiza,longaniza,mañiza,nabiza,peliza,preguiza,rabiza
+R	exar	3		palmexar
+R	ación	2		aeración
+R	ición	3		condición,gornición,monición,nutrición,petición,posición,sedición,volición
+R	ción	3	t	
+R	sión	3	s	abrasión,alusión
+R	azón	2		armazón
+R	ón	3		abalón,acordeón,alción,aldrabón,alerón,aliñón,ambón,bombón,calzón,campón,canalón,cantón,capitón,cañón,centón,ciclón,collón,colofón,copón,cotón,cupón,petón,tirón,tourón,turón,unción,versión,zubón,zurrón
+R	ona	3		abandona,acetona,aleurona,amazona,anémona,bombona,cambona,carona,chacona,charamona,cincona,condona,cortisona,cretona,cretona,detona,estona,fitohormona,fregona,gerona,hidroquinona,hormona,lesiona,madona,maratona,matrona,metadona,monótona,neurona,pamplona,peptona,poltrona,proxesterona,quinona,quinona,silicona,sulfona
+R	oa	3		abandoa,madroa,barbacoa,estoa,airoa,eiroa,amalloa,ámboa,améndoa,anchoa,antinéboa,avéntoa,avoa,bágoa,balboa,bisavoa,boroa,canoa,caroa,comadroa,coroa,éngoa,espácoa,filloa,fírgoa,grañoa,lagoa,lanzoa,magoa,mámoa,morzoa,noiteboa,noraboa,parañoa,persoa,queiroa,rañoa,táboa,tataravoa,teiroa
+R	aco	3		
+R	aca	3		alpaca,barraca,bullaca,buraca,carraca,casaca,cavaca,cloaca,entresaca,ervellaca,espinaca,estaca,farraca,millaca,pastinaca,pataca,resaca,urraca,purraca
+R	al	4		afinal,animal,estatal,bisexual,bissexual,desleal,fiscal,formal,pessoal,persoal,liberal,postal,virtual,visual,pontual,puntual,homosexual,heterosexual
+R	dor	2		abaixador
+R	tor	3		autor,motor,pastor,pintor
+R	or	2		asesor,assessor,favor,mellor,melhor,redor,rigor,sensor,tambor,tumor
+R	ora	3		albacora,anáfora,áncora,apisoadora,ardora,ascospora,aurora,avéspora,bitácora,canéfora,cantimplora,catáfora,cepilladora,demora,descalcificadora,diáspora,empacadora,epífora,ecavadora,escora,eslora,espora,fotocompoñedora,fotocopiadora,grampadora,isícora,lavadora,lixadora,macrospora,madrépora,madrágora,masora,mellora,metáfora,microspora,milépora,milpéndora,nécora,oospora,padeadora,pasiflora,pécora,píldora,pólvora,ratinadora,rémora,retroescavadora,sófora,torradora,trémbora,uredospora,víbora,víncora,zoospora
+R	aría	3		libraría
+R	axe	3		aluaxe,amaraxe,amperaxe,bagaxe,balaxe,barcaxe,borraxe,bescaxe,cabotaxe,carraxe,cartilaxe,chantaxe,colaxe,coraxe,carruaxe,dragaxe,embalaxe,ensilaxe,epistaxe,fagundaxe,fichaxe,fogaxe,forraxe,fretaxe,friaxe,garaxe,homenaxe,leitaxe,liñaxe,listaxe,maraxe,marcaxe,maridaxe,masaxe,miraxe,montaxe,pasaxe,peaxe,portaxe,ramaxe,rebelaxe,rodaxe,romaxe,sintaxe,sondaxe,tiraxe,vantaxe,vendaxe,viraxe
+R	dizo	3		
+R	eza	3		alteza,beleza,fereza,fineza,vasteza,vileza
+R	ez	3		acidez,adultez,adustez,avidez,candidez,mudez,nenez,nudez,pomez
+R	engo	3		
+R	ego	3		corego,derrego,entrego,lamego,sarego,sartego
+R	oso	3		afanoso,algoso,caldoso,caloso,cocoso,ditoso,favoso,fogoso,lamoso,mecoso,mocoso,precioso,rixoso,venoso,viroso,xesoso
+R	osa	3		mucosa,glicosa,baldosa,celulosa,isoglosa,nitrocelulosa,levulosa,ortosa,pectosa,preciosa,sacarosa,serosa,ventosa
+R	ume	3		agrume,albume,alcume,batume,cacume,cerrume,chorume,churume,costume,curtume,estrume,gafume,legume,perfume,queixume,zarrume
+R	ura	3		albura,armadura,imatura,costura
+R	iñar	3		
+R	il	3		abril,alfil,anil,atril,badil,baril,barril,brasil,cadril,candil,cantil,carril,chamil,chancil,civil,cubil,dátil,difícil,dócil,edil,estéril,fácil,fráxil,funil,fusil,grácil,gradil,hábil,hostil,marfil
+R	esco	4		
+R	isco	4		
+R	ivo	3		pasivo,positivo,passivo,possessivo,posesivo,pexotarivo,relativo
+S	Verb	0	0	
+R	aba	2		
+R	abade	2		
+R	ábade	2		
+R	abamo	2		
+R	ábamo	2		
+R	aban	2		
+R	ache	2		
+R	ade	2		
+R	an	2		
+R	ando	2		
+R	ar	2		azar,bazar,patamar
+R	arade	2		
+R	aramo	2		
+R	arán	2		
+R	aran	2		
+R	árade	2		
+R	aría	2		
+R	ariade	2		
+R	aríade	2		
+R	arian	2		
+R	ariamo	2		
+R	aron	2		
+R	ase	2		
+R	asede	2		
+R	ásede	2		
+R	asemo	2		
+R	ásemo	2		
+R	asen	2		
+R	avan	2		
+R	aríamo	2		
+R	assen	2		
+R	ássemo	2		
+R	eríamo	2		
+R	êssemo	2		
+R	iríamo	3		
+R	íssemo	3		
+R	áramo	2		
+R	árei	2		
+R	aren	2		
+R	aremo	2		
+R	aríei	2		
+R	ássei	2		
+R	ávamo	2		
+R	êramo	1		
+R	eremo	1		
+R	eríei	1		
+R	êssei	1		
+R	íramo	3		
+R	iremo	3		
+R	iríei	3		
+R	íssei	3		
+R	issen	3		
+R	endo	1		
+R	indo	3		
+R	ondo	3		
+R	arde	2		
+R	arei	2		
+R	aria	2		
+R	armo	2		
+R	asse	2		
+R	aste	2		
+R	ávei	2		
+R	erão	1		
+R	erde	1		
+R	erei	1		
+R	êrei	1		
+R	eren	2		
+R	eria	1		
+R	ermo	1		
+R	este	1		faroeste,agreste
+R	íamo	1		
+R	ian	2		enfian,eloxian,ensaian
+R	irde	2		
+R	irei	3		admirei
+R	iren	3		
+R	iria	3		
+R	irmo	3		
+R	isse	3		
+R	iste	4		
+R	iava	1		ampliava
+R	amo	2		
+R	iona	3		
+R	ara	2		arara,prepara
+R	ará	2		alvará,bacará
+R	are	2		prepare
+R	ava	2		agrava
+R	emo	2		
+R	era	1		acelera,espera
+R	erá	1		
+R	ere	1		espere
+R	íei	1		
+R	in	3		
+R	imo	3		reprimo,intimo,íntimo,nimo,queimo,ximo
+R	ira	3		fronteira,sátira
+R	ído	3		
+R	irá	3		
+R	tizar	4		alfabetizar
+R	izar	3		organizar
+R	itar	5		acreditar,explicitar,estreitar
+R	ire	3		adquire
+R	omo	3		
+R	ai	2		
+R	ear	4		alardear,nuclear
+R	uei	3		
+R	uía	5	u	
+R	ei	3		
+R	er	1		éter,pier
+R	eu	1		chapeu
+R	ia	1		estória,fatia,acia,praia,elogia,mania,lábia,aprecia,polícia,arredia,cheia,ásia
+R	ir	3		
+R	iu	3		
+R	eou	5		
+R	ou	3		
+R	i	1		
+R	ede	1		rede,bípede,céspede,parede,palmípede,vostede,hóspede,adrede
+R	ei	3		
+R	en	2		
+R	erade	1		
+R	érade	1		
+R	eran	2		
+R	eramo	1		
+R	éramo	1		
+R	erán	1		
+R	ería	1		
+R	eriade	1		
+R	eríade	1		
+R	eriamo	1		
+R	erian	1		
+R	erían	1		
+R	eron	1		
+R	ese	1		
+R	esedes	1		
+R	ésedes	1		
+R	esemo	1		
+R	ésemo	1		
+R	esen	1		
+R	êssede	1		
+R	ía	1		
+R	iade	1		
+R	íade	1		
+R	iamo	1		
+R	ían	1		
+R	iche	1		
+R	ide	1		
+R	irade	3		
+R	írade	3		
+R	iramo	3		
+R	irán	3		
+R	iría	3		
+R	iriade	3		
+R	iríade	3		
+R	iriamo	3		
+R	irian	3		
+R	irían	3		
+R	iron	3		
+R	ise	3		
+R	isede	3		
+R	ísede	3		
+R	isemo	3		
+R	ísemo	3		
+R	isen	3		
+R	íssede	3		
+R	tizar	3		alfabetizar
+R	ondo	3		
+S	Vowel	0	0	
+R	gue	2	g	azougue,dengue,merengue,nurague,merengue,rengue
+R	que	2	c	alambique,albaricoque,abaroque,alcrique,almadraque,almanaque,arenque,arinque,baduloque,ballestrinque,betoque,bivaque,bloque,bodaque,bosque,breque,buque,cacique,cheque,claque,contradique,coque,croque,dique,duque,enroque,espeque,estoque,estoraque,estraloque,estrinque,milicroque,monicreque,orinque,arinque,palenque,parque,penique,picabeque,pique,psique,raque,remolque,xeque,repenique,roque,sotobosque,tabique,tanque,toque,traque,truque,vivaque,xaque
+R	a	3		amasadela,cerva
+R	e	3		marte
+R	o	3		barro,fado,cabo,libro,cervo
+R	â	3		
+R	ã	3		amanhã,arapuã,fã,divã,manhã
+R	ê	3		
+R	ô	3		
+R	á	3		
+R	é	3		
+R	ó	3		
+R	i	3		

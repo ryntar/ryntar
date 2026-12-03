@@ -164,7 +164,7 @@ Left: making `geo_bounds` / `geo_centroid` print the reference's numbers (it agg
   the `regex` crate has none), and so is `uri_parts`.
 * Text analysis: danish, dutch, finnish, french, hungarian, italian, norwegian, portuguese, romanian, swedish
   and an exact cjk analyzer were added (with the `cjk_bigram` and `elision` filters; they match ES token for
-  token), and bulgarian, czech, latvian, indonesian. Still missing: greek, persian, sorani, bengali, galician,
+  token), and bulgarian, czech, latvian, indonesian, galician. Still missing: greek, persian, sorani, bengali,
   brazilian, and the Snowball languages rust-stemmers lacks (catalan, basque, armenian, irish, estonian,
   lithuanian, serbian), which are refused; user dictionaries for `kuromoji` / `nori`, the ICU
   tokenizer on rare characters (about 8,700 code points differ).

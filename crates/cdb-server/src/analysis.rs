@@ -999,6 +999,14 @@ pub fn builtin(name: &str) -> Option<Analyzer> {
                 Filter::Stem(crate::langstem::indonesian),
             ],
         ),
+        "galician" => std_analyzer(
+            name,
+            vec![
+                Filter::Lowercase,
+                stop_words(Language::Galician),
+                Filter::Stem(crate::langstem::galician),
+            ],
+        ),
         "portuguese" => std_analyzer(
             name,
             vec![
