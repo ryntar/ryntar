@@ -17,6 +17,11 @@ fn fmix64(mut k: u64) -> u64 {
 
 /// MurmurHash3 x64_128, seed 0, first half (h1) — like `MurmurHash3.hash128(...).h1` in ES.
 pub fn murmur3_128_h1(data: &[u8]) -> u64 {
+    murmur3_128(data).0
+}
+
+/// MurmurHash3 x64_128, seed 0: (h1, h2).
+pub fn murmur3_128(data: &[u8]) -> (u64, u64) {
     const C1: u64 = 0x87c3_7b91_1142_53d5;
     const C2: u64 = 0x4cf5_ad43_2745_937f;
     let (mut h1, mut h2) = (0u64, 0u64);
@@ -64,7 +69,9 @@ pub fn murmur3_128_h1(data: &[u8]) -> u64 {
     h2 = h2.wrapping_add(h1);
     h1 = fmix64(h1);
     h2 = fmix64(h2);
-    h1.wrapping_add(h2)
+    h1 = h1.wrapping_add(h2);
+    h2 = h2.wrapping_add(h1);
+    (h1, h2)
 }
 
 /// `com.carrotsearch.hppc.BitMixer.mix64` — hash of numeric values in the cardinality aggregation.

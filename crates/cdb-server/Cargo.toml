@@ -38,6 +38,10 @@ icu_properties = "2"
 zerotrie = "0.2"
 # time zones: the IANA database is compiled in, so named zones work without system tzdata (Alpine image)
 jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-bundle-always"] }
+sha1 = "0.10"
+sha2 = "0.10"
+md-5 = "0.10"
+base64 = "0.22"
 
 [lints]
 workspace = true

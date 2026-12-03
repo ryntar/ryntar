@@ -223,9 +223,47 @@ fn read<'a>(doc: &'a J, field: &str, ignore_missing: bool) -> EsResult<Option<&'
     match get(doc, field) {
         Some(J::Null) | None if ignore_missing => Ok(None),
         Some(J::Null) => Err(failed(format!("field [{field}] is null, cannot process it."))),
-        None => Err(failed(format!("field [{field}] not present as part of path [{field}]"))),
+        None => Err(missing_field(doc, field)),
         Some(v) => Ok(Some(v)),
     }
+}
+
+/// `IngestDocument`'s error for a path that is not there: it names the first part of the path that is
+/// missing.
+fn missing_field(doc: &J, path: &str) -> EsError {
+    let (meta, parts) = locate(path);
+    let mut cur = if meta { doc } else { &doc["_source"] };
+    for p in parts {
+        cur = match cur {
+            J::Object(o) => match o.get(p) {
+                Some(v) => v,
+                None => return failed(format!("field [{p}] not present as part of path [{path}]")),
+            },
+            J::Array(a) => match p.parse::<usize>() {
+                Err(_) => {
+                    return failed(format!(
+                        "[{p}] is not an integer, cannot be used as an index as part of path [{path}]"
+                    ))
+                }
+                Ok(i) => match a.get(i) {
+                    Some(v) => v,
+                    None => {
+                        return failed(format!(
+                            "[{i}] is out of bounds for array with length [{}] as part of path [{path}]",
+                            a.len()
+                        ))
+                    }
+                },
+            },
+            other => {
+                return failed(format!(
+                    "cannot resolve [{p}] from object of type [{}] as part of path [{path}]",
+                    java_type(other)
+                ))
+            }
+        };
+    }
+    failed(format!("field [{path}] not present as part of path [{path}]"))
 }
 
 /// Applies `f` to a string field (or to each string of an array), writing to `target_field`.
@@ -486,7 +524,11 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             let field = render(need_str(kind, cfg, "field")?, doc);
             let value = match (cfg.get("value"), opt_str(cfg, "copy_from")) {
                 (Some(v), None) => render_value(v, doc),
-                (None, Some(from)) => get(doc, from).cloned().unwrap_or(J::Null),
+                (None, Some(from)) => match get(doc, from) {
+                    Some(v) => v.clone(),
+                    None if flag(cfg, "ignore_empty_value", false) => J::Null,
+                    None => return Err(missing_field(doc, from)),
+                },
                 _ => return Err(bad("[value] required property is missing")),
             };
             if !flag(cfg, "override", true) && get(doc, &field).is_some_and(|v| !v.is_null()) {
@@ -526,7 +568,7 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             for f in fields {
                 let f = render(&f, doc);
                 if remove(doc, &f).is_none() && !ignore_missing {
-                    return Err(failed(format!("field [{f}] not present as part of path [{f}]")));
+                    return Err(missing_field(doc, &f));
                 }
             }
         }
@@ -639,8 +681,7 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
         "join" => {
             let field = need_str(kind, cfg, "field")?;
             let sep = need_str(kind, cfg, "separator")?;
-            let v = get(doc, field)
-                .ok_or_else(|| failed(format!("field [{field}] not present as part of path [{field}]")))?;
+            let v = get(doc, field).ok_or_else(|| missing_field(doc, field))?;
             let a = v.as_array().ok_or_else(|| {
                 failed(format!(
                     "field [{field}] of type [{}] cannot be cast to [java.util.List]",
@@ -662,7 +703,15 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                 other => vec![other],
             };
             let mut list = match get(doc, &field) {
-                None | Some(J::Null) => Vec::new(),
+                None => {
+                    // a path through a value that is not an object cannot be appended to
+                    let e = missing_field(doc, &field);
+                    if e.reason.starts_with("cannot resolve") {
+                        return Err(e);
+                    }
+                    Vec::new()
+                }
+                Some(J::Null) => Vec::new(),
                 Some(J::Array(a)) => a.clone(),
                 Some(other) => vec![other.clone()],
             };
@@ -683,9 +732,7 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                 .iter()
                 .filter_map(|x| x.as_str())
                 .collect();
-            let v = get(doc, field)
-                .cloned()
-                .ok_or_else(|| failed(format!("field [{field}] not present as part of path [{field}]")))?;
+            let v = get(doc, field).cloned().ok_or_else(|| missing_field(doc, field))?;
             let zone = match opt_str(cfg, "timezone") {
                 Some(z) => crate::tz::Zone::parse(z).ok_or_else(|| failed(format!("unknown time-zone ID: {z}")))?,
                 None => crate::tz::Zone::UTC,
@@ -937,8 +984,7 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
         "sort" => {
             let field = need_str(kind, cfg, "field")?;
             let desc = opt_str(cfg, "order") == Some("desc");
-            let v = get(doc, field)
-                .ok_or_else(|| failed(format!("field [{field}] not present as part of path [{field}]")))?;
+            let v = get(doc, field).ok_or_else(|| missing_field(doc, field))?;
             let mut a = v.as_array().cloned().ok_or_else(|| {
                 failed(format!(
                     "field [{field}] of type [{}] cannot be cast to [java.util.List]",
@@ -1006,11 +1052,336 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                 remove(doc, field);
             }
         }
+        "community_id" => {
+            let ignore = flag(cfg, "ignore_missing", true);
+            let name =
+                |key: &str, default: &'static str| -> String { opt_str(cfg, key).unwrap_or(default).to_string() };
+            // `IngestDocument.getFieldValue`: a missing field fails unless ignored; null is no value
+            let field = |key: &str, default: &'static str, ignore: bool| -> EsResult<Option<J>> {
+                let f = name(key, default);
+                match get(doc, &f) {
+                    None if !ignore => Err(missing_field(doc, &f)),
+                    None | Some(J::Null) => Ok(None),
+                    Some(v) => Ok(Some(v.clone())),
+                }
+            };
+            let src = field("source_ip", "source.ip", ignore)?;
+            let dst = field("destination_ip", "destination.ip", ignore)?;
+            let iana = field("iana_number", "network.iana_number", true)?;
+            let icmp_type = field("icmp_type", "icmp.type", true)?;
+            let icmp_code = field("icmp_code", "icmp.code", true)?;
+            let flow = match (src, dst) {
+                (Some(s), Some(d)) => {
+                    let as_str = |v: &J, key: &str, default: &'static str| -> EsResult<String> {
+                        v.as_str().map(String::from).ok_or_else(|| {
+                            failed(format!(
+                                "field [{}] of type [{}] cannot be cast to [java.lang.String]",
+                                name(key, default),
+                                java_type(v)
+                            ))
+                        })
+                    };
+                    let transport = match iana {
+                        Some(v) => Some(v),
+                        None => field("transport", "network.transport", ignore)?,
+                    };
+                    match transport {
+                        None => None,
+                        Some(t) => Some(community_flow(
+                            &as_str(&s, "source_ip", "source.ip")?,
+                            &as_str(&d, "destination_ip", "destination.ip")?,
+                            &t,
+                            || field("source_port", "source.port", ignore),
+                            || field("destination_port", "destination.port", ignore),
+                            icmp_type.as_ref(),
+                            icmp_code.as_ref(),
+                        )?),
+                    }
+                }
+                _ => None,
+            };
+            match flow {
+                None if ignore => return Ok(Step::Next),
+                None => return Err(failed("unable to construct flow from document")),
+                Some(bytes) => {
+                    let seed = cfg.get("seed").and_then(|x| x.as_i64()).unwrap_or(0) as u16;
+                    let mut data = seed.to_be_bytes().to_vec();
+                    data.extend_from_slice(&bytes);
+                    use base64::Engine as _;
+                    use sha2::Digest as _;
+                    let id = format!(
+                        "1:{}",
+                        base64::engine::general_purpose::STANDARD.encode(sha1::Sha1::digest(&data))
+                    );
+                    set(doc, &name("target_field", "network.community_id"), J::String(id))?;
+                }
+            }
+        }
+        "fingerprint" => {
+            let fields = fingerprint_fields(cfg)?;
+            let method = opt_str(cfg, "method").unwrap_or("SHA-1");
+            let mut buf: Vec<u8> = opt_str(cfg, "salt").unwrap_or("").as_bytes().to_vec();
+            let mut stack: Vec<FpItem> = Vec::new();
+            for f in fields.iter().rev() {
+                match read(doc, f, true)? {
+                    Some(v) if !v.is_null() => stack.push(FpItem::Value(v.clone())),
+                    _ if ignore_missing => {}
+                    _ => return Err(failed(format!("missing field [{f}] when calculating fingerprint"))),
+                }
+            }
+            while let Some(item) = stack.pop() {
+                match item {
+                    FpItem::Entry(k, v) => {
+                        buf.push(0);
+                        buf.extend_from_slice(k.as_bytes());
+                        stack.push(FpItem::Value(v));
+                    }
+                    FpItem::Value(J::Array(a)) => stack.extend(a.into_iter().rev().map(FpItem::Value)),
+                    FpItem::Value(J::Object(o)) => {
+                        let mut e: Vec<(String, J)> = o.into_iter().collect();
+                        e.sort_by(|a, b| java_cmp(&a.0, &b.0));
+                        stack.extend(e.into_iter().rev().map(|(k, v)| FpItem::Entry(k, v)));
+                    }
+                    FpItem::Value(v) => {
+                        buf.push(0);
+                        fp_bytes(&v, &mut buf);
+                    }
+                }
+            }
+            let digest = fp_digest(method, &buf)?;
+            use base64::Engine as _;
+            set(
+                doc,
+                opt_str(cfg, "target_field").unwrap_or("fingerprint"),
+                J::String(base64::engine::general_purpose::STANDARD.encode(digest)),
+            )?;
+        }
         other => {
             return Err(bad(format!("No processor type exists with name [{other}]")));
         }
     }
     Ok(Step::Next)
+}
+
+/// Java's class name of a JSON value, as Jackson maps it.
+fn java_type(v: &J) -> &'static str {
+    match v {
+        J::Bool(_) => "java.lang.Boolean",
+        J::Number(n) if n.as_i64().is_some_and(|i| i32::try_from(i).is_ok()) => "java.lang.Integer",
+        J::Number(n) if n.is_i64() || n.is_u64() => "java.lang.Long",
+        J::Number(_) => "java.lang.Double",
+        J::Array(_) => "java.util.ArrayList",
+        J::Object(_) => "java.util.LinkedHashMap",
+        _ => "java.lang.String",
+    }
+}
+
+/// `parseIntFromObjectOrString` of the community ID processor.
+fn community_int(v: Option<&J>, what: &str) -> EsResult<i64> {
+    match v {
+        None => Ok(0),
+        Some(J::Number(n)) => Ok(n
+            .as_i64()
+            .map_or_else(|| n.as_f64().unwrap_or(0.0) as i32 as i64, |i| i as i32 as i64)),
+        Some(J::String(s)) => s
+            .parse::<i32>()
+            .map(i64::from)
+            .map_err(|_| failed(format!("unable to parse {what} [{s}]"))),
+        Some(other) => Err(failed(format!("unable to parse {what} [{}]", text(other)))),
+    }
+}
+
+/// The bytes a community ID hashes (after the seed): the two endpoints in order, the protocol, the ports.
+fn community_flow(
+    src: &str,
+    dst: &str,
+    transport: &J,
+    src_port: impl Fn() -> EsResult<Option<J>>,
+    dst_port: impl Fn() -> EsResult<Option<J>>,
+    icmp_type: Option<&J>,
+    icmp_code: Option<&J>,
+) -> EsResult<Vec<u8>> {
+    let ip = |s: &str| -> EsResult<Vec<u8>> {
+        match s.parse::<std::net::IpAddr>() {
+            Ok(std::net::IpAddr::V4(a)) => Ok(a.octets().to_vec()),
+            Ok(std::net::IpAddr::V6(a)) => Ok(match a.to_ipv4_mapped() {
+                Some(v4) => v4.octets().to_vec(),
+                None => a.octets().to_vec(),
+            }),
+            Err(_) => Err(failed(format!("'{s}' is not an IP string literal."))),
+        }
+    };
+    let (a, b) = (ip(src)?, ip(dst)?);
+    let proto: i64 = match transport {
+        J::Number(n) => n.as_i64().unwrap_or(0) as i32 as i64,
+        J::String(s) => match s.to_lowercase().as_str() {
+            "icmp" => 1,
+            "igmp" => 2,
+            "tcp" => 6,
+            "udp" => 17,
+            "gre" => 47,
+            "ipv6-icmp" | "icmpv6" => 58,
+            "eigrp" => 88,
+            "ospf" => 89,
+            "pim" => 103,
+            "sctp" => 132,
+            other => other
+                .parse::<i32>()
+                .map(i64::from)
+                .map_err(|_| failed(format!("could not convert string [{s}] to transport protocol")))?,
+        },
+        other => {
+            return Err(failed(format!(
+                "could not convert value of type [{}] to transport protocol",
+                java_type(other)
+            )))
+        }
+    };
+    if !(0..255).contains(&proto) {
+        return Err(failed(format!("invalid transport protocol number [{proto}]")));
+    }
+    let icmp = proto == 1 || proto == 58;
+    let ported = matches!(proto, 6 | 17 | 132) || icmp;
+    let (mut sp, mut dp) = (0i64, 0i64);
+    let mut one_way = false;
+    if matches!(proto, 6 | 17 | 132) {
+        let v = src_port()?;
+        sp = community_int(v.as_ref(), "source port")?;
+        if !(1..=65535).contains(&sp) {
+            return Err(failed(format!(
+                "invalid source port [{}]",
+                v.as_ref().map_or("null".into(), text)
+            )));
+        }
+        let v = dst_port()?;
+        dp = community_int(v.as_ref(), "destination port")?;
+        if !(1..=65535).contains(&dp) {
+            return Err(failed(format!(
+                "invalid destination port [{}]",
+                v.as_ref().map_or("null".into(), text)
+            )));
+        }
+    } else if icmp {
+        let t = community_int(icmp_type, "icmp type")?;
+        let c = community_int(icmp_code, "icmp code")?;
+        let equivalent = if proto == 58 {
+            match t {
+                128 => Some(129),
+                129 => Some(128),
+                133 => Some(134),
+                134 => Some(133),
+                135 => Some(136),
+                136 => Some(135),
+                130 => Some(131),
+                131 => Some(130),
+                139 => Some(140),
+                140 => Some(139),
+                144 => Some(145),
+                145 => Some(144),
+                _ => None,
+            }
+        } else {
+            match t {
+                8 => Some(0),
+                0 => Some(8),
+                9 => Some(10),
+                10 => Some(9),
+                13 => Some(14),
+                14 => Some(13),
+                15 => Some(16),
+                16 => Some(15),
+                17 => Some(18),
+                18 => Some(17),
+                _ => None,
+            }
+        };
+        one_way = equivalent.is_none();
+        sp = t;
+        dp = equivalent.unwrap_or(c);
+    }
+    let big = |x: &[u8]| -> u128 { x.iter().fold(0u128, |acc, b| (acc << 8) | *b as u128) };
+    let ordered = big(&a) < big(&b) || (big(&a) == big(&b) && sp < dp);
+    let keep = ordered || (icmp && one_way);
+    let mut out = Vec::new();
+    let (first, second, p1, p2) = if keep { (&a, &b, sp, dp) } else { (&b, &a, dp, sp) };
+    out.extend_from_slice(first);
+    out.extend_from_slice(second);
+    out.push(proto as u8);
+    out.push(0);
+    if ported {
+        let port = |p: i64| -> EsResult<[u8; 2]> {
+            u16::try_from(p)
+                .map(u16::to_be_bytes)
+                .map_err(|_| failed(format!("number [{p}] must be a value between 0 and 65535")))
+        };
+        out.extend_from_slice(&port(p1)?);
+        out.extend_from_slice(&port(p2)?);
+    }
+    Ok(out)
+}
+
+enum FpItem {
+    Value(J),
+    Entry(String, J),
+}
+
+/// Java's `String.compareTo`: by UTF-16 code units.
+fn java_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    a.encode_utf16().cmp(b.encode_utf16())
+}
+
+/// The `fields` of a `fingerprint` processor, sorted as ES sorts them.
+fn fingerprint_fields(cfg: &J) -> EsResult<Vec<String>> {
+    let mut fields: Vec<String> = match cfg.get("fields") {
+        Some(J::Array(a)) => a.iter().map(text).collect(),
+        Some(J::String(s)) => vec![s.clone()],
+        _ => vec![],
+    };
+    if fields.is_empty() {
+        return Err(bad("[fields] must specify at least one field"));
+    }
+    fields.sort_by(|a, b| java_cmp(a, b));
+    Ok(fields)
+}
+
+/// `FingerprintProcessor.toBytes` of a JSON value: as the Java object Jackson would make of it.
+fn fp_bytes(v: &J, out: &mut Vec<u8>) {
+    match v {
+        J::String(s) => out.extend_from_slice(s.as_bytes()),
+        J::Bool(b) => out.push(if *b { 1 } else { 2 }),
+        J::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                match i32::try_from(i) {
+                    Ok(i) => out.extend_from_slice(&i.to_le_bytes()),
+                    Err(_) => out.extend_from_slice(&i.to_le_bytes()),
+                }
+            } else if let Some(f) = n.as_f64() {
+                out.extend_from_slice(&f.to_bits().to_le_bytes());
+            }
+        }
+        _ => {}
+    }
+}
+
+fn fp_digest(method: &str, data: &[u8]) -> EsResult<Vec<u8>> {
+    use sha2::Digest as _;
+    Ok(match method {
+        "MD5" => md5::Md5::digest(data).to_vec(),
+        "SHA-1" => sha1::Sha1::digest(data).to_vec(),
+        "SHA-256" => sha2::Sha256::digest(data).to_vec(),
+        "SHA-512" => sha2::Sha512::digest(data).to_vec(),
+        "MurmurHash3" => {
+            let (h1, h2) = crate::hll::murmur3_128(data);
+            let mut v = h1.to_be_bytes().to_vec();
+            v.extend_from_slice(&h2.to_be_bytes());
+            v
+        }
+        other => {
+            return Err(bad(format!(
+                "[method] [{other}] must be one of the supported hash methods [MD5,SHA-1,SHA-256,SHA-512,MurmurHash3]"
+            )))
+        }
+    })
 }
 
 fn grok_definitions(cfg: &J) -> std::collections::HashMap<String, String> {
@@ -1135,7 +1506,9 @@ fn run_pipeline(pipeline: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
     }
 }
 
-const KNOWN: [&str; 28] = [
+const KNOWN: [&str; 30] = [
+    "community_id",
+    "fingerprint",
     "grok",
     "uri_parts",
     "set",
@@ -1214,14 +1587,35 @@ fn validate(def: &J) -> EsResult<()> {
                 "foreach" => &["field", "processor"],
                 "grok" => &["field", "patterns"],
                 "uri_parts" => &["field"],
+                "fingerprint" => &["fields"],
                 _ => &[],
             };
             if let Some(missing) = required.iter().find(|k| cfg.get(**k).is_none_or(|v| v.is_null())) {
                 let mut e = bad(format!("[{missing}] required property is missing"));
-                if kind == "grok" {
+                if kind == "grok" || kind == "fingerprint" {
                     e.extra.push(("property_name".into(), J::String(missing.to_string())));
                 }
                 return Err(e.with_processor(kind));
+            }
+            if kind == "fingerprint" {
+                let property = |name: &'static str| {
+                    move |mut e: EsError| {
+                        e.extra.push(("property_name".into(), J::String(name.to_string())));
+                        e.with_processor("fingerprint")
+                    }
+                };
+                fingerprint_fields(cfg).map_err(property("fields"))?;
+                fp_digest(opt_str(cfg, "method").unwrap_or("SHA-1"), &[]).map_err(property("method"))?;
+            }
+            if kind == "community_id" {
+                if let Some(seed) = cfg.get("seed") {
+                    let n = seed.as_i64().or_else(|| seed.as_str().and_then(|x| x.parse().ok()));
+                    if !n.is_some_and(|n| (0..=65535).contains(&n)) {
+                        let mut e = bad("[seed] must be a value between 0 and 65535");
+                        e.extra.push(("property_name".into(), J::String("seed".into())));
+                        return Err(e.with_processor(kind));
+                    }
+                }
             }
             if kind == "grok" {
                 let custom = grok_definitions(cfg);
