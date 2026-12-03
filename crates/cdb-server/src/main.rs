@@ -52,6 +52,7 @@ mod search;
 mod smartcn;
 mod snapshot;
 mod spans;
+mod sql;
 mod stem;
 mod suggest;
 mod tasks;

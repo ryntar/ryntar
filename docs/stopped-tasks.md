@@ -110,7 +110,14 @@ Left: making `geo_bounds` / `geo_centroid` print the reference's numbers (it agg
   `index.lifecycle.*` settings are refused; `in_use_by` is always empty.
 * APIs: the `phrase` suggester (`completion` and `term` are done, 2026-12-03, `suggest.rs`,
   `scripts/compat/completion.txt`, `term-suggest.txt`; refused: completion `fuzzy`, `regex`, `contexts`,
-  analyzers other than `simple`; `term` on keyword fields), `_sql`, `_eql`.
+  analyzers other than `simple`; `term` on keyword fields), `_eql`.
+  `_sql` in part (2026-12-03, `sql.rs`, `scripts/compat/sql.txt`): `SELECT` of columns, `*` and `COUNT`/`SUM`/
+  `AVG`/`MIN`/`MAX` (`COUNT(DISTINCT)`), `WHERE` (comparisons, `AND`/`OR`/`NOT`, `IS NULL`, `LIKE`, `IN`,
+  `BETWEEN`, `MATCH`, `QUERY`), `GROUP BY` columns, `HAVING`, `ORDER BY`, `LIMIT`; formats json, txt, csv.
+  Refused: cursors (results over `fetch_size`), scalar functions, arithmetic, `CAST`, joins, subqueries,
+  `SHOW`/`DESCRIBE`, `params`, `filter`, `columnar`, `_sql/translate`, time zones other than UTC. Known
+  differences: Elasticsearch adds a `cursor` to some grouped results; `NOT <boolean column>` works here where
+  Elasticsearch fails with 500.
   Data streams in part (2026-12-03, `datastream.rs`, `scripts/compat/data-streams.txt`): auto-creation from a
   template with `data_stream`, `PUT/GET/DELETE _data_stream`, create-only writes with `@timestamp`, reads over
   all backing indices, `_rollover` without conditions. Refused: rollover conditions, alias rollover, data

@@ -1,0 +1,27 @@
+!DELETE /sq
+!PUT /sq {"mappings":{"properties":{"name":{"type":"keyword"},"t":{"type":"text","fields":{"k":{"type":"keyword"}}},"n":{"type":"long"},"x":{"type":"double"},"d":{"type":"date"},"b":{"type":"boolean"}}}}
+!PUT /sq/_doc/1 {"name":"a","t":"hello world","n":1,"x":1.5,"d":"2026-01-01T00:00:00Z","b":true}
+!PUT /sq/_doc/2 {"name":"b","t":"bye","n":2,"x":2.5,"d":"2026-01-02","b":false}
+!PUT /sq/_doc/3?refresh=true {"name":"a","n":3}
+POST /_sql {"query":"SELECT * FROM sq ORDER BY n"}
+POST /_sql {"query":"SELECT name, n FROM sq WHERE n > 1 ORDER BY n DESC LIMIT 5"}
+POST /_sql {"query":"SELECT name, COUNT(*) AS c, SUM(n), AVG(x), MAX(d) FROM sq GROUP BY name"}
+POST /_sql {"query":"SELECT name, COUNT(*) c FROM sq GROUP BY name HAVING COUNT(*) > 1"}
+POST /_sql {"query":"SELECT name, MIN(n) FROM sq GROUP BY name ORDER BY MIN(n) DESC"}
+POST /_sql {"query":"SELECT COUNT(*), COUNT(x), COUNT(DISTINCT name) FROM sq"}
+POST /_sql {"query":"SELECT name FROM sq WHERE name LIKE 'a%' AND b IS NULL"}
+POST /_sql {"query":"SELECT n FROM sq WHERE name IN ('b', 'c') OR n BETWEEN 3 AND 9 ORDER BY n"}
+POST /_sql {"query":"SELECT n FROM sq WHERE NOT b ORDER BY n"}
+POST /_sql {"query":"SELECT n FROM sq WHERE t = 'bye'"}
+POST /_sql {"query":"SELECT n FROM sq WHERE MATCH(t, 'hello')"}
+POST /_sql {"query":"SELECT n FROM sq WHERE QUERY('name:b')"}
+POST /_sql {"query":"SELECT \"name\" AS nm, d FROM \"sq\" WHERE d >= '2026-01-02' ORDER BY nm"}
+POST /_sql?format=txt {"query":"SELECT name, n FROM sq ORDER BY n"}
+POST /_sql?format=csv {"query":"SELECT name, n, x FROM sq ORDER BY n"}
+POST /_sql {"query":"SELECT nope FROM sq"}
+POST /_sql {"query":"SELECT * FROM nosuch"}
+POST /_sql {"query":"SELEC x"}
+POST /_sql {"query":"SELECT n, name FROM sq GROUP BY name"}
+POST /_sql {"query":"SELECT name FROM sq GROUP BY t"}
+POST /_sql {"query":"SELECT SUM(name) FROM sq"}
+!DELETE /sq
