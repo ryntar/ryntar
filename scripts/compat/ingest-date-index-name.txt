@@ -1,0 +1,19 @@
+# date_index_name processor and date math index names
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"date_index_name":{"field":"d","date_rounding":"M"}}]},"docs":[{"_source":{"d":"2024-03-05T22:11:12.000Z"}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"date_index_name":{"field":"d","date_rounding":"w","date_formats":["ISO8601"],"timezone":"Europe/Berlin"}}]},"docs":[{"_source":{"d":"2024-03-05T23:30:00Z"}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"date_index_name":{"field":"d"}}]},"docs":[{"_source":{"d":"2024-03-05"}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"date_index_name":{"field":"nope","date_rounding":"y"}}]},"docs":[{"_source":{"d":"2024-03-05"}}]}
+!DELETE /dmi-src,dmi-2024-03-01,dmi-2024-04-01,dmi-202401,dmi-2023?ignore_unavailable=true
+!PUT /_ingest/pipeline/dmi {"processors":[{"date_index_name":{"field":"d","date_rounding":"M","index_name_prefix":"dmi-","date_formats":["yyyy-MM-dd"]}}]}
+PUT /dmi-src/_doc/1?pipeline=dmi&refresh=true {"d":"2024-03-05"}
+POST /_bulk?pipeline=dmi&refresh=true {"index":{"_index":"dmi-src","_id":"2"}}\n{"d":"2024-04-09"}\n
+GET /dmi-2024-03-01/_doc/1
+GET /dmi-2024-04-01/_doc/2
+PUT /%3Cdmi-%7B202401%7C%7C%2FM%7ByyyyMM%7D%7D%3E/_doc/3?refresh=true {"a":1}
+GET /dmi-202401/_doc/3
+POST /_bulk?refresh=true {"index":{"_index":"<dmi-{2023||/y{yyyy}}>","_id":"4"}}\n{"a":1}\n
+GET /%3Cdmi-%7B2023%7C%7C%2Fy%7Byyyy%7D%7D%3E,dmi-202401/_search {"query":{"match_all":{}},"sort":["_index"]}
+PUT /%3Cdmi-%7Bnow%2Fd%3E/_doc/1 {"a":1}
+PUT /%3Cdmi-%7Bnow%2Fd%7Byyyy%7Cbad%7D%7D%3E/_doc/1 {"a":1}
+!DELETE /dmi-src,dmi-2024-03-01,dmi-2024-04-01,dmi-202401,dmi-2023?ignore_unavailable=true
+!DELETE /_ingest/pipeline/dmi

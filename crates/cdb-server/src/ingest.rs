@@ -741,34 +741,7 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                 Some(z) => crate::tz::Zone::parse(z).ok_or_else(|| failed(format!("unknown time-zone ID: {z}")))?,
                 None => crate::tz::Zone::UTC,
             };
-            let mut parsed = None;
-            for f in &formats {
-                let format = match *f {
-                    "ISO8601" => "strict_date_optional_time",
-                    "UNIX" => "epoch_second",
-                    "UNIX_MS" => "epoch_millis",
-                    other => other,
-                };
-                let opts = crate::datemath::DateOpts {
-                    format: Some(format.to_string()),
-                    zone: zone.clone(),
-                    now: 0,
-                };
-                let candidate = match (&v, format) {
-                    (J::String(s), "epoch_second") => s.trim().parse::<f64>().ok().map(|x| (x * 1000.0) as i64),
-                    (J::String(s), "epoch_millis") => s.trim().parse::<i64>().ok(),
-                    (J::Number(n), "epoch_second") => n.as_f64().map(|x| (x * 1000.0) as i64),
-                    (J::Number(n), "epoch_millis") => n.as_i64(),
-                    (J::String(s), _) if !s.starts_with("now") && !s.contains("||") => {
-                        crate::datemath::resolve(&J::String(s.clone()), false, &opts).ok()
-                    }
-                    _ => None,
-                };
-                if candidate.is_some() {
-                    parsed = candidate;
-                    break;
-                }
-            }
+            let parsed = parse_date_value(&v, &formats, &zone);
             let ms = parsed.ok_or_else(|| failed(format!("unable to parse date [{}]", text(&v))))?;
             let out_format = opt_str(cfg, "output_format");
             let rendered =
@@ -1093,6 +1066,40 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                 None if ignore => {}
                 None => return Err(failed("unable to set domain information for document")),
             }
+        }
+        "date_index_name" => {
+            let field = need_str(kind, cfg, "field")?;
+            let rounding = need_str(kind, cfg, "date_rounding")?;
+            let prefix = render(opt_str(cfg, "index_name_prefix").unwrap_or(""), doc);
+            let name_format = render(opt_str(cfg, "index_name_format").unwrap_or("yyyy-MM-dd"), doc);
+            let zone_text = opt_str(cfg, "timezone")
+                .map(|z| render(z, doc))
+                .unwrap_or_else(|| "UTC".into());
+            let zone = crate::tz::Zone::parse(&zone_text)
+                .ok_or_else(|| failed(format!("unknown time-zone ID: {zone_text}")))?;
+            let formats: Vec<String> = match cfg.get("date_formats") {
+                Some(J::Array(a)) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
+                _ => vec!["yyyy-MM-dd'T'HH:mm:ss.SSSXX".to_string()],
+            };
+            let refs: Vec<&str> = formats.iter().map(String::as_str).collect();
+            let v = get(doc, field).cloned().ok_or_else(|| missing_field(doc, field))?;
+            let ms = parse_date_value(&v, &refs, &zone).ok_or_else(|| {
+                let mut e = failed(format!("unable to parse date [{}]", text(&v)));
+                let r = format!(
+                    "failed to parse date field [{}] with format [{}]",
+                    text(&v),
+                    refs.last().unwrap_or(&"")
+                );
+                e.extra.push((
+                    "caused_by".into(),
+                    json!({"type": "illegal_argument_exception", "reason": r}),
+                ));
+                e
+            })?;
+            let date = crate::datemath::format_date(Some(&name_format), ms, &zone);
+            doc["_index"] = J::String(format!(
+                "<{prefix}{{{date}||/{rounding}{{{name_format}|{zone_text}}}}}>"
+            ));
         }
         "network_direction" => {
             let ignore = flag(cfg, "ignore_missing", true);
@@ -1765,7 +1772,8 @@ fn run_pipeline(pipeline: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
     }
 }
 
-const KNOWN: [&str; 33] = [
+const KNOWN: [&str; 34] = [
+    "date_index_name",
     "terminate",
     "network_direction",
     "registered_domain",
@@ -1841,6 +1849,7 @@ fn validate(def: &J) -> EsResult<()> {
                 "gsub" => &["field", "pattern", "replacement"],
                 "convert" => &["field", "type"],
                 "date" => &["field", "formats"],
+                "date_index_name" => &["field", "date_rounding"],
                 "dissect" => &["field", "pattern"],
                 "kv" => &["field", "field_split", "value_split"],
                 "csv" => &["field", "target_fields"],
@@ -1855,7 +1864,10 @@ fn validate(def: &J) -> EsResult<()> {
             };
             if let Some(missing) = required.iter().find(|k| cfg.get(**k).is_none_or(|v| v.is_null())) {
                 let mut e = bad(format!("[{missing}] required property is missing"));
-                if matches!(kind.as_str(), "grok" | "fingerprint" | "registered_domain") {
+                if matches!(
+                    kind.as_str(),
+                    "grok" | "fingerprint" | "registered_domain" | "date_index_name"
+                ) {
                     e.extra.push(("property_name".into(), J::String(missing.to_string())));
                 }
                 return Err(e.with_processor(kind));
@@ -2037,6 +2049,7 @@ pub fn apply(
         .as_str()
         .ok_or_else(|| failed("_index must be a string"))?
         .to_string();
+    let index = crate::dmname::resolve(&index)?;
     let id = match &doc["_id"] {
         J::String(s) => Some(s.clone()),
         J::Null => None,
@@ -2189,6 +2202,37 @@ fn simulate(srv: &Server, req: &Request, id: Option<&str>) -> EsResult<Response>
         });
     }
     ok(json!({ "docs": out }))
+}
+
+/// A date of the `date` / `date_index_name` processors: the first of `formats` that parses it.
+fn parse_date_value(v: &J, formats: &[&str], zone: &crate::tz::Zone) -> Option<i64> {
+    for f in formats {
+        let format = match *f {
+            "ISO8601" => "strict_date_optional_time",
+            "UNIX" => "epoch_second",
+            "UNIX_MS" => "epoch_millis",
+            other => other,
+        };
+        let opts = crate::datemath::DateOpts {
+            format: Some(format.to_string()),
+            zone: zone.clone(),
+            now: 0,
+        };
+        let candidate = match (v, format) {
+            (J::String(s), "epoch_second") => s.trim().parse::<f64>().ok().map(|x| (x * 1000.0) as i64),
+            (J::String(s), "epoch_millis") => s.trim().parse::<i64>().ok(),
+            (J::Number(n), "epoch_second") => n.as_f64().map(|x| (x * 1000.0) as i64),
+            (J::Number(n), "epoch_millis") => n.as_i64(),
+            (J::String(s), _) if !s.starts_with("now") && !s.contains("||") => {
+                crate::datemath::resolve(&J::String(s.clone()), false, &opts).ok()
+            }
+            _ => None,
+        };
+        if candidate.is_some() {
+            return candidate;
+        }
+    }
+    None
 }
 
 #[cfg(test)]

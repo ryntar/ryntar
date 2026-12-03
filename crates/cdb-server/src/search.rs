@@ -1302,6 +1302,9 @@ fn key_sources(specs: &[SortSpec], ctx: &ShardCtx<'_>, st: &SegState) -> EsResul
                 KeySrc::Nested(keys, like, missing)
             }
             SortField::Field(name) if name == "_id" => return Err(id_fielddata()),
+            SortField::Field(name) if name == "_index" => {
+                KeySrc::Missing(SK::S(Some(Arc::from(ctx.index.name.as_str()))))
+            }
             SortField::Field(name) => match ctx.mapping.get(name) {
                 None => KeySrc::Missing(missing_num(s, false).unwrap_or(SK::S(None))),
                 Some(f) if f.nested.is_some() && crate::nested::sort_needs_context(ctx, f) => {

@@ -3172,6 +3172,7 @@ fn parse_bulk(n: &Node, req: &Request, default_index: Option<&&str>) -> EsResult
                     "Validation Failed: 1: index is missing;",
                 )
             })?;
+        idx = crate::dmname::resolve(&idx)?;
         let mut id = m
             .get("_id")
             .map(|x| x.as_str().map(String::from).unwrap_or_else(|| x.to_string()));

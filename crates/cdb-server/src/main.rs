@@ -16,6 +16,7 @@ mod cluster;
 mod datastream;
 mod datemath;
 mod dictseg;
+mod dmname;
 mod docapi;
 mod eql;
 mod error;

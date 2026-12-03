@@ -397,6 +397,19 @@ impl Server {
     }
 
     fn route(&self, req: &Request) -> EsResult<Response> {
+        // date math index names (`<logs-{now/d}>`) in the first segment
+        let first = req.path.trim_start_matches('/').split('/').next().unwrap_or_default();
+        if first.contains('<') && !first.starts_with('_') {
+            let resolved = crate::dmname::resolve_list(&first.replace("%2F", "/").replace("%25", "%"))?;
+            let mut r = req.clone();
+            let rest = &req.path.trim_start_matches('/')[first.len()..];
+            r.path = format!("/{resolved}{rest}");
+            return self.route_resolved(&r);
+        }
+        self.route_resolved(req)
+    }
+
+    fn route_resolved(&self, req: &Request) -> EsResult<Response> {
         if let Some(n) = self.node.get() {
             let segments = req.segments();
             let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
@@ -621,6 +634,19 @@ impl Server {
             ("GET", ["_nodes"] | ["_nodes", ..]) => crate::admin::nodes_info(self),
             ("GET", [idx, "_ryntar", "termstats"]) => self.term_stats(req, idx),
             ("PUT", [idx]) => self.create_index(req, idx),
+            ("DELETE", [idx]) if req.flag("ignore_unavailable") => {
+                let cat = self.cat();
+                let kept: Vec<&str> = idx
+                    .split(',')
+                    .filter(|n| cat.resolve(n, true).is_ok_and(|l| !l.is_empty()))
+                    .collect();
+                drop(cat);
+                if kept.is_empty() {
+                    util::check_destructive(idx)?;
+                    return ok(json!({"acknowledged": true}));
+                }
+                self.delete_index(&kept.join(","))
+            }
             ("DELETE", [idx]) => self.delete_index(idx),
             ("HEAD", [idx]) => self.exists_index(idx),
             ("GET", [idx]) => self.get_index(idx),
@@ -1747,6 +1773,7 @@ impl Server {
                         "Validation Failed: 1: index is missing;",
                     )
                 })?;
+            let idx = crate::dmname::resolve(&idx)?;
             let id = m
                 .get("_id")
                 .map(|x| x.as_str().map(String::from).unwrap_or_else(|| x.to_string()));
@@ -1766,7 +1793,9 @@ impl Server {
         // and then nothing below runs.
         let mut dropped: Vec<bool> = Vec::new();
         let mut ingest_errors: Vec<Option<EsError>> = Vec::new();
+        let mut ingest_took: Option<u64> = None;
         if req.param("pipeline").is_some() || !op_pipelines.is_empty() || crate::ingest::any_index_pipeline(self) {
+            let ingest_t0 = Instant::now();
             dropped = vec![false; ops.len()];
             ingest_errors = (0..ops.len()).map(|_| None).collect();
             replaced.resize_with(ops.len(), || None);
@@ -1786,6 +1815,7 @@ impl Server {
                     Err(e) => ingest_errors[i] = Some(e),
                 }
             }
+            ingest_took = Some(ingest_t0.elapsed().as_millis() as u64);
         }
         let ops: Vec<Op> = ops
             .into_iter()
@@ -1963,7 +1993,11 @@ impl Server {
             }
         }
         self.after_write(req, &touched)?;
-        ok(json!({"errors": errors, "took": t0.elapsed().as_millis() as u64, "items": items}))
+        let mut out = json!({"errors": errors, "took": t0.elapsed().as_millis() as u64, "items": items});
+        if let Some(t) = ingest_took {
+            out["ingest_took"] = json!(t);
+        }
+        ok(out)
     }
 
     fn index_one(&self, req: &Request, idx: &str, id: Option<&&str>, create: bool) -> EsResult<Response> {
