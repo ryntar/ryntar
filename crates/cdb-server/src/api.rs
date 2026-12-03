@@ -87,6 +87,15 @@ pub(crate) fn window_error(e: EsError, index: &str) -> EsError {
 
 /// Elasticsearch wraps the errors of shard execution in `search_phase_execution_exception`; a number a
 /// field cannot hold is a `query_shard_exception` "failed to create query" caused by it.
+/// Elasticsearch parses some queries on the shards (`query_string`): their syntax errors fail the shards.
+fn shard_parse_error(e: EsError, targets: &[Target]) -> EsError {
+    if e.typ == "query_shard_exception" && e.reason.starts_with("Failed to parse query [") {
+        shard_error(e, targets)
+    } else {
+        e
+    }
+}
+
 pub(crate) fn shard_error(e: EsError, targets: &[Target]) -> EsError {
     if e.at_request {
         return e;
@@ -2104,7 +2113,7 @@ impl Server {
         if let Some(o) = body.as_object_mut() {
             o.remove("pit");
         }
-        let sreq = SearchReq::parse(&body, &req.query).map_err(|e| crate::vectors::request_error(e, idx.copied()))?;
+        let sreq = SearchReq::parse(&body, &req.query).map_err(|e| crate::vectors::request_error(e, idx.copied()));
         let targets = match &pit {
             Some(p) => {
                 if idx.is_some() {
@@ -2137,6 +2146,7 @@ impl Server {
             }
             None => self.targets(idx.copied().unwrap_or("_all"), req)?,
         };
+        let sreq = sreq.map_err(|e| shard_parse_error(e, &targets))?;
         let scroll = req.param("scroll").map(parse_keep_alive).transpose()?;
         if scroll.is_some() && sreq.collapse.is_some() {
             return Err(EsError::illegal("cannot use `collapse` in a scroll context"));
@@ -2394,8 +2404,9 @@ impl Server {
             .unwrap_or(json!({"match_all": {}}));
         let mut count_body = json!({"query": q, "size": 0, "track_total_hits": true, "sort": ["_doc"]});
         crate::rewrite::rewrite(self, &mut count_body, idx.copied())?;
-        let sreq = SearchReq::parse(&count_body, &[])?;
+        let sreq = SearchReq::parse(&count_body, &[]);
         let targets = self.targets(idx.copied().unwrap_or("_all"), req)?;
+        let sreq = sreq.map_err(|e| shard_parse_error(e, &targets))?;
         let (out, _) = search::search(&targets, &sreq, &self.pool).map_err(|e| shard_error(e, &targets))?;
         let n = out["hits"]["total"]["value"].as_u64().unwrap_or(0);
         ok(

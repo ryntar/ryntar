@@ -121,9 +121,11 @@ Left: making `geo_bounds` / `geo_centroid` print the reference's numbers (it agg
   fields, strict body keys; `_count` errors wrapped as in `_search`; a number a field cannot hold is a failed
   shard; `line` / `col` and "did you mean" in query parsing errors; unknown `match` options; `query_string`
   lenient on `ignore_malformed` fields; `term` / `terms` / `match` / `exists` / `prefix` on `_ignored`;
-  `ignored_field_values`. Left: the JavaCC wording of `query_string` syntax errors (and their nesting as a
-  failed shard), aggregations on `_ignored` (refused for now), errors of a query on an index without
-  documents (the query is never built there, so it does not fail).
+  `ignored_field_values`; `query_string` syntax errors in Lucene's JavaCC wording, nested as a failed shard
+  (`qsyntax.rs`, 62 of 63 samples of `query-string-syntax.txt`), whitespace before `^`, pure negatives
+  scored 0. Left: `a~0.5~` (Elasticsearch rejects the fuzziness before it reaches the syntax error),
+  aggregations on `_ignored` (refused for now), errors of a query on an index without documents (the query
+  is never built there, so it does not fail).
 * 103 low-severity findings of the original audit.
 
 ## 3a. Findings of the production-readiness session (2026-12-02)

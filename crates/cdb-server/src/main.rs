@@ -37,6 +37,7 @@ mod objstore;
 mod obs;
 mod painless;
 mod pipeline;
+mod qsyntax;
 mod query;
 mod querystring;
 mod raft;

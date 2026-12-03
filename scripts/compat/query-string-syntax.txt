@@ -1,0 +1,65 @@
+!PUT /q {"mappings":{"properties":{"t":{"type":"text"}}}}
+!PUT /q/_doc/1?refresh=true {"t":"hello"}
+POST /q/_search {"query": {"query_string": {"query": "t:(hello", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "hello AND", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "hello OR", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "t:\"hel", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "t:[a TO", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "t:[a", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "t:[a TO b", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "t:[a TO b}x", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "(", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "()", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": ")", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "hello)", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "a:", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "a: b:", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "AND", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "OR b", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "NOT", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "+", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "-", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "a^", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "a^b", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "a~2^", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "t:(a OR)", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "t:(a", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "\"abc", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "a [", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "a {b TO c", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "a:b:c", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "*:", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "*", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "a AND (b", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "a b c)", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "a ^2", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "[a TO b] c)", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "t:{a TO b", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "t:/abc", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "/abc", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "a\\", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "a && ", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "a || b ||", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "!a", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "a !", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "a:(b c", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "a:\"b c\"~", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "a:\"b\"^", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "a~", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "a~0.5~", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "((a)", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "a) b", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "t:(a b) )", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "foo:bar baz:(", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "x:[* TO", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "x:[a TO *", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "x:[a b c]", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "x:{", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "x:[", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "x:]", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "x:}", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "a:b ^", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "~", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "^", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "a:*:b", "default_field": "t"}}}
+POST /q/_search {"query": {"query_string": {"query": "\"a\" \"b", "default_field": "t"}}}

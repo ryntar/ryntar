@@ -202,13 +202,31 @@ pub fn parse_query_string(p: &J) -> EsResult<Q> {
     };
     let fail = |why: String| {
         let mut e = EsError::new(400, "query_shard_exception", format!("Failed to parse query [{text}]"));
-        e.inner = Some(Box::new(EsError::new(
-            400,
-            "parse_exception",
-            format!("Cannot parse '{text}': {why}"),
-        )));
+        let cause = |typ: &str, reason: String, inner: Option<serde_json::Value>| {
+            let mut m = serde_json::Map::new();
+            m.insert("type".into(), typ.into());
+            m.insert("reason".into(), reason.into());
+            if let Some(i) = inner {
+                m.insert("caused_by".into(), i);
+            }
+            serde_json::Value::Object(m)
+        };
+        // Lucene's own wording when its parser rejects the syntax too
+        let c = match crate::qsyntax::check(text) {
+            Some(se) => cause(
+                "parse_exception",
+                format!("Cannot parse '{text}': {}", se.message),
+                Some(cause(se.typ, se.message, None)),
+            ),
+            None => cause("parse_exception", format!("Cannot parse '{text}': {why}"), None),
+        };
+        e.extra.push(("caused_by".into(), c));
         e
     };
+    // Lucene's parser decides on the syntax; ours builds the query
+    if crate::qsyntax::check(text).is_some() {
+        return Err(fail(String::new()));
+    }
     let node = parser.query(None).map_err(&fail)?;
     if parser.at < parser.s.len() {
         return Err(fail(format!(
@@ -434,7 +452,13 @@ impl Classic {
 
     /// `^2.5` after a clause.
     fn boost(&mut self, node: Node) -> Result<Node, String> {
+        // (whitespace may come before `^`, as Lucene's token manager skips it)
+        let save = self.at;
+        while self.peek().is_some_and(char::is_whitespace) {
+            self.at += 1;
+        }
         if !self.eat('^') {
+            self.at = save;
             return Ok(node);
         }
         let start = self.at;
@@ -689,7 +713,7 @@ impl Classic {
             };
             return Ok((self.boost(node)?, false));
         }
-        let boosted = self.peek() == Some('^');
+        let boosted = self.s[self.at..].iter().find(|c| !c.is_whitespace()) == Some(&'^');
         let node = self.boost(Node::Text { field: f, text })?;
         Ok((node, !boosted))
     }
@@ -1099,8 +1123,16 @@ impl Expander<'_> {
                     }
                 }
                 // a query of exclusions alone means "everything except" (Elasticsearch fixes pure negatives)
+                // (as a filter: the documents score 0)
                 if must.is_empty() && should.is_empty() {
-                    must.push(Q::MatchAll(1.0));
+                    return Ok(Q::Bool {
+                        must,
+                        filter: vec![Q::MatchAll(1.0)],
+                        should,
+                        must_not,
+                        msm: None,
+                        boost: 1.0,
+                    });
                 }
                 bool_of(must, should, must_not)
             }
