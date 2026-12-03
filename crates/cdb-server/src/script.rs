@@ -1052,6 +1052,104 @@ impl Fast {
     }
 }
 
+impl Fast {
+    /// [`Fast::eval`] for many rows at once, node by node over the whole batch: the same numbers, without
+    /// walking the tree for every row. `score[i]` is the score of `rows[i]`.
+    pub fn eval_many(&self, rows: &[u32], score: &[f64]) -> Vec<Option<f64>> {
+        let mut ok = vec![true; rows.len()];
+        let v = vec_ev(&self.0, rows, score, &mut ok);
+        v.into_iter().zip(ok).map(|(x, o)| o.then_some(x)).collect()
+    }
+}
+
+/// The values of a column for the rows; a row without one is 0 when `or_zero`, otherwise marked not `ok`.
+fn vec_col(dv: &crate::index::Dv, rows: &[u32], or_zero: bool, ok: &mut [bool]) -> Vec<f64> {
+    use crate::index::Dv;
+    let mut out = Vec::with_capacity(rows.len());
+    match dv {
+        Dv::F { vals, valid: None } => out.extend(rows.iter().map(|r| vals[*r as usize])),
+        Dv::I { vals, valid: None } => out.extend(rows.iter().map(|r| vals[*r as usize] as f64)),
+        _ => {
+            for (i, r) in rows.iter().enumerate() {
+                out.push(match dv.f64(*r as usize) {
+                    Some(x) => x,
+                    None => {
+                        ok[i] &= or_zero;
+                        0.0
+                    }
+                });
+            }
+        }
+    }
+    out
+}
+
+fn vec_ev(f: &F, rows: &[u32], score: &[f64], ok: &mut [bool]) -> Vec<f64> {
+    match f {
+        F::C(x) => vec![*x; rows.len()],
+        F::Score => score.to_vec(),
+        F::Col(dv, or_zero) => vec_col(dv, rows, *or_zero, ok),
+        F::Geo(la, lo, lat, or_zero) => rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| match (la.f64(*r as usize), lo.f64(*r as usize)) {
+                (Some(a), Some(o)) => {
+                    if *lat {
+                        a
+                    } else {
+                        o
+                    }
+                }
+                _ => {
+                    ok[i] &= *or_zero;
+                    0.0
+                }
+            })
+            .collect(),
+        F::Neg(x) => {
+            let mut v = vec_ev(x, rows, score, ok);
+            v.iter_mut().for_each(|a| *a = -*a);
+            v
+        }
+        F::Bin(op, a, b) => {
+            let mut x = vec_ev(a, rows, score, ok);
+            let y = vec_ev(b, rows, score, ok);
+            let it = x.iter_mut().zip(&y);
+            match op {
+                Op::Add => it.for_each(|(a, b)| *a += b),
+                Op::Sub => it.for_each(|(a, b)| *a -= b),
+                Op::Mul => it.for_each(|(a, b)| *a *= b),
+                Op::Div => it.for_each(|(a, b)| *a /= b),
+                _ => it.for_each(|(a, b)| *a %= b),
+            }
+            x
+        }
+        F::Call(name, args) => {
+            let mut a: Vec<Vec<f64>> = args.iter().map(|x| vec_ev(x, rows, score, ok)).collect();
+            a.truncate(2);
+            let second = if a.len() > 1 { a.pop() } else { None };
+            let mut x = a.pop().unwrap_or_else(|| vec![f64::NAN; rows.len()]);
+            let y = |i: usize| second.as_ref().map_or(f64::NAN, |s| s[i]);
+            for (i, v) in x.iter_mut().enumerate() {
+                *v = match name {
+                    Math::Max => v.max(y(i)),
+                    Math::Min => v.min(y(i)),
+                    Math::Abs => v.abs(),
+                    Math::Sqrt => v.sqrt(),
+                    Math::Ln => v.ln(),
+                    Math::Log10 => v.log10(),
+                    Math::Exp => v.exp(),
+                    Math::Pow => v.powf(y(i)),
+                    Math::Round => (*v + 0.5).floor(),
+                    Math::Floor => v.floor(),
+                    Math::Ceil => v.ceil(),
+                };
+            }
+            x
+        }
+    }
+}
+
 fn fast_ev(f: &F, r: usize, score: f64) -> Option<f64> {
     Some(match f {
         F::C(x) => *x,

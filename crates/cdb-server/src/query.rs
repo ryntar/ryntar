@@ -1567,16 +1567,6 @@ fn all_rows(st: &SegState) -> RoaringBitmap {
     b
 }
 
-/// The score every document a query matches gets, when it is one and the same for all of them (before the
-/// boost of an index).
-pub fn uniform_score(q: &Q) -> Option<f32> {
-    match q {
-        Q::MatchAll(b) => Some(*b),
-        Q::ConstantScore { boost, .. } => Some(*boost),
-        _ => None,
-    }
-}
-
 fn const_scores(docs: &RoaringBitmap, rows: u32, v: f32) -> Vec<f32> {
     // (every row matches: a query over all rows, as `match_all` is, needs no walk over the rows)
     if docs.len() == rows as u64 {
@@ -2636,6 +2626,25 @@ impl<'a> ShardCtx<'a> {
     /// BM25 of a keyword term (freq = 1, no norms). Statistics cover the whole shard, deleted rows included
     /// (as in Lucene until a merge), and are cached per request: with the dictionary code of the value known,
     /// one segment costs a pass over its u32 codes instead of a string comparison per row.
+    /// The score every document a query matches gets, when it is one and the same for all of them (before
+    /// the boost of an index): what `eval` puts in every row of its scores.
+    pub fn uniform_score(&self, q: &Q) -> EsResult<Option<f32>> {
+        Ok(match q {
+            Q::MatchAll(b) => Some(*b),
+            Q::ConstantScore { boost, .. } => Some(*boost),
+            // a term over a keyword scores as BM25 without norms: the same for every document
+            Q::Term { field, value, boost } if self.scope.is_none() && !field.starts_with('_') => {
+                match self.field(field) {
+                    Some(f) if matches!(f.ty, FType::Keyword { .. }) => {
+                        Some(self.keyword_term_score(field, value, *boost)?)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+    }
+
     fn keyword_term_score(&self, field: &str, value: &J, boost: f32) -> EsResult<f32> {
         let Some(f) = self.field(field) else { return Ok(0.0) };
         let v = value_text(value);
@@ -2662,7 +2671,7 @@ impl<'a> ShardCtx<'a> {
         let (mut df, mut dc, mut more) = (0u64, 0u64, 0u64);
         for st in self.stat_segments_of(f).iter() {
             let dv = st.seg.dv(f.col)?;
-            let Dv::K { codes, valid, dict } = &*dv else { continue };
+            let Dv::K { dict, .. } = &*dv else { continue };
             // the dictionary is sorted: a binary search, not a scan
             let code = dict
                 .binary_search_by(|s| s.as_bytes().cmp(v.as_bytes()))
@@ -2677,18 +2686,10 @@ impl<'a> ShardCtx<'a> {
                     }
                 }
             }
-            match valid {
-                None => {
-                    dc += codes.len() as u64;
-                    if let Some(code) = code {
-                        df += codes.iter().filter(|c| **c == code).count() as u64;
-                    }
-                }
-                Some(valid) => {
-                    dc += valid.count_ones() as u64;
-                    if let Some(code) = code {
-                        df += valid.iter_ones().filter(|r| codes[*r] == code).count() as u64;
-                    }
+            if let Some(counts) = st.seg.code_counts(f.col)? {
+                dc += counts.1;
+                if let Some(code) = code {
+                    df += counts.0.get(code as usize).copied().unwrap_or(0) as u64;
                 }
             }
         }

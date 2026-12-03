@@ -22,6 +22,7 @@ unicode-general-category = "1"
 unicode-normalization.workspace = true
 rust-stemmers = "1"
 mimalloc = { workspace = true }
+libc.workspace = true
 rustc-hash = "2"
 indexmap = { version = "2", features = ["serde"] }
 ureq = { version = "2", default-features = false, features = ["tls"] }

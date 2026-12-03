@@ -479,7 +479,8 @@ fn bind<'a>(f: &'a Func, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Bound<'a
 
 impl Bound<'_> {
     /// The value of the function for a row (before its weight).
-    fn value(&self, st: &SegState, row: u32, query_score: f32) -> EsResult<f64> {
+    /// `quick`: the value of a script computed ahead for the row (see [`crate::script::Fast::eval_many`]).
+    fn value(&self, st: &SegState, row: u32, query_score: f32, quick: Option<f64>) -> EsResult<f64> {
         Ok(match self {
             Bound::Weight | Bound::Neutral => 1.0,
             Bound::Field {
@@ -507,9 +508,8 @@ impl Bound<'_> {
                     Modifier::Reciprocal => 1.0 / v,
                 }
             }
-            Bound::Script(binding, fast, s) => match fast
-                .as_ref()
-                .and_then(|f| f.eval(row, query_score as f64))
+            Bound::Script(binding, fast, s) => match quick
+                .or_else(|| fast.as_ref().and_then(|f| f.eval(row, query_score as f64)))
                 .map_or_else(
                     || s.prog.eval(&s.params, &binding.row(row, query_score)),
                     |x| Ok(Val::Num(x)),
@@ -586,40 +586,63 @@ pub fn eval_function_score(ctx: &ShardCtx<'_>, fs: &FunctionScore, st: &SegState
     let mut docs = base.docs;
     let mut scores = vec![0f32; rows];
     let mut dropped: Vec<u32> = Vec::new();
-    for row in &docs {
-        let qs = base.scores.as_ref().map_or(1.0, |s| s[row as usize]);
-        // values of the functions whose filter admits the row, combined by score_mode
-        let (mut acc, mut weights, mut n) = (None::<f64>, 0f64, 0usize);
-        for (filter, weight, b) in &bound {
-            if filter.as_ref().is_some_and(|f| !f.contains(row)) {
-                continue;
-            }
-            let w = weight.unwrap_or(1.0) as f64;
-            let v = b.value(st, row, qs)?;
-            n += 1;
-            weights += w;
-            acc = Some(match (acc, fs.score_mode) {
-                (None, Mode::Avg) => v * w,
-                (None, _) => v * w,
-                (Some(a), Mode::First) => a,
-                (Some(a), Mode::Avg) => a + v * w,
-                (Some(a), mode) => combine(mode, a, v * w),
-            });
-            if fs.score_mode == Mode::First {
-                break;
-            }
+    // the rows go in batches: the scripts that compile to arithmetic are computed a batch at a time
+    let (mut rows_it, mut chunk) = (docs.iter(), Vec::with_capacity(512));
+    loop {
+        chunk.clear();
+        chunk.extend(rows_it.by_ref().take(512));
+        if chunk.is_empty() {
+            break;
         }
-        let factor = match (acc, fs.score_mode) {
-            (None, _) => 1.0,
-            (Some(a), Mode::Avg) if n > 0 && weights != 0.0 => a / weights,
-            (Some(a), _) => a,
-        }
-        .min(fs.max_boost as f64);
-        let score = (combine(fs.boost_mode, qs as f64, factor) * fs.boost as f64) as f32;
-        if fs.min_score.is_some_and(|m| score < m) {
-            dropped.push(row);
-        } else {
-            scores[row as usize] = score;
+        let chunk = &chunk[..];
+        let pre: Vec<Vec<Option<f64>>> = bound
+            .iter()
+            .map(|(_, _, b)| match b {
+                Bound::Script(_, Some(f), _) => {
+                    let qs: Vec<f64> = chunk
+                        .iter()
+                        .map(|r| base.scores.as_ref().map_or(1.0, |s| s[*r as usize]) as f64)
+                        .collect();
+                    f.eval_many(chunk, &qs)
+                }
+                _ => Vec::new(),
+            })
+            .collect();
+        for (j, &row) in chunk.iter().enumerate() {
+            let qs = base.scores.as_ref().map_or(1.0, |s| s[row as usize]);
+            // values of the functions whose filter admits the row, combined by score_mode
+            let (mut acc, mut weights, mut n) = (None::<f64>, 0f64, 0usize);
+            for (i, (filter, weight, b)) in bound.iter().enumerate() {
+                if filter.as_ref().is_some_and(|f| !f.contains(row)) {
+                    continue;
+                }
+                let w = weight.unwrap_or(1.0) as f64;
+                let v = b.value(st, row, qs, pre[i].get(j).copied().flatten())?;
+                n += 1;
+                weights += w;
+                acc = Some(match (acc, fs.score_mode) {
+                    (None, Mode::Avg) => v * w,
+                    (None, _) => v * w,
+                    (Some(a), Mode::First) => a,
+                    (Some(a), Mode::Avg) => a + v * w,
+                    (Some(a), mode) => combine(mode, a, v * w),
+                });
+                if fs.score_mode == Mode::First {
+                    break;
+                }
+            }
+            let factor = match (acc, fs.score_mode) {
+                (None, _) => 1.0,
+                (Some(a), Mode::Avg) if n > 0 && weights != 0.0 => a / weights,
+                (Some(a), _) => a,
+            }
+            .min(fs.max_boost as f64);
+            let score = (combine(fs.boost_mode, qs as f64, factor) * fs.boost as f64) as f32;
+            if fs.min_score.is_some_and(|m| score < m) {
+                dropped.push(row);
+            } else {
+                scores[row as usize] = score;
+            }
         }
     }
     for r in dropped {
@@ -653,35 +676,51 @@ pub fn eval_script_score(
     let mut docs = base.docs;
     let mut scores = vec![0f32; st.seg.rows as usize];
     let mut dropped: Vec<u32> = Vec::new();
-    for row in &docs {
-        let qs = base.scores.as_ref().map_or(0.0, |s| s[row as usize]);
-        let quick = fast.as_ref().and_then(|f| f.eval(row, qs as f64));
-        let v = match quick.map_or_else(
-            || script.prog.eval(&script.params, &binding.row(row, qs)),
-            |x| Ok(Val::Num(x)),
-        )? {
-            Val::Num(x) => x,
-            other => {
-                return Err(EsError::new(
-                    400,
-                    "script_exception",
-                    format!(
-                        "runtime error: a score script must return a number, got [{}]",
-                        other.to_json()
-                    ),
-                ))
-            }
-        };
-        if v < 0.0 || v.is_nan() {
-            return Err(EsError::illegal(format!(
+    let (mut rows_it, mut chunk) = (docs.iter(), Vec::with_capacity(512));
+    let mut pre: Vec<Option<f64>> = Vec::new();
+    loop {
+        chunk.clear();
+        chunk.extend(rows_it.by_ref().take(512));
+        if chunk.is_empty() {
+            break;
+        }
+        if let Some(f) = &fast {
+            let qs: Vec<f64> = chunk
+                .iter()
+                .map(|r| base.scores.as_ref().map_or(0.0, |s| s[*r as usize]) as f64)
+                .collect();
+            pre = f.eval_many(&chunk, &qs);
+        }
+        for (j, &row) in chunk.iter().enumerate() {
+            let qs = base.scores.as_ref().map_or(0.0, |s| s[row as usize]);
+            let quick = pre.get(j).copied().flatten();
+            let v = match quick.map_or_else(
+                || script.prog.eval(&script.params, &binding.row(row, qs)),
+                |x| Ok(Val::Num(x)),
+            )? {
+                Val::Num(x) => x,
+                other => {
+                    return Err(EsError::new(
+                        400,
+                        "script_exception",
+                        format!(
+                            "runtime error: a score script must return a number, got [{}]",
+                            other.to_json()
+                        ),
+                    ))
+                }
+            };
+            if v < 0.0 || v.is_nan() {
+                return Err(EsError::illegal(format!(
                 "script_score script returned an invalid score [{v}] for doc [{row}]. Must be a non-negative score!"
             )));
-        }
-        let score = v as f32 * boost;
-        if min_score.is_some_and(|m| score < m) {
-            dropped.push(row);
-        } else {
-            scores[row as usize] = score;
+            }
+            let score = v as f32 * boost;
+            if min_score.is_some_and(|m| score < m) {
+                dropped.push(row);
+            } else {
+                scores[row as usize] = score;
+            }
         }
     }
     for r in dropped {

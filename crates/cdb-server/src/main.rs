@@ -155,7 +155,23 @@ fn init_auth(rest: &[String], cluster: bool, addr: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Keeps freed memory for a second before returning it to the system (mimalloc's default is 10 ms). A
+/// request every half second otherwise faulted in its score columns afresh each time: the 90th percentile of a
+/// phrase query went from 3 to 7 ms. `MIMALLOC_PURGE_DELAY` still overrides it.
+fn tune_allocator() {
+    unsafe extern "C" {
+        fn mi_option_set(option: i32, value: std::ffi::c_long);
+    }
+    // `mi_option_purge_delay` in mimalloc.h (v2 and v3)
+    const PURGE_DELAY: i32 = 15;
+    if std::env::var_os("MIMALLOC_PURGE_DELAY").is_none() {
+        // SAFETY: sets a numeric option; mimalloc reads it on its next purge
+        unsafe { mi_option_set(PURGE_DELAY, 1000) };
+    }
+}
+
 fn main() {
+    tune_allocator();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let env: Vec<(String, String)> = std::env::vars().collect();
     let cli = match parse_cli(&args) {

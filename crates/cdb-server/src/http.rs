@@ -736,6 +736,29 @@ impl Drop for ConnSlot {
     }
 }
 
+/// Waits until a connection can be accepted or `ms` pass. A sleeping poll loop made every new connection wait
+/// up to a few milliseconds; the waiting stays bounded so that `stop` is still seen.
+fn wait_readable(listener: &TcpListener, ms: i32) {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let mut p = libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd for the duration of the call
+        unsafe {
+            libc::poll(&mut p, 1, ms);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = listener;
+        std::thread::sleep(Duration::from_millis(ms.min(2) as u64));
+    }
+}
+
 /// Start the server; returns when `stop` becomes true.
 pub fn serve(addr: &str, handler: Handler, limits: Limits, stop: Arc<AtomicBool>) -> std::io::Result<()> {
     let listener = TcpListener::bind(addr)?;
@@ -773,7 +796,7 @@ pub fn serve(addr: &str, handler: Handler, limits: Limits, stop: Arc<AtomicBool>
                         handle_conn(stream, h, g, l);
                     });
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(2)),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => wait_readable(&listener, 100),
             Err(_) => std::thread::sleep(Duration::from_millis(10)),
         }
     }

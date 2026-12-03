@@ -30,6 +30,27 @@ requests.
   per-field term map was replaced by a binary search (`phrase` 98 → 3 ms); numeric scripts (Painless and
   `expression`) over doc values compile to a closed arithmetic tree evaluated without the interpreter, which
   falls back to the interpreter for anything else (260 → 94 ms).
+* Second round on the operations that run's report still had slower (2026-12-03, not yet re-run in Rally;
+  latencies with a request every 0.5 s on one keep-alive connection, as Rally sends them, old → new):
+  - Rally's pace was the cause behind the sorts: with requests half a second apart the CPU is cold and a
+    full pass over 11.4M rows costs twice as much (9 → 17 ms). Sorts on one column now read 1,024-row blocks
+    best first by their min/max and skip the blocks that cannot hold a top hit (the role of BKD in
+    Elasticsearch): `asc_sort_population` 17 → 4 ms, `desc_sort_geonameid` 15 → 4 ms. `search_after` over
+    an unclustered column (`*_with_after_geonameid`, ~22 ms against Elasticsearch's 25-29 ms) still reads
+    every block.
+  - The HTTP accept loop slept 2 ms between polls: every new connection waited up to 3 ms. It now waits in
+    `poll()` (`GET /` 3 ms → 0.2 ms).
+  - `term` over a keyword: the document frequency was counted over the whole column on every request (now a
+    cached per-code count), and the column of scores was built though every hit scores the same (now known
+    from the query, as for `match_all`): 10.5 → 1.2 ms. `default` (match_all) 4.5 → 1.3 ms.
+  - Numeric scripts evaluate node by node over 512-row batches instead of walking the tree per row:
+    `expression` 120 → 72 ms, `painless_*` 120 → 72 ms.
+  - `large_terms`: the block filter of a code set compared each block with every wanted code (45,000) instead
+    of a binary search, and a dictionary lookup searched twice: 92 → 79 ms.
+  - mimalloc returned freed memory after 10 ms, so a request every half second faulted its score columns in
+    again; the delay is now 1 s (`MIMALLOC_PURGE_DELAY` overrides): `phrase` p90 7 → 3.5 ms.
+  Responses identical between the old and new binary on 2,400 requests; stand 498/498. Left: bulk indexing
+  (92k vs 129k docs/s).
 * Not done: full runs of the other tracks. `docs/rally/geonames-es.md` is the Elasticsearch
   side (5,731 s). Fix the merge policy (3a) first, or the numbers will be distorted.
 * How to run: start the server on an empty data directory, then

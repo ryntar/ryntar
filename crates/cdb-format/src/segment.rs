@@ -956,9 +956,16 @@ impl SegmentReader {
         if let Some(false) = self.bloom_may_contain(meta, key)? {
             return Ok(None);
         }
-        let lo = self.dict_rank(meta, key, false)?;
-        let hi = self.dict_rank(meta, key, true)?;
-        Ok((hi > lo).then_some(lo))
+        // the values are distinct: if the key is there, it is in the last chunk whose first value is ≤ it
+        let idx = self.dict_index(meta)?;
+        let pp = partition_point(idx.first.len(), |i| idx.first.get(i) <= key);
+        if pp == 0 {
+            return Ok(None);
+        }
+        let c = pp - 1;
+        let ch = self.dict_chunk(meta, &idx, c)?;
+        let within = partition_point(ch.len(), |i| ch.get(i) < key);
+        Ok((within < ch.len() && ch.get(within) == key).then_some((c * DICT_CHUNK + within) as u32))
     }
 
     /// Bloom filter check; `None` — there is no filter.

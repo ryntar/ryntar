@@ -472,7 +472,11 @@ impl SegmentView {
         self.scan_blocks(
             meta,
             restrict,
-            |mn, mx| (mn as i64) <= hi && (mx as i64) >= lo && want.iter().any(|w| *w >= mn as i64 && *w <= mx as i64),
+            |mn, mx| {
+                // `want` is sorted: the first wanted code not below the block's smallest one
+                let i = want.partition_point(|w| *w < mn as i64);
+                (mn as i64) <= hi && (mx as i64) >= lo && want.get(i).is_some_and(|w| *w <= mx as i64)
+            },
             |mn, mx| mn == mx && want.binary_search(&(mn as i64)).is_ok(),
             |blk, sc| {
                 if let Some(c) = blk.const_i64() {

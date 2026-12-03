@@ -685,6 +685,33 @@ impl Seg {
         })
     }
 
+    /// For a keyword column: how many rows hold each code (their first value), and how many rows have a value.
+    /// The term statistics of a keyword query read it instead of counting the column on every request.
+    pub fn code_counts(&self, col: u32) -> EsResult<Option<Arc<(Vec<u32>, u64)>>> {
+        let dv = self.dv(col)?;
+        let Dv::K { codes, valid, dict } = &*dv else {
+            return Ok(None);
+        };
+        STRUCTS
+            .get_or_build((self.reader.file_id(), 13, col), || {
+                let mut n = vec![0u32; dict.len()];
+                let mut total = 0u64;
+                match valid {
+                    None => {
+                        codes.iter().for_each(|c| n[*c as usize] += 1);
+                        total = codes.len() as u64;
+                    }
+                    Some(v) => v.iter_ones().for_each(|r| {
+                        n[codes[r] as usize] += 1;
+                        total += 1;
+                    }),
+                }
+                let w = n.len() * 4 + 16;
+                Ok(((n, total), w))
+            })
+            .map(Some)
+    }
+
     /// Column without putting it into the cache (merge: each column is needed once).
     pub fn dv_uncached(&self, col: u32) -> EsResult<Arc<Dv>> {
         match STRUCTS.get::<Dv>((self.reader.file_id(), 10, col)) {

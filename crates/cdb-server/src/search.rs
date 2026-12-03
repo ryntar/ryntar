@@ -1015,6 +1015,95 @@ fn for_rows(docs: &RoaringBitmap, rows: u32, f: impl FnMut(u32)) {
     }
 }
 
+/// Rows per block of `Blk` bounds.
+const BLK: u32 = 1024;
+
+/// The smallest and largest value of a block of rows of a column, in the column's ascending encoding (a long
+/// as `v ^ 1 << 63`, a double as its ordered bits, a keyword as its code); `lo > hi` when no row has a value.
+#[derive(Clone, Copy)]
+struct Blk {
+    lo: u64,
+    hi: u64,
+    /// some row of the block has no value
+    missing: bool,
+}
+
+fn build_blocks(dv: &Dv) -> Option<Vec<Blk>> {
+    let n = match dv {
+        Dv::I { vals, .. } => vals.len(),
+        Dv::F { vals, .. } => vals.len(),
+        Dv::K { codes, .. } => codes.len(),
+        Dv::Missing => return None,
+    };
+    let enc = |r: usize| -> u64 {
+        match dv {
+            Dv::I { vals, .. } => vals[r] as u64 ^ (1 << 63),
+            Dv::F { vals, .. } => {
+                let f = vals[r];
+                let f = if f == 0.0 {
+                    0.0
+                } else if f.is_nan() {
+                    f64::NAN
+                } else {
+                    f
+                };
+                let b = f.to_bits();
+                if b >> 63 == 1 {
+                    !b
+                } else {
+                    b | 1 << 63
+                }
+            }
+            Dv::K { codes, .. } => codes[r] as u64,
+            Dv::Missing => 0,
+        }
+    };
+    let mut out = Vec::with_capacity(n.div_ceil(BLK as usize));
+    for start in (0..n).step_by(BLK as usize) {
+        let mut b = Blk {
+            lo: u64::MAX,
+            hi: 0,
+            missing: false,
+        };
+        for r in start..(start + BLK as usize).min(n) {
+            if dv.has(r) {
+                let x = enc(r);
+                b.lo = b.lo.min(x);
+                b.hi = b.hi.max(x);
+            } else {
+                b.missing = true;
+            }
+        }
+        out.push(b);
+    }
+    Some(out)
+}
+
+/// Block bounds of the columns sorted on, by column. An entry is valid while its column is alive: the weak
+/// reference tells a column that was dropped and whose address was reused.
+static BLOCKS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<usize, (std::sync::Weak<Dv>, Arc<Vec<Blk>>)>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn blocks_of(dv: &Arc<Dv>) -> Option<Arc<Vec<Blk>>> {
+    let key = Arc::as_ptr(dv) as usize;
+    {
+        let m = BLOCKS.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((w, b)) = m.get(&key) {
+            if w.upgrade().is_some_and(|d| Arc::ptr_eq(&d, dv)) {
+                return Some(b.clone());
+            }
+        }
+    }
+    let b = Arc::new(build_blocks(dv)?);
+    let mut m = BLOCKS.lock().unwrap_or_else(|p| p.into_inner());
+    if m.len() >= 4096 {
+        m.retain(|_, (w, _)| w.strong_count() > 0);
+    }
+    m.insert(key, (Arc::downgrade(dv), b.clone()));
+    Some(b)
+}
+
 /// A sort by one column as a number per row whose ascending order is the order of the sort: the rows are
 /// compared without building their keys.
 enum Rank<'a> {
@@ -1085,6 +1174,50 @@ impl<'a> Rank<'a> {
             }
             _ => return None,
         }))
+    }
+
+    /// The best and worst rank a row of a block can have, from the block's bounds.
+    fn block_range(&self, b: &Blk) -> (u64, u64) {
+        let flip = |x: u64, desc: bool| if desc { !x } else { x };
+        let (of, missing): (&dyn Fn(u64) -> u64, u64) = match self {
+            Rank::I(_, m, desc) => (&|x| flip(x, *desc), flip(*m as u64 ^ (1 << 63), *desc)),
+            Rank::Dense(_, desc) => (&|x| flip(x, *desc), u64::MAX),
+            Rank::F(dv, m, desc) => {
+                let enc = |f: f64| {
+                    let f = if f == 0.0 {
+                        0.0
+                    } else if f.is_nan() {
+                        f64::NAN
+                    } else {
+                        f
+                    };
+                    let b = f.to_bits();
+                    if b >> 63 == 1 {
+                        !b
+                    } else {
+                        b | 1 << 63
+                    }
+                };
+                let missing = flip(enc(*m), *desc);
+                if matches!(dv, Dv::I { .. }) {
+                    // the bounds of a long column, as the doubles the sort compares
+                    (&move |x: u64| flip(enc((x ^ (1 << 63)) as i64 as f64), *desc), missing)
+                } else {
+                    (&|x| flip(x, *desc), missing)
+                }
+            }
+            Rank::K(_, missing, desc) => (&|c: u64| 1 + if *desc { u32::MAX as u64 - c } else { c }, *missing),
+            Rank::Score(..) => return (0, u64::MAX),
+        };
+        let (mut best, mut worst) = (u64::MAX, 0);
+        if b.lo <= b.hi {
+            let (x, y) = (of(b.lo), of(b.hi));
+            (best, worst) = (x.min(y), x.max(y));
+        }
+        if b.missing {
+            (best, worst) = (best.min(missing), worst.max(missing));
+        }
+        (best, worst)
     }
 
     #[inline]
@@ -1694,13 +1827,18 @@ pub fn run_shard(
     };
     // the score of every matching row, when it is the same for all and the sort is by score alone (a
     // `min_score` cuts all rows or none, so it changes nothing here)
+    let uniform_v = if need_scores && k > 0 {
+        ctx.uniform_score(&req.query)?
+    } else {
+        None
+    };
     let uniform = k > 0
         && req.collapse.is_none()
         && req.rescore.is_empty()
         && specs.len() == 1
         && matches!(specs[0].field, SortField::Score)
         && specs[0].desc
-        && crate::query::uniform_score(&req.query).is_some();
+        && uniform_v.is_some();
     // a sort by `_doc` alone without scores: rows win in doc order, as with equal scores (a scroll sorts so)
     let doc_order = k > 0
         && !need_scores
@@ -1709,6 +1847,13 @@ pub fn run_shard(
         && specs.len() == 1
         && matches!(specs[0].field, SortField::Doc)
         && !specs[0].desc;
+    // every row scores the same and the first rows win: the score is known without a column of scores
+    let uni_score = match uniform_v {
+        Some(v) if uniform && req.cursor.is_none() && after.is_none() && req.min_score.is_none() && agg.is_none() => {
+            Some(if !plain && boost != 1.0 { v * boost } else { v })
+        }
+        _ => None,
+    };
     for (si, st) in t.snap.segs.iter().enumerate() {
         if !plain {
             if terminated {
@@ -1720,7 +1865,7 @@ pub fn run_shard(
                 break;
             }
         }
-        let mut res = ctx.eval(&req.query, st, true)?;
+        let mut res = ctx.eval(&req.query, st, uni_score.is_none())?;
         let mut docs = std::mem::take(&mut res.docs);
         if let Some(d) = &st.deletes {
             docs -= &**d;
@@ -1812,7 +1957,8 @@ pub fn run_shard(
             // order), and once k rows are held no later row can displace one
             // a scroll goes on after the last hit it returned: with equal keys that is a position, the shard and
             // the doc (see `Cursor::admits`)
-            let first_score = docs.min().and_then(|r| res.scores.as_ref().map(|s| s[r as usize]));
+            let score_of = |row: u32| uni_score.or_else(|| res.scores.as_ref().map(|s| s[row as usize]));
+            let first_score = docs.min().and_then(score_of);
             let from_row: Option<u32> = match &req.cursor {
                 None => Some(0),
                 Some(c) => match (&c.keys[..], first_score) {
@@ -1833,7 +1979,7 @@ pub fn run_shard(
                 if cands.len() < k {
                     let sd = |row: u32| ((shard_idx as i64) << 32) | (doc_base + row as i64);
                     for row in docs.range(from_row..).take(k - cands.len()) {
-                        let score = res.scores.as_ref().map_or(f32::NAN, |s| s[row as usize]);
+                        let score = score_of(row).unwrap_or(f32::NAN);
                         let doc = doc_base + row as i64;
                         cands.push(Cand {
                             keys: make_keys(&srcs, row, score, doc, sd(row)),
@@ -1845,8 +1991,8 @@ pub fn run_shard(
                         });
                     }
                 }
-                if let (Some(first), Some(s)) = (docs.min(), res.scores.as_ref()) {
-                    max_score = max_score.max(s[first as usize]);
+                if let Some(s) = first_score {
+                    max_score = max_score.max(s);
                 }
                 key_errors(&srcs)?;
                 doc_base += st.seg.rows as i64;
@@ -1869,27 +2015,73 @@ pub fn run_shard(
                 let mut thr = u64::MAX;
                 let (mut seg_max, mut nan) = (f32::NEG_INFINITY, false);
                 let scores = res.scores.as_deref();
-                for_rows(&docs, st.seg.rows, |row| {
-                    if let Some(s) = scores {
-                        let v = s[row as usize];
-                        seg_max = seg_max.max(v);
-                        nan |= v.is_nan();
+                // without scores to collect, the blocks are read best first and the rest skipped once they can
+                // hold no row better than the k-th held one (ranks, then rows: equal ranks go by row)
+                let blocks = match (scores, &srcs[0]) {
+                    (None, KeySrc::I(dv, _) | KeySrc::F(dv, _) | KeySrc::S(dv, _)) => blocks_of(dv),
+                    _ => None,
+                }
+                .filter(|b| b.len() == st.seg.rows.div_ceil(BLK) as usize);
+                if let Some(blocks) = blocks {
+                    let mut order: Vec<(u64, u32)> = Vec::with_capacity(blocks.len());
+                    for (i, b) in blocks.iter().enumerate() {
+                        let (best, worst) = rank.block_range(b);
+                        if floor.is_some_and(|f| worst <= f) {
+                            continue;
+                        }
+                        // (no row at or before `search_after` counts)
+                        let best = floor.map_or(best, |f| best.max(f.saturating_add(1)));
+                        order.push((best, i as u32 * BLK));
                     }
-                    let r = rank.of_row(row);
-                    if floor.is_some_and(|f| r <= f) {
-                        return;
+                    order.sort_unstable();
+                    let full = docs.len() == st.seg.rows as u64;
+                    let mut cut: Option<(u64, u32)> = None;
+                    for (best, start) in order {
+                        if cut.is_some_and(|c| (best, start) > c) {
+                            break;
+                        }
+                        let end = (start + BLK).min(st.seg.rows);
+                        let mut take = |row: u32| {
+                            let r = rank.of_row(row);
+                            if floor.is_some_and(|f| r <= f) || cut.is_some_and(|c| (r, row) > c) {
+                                return;
+                            }
+                            sel.push((r, row));
+                        };
+                        if full {
+                            (start..end).for_each(&mut take);
+                        } else {
+                            docs.range(start..end).for_each(&mut take);
+                        }
+                        if sel.len() >= k && (cut.is_none() || sel.len() >= 2 * k + 64) {
+                            sel.select_nth_unstable(k - 1);
+                            sel.truncate(k);
+                            cut = sel.iter().max().copied();
+                        }
                     }
-                    // (a row ranked as the worst held one comes later, and loses)
-                    if r >= thr && sel.len() >= k {
-                        return;
-                    }
-                    sel.push((r, row));
-                    if sel.len() > 4 * k + 1024 {
-                        sel.select_nth_unstable(k - 1);
-                        sel.truncate(k);
-                        thr = sel.iter().map(|x| x.0).max().unwrap_or(u64::MAX);
-                    }
-                });
+                } else {
+                    for_rows(&docs, st.seg.rows, |row| {
+                        if let Some(s) = scores {
+                            let v = s[row as usize];
+                            seg_max = seg_max.max(v);
+                            nan |= v.is_nan();
+                        }
+                        let r = rank.of_row(row);
+                        if floor.is_some_and(|f| r <= f) {
+                            return;
+                        }
+                        // (a row ranked as the worst held one comes later, and loses)
+                        if r >= thr && sel.len() >= k {
+                            return;
+                        }
+                        sel.push((r, row));
+                        if sel.len() > 4 * k + 1024 {
+                            sel.select_nth_unstable(k - 1);
+                            sel.truncate(k);
+                            thr = sel.iter().map(|x| x.0).max().unwrap_or(u64::MAX);
+                        }
+                    });
+                }
                 if sel.len() > k {
                     sel.select_nth_unstable(k - 1);
                     sel.truncate(k);
