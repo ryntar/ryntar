@@ -1972,6 +1972,9 @@ impl Index {
             } else {
                 values.len()
             };
+            if def.declared.as_deref() == Some("rank_feature") {
+                rank_feature_check(def, &values[..take])?;
+            }
             let mut got: Vec<Val> = Vec::with_capacity(take);
             for &x in &values[..take] {
                 // an empty string is a null for a number (the coercion of Elasticsearch)
@@ -4311,4 +4314,43 @@ mod multi_tests {
         assert_eq!(rows(Pred::range(0, Some((s("b"), true)), None)), vec![0, 2]);
         assert_eq!(rows(Pred::range(0, None, Some((s("bar"), false)))), Vec::<u32>::new());
     }
+}
+
+/// A `rank_feature` value: one per document, a positive normal float (Lucene's `FeatureField`).
+fn rank_feature_check(def: &FieldDef, values: &[&J]) -> EsResult<()> {
+    let fail = |cause: EsError| {
+        let mut e = EsError::document_parsing(format!(
+            "[1:1] failed to parse field [{}] of type [rank_feature] in document",
+            def.path
+        ));
+        e.extra.push(("caused_by".into(), J::Object(cause.cause())));
+        e
+    };
+    if values.len() > 1 {
+        return Err(fail(EsError::illegal(format!(
+            "[rank_feature] fields do not support indexing multiple values for the same field [{}] in the same document",
+            def.path
+        ))));
+    }
+    for v in values {
+        let x = match v {
+            J::Number(n) => n.as_f64().unwrap_or(0.0),
+            J::String(s) => s.trim().parse::<f64>().map_err(|_| {
+                fail(EsError::new(
+                    400,
+                    "number_format_exception",
+                    format!("For input string: \"{s}\""),
+                ))
+            })?,
+            _ => continue,
+        } as f32;
+        if !(x >= f32::MIN_POSITIVE && x.is_finite()) {
+            return Err(fail(EsError::illegal(format!(
+                "featureValue must be a positive normal float, got: {x:?} for feature {} on field _feature which is \
+                 less than the minimum positive normal float: 1.1754944E-38",
+                def.path
+            ))));
+        }
+    }
+    Ok(())
 }

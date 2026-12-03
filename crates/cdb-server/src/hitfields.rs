@@ -745,6 +745,7 @@ pub fn describe(q: &Q) -> String {
     match q {
         Q::MatchAll(_) | Q::IndexName { .. } => "*:*".into(),
         Q::Runtime { field, .. } => format!("{}:runtime", field.name),
+        Q::RankFeature { field, .. } => format!("FeatureQuery(field=_feature, feature={field})"),
         Q::MatchNone => "MatchNoDocsQuery(\"\")".into(),
         Q::Term { field, value, .. } => format!("{field}:{}", text(value)),
         Q::Terms { field, values, .. } => {

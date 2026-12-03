@@ -86,6 +86,12 @@ pub enum Fuzz {
 pub enum Q {
     MatchAll(f32),
     MatchNone,
+    /// `rank_feature`: documents with the feature, scored by a function of its value
+    RankFeature {
+        field: String,
+        func: RankFn,
+        boost: f32,
+    },
     /// a query on a runtime field of the request (see `runtime`)
     Runtime {
         field: Arc<crate::runtime::RuntimeField>,
@@ -701,6 +707,74 @@ fn parse_q(v: &J) -> EsResult<Q> {
     })
 }
 
+/// The function of a `rank_feature` query.
+#[derive(Clone, Copy, Debug)]
+pub enum RankFn {
+    /// `pivot`, or the approximate mean of the feature over the shard when absent
+    Saturation(Option<f32>),
+    Log(f32),
+    Sigmoid(f32, f32),
+    Linear,
+}
+
+fn parse_rank_feature(body: &J) -> EsResult<Q> {
+    let o = body
+        .as_object()
+        .ok_or_else(|| EsError::parsing("[rank_feature] query malformed"))?;
+    only(
+        "rank_feature",
+        o,
+        &["field", "saturation", "log", "sigmoid", "linear", "boost", "_name"],
+    )?;
+    let field = o
+        .get("field")
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| EsError::parsing("[rank_feature] requires [field]"))?
+        .to_string();
+    let given: Vec<&str> = ["log", "saturation", "sigmoid", "linear"]
+        .into_iter()
+        .filter(|k| o.contains_key(*k))
+        .collect();
+    if given.len() > 1 {
+        let mut e = EsError::new(
+            400,
+            "x_content_parse_exception",
+            "Failed to build [feature] after last required field arrived",
+        );
+        let mut c = serde_json::Map::new();
+        c.insert("type".into(), "illegal_argument_exception".into());
+        c.insert(
+            "reason".into(),
+            "Can only specify one of [log], [saturation], [sigmoid] and [linear]".into(),
+        );
+        e.extra.push(("caused_by".into(), J::Object(c)));
+        return Err(e);
+    }
+    let num = |f: &J, k: &str| -> EsResult<f32> {
+        f.get(k)
+            .and_then(|x| x.as_f64())
+            .map(|x| x as f32)
+            .ok_or_else(|| EsError::parsing(format!("[rank_feature] function requires [{k}]")))
+    };
+    let func = match given.first().copied() {
+        Some("log") => RankFn::Log(num(&o["log"], "scaling_factor")?),
+        Some("sigmoid") => RankFn::Sigmoid(num(&o["sigmoid"], "pivot")?, num(&o["sigmoid"], "exponent")?),
+        Some("linear") => RankFn::Linear,
+        Some(_) => RankFn::Saturation(o["saturation"].get("pivot").and_then(|x| x.as_f64()).map(|x| x as f32)),
+        None => RankFn::Saturation(None),
+    };
+    Ok(Q::RankFeature {
+        field,
+        func,
+        boost: boost_of(body),
+    })
+}
+
+/// A feature value as Lucene's `FeatureField` keeps it: the top 16 bits of the float.
+pub fn feature_value(x: f32) -> f32 {
+    f32::from_bits((x.to_bits() >> 15) << 15)
+}
+
 /// `_index` is not a stored field: its queries test the name of the index a shard belongs to.
 fn index_name_query(q: Q) -> Q {
     match q {
@@ -762,6 +836,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
     Ok(match name.as_str() {
         "match_all" => Q::MatchAll(boost_of(body)),
         "match_none" => Q::MatchNone,
+        "rank_feature" => parse_rank_feature(body)?,
         "__runtime" => {
             let field = body["field"].as_str().unwrap_or("");
             let kind = body["kind"].as_str().unwrap_or("");
@@ -1639,10 +1714,8 @@ fn parse_plain(v: &J) -> EsResult<Q> {
             )
         }
         "knn" => Q::Knn(Arc::new(crate::vectors::parse_knn(body, false)?.0)),
-        other @ ("has_child" | "has_parent" | "parent_id" | "rank_feature" | "percolate" | "semantic"
-        | "sparse_vector" | "text_expansion" | "shape") => {
-            return Err(EsError::unsupported(format!("query [{other}]")))
-        }
+        other @ ("has_child" | "has_parent" | "parent_id" | "percolate" | "semantic" | "sparse_vector"
+        | "text_expansion" | "shape") => return Err(EsError::unsupported(format!("query [{other}]"))),
         other => return Err(unknown_query(other)),
     })
 }
@@ -1896,6 +1969,7 @@ impl<'a> ShardCtx<'a> {
             Q::IndexName { names, pattern, boost } if Q::index_name_matches(names, pattern, &self.index.name) => {
                 filt(all_rows(st), *boost)
             }
+            Q::RankFeature { field, func, boost } => self.eval_rank_feature(st, field, *func, *boost, need)?,
             Q::Runtime { field, pred, boost } => {
                 let mut docs = RoaringBitmap::new();
                 let compiled = field.compile()?;
@@ -3836,6 +3910,95 @@ impl<'a> ShardCtx<'a> {
                 f.ty.name()
             ),
         ))
+    }
+
+    /// The stored feature of a row: the value, inverted for a feature with a negative impact, as Lucene keeps it.
+    fn feature_of(dv: &crate::index::Dv, row: u32, positive: bool) -> Option<f32> {
+        let x = dv.f64(row as usize)? as f32;
+        Some(feature_value(if positive { x } else { 1.0 / x }))
+    }
+
+    /// The `rank_feature` query.
+    fn eval_rank_feature(&self, st: &SegState, field: &str, func: RankFn, boost: f32, need: bool) -> EsResult<Res> {
+        let rows = st.seg.rows;
+        let f = match self.field(field) {
+            Some(f) if f.declared.as_deref() == Some("rank_feature") => f,
+            Some(f) => {
+                let mut e = EsError::new(
+                    400,
+                    "query_shard_exception",
+                    format!(
+                        "failed to create query: [rank_feature] query only works on [rank_feature] fields and features of [rank_features] fields, not [{}]",
+                        f.type_name()
+                    ),
+                );
+                let mut c = serde_json::Map::new();
+                c.insert("type".into(), "illegal_argument_exception".into());
+                c.insert(
+                    "reason".into(),
+                    format!(
+                        "[rank_feature] query only works on [rank_feature] fields and features of [rank_features] fields, not [{}]",
+                        f.type_name()
+                    )
+                    .into(),
+                );
+                e.extra.push(("caused_by".into(), J::Object(c)));
+                return Err(e);
+            }
+            None => {
+                return Ok(Res {
+                    docs: RoaringBitmap::new(),
+                    scores: need.then(|| vec![0.0; rows as usize]),
+                })
+            }
+        };
+        let positive = f.extra.get("positive_score_impact") != Some(&J::Bool(false));
+        let func = match func {
+            // the pivot by default: the mean of the stored frequencies over the shard, decoded
+            RankFn::Saturation(None) => {
+                let (mut sum, mut n) = (0f64, 0u64);
+                for s in self.snap.segs.iter() {
+                    let dv = s.seg.dv(f.col)?;
+                    for r in 0..s.seg.rows {
+                        if let Some(x) = Self::feature_of(&dv, r, positive) {
+                            sum += (x.to_bits() >> 15) as f64;
+                            n += 1;
+                        }
+                    }
+                }
+                let avg = if n == 0 { 0.0 } else { (sum / n as f64) as f32 };
+                RankFn::Saturation(Some(f32::from_bits((avg as u32) << 15)))
+            }
+            other => other,
+        };
+        let dv = st.seg.dv(f.col)?;
+        let mut docs = RoaringBitmap::new();
+        let mut scores = need.then(|| vec![0f32; rows as usize]);
+        for r in 0..rows {
+            if !st.live(r) {
+                continue;
+            }
+            let Some(x) = Self::feature_of(&dv, r, positive) else {
+                continue;
+            };
+            docs.insert(r);
+            if let Some(sc) = scores.as_mut() {
+                sc[r as usize] = match func {
+                    RankFn::Saturation(p) => {
+                        let p = p.unwrap_or(1.0);
+                        // (as Lucene computes it)
+                        boost * (1.0 - p / (x + p))
+                    }
+                    RankFn::Log(sf) => boost * (sf + x).ln(),
+                    RankFn::Sigmoid(p, a) => {
+                        let xa = (x as f64).powf(a as f64);
+                        (boost as f64 * xa / (xa + (p as f64).powf(a as f64))) as f32
+                    }
+                    RankFn::Linear => boost * x,
+                };
+            }
+        }
+        Ok(Res { docs, scores })
     }
 
     /// The `fuzzy` query: the value is not analyzed. Text fields score like a fuzzy `match` of one term;

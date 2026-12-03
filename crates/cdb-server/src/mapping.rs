@@ -370,7 +370,7 @@ impl Mapping {
             "short" => FType::Short,
             "byte" => FType::Byte,
             "double" | "scaled_float" => FType::Double,
-            "float" => FType::Float,
+            "float" | "rank_feature" => FType::Float,
             "half_float" => FType::HalfFloat,
             "date" | "date_nanos" => FType::Date { format: date_format(v) },
             "boolean" => FType::Boolean,

@@ -115,8 +115,11 @@ Left: making `geo_bounds` / `geo_centroid` print the reference's numbers (it agg
   `_index` (`term`, `terms`, `prefix`, `wildcard`) work, `scripts/compat/filtered-aliases.txt`; left: errors
   inside `bool` clause arrays are not wrapped in `[bool] failed to parse field [...]`, and alias
   `routing` is not applied.
-* Field types: `completion`, `join` (with `has_child` / `has_parent`), `rank_feature(s)`,
-  `percolator`, `histogram`. `version` is done (2026-12-03, `version.rs`,
+* Field types: `completion`, `join` (with `has_child` / `has_parent`), `rank_features`,
+  `percolator`, `histogram` (refused at mapping). `rank_feature` is done (2026-12-03,
+  `scripts/compat/rank-feature.txt`): the `rank_feature` query with `saturation` (default pivot from the
+  shard), `log`, `sigmoid`, `linear`, `positive_score_impact: false`, the value checks at indexing, sorting
+  and aggregations refused as in Elasticsearch. `version` is done (2026-12-03, `version.rs`,
   `scripts/compat/version-field.txt`): order, `term` / `terms` / `range` / `prefix` / `wildcard` / `match`,
   sorting and `search_after`, `terms` / `rare_terms` / `significant_terms` / `cardinality` /
   `value_count` / `top_metrics`, `fields`; refused: `composite` / `multi_terms` sources, `top_hits` sorted
