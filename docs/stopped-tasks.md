@@ -13,14 +13,14 @@ requests.
 * Added for it: the `expression` script language and `.lat` / `.lon`, `[0]`, `decayGeoGauss` in scripts,
   `_stats?level=shards`, the tasks API with `_forcemerge?wait_for_completion=false`, `dfs.knn` in `profile`,
   `on_disk_rescore`, an empty string as a null in numeric fields.
-* Full run of `geonames` against coredb (2026-12-03, `docs/rally/geonames-coredb.md`, 5,002 s, no errors,
-  `--memory-limit 2GB`, commit `c1cd92a`). The first run (5,157 s) was faster than Elasticsearch on 5 of 30
-  operations; the search fixes of the same day (below) made it 13 of 30. Against `docs/rally/geonames-es.md` (90th percentile
-  service time), faster: `scroll` 1.8x (103 ms vs 187 ms), `phrase`, `country_agg_*` 2.3-2.6x, `painless_*`, the `decay_geo_gauss_*` and
-  `field_value_function_score` queries, `desc_sort_population`, the stats APIs. Still slower: the sorts other
-  than those (14-19 ms vs 7-13 ms; Elasticsearch skips segments with BKD bounds / `can_match`), `large_terms`
-  and its variants 1.2-1.3x (term dictionary lookups), `term` 4.1 vs 3.4 ms, `expression` 1.3x, bulk
-  indexing 92k vs 129k docs/s.
+* Full run of `geonames` against coredb (2026-12-03, `docs/rally/geonames-coredb.md`, 4,982 s, no errors,
+  `--memory-limit 2GB`, commit `8e96b4e`): faster than Elasticsearch (`docs/rally/geonames-es.md`, 90th
+  percentile service time) on 25 of 30 operations. Earlier runs the same day: 5 of 30 (first run, 5,157 s),
+  then 13 of 30 after the first round of fixes below. Now: the sorts 1.9-7x faster (2-12 ms vs 7-29 ms) apart
+  from the two below, `default` 1.8 vs 4.2 ms, `term` 1.5 vs 3.4 ms, `scroll` 102 vs 187 ms, the script
+  queries 1.2-2.7x, `country_agg_*` 2.4x. Still slower: `large_terms` and its variants (107-112 ms vs
+  92-100 ms), `sort_country_code_no_can_match_shortcut` (10.4 vs 10.1 ms), bulk indexing (107k vs 129k
+  docs/s; `index-append` p90 636 vs 583 ms).
 * Search fixes found with that run (2026-12-03), each checked old binary against new on the full geonames
   index (1,700+ requests with identical responses), stand 498/498: match_all and `constant_score` take the
   first rows in shard order without scoring (34 → 3 ms); `_doc` sorts and scrolls start at the cursor's row
