@@ -14,7 +14,7 @@ requests.
   `_stats?level=shards`, the tasks API with `_forcemerge?wait_for_completion=false`, `dfs.knn` in `profile`,
   `on_disk_rescore`, an empty string as a null in numeric fields.
 * Full run of `geonames` against coredb (2026-12-03, `docs/rally/geonames-coredb.md`, 4,982 s, no errors,
-  `--memory-limit 2GB`, commit `8e96b4e`): faster than Elasticsearch (`docs/rally/geonames-es.md`, 90th
+  `--memory-limit 2GB`, commit `6946742`): faster than Elasticsearch (`docs/rally/geonames-es.md`, 90th
   percentile service time) on 25 of 30 operations. Earlier runs the same day: 5 of 30 (first run, 5,157 s),
   then 13 of 30 after the first round of fixes below. Now: the sorts 1.9-7x faster (2-12 ms vs 7-29 ms) apart
   from the two below, `default` 1.8 vs 4.2 ms, `term` 1.5 vs 3.4 ms, `scroll` 102 vs 187 ms, the script

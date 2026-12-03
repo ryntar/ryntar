@@ -10,8 +10,8 @@ official `go-elasticsearch/v9` client works with `coredb-server` by changing onl
 | bench `make compare`, `CLIENT=raw` | **498 / 498 (100%)** |
 | ES against its own references (bench determinism control) | 498 / 498 |
 | `_analyze` of `icu_analyzer`, `smartcn`, `kuromoji`, `nori`, `thai` against ES: terms, positions, offsets | no difference on the sets listed in "Text analysis" |
-| `scripts/server/api_conformance.py` — 37 calls outside the bench queries (indexes, errors, bulk, aliases, `_cat`, gzip) | **37 / 37** (measured before 59c168d; not re-run since) |
-| `examples/go-client` — the same binary against ES and coredb-server | output is byte-for-byte identical (not re-run since 59c168d) |
+| `scripts/server/api_conformance.py` — 37 calls outside the bench queries (indexes, errors, bulk, aliases, `_cat`, gzip) | **37 / 37** (measured before a6c6ef5; not re-run since) |
+| `examples/go-client` — the same binary against ES and coredb-server | output is byte-for-byte identical (not re-run since a6c6ef5) |
 | `_count` of all 10 bench indexes after `make seed` | 10 / 10 |
 
 Before the dictionary analyzers the result was 462 / 498: all 36 mismatches were `ml_*` queries on fields analyzed
