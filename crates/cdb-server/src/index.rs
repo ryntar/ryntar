@@ -1070,6 +1070,15 @@ impl Drop for ShardWrite {
     }
 }
 
+/// A document of a bulk request for [`Index::index_docs`].
+pub struct NewDoc {
+    pub id: String,
+    pub source: Arc<[u8]>,
+    pub doc: ParsedDoc,
+    pub create: bool,
+    pub if_seq: Option<(u64, u64)>,
+}
+
 pub struct ShardWrite {
     /// seq_no up to which operations were published by the last refresh, inclusive
     published_seq: u64,
@@ -1084,15 +1093,57 @@ pub struct ShardWrite {
     ids: HashMap<Box<str>, IdEntry>,
     next_seq: u64,
     dirty: bool,
+    /// `Loc::Pending(n)` numbers the buffered documents of the shard: `pending[i]` is `base + i`, and the
+    /// numbers below `base` are in the batches being written out (`inflight`)
+    base: u32,
+    /// batches taken from the buffer and being built into a segment without the lock: (first number, documents,
+    /// their share of PENDING_TOTAL)
+    inflight: Vec<(u32, Arc<Vec<PendingDoc>>, usize)>,
+}
+
+impl ShardWrite {
+    /// The buffered document numbered `n` (see `base`).
+    fn pending_doc(&self, n: u32) -> Option<&PendingDoc> {
+        if n >= self.base {
+            return self.pending.get((n - self.base) as usize);
+        }
+        self.inflight
+            .iter()
+            .find(|(start, b, _)| n >= *start && ((n - start) as usize) < b.len())
+            .map(|(start, b, _)| &b[(n - start) as usize])
+    }
+
+    /// The number the next buffered document gets.
+    fn next_pending(&self) -> u32 {
+        self.base + self.pending.len() as u32
+    }
 }
 
 pub struct Shard {
     pub id: u32,
     write: Mutex<ShardWrite>,
+    /// signalled when a batch written out without the lock is installed
+    settled: std::sync::Condvar,
     snap: RwLock<Arc<ShardSnapshot>>,
 }
 
 impl Shard {
+    /// The write state once no batch is being written out: what a refresh, a recovery or a replica operation
+    /// changes must not race an install.
+    fn lock_settled(&self) -> EsResult<std::sync::MutexGuard<'_, ShardWrite>> {
+        let mut w = self
+            .write
+            .lock()
+            .map_err(|_| EsError::new(500, "exception", "shard lock"))?;
+        while !w.inflight.is_empty() {
+            w = self
+                .settled
+                .wait(w)
+                .map_err(|_| EsError::new(500, "exception", "shard lock"))?;
+        }
+        Ok(w)
+    }
+
     pub fn snapshot(&self) -> Arc<ShardSnapshot> {
         match self.snap.read() {
             Ok(s) => s.clone(),
@@ -1329,7 +1380,10 @@ impl Index {
                     ids: HashMap::new(),
                     next_seq: 0,
                     dirty: false,
+                    base: 0,
+                    inflight: Vec::new(),
                 }),
+                settled: std::sync::Condvar::new(),
                 snap: RwLock::new(Arc::new(ShardSnapshot::default())),
             })
             .collect();
@@ -1724,6 +1778,31 @@ impl Index {
                 "[1:1] Cannot write to a field alias [{path}]."
             )));
         }
+        // the common case — no copy_to, a scalar type — reads the definitions in place, without copies
+        if (!follow || f.copy_to.is_empty()) && !matches!(f.ty, FType::Range(_) | FType::DenseVector(_)) {
+            let null = f.null_value.as_ref();
+            let values: Vec<&J> = match v {
+                J::Array(a) if !matches!(f.ty, FType::GeoPoint) || a.first().is_some_and(|x| !x.is_number()) => a
+                    .iter()
+                    .filter_map(|x| if x.is_null() { null } else { Some(x) })
+                    .collect(),
+                J::Null => null.into_iter().collect(),
+                x => vec![x],
+            };
+            if values.is_empty() {
+                return Ok(());
+            }
+            let mut key = String::with_capacity(path.len() + 1);
+            key.push_str(path);
+            key.push('.');
+            let subs = mapping
+                .fields
+                .range::<str, _>((std::ops::Bound::Excluded(key.as_str()), std::ops::Bound::Unbounded))
+                .take_while(|(k, _)| k.starts_with(key.as_str()))
+                .map(|(_, s)| s)
+                .filter(|s| s.source_path == path && !s.hidden && s.alias_of.is_none());
+            return self.index_defs(std::iter::once(f).chain(subs), &values, out);
+        }
         // subfields (multi-fields) are in the BTreeMap right after "path."
         let prefix = format!("{path}.");
         let subs: Vec<FieldDef> = mapping
@@ -1783,7 +1862,17 @@ impl Index {
                 out.mixed = true;
             }
         }
-        for def in std::iter::once(&f).chain(subs.iter()) {
+        self.index_defs(std::iter::once(&f).chain(subs.iter()), &values, out)
+    }
+
+    /// Converts the values of a field and of its multi-fields into column values of the document.
+    fn index_defs<'d>(
+        &self,
+        defs: impl Iterator<Item = &'d FieldDef>,
+        values: &[&J],
+        out: &mut ParsedDoc,
+    ) -> EsResult<()> {
+        for def in defs {
             if def.ty.is_text() {
                 // text is indexed lazily from _source (see Seg::text_field)
                 continue;
@@ -1944,12 +2033,94 @@ impl Index {
     ) -> EsResult<OpOutcome> {
         let sh = util::shard_for_id(&id, self.shard_count());
         let shard = &self.shards[sh as usize];
-        let mut w = shard
+        let w = shard
             .write
             .lock()
             .map_err(|_| EsError::new(500, "exception", "shard lock"))?;
+        let (w, out) = self.index_locked(w, sh, id, source, doc, create, if_seq);
+        let out = out?;
+        self.after_insert(shard, w)?;
+        Ok(out)
+    }
+
+    /// Index documents in order, taking the lock of each shard once for all of its documents (a bulk request).
+    /// The outcomes are in the order of `docs`.
+    pub fn index_docs(&self, docs: Vec<NewDoc>) -> Vec<EsResult<OpOutcome>> {
+        let n = self.shard_count();
+        let mut by_shard: Vec<Vec<(usize, NewDoc)>> = (0..n).map(|_| Vec::new()).collect();
+        for (i, d) in docs.into_iter().enumerate() {
+            by_shard[util::shard_for_id(&d.id, n) as usize].push((i, d));
+        }
+        let total: usize = by_shard.iter().map(|v| v.len()).sum();
+        let mut out: Vec<Option<EsResult<OpOutcome>>> = (0..total).map(|_| None).collect();
+        for (sh, group) in by_shard.into_iter().enumerate() {
+            if group.is_empty() {
+                continue;
+            }
+            let shard = &self.shards[sh];
+            let mut w = match shard.write.lock() {
+                Ok(w) => w,
+                Err(_) => {
+                    for (i, _) in group {
+                        out[i] = Some(Err(EsError::new(500, "exception", "shard lock")));
+                    }
+                    continue;
+                }
+            };
+            for (i, d) in group {
+                let (w2, r) = self.index_locked(w, sh as u32, d.id, d.source, d.doc, d.create, d.if_seq);
+                w = w2;
+                out[i] = Some(r);
+                if over_pending_budget(&w) {
+                    if let Err(e) = self.after_insert(shard, w) {
+                        out[i] = Some(Err(e));
+                    }
+                    w = match shard.write.lock() {
+                        Ok(w) => w,
+                        Err(_) => break,
+                    };
+                }
+            }
+        }
+        out.into_iter()
+            .map(|r| r.unwrap_or_else(|| Err(EsError::new(500, "exception", "shard lock"))))
+            .collect()
+    }
+
+    /// Writes the buffer out when it is over its budget (see `flush_unlocked`); takes the lock.
+    fn after_insert(&self, shard: &Shard, w: std::sync::MutexGuard<'_, ShardWrite>) -> EsResult<()> {
+        if over_pending_budget(&w) {
+            if w.inflight.is_empty() && w.base < u32::MAX / 2 {
+                // the segment is built without the lock: the other writers of the shard go on meanwhile
+                self.flush_unlocked(shard, w)?;
+            } else if w.pending_bytes >= 2 * FLUSH_BYTES || w.base >= u32::MAX / 2 {
+                // a batch is still being written and the buffer filled again: wait for it, then write in place
+                drop(w);
+                let mut w = shard.lock_settled()?;
+                if over_pending_budget(&w) {
+                    self.flush_locked(&mut w, shard.id)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The part of `index_doc` done under the shard lock.
+    #[allow(clippy::too_many_arguments)]
+    fn index_locked<'g>(
+        &self,
+        mut w: std::sync::MutexGuard<'g, ShardWrite>,
+        sh: u32,
+        id: String,
+        source: Arc<[u8]>,
+        doc: ParsedDoc,
+        create: bool,
+        if_seq: Option<(u64, u64)>,
+    ) -> (std::sync::MutexGuard<'g, ShardWrite>, EsResult<OpOutcome>) {
         let prev = w.ids.get(id.as_str()).copied();
-        check_cas(&id, prev.as_ref(), if_seq)?;
+        if let Err(e) = check_cas(&id, prev.as_ref(), if_seq) {
+            return (w, Err(e));
+        }
         let exists = prev.is_some_and(|p| p.loc.is_some());
         if create && exists {
             let p = prev.map(|p| p.version).unwrap_or(0);
@@ -1963,7 +2134,7 @@ impl Index {
                 ("shard".into(), J::String(sh.to_string())),
                 ("index".into(), J::String(self.name.clone())),
             ];
-            return Err(e);
+            return (w, Err(e));
         }
         let version = prev.map_or(1, |p| p.version + 1);
         let seq_no = w.next_seq;
@@ -1975,15 +2146,8 @@ impl Index {
         {
             w.pending_deletes.push((s, r));
         }
-        let pi = w.pending.len() as u32;
-        if let Some(IdEntry {
-            loc: Some(Loc::Pending(old)),
-            ..
-        }) = prev
-        {
-            // the previous version is still in the buffer: it will be skipped on refresh (checked by ids)
-            let _ = old;
-        }
+        // (a previous version still in the buffer is skipped when the buffer is written out: checked by ids)
+        let pi = w.next_pending();
         w.pending_bytes += source.len()
             + id.len()
             + 96
@@ -2013,15 +2177,15 @@ impl Index {
         );
         w.dirty = true;
         w.sync_pending();
-        if over_pending_budget(&w) {
-            self.flush_locked(&mut w, shard.id)?;
-        }
-        Ok(OpOutcome {
-            result: if exists { OpResult::Updated } else { OpResult::Created },
-            version,
-            seq_no,
-            shard: sh,
-        })
+        (
+            w,
+            Ok(OpOutcome {
+                result: if exists { OpResult::Updated } else { OpResult::Created },
+                version,
+                seq_no,
+                shard: sh,
+            }),
+        )
     }
 
     /// Delete a document; with `if_seq` — only if it is still the version with that sequence number.
@@ -2089,7 +2253,7 @@ impl Index {
                     seq_no,
                     version,
                 }) => {
-                    return Ok(w.pending.get(i as usize).map(|p| (p.source.clone(), seq_no, version)));
+                    return Ok(w.pending_doc(i).map(|p| (p.source.clone(), seq_no, version)));
                 }
                 Some(IdEntry {
                     loc: Some(Loc::Seg(s, r)),
@@ -2130,13 +2294,16 @@ impl Index {
 
     /// Flush the shard buffer into an unpublished segment (bounds memory when refresh_interval = -1).
     fn flush_locked(&self, w: &mut ShardWrite, shard_id: u32) -> EsResult<()> {
+        // (callers hold the state settled: no batch is in flight, so every buffered number is in `pending`)
         let pending = std::mem::take(&mut w.pending);
+        let base = w.base;
+        w.base = 0;
         w.pending_bytes = 0;
         w.sync_pending();
         // live versions from the buffer (last write per _id)
         let mut keep: Vec<PendingDoc> = Vec::with_capacity(pending.len());
         for (i, p) in pending.into_iter().enumerate() {
-            if matches!(w.ids.get(p.id.as_str()), Some(IdEntry { loc: Some(Loc::Pending(j)), .. }) if *j as usize == i)
+            if matches!(w.ids.get(p.id.as_str()), Some(IdEntry { loc: Some(Loc::Pending(j)), .. }) if *j as usize == base as usize + i)
             {
                 keep.push(p);
             }
@@ -2164,6 +2331,73 @@ impl Index {
         Ok(())
     }
 
+    /// Writes the buffer out as `flush_locked` does, building the segment without the shard lock: the batch stays
+    /// readable by `_id` meanwhile, and a document of it that was overwritten or deleted before the install is
+    /// deleted from the new segment.
+    fn flush_unlocked(&self, shard: &Shard, mut w: std::sync::MutexGuard<'_, ShardWrite>) -> EsResult<()> {
+        let pending = Arc::new(std::mem::take(&mut w.pending));
+        let start = w.base;
+        w.base += pending.len() as u32;
+        let bytes = w.pending_bytes;
+        w.pending_bytes = 0;
+        w.sync_pending();
+        // the batch stays in the memory budget until it is installed
+        PENDING_TOTAL.fetch_add(bytes, Ordering::Relaxed);
+        // live versions (last write per _id) as of now
+        let live: Vec<usize> = (0..pending.len())
+            .filter(|&i| {
+                matches!(w.ids.get(pending[i].id.as_str()), Some(IdEntry { loc: Some(Loc::Pending(j)), .. }) if *j as usize == start as usize + i)
+            })
+            .collect();
+        w.inflight.push((start, pending.clone(), bytes));
+        drop(w);
+        let built = if live.is_empty() {
+            Ok(None)
+        } else {
+            let seg_id = self.next_seg.fetch_add(1, Ordering::SeqCst);
+            self.build_segment(shard.id, seg_id, live.iter().map(|i| &pending[*i]).collect())
+                .map(|(seg, order)| Some((seg_id, seg, order)))
+        };
+        let mut w = shard
+            .write
+            .lock()
+            .map_err(|_| EsError::new(500, "exception", "shard lock"))?;
+        w.inflight.retain(|(s, _, _)| *s != start);
+        PENDING_TOTAL.fetch_sub(bytes, Ordering::Relaxed);
+        let out = built.map(|b| {
+            if let Some((seg_id, seg, order)) = b {
+                for (row, k) in order.iter().enumerate() {
+                    let i = live[*k];
+                    let p = &pending[i];
+                    let n = start + i as u32;
+                    if matches!(w.ids.get(p.id.as_str()), Some(IdEntry { loc: Some(Loc::Pending(j)), .. }) if *j == n) {
+                        w.ids.insert(
+                            p.id.clone().into_boxed_str(),
+                            IdEntry {
+                                version: p.version,
+                                seq_no: p.seq_no,
+                                loc: Some(Loc::Seg(seg_id, row as u32)),
+                            },
+                        );
+                    } else {
+                        // overwritten or deleted while the segment was built
+                        w.pending_deletes.push((seg_id, row as u32));
+                    }
+                }
+                w.flushed.push(SegState {
+                    seg: Arc::new(seg),
+                    deletes: None,
+                });
+            }
+        });
+        if w.inflight.is_empty() && w.pending.is_empty() {
+            w.base = 0;
+        }
+        drop(w);
+        shard.settled.notify_all();
+        out
+    }
+
     /// Refresh of a single shard; returns the seq_no up to which operations went into segments, inclusive.
     pub fn refresh_shard_id(&self, id: u32) -> EsResult<u64> {
         let sh = &self.shards[id as usize];
@@ -2172,10 +2406,7 @@ impl Index {
     }
 
     fn refresh_shard(&self, shard: &Shard) -> EsResult<()> {
-        let mut w = shard
-            .write
-            .lock()
-            .map_err(|_| EsError::new(500, "exception", "shard lock"))?;
+        let mut w = shard.lock_settled()?;
         if !w.dirty {
             return Ok(());
         }
@@ -3466,7 +3697,7 @@ impl Index {
         self.shards[shard as usize]
             .write
             .lock()
-            .map(|w| w.pending.len())
+            .map(|w| w.pending.len() + w.inflight.iter().map(|(_, b, _)| b.len()).sum::<usize>())
             .unwrap_or(0)
     }
 
@@ -3475,11 +3706,9 @@ impl Index {
     /// again starts from what it installs (installing with `upto = u64::MAX` used to leave `next_seq` at u64::MAX).
     pub fn reset_shard(&self, shard: u32) -> EsResult<()> {
         let sh = &self.shards[shard as usize];
-        let mut w = sh
-            .write
-            .lock()
-            .map_err(|_| EsError::new(500, "exception", "shard lock"))?;
+        let mut w = sh.lock_settled()?;
         w.pending = Vec::new();
+        w.base = 0;
         w.pending_bytes = 0;
         w.sync_pending();
         w.flushed.clear();
@@ -3518,10 +3747,7 @@ impl Index {
         upto: u64,
     ) -> EsResult<()> {
         let sh = &self.shards[shard as usize];
-        let mut w = sh
-            .write
-            .lock()
-            .map_err(|_| EsError::new(500, "exception", "shard lock"))?;
+        let mut w = sh.lock_settled()?;
         let mut states = Vec::new();
         let mut ids: HashMap<Box<str>, IdEntry> = HashMap::new();
         let mut max_id = 0u64;
@@ -3595,6 +3821,7 @@ impl Index {
         revived.extend(keep);
         let keep = revived;
         w.pending = Vec::new();
+        w.base = 0;
         w.pending_bytes = 0;
         w.sync_pending();
         w.flushed.clear();
@@ -3619,7 +3846,7 @@ impl Index {
             {
                 w.pending_deletes.push((s, r));
             }
-            let i = w.pending.len() as u32;
+            let i = w.next_pending();
             w.ids.insert(
                 p.id.clone().into_boxed_str(),
                 IdEntry {
@@ -3652,10 +3879,7 @@ impl Index {
             } => {
                 let v: J = serde_json::from_slice(source).map_err(|e| EsError::document_parsing(e.to_string()))?;
                 let doc = self.parse_doc(&v)?;
-                let mut w = sh
-                    .write
-                    .lock()
-                    .map_err(|_| EsError::new(500, "exception", "shard lock"))?;
+                let mut w = sh.lock_settled()?;
                 if let Some(IdEntry {
                     loc: Some(Loc::Seg(s, r)),
                     ..
@@ -3663,7 +3887,7 @@ impl Index {
                 {
                     w.pending_deletes.push((s, r));
                 }
-                let pi = w.pending.len() as u32;
+                let pi = w.next_pending();
                 w.pending_bytes += source.len() + 96 + doc.vals.len() * 48;
                 w.pending.push(PendingDoc {
                     id: id.clone(),
@@ -3688,10 +3912,7 @@ impl Index {
                 }
             }
             ReplicaOp::Delete { id, seq_no, version } => {
-                let mut w = sh
-                    .write
-                    .lock()
-                    .map_err(|_| EsError::new(500, "exception", "shard lock"))?;
+                let mut w = sh.lock_settled()?;
                 if let Some(IdEntry {
                     loc: Some(Loc::Seg(s, r)),
                     ..

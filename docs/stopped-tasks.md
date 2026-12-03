@@ -49,8 +49,16 @@ requests.
     of a binary search, and a dictionary lookup searched twice: 92 → 79 ms.
   - mimalloc returned freed memory after 10 ms, so a request every half second faulted its score columns in
     again; the delay is now 1 s (`MIMALLOC_PURGE_DELAY` overrides): `phrase` p90 7 → 3.5 ms.
-  Responses identical between the old and new binary on 2,400 requests; stand 498/498. Left: bulk indexing
-  (92k vs 129k docs/s).
+  Responses identical between the old and new binary on 2,400 requests; stand 498/498.
+* Bulk indexing (Rally `index-append` alone on an empty server, 89k → 106.5k docs/s; Elasticsearch 129k):
+  a shard wrote its buffer out into a segment under its write lock, and every bulk touches every shard, so
+  all writers stopped meanwhile — the segment is now built without the lock (the batch stays readable by
+  `_id`; a document of it overwritten or deleted before the install is deleted from the new segment;
+  refresh and recovery wait for the install). Each field of each document cloned its definition and those of
+  its multi-fields — now read in place under one mapping read lock (90k → 97.6k). A bulk of only
+  index/create operations takes each shard's lock once for its documents (→ 106.5k). Bulk responses
+  identical to the old binary on duplicate ids, `create` conflicts, CAS and parse errors. Left: JSON parsing
+  into `serde_json::Value` and the per-key mapping lookups in `parse_into`.
 * Not done: full runs of the other tracks. `docs/rally/geonames-es.md` is the Elasticsearch
   side (5,731 s). Fix the merge policy (3a) first, or the numbers will be distorted.
 * How to run: start the server on an empty data directory, then

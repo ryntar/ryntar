@@ -1673,6 +1673,49 @@ impl Server {
                 })
                 .collect()
         });
+        // a bulk of only index/create operations takes each shard's lock once (see `Index::index_docs`); with
+        // deletes or updates among them the operations stay one by one, in order
+        type Applied = EsResult<(Arc<Index>, String, crate::index::OpOutcome, u16)>;
+        let mut applied: Vec<Option<Applied>> = (0..ops.len()).map(|_| None).collect();
+        let mut prepared: Vec<Option<Prepared>> = prepared.into_iter().map(Some).collect();
+        if ops.iter().all(|(a, ..)| a == "index" || a == "create") {
+            let mut groups: Vec<(Arc<Index>, Vec<usize>, Vec<crate::index::NewDoc>)> = Vec::new();
+            for (i, (action, _, id, src, _, cas)) in ops.iter().enumerate() {
+                if skipped(i) || !matches!(prepared[i], Some(Ok(_))) {
+                    continue;
+                }
+                let Some(Ok((index, parsed))) = prepared[i].take() else {
+                    continue;
+                };
+                let doc = crate::index::NewDoc {
+                    id: id.clone().unwrap_or_else(util::new_id),
+                    source: Arc::from(src.unwrap_or(&[])),
+                    doc: parsed.unwrap_or_default(),
+                    create: action == "create",
+                    if_seq: *cas,
+                };
+                match groups.iter_mut().find(|g| Arc::ptr_eq(&g.0, &index)) {
+                    Some(g) => {
+                        g.1.push(i);
+                        g.2.push(doc);
+                    }
+                    None => groups.push((index, vec![i], vec![doc])),
+                }
+            }
+            for (index, at, docs) in groups {
+                let ids: Vec<String> = docs.iter().map(|d| d.id.clone()).collect();
+                for ((i, id), r) in at.into_iter().zip(ids).zip(index.index_docs(docs)) {
+                    applied[i] = Some(r.map(|o| {
+                        let st = if matches!(o.result, OpResult::Created) {
+                            201
+                        } else {
+                            200
+                        };
+                        (index.clone(), id, o, st)
+                    }));
+                }
+            }
+        }
         for (i, ((action, idx, id, src, retry, cas), prep)) in ops.iter().zip(prepared).enumerate() {
             if dropped.get(i) == Some(&true) {
                 // a `drop` processor: the item is acknowledged and nothing is written
@@ -1682,11 +1725,15 @@ impl Server {
                 }}));
                 continue;
             }
-            let res: EsResult<(Arc<Index>, String, crate::index::OpOutcome, u16)> = (|| {
+            let res: Applied = (|| {
+                if let Some(r) = applied[i].take() {
+                    return r;
+                }
                 if let Some(e) = ingest_errors.get_mut(i).and_then(|e| e.take()) {
                     return Err(e);
                 }
-                let (index, parsed) = prep?;
+                let (index, parsed) =
+                    prep.ok_or_else(|| EsError::new(500, "exception", "bulk item applied twice"))??;
                 match action.as_str() {
                     "index" | "create" => {
                         let id = id.clone().unwrap_or_else(util::new_id);
