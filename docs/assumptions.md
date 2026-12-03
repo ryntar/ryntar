@@ -1,6 +1,6 @@
 # Assumptions
 
-1. **Location.** The project lives in `coredb/` with its own git repository, separate from the Elasticsearch bench.
+1. **Location.** The project lives in `ryntar/` with its own git repository, separate from the Elasticsearch bench.
 2. **Disk.** The development machine has ~11 GB free. A table of 10M × 2000 doubles (≥ 40 GB) does not fit, so:
    the goal "filter + sort + page on 10M rows" is measured on a table of 10M × 30 numeric + 12 keyword columns;
    the "2000 columns" scenarios (expression, row read, bytes/row) run on 100–200K rows × 2000 columns.
@@ -27,7 +27,7 @@
 
 13. **Cold disk is not measured.** `F_NOCACHE` on macOS does not bypass already cached pages (probe: 15.6 GB/s — that is
     memory), and `purge` requires root. "Cold" = a new process or a freshly reopened table with an empty block cache.
-14. **Hardware limits** are taken from `coredb hwprobe` on this machine (Apple M4, 4P + 6E), not from spec sheets.
+14. **Hardware limits** are taken from `ryntar hwprobe` on this machine (Apple M4, 4P + 6E), not from spec sheets.
 15. **Comparison with other engines** — the same generated data (same seed), queries equivalent in meaning to our
     scenarios; settings are the defaults from each engine's documentation, the sort key is the same (group_id, data_owner_id).
 16. **Backward compatibility of the format is not preserved** (allowed by the assignment): the segment format version is bumped, old
@@ -60,11 +60,11 @@
 ## "Production readiness" stage (2026-12-01)
 
 28. **Kubernetes is kind, not Docker Desktop**: the machine's Docker engine is OrbStack (Docker Desktop is not installed), so the
-    local cluster is kind `coredb` (1 control-plane + 3 workers, zone labels zone-a/b/c, NodePort 30920 → localhost).
+    local cluster is kind `ryntar` (1 control-plane + 3 workers, zone labels zone-a/b/c, NodePort 30920 → localhost).
     At least 3 worker nodes are needed to verify replica spreading and mandatory anti-affinity.
-29. **Replica zone = Kubernetes node** (`COREDB_ZONE=$(NODE_NAME)`): in kind all "zones" are containers on one machine;
+29. **Replica zone = Kubernetes node** (`RYNTAR_ZONE=$(NODE_NAME)`): in kind all "zones" are containers on one machine;
     real GKE zones are set through the same variable from the `topology.kubernetes.io/zone` label.
-30. **GCS is emulated by fake-gcs-server** (file backend, `coredb-gcs` pod in the chart); the same client code talks to
+30. **GCS is emulated by fake-gcs-server** (file backend, `ryntar-gcs` pod in the chart); the same client code talks to
     real GCS (default endpoint, token from the metadata server / Workload Identity) — not verified locally.
 31. **Spot eviction is modeled** with `kubectl delete pod --grace-period=0 --force` (no SIGTERM and no drain);
     network partition — `docker network disconnect` of a kind node; slow network — `tc netem` in the node container.
@@ -76,14 +76,14 @@
     cluster recovery (`writer.py` log). Documents sent without acknowledgment may or may not be present.
 35. **Snapshot restore check** — snapshot into a separate emulator bucket, `helm uninstall` + deletion of node PVCs,
     a new cluster with a new data prefix in storage; the list of indexes with `docs.count` and `compare` are compared.
-36. **The Docker VM has 8 GB of RAM and 10 CPUs** (OrbStack default on this 16 GB machine): the coredb cluster
+36. **The Docker VM has 8 GB of RAM and 10 CPUs** (OrbStack default on this 16 GB machine): the ryntar cluster
     (3 data pods × 2 GiB, 3 masters × 512 MiB, coordinator, GCS emulator) and the monitoring stack fit; Elasticsearch
-    for the load comparison runs in the same kind cluster *after* coredb is uninstalled (both do not fit at once).
+    for the load comparison runs in the same kind cluster *after* ryntar is uninstalled (both do not fit at once).
 37. **Fair load comparison** = same kind cluster, same per-node resources for the data nodes (2 CPU / 2 GiB; ES heap
     1 GiB = 50%), 3 data nodes, the same data (`small`) with `number_of_replicas: 1`, the same query mix and client
-    from the host through the same NodePort. coredb additionally runs 3 small master pods and a coordinator (ES nodes
+    from the host through the same NodePort. ryntar additionally runs 3 small master pods and a coordinator (ES nodes
     carry all roles) — this is listed next to the results.
-38. **Write durability default** — every acknowledged shard bulk is journaled in the object store (`COREDB_WAL=store`),
+38. **Write durability default** — every acknowledged shard bulk is journaled in the object store (`RYNTAR_WAL=store`),
     the closest equivalent of Elasticsearch's `index.translog.durability: request` in a design without a local
     translog.
 39. **Scroll/PIT on a killed node** returns `404 search_context_missing_exception`, exactly as Elasticsearch does; the

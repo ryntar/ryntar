@@ -745,7 +745,7 @@ pub fn e2e(cfg: &Config, f: &Flags) -> Result<()> {
     Ok(())
 }
 
-/// `coredb export`: the same generated data (same seed) as CSV on stdout — for loading into other engines.
+/// `ryntar export`: the same generated data (same seed) as CSV on stdout — for loading into other engines.
 /// null is written as `\N`, strings are quoted.
 pub fn export(_cfg: &Config, f: &Flags) -> Result<()> {
     use std::io::Write;

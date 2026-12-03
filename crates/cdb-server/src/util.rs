@@ -173,10 +173,10 @@ pub fn too_many_contexts(kind: &str, max: usize) -> crate::error::EsError {
 }
 
 /// `action.destructive_requires_name` (default true, as in Elasticsearch 8+): deleting indices by wildcard
-/// or `_all` is refused. Set COREDB_DESTRUCTIVE_REQUIRES_NAME=false to allow it.
+/// or `_all` is refused. Set RYNTAR_DESTRUCTIVE_REQUIRES_NAME=false to allow it.
 pub fn destructive_requires_name() -> bool {
     static V: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var("COREDB_DESTRUCTIVE_REQUIRES_NAME").as_deref() != Ok("false"));
+        std::sync::LazyLock::new(|| std::env::var("RYNTAR_DESTRUCTIVE_REQUIRES_NAME").as_deref() != Ok("false"));
     *V
 }
 

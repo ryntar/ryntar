@@ -1,4 +1,4 @@
-# Final report: analytical DB core (coredb)
+# Final report: analytical DB core (ryntar)
 
 Date: 2026-12-01. Machine: Apple Silicon, 10 cores, 16 GB, macOS, rustc 1.100 (stable).
 Size: 5 crates, ~15.6K lines of Rust (including tests and benchmarks), 76 tests, 7 stages in 6 commits (stages 3–4 and 5–6 were committed in pairs).
@@ -35,7 +35,7 @@ cold ones; it is not met on cold data for the query with no filter and is exceed
 
 | section | status | where |
 |---|---|---|
-| 1. Startup and settings | done: CLI → env → TOML → default, validation with clear errors, all required options, `coredb config`, SIGTERM | `cdb-common/config.rs`, `cdb-cli` |
+| 1. Startup and settings | done: CLI → env → TOML → default, validation with clear errors, all required options, `ryntar config`, SIGTERM | `cdb-common/config.rs`, `cdb-cli` |
 | 2. Logs and observability | done: JSON/text, per-module levels, live switching (API and SIGHUP), a slow-operation log over 6 stages, Prometheus metrics, allocation-free logging (a test with a counting allocator) | `log.rs`, `metrics.rs`, `stage.rs` |
 | 3. On-disk format | done: segment, footer with catalog, versions, CRC, sort-key ordering, codec auto-selection, nulls, general-purpose compression, min/max, inverted index, bloom, manifest, `Storage` behind a trait | `cdb-codec`, `cdb-format` |
 | 4. In-memory representation | done: batches in Arrow layout, dictionary arrays, filters → Roaring bitmaps, late materialization, point access to encoded blocks | `batch.rs`, `scan.rs`, `block.rs` |
@@ -76,7 +76,7 @@ cold ones; it is not met on cold data for the query with no filter and is exceed
 | expression over 2000 columns (1000 ratios a/b), 200K rows | 250–282 ms warm, 329–349 ms cold |
 | whole-row read, 2014 columns | 0,77 ms warm, 7,9 ms cold |
 | opening a 10M-row table | 0,2 ms (1 segment), 0,9 ms (20 segments) |
-| `coredb serve` process start | 0,17 ms |
+| `ryntar serve` process start | 0,17 ms |
 
 ## 5. What is not done or not finished
 
@@ -107,11 +107,11 @@ cold ones; it is not met on cold data for the query with no filter and is exceed
   Roaring selection bitmaps and top-N candidates are accounted by estimate);
 * stages in the slow-operation log overlap (filter time includes its reads and decoding);
 * the options `default_replicas`, `node_role`, `merge_threads` are parsed, validated and printed, but the binary does not
-  use them yet: `coredb serve` only starts and waits for a signal (no HTTP API per the assignment), merging runs on a single thread;
+  use them yet: `ryntar serve` only starts and waits for a signal (no HTTP API per the assignment), merging runs on a single thread;
 * an expression with a filter is evaluated over whole blocks, even when only a few rows of a block are selected;
 * group by with tens of thousands of groups is limited by string key assembly (24.7 ms for 60K groups at 1M rows);
 * "a criterion benchmark for each component": there are some for common, codec, format, engine and the allocator; load, merge
-  and queries on large tables are measured by the `coredb bench` command, not criterion.
+  and queries on large tables are measured by the `ryntar bench` command, not criterion.
 
 **Bugs in the code found by tests along the way (all fixed):** live register counting for expressions like
 `a + a` (property test), a missing shard number check in replication on early exit, zero read and
@@ -138,8 +138,8 @@ can be re-checked:
 cargo test --workspace
 cargo bench -p cdb-codec && cargo bench -p cdb-format && cargo bench -p cdb-engine
 cargo build --release -p cdb-cli
-target/release/coredb gen --data-dir data --table t10m --rows 10000000 --doubles 30
-target/release/coredb bench --data-dir data --table t10m
-target/release/coredb gen --data-dir data --table wide --rows 200000 --doubles 2000 --batch-rows 20000
-target/release/coredb bench --data-dir data --table wide
+target/release/ryntar gen --data-dir data --table t10m --rows 10000000 --doubles 30
+target/release/ryntar bench --data-dir data --table t10m
+target/release/ryntar gen --data-dir data --table wide --rows 200000 --doubles 2000 --batch-rows 20000
+target/release/ryntar bench --data-dir data --table wide
 ```

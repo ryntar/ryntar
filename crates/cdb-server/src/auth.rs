@@ -17,7 +17,7 @@
 use crate::http::{error_body, Request, Response};
 use std::sync::OnceLock;
 
-pub const CLUSTER_HEADER: &str = "x-coredb-cluster-auth";
+pub const CLUSTER_HEADER: &str = "x-ryntar-cluster-auth";
 /// Secrets shorter than this are refused at startup: the cluster secret guards cluster-state writes.
 pub const MIN_CLUSTER_SECRET: usize = 16;
 

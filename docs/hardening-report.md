@@ -1,4 +1,4 @@
-# Report of the coredb core "hardening" stage
+# Report of the ryntar core "hardening" stage
 
 Date: 2026-12-01. Machine: Apple M4 (4 performance + 6 efficiency cores), 16 GB, macOS, rustc 1.100 stable
 (+ nightly for miri, sanitizers and libFuzzer). 14 commits on top of `cb3a965`.
@@ -57,7 +57,7 @@ Microbenchmarks: [criterion-before-after.md](criterion-before-after.md).
 
 The full table of limits with an explanation of the remainder is in [bench.md](bench.md). In short (10M rows, warm p50, ms):
 
-| scenario | hardware limit | coredb | ClickHouse | DuckDB | Elasticsearch (2M rows; our result at 2M) | why a gap to the limit remains |
+| scenario | hardware limit | ryntar | ClickHouse | DuckDB | Elasticsearch (2M rows; our result at 2M) | why a gap to the limit remains |
 |---|---|---|---|---|---|---|
 | filter + top-N | ≈ 0,1 | **0,55** | 15 | 7 | 4,04 (0,23) | memory latency on 50K random reads, a walk over 1220 blocks, pool overhead |
 | top-N by sort key | ≈ 0,02 | **0,30** | 3 | 2 | 3,45 (0,18) | fixed overhead across 20 segments |

@@ -5,7 +5,7 @@
 set -u
 R=${0:A:h:h:h}
 STAND=${STAND_DIR:-$R/..}
-NS=coredb
+NS=ryntar
 URL=${URL:-http://localhost:30920}
 H=${SOAK_HOURS:-3}
 SECS=$(( H * 3600 ))
@@ -32,11 +32,11 @@ for l in open(path):
     k, _, x = l.rpartition(" ")
     try: x = float(x)
     except ValueError: continue
-    if k == "coredb_process_resident_bytes": v["rss"] = x
-    elif k == "coredb_process_open_fds": v["fds"] = x
-    elif k.startswith("coredb_index_segments"): v["seg"] += x
-    elif k == "coredb_disk_used_bytes": v["disk"] = x
-    elif k.startswith("coredb_index_docs"): v["docs"] += x
+    if k == "ryntar_process_resident_bytes": v["rss"] = x
+    elif k == "ryntar_process_open_fds": v["fds"] = x
+    elif k.startswith("ryntar_index_segments"): v["seg"] += x
+    elif k == "ryntar_disk_used_bytes": v["disk"] = x
+    elif k.startswith("ryntar_index_docs"): v["docs"] += x
 if v["rss"]:
     print(f'{int(time.time())},{pod},{int(v["rss"])},{int(v["fds"])},{int(v["seg"])},{int(v["disk"])},{int(v["docs"])}')
 PY

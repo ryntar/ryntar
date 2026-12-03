@@ -1,7 +1,7 @@
 # Baseline measurement (reproduction of docs/server-report.md), 2026-12-01
 
 Conditions as in the report: Apple M4 (10 cores), data from `make seed SIZE=small` (988,600 docs), ES 9.5.7 in Docker
-(OrbStack, heap 2 GB, **no CPU limits**), coredb-server natively on macOS, `scripts/server/bench_vs_es.py`
+(OrbStack, heap 2 GB, **no CPU limits**), ryntar-server natively on macOS, `scripts/server/bench_vs_es.py`
 (473 bench queries, 5 repetitions; a mix of the same queries in N threads for 15 s each). Commit: 1d0… (single-node persistence).
 
 **Single queries, ms** (ES without cache: `request_cache=false`):

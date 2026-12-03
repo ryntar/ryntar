@@ -1,6 +1,6 @@
 # Plan
 
-Analytical DB core: a library plus the `coredb` binary. Stages follow the assignment (1–7); after each one: tests,
+Analytical DB core: a library plus the `ryntar` binary. Stages follow the assignment (1–7); after each one: tests,
 benchmarks → `docs/bench.md`, `docs/progress.md`, git commit.
 
 ## Crates
@@ -11,7 +11,7 @@ benchmarks → `docs/bench.md`, `docs/progress.md`, git commit.
 | `cdb-codec`  | bit-packing, integer codecs (const/FOR/delta/RLE), double (ALP-lite/BSS/XOR/RLE/raw), bitmaps, SIMD kernels selected at startup |
 | `cdb-format` | `Storage` trait (local disk, mmap, memory, failures), segment format (writer/reader), dictionaries, inverted index (Roaring), bloom, block cache, manifests |
 | `cdb-engine` | batches (Arrow layout), expressions (CSE, registers), scan/filter/top-N/aggregations/HLL/merge, naive reference, table, loading, merges, sharding, replication/cluster, data generator, text (UTF-8/NFC/collation) |
-| `cdb-cli`    | `coredb` binary: `config`, `serve`, `gen`, `bench`, `query` |
+| `cdb-cli`    | `ryntar` binary: `config`, `serve`, `gen`, `bench`, `query` |
 
 ## ADR
 

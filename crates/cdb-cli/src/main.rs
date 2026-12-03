@@ -1,4 +1,4 @@
-//! `coredb` — node launcher and utility commands.
+//! `ryntar` — node launcher and utility commands.
 use cdb_common::config::{self, Config};
 use cdb_common::log::{Level, Module};
 use cdb_common::metrics::METRICS;
@@ -16,7 +16,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn usage() -> String {
     let mut s = String::from(
-        "coredb <command> [--config file.toml] [options]\n\nCommands:\n  config   print the effective configuration (TOML)\n  serve    start the node and wait for SIGTERM/SIGINT\n  gen      generate and load a test table: --table T --rows N --doubles K [--shards S] [--batch-rows B] [--loaders L] [--compact]\n  compact  merge the segments of a table: --table T\n  bench    end-to-end measurements on a table: --table T [--iters N] [--cold-iters N]\n  help     this help\n\nOptions (flag --name, variable COREDB_NAME, TOML key):\n",
+        "ryntar <command> [--config file.toml] [options]\n\nCommands:\n  config   print the effective configuration (TOML)\n  serve    start the node and wait for SIGTERM/SIGINT\n  gen      generate and load a test table: --table T --rows N --doubles K [--shards S] [--batch-rows B] [--loaders L] [--compact]\n  compact  merge the segments of a table: --table T\n  bench    end-to-end measurements on a table: --table T [--iters N] [--cold-iters N]\n  help     this help\n\nOptions (flag --name, variable RYNTAR_NAME, TOML key):\n",
     );
     for (k, d, h) in config::OPTIONS {
         s.push_str(&format!(
@@ -112,7 +112,7 @@ fn run() -> Result<()> {
         "hwprobe" => hw::probe(&cfg.data_dir),
         "compact" => tools::compact(&cfg, &tools::Flags(cli.rest.clone())),
         other => Err(Error::InvalidArgument(format!(
-            "unknown command '{other}'; see coredb help"
+            "unknown command '{other}'; see ryntar help"
         ))),
     }
 }

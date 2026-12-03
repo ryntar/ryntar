@@ -1,14 +1,14 @@
 image:
-  repository: coredb-server
+  repository: ryntar-server
   tag: dev
   pullPolicy: IfNotPresent
 
-clusterName: coredb
+clusterName: ryntar
 
 # Segment and snapshot storage. gcs://<bucket>/<prefix>; endpoint is an emulator (empty means real GCS)
 storage:
-  url: gcs://coredb/cluster
-  endpoint: http://coredb-gcs:4443
+  url: gcs://ryntar/cluster
+  endpoint: http://ryntar-gcs:4443
   # for real GCS: Workload Identity (metadata server) or a secret with a token
   tokenSecret: ""
 
@@ -67,7 +67,7 @@ networkPolicy:
   # An empty list admits pods of the release namespace only.
   clients: []
 
-# Applied to every coredb pod: non-root, no privilege escalation, read-only root filesystem.
+# Applied to every ryntar pod: non-root, no privilege escalation, read-only root filesystem.
 podSecurityContext:
   runAsNonRoot: true
   runAsUser: 65532

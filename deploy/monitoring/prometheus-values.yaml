@@ -12,5 +12,5 @@ server:
   global: {scrape_interval: 10s, evaluation_interval: 15s}
   service: {type: NodePort, nodePort: 30900}
 serverFiles:
-  # alert rules: a copy of deploy/alerts/coredb-rules.yaml (inserted by the install script)
+  # alert rules: a copy of deploy/alerts/ryntar-rules.yaml (inserted by the install script)
   alerting_rules.yml: {}

@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Benchmark of coredb-server against Elasticsearch on test-bench queries.
+"""Benchmark of ryntar-server against Elasticsearch on test-bench queries.
 
   python3 scripts/server/bench_vs_es.py --stand .. --es http://localhost:9200 --ours http://localhost:9201 \
       --reps 5 --conc 1,4,16,32 --secs 15 --out docs/server-bench.json
 
 Latency: each test-bench query (kind search/count) gets 1 warm-up and N measurements, alternating between servers.
 Concurrency: C keep-alive threads run a mix of queries for D seconds: QPS, p50/p99, error rate.
-Memory: ES via the container's `docker stats`, coredb-server via the process's physical footprint (vmmap).
-Disk: ES is the sum of pri.store.size, coredb-server is the size of the data directory."""
+Memory: ES via the container's `docker stats`, ryntar-server via the process's physical footprint (vmmap).
+Disk: ES is the sum of pri.store.size, ryntar-server is the size of the data directory."""
 import argparse, glob, http.client, json, os, statistics, subprocess, threading, time, urllib.parse
 
 
@@ -86,7 +86,7 @@ def latency(queries, urls, reps):
 
 
 def mem_ours():
-    pid = subprocess.run(["pgrep", "-f", "coredb-server"], capture_output=True, text=True).stdout.split()
+    pid = subprocess.run(["pgrep", "-f", "ryntar-server"], capture_output=True, text=True).stdout.split()
     if not pid:
         return None
     out = subprocess.run(["vmmap", "--summary", pid[0]], capture_output=True, text=True).stdout
@@ -156,11 +156,11 @@ def main():
     ES_PORT = urllib.parse.urlparse(a.es).port
     ES_SUFFIX = "request_cache=false" if a.es_no_request_cache else ""
     qs = load_queries(a.stand)
-    urls = {"es": a.es, "coredb": a.ours}
+    urls = {"es": a.es, "ryntar": a.ours}
     report = {"queries": len(qs), "reps": a.reps, "es_request_cache": not a.es_no_request_cache}
     print(f"latency: {len(qs)} queries × {a.reps}")
     report["latency"] = latency(qs, urls, a.reps)
-    report["memory_after_latency"] = {"es": mem_es(a.container), "coredb": mem_ours()}
+    report["memory_after_latency"] = {"es": mem_es(a.container), "ryntar": mem_ours()}
     report["concurrency"] = {}
     for n, u in urls.items():
         report["concurrency"][n] = []
@@ -170,7 +170,7 @@ def main():
             print(n, r)
             report["concurrency"][n].append(r)
     du = subprocess.run(["du", "-sk", a.data_dir], capture_output=True, text=True).stdout.split()
-    report["disk_bytes"] = {"es": disk_es(a.es), "coredb": int(du[0]) * 1024 if du else None}
+    report["disk_bytes"] = {"es": disk_es(a.es), "ryntar": int(du[0]) * 1024 if du else None}
     json.dump(report, open(a.out, "w"), indent=1, ensure_ascii=False)
     for n in urls:
         l = report["latency"][n]["all"]

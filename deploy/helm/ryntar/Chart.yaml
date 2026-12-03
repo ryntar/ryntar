@@ -1,0 +1,6 @@
+apiVersion: v2
+name: ryntar
+description: ryntar-server — Elasticsearch-compatible search cluster (masters, data/coordinator nodes, object storage)
+type: application
+version: 0.1.0
+appVersion: "9.5.7-compat"

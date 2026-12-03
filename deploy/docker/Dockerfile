@@ -1,5 +1,5 @@
-# coredb-server image: cross-compiled on the builder platform (no emulation), distroless runtime.
-#   docker buildx build --platform linux/amd64,linux/arm64 -f deploy/docker/Dockerfile -t coredb-server:dev .
+# ryntar-server image: cross-compiled on the builder platform (no emulation), distroless runtime.
+#   docker buildx build --platform linux/amd64,linux/arm64 -f deploy/docker/Dockerfile -t ryntar-server:dev .
 FROM --platform=$BUILDPLATFORM rust:1-slim AS build
 ARG TARGETARCH
 RUN apt-get update && apt-get install -y --no-install-recommends gcc-x86-64-linux-gnu gcc-aarch64-linux-gnu libc6-dev-amd64-cross libc6-dev-arm64-cross && rm -rf /var/lib/apt/lists/*
@@ -13,14 +13,14 @@ ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc \
 WORKDIR /src
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target,id=coredb-target-${TARGETARCH} \
+    --mount=type=cache,target=/src/target,id=ryntar-target-${TARGETARCH} \
     T=$([ "$TARGETARCH" = "amd64" ] && echo x86_64-unknown-linux-gnu || echo aarch64-unknown-linux-gnu) && \
     cargo build --release -p cdb-server --target $T && \
-    cp target/$T/release/coredb-server /coredb-server
+    cp target/$T/release/ryntar-server /ryntar-server
 
 FROM gcr.io/distroless/cc-debian12:nonroot
-COPY --from=build /coredb-server /usr/local/bin/coredb-server
+COPY --from=build /ryntar-server /usr/local/bin/ryntar-server
 USER 65532:65532
 EXPOSE 9200
-ENTRYPOINT ["/usr/local/bin/coredb-server"]
+ENTRYPOINT ["/usr/local/bin/ryntar-server"]
 CMD ["--http-addr", "0.0.0.0:9200", "--data-dir", "/data"]

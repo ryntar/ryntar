@@ -1,4 +1,4 @@
-# Report: coredb-server — an Elasticsearch-compatible server
+# Report: ryntar-server — an Elasticsearch-compatible server
 
 Date: 2026-12-01. Machine: Apple M4 (4P + 6E), 16 GB, macOS. Reference: the bench's Elasticsearch 9.5.7 (Docker, heap from
 `docker-compose.yml`), data from `make seed SIZE=small` (10 indexes, 988,600 documents, seed 20251201).
@@ -10,7 +10,7 @@ Date: 2026-12-01. Machine: Apple M4 (4P + 6E), 16 GB, macOS. Reference: the benc
 | `make compare` (`ES_URL=http://localhost:9201`), raw HTTP and the official Go client | **462 / 498 (92.8%)** |
 | queries without CJK/Thai dictionary segmentation (462 of 462) | **100%**, including the last bits of sums |
 | API outside the bench queries (`scripts/server/api_conformance.py`) | 37 / 37 |
-| `examples/go-client` against ES and against coredb-server | output is identical |
+| `examples/go-client` against ES and against ryntar-server | output is identical |
 | core tests (`cargo test --workspace`) | pass |
 
 The remaining 36 queries (`ml_*`) are fields with Chinese, Japanese, Korean, Thai text, and mixed fields:
@@ -21,14 +21,14 @@ or by Unicode rules. Details and plan are below and in [compatibility.md](compat
 
 ```bash
 cargo build --release -p cdb-server
-target/release/coredb-server --http-addr 0.0.0.0:9200 --data-dir ./data --memory-limit 4GB
+target/release/ryntar-server --http-addr 0.0.0.0:9200 --data-dir ./data --memory-limit 4GB
 ```
 
 A `go-elasticsearch` application switches over by changing only the address (`Addresses: []string{"http://host:9200"}`).
 Example — [examples/go-client](../examples/go-client/main.go): an index with a mapping, `BulkIndexer`, refresh, an alias,
 search with aggregations, PIT + `search_after`, scroll, msearch, a 404 error.
 
-Server parameters (flag / environment variable): `--http-addr` (`COREDB_HTTP_ADDR`, default `0.0.0.0:9200`),
+Server parameters (flag / environment variable): `--http-addr` (`RYNTAR_HTTP_ADDR`, default `0.0.0.0:9200`),
 `--http-max-body` (100MB), `--http-max-inflight` (64), `--http-queue` (1000), `--http-queue-timeout-ms` (30000),
 `--http-idle-timeout-s` (300), `--http-max-connections` (4096), `--cluster-name`, `--node-name`; plus all core parameters
 (`--memory-limit`, `--threads`, `--block-cache-size`, `--log-level`, `--log-format`, `--config file.toml`, …).
@@ -66,7 +66,7 @@ logger, metrics. This stage made no changes to the core crates.
 
 Each rule was verified against live ES (see ADR-0021) and pinned by a test or a script.
 
-## Performance: ES vs coredb-server
+## Performance: ES vs ryntar-server
 
 The script `scripts/server/bench_vs_es.py`: 473 bench queries (search and count), warm-up + 5 measurements, servers alternate;
 concurrent load is a mix of the same queries, keep-alive, 15 s per point. The Python client is the same for both.
@@ -75,7 +75,7 @@ Results: `docs/server-bench.json` (ES request cache on, as by default), `docs/se
 
 **Single-query latency, ms (ES without request cache):**
 
-| | ES p50 | ES p95 | ES p99 | coredb p50 | coredb p95 | coredb p99 |
+| | ES p50 | ES p95 | ES p99 | ryntar p50 | ryntar p95 | ryntar p99 |
 |---|---|---|---|---|---|---|
 | all 473 | 2,75 | 7,28 | 9,60 | **2,39** | 10,11 | 14,11 |
 | filters and sorts | 3,62 | 6,96 | 8,12 | 4,84 | 9,89 | 10,33 |
@@ -86,7 +86,7 @@ With the ES request cache on (repeated `size: 0` served from cache): ES p50 2.28
 
 **Concurrent load (query mix):**
 
-| threads | ES QPS | ES p99, ms | coredb QPS | coredb p99, ms |
+| threads | ES QPS | ES p99, ms | ryntar QPS | ryntar p99, ms |
 |---|---|---|---|---|
 | 1 | 1 042 | 4,9 | 298 | 13,3 |
 | 4 | 3 006 | 6,0 | 866 | 19,4 |
@@ -95,7 +95,7 @@ With the ES request cache on (repeated `size: 0` served from cache): ES p50 2.28
 
 **Resources:**
 
-| | ES | coredb-server |
+| | ES | ryntar-server |
 |---|---|---|
 | bench load (`make seed`, 988,600 docs, bulk + refresh + forcemerge) | **50 s** | 93 s |
 | disk (primary shards) | 1.88 GB | **1.06 GB** |

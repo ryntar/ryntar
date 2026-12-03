@@ -4,9 +4,9 @@
 # For each scenario: load (a mix of test-bench queries, a client with retries like the go/php clients) +
 # concurrent writes with a log of acknowledged _ids → failure → wait for green → verify written data → compare.
 set -u
-R=${0:A:h:h:h}            # coredb
+R=${0:A:h:h:h}            # ryntar
 STAND=${STAND_DIR:-$R/..}
-NS=coredb
+NS=ryntar
 URL=${URL:-http://localhost:30920}
 OUT=$R/docs/prodtest-results/$(date +%Y%m%d-%H%M%S)
 mkdir -p $OUT
@@ -26,11 +26,11 @@ wait_green() {
 wait_stable() {
   for i in $(seq 300); do
     local ok=1
-    for sts in coredb-data coredb-master; do
+    for sts in ryntar-data ryntar-master; do
       local st=$(kubectl -n $NS get sts $sts -o jsonpath='{.status.currentRevision} {.status.updateRevision} {.status.readyReplicas} {.spec.replicas}' 2>/dev/null)
       local a=(${=st}); [[ ${#a} -eq 4 && ${a[1]} == ${a[2]} && ${a[3]} == ${a[4]} ]] || ok=0
     done
-    [[ $(kubectl -n $NS get pods -l app=coredb --no-headers 2>/dev/null | grep -cv " 1/1 *Running") -eq 0 ]] || ok=0
+    [[ $(kubectl -n $NS get pods -l app=ryntar --no-headers 2>/dev/null | grep -cv " 1/1 *Running") -eq 0 ]] || ok=0
     (( ok )) && return 0
     sleep 2
   done
@@ -50,12 +50,12 @@ echo "" >> $SUM
 echo "| scenario | QPS | errors after retries | retries | error types | to green, s | written / lost | compare | result |" >> $SUM
 echo "|---|---|---|---|---|---|---|---|---|" >> $SUM
 
-# logs of all coredb pods (including those created during the scenario) go to $OUT/<scenario>-logs/
+# logs of all ryntar pods (including those created during the scenario) go to $OUT/<scenario>-logs/
 logs_start() {
   local dir=$OUT/$1-logs; mkdir -p $dir
   ( typeset -A seen
     while true; do
-      for p in $(kubectl -n $NS get pods -l app=coredb -o jsonpath='{range .items[*]}{.metadata.name}/{.metadata.uid}{"\n"}{end}' 2>/dev/null); do
+      for p in $(kubectl -n $NS get pods -l app=ryntar -o jsonpath='{range .items[*]}{.metadata.name}/{.metadata.uid}{"\n"}{end}' 2>/dev/null); do
         [[ -n ${seen[$p]:-} ]] && continue
         seen[$p]=1
         # a pod in ContainerCreating has no log stream yet: retry until it starts
@@ -115,7 +115,7 @@ EOF
 # full cluster deletion (pods, PVCs, data in cluster storage) → new cluster → restore from snapshot
 full_restore() {
   echo "== full_restore"
-  local repo='{"type":"gcs","settings":{"bucket":"coredb-snapshots","base_path":"prodtest","endpoint":"http://coredb-gcs:4443"}}'
+  local repo='{"type":"gcs","settings":{"bucket":"ryntar-snapshots","base_path":"prodtest","endpoint":"http://ryntar-gcs:4443"}}'
   [[ $(wait_green) == timeout ]] && { echo "| full_restore | — | — | — | cluster not green before start | — | — | — | FAIL |" >> $SUM; return; }
   curl -s -XDELETE "$URL/prodtest_writes" >/dev/null
   curl -s -XPUT "$URL/_snapshot/prod" -H 'content-type: application/json' -d "$repo" > $OUT/full_restore-fault.txt
@@ -123,14 +123,14 @@ full_restore() {
   local t0=$(date +%s)
   curl -s -XPUT "$URL/_snapshot/prod/full?wait_for_completion=true" -H 'content-type: application/json' -d '{"indices":"*","include_global_state":true}' >> $OUT/full_restore-fault.txt
   local tsnap=$(( $(date +%s) - t0 ))
-  helm -n $NS get values coredb -o yaml > $OUT/values.yaml
-  local oldprefix=$(helm -n $NS get values coredb -o json | python3 -c 'import json,sys;print(json.load(sys.stdin).get("storage",{}).get("url","gcs://coredb/cluster").split("/",3)[3])')
-  helm -n $NS uninstall coredb --wait >> $OUT/full_restore-fault.txt 2>&1
-  k delete pvc -l app.kubernetes.io/instance=coredb --ignore-not-found >> $OUT/full_restore-fault.txt 2>&1
-  for p in $(k get pvc -o name | grep -E 'coredb-(data|master)-'); do k delete $p >> $OUT/full_restore-fault.txt 2>&1; done
+  helm -n $NS get values ryntar -o yaml > $OUT/values.yaml
+  local oldprefix=$(helm -n $NS get values ryntar -o json | python3 -c 'import json,sys;print(json.load(sys.stdin).get("storage",{}).get("url","gcs://ryntar/cluster").split("/",3)[3])')
+  helm -n $NS uninstall ryntar --wait >> $OUT/full_restore-fault.txt 2>&1
+  k delete pvc -l app.kubernetes.io/instance=ryntar --ignore-not-found >> $OUT/full_restore-fault.txt 2>&1
+  for p in $(k get pvc -o name | grep -E 'ryntar-(data|master)-'); do k delete $p >> $OUT/full_restore-fault.txt 2>&1; done
   # new cluster with a new data prefix in storage (the old cluster's data is not visible to it)
-  helm -n $NS install coredb $R/deploy/helm/coredb -f $OUT/values.yaml --set storage.url=gcs://coredb/cluster-$(date +%s) >> $OUT/full_restore-fault.txt 2>&1
-  k rollout status statefulset/coredb-data --timeout=900s >> $OUT/full_restore-fault.txt 2>&1
+  helm -n $NS install ryntar $R/deploy/helm/ryntar -f $OUT/values.yaml --set storage.url=gcs://ryntar/cluster-$(date +%s) >> $OUT/full_restore-fault.txt 2>&1
+  k rollout status statefulset/ryntar-data --timeout=900s >> $OUT/full_restore-fault.txt 2>&1
   until curl -fs -m 3 "$URL/_cluster/health" >/dev/null; do sleep 2; done
   local n0=$(curl -s "$URL/_cat/indices" | grep -vc '^$')
   t0=$(date +%s)
@@ -144,7 +144,7 @@ full_restore() {
   local cmp=$(compare)
   local res=FAIL; [[ $same == yes && $cmp == $BASE && $n0 -eq 0 && $tg != timeout ]] && res=OK
   # the deleted cluster's objects and the test snapshot are removed from the emulator (disk of the local machine)
-  k exec coredb-gcs-0 -- sh -c "rm -rf /storage/coredb/$oldprefix /storage/coredb-snapshots/prodtest" >> $OUT/full_restore-fault.txt 2>&1
+  k exec ryntar-gcs-0 -- sh -c "rm -rf /storage/ryntar/$oldprefix /storage/ryntar-snapshots/prodtest" >> $OUT/full_restore-fault.txt 2>&1
   echo "| full_restore | — | — | — | snapshot ${tsnap} s, indices in the new cluster before restore: $n0, restore to green ${trest} s | $tg | indices and docs.count match: $same | $cmp/$BASE | $res |" >> $SUM
   tail -1 $SUM
 }
@@ -154,18 +154,18 @@ SEL=(${@:-$ALL})
 
 for s in $SEL; do
   case $s in
-    kill_data) scenario kill_data "k delete pod coredb-data-1 --grace-period=0 --force" ;;
-    drain_data) scenario drain_data "k delete pod coredb-data-2 --wait=false" ;;
+    kill_data) scenario kill_data "k delete pod ryntar-data-1 --grace-period=0 --force" ;;
+    drain_data) scenario drain_data "k delete pod ryntar-data-2 --wait=false" ;;
     kill_master_leader) scenario kill_master_leader 'k delete pod $(leader) --grace-period=0 --force' ;;
     kill_coordinator) scenario kill_coordinator 'k delete pod $(k get pods -l role=coordinator -o name | head -1 | cut -d/ -f2) --grace-period=0 --force' ;;
-    kill_two_nodes) scenario kill_two_nodes "k delete pod coredb-data-0 coredb-data-1 --grace-period=0 --force" ;;
+    kill_two_nodes) scenario kill_two_nodes "k delete pod ryntar-data-0 ryntar-data-1 --grace-period=0 --force" ;;
     # network partition: a kind node (all its pods) is cut off from the others for 30 s
-    partition_node) scenario partition_node "docker network disconnect kind coredb-worker2" "docker network connect kind coredb-worker2" ;;
+    partition_node) scenario partition_node "docker network disconnect kind ryntar-worker2" "docker network connect kind ryntar-worker2" ;;
     # slow node network: +100 ms delay for 30 s (tc netem in the kind node container)
-    slow_network) scenario slow_network "docker exec coredb-worker3 tc qdisc add dev eth0 root netem delay 100ms" "docker exec coredb-worker3 tc qdisc del dev eth0 root" ;;
-    storage_down) scenario storage_down "k scale statefulset coredb-gcs --replicas=0" "k scale statefulset coredb-gcs --replicas=1" ;;
-    rolling_upgrade) scenario rolling_upgrade "helm upgrade coredb $R/deploy/helm/coredb -n $NS --reuse-values --set-string podAnnotations.rollout=$(date +%s) --set image.tag=${UPGRADE_TAG:-dev} && k rollout status statefulset/coredb-data --timeout=600s" ;;
-    add_remove_node) scenario add_remove_node "k scale statefulset coredb-data --replicas=4" "k scale statefulset coredb-data --replicas=3" ;;
+    slow_network) scenario slow_network "docker exec ryntar-worker3 tc qdisc add dev eth0 root netem delay 100ms" "docker exec ryntar-worker3 tc qdisc del dev eth0 root" ;;
+    storage_down) scenario storage_down "k scale statefulset ryntar-gcs --replicas=0" "k scale statefulset ryntar-gcs --replicas=1" ;;
+    rolling_upgrade) scenario rolling_upgrade "helm upgrade ryntar $R/deploy/helm/ryntar -n $NS --reuse-values --set-string podAnnotations.rollout=$(date +%s) --set image.tag=${UPGRADE_TAG:-dev} && k rollout status statefulset/ryntar-data --timeout=600s" ;;
+    add_remove_node) scenario add_remove_node "k scale statefulset ryntar-data --replicas=4" "k scale statefulset ryntar-data --replicas=3" ;;
     replicas_change) scenario replicas_change "curl -s -XPUT $URL/_all/_settings -H 'content-type: application/json' -d '{\"index\":{\"number_of_replicas\":2}}'" "curl -s -XPUT $URL/_all/_settings -H 'content-type: application/json' -d '{\"index\":{\"number_of_replicas\":1}}'" ;;
     full_restore) full_restore ;;
     *) echo "unknown scenario $s" ;;

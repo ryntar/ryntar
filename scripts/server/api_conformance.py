@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare ES and coredb-server responses on a set of REST API calls not covered by the test-bench queries.
+"""Compare ES and ryntar-server responses on a set of REST API calls not covered by the test-bench queries.
 
 Usage: python3 scripts/server/api_conformance.py [ES_URL] [OUR_URL]
 Works only with cdbtest_* indices (creates and deletes them). Compared: HTTP status, the

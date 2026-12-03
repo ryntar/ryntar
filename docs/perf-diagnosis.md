@@ -1,6 +1,6 @@
 # Diagnosis under load (stage 1)
 
-Conditions: `small` data (988,600 docs), coredb-server native (Apple M4, 10 cores), load is the bench's `bin/loadtest`
+Conditions: `small` data (988,600 docs), ryntar-server native (Apple M4, 10 cores), load is the bench's `bin/loadtest`
 (mix: 60% list of 50 rows by group_id + data_owner_id sorted by a metric, 10% list by owner +
 range, 15% filtered aggregations, 10% heavy aggregations over the whole index, 5% full-text), 16 threads,
 `request_cache=false`. Profiles are `sample` (macOS), 5 s each during the load.

@@ -671,8 +671,8 @@ pub fn cluster_stats(srv: &Server) -> EsResult<Response> {
             "process": {"cpu": {"percent": 0}, "open_file_descriptors": {"min": crate::obs::open_fds().unwrap_or(0), "max": crate::obs::open_fds().unwrap_or(0), "avg": crate::obs::open_fds().unwrap_or(0)}},
             "jvm": {"max_uptime_in_millis": STARTED.0.elapsed().as_millis() as u64, "versions": [], "mem": {"heap_used_in_bytes": mem, "heap_max_in_bytes": srv.budget.limit()}, "threads": srv.pool.current_num_threads()},
             "fs": {"total_in_bytes": 0, "free_in_bytes": 0, "available_in_bytes": 0},
-            "plugins": [], "network_types": {"transport_types": {}, "http_types": {"coredb": 1}},
-            "discovery_types": {"single-node": 1}, "packaging_types": [{"flavor": "default", "type": "coredb", "count": 1}],
+            "plugins": [], "network_types": {"transport_types": {}, "http_types": {"ryntar": 1}},
+            "discovery_types": {"single-node": 1}, "packaging_types": [{"flavor": "default", "type": "ryntar", "count": 1}],
             "ingest": {"number_of_pipelines": 0, "processor_stats": {}}
         }
     }))
@@ -686,7 +686,7 @@ pub fn nodes_info(srv: &Server) -> EsResult<Response> {
         "cluster_name": srv.conf.cluster_name,
         "nodes": {crate::obs::node_id(): {
             "name": srv.conf.node_name, "transport_address": "127.0.0.1:9300", "host": "127.0.0.1", "ip": "127.0.0.1",
-            "version": srv.conf.version, "build_flavor": "default", "build_type": "coredb", "build_hash": "coredb",
+            "version": srv.conf.version, "build_flavor": "default", "build_type": "ryntar", "build_hash": "ryntar",
             "roles": ROLES, "attributes": {},
             "settings": {"cluster": {"name": srv.conf.cluster_name}, "node": {"name": srv.conf.node_name}},
             "os": {"name": std::env::consts::OS, "arch": std::env::consts::ARCH, "available_processors": cpus, "allocated_processors": cpus},
@@ -806,13 +806,13 @@ pub fn license(srv: &Server) -> EsResult<Response> {
     ok(json!({"license": {
         "status": "active", "uid": srv.cluster_uuid, "type": "basic",
         "issue_date_in_millis": STARTED.1 as u64, "max_nodes": 1000, "max_resource_units": null,
-        "issued_to": srv.conf.cluster_name, "issuer": "coredb", "start_date_in_millis": -1
+        "issued_to": srv.conf.cluster_name, "issuer": "ryntar", "start_date_in_millis": -1
     }}))
 }
 
 pub fn xpack(srv: &Server) -> EsResult<Response> {
     ok(json!({
-        "build": {"hash": "coredb", "date": "2026-12-01T00:00:00.000Z"},
+        "build": {"hash": "ryntar", "date": "2026-12-01T00:00:00.000Z"},
         "license": {"uid": srv.cluster_uuid, "type": "basic", "mode": "basic", "status": "active"},
         "features": {
             "security": {"available": true, "enabled": crate::auth::clients_enabled()},

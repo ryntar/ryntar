@@ -3,7 +3,7 @@ apiVersion: v1
 kind: Service
 metadata: {name: {{ .Release.Name }}-gcs}
 spec:
-  selector: {app: coredb-gcs}
+  selector: {app: ryntar-gcs}
   ports: [{name: http, port: 4443}]
 ---
 apiVersion: apps/v1
@@ -12,9 +12,9 @@ metadata: {name: {{ .Release.Name }}-gcs}
 spec:
   serviceName: {{ .Release.Name }}-gcs
   replicas: 1
-  selector: {matchLabels: {app: coredb-gcs}}
+  selector: {matchLabels: {app: ryntar-gcs}}
   template:
-    metadata: {labels: {app: coredb-gcs}}
+    metadata: {labels: {app: ryntar-gcs}}
     spec:
       containers:
         - name: gcs

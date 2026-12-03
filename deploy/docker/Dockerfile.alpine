@@ -1,4 +1,4 @@
-# coredb-server image on Alpine (static musl binary).
+# ryntar-server image on Alpine (static musl binary).
 #   docker buildx build --platform linux/amd64,linux/arm64 -f deploy/docker/Dockerfile.alpine -t ryntar/ryntar:latest .
 # The binary is cross-compiled on the build machine with cargo-zigbuild (no QEMU emulation),
 # so a multi-arch build costs about the same as a native one.
@@ -16,18 +16,18 @@ WORKDIR /src
 COPY . .
 ARG TARGETARCH
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target,id=coredb-target-alpine \
+    --mount=type=cache,target=/src/target,id=ryntar-target-alpine \
     T=$([ "$TARGETARCH" = "amd64" ] && echo x86_64-unknown-linux-musl || echo aarch64-unknown-linux-musl) && \
     cargo zigbuild --release --locked -p cdb-server --target $T && \
-    cp target/$T/release/coredb-server /coredb-server
+    cp target/$T/release/ryntar-server /ryntar-server
 
 FROM alpine:${ALPINE_VERSION}
 RUN apk add --no-cache ca-certificates tini && \
-    addgroup -S -g 65532 coredb && adduser -S -D -H -u 65532 -G coredb coredb && \
-    mkdir /data && chown coredb:coredb /data
-COPY --from=build /coredb-server /usr/local/bin/coredb-server
+    addgroup -S -g 65532 ryntar && adduser -S -D -H -u 65532 -G ryntar ryntar && \
+    mkdir /data && chown ryntar:ryntar /data
+COPY --from=build /ryntar-server /usr/local/bin/ryntar-server
 USER 65532:65532
 VOLUME /data
 EXPOSE 9200
-ENTRYPOINT ["/sbin/tini", "--", "/usr/local/bin/coredb-server"]
+ENTRYPOINT ["/sbin/tini", "--", "/usr/local/bin/ryntar-server"]
 CMD ["--http-addr", "0.0.0.0:9200", "--data-dir", "/data"]

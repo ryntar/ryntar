@@ -1,5 +1,5 @@
-// Example: a Go application using the official go-elasticsearch client works with coredb-server without code changes.
-// Switching between Elasticsearch and coredb-server only requires changing the address: ES_URL=http://localhost:9201 go run .
+// Example: a Go application using the official go-elasticsearch client works with ryntar-server without code changes.
+// Switching between Elasticsearch and ryntar-server only requires changing the address: ES_URL=http://localhost:9201 go run .
 package main
 
 import (

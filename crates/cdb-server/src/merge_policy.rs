@@ -25,9 +25,9 @@ pub const MAX_DELETED_FRACTION: f64 = 0.2;
 /// The share of deleted rows that makes a segment worth rewriting on its own.
 const REWRITE_DELETED_FRACTION: f64 = 0.1;
 
-/// Background merging is on unless `COREDB_BACKGROUND_MERGE=false` (for measurements and for diagnosing).
+/// Background merging is on unless `RYNTAR_BACKGROUND_MERGE=false` (for measurements and for diagnosing).
 pub fn enabled() -> bool {
-    std::env::var("COREDB_BACKGROUND_MERGE").map_or(true, |v| v != "false")
+    std::env::var("RYNTAR_BACKGROUND_MERGE").map_or(true, |v| v != "false")
 }
 
 /// Pause of the merge thread when no shard needed a merge.

@@ -75,12 +75,12 @@ pub fn render(out: &mut String, gauges: &[(&'static str, Vec<(&'static str, Stri
     if let Ok(m) = reg().counters.read() {
         for ((name, l), c) in m.iter() {
             if *name != last {
-                let _ = writeln!(out, "# TYPE coredb_{name} counter");
+                let _ = writeln!(out, "# TYPE ryntar_{name} counter");
                 last = name;
             }
             let _ = writeln!(
                 out,
-                "coredb_{name}{} {}",
+                "ryntar_{name}{} {}",
                 labels_str(l, None),
                 c.load(Ordering::Relaxed)
             );
@@ -90,7 +90,7 @@ pub fn render(out: &mut String, gauges: &[(&'static str, Vec<(&'static str, Stri
     if let Ok(m) = reg().hists.read() {
         for ((name, l), h) in m.iter() {
             if *name != last {
-                let _ = writeln!(out, "# TYPE coredb_{name} histogram");
+                let _ = writeln!(out, "# TYPE ryntar_{name} histogram");
                 last = name;
             }
             let (buckets, sum, cnt) = h.snapshot();
@@ -100,12 +100,12 @@ pub fn render(out: &mut String, gauges: &[(&'static str, Vec<(&'static str, Stri
                 // buckets are sparser: every second power of two (1 µs … 134 s) — fewer series
                 if i % 2 == 0 || i + 1 == buckets.len() {
                     let le = format!("{}", (1u64 << i) as f64 / 1e6);
-                    let _ = writeln!(out, "coredb_{name}_bucket{} {acc}", labels_str(l, Some(("le", &le))));
+                    let _ = writeln!(out, "ryntar_{name}_bucket{} {acc}", labels_str(l, Some(("le", &le))));
                 }
             }
-            let _ = writeln!(out, "coredb_{name}_bucket{} {cnt}", labels_str(l, Some(("le", "+Inf"))));
-            let _ = writeln!(out, "coredb_{name}_sum{} {sum}", labels_str(l, None));
-            let _ = writeln!(out, "coredb_{name}_count{} {cnt}", labels_str(l, None));
+            let _ = writeln!(out, "ryntar_{name}_bucket{} {cnt}", labels_str(l, Some(("le", "+Inf"))));
+            let _ = writeln!(out, "ryntar_{name}_sum{} {sum}", labels_str(l, None));
+            let _ = writeln!(out, "ryntar_{name}_count{} {cnt}", labels_str(l, None));
         }
     }
     last = "";
@@ -113,10 +113,10 @@ pub fn render(out: &mut String, gauges: &[(&'static str, Vec<(&'static str, Stri
     g.sort_by(|a, b| a.0.cmp(b.0));
     for (name, l, v) in g {
         if *name != last {
-            let _ = writeln!(out, "# TYPE coredb_{name} gauge");
+            let _ = writeln!(out, "# TYPE ryntar_{name} gauge");
             last = name;
         }
-        let _ = writeln!(out, "coredb_{name}{} {v}", labels_str(l, None));
+        let _ = writeln!(out, "ryntar_{name}{} {v}", labels_str(l, None));
     }
 }
 
@@ -202,7 +202,7 @@ pub fn open_fds() -> Option<usize> {
 
 static SLOW_MS: AtomicU64 = AtomicU64::new(u64::MAX);
 
-/// Slow log threshold (ms); u64::MAX — disabled. Set by `--slowlog-ms` / `COREDB_SLOWLOG_MS`.
+/// Slow log threshold (ms); u64::MAX — disabled. Set by `--slowlog-ms` / `RYNTAR_SLOWLOG_MS`.
 pub fn set_slowlog_ms(ms: u64) {
     SLOW_MS.store(ms, Ordering::Relaxed);
 }
@@ -289,7 +289,7 @@ pub fn init_tracing(endpoint: Option<String>, ratio: f64, service: String) {
             }
             let body = json!({"resourceSpans": [{
                 "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": service}}]},
-                "scopeSpans": [{"scope": {"name": "coredb"}, "spans": batch}]
+                "scopeSpans": [{"scope": {"name": "ryntar"}, "spans": batch}]
             }]});
             let r = ureq::post(&ep)
                 .timeout(Duration::from_secs(5))
@@ -428,10 +428,10 @@ mod tests {
         );
         let mut s = String::new();
         render(&mut s, &[("t_gauge", vec![("x", "1".into())], 5.0)]);
-        assert!(s.contains("coredb_t_requests_total{endpoint=\"search\",status=\"200\"} 2"));
-        assert!(s.contains("coredb_t_stage_seconds_count{stage=\"query\",index=\"a\\\"b\"} 1"));
+        assert!(s.contains("ryntar_t_requests_total{endpoint=\"search\",status=\"200\"} 2"));
+        assert!(s.contains("ryntar_t_stage_seconds_count{stage=\"query\",index=\"a\\\"b\"} 1"));
         assert!(s.contains("le=\"+Inf\""));
-        assert!(s.contains("coredb_t_gauge{x=\"1\"} 5"));
+        assert!(s.contains("ryntar_t_gauge{x=\"1\"} 5"));
         for line in s.lines().filter(|l| !l.starts_with('#')) {
             assert!(line.rsplit_once(' ').unwrap().1.parse::<f64>().is_ok(), "{line}");
         }

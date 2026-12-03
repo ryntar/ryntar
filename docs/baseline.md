@@ -9,7 +9,7 @@ Everything below was obtained by re-running on this commit, not taken from earli
 
 `cargo test --workspace`: **76 of 76**. `cargo fmt --check` and `cargo clippy -- -D warnings` are clean.
 
-## What the hardware can do (`coredb hwprobe`)
+## What the hardware can do (`ryntar hwprobe`)
 
 | probe | 1 thread | 10 threads |
 |---|---|---|
@@ -25,7 +25,7 @@ Everything below was obtained by re-running on this commit, not taken from earli
 First conclusion: decompression (1.42 B values/s per core) is 6x slower than plain memory reads (8.8 B) — the main
 candidate for speeding up all scan scenarios.
 
-## End-to-end measurements, new benchmark (`coredb bench`)
+## End-to-end measurements, new benchmark (`ryntar bench`)
 
 The old benchmark measured a "warm" mode on queries some of which touched a column for the first time, and measured neither p99.9 nor
 concurrent load. The new one: cold = freshly reopened table with an empty cache (including open); warm = 2000
@@ -75,7 +75,7 @@ Load: 5.0 s = 40K rows/s = 81M values/s. Table open time: 1.58 ms.
 | row: get(key), whole row (2014 columns) | 8.00 | 16.95 | 0.678 | 0.780 | 0.785 | 1484 | 1598 | 50.27 |
 
 
-### End-to-end scenario in a single process (`coredb e2e`)
+### End-to-end scenario in a single process (`ryntar e2e`)
 
 | end-to-end scenario: 2000000 rows × 44 columns | value |
 |---|---|

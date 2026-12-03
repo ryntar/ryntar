@@ -180,10 +180,10 @@ pub struct FsStore {
 }
 
 impl FsStore {
-    /// Durable store. `COREDB_STORE_FSYNC=0` turns fsync off (benchmarks on throwaway data);
+    /// Durable store. `RYNTAR_STORE_FSYNC=0` turns fsync off (benchmarks on throwaway data);
     /// unit tests default to non-durable so that the suite does not wait on the disk.
     pub fn new(root: impl Into<PathBuf>) -> EsResult<Self> {
-        let durable = !cfg!(test) && std::env::var("COREDB_STORE_FSYNC").map_or(true, |v| v != "0" && v != "off");
+        let durable = !cfg!(test) && std::env::var("RYNTAR_STORE_FSYNC").map_or(true, |v| v != "0" && v != "off");
         Self::with_durability(root, durable)
     }
 
@@ -949,7 +949,7 @@ fn build_policy(path_repo: &[String], gcs_endpoints: &[String]) -> EsResult<Repo
 }
 
 /// Sets the repository policy; called once at startup from the server flags (`--path-repo`, `--gcs-endpoints`).
-/// Until it is called the policy is read from `COREDB_PATH_REPO` / `COREDB_GCS_ENDPOINTS` (comma-separated).
+/// Until it is called the policy is read from `RYNTAR_PATH_REPO` / `RYNTAR_GCS_ENDPOINTS` (comma-separated).
 pub fn configure_repo_policy(path_repo: &[String], gcs_endpoints: &[String]) -> EsResult<()> {
     let p = build_policy(path_repo, gcs_endpoints)?;
     *POLICY.write().unwrap_or_else(|p| p.into_inner()) = Some(p);
@@ -968,12 +968,12 @@ fn repo_policy() -> RepoPolicy {
     }
     // invalid environment entries are dropped one by one: a typo must not open the policy up
     let mut p = RepoPolicy::default();
-    for r in env_list("COREDB_PATH_REPO") {
+    for r in env_list("RYNTAR_PATH_REPO") {
         if let Ok(mut one) = build_policy(&[r], &[]) {
             p.path_repo.append(&mut one.path_repo);
         }
     }
-    for e in env_list("COREDB_GCS_ENDPOINTS") {
+    for e in env_list("RYNTAR_GCS_ENDPOINTS") {
         if let Ok(mut one) = build_policy(&[], &[e]) {
             p.gcs_endpoints.append(&mut one.gcs_endpoints);
         }

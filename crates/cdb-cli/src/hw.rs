@@ -1,4 +1,4 @@
-//! `coredb hwprobe` — what this machine can physically do: memory, disk, CRC and decoding throughput.
+//! `ryntar hwprobe` — what this machine can physically do: memory, disk, CRC and decoding throughput.
 //! These numbers give the theoretical limits for the scenarios in docs/bench.md.
 use cdb_common::Result;
 use std::io::{Read, Write};

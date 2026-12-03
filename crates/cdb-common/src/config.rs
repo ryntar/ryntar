@@ -1,4 +1,4 @@
-//! Configuration: CLI flags → environment variables (`COREDB_*`) → TOML file → defaults.
+//! Configuration: CLI flags → environment variables (`RYNTAR_*`) → TOML file → defaults.
 use crate::log::{Format, Level, Module};
 use crate::{sysinfo, Error, Result};
 use std::collections::BTreeMap;
@@ -74,7 +74,7 @@ pub struct Config {
     pub metrics_path: Option<PathBuf>,
 }
 
-/// Option description: TOML key (also `--key-with-dashes` and `COREDB_KEY`), default value, help text.
+/// Option description: TOML key (also `--key-with-dashes` and `RYNTAR_KEY`), default value, help text.
 pub const OPTIONS: &[(&str, &str, &str)] = &[
     ("data_dir", "./data", "data directory"),
     (
@@ -210,7 +210,7 @@ impl Config {
             OPTIONS.iter().map(|(k, d, _)| (k.to_string(), d.to_string())).collect();
         let file = cli.config_file.clone().or_else(|| {
             env.iter()
-                .find(|(k, _)| k == "COREDB_CONFIG")
+                .find(|(k, _)| k == "RYNTAR_CONFIG")
                 .map(|(_, v)| PathBuf::from(v))
         });
         if let Some(path) = file {
@@ -236,7 +236,7 @@ impl Config {
             }
         }
         for (k, v) in env {
-            if let Some(name) = k.strip_prefix("COREDB_") {
+            if let Some(name) = k.strip_prefix("RYNTAR_") {
                 let key = name.to_ascii_lowercase();
                 if raw.contains_key(&key) {
                     raw.insert(key, v.clone());
@@ -482,8 +482,8 @@ mod tests {
         assert_eq!(cli.command.as_deref(), Some("serve"));
         assert_eq!(cli.rest, args(&["--rows", "5"]));
         let env = vec![
-            ("COREDB_THREADS".to_string(), "7".to_string()),
-            ("COREDB_DEFAULT_SHARDS".to_string(), "8".to_string()),
+            ("RYNTAR_THREADS".to_string(), "7".to_string()),
+            ("RYNTAR_DEFAULT_SHARDS".to_string(), "8".to_string()),
             ("UNRELATED".to_string(), "x".to_string()),
         ];
         let c = Config::load(&cli, &env).unwrap();

@@ -83,7 +83,7 @@ impl EsError {
             ("grouped".into(), J::Bool(true)),
             (
                 "failed_shards".into(),
-                json!([{"shard": 0, "index": index, "node": "coredb-0", "reason": J::Object(cause.clone())}]),
+                json!([{"shard": 0, "index": index, "node": "ryntar-0", "reason": J::Object(cause.clone())}]),
             ),
         ];
         // Elasticsearch names the cause of the first failed shard, unless it is one of its own exceptions; a

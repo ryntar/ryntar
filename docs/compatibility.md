@@ -1,7 +1,7 @@
-# coredb-server compatibility with Elasticsearch 9.5.7
+# ryntar-server compatibility with Elasticsearch 9.5.7
 
 The reference is Elasticsearch 9.5.7 from the bench (`docker-compose.yml` in the root of the bench repository). Goal: a Go application using the
-official `go-elasticsearch/v9` client works with `coredb-server` by changing only the address.
+official `go-elasticsearch/v9` client works with `ryntar-server` by changing only the address.
 
 ## Check results (2026-12-02, after the dictionary analyzers)
 
@@ -11,7 +11,7 @@ official `go-elasticsearch/v9` client works with `coredb-server` by changing onl
 | ES against its own references (bench determinism control) | 498 / 498 |
 | `_analyze` of `icu_analyzer`, `smartcn`, `kuromoji`, `nori`, `thai` against ES: terms, positions, offsets | no difference on the sets listed in "Text analysis" |
 | `scripts/server/api_conformance.py` — 37 calls outside the bench queries (indexes, errors, bulk, aliases, `_cat`, gzip) | **37 / 37** (measured before a6c6ef5; not re-run since) |
-| `examples/go-client` — the same binary against ES and coredb-server | output is byte-for-byte identical (not re-run since a6c6ef5) |
+| `examples/go-client` — the same binary against ES and ryntar-server | output is byte-for-byte identical (not re-run since a6c6ef5) |
 | `_count` of all 10 bench indexes after `make seed` | 10 / 10 |
 
 Before the dictionary analyzers the result was 462 / 498: all 36 mismatches were `ml_*` queries on fields analyzed
@@ -65,7 +65,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 
 | API | support |
 |---|---|
-| `PUT /{index}` (settings, mappings, aliases), `DELETE`, `HEAD`, `GET /{index}` | yes; index auto-creation on write; `DELETE` needs explicit names unless `COREDB_DESTRUCTIVE_REQUIRES_NAME=false` |
+| `PUT /{index}` (settings, mappings, aliases), `DELETE`, `HEAD`, `GET /{index}` | yes; index auto-creation on write; `DELETE` needs explicit names unless `RYNTAR_DESTRUCTIVE_REQUIRES_NAME=false` |
 | `GET/PUT /{index}/_mapping`, `GET/PUT /{index}/_settings` | yes (`refresh_interval`, `max_result_window`, `number_of_replicas`, etc.) |
 | `_bulk` (index / create / update / delete, per-item errors, `refresh`), `/{index}/_bulk` | yes |
 | `_doc` (PUT/POST/GET/HEAD/DELETE), `_create`, `_update` (`doc`, `doc_as_upsert`, `upsert`, `detect_noop`, `retry_on_conflict`), `_source` | yes, including `script` in update (see "Painless") |
@@ -171,7 +171,7 @@ A buffer larger than 48 MB is flushed into an unpublished segment (visibility do
 Segments are merged in the background by a tiered policy modelled on Lucene's `TieredMergePolicy`, with sizes
 counted in live rows: 10 segments per tier, tiers 10 times apart, segments under 10,000 rows treated as that
 size, no merged segment above 10,000,000 live rows, deleted rows reclaimed once they exceed 20% of a shard. One
-merge runs at a time per node. `index.merge.*` settings are not read; `COREDB_BACKGROUND_MERGE=false` turns
+merge runs at a time per node. `index.merge.*` settings are not read; `RYNTAR_BACKGROUND_MERGE=false` turns
 the merger off. `_forcemerge` works as before. The segment layout therefore differs from Elasticsearch's, as
 it does between two Elasticsearch nodes.
 

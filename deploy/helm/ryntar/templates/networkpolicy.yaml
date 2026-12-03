@@ -1,15 +1,15 @@
 {{- if .Values.networkPolicy.enabled }}
-# The database port is reachable from: other coredb pods (Raft, replication, shard search), the configured
+# The database port is reachable from: other ryntar pods (Raft, replication, shard search), the configured
 # clients, and — for an empty client list — pods of the release namespace. Everything else is denied.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
-metadata: {name: {{ .Release.Name }}, labels: {app: coredb}}
+metadata: {name: {{ .Release.Name }}, labels: {app: ryntar}}
 spec:
-  podSelector: {matchLabels: {app: coredb}}
+  podSelector: {matchLabels: {app: ryntar}}
   policyTypes: [Ingress]
   ingress:
     - from:
-        - podSelector: {matchLabels: {app: coredb}}
+        - podSelector: {matchLabels: {app: ryntar}}
         {{- if .Values.networkPolicy.clients }}
         {{- toYaml .Values.networkPolicy.clients | nindent 8 }}
         {{- else }}
@@ -21,12 +21,12 @@ spec:
 # the storage emulator holds all segments and snapshots: only database pods talk to it
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
-metadata: {name: {{ .Release.Name }}-gcs, labels: {app: coredb}}
+metadata: {name: {{ .Release.Name }}-gcs, labels: {app: ryntar}}
 spec:
-  podSelector: {matchLabels: {app: coredb-gcs}}
+  podSelector: {matchLabels: {app: ryntar-gcs}}
   policyTypes: [Ingress]
   ingress:
-    - from: [{podSelector: {matchLabels: {app: coredb}}}]
+    - from: [{podSelector: {matchLabels: {app: ryntar}}}]
       ports: [{port: 4443, protocol: TCP}]
 {{- end }}
 {{- end }}

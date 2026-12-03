@@ -1,7 +1,7 @@
 # Production readiness (phase 5)
 
 Status as of 2026-12-01. Everything below was run on one machine: Apple M4, 16 GB RAM, OrbStack Docker engine,
-kind cluster `coredb` (1 control-plane + 3 workers labelled zone-a/b/c). Nothing touched a real cloud.
+kind cluster `ryntar` (1 control-plane + 3 workers labelled zone-a/b/c). Nothing touched a real cloud.
 Raw outputs of every run are under `docs/prodtest-results/<timestamp>/` (not tracked in git, see `.gitignore`).
 
 ## What is implemented
@@ -10,8 +10,8 @@ Raw outputs of every run are under `docs/prodtest-results/<timestamp>/` (not tra
 |---|---|---|
 | cluster metadata | own Raft (3 or 5 masters), persisted log with snapshot compaction every 64 entries | `raft.rs` |
 | roles | `master`, `data`, `coordinator` (any combination); client Service selects only coordinator-capable pods | `main.rs`, Helm `data.yaml` |
-| discovery | static master list (`COREDB_MASTERS`, k8s headless-service DNS names) | Helm `_helpers.tpl` |
-| allocation | never two copies of a shard on one node; zone awareness (`COREDB_ZONE`); rebalancing by adding a copy first, removing the victim after it started; drain (`node_drain`) moves copies off before exit | `cluster.rs: allocate` |
+| discovery | static master list (`RYNTAR_MASTERS`, k8s headless-service DNS names) | Helm `_helpers.tpl` |
+| allocation | never two copies of a shard on one node; zone awareness (`RYNTAR_ZONE`); rebalancing by adding a copy first, removing the victim after it started; drain (`node_drain`) moves copies off before exit | `cluster.rs: allocate` |
 | safety | node incarnation, allocation ids, compare-and-set routing updates, primary terms on journal and manifests, publish fencing, acknowledged write = on primary and on every in-routing replica (or replica removed via Raft before the ack) | ADR-0032 |
 | replication | synchronous operation journal to replicas; segment replication through the object store (manifest per publish, 3 kept) | `cluster.rs: shard_bulk, publish` |
 | search | coordinator scatter/gather, copy choice (local first, round robin), retry on another copy, `allow_partial_search_results` like ES, PIT/scroll pinned to a copy | `cluster.rs: Remote` |
@@ -19,7 +19,7 @@ Raw outputs of every run are under `docs/prodtest-results/<timestamp>/` (not tra
 | object storage | trait with local-dir and GCS (JSON API; tested against fake-gcs-server); retries with exponential backoff; reads of already downloaded data keep working during an outage; streaming copy with crc32 check; GC of unreferenced segment objects and of deleted indices | `objstore.rs` |
 | local cache | segments are kept on the pod's PVC; a new node downloads what its copies need | `install_manifest` |
 | snapshots | `_snapshot` API: register fs/gcs repo, create (incremental: reuses blobs), list, delete, restore all/selected, rename_pattern, `max_snapshots` (keep N latest) | `snapshot.rs` |
-| Kubernetes | Helm chart: masters StatefulSet, data StatefulSet with PVC, optional coordinator Deployment, headless + client Services, ConfigMap/env, requests/limits, server memory limit derived from the container limit (`memoryFraction`), startup/readiness/liveness probes (not ready until its shards are recovered), PDB, required anti-affinity, SIGTERM drain with `terminationGracePeriodSeconds`, multi-arch distroless image | `deploy/helm/coredb`, `deploy/docker` |
+| Kubernetes | Helm chart: masters StatefulSet, data StatefulSet with PVC, optional coordinator Deployment, headless + client Services, ConfigMap/env, requests/limits, server memory limit derived from the container limit (`memoryFraction`), startup/readiness/liveness probes (not ready until its shards are recovered), PDB, required anti-affinity, SIGTERM drain with `terminationGracePeriodSeconds`, multi-arch distroless image | `deploy/helm/ryntar`, `deploy/docker` |
 | observability | Prometheus metrics with labels (requests/errors by endpoint, status and type; latency histograms per endpoint, per search stage, per index and shard; memory, caches, disk, fds; cluster status, shards, nodes, Raft; replication lag/failures, recoveries, publishes; indexing pressure; storage ops/retries/latency/health), Grafana dashboard, Prometheus alert rules, OpenTelemetry traces (OTLP/HTTP, W3C traceparent propagated to shard nodes), slow log with per-stage/per-shard breakdown | `obs.rs`, `deploy/grafana`, `deploy/alerts`, `deploy/monitoring` |
 
 ## How to run
@@ -78,9 +78,9 @@ Earlier runs failed and led to fixes (all in ADR-0032): acknowledged writes lost
 coordinator during snapshot/restore and of data pods under writes, the host disk filling up (object-store leak),
 `_cat/indices` counting only local copies. A run is only reported as passing when every scenario passed in the same run.
 
-### Load: coredb cluster vs Elasticsearch in the same kind cluster
+### Load: ryntar cluster vs Elasticsearch in the same kind cluster
 
-coredb in kind (3 data pods 2 CPU / 2 GiB, replicas 1), stand query mix, `scripts/prodtest/loadcmp.sh`:
+ryntar in kind (3 data pods 2 CPU / 2 GiB, replicas 1), stand query mix, `scripts/prodtest/loadcmp.sh`:
 
 | threads | cache | qps | p50 ms | p95 ms | p99 ms | errors |
 |---|---|---|---|---|---|---|
@@ -101,18 +101,18 @@ Stopped after 85 min of the planned 3 h (the local kind cluster was removed to f
 
 | pod | metric | start | 35 min | 85 min (end) |
 |---|---|---|---|---|
-| coredb-data-0 | rss | 0.82 GiB | 1.02 GiB | 1.00 GiB |
-| coredb-data-0 | fds | 83 | 617 | 1077 |
-| coredb-data-0 | segments | 14 | 176 | 328 |
-| coredb-data-0 | disk | 1.15 GiB | 1.18 GiB | 1.18 GiB |
-| coredb-data-1 | rss | 0.75 GiB | 1.10 GiB | 1.10 GiB |
-| coredb-data-1 | fds | 81 | 592 | 1058 |
-| coredb-data-1 | segments | 13 | 175 | 330 |
-| coredb-data-1 | disk | 0.80 GiB | 0.95 GiB | 0.95 GiB |
-| coredb-data-2 | rss | 0.42 GiB | 0.73 GiB | 0.71 GiB |
-| coredb-data-2 | fds | 93 | 609 | 1068 |
-| coredb-data-2 | segments | 15 | 174 | 327 |
-| coredb-data-2 | disk | 0.68 GiB | 0.70 GiB | 0.70 GiB |
+| ryntar-data-0 | rss | 0.82 GiB | 1.02 GiB | 1.00 GiB |
+| ryntar-data-0 | fds | 83 | 617 | 1077 |
+| ryntar-data-0 | segments | 14 | 176 | 328 |
+| ryntar-data-0 | disk | 1.15 GiB | 1.18 GiB | 1.18 GiB |
+| ryntar-data-1 | rss | 0.75 GiB | 1.10 GiB | 1.10 GiB |
+| ryntar-data-1 | fds | 81 | 592 | 1058 |
+| ryntar-data-1 | segments | 13 | 175 | 330 |
+| ryntar-data-1 | disk | 0.80 GiB | 0.95 GiB | 0.95 GiB |
+| ryntar-data-2 | rss | 0.42 GiB | 0.73 GiB | 0.71 GiB |
+| ryntar-data-2 | fds | 93 | 609 | 1068 |
+| ryntar-data-2 | segments | 15 | 174 | 327 |
+| ryntar-data-2 | disk | 0.68 GiB | 0.70 GiB | 0.70 GiB |
 
 Memory and disk plateaued. **Segments and open files did not**: after a plateau at ~170 segments / ~600 files at
 35 min they grew to ~330 / ~1 070 by 85 min — under a steady overwrite load merges fall behind. This is an open
@@ -127,7 +127,7 @@ Shown on one node (not on the three-node cluster of the soak above, which was no
 ids overwritten in random order at 2,000 documents per second, `scripts/soak_overwrite.py`. The script checks
 the index at the end against what it wrote (count, sum of the last versions, 500 documents by get and by search).
 
-Without background merges (`COREDB_BACKGROUND_MERGE=false`, the behaviour before the fix), 5 minutes:
+Without background merges (`RYNTAR_BACKGROUND_MERGE=false`, the behaviour before the fix), 5 minutes:
 
 | time | segments | open files | docs | deleted | rss MiB | store MB | term query ms |
 |---|---|---|---|---|---|---|---|
@@ -190,15 +190,15 @@ reach the replicas with the next publication of the shard; that path is not cove
 | risk | impact | mitigation / status |
 |---|---|---|
 | own Raft and own allocation logic | consensus/allocation bugs are the most dangerous class; this phase found 16 data-safety bugs (ADR-0032), all fixed and covered by the scenario suite, but the suite is not a proof | keep `make prod-test` in CI on every change; add randomized (Jepsen-style) fault schedules; unit tests for allocator convergence exist |
-| durability depends on the object store | every acknowledged shard bulk is journaled to the store before the ack (`COREDB_WAL=store`); a store outage makes writes fail with 503 (`translog_exception`) — correct, but writes stop | alert `CoredbStorageUnavailable`; reads of downloaded data keep working (verified by `storage_down`) |
+| durability depends on the object store | every acknowledged shard bulk is journaled to the store before the ack (`RYNTAR_WAL=store`); a store outage makes writes fail with 503 (`translog_exception`) — correct, but writes stop | alert `RyntarStorageUnavailable`; reads of downloaded data keep working (verified by `storage_down`) |
 | write latency on real GCS | one PUT per shard bulk adds tens of ms per bulk on GCS (≈ms locally) | measure on staging; batching of journal writes per node is the next optimisation |
 | no local translog | a restarted pod does not reuse its local copy; it re-downloads segments from the store (fast locally, network-bound on GKE) | acceptable for the data sizes tested; reuse of local copies after restart is future work |
 | scroll/PIT contexts are node-local | killing the node that holds a context returns 404 `search_context_missing_exception` (same as Elasticsearch) | clients restart the scroll; documented |
-| memory sizing | a 2 GiB data pod was OOM-killed before the fixes (buffers, caches, full-file reads); after the fixes memory plateaued at ≤ 1.2 GiB of 2 GiB in the soak | keep `memoryFraction` at 70%, watch `CoredbContainerMemoryNearLimit`; larger shards need re-validation |
+| memory sizing | a 2 GiB data pod was OOM-killed before the fixes (buffers, caches, full-file reads); after the fixes memory plateaued at ≤ 1.2 GiB of 2 GiB in the soak | keep `memoryFraction` at 70%, watch `RyntarContainerMemoryNearLimit`; larger shards need re-validation |
 | segment count under heavy overwrite | bounded by the background merge policy since 2026-12-03 (see "Soak"): 5–9 segments per shard in the single-node run | repeat the soak on a cluster |
 | compatibility | 92.8% of the stand's queries match ES; dictionary analyzers (CJK/Thai) differ; PHP client not tested yet | see `compatibility.md`; PHP is the next phase |
 | tested only on arm64 / kind / emulator | GKE, amd64, real zones, real GCS not exercised | staging checklist below |
-| `StatefulSet` policy change | existing installs with `podManagementPolicy: Parallel` must recreate the data StatefulSet once (`kubectl delete sts coredb-data --cascade=orphan`, then `helm upgrade`) | one-time step, pods keep running |
+| `StatefulSet` policy change | existing installs with `podManagementPolicy: Parallel` must recreate the data StatefulSet once (`kubectl delete sts ryntar-data --cascade=orphan`, then `helm upgrade`) | one-time step, pods keep running |
 
 
 ## Staging checklist
@@ -209,11 +209,11 @@ reach the replicas with the next publication of the shard; that path is not cove
    `gcsEmulator.enabled=false`; a separate bucket for snapshots.
 3. Sizing: data pods `requests=limits` memory (the server derives its budget from the limit), PVC sized for the local
    segment cache (≈ data size per node × 1.3).
-4. Topology: `COREDB_ZONE` from `topology.kubernetes.io/zone`; 3 masters in 3 zones; data replicas ≥ 1.
-5. Monitoring: scrape annotations are on the pods; load `deploy/alerts/coredb-rules.yaml` and the Grafana dashboard;
+4. Topology: `RYNTAR_ZONE` from `topology.kubernetes.io/zone`; 3 masters in 3 zones; data replicas ≥ 1.
+5. Monitoring: scrape annotations are on the pods; load `deploy/alerts/ryntar-rules.yaml` and the Grafana dashboard;
    set `otel.endpoint` to the collector; `slowlogMs` to the SLO threshold.
 6. Run `make prod-test` against staging (set `URL`, use the scenarios that do not need kind/docker access:
    kill_data, drain_data, kill_master_leader, kill_coordinator, kill_two_nodes, rolling_upgrade, add_remove_node,
    replicas_change, full_restore).
 7. Snapshot policy: a CronJob calling `PUT _snapshot/<repo>/<name>` with `max_snapshots` on the repository.
-8. Rolling upgrade: `helm upgrade` with the new tag; PDB allows one data pod at a time; watch `coredb_cluster_status`.
+8. Rolling upgrade: `helm upgrade` with the new tag; PDB allows one data pod at a time; watch `ryntar_cluster_status`.

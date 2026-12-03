@@ -1,7 +1,7 @@
 # Local cluster: 1 control-plane node + 3 workers in different "zones" (topology.kubernetes.io/zone label)
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
-name: coredb
+name: ryntar
 nodes:
   - role: control-plane
     extraPortMappings:

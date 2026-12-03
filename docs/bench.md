@@ -1,7 +1,7 @@
 # Benchmarks
 
 Machine: Apple Silicon (10 cores, 16 GB RAM), macOS, rustc 1.100, `bench` profile (release, thin LTO).
-All figures were obtained by running `cargo bench` / `coredb bench` in this working copy; date — 2026-12-01.
+All figures were obtained by running `cargo bench` / `ryntar bench` in this working copy; date — 2026-12-01.
 
 ## Stage 1 — foundation (`cargo bench -p cdb-common`)
 
@@ -12,7 +12,7 @@ All figures were obtained by running `cargo bench` / `coredb bench` in this work
 | `Histogram::observe` | 2,2 ns |
 | `MemoryBudget::reserve` + release | 6,8 ns |
 | `hash_bytes` (17 bytes) | 7,0 ns |
-| `coredb serve` start until ready | 0,17 ms (the `startup_ms` field in the log) |
+| `ryntar serve` start until ready | 0,17 ms (the `startup_ms` field in the log) |
 
 ## Stage 2 — codecs and segment format
 
@@ -100,7 +100,7 @@ block cache warm, 10 threads (unless stated otherwise). The segment is built in 
 | sum of expression `a / b`, all rows | 0,82 ms |
 | expression of 12 ratios over 24 columns, one block of 65,536 rows, 1 thread | 1,34 ms (~56 µs per column) |
 
-## Stages 5–7 and summary — end-to-end measurements (`coredb gen` + `coredb bench`)
+## Stages 5–7 and summary — end-to-end measurements (`ryntar gen` + `ryntar bench`)
 
 Full tables: [bench-10m-1seg.md](bench-10m-1seg.md), [bench-10m-20seg.md](bench-10m-20seg.md),
 [bench-wide-10seg.md](bench-wide-10seg.md). Local disk (APFS, fsync on), 10 threads, block of 8192 rows, lz4, mimalloc.
@@ -194,7 +194,7 @@ The starting point is [baseline.md](baseline.md). Full "after" tables: [bench-10
 [bench-wide-10seg.md](bench-wide-10seg.md), [bench-2m.md](bench-2m.md); "before → after" microbenchmarks —
 [criterion-before-after.md](criterion-before-after.md) (33 faster by 10%+, 3 slower by 10%+ — see below).
 
-## What the hardware can do (`coredb hwprobe`)
+## What the hardware can do (`ryntar hwprobe`)
 
 | probe | 1 thread | 10 threads |
 |---|---|---|
@@ -242,7 +242,7 @@ sorted by the same key, an ART index on the key) — native builds, default sett
 Their tools measure with 1 ms resolution. Details — [cmp-clickhouse-10m.md](cmp-clickhouse-10m.md),
 [cmp-duckdb-10m.md](cmp-duckdb-10m.md).
 
-| scenario | coredb | ClickHouse | DuckDB | how many times faster than the nearest |
+| scenario | ryntar | ClickHouse | DuckDB | how many times faster than the nearest |
 |---|---|---|---|---|
 | top-N, `owner = X` | **0,55** / 4361 | 15 / 144 | 7 / 138 | 13x |
 | top-N, `group = X` (sort key) | **0,30** / 10 398 | 3 / 1180 | 2 / 2035 | 6.6x |
@@ -267,7 +267,7 @@ tool), we were fed in-memory batches. (4) DuckDB's parallel clients are 10 proce
 of the same size ([cmp-elasticsearch-2m.md](cmp-elasticsearch-2m.md), [bench-2m.md](bench-2m.md)). Elasticsearch runs
 in Docker (a Linux virtual machine, heap 2 GB) and answers over HTTP — that is its standard way of working.
 
-| scenario (warm p50, ms) | coredb | Elasticsearch |
+| scenario (warm p50, ms) | ryntar | Elasticsearch |
 |---|---|---|
 | top-N, `owner = X` | **0,23** | 4,04 |
 | top-N, `group = X` | **0,18** | 3,45 |

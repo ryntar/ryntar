@@ -70,10 +70,10 @@ the cluster recovered. The causes found:
 12. Object-store GC (at most once a minute per shard, from the primary after a publish): delete segment objects not
     referenced by the retained manifests or the primary's snapshot; delete all objects of a deleted index.
 
-13. Write-ahead journal in the object store (`COREDB_WAL=store`, default): before acknowledging, the primary writes
+13. Write-ahead journal in the object store (`RYNTAR_WAL=store`, default): before acknowledging, the primary writes
     the shard bulk's operations as one object `idx/<uuid>/<shard>/wal/<term>-<lo>-<hi>-<id>.bin`. An empty primary
     recovering from storage installs the latest manifest and replays the journals with operations newer than it, in
-    (term, seq) order. GC deletes journals covered by the oldest retained manifest. With `COREDB_WAL=off`, a primary
+    (term, seq) order. GC deletes journals covered by the oldest retained manifest. With `RYNTAR_WAL=off`, a primary
     without a started replica holding the operations publishes synchronously before acknowledging (survives losing
     the primary, not losing every copy at once).
 14. Node-wide indexing-buffer budget (10% of the server limit; a shard over the budget flushes at ≥ 4 MiB); structure

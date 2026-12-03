@@ -8,7 +8,7 @@ Verified with commands on this machine (Apple M4, 16 GB, macOS) on 2026-12-01. N
 | docker buildx | bundled | already present | multi-arch image (amd64 + arm64, cross-compilation) |
 | kind | v0.33.0 | Homebrew | local 4-node Kubernetes |
 | kubectl | v1.33.9 | already present (/usr/local/bin) | cluster management |
-| helm | v4.3.2 | Homebrew | coredb chart, Prometheus, Grafana |
+| helm | v4.3.2 | Homebrew | ryntar chart, Prometheus, Grafana |
 | Go | 1.27.4 | already present | bench: seed, difftest, loadtest |
 | Python | 3.15.2 | already present | writer.py (log of acknowledged writes), summaries |
 | Rust / cargo | 1.100.0 | already present | server |

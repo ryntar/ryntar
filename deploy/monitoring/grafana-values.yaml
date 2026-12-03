@@ -1,4 +1,4 @@
-# grafana/grafana: anonymous viewing, Prometheus data source, dashboards from the coredb-dashboards ConfigMap
+# grafana/grafana: anonymous viewing, Prometheus data source, dashboards from the ryntar-dashboards ConfigMap
 adminPassword: admin-local-only
 service: {type: NodePort, nodePort: 30300}
 resources:
@@ -16,6 +16,6 @@ dashboardProviders:
   dashboardproviders.yaml:
     apiVersion: 1
     providers:
-      - {name: coredb, folder: coredb, type: file, options: {path: /var/lib/grafana/dashboards/coredb}}
+      - {name: ryntar, folder: ryntar, type: file, options: {path: /var/lib/grafana/dashboards/ryntar}}
 dashboardsConfigMaps:
-  coredb: coredb-dashboards
+  ryntar: ryntar-dashboards

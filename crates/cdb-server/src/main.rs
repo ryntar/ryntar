@@ -1,4 +1,4 @@
-//! coredb-server: an HTTP server compatible with the Elasticsearch REST API (a subset), on top of the coredb core.
+//! ryntar-server: an HTTP server compatible with the Elasticsearch REST API (a subset), on top of the ryntar core.
 // Complex server types (tuples of buckets and passages) read more easily in place than through aliases.
 #![allow(clippy::type_complexity)]
 
@@ -103,7 +103,7 @@ fn secret(rest: &[String], name: &str, env: &str) -> Result<Option<String>, Stri
 
 /// Cluster secret (mandatory in cluster mode) and optional client credentials.
 fn init_auth(rest: &[String], cluster: bool, addr: &str) -> Result<(), String> {
-    let cluster_secret = secret(rest, "cluster-secret", "COREDB_CLUSTER_SECRET")?;
+    let cluster_secret = secret(rest, "cluster-secret", "RYNTAR_CLUSTER_SECRET")?;
     match &cluster_secret {
         Some(s) if s.len() < auth::MIN_CLUSTER_SECRET => {
             return Err(format!(
@@ -113,8 +113,8 @@ fn init_auth(rest: &[String], cluster: bool, addr: &str) -> Result<(), String> {
         }
         None if cluster => {
             return Err(
-                "cluster mode requires a cluster secret shared by all nodes: set COREDB_CLUSTER_SECRET_FILE \
-                        (or --cluster-secret-file, or COREDB_CLUSTER_SECRET); node-to-node endpoints are \
+                "cluster mode requires a cluster secret shared by all nodes: set RYNTAR_CLUSTER_SECRET_FILE \
+                        (or --cluster-secret-file, or RYNTAR_CLUSTER_SECRET); node-to-node endpoints are \
                         authenticated with it"
                     .into(),
             );
@@ -122,15 +122,15 @@ fn init_auth(rest: &[String], cluster: bool, addr: &str) -> Result<(), String> {
         _ => {}
     }
     let mut credentials = Vec::new();
-    let file = flag(rest, "auth-file", "COREDB_AUTH_FILE", "");
+    let file = flag(rest, "auth-file", "RYNTAR_AUTH_FILE", "");
     if !file.is_empty() {
         let text = std::fs::read_to_string(&file).map_err(|e| format!("auth file {file}: {e}"))?;
         credentials = auth::parse_credentials(&text).map_err(|e| format!("auth file {file}: {e}"))?;
     }
     // the same convention as the Elasticsearch image: a password for the built-in superuser
-    if let Some(password) = secret(rest, "password", "COREDB_PASSWORD")? {
+    if let Some(password) = secret(rest, "password", "RYNTAR_PASSWORD")? {
         if credentials.iter().any(|c| c.name == "elastic") {
-            return Err("user [elastic] is defined both in the auth file and by COREDB_PASSWORD".into());
+            return Err("user [elastic] is defined both in the auth file and by RYNTAR_PASSWORD".into());
         }
         credentials.push(auth::Credential {
             name: "elastic".into(),
@@ -149,7 +149,7 @@ fn init_auth(rest: &[String], cluster: bool, addr: &str) -> Result<(), String> {
         .is_some_and(|h| h == "localhost" || h.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()));
     if open && !loopback {
         cdb_common::log!(Module::Core, Level::Warn,
-            "client API is open without authentication on a non-loopback address: restrict network access or configure credentials (COREDB_AUTH_FILE / COREDB_PASSWORD)";
+            "client API is open without authentication on a non-loopback address: restrict network access or configure credentials (RYNTAR_AUTH_FILE / RYNTAR_PASSWORD)";
             addr = addr);
     }
     Ok(())
@@ -192,47 +192,47 @@ fn main() {
     // the server's own flags are read from the raw arguments (parse_cli does not know about them)
     let rest = args.clone();
     // like Elasticsearch, the default is loopback only: listening on other interfaces is an explicit decision
-    let addr = flag(&rest, "http-addr", "COREDB_HTTP_ADDR", "127.0.0.1:9200");
+    let addr = flag(&rest, "http-addr", "RYNTAR_HTTP_ADDR", "127.0.0.1:9200");
     let num = |n: &str, e: &str, d: &str| flag(&rest, n, e, d);
     let limits = http::Limits {
-        max_body: cdb_common::config::parse_size(&num("http-max-body", "COREDB_HTTP_MAX_BODY", "100MB"))
+        max_body: cdb_common::config::parse_size(&num("http-max-body", "RYNTAR_HTTP_MAX_BODY", "100MB"))
             .unwrap_or(100 << 20) as usize,
-        max_inflight: num("http-max-inflight", "COREDB_HTTP_MAX_INFLIGHT", "64")
+        max_inflight: num("http-max-inflight", "RYNTAR_HTTP_MAX_INFLIGHT", "64")
             .parse()
             .unwrap_or(64),
-        max_queue: num("http-queue", "COREDB_HTTP_QUEUE", "1000").parse().unwrap_or(1000),
+        max_queue: num("http-queue", "RYNTAR_HTTP_QUEUE", "1000").parse().unwrap_or(1000),
         queue_timeout: Duration::from_millis(
-            num("http-queue-timeout-ms", "COREDB_HTTP_QUEUE_TIMEOUT_MS", "30000")
+            num("http-queue-timeout-ms", "RYNTAR_HTTP_QUEUE_TIMEOUT_MS", "30000")
                 .parse()
                 .unwrap_or(30000),
         ),
         idle_timeout: Duration::from_secs(
-            num("http-idle-timeout-s", "COREDB_HTTP_IDLE_TIMEOUT_S", "300")
+            num("http-idle-timeout-s", "RYNTAR_HTTP_IDLE_TIMEOUT_S", "300")
                 .parse()
                 .unwrap_or(300),
         ),
-        max_connections: num("http-max-connections", "COREDB_HTTP_MAX_CONNECTIONS", "4096")
+        max_connections: num("http-max-connections", "RYNTAR_HTTP_MAX_CONNECTIONS", "4096")
             .parse()
             .unwrap_or(4096),
         header_timeout: Duration::from_secs(
-            num("http-header-timeout-s", "COREDB_HTTP_HEADER_TIMEOUT_S", "30")
+            num("http-header-timeout-s", "RYNTAR_HTTP_HEADER_TIMEOUT_S", "30")
                 .parse()
                 .unwrap_or(30),
         ),
         body_timeout: Duration::from_secs(
-            num("http-body-timeout-s", "COREDB_HTTP_BODY_TIMEOUT_S", "30")
+            num("http-body-timeout-s", "RYNTAR_HTTP_BODY_TIMEOUT_S", "30")
                 .parse()
                 .unwrap_or(30),
         ),
-        min_body_rate: cdb_common::config::parse_size(&num("http-min-body-rate", "COREDB_HTTP_MIN_BODY_RATE", "16KB"))
+        min_body_rate: cdb_common::config::parse_size(&num("http-min-body-rate", "RYNTAR_HTTP_MIN_BODY_RATE", "16KB"))
             .unwrap_or(16 << 10) as usize,
         write_timeout: Duration::from_secs(
-            num("http-write-timeout-s", "COREDB_HTTP_WRITE_TIMEOUT_S", "60")
+            num("http-write-timeout-s", "RYNTAR_HTTP_WRITE_TIMEOUT_S", "60")
                 .parse()
                 .unwrap_or(60),
         ),
     };
-    let masters = flag(&rest, "masters", "COREDB_MASTERS", "");
+    let masters = flag(&rest, "masters", "RYNTAR_MASTERS", "");
     if let Err(e) = init_auth(&rest, !masters.is_empty(), &addr) {
         eprintln!("error: {e}");
         std::process::exit(2);
@@ -247,8 +247,8 @@ fn main() {
             .collect()
     };
     if let Err(e) = objstore::configure_repo_policy(
-        &list("path-repo", "COREDB_PATH_REPO"),
-        &list("gcs-endpoints", "COREDB_GCS_ENDPOINTS"),
+        &list("path-repo", "RYNTAR_PATH_REPO"),
+        &list("gcs-endpoints", "RYNTAR_GCS_ENDPOINTS"),
     ) {
         eprintln!("error: repository policy: {}", e.reason);
         std::process::exit(2);
@@ -265,8 +265,8 @@ fn main() {
         .set(cfg.memory_limit as i64);
     let data = cfg.data_dir.join("server");
     obs::set_data_dir(cfg.data_dir.clone());
-    // slow log: threshold in ms (COREDB_SLOWLOG_MS / --slowlog-ms); traces: OTLP/HTTP (COREDB_OTLP_ENDPOINT), sampling fraction COREDB_TRACE_SAMPLE
-    if let Ok(ms) = flag(&rest, "slowlog-ms", "COREDB_SLOWLOG_MS", "").parse::<u64>() {
+    // slow log: threshold in ms (RYNTAR_SLOWLOG_MS / --slowlog-ms); traces: OTLP/HTTP (RYNTAR_OTLP_ENDPOINT), sampling fraction RYNTAR_TRACE_SAMPLE
+    if let Ok(ms) = flag(&rest, "slowlog-ms", "RYNTAR_SLOWLOG_MS", "").parse::<u64>() {
         obs::set_slowlog_ms(ms);
     }
     // the standard OpenTelemetry variables are accepted too (OTEL_EXPORTER_OTLP_ENDPOINT — the base, + /v1/traces)
@@ -279,13 +279,13 @@ fn main() {
         Some(flag(
             &rest,
             "otlp-endpoint",
-            "COREDB_OTLP_ENDPOINT",
+            "RYNTAR_OTLP_ENDPOINT",
             &otel_base.unwrap_or_default(),
         )),
-        flag(&rest, "trace-sample", "COREDB_TRACE_SAMPLE", &otel_ratio)
+        flag(&rest, "trace-sample", "RYNTAR_TRACE_SAMPLE", &otel_ratio)
             .parse()
             .unwrap_or(0.0),
-        flag(&rest, "service-name", "COREDB_SERVICE_NAME", "coredb"),
+        flag(&rest, "service-name", "RYNTAR_SERVICE_NAME", "ryntar"),
     );
     // data persists across restarts: catalog + shard manifests (ADR-0027)
     let storage: Arc<dyn cdb_format::storage::Storage> = match cdb_format::storage::LocalFs::new(&data) {
@@ -317,8 +317,8 @@ fn main() {
     );
     let conf = api::ServerConf {
         version: ES_VERSION.into(),
-        cluster_name: flag(&rest, "cluster-name", "COREDB_CLUSTER_NAME", "coredb"),
-        node_name: flag(&rest, "node-name", "COREDB_NODE_NAME", "coredb-0"),
+        cluster_name: flag(&rest, "cluster-name", "RYNTAR_CLUSTER_NAME", "ryntar"),
+        node_name: flag(&rest, "node-name", "RYNTAR_NODE_NAME", "ryntar-0"),
     };
     util::PRESSURE
         .limit
@@ -369,15 +369,15 @@ fn main() {
             .store(cfg.memory_limit * 30 / 100, std::sync::atomic::Ordering::Relaxed);
         // cluster mode: --masters id=host:port,...; the node — --node-id, --advertise, --zone, --roles, --store
         let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "node-0".into());
-        let id = flag(&rest, "node-id", "COREDB_NODE_ID", &host);
+        let id = flag(&rest, "node-id", "RYNTAR_NODE_ID", &host);
         let port = addr.rsplit(':').next().unwrap_or("9200").to_string();
-        let advertise = flag(&rest, "advertise", "COREDB_ADVERTISE", &format!("{host}:{port}"));
-        let roles = flag(&rest, "roles", "COREDB_ROLES", "master,data,coordinator");
+        let advertise = flag(&rest, "advertise", "RYNTAR_ADVERTISE", &format!("{host}:{port}"));
+        let roles = flag(&rest, "roles", "RYNTAR_ROLES", "master,data,coordinator");
         obs::set_node_id(id.clone());
         let conf = cluster::NodeConf {
             id: id.clone(),
             addr: advertise,
-            zone: flag(&rest, "zone", "COREDB_ZONE", "default"),
+            zone: flag(&rest, "zone", "RYNTAR_ZONE", "default"),
             master: roles.contains("master"),
             data: roles.contains("data"),
             masters: masters
@@ -388,11 +388,11 @@ fn main() {
             store_url: flag(
                 &rest,
                 "store",
-                "COREDB_STORE",
+                "RYNTAR_STORE",
                 &format!("file://{}/objects", cfg.data_dir.display()),
             ),
             // store (default): every acknowledged shard bulk is journaled in the object store; off: replicas only
-            wal: flag(&rest, "wal", "COREDB_WAL", "store") != "off",
+            wal: flag(&rest, "wal", "RYNTAR_WAL", "store") != "off",
         };
         match cluster::Node::start(conf, server.clone(), cfg.data_dir.join("cluster"), stop.clone()) {
             Ok(n) => {
@@ -412,7 +412,7 @@ fn main() {
         let node = cluster_node.clone();
         let srv = server.clone();
         let grace = Duration::from_secs(
-            flag(&rest, "drain-timeout-s", "COREDB_DRAIN_TIMEOUT_S", "120")
+            flag(&rest, "drain-timeout-s", "RYNTAR_DRAIN_TIMEOUT_S", "120")
                 .parse()
                 .unwrap_or(120),
         );
@@ -554,11 +554,11 @@ fn main() {
             } else {
                 format!("{} {ep}", req.method)
             };
-            t.finish(&name, t0, serde_json::json!({"http.method": req.method, "http.target": req.path, "http.status_code": resp.status, "coredb.endpoint": ep}));
+            t.finish(&name, t0, serde_json::json!({"http.method": req.method, "http.target": req.path, "http.status_code": resp.status, "ryntar.endpoint": ep}));
         }
         resp
     });
-    cdb_common::log!(Module::Core, Level::Info, "coredb-server listening"; addr = addr.as_str(), version = ES_VERSION);
+    cdb_common::log!(Module::Core, Level::Info, "ryntar-server listening"; addr = addr.as_str(), version = ES_VERSION);
     if let Err(e) = http::serve(&addr, handler, limits, stop) {
         eprintln!("error: listen {addr}: {e}");
         std::process::exit(1);

@@ -87,12 +87,12 @@ jobs:
         run: |
           git checkout ${{ github.event.pull_request.base.sha }}
           cargo build --release -p cdb-cli
-          target/release/coredb gen --data-dir /tmp/base --table t --rows 2000000 --doubles 30 --log-level warn
-          target/release/coredb bench --data-dir /tmp/base --table t --iters 600 --cold-iters 20 --json base.json --log-level warn
+          target/release/ryntar gen --data-dir /tmp/base --table t --rows 2000000 --doubles 30 --log-level warn
+          target/release/ryntar bench --data-dir /tmp/base --table t --iters 600 --cold-iters 20 --json base.json --log-level warn
       - name: head
         run: |
           git checkout ${{ github.sha }}
           cargo build --release -p cdb-cli
-          target/release/coredb gen --data-dir /tmp/head --table t --rows 2000000 --doubles 30 --log-level warn
-          target/release/coredb bench --data-dir /tmp/head --table t --iters 600 --cold-iters 20 --json head.json --log-level warn
+          target/release/ryntar gen --data-dir /tmp/head --table t --rows 2000000 --doubles 30 --log-level warn
+          target/release/ryntar bench --data-dir /tmp/head --table t --iters 600 --cold-iters 20 --json head.json --log-level warn
       - run: python3 scripts/bench_compare.py base.json head.json --max-ratio 1.5 --metrics warm_p50,qps_n

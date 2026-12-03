@@ -1,4 +1,4 @@
-# Jaeger all-in-one (in-memory): OTLP/HTTP receiver on :4318 for coredb traces, UI on :16686 (NodePort 30686)
+# Jaeger all-in-one (in-memory): OTLP/HTTP receiver on :4318 for ryntar traces, UI on :16686 (NodePort 30686)
 apiVersion: apps/v1
 kind: Deployment
 metadata: {name: jaeger, namespace: monitoring}

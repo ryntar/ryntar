@@ -1,19 +1,19 @@
 apiVersion: v1
 kind: Service
-metadata: {name: {{ .Release.Name }}-data, labels: {app: coredb, role: data}}
+metadata: {name: {{ .Release.Name }}-data, labels: {app: ryntar, role: data}}
 spec:
   clusterIP: None
   publishNotReadyAddresses: true
-  selector: {app: coredb, role: data}
+  selector: {app: ryntar, role: data}
   ports: [{name: http, port: 9200}]
 ---
 apiVersion: v1
 kind: Service
-metadata: {name: {{ .Release.Name }}, labels: {app: coredb}}
+metadata: {name: {{ .Release.Name }}, labels: {app: ryntar}}
 spec:
   # client service: only nodes with the coordinator role and only ready ones (not masters)
   type: {{ .Values.service.type }}
-  selector: {app: coredb, client: "true"}
+  selector: {app: ryntar, client: "true"}
   ports:
     - name: http
       port: 9200
@@ -33,10 +33,10 @@ spec:
   # while copies recover deleted all data pods at once.
   podManagementPolicy: OrderedReady
   updateStrategy: {type: RollingUpdate}
-  selector: {matchLabels: {app: coredb, role: data}}
+  selector: {matchLabels: {app: ryntar, role: data}}
   template:
     metadata:
-      labels: {app: coredb, role: data, client: {{ ternary "true" "false" (contains "coordinator" .Values.data.roles) | quote }}}
+      labels: {app: ryntar, role: data, client: {{ ternary "true" "false" (contains "coordinator" .Values.data.roles) | quote }}}
       annotations:
         prometheus.io/scrape: "true"
         prometheus.io/port: "9200"
@@ -51,38 +51,38 @@ spec:
         podAntiAffinity:
           {{- if eq .Values.data.podAntiAffinity "required" }}
           requiredDuringSchedulingIgnoredDuringExecution:
-            - labelSelector: {matchLabels: {app: coredb, role: data}}
+            - labelSelector: {matchLabels: {app: ryntar, role: data}}
               topologyKey: kubernetes.io/hostname
           {{- else }}
           preferredDuringSchedulingIgnoredDuringExecution:
             - weight: 100
               podAffinityTerm:
-                labelSelector: {matchLabels: {app: coredb, role: data}}
+                labelSelector: {matchLabels: {app: ryntar, role: data}}
                 topologyKey: kubernetes.io/hostname
           {{- end }}
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: topology.kubernetes.io/zone
           whenUnsatisfiable: ScheduleAnyway
-          labelSelector: {matchLabels: {app: coredb, role: data}}
+          labelSelector: {matchLabels: {app: ryntar, role: data}}
       containers:
-        - name: coredb
+        - name: ryntar
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args: ["--http-addr", "0.0.0.0:9200", "--data-dir", "/data", "--roles", "{{ .Values.data.roles }}",
                  "--advertise", "$(POD_NAME).{{ .Release.Name }}-data.{{ .Release.Namespace }}.svc:9200",
                  "--memory-limit", "{{ .Values.data.memoryFraction }}", "--drain-timeout-s", "{{ .Values.data.drainTimeoutSeconds }}"]
           env:
-{{ include "coredb.env" . | indent 12 }}
+{{ include "ryntar.env" . | indent 12 }}
           ports: [{name: http, containerPort: 9200}]
-{{ include "coredb.probes" . | indent 10 }}
+{{ include "ryntar.probes" . | indent 10 }}
           resources: {{ toYaml .Values.data.resources | nindent 12 }}
           securityContext: {{ toYaml .Values.securityContext | nindent 12 }}
           volumeMounts:
             - {name: data, mountPath: /data}
-{{ include "coredb.authVolumeMount" . | indent 12 }}
+{{ include "ryntar.authVolumeMount" . | indent 12 }}
       volumes:
-{{ include "coredb.authVolume" . | indent 8 }}
+{{ include "ryntar.authVolume" . | indent 8 }}
   volumeClaimTemplates:
     - metadata: {name: data}
       spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: {{ .Values.data.persistence.size }}}}}
@@ -92,7 +92,7 @@ kind: PodDisruptionBudget
 metadata: {name: {{ .Release.Name }}-data}
 spec:
   maxUnavailable: 1
-  selector: {matchLabels: {app: coredb, role: data}}
+  selector: {matchLabels: {app: ryntar, role: data}}
 {{- if gt (int .Values.coordinator.replicas) 0 }}
 ---
 apiVersion: apps/v1
@@ -100,15 +100,15 @@ kind: Deployment
 metadata: {name: {{ .Release.Name }}-coordinator}
 spec:
   replicas: {{ .Values.coordinator.replicas }}
-  selector: {matchLabels: {app: coredb, role: coordinator}}
+  selector: {matchLabels: {app: ryntar, role: coordinator}}
   template:
     metadata:
-      labels: {app: coredb, role: coordinator, client: "true"}
+      labels: {app: ryntar, role: coordinator, client: "true"}
       annotations: {prometheus.io/scrape: "true", prometheus.io/port: "9200", prometheus.io/path: /_prometheus/metrics}
     spec:
       securityContext: {{ toYaml .Values.podSecurityContext | nindent 8 }}
       containers:
-        - name: coredb
+        - name: ryntar
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args: ["--http-addr", "0.0.0.0:9200", "--data-dir", "/data", "--roles", "coordinator",
@@ -116,16 +116,16 @@ spec:
           env:
             - name: POD_IP
               valueFrom: {fieldRef: {fieldPath: status.podIP}}
-{{ include "coredb.env" . | indent 12 }}
+{{ include "ryntar.env" . | indent 12 }}
           ports: [{name: http, containerPort: 9200}]
-{{ include "coredb.probes" . | indent 10 }}
+{{ include "ryntar.probes" . | indent 10 }}
           resources: {{ toYaml .Values.coordinator.resources | nindent 12 }}
           securityContext: {{ toYaml .Values.securityContext | nindent 12 }}
           volumeMounts:
             # a coordinator keeps no data; the directory holds its node identity and cluster-state cache
             - {name: data, mountPath: /data}
-{{ include "coredb.authVolumeMount" . | indent 12 }}
+{{ include "ryntar.authVolumeMount" . | indent 12 }}
       volumes:
         - {name: data, emptyDir: {}}
-{{ include "coredb.authVolume" . | indent 8 }}
+{{ include "ryntar.authVolume" . | indent 8 }}
 {{- end }}

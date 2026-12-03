@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare a `coredb bench --json` result against a baseline.
+"""Compare a `ryntar bench --json` result against a baseline.
 scripts/bench_compare.py base.json new.json [--max-ratio 1.5] [--metrics warm_p50,warm_p99,qps_n]
 Exit code 1 if any scenario got worse than the threshold (latencies grew or QPS dropped by more than max-ratio times)."""
 import json, sys

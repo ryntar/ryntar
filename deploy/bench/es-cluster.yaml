@@ -1,6 +1,6 @@
 # Reference Elasticsearch 9.5.7 cluster for the load comparison in the same kind cluster.
-# 3 nodes (all roles), same per-node resources as coredb data pods: 2 CPU, 2 GiB memory (heap 1 GiB = 50%),
-# required anti-affinity (one node per kind worker), PVC per node. Client: NodePort 30920 (the port kind maps to localhost) — uninstall coredb first.
+# 3 nodes (all roles), same per-node resources as ryntar data pods: 2 CPU, 2 GiB memory (heap 1 GiB = 50%),
+# required anti-affinity (one node per kind worker), PVC per node. Client: NodePort 30920 (the port kind maps to localhost) — uninstall ryntar first.
 apiVersion: v1
 kind: Namespace
 metadata: {name: esref}

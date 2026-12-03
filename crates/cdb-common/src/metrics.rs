@@ -142,7 +142,7 @@ macro_rules! metrics {
         pub static METRICS: Metrics = Metrics { $($name: $kind::new()),* };
         impl Metrics {
             pub fn render_prometheus(&self, out: &mut String) {
-                $( metrics!(@render $kind, self.$name, concat!("coredb_", stringify!($name)), $help, out); )*
+                $( metrics!(@render $kind, self.$name, concat!("ryntar_", stringify!($name)), $help, out); )*
             }
         }
     };
@@ -204,9 +204,9 @@ mod tests {
         METRICS.cache_bytes.set(42);
         let mut out = String::new();
         METRICS.render_prometheus(&mut out);
-        assert!(out.contains("# TYPE coredb_queries_total counter"));
-        assert!(out.contains("coredb_cache_bytes 42"));
-        assert!(out.contains("# TYPE coredb_query_seconds histogram"));
+        assert!(out.contains("# TYPE ryntar_queries_total counter"));
+        assert!(out.contains("ryntar_cache_bytes 42"));
+        assert!(out.contains("# TYPE ryntar_query_seconds histogram"));
         for line in out.lines().filter(|l| !l.starts_with('#')) {
             let (_, v) = line.rsplit_once(' ').unwrap();
             assert!(v.parse::<f64>().is_ok(), "{line}");

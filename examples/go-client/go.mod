@@ -1,4 +1,4 @@
-module coredb/examples/go-client
+module ryntar/examples/go-client
 
 go 1.27.4
 

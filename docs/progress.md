@@ -3,7 +3,7 @@
 ## Stage 1 — skeleton, settings, logging, metrics, memory: DONE
 - a workspace of 5 crates; `cdb-common`: errors, configuration (CLI → env → TOML → default, validation), logger
   (JSON/text, per-module levels, live switching, no allocations), Prometheus metrics, a memory budget with quotas.
-- `coredb config`, `coredb serve` (SIGTERM/SIGINT — graceful shutdown, SIGHUP — re-read log levels,
+- `ryntar config`, `ryntar serve` (SIGTERM/SIGINT — graceful shutdown, SIGHUP — re-read log levels,
   SIGUSR2 — dump metrics to a file).
 - Tests: 10 pass.
 
@@ -69,7 +69,7 @@ Stage 2 — codecs and segment format.
 
 ## Completion: DONE
 - the default block size is 8192 (by measurement), parallel page and wide-row fetching, mimalloc;
-- commands `coredb gen | compact | bench`; end-to-end measurements: `bench-10m-1seg.md`, `bench-10m-20seg.md`, `bench-wide-10seg.md`;
+- commands `ryntar gen | compact | bench`; end-to-end measurements: `bench-10m-1seg.md`, `bench-10m-20seg.md`, `bench-wide-10seg.md`;
 - Parquet metadata check (`tools/parquet-check`), an allocator benchmark;
 - 16 ADRs, `docs/report.md`, CI (`.github/workflows/ci.yml`), fuzz targets;
 - result: fmt and clippy (`-D warnings`) clean, 76 tests pass.
@@ -86,8 +86,8 @@ Stage 2 — codecs and segment format.
 
 ## H0 — baseline: DONE
 - clean rebuild, 76/76 tests; all criterion benchmarks and end-to-end measurements repeated → `docs/baseline.md`;
-- added: `coredb hwprobe` (hardware limits), a new `coredb bench` (cold / steady warm with p99.9 /
-  concurrent clients / JSON), `coredb e2e` (load → publication → cold → warm query);
+- added: `ryntar hwprobe` (hardware limits), a new `ryntar bench` (cold / steady warm with p99.9 /
+  concurrent clients / JSON), `ryntar e2e` (load → publication → cold → warm query);
 - discrepancies with the previous report are recorded in `docs/baseline.md`.
 
 ## H1 — critical review: DONE → `docs/review.md`
@@ -112,7 +112,7 @@ ClickHouse and DuckDB at 10M rows, Elasticsearch at 2M; accepted and rejected id
 allocator memory beyond the budget; a "key → row" index; load speed; a bounded degree of parallelism;
 runs on Linux / x86-64; cold disk; LSan; a long soak; comparison on the wide table.
 
-## Phase 4: ES-compatible server (`cdb-server`, binary `coredb-server`)
+## Phase 4: ES-compatible server (`cdb-server`, binary `ryntar-server`)
 
 | Step | Status | `make compare` |
 |---|---|---|
@@ -126,7 +126,7 @@ History of step 4: 51.4 → 65.9 (BM25, max_score, `_index`) → 73.1 (shard rou
 90.2 (sloppy phrase) → 92.8 (terms/histogram reduction order).
 The remaining 36 mismatches are only `ml_*`: dictionary-based segmentation (ICU CJK/Thai, smartcn, kuromoji, nori, thai), see `docs/compatibility.md`.
 
-| 5. Benchmarks ES vs coredb-server | done: `docs/server-report.md`, `docs/server-bench*.json` | 92,8% |
+| 5. Benchmarks ES vs ryntar-server | done: `docs/server-report.md`, `docs/server-bench*.json` | 92,8% |
 | 6. Example on the Go client | done: `examples/go-client`, output identical to ES | 92,8% |
 | API check outside the bench | `scripts/server/api_conformance.py`: 37/37 | — |
 | Documents | `compatibility.md`, `server-report.md`, ADR 0020–0022, assumptions 20–27, README | — |

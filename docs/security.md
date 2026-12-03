@@ -2,23 +2,23 @@
 
 ## Network exposure
 
-`coredb-server` listens on `127.0.0.1:9200` unless `--http-addr` / `COREDB_HTTP_ADDR` says otherwise (the
+`ryntar-server` listens on `127.0.0.1:9200` unless `--http-addr` / `RYNTAR_HTTP_ADDR` says otherwise (the
 container images and the Helm chart pass `0.0.0.0:9200` explicitly). Opening the client API on a non-loopback
 address without credentials logs a warning at startup.
 
-The Helm chart ships a `NetworkPolicy` (on by default): the database port accepts traffic from other coredb
+The Helm chart ships a `NetworkPolicy` (on by default): the database port accepts traffic from other ryntar
 pods and from the peers listed in `networkPolicy.clients` (pods of the release namespace when the list is
 empty). The client `Service` is `ClusterIP` by default.
 
 ## Node-to-node traffic
 
 Raft, cluster state, replication and shard-level search run under `/_internal/` on the same port as the client
-API. Every such request must carry the cluster secret in the `X-Coredb-Cluster-Auth` header; requests without
+API. Every such request must carry the cluster secret in the `X-Ryntar-Cluster-Auth` header; requests without
 it are answered with 403, and without a configured secret the routes do not exist at all.
 
 * Cluster mode (`--masters`) refuses to start without a secret of at least 16 characters.
-* Sources, in order: `--cluster-secret-file` / `COREDB_CLUSTER_SECRET_FILE` (a mounted secret),
-  `COREDB_CLUSTER_SECRET`. The secret is never accepted as a plain command-line value.
+* Sources, in order: `--cluster-secret-file` / `RYNTAR_CLUSTER_SECRET_FILE` (a mounted secret),
+  `RYNTAR_CLUSTER_SECRET`. The secret is never accepted as a plain command-line value.
 * The Helm chart generates a random secret on first install and keeps it across upgrades
   (`clusterSecret.existingSecret` supplies your own). All nodes must share one value: rotating it means
   restarting every node together.
@@ -30,11 +30,11 @@ over an encrypted transport (service-mesh mTLS, WireGuard).
 
 Optional. Without credentials the client API is open — the same as Elasticsearch with security disabled.
 
-* `--auth-file` / `COREDB_AUTH_FILE`: one `name:role:secret` per line, `#` comments. Roles:
+* `--auth-file` / `RYNTAR_AUTH_FILE`: one `name:role:secret` per line, `#` comments. Roles:
   * `read` — search, get, counts, `_cat`, monitoring, scroll and point-in-time handling;
   * `write` — `read` plus document writes (index, bulk, update, delete, by-query, refresh);
   * `admin` — everything: index and alias management, mappings, settings, snapshots, cluster APIs.
-* `COREDB_PASSWORD` (or `COREDB_PASSWORD_FILE`): password of the built-in `elastic` user with the `admin` role,
+* `RYNTAR_PASSWORD` (or `RYNTAR_PASSWORD_FILE`): password of the built-in `elastic` user with the `admin` role,
   the same convention as the Elasticsearch image.
 
 Clients authenticate the way Elasticsearch clients do: `Authorization: Basic base64(name:secret)`
@@ -48,7 +48,7 @@ probes use. `/_prometheus/metrics` requires the `read` role when credentials are
 ## Destructive operations
 
 `DELETE /<expression>` refuses wildcards and `_all` (Elasticsearch `action.destructive_requires_name`, default
-true). `COREDB_DESTRUCTIVE_REQUIRES_NAME=false` (Helm: `destructiveRequiresName: false`) restores deletion by
+true). `RYNTAR_DESTRUCTIVE_REQUIRES_NAME=false` (Helm: `destructiveRequiresName: false`) restores deletion by
 pattern.
 
 ## Resource limits that double as protection

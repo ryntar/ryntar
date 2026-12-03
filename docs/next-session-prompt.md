@@ -4,26 +4,26 @@ Paste the text below into a new session opened in `/Users/doni/Documents/elastic
 
 ---
 
-You are continuing work on `coredb`, a Rust database that must be a request/response-exact copy of Elasticsearch
+You are continuing work on `ryntar`, a Rust database that must be a request/response-exact copy of Elasticsearch
 9.5.7 and faster than it. Answer me in Russian; code, comments, commit messages and docs are English only.
 
 ## Where things are
 
-* Repo: `/Users/doni/Documents/elasticsearch/coredb` (git, branch `main`, remote `ryntar/ryntar`). Crates:
+* Repo: `/Users/doni/Documents/elasticsearch/ryntar` (git, branch `main`, remote `ryntar/ryntar`). Crates:
   `cdb-server` (HTTP API, cluster), `cdb-engine`, `cdb-format`, `cdb-codec`, `cdb-common`.
 * The parent folder `/Users/doni/Documents/elasticsearch` is a Go test stand, not a git repo: `bin/seed`,
   `bin/difftest`, `queries/` (498 requests), `golden/` (reference answers).
-* Read first: `coredb/docs/stopped-tasks.md` (what was in progress, what is left, and the findings of the
-  production-readiness session) and `coredb/docs/compatibility.md` (what is supported, known differences).
-  Speed by request stage and the engine's headroom: `coredb/docs/latency-breakdown.md`. Third-party data and licences are in
-  `coredb/THIRD-PARTY.md`.
+* Read first: `ryntar/docs/stopped-tasks.md` (what was in progress, what is left, and the findings of the
+  production-readiness session) and `ryntar/docs/compatibility.md` (what is supported, known differences).
+  Speed by request stage and the engine's headroom: `ryntar/docs/latency-breakdown.md`. Third-party data and licences are in
+  `ryntar/THIRD-PARTY.md`.
 * State: the stand matches on 498 of 498. Done in the last sessions: dictionary analyzers (icu, smartcn,
   kuromoji, nori, thai), the standard tokenizer by Lucene's grammar, ingest pipelines, the `ip`, range,
   `dense_vector` (exact kNN) and `nested` types, fixes of existing aggregations.
 
 ## What to do now, in this order
 
-1. Rally runs against coredb in `--test-mode` (see `compatibility.md`, "Rally", and `stopped-tasks.md` 1); a
+1. Rally runs against ryntar in `--test-mode` (see `compatibility.md`, "Rally", and `stopped-tasks.md` 1); a
    full run is still to be done, after the next item.
 2. Background merging exists since 2026-12-03 (`stopped-tasks.md` 3a); the soak on a cluster with replicas is
    still to be repeated. Then the full Rally run.
@@ -60,7 +60,7 @@ unless something is decided or finished, do not start work I did not list.
   before a seed, a release build or a Rally data download.
 * Reference Elasticsearch: `docker start esref` (127.0.0.1:9201, image `esbench-es:9.5.7` with the analysis
   plugins, disk watermarks disabled); stop it when not needed. Do not touch containers you did not start.
-* Run a server: `COREDB_DESTRUCTIVE_REQUIRES_NAME=false target/release/coredb-server --http-addr 127.0.0.1:9302
+* Run a server: `RYNTAR_DESTRUCTIVE_REQUIRES_NAME=false target/release/ryntar-server --http-addr 127.0.0.1:9302
   --data-dir <dir> --memory-limit 2GB`.
 * The scripts of the previous sessions (comparison harnesses, benchmarks) were in a session scratch directory and
   may be gone; `scripts/bench_knn.py` and `scripts/bench_nested.py` are in the repo. A harness is small: a file of

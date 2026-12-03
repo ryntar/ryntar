@@ -1,46 +1,46 @@
-{{- define "coredb.masters" -}}
+{{- define "ryntar.masters" -}}
 {{- $n := int .Values.master.replicas -}}
 {{- $root := . -}}
 {{- range $i, $e := until $n -}}{{ if $i }},{{ end }}{{ $root.Release.Name }}-master-{{ $i }}={{ $root.Release.Name }}-master-{{ $i }}.{{ $root.Release.Name }}-master.{{ $root.Release.Namespace }}.svc:9200{{- end -}}
 {{- end -}}
-{{- define "coredb.clusterSecretName" -}}
+{{- define "ryntar.clusterSecretName" -}}
 {{- default (printf "%s-cluster" .Release.Name) .Values.clusterSecret.existingSecret -}}
 {{- end -}}
-{{- define "coredb.env" -}}
-- name: COREDB_CLUSTER_SECRET
-  valueFrom: {secretKeyRef: {name: {{ include "coredb.clusterSecretName" . }}, key: secret}}
+{{- define "ryntar.env" -}}
+- name: RYNTAR_CLUSTER_SECRET
+  valueFrom: {secretKeyRef: {name: {{ include "ryntar.clusterSecretName" . }}, key: secret}}
 {{- if .Values.auth.existingSecret }}
-- name: COREDB_AUTH_FILE
-  value: /etc/coredb/auth/credentials
+- name: RYNTAR_AUTH_FILE
+  value: /etc/ryntar/auth/credentials
 {{- end }}
 - name: POD_NAME
   valueFrom: {fieldRef: {fieldPath: metadata.name}}
 - name: NODE_NAME
   valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
-- name: COREDB_NODE_ID
+- name: RYNTAR_NODE_ID
   value: "$(POD_NAME)"
-# zone = Kubernetes node (analogous to host-level allocation awareness); set COREDB_ZONE for real zones
-- name: COREDB_ZONE
+# zone = Kubernetes node (analogous to host-level allocation awareness); set RYNTAR_ZONE for real zones
+- name: RYNTAR_ZONE
   value: "$(NODE_NAME)"
-- name: COREDB_MASTERS
-  value: {{ include "coredb.masters" . | quote }}
-- name: COREDB_STORE
+- name: RYNTAR_MASTERS
+  value: {{ include "ryntar.masters" . | quote }}
+- name: RYNTAR_STORE
   value: {{ printf "%s?endpoint=%s" .Values.storage.url .Values.storage.endpoint | quote }}
-- name: COREDB_CLUSTER_NAME
+- name: RYNTAR_CLUSTER_NAME
   value: {{ .Values.clusterName | quote }}
-- name: COREDB_DESTRUCTIVE_REQUIRES_NAME
+- name: RYNTAR_DESTRUCTIVE_REQUIRES_NAME
   value: {{ .Values.destructiveRequiresName | quote }}
-- name: COREDB_LOG_LEVEL
+- name: RYNTAR_LOG_LEVEL
   value: {{ .Values.logLevel | quote }}
-- name: COREDB_LOG_FORMAT
+- name: RYNTAR_LOG_FORMAT
   value: {{ .Values.logFormat | quote }}
-- name: COREDB_HTTP_MAX_INFLIGHT
+- name: RYNTAR_HTTP_MAX_INFLIGHT
   value: {{ .Values.http.maxInflight | quote }}
-- name: COREDB_HTTP_QUEUE
+- name: RYNTAR_HTTP_QUEUE
   value: {{ .Values.http.queue | quote }}
-- name: COREDB_HTTP_MAX_BODY
+- name: RYNTAR_HTTP_MAX_BODY
   value: {{ .Values.http.maxBody | quote }}
-- name: COREDB_SLOWLOG_MS
+- name: RYNTAR_SLOWLOG_MS
   value: {{ .Values.slowlogMs | quote }}
 {{- if .Values.otel.endpoint }}
 - name: OTEL_EXPORTER_OTLP_ENDPOINT
@@ -53,7 +53,7 @@
   valueFrom: {secretKeyRef: {name: {{ .Values.storage.tokenSecret }}, key: token}}
 {{- end }}
 {{- end -}}
-{{- define "coredb.probes" -}}
+{{- define "ryntar.probes" -}}
 startupProbe:
   httpGet: {path: /_health/live, port: http}
   periodSeconds: 2
@@ -70,12 +70,12 @@ readinessProbe:
   failureThreshold: 2
 {{- end -}}
 
-{{- define "coredb.authVolumeMount" -}}
+{{- define "ryntar.authVolumeMount" -}}
 {{- if .Values.auth.existingSecret }}
-- {name: auth, mountPath: /etc/coredb/auth, readOnly: true}
+- {name: auth, mountPath: /etc/ryntar/auth, readOnly: true}
 {{- end }}
 {{- end -}}
-{{- define "coredb.authVolume" -}}
+{{- define "ryntar.authVolume" -}}
 {{- if .Values.auth.existingSecret }}
 - name: auth
   secret: {secretName: {{ .Values.auth.existingSecret }}, defaultMode: 0440}

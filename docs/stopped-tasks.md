@@ -4,7 +4,7 @@ Work was paused to save the usage allowance before the large-scale tests. This f
 and what is left. Everything verified is on `main`; the bench suite matches Elasticsearch 9.5.7 on 498 of 498
 requests.
 
-## 1. Rally against coredb — done in test mode (2026-12-03)
+## 1. Rally against ryntar — done in test mode (2026-12-03)
 
 `esrally race --pipeline=benchmark-only` completes against a server built from `main` on `geonames`, `http_logs`,
 `pmc`, `nested`, `dense_vector`, `nyc_taxis` without errors and on `geopoint` with 35 of 62 operations failing
@@ -13,7 +13,7 @@ requests.
 * Added for it: the `expression` script language and `.lat` / `.lon`, `[0]`, `decayGeoGauss` in scripts,
   `_stats?level=shards`, the tasks API with `_forcemerge?wait_for_completion=false`, `dfs.knn` in `profile`,
   `on_disk_rescore`, an empty string as a null in numeric fields.
-* Full run of `geonames` against coredb (2026-12-03, `docs/rally/geonames-coredb.md`, 4,982 s, no errors,
+* Full run of `geonames` against ryntar (2026-12-03, `docs/rally/geonames-ryntar.md`, 4,982 s, no errors,
   `--memory-limit 2GB`, commit `6946742`): faster than Elasticsearch (`docs/rally/geonames-es.md`, 90th
   percentile service time) on 25 of 30 operations. Earlier runs the same day: 5 of 30 (first run, 5,157 s),
   then 13 of 30 after the first round of fixes below. Now: the sorts 1.9-7x faster (2-12 ms vs 7-29 ms) apart
@@ -130,7 +130,7 @@ Left: making `geo_bounds` / `geo_centroid` print the reference's numbers (it agg
 * **Latency by stage against Elasticsearch and ClickHouse**, and the list of where the full-text engine has
   headroom (multi-term WAND, compressed postings, term dictionary, HTTP layer, disk I/O):
   `docs/latency-breakdown.md`. Scripts in `scripts/latency/`.
-* **Kibana does not start against coredb** (probed on the 0.1.0 image, Kibana itself was not run): `GET /_license`
+* **Kibana does not start against ryntar** (probed on the 0.1.0 image, Kibana itself was not run): `GET /_license`
   and `/_xpack` return 404; `_cluster/settings?include_defaults`, `_cluster/stats`, `_field_caps`,
   `_resolve/index`, `_reindex`, `_security/_authenticate`, `_ilm/policy`, `_ingest/pipeline` return 400;
   `_index_template`, `_component_template`, `_tasks`, `_data_stream` 404; `_update_by_query` 405. `_nodes`
@@ -143,7 +143,7 @@ Left: making `geo_bounds` / `geo_centroid` print the reference's numbers (it agg
   object store; replication to a second cluster through the object store. A record on a public full-text
   benchmark needs a named benchmark and a large data set first.
 * **Machine state:** the Docker build cache was pruned; images `clickhouse/clickhouse-server` and
-  `coredb-server:v14` were removed. `coredb/target/debug` is 17 GB — the first candidate when the disk fills.
+  `ryntar-server:v14` were removed. `ryntar/target/debug` is 17 GB — the first candidate when the disk fills.
 
 ## 4. GitHub Actions
 

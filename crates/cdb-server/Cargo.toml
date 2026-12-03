@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [[bin]]
-name = "coredb-server"
+name = "ryntar-server"
 path = "src/main.rs"
 
 [dependencies]

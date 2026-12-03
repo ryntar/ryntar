@@ -1,12 +1,12 @@
-# Request latency by stage: coredb, Elasticsearch, ClickHouse (2026-12-02)
+# Request latency by stage: ryntar, Elasticsearch, ClickHouse (2026-12-02)
 
 One node each in Docker, `--cpus 8 --memory 4g`, one server running at a time. Data: `hedis_scorecard_2025`
 from the stand's small seed (400,000 documents, 3 shards, one segment per shard). Median, milliseconds, measured
 by a client on the host over a kept-alive connection. Scripts: `scripts/latency/`; raw results:
 `docs/perf-results/latency-2026-12-02/`.
 
-* coredb: the published image `ryntar/ryntar:0.1.0-alpine3.24` (older than `main`), `--memory-limit 75%`,
-  `--slowlog-ms 0` and `COREDB_TRACE_SAMPLE=1` to get the stage spans of every request.
+* ryntar: the published image `ryntar/ryntar:0.1.0-alpine3.24` (older than `main`), `--memory-limit 75%`,
+  `--slowlog-ms 0` and `RYNTAR_TRACE_SAMPLE=1` to get the stage spans of every request.
 * Elasticsearch 9.5.7: heap 2 GB, `bootstrap.memory_lock=true`, `memlock` unlimited, `nofile` 65535.
 * ClickHouse 26.11, defaults, `MergeTree ORDER BY doc_id`, a `text` index on `desc_en`, one part.
 
@@ -16,7 +16,7 @@ Modes: **restart** = server restart + OS page cache dropped (5 runs); **cold dis
 
 ## Total at the client
 
-| Query | Mode | coredb | Elasticsearch | ClickHouse |
+| Query | Mode | ryntar | Elasticsearch | ClickHouse |
 |---|---|---|---|---|
 | match on `desc_en`, 10 hits | restart | 9.1 | 109 | 35.7 |
 | | cold disk | 4.7 | 9.1 | 27.9 |
@@ -31,7 +31,7 @@ Modes: **restart** = server restart + OS page cache dropped (5 runs); **cold dis
 | | warm | 0.78 | 4.2 | 4.65 |
 | | cached | 0.19 | 0.97 | 0.64 |
 
-## coredb stages (warm)
+## ryntar stages (warm)
 
 | Stage | match, 10 hits | filter + sort | aggregation |
 |---|---|---|---|
@@ -53,7 +53,7 @@ network. So on this data size 40-60% of a warm request is outside the engine.
 * The ClickHouse full-text query is not equivalent: `hasAnyTokens` returns any 10 matching rows, with no
   relevance ranking and no English stemming. ClickHouse was not tuned for these queries (`SELECT *` of 56
   columns, sort key `doc_id`).
-* A reference Elasticsearch container (`esref`) was idle in the background during the coredb and ClickHouse runs.
+* A reference Elasticsearch container (`esref`) was idle in the background during the ryntar and ClickHouse runs.
 * 400,000 documents fit in memory and CPU caches: one node, three queries, five cold runs. This is not a general
   speed claim; Rally on a large track is.
 * Inside "query phase on shards" disk reads, postings traversal and scoring are not separated: the server has no

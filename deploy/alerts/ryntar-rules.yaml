@@ -1,0 +1,122 @@
+# Prometheus alert rules for ryntar (rule_files format; for prometheus-operator, wrap in a PrometheusRule).
+# Each pod serves metrics at /_prometheus/metrics (prometheus.io/* annotations in the Helm chart).
+groups:
+  - name: ryntar.cluster
+    rules:
+      - alert: RyntarClusterRed
+        expr: max(ryntar_cluster_status) >= 2
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "ryntar: cluster is red: a shard has no active primary copy"
+          description: "Some data is unavailable for search and writes. Check _cluster/health, _cat/shards, and the 'shard recovery failed' logs."
+      - alert: RyntarClusterYellow
+        expr: max(ryntar_cluster_status) == 1
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "ryntar: cluster has been yellow for over 10 minutes: replicas are missing"
+          description: "Replicas are unassigned or not started (too few data nodes, allocation constraints, storage)."
+      - alert: RyntarNoRaftLeader
+        expr: max(ryntar_raft_has_leader) == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "ryntar: masters have no Raft leader (no quorum)"
+      - alert: RyntarDataNodeDown
+        expr: max(ryntar_cluster_nodes{state="dead"}) > 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "ryntar: {{ $value }} nodes have been considered dead for over 5 minutes"
+      - alert: RyntarShardsInitializingLong
+        expr: max(ryntar_cluster_shards{state="initializing"}) > 0
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "ryntar: shards have been recovering for over 15 minutes"
+
+  - name: ryntar.resources
+    rules:
+      - alert: RyntarMemoryHigh
+        expr: max by (pod) (ryntar_process_resident_bytes / on(pod) group_left ryntar_memory_limit_bytes) > 0.9
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "ryntar {{ $labels.pod }}: resident memory > 90% of the server limit"
+      - alert: RyntarContainerMemoryNearLimit
+        expr: max by (pod) (container_memory_working_set_bytes{container="ryntar"} / container_spec_memory_limit_bytes{container="ryntar"}) > 0.9
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "ryntar {{ $labels.pod }}: container memory > 90% of limit (OOMKill risk)"
+      - alert: RyntarDiskLow
+        expr: max by (persistentvolumeclaim) (kubelet_volume_stats_available_bytes{persistentvolumeclaim=~"data-ryntar-.*"} / kubelet_volume_stats_capacity_bytes) < 0.15
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "ryntar {{ $labels.persistentvolumeclaim }}: < 15% disk free"
+      - alert: RyntarIndexingRejections
+        expr: increase(ryntar_indexing_pressure_rejections[5m]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "ryntar {{ $labels.pod }}: writes rejected due to indexing pressure (429)"
+      - alert: RyntarStorageUnavailable
+        expr: min(ryntar_storage_healthy) == 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "ryntar: object storage is unavailable: segment publishing and replica recovery are stalled"
+
+  - name: ryntar.requests
+    rules:
+      - alert: RyntarErrorRateHigh
+        expr: |
+          sum(rate(ryntar_http_requests_total{endpoint!~"internal.*",status=~"5.."}[5m]))
+            / clamp_min(sum(rate(ryntar_http_requests_total{endpoint!~"internal.*"}[5m])), 1e-9) > 0.01
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "ryntar: 5xx response ratio > 1% over 5 minutes"
+      - alert: RyntarErrorRateGrowing
+        expr: |
+          sum(rate(ryntar_errors_total{status=~"5.."}[10m])) > 2 * sum(rate(ryntar_errors_total{status=~"5.."}[1h] offset 10m)) + 0.1
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "ryntar: 5xx errors increased compared to the previous hour"
+      - alert: RyntarSearchLatencyHigh
+        expr: |
+          histogram_quantile(0.99, sum by (le) (rate(ryntar_http_request_seconds_bucket{endpoint="search"}[5m]))) > 1
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "ryntar: search p99 > 1 s"
+      - alert: RyntarSearchLatencyGrowing
+        expr: |
+          histogram_quantile(0.95, sum by (le) (rate(ryntar_http_request_seconds_bucket{endpoint="search"}[10m])))
+            > 2 * histogram_quantile(0.95, sum by (le) (rate(ryntar_http_request_seconds_bucket{endpoint="search"}[1h] offset 1h)))
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "ryntar: search p95 more than doubled compared to the previous hour"
+
+  - name: ryntar.replication
+    rules:
+      - alert: RyntarReplicaLag
+        expr: |
+          histogram_quantile(0.95, sum by (le, index) (rate(ryntar_replication_lag_seconds_bucket[5m]))) > 30
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "ryntar {{ $labels.index }}: replicas apply manifests with a delay > 30 s (p95)"
+      - alert: RyntarReplicationFailures
+        expr: sum by (index) (increase(ryntar_replication_failures_total[10m])) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "ryntar {{ $labels.index }}: replicas were dropped due to replication errors"
+      - alert: RyntarChecksumFailures
+        expr: sum(increase(ryntar_checksum_failures_total[1h])) > 0
+        labels: {severity: critical}
+        annotations:
+          summary: "ryntar: checksum mismatch when loading segments"

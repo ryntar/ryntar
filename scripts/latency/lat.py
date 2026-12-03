@@ -14,7 +14,7 @@ def run(name,cache):
     tot=(time.perf_counter()-t)*1e3
     return tot,len(body)
 def logs(n):
-    out=subprocess.run(["docker","logs","--tail",str(n),"coredb-rally"],capture_output=True,text=True).stderr.splitlines()
+    out=subprocess.run(["docker","logs","--tail",str(n),"ryntar-rally"],capture_output=True,text=True).stderr.splitlines()
     return [json.loads(l) for l in out if '"slowlog"' in l]
 def stages(s):
     q=max([x["ms"] for x in s["stages"] if x["name"]=="shard.query"] or [0])
