@@ -107,7 +107,11 @@ Left: making `geo_bounds` / `geo_centroid` print the reference's numbers (it agg
 
 * APIs: the `phrase` suggester (`completion` and `term` are done, 2026-12-03, `suggest.rs`,
   `scripts/compat/completion.txt`, `term-suggest.txt`; refused: completion `fuzzy`, `regex`, `contexts`,
-  analyzers other than `simple`; `term` on keyword fields), data streams, ILM, rollover, `_sql`, `_eql`.
+  analyzers other than `simple`; `term` on keyword fields), ILM, `_sql`, `_eql`.
+  Data streams in part (2026-12-03, `datastream.rs`, `scripts/compat/data-streams.txt`): auto-creation from a
+  template with `data_stream`, `PUT/GET/DELETE _data_stream`, create-only writes with `@timestamp`, reads over
+  all backing indices, `_rollover` without conditions. Refused: rollover conditions, alias rollover, data
+  stream options (`hidden`, `allow_custom_routing`), failure store, lifecycle.
   `runtime_mappings` in part (2026-12-03, `runtime.rs`, `scripts/compat/runtime-fields.txt`): types
   `keyword`, `long`, `double`, `boolean`, painless scripts with `emit`, `doc[...]` and `params`, or no
   script (read from `_source`); `term`, `terms`, `range`, `exists`, `prefix`, `wildcard`, `match` queries

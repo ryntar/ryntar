@@ -594,6 +594,14 @@ impl Server {
             (_, ["_scripts", id]) | (_, ["_scripts", id, _]) => self.stored_script(req, id),
             (_, ["_ingest", "pipeline", rest @ ..]) => crate::ingest::route(self, req, rest),
             ("POST", ["_index_template", "_simulate_index", name]) => ok(self.templates().simulate(name)),
+            ("PUT", ["_data_stream", name]) => {
+                crate::datastream::create(self, name)?;
+                ok(json!({"acknowledged": true}))
+            }
+            ("GET", ["_data_stream"]) => ok(crate::datastream::describe(self, None)?),
+            ("GET", ["_data_stream", expr]) => ok(crate::datastream::describe(self, Some(expr))?),
+            ("DELETE", ["_data_stream", expr]) => ok(crate::datastream::delete(self, expr)?),
+            ("POST", [target, "_rollover"]) => self.rollover(req, target),
             (_, ["_index_template"]) => self.template_api(req, crate::templates::Kind::Index, None),
             (_, ["_index_template", name]) => self.template_api(req, crate::templates::Kind::Index, Some(name)),
             (_, ["_component_template"]) => self.template_api(req, crate::templates::Kind::Component, None),
@@ -1166,11 +1174,44 @@ impl Server {
 
     fn create_index(&self, req: &Request, name: &str) -> EsResult<Response> {
         let body = body_json(req)?;
+        if let Some(t) = self.templates().data_stream_template(name) {
+            return Err(EsError::illegal(format!(
+                "cannot create index with name [{name}], because it matches with template [{t}] that creates data streams only, use create data stream api instead"
+            )));
+        }
         self.create_index_inner(name, &body)?;
         ok(json!({"acknowledged": true, "shards_acknowledged": true, "index": name}))
     }
 
-    fn delete_index(&self, expr: &str) -> EsResult<Response> {
+    /// `POST <target>/_rollover`: data streams only; conditions are not evaluated.
+    fn rollover(&self, req: &Request, target: &str) -> EsResult<Response> {
+        let body = body_json(req)?;
+        if body
+            .get("conditions")
+            .is_some_and(|c| c.as_object().is_some_and(|o| !o.is_empty()))
+        {
+            return Err(EsError::unsupported("rollover [conditions]"));
+        }
+        if crate::datastream::get(self, target).is_some() {
+            return ok(crate::datastream::rollover(
+                self,
+                target,
+                req.param("dry_run") == Some("true"),
+            )?);
+        }
+        let cat = self.cat();
+        if cat.aliases.contains_key(target) {
+            return Err(EsError::unsupported("rollover of an alias"));
+        }
+        if cat.indices.contains_key(target) {
+            return Err(EsError::illegal(
+                "rollover target is a [concrete index] but one of [alias,data_stream] was expected",
+            ));
+        }
+        Err(EsError::index_not_found(target))
+    }
+
+    pub(crate) fn delete_index(&self, expr: &str) -> EsResult<Response> {
         util::check_destructive(expr)?;
         let mut cat = self.cat_mut();
         let list = cat.resolve(expr, true)?;
@@ -1300,6 +1341,15 @@ impl Server {
 
     /// Index for writing (created automatically, as with action.auto_create_index = true).
     fn write_target(&self, name: &str) -> EsResult<Arc<Index>> {
+        self.write_target_op(name, false, None)
+    }
+
+    /// The index a write goes to; `create` — the write creates a document (a data stream takes no other),
+    /// `source` — the document, checked for what a data stream requires.
+    fn write_target_op(&self, name: &str, create: bool, source: Option<&[u8]>) -> EsResult<Arc<Index>> {
+        if let Some(i) = crate::datastream::write_index(self, name, create, source)? {
+            return Ok(i);
+        }
         if let Some(i) = self.cat().write_index(name)? {
             return Ok(i);
         }
@@ -1751,7 +1801,7 @@ impl Server {
             ops.par_iter()
                 .enumerate()
                 .map(|(i, (action, idx, _, src, _, _))| {
-                    let index = self.write_target(idx)?;
+                    let index = self.write_target_op(idx, action == "create", src.as_deref())?;
                     let parsed = match (action.as_str(), src) {
                         // dropped or failed in a pipeline: nothing to parse
                         _ if skipped(i) => None,
@@ -1924,7 +1974,11 @@ impl Server {
                 }
             }
         }
-        let index = self.write_target(&target.0)?;
+        let index = self.write_target_op(
+            &target.0,
+            create || target.1.is_none(),
+            Some(rewritten.as_deref().unwrap_or(&req.body)),
+        )?;
         let (id, o) = self.do_index(
             &index,
             target.1,

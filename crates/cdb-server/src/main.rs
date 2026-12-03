@@ -13,6 +13,7 @@ mod api;
 mod auth;
 mod byquery;
 mod cluster;
+mod datastream;
 mod datemath;
 mod dictseg;
 mod docapi;

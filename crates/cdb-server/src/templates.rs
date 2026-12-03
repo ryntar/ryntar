@@ -188,8 +188,14 @@ impl Templates {
             }
         }
         if kind == Kind::Index {
-            if body.get("data_stream").is_some() {
-                return Err(EsError::unsupported("data streams"));
+            if let Some(ds) = body.get("data_stream") {
+                // the options that change how a stream works are not implemented
+                for (k, v) in ds.as_object().into_iter().flatten() {
+                    match (k.as_str(), v) {
+                        ("hidden" | "allow_custom_routing", J::Bool(false)) => {}
+                        _ => return Err(EsError::unsupported(format!("data stream option [{k}]"))),
+                    }
+                }
             }
             let missing: Vec<&str> = body
                 .get("composed_of")
@@ -311,6 +317,14 @@ impl Templates {
             .iter()
             .filter(|(_, b)| patterns(b).iter().any(|p| crate::util::wildcard(p, index)))
             .max_by_key(|(n, b)| (priority(b), std::cmp::Reverse((*n).clone())))
+    }
+
+    /// The template of a data stream of this name: the composable template that applies, when it declares
+    /// `data_stream`.
+    pub fn data_stream_template(&self, name: &str) -> Option<String> {
+        self.winner(name)
+            .filter(|(_, t)| t.get("data_stream").is_some())
+            .map(|(n, _)| n.clone())
     }
 
     /// What the templates contribute to an index of this name: (settings, mappings, aliases), and the name

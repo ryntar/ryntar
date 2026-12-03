@@ -3561,10 +3561,36 @@ impl Catalog {
                         }
                     }
                 }
+                for (n, ds) in self.meta.get("data_streams").into_iter().flatten() {
+                    if util::wildcard(part, n) {
+                        for b in ds["indices"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|x| x.as_str())
+                        {
+                            if let Some(i) = self.indices.get(b) {
+                                push(i, &mut out);
+                            }
+                        }
+                    }
+                }
                 continue;
             }
             if let Some(i) = self.indices.get(part) {
                 push(i, &mut out);
+            } else if let Some(ds) = self.meta.get("data_streams").and_then(|d| d.get(part)) {
+                // a data stream reads from all its backing indices
+                for b in ds["indices"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|x| x.as_str())
+                {
+                    if let Some(i) = self.indices.get(b) {
+                        push(i, &mut out);
+                    }
+                }
             } else if let Some(members) = self.aliases.get(part) {
                 for m in members.keys() {
                     if let Some(i) = self.indices.get(m) {

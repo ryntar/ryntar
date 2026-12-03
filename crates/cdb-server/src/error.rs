@@ -160,6 +160,8 @@ impl EsError {
             None => cause.clone(),
         };
         root.remove("caused_by");
+        // (top-level-only details of a request failure)
+        root.remove("failure_store");
         let mut top = serde_json::Map::new();
         top.insert("root_cause".into(), J::Array(vec![J::Object(root)]));
         top.extend(cause);
