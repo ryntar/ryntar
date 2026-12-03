@@ -23,6 +23,7 @@ mod hitfields;
 mod hll;
 mod hll_tables;
 mod http;
+mod ilm;
 mod index;
 mod ingest;
 mod ip;

@@ -1,0 +1,15 @@
+PUT /_ilm/policy/pq {"policy":{"_meta":{"a":1},"phases":{"delete":{"min_age":"30d","actions":{"delete":{}}},"hot":{"actions":{"rollover":{"max_age":"1d"}}}}}}
+GET /_ilm/policy/pq
+PUT /_ilm/policy/pq2 {"policy":{"phases":{"bogus":{}}}}
+PUT /_ilm/policy/pq2 {"policy":{"phases":{"bogus":{"actions":{}}}}}
+PUT /_ilm/policy/pq2 {"policy":{"phases":{"hot":{"actions":{"xx":{}}}}}}
+PUT /_ilm/policy/pq2 {"policy":{"phases":{"warm":{"actions":{"rollover":{"max_age":"1d"}}}}}}
+PUT /_ilm/policy/pq2 {"phases":{}}
+PUT /_ilm/policy/pq2 {"policy":{"zz":1}}
+GET /_ilm/policy/nope
+GET /_ilm/status
+!PUT /ilmq {}
+GET /ilmq/_ilm/explain
+DELETE /_ilm/policy/pq
+DELETE /_ilm/policy/pq
+!DELETE /ilmq

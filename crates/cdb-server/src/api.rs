@@ -594,6 +594,12 @@ impl Server {
             (_, ["_scripts", id]) | (_, ["_scripts", id, _]) => self.stored_script(req, id),
             (_, ["_ingest", "pipeline", rest @ ..]) => crate::ingest::route(self, req, rest),
             ("POST", ["_index_template", "_simulate_index", name]) => ok(self.templates().simulate(name)),
+            ("PUT", ["_ilm", "policy", name]) => ok(crate::ilm::put(self, name, &req.body)?),
+            ("GET", ["_ilm", "policy"]) => ok(crate::ilm::get(self, None)?),
+            ("GET", ["_ilm", "policy", names]) => ok(crate::ilm::get(self, Some(names))?),
+            ("DELETE", ["_ilm", "policy", name]) => ok(crate::ilm::delete(self, name)?),
+            ("GET", ["_ilm", "status"]) => ok(json!({"operation_mode": "RUNNING"})),
+            ("GET", [target, "_ilm", "explain"]) => ok(crate::ilm::explain(self, target)?),
             ("PUT", ["_data_stream", name]) => {
                 crate::datastream::create(self, name)?;
                 ok(json!({"acknowledged": true}))

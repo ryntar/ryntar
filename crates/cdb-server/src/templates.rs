@@ -540,7 +540,7 @@ mod tests {
             t.put(
                 Kind::Index,
                 "ds",
-                json!({"index_patterns": ["z*"], "data_stream": {}}),
+                json!({"index_patterns": ["z*"], "data_stream": {"allow_custom_routing": true}}),
                 false
             )
             .unwrap_err()
