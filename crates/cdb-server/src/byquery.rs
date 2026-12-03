@@ -84,9 +84,11 @@ impl Options {
     }
 }
 
-fn response(t0: Instant, s: Stats) -> EsResult<Response> {
+/// The counts of the request; `action` names the ones Elasticsearch prints (`delete_by_query` only
+/// `deleted`, `update_by_query` no `created`).
+fn response(t0: Instant, s: Stats, action: &str) -> EsResult<Response> {
     let failed = !s.failures.is_empty();
-    let body = json!({
+    let mut body = json!({
         "took": t0.elapsed().as_millis() as u64,
         "timed_out": false,
         "total": s.total,
@@ -102,6 +104,18 @@ fn response(t0: Instant, s: Stats) -> EsResult<Response> {
         "throttled_until_millis": 0,
         "failures": s.failures,
     });
+    if let Some(o) = body.as_object_mut() {
+        match action {
+            "delete" => {
+                o.remove("updated");
+                o.remove("created");
+            }
+            "update" => {
+                o.remove("created");
+            }
+            _ => {}
+        }
+    }
     // Elasticsearch answers 409 when the request stopped on a conflict, with the counts so far
     let status = if failed { 409 } else { 200 };
     Ok(Response::json(status, serde_json::to_vec(&body).unwrap_or_default()))
@@ -268,7 +282,7 @@ pub fn delete_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
         Ok(go_on && o.max_docs.is_none_or(|m| seen < m))
     })?;
     refresh(srv, index, &o);
-    response(t0, s)
+    response(t0, s, "delete")
 }
 
 pub fn update_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Response> {
@@ -322,7 +336,7 @@ pub fn update_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
         Ok(go_on && o.max_docs.is_none_or(|m| seen < m))
     })?;
     refresh(srv, index, &o);
-    response(t0, s)
+    response(t0, s, "update")
 }
 
 pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
@@ -428,5 +442,5 @@ pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
         Ok(go_on && o.max_docs.is_none_or(|m| seen < m))
     })?;
     refresh(srv, to, &o);
-    response(t0, s)
+    response(t0, s, "reindex")
 }

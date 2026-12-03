@@ -106,7 +106,11 @@ Left: making `geo_bounds` / `geo_centroid` print the reference's numbers (it agg
 ## 3. Not started
 
 * APIs: suggesters (`term`, `phrase`, `completion`), data streams, ILM, rollover, `_sql`, `_eql`,
-  `runtime_mappings`, filtered aliases.
+  `runtime_mappings`. Filtered aliases are done (2026-12-03): the filter applies to search, `_count` and the
+  by-query APIs (an index reached directly or through an unfiltered alias is not filtered), queries on
+  `_index` (`term`, `terms`, `prefix`, `wildcard`) work, `scripts/compat/filtered-aliases.txt`; left: errors
+  inside `bool` clause arrays are not wrapped in `[bool] failed to parse field [...]`, and alias
+  `routing` is not applied.
 * Field types: `completion`, `join` (with `has_child` / `has_parent`), `version`, `rank_feature(s)`,
   `percolator`, `histogram`.
 * Ingest processors: `grok`, `geoip`, `user_agent`, `fingerprint`, `uri_parts`, `community_id` and the others

@@ -86,6 +86,12 @@ pub enum Fuzz {
 pub enum Q {
     MatchAll(f32),
     MatchNone,
+    /// a query on `_index`: every document of a matching index, none of the others
+    IndexName {
+        names: Vec<String>,
+        pattern: Option<Arc<crate::multiterm::TermMatcher>>,
+        boost: f32,
+    },
     Term {
         field: String,
         value: J,
@@ -525,7 +531,7 @@ fn query_name(body: &J) -> Option<&str> {
 /// Options a query accepts; anything else is an error, as in Elasticsearch.
 fn only(name: &str, o: &serde_json::Map<String, J>, allowed: &[&str]) -> EsResult<()> {
     match o.keys().find(|k| !allowed.contains(&k.as_str())) {
-        Some(k) => Err(EsError::parsing(format!("[{name}] query does not support [{k}]"))),
+        Some(k) => Err(EsError::parsing(format!("[{name}] query does not support [{k}]")).at_value(k)),
         None => Ok(()),
     }
 }
@@ -678,7 +684,7 @@ fn tolerant(q: Q, opts: &J) -> Q {
 }
 
 fn parse_q(v: &J) -> EsResult<Q> {
-    let q = parse_plain(v)?;
+    let q = index_name_query(parse_plain(v)?);
     let named = v.as_object().and_then(|o| o.values().next()).and_then(query_name);
     Ok(match named {
         Some(name) => Q::Named {
@@ -687,6 +693,46 @@ fn parse_q(v: &J) -> EsResult<Q> {
         },
         None => q,
     })
+}
+
+/// `_index` is not a stored field: its queries test the name of the index a shard belongs to.
+fn index_name_query(q: Q) -> Q {
+    match q {
+        Q::Term { field, value, boost } if field == "_index" => Q::IndexName {
+            names: vec![value_text(&value)],
+            pattern: None,
+            boost,
+        },
+        Q::Terms { field, values, boost } if field == "_index" => Q::IndexName {
+            names: values.iter().map(value_text).collect(),
+            pattern: None,
+            boost,
+        },
+        Q::Prefix { field, value, boost } if field == "_index" => Q::IndexName {
+            names: vec![],
+            pattern: Some(Arc::new(crate::multiterm::TermMatcher::prefix(&value, false))),
+            boost,
+        },
+        Q::MultiTerm {
+            field, matcher, boost, ..
+        } if field == "_index" => Q::IndexName {
+            names: vec![],
+            pattern: Some(matcher),
+            boost,
+        },
+        q => q,
+    }
+}
+
+impl Q {
+    /// Whether a query on `_index` takes the documents of the index `name`.
+    pub fn index_name_matches(
+        names: &[String],
+        pattern: &Option<Arc<crate::multiterm::TermMatcher>>,
+        name: &str,
+    ) -> bool {
+        names.iter().any(|n| n == name) || pattern.as_ref().is_some_and(|p| p.is_match(name))
+    }
 }
 
 fn parse_plain(v: &J) -> EsResult<Q> {
@@ -766,6 +812,27 @@ fn parse_plain(v: &J) -> EsResult<Q> {
         }
         "range" => {
             let (field, p) = single_field(name, body)?;
+            if let J::Object(m) = p {
+                only(
+                    name,
+                    m,
+                    &[
+                        "gt",
+                        "gte",
+                        "lt",
+                        "lte",
+                        "from",
+                        "to",
+                        "include_lower",
+                        "include_upper",
+                        "format",
+                        "time_zone",
+                        "relation",
+                        "boost",
+                        "_name",
+                    ],
+                )?;
+            }
             let date = crate::datemath::DateOpts::new(
                 p.get("format").and_then(|x| x.as_str()),
                 p.get("time_zone").and_then(|x| x.as_str()),
@@ -824,6 +891,9 @@ fn parse_plain(v: &J) -> EsResult<Q> {
         ),
         "prefix" => {
             let (field, p) = single_field(name, body)?;
+            if let J::Object(m) = p {
+                only(name, m, &["value", "boost", "case_insensitive", "rewrite", "_name"])?;
+            }
             let value = match p {
                 J::Object(m) => m.get("value").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                 J::String(s) => s.clone(),
@@ -846,6 +916,38 @@ fn parse_plain(v: &J) -> EsResult<Q> {
         }
         "wildcard" | "regexp" => {
             let (field, p) = single_field(name, body)?;
+            if let J::Object(m) = p {
+                if name == "wildcard" {
+                    only(
+                        name,
+                        m,
+                        &["value", "wildcard", "boost", "case_insensitive", "rewrite", "_name"],
+                    )?;
+                } else {
+                    only(
+                        name,
+                        m,
+                        &[
+                            "value",
+                            "flags",
+                            "flags_value",
+                            "max_determinized_states",
+                            "case_insensitive",
+                            "rewrite",
+                            "boost",
+                            "_name",
+                        ],
+                    )?;
+                    // other operator sets of Lucene's regular expressions are not implemented
+                    let flags = m.get("flags").and_then(|x| x.as_str()).unwrap_or("ALL");
+                    if flags != "ALL"
+                        || m.get("flags_value")
+                            .is_some_and(|v| v.as_i64() != Some(65535) && v.as_i64() != Some(-1))
+                    {
+                        return Err(EsError::unsupported("[regexp] flags other than ALL"));
+                    }
+                }
+            }
             let value = match p {
                 J::Object(m) => m
                     .get("value")
@@ -1773,7 +1875,10 @@ impl<'a> ShardCtx<'a> {
         Ok(match q {
             Q::Nested(n) => return self.eval_nested(n, st, need),
             Q::MatchAll(b) => filt(all_rows(st), *b),
-            Q::MatchNone => Res {
+            Q::IndexName { names, pattern, boost } if Q::index_name_matches(names, pattern, &self.index.name) => {
+                filt(all_rows(st), *boost)
+            }
+            Q::IndexName { .. } | Q::MatchNone => Res {
                 docs: RoaringBitmap::new(),
                 scores: need.then(|| vec![0.0; rows as usize]),
             },

@@ -87,6 +87,19 @@ pub(crate) fn window_error(e: EsError, index: &str) -> EsError {
 
 /// Elasticsearch wraps the errors of shard execution in `search_phase_execution_exception`; a number a
 /// field cannot hold is a `query_shard_exception` "failed to create query" caused by it.
+/// An alias filter must be a valid query.
+fn check_alias_filter(alias: &str, f: &J) -> EsResult<()> {
+    SearchReq::parse(&json!({ "query": f }), &[])
+        .map(|_| ())
+        .map_err(|mut e| {
+            // (the place is counted in the filter alone, as Elasticsearch prints it)
+            e.place(&serde_json::to_vec(f).unwrap_or_default());
+            let mut out = EsError::illegal(format!("failed to parse filter for alias [{alias}]"));
+            out.extra.push(("caused_by".into(), J::Object(e.cause())));
+            out
+        })
+}
+
 /// Elasticsearch parses some queries on the shards (`query_string`): their syntax errors fail the shards.
 fn shard_parse_error(e: EsError, targets: &[Target]) -> EsError {
     if e.typ == "query_shard_exception" && e.reason.starts_with("Failed to parse query [") {
@@ -1006,8 +1019,10 @@ impl Server {
                 other => return Err(EsError::parsing(format!("[aliases] unknown action [{other}]"))),
             }
         }
-        if aliases.values().flat_map(|m| m.values()).any(|m| m.filter.is_some()) {
-            return Err(EsError::unsupported("filtered aliases"));
+        for (a, m) in &aliases {
+            for f in m.values().filter_map(|m| m.filter.as_ref()) {
+                check_alias_filter(a, f)?;
+            }
         }
         for i in &removed_indices {
             cat.indices.remove(i);
@@ -1022,6 +1037,9 @@ impl Server {
 
     fn put_alias(&self, idx: &str, name: &str, req: &Request) -> EsResult<Response> {
         let body = body_json(req)?;
+        if let Some(f) = body.get("filter") {
+            check_alias_filter(name, f)?;
+        }
         let mut cat = self.cat_mut();
         let targets: Vec<String> = cat.resolve(idx, false)?.iter().map(|i| i.name.clone()).collect();
         for t in targets {
@@ -1029,11 +1047,11 @@ impl Server {
                 t,
                 AliasMeta {
                     is_write: body.get("is_write_index").and_then(|x| x.as_bool()),
-                    filter: None,
+                    filter: body.get("filter").cloned(),
                 },
             );
         }
-        ok(json!({"acknowledged": true}))
+        ok(json!({"acknowledged": true, "errors": false}))
     }
 
     fn delete_alias(&self, idx: &str, name: &str) -> EsResult<Response> {
@@ -1111,12 +1129,15 @@ impl Server {
             self.cache.clone(),
         )?);
         if let Some(a) = body.get("aliases").and_then(|x| x.as_object()) {
+            for (an, f) in a.iter().filter_map(|(an, ad)| Some((an, ad.get("filter")?))) {
+                check_alias_filter(an, f)?;
+            }
             for (an, ad) in a {
                 cat.aliases.entry(an.clone()).or_default().insert(
                     name.to_string(),
                     AliasMeta {
                         is_write: ad.get("is_write_index").and_then(|x| x.as_bool()),
-                        filter: None,
+                        filter: ad.get("filter").cloned(),
                     },
                 );
             }
@@ -2109,6 +2130,9 @@ impl Server {
         let t0 = Instant::now();
         let mut body = self.search_body(req)?;
         crate::rewrite::rewrite(self, &mut body, idx.copied())?;
+        if let Some(i) = idx {
+            self.cat().apply_alias_filters(i, &mut body);
+        }
         let pit = body.get("pit").cloned();
         if let Some(o) = body.as_object_mut() {
             o.remove("pit");
@@ -2404,6 +2428,9 @@ impl Server {
             .unwrap_or(json!({"match_all": {}}));
         let mut count_body = json!({"query": q, "size": 0, "track_total_hits": true, "sort": ["_doc"]});
         crate::rewrite::rewrite(self, &mut count_body, idx.copied())?;
+        if let Some(i) = idx {
+            self.cat().apply_alias_filters(i, &mut count_body);
+        }
         let sreq = SearchReq::parse(&count_body, &[]);
         let targets = self.targets(idx.copied().unwrap_or("_all"), req)?;
         let sreq = sreq.map_err(|e| shard_parse_error(e, &targets))?;

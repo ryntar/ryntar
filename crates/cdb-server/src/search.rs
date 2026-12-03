@@ -2967,7 +2967,7 @@ pub fn search_with(
 /// Lucene class a query runs as, for `profile`.
 fn query_type(q: &Q) -> &'static str {
     match q {
-        Q::MatchAll(_) => "MatchAllDocsQuery",
+        Q::MatchAll(_) | Q::IndexName { .. } => "MatchAllDocsQuery",
         Q::MatchNone => "MatchNoDocsQuery",
         Q::Term { .. } => "TermQuery",
         Q::Terms { .. } => "TermInSetQuery",

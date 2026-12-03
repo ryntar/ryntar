@@ -3423,6 +3423,75 @@ pub struct AliasMeta {
 }
 
 impl Catalog {
+    /// The filters of the aliases through which `expr` reaches each index, or `None` for an index reached
+    /// directly or through an alias without a filter (Elasticsearch then applies no filter to it). An index
+    /// reached through several filtered aliases matches any of their filters.
+    pub fn alias_filters(&self, expr: &str) -> BTreeMap<String, Option<Vec<J>>> {
+        let mut out: BTreeMap<String, Option<Vec<J>>> = BTreeMap::new();
+        let reach = |index: &str, filter: Option<&J>, out: &mut BTreeMap<String, Option<Vec<J>>>| {
+            let e = out.entry(index.to_string()).or_insert_with(|| Some(Vec::new()));
+            match (e.as_mut(), filter) {
+                (Some(list), Some(f)) => list.push(f.clone()),
+                (Some(_), None) => *e = None,
+                (None, _) => {}
+            }
+        };
+        let expr = if expr.is_empty() || expr == "_all" { "*" } else { expr };
+        for part in expr
+            .split(',')
+            .map(str::trim)
+            .filter(|p| !p.is_empty() && !p.starts_with('-'))
+        {
+            for n in self.indices.keys() {
+                if n == part || (!n.starts_with('.') && util::wildcard(part, n)) {
+                    reach(n, None, &mut out);
+                }
+            }
+            for (a, members) in &self.aliases {
+                if a == part || util::wildcard(part, a) {
+                    for (m, meta) in members {
+                        reach(m, meta.filter.as_ref(), &mut out);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Wraps the `query` of a search body in the alias filters of `expr`, when any applies.
+    pub fn apply_alias_filters(&self, expr: &str, body: &mut J) {
+        let filters = self.alias_filters(expr);
+        if filters.values().all(Option::is_none) {
+            return;
+        }
+        let mut open: Vec<J> = Vec::new();
+        let mut per_index: Vec<J> = Vec::new();
+        for (index, f) in filters {
+            match f {
+                None => open.push(J::String(index)),
+                Some(list) => {
+                    let any = if list.len() == 1 {
+                        list.into_iter().next().unwrap_or(J::Null)
+                    } else {
+                        serde_json::json!({"bool": {"should": list}})
+                    };
+                    per_index.push(serde_json::json!({"bool": {"filter": [{"term": {"_index": index}}, any]}}));
+                }
+            }
+        }
+        if !open.is_empty() {
+            per_index.push(serde_json::json!({"terms": {"_index": open}}));
+        }
+        let query = body
+            .get("query")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({"match_all": {}}));
+        let wrapped = serde_json::json!({"bool": {"must": [query], "filter": [{"bool": {"should": per_index}}]}});
+        if let Some(o) = body.as_object_mut() {
+            o.insert("query".into(), wrapped);
+        }
+    }
+
     /// Resolve a name expression (`a,b`, wildcards, aliases) into a list of indices. `allow_missing` — like ignore_unavailable.
     pub fn resolve(&self, expr: &str, allow_no_indices: bool) -> EsResult<Vec<Arc<Index>>> {
         let mut out: Vec<Arc<Index>> = Vec::new();

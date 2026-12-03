@@ -142,7 +142,7 @@ impl EsError {
         e
     }
 
-    fn cause(&self) -> serde_json::Map<String, J> {
+    pub(crate) fn cause(&self) -> serde_json::Map<String, J> {
         let mut cause = serde_json::Map::new();
         cause.insert("type".into(), J::String(self.typ.clone()));
         cause.insert("reason".into(), J::String(self.reason.clone()));
