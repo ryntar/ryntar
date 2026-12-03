@@ -190,6 +190,8 @@ enum Step {
     Drop,
     /// a `terminate` processor: no further processor runs
     Terminate,
+    /// a `reroute` processor: `_index` names the new target; the calling pipelines stop as well
+    Reroute,
 }
 
 struct Cx<'a> {
@@ -496,6 +498,7 @@ fn run_processors(list: &[J], doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
         match run_one(kind, cfg, doc, cx) {
             Ok(Step::Drop) => return Ok(Step::Drop),
             Ok(Step::Terminate) => return Ok(Step::Terminate),
+            Ok(Step::Reroute) => return Ok(Step::Reroute),
             Ok(Step::Next) => {}
             Err(e) => {
                 if flag(cfg, "ignore_failure", false) {
@@ -784,6 +787,10 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
         }
         "drop" => return Ok(Step::Drop),
         "terminate" => return Ok(Step::Terminate),
+        "reroute" => {
+            reroute(cfg, doc)?;
+            return Ok(Step::Reroute);
+        }
         "fail" => {
             let message = render(need_str(kind, cfg, "message")?, doc);
             return Err(EsError::new(500, "fail_processor_exception", message));
@@ -834,10 +841,14 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             let mut out = Vec::with_capacity(items.len());
             for item in items {
                 set(doc, "_ingest._value", item)?;
-                if let Step::Terminate = run_processors(std::slice::from_ref(inner), doc, cx)? {
-                    // the field keeps its items; `_ingest._value` is left empty, as ES leaves it
-                    set(doc, "_ingest._value", J::Null)?;
-                    return Ok(Step::Terminate);
+                match run_processors(std::slice::from_ref(inner), doc, cx)? {
+                    step @ (Step::Terminate | Step::Reroute) => {
+                        // the field keeps its items; `_ingest._value` is left empty, as ES leaves it
+                        set(doc, "_ingest._value", J::Null)?;
+                        return Ok(step);
+                    }
+                    Step::Drop => return Ok(Step::Drop),
+                    Step::Next => {}
                 }
                 out.push(get(doc, "_ingest._value").cloned().unwrap_or(J::Null));
             }
@@ -1772,7 +1783,8 @@ fn run_pipeline(pipeline: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
     }
 }
 
-const KNOWN: [&str; 34] = [
+const KNOWN: [&str; 35] = [
+    "reroute",
     "date_index_name",
     "terminate",
     "network_direction",
@@ -1904,6 +1916,9 @@ fn validate(def: &J) -> EsResult<()> {
                     _ => {}
                 }
             }
+            if kind == "reroute" {
+                reroute_config(cfg).map_err(|e| e.with_processor(kind))?;
+            }
             if kind == "community_id" {
                 if let Some(seed) = cfg.get("seed") {
                     let n = seed.as_i64().or_else(|| seed.as_str().and_then(|x| x.parse().ok()));
@@ -1953,6 +1968,185 @@ fn validate(def: &J) -> EsResult<()> {
     }
     check(o.get("processors"), "processors")?;
     check(o.get("on_failure"), "on_failure")
+}
+
+/// The settings of a `reroute` processor, checked: `destination`, or `type` / `dataset` / `namespace` as lists of
+/// values, each a constant or one `{{field}}` reference.
+struct Reroute {
+    destination: Option<String>,
+    parts: [Vec<RerouteValue>; 3],
+}
+
+enum RerouteValue {
+    Constant(String),
+    Field(String),
+}
+
+const REROUTE_PARTS: [&str; 3] = ["type", "dataset", "namespace"];
+
+/// A data stream name part as ES cleans it: lower case, the characters `\/*?"<>| ,#:` (and `-` outside the
+/// namespace) replaced by `_`, cut to 100 bytes.
+fn reroute_sanitize(part: usize, v: &str) -> String {
+    let mut out: String = v
+        .to_lowercase()
+        .chars()
+        .map(|c| {
+            if "\\/*?\"<>| ,#:".contains(c) || (c == '-' && part != 2) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if out.len() > 100 {
+        let mut end = 100;
+        while !out.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.truncate(end);
+    }
+    out
+}
+
+fn reroute_config(cfg: &J) -> EsResult<Reroute> {
+    let property = |name: &str, reason: String| {
+        let mut e = bad(reason);
+        e.extra.push(("property_name".into(), J::String(name.into())));
+        e
+    };
+    if let Some(o) = cfg.as_object() {
+        let extra: Vec<&str> = o
+            .keys()
+            .map(String::as_str)
+            .filter(|k| {
+                !matches!(
+                    *k,
+                    "destination"
+                        | "type"
+                        | "dataset"
+                        | "namespace"
+                        | "tag"
+                        | "if"
+                        | "description"
+                        | "ignore_failure"
+                        | "on_failure"
+                )
+            })
+            .collect();
+        if !extra.is_empty() {
+            return Err(bad(format!(
+                "processor [reroute] doesn't support one or more provided configuration parameters [{}]",
+                extra.join(", ")
+            )));
+        }
+    }
+    let mut parts: [Vec<RerouteValue>; 3] = Default::default();
+    for (i, name) in REROUTE_PARTS.iter().enumerate() {
+        let values: Vec<&J> = match cfg.get(*name) {
+            None | Some(J::Null) => continue,
+            Some(J::Array(a)) => a.iter().collect(),
+            Some(v @ J::String(_)) => vec![v],
+            Some(other) => {
+                return Err(property(
+                    name,
+                    format!("[{name}] property isn't a list, but of type [{}]", type_name(other)),
+                ))
+            }
+        };
+        for v in values {
+            let t = match v {
+                J::String(t) => t.clone(),
+                other => other.to_string(),
+            };
+            if t.contains("{{") || t.contains("}}") {
+                let inner = t
+                    .strip_prefix("{{")
+                    .and_then(|x| x.strip_suffix("}}"))
+                    .filter(|x| !x.contains('{') && !x.contains('}'))
+                    .ok_or_else(|| property(name, format!("[{name}] '{t}' is not a valid field reference")))?;
+                parts[i].push(RerouteValue::Field(inner.trim().to_string()));
+            } else if reroute_sanitize(i, &t) != t {
+                return Err(property(name, format!("[{name}] '{t}' contains disallowed characters")));
+            } else {
+                parts[i].push(RerouteValue::Constant(t));
+            }
+        }
+    }
+    let destination = opt_str(cfg, "destination").map(String::from);
+    if destination.is_some() && parts.iter().any(|p| !p.is_empty()) {
+        return Err(property(
+            "destination",
+            "[destination] can only be set if type, dataset, and namespace are not set".into(),
+        ));
+    }
+    for (i, name) in REROUTE_PARTS.iter().enumerate() {
+        if parts[i].is_empty() {
+            parts[i].push(RerouteValue::Field(format!("data_stream.{name}")));
+        }
+    }
+    Ok(Reroute { destination, parts })
+}
+
+fn reroute(cfg: &J, doc: &mut J) -> EsResult<()> {
+    let r = reroute_config(cfg)?;
+    if let Some(d) = r.destination {
+        doc["_index"] = J::String(d);
+        return Ok(());
+    }
+    let index = doc["_index"].as_str().unwrap_or_default().to_string();
+    let invalid = || {
+        EsError::illegal(format!(
+            "invalid data stream name: [{index}]; must follow naming scheme <type>-<dataset>-<namespace>"
+        ))
+    };
+    let (ty, rest) = index.split_once('-').ok_or_else(invalid)?;
+    let (dataset, namespace) = rest.split_once('-').ok_or_else(invalid)?;
+    let current = [ty, dataset, namespace];
+    let mut out: [String; 3] = Default::default();
+    for i in 0..3 {
+        let mut found = None;
+        for v in &r.parts[i] {
+            match v {
+                RerouteValue::Constant(c) => {
+                    found = Some(c.clone());
+                    break;
+                }
+                RerouteValue::Field(f) => match get(doc, f) {
+                    None | Some(J::Null) => {}
+                    Some(J::String(s)) => {
+                        found = Some(reroute_sanitize(i, s));
+                        break;
+                    }
+                    Some(other) => {
+                        return Err(failed(format!(
+                            "field [{f}] of type [{}] cannot be cast to [java.lang.String]",
+                            type_name(other)
+                        )))
+                    }
+                },
+            }
+        }
+        out[i] = found.unwrap_or_else(|| current[i].to_string());
+    }
+    for (k, v) in REROUTE_PARTS.iter().zip(&out) {
+        set(doc, &format!("data_stream.{k}"), J::String(v.clone()))?;
+    }
+    // ES keeps `data_stream` in a hash map: these keys come out first, in this order
+    if let Some(J::Object(ds)) = doc["_source"].get_mut("data_stream") {
+        let mut sorted = serde_json::Map::new();
+        for k in ["namespace", "type", "dataset"] {
+            if let Some(v) = ds.remove(k) {
+                sorted.insert(k.into(), v);
+            }
+        }
+        sorted.extend(std::mem::take(ds));
+        *ds = sorted;
+    }
+    if get(doc, "event.dataset").is_some() {
+        set(doc, "event.dataset", J::String(out[1].clone()))?;
+    }
+    doc["_index"] = J::String(out.join("-"));
+    Ok(())
 }
 
 /// The time a document entered the pipeline, as Java prints a `ZonedDateTime`: the fraction of a second in
@@ -2037,12 +2231,33 @@ pub fn apply(
     let mut doc = new_doc(index, id, src);
     let stored = srv.meta("pipelines");
     let cx = Cx { srv, depth: 0 };
-    for name in names {
+    let mut seen = vec![index.to_string()];
+    let mut queue: std::collections::VecDeque<String> = names.into();
+    while let Some(name) = queue.pop_front() {
         let p = stored
             .get(&name)
             .ok_or_else(|| EsError::illegal(format!("pipeline with id [{name}] does not exist")))?;
-        if let Step::Drop = run_pipeline(p, &mut doc, &cx)? {
-            return Ok(Ingested::Dropped);
+        match run_pipeline(p, &mut doc, &cx)? {
+            Step::Drop => return Ok(Ingested::Dropped),
+            Step::Reroute => {
+                // the target's own pipelines run next; the rest of this index's pipelines do not
+                let target = doc["_index"].as_str().unwrap_or_default().to_string();
+                if seen.contains(&target) {
+                    seen.push(target);
+                    return Err(EsError::new(
+                        500,
+                        "illegal_state_exception",
+                        format!(
+                            "index cycle detected while processing pipeline [{name}] for document [{}]: [{}]",
+                            id.unwrap_or("null"),
+                            seen.join(", ")
+                        ),
+                    ));
+                }
+                seen.push(target.clone());
+                queue = pipelines_for(srv, None, &target).into();
+            }
+            _ => {}
         }
     }
     let index = doc["_index"]
@@ -2197,7 +2412,7 @@ fn simulate(srv: &Server, req: &Request, id: Option<&str>) -> EsResult<Response>
         doc["_version"] = json!("-3");
         out.push(match run_pipeline(&pipeline, &mut doc, &cx) {
             Ok(Step::Drop) => J::Null,
-            Ok(Step::Next | Step::Terminate) => json!({ "doc": doc }),
+            Ok(Step::Next | Step::Terminate | Step::Reroute) => json!({ "doc": doc }),
             Err(e) => json!({ "error": e.to_json()["error"] }),
         });
     }

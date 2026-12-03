@@ -481,14 +481,16 @@ or drop the document. Stored in the cluster state in cluster mode.
 Processors: `set`, `remove` (`keep`), `rename`, `lowercase`, `uppercase`, `trim`, `convert`, `split`, `join`,
 `append`, `gsub`, `sort`, `json`, `kv`, `urldecode`, `html_strip`, `bytes`, `date`, `dissect`, `csv`,
 `dot_expander`, `fail`, `drop`, `script`, `foreach`, `pipeline`, `grok`, `uri_parts`, `fingerprint`,
-`community_id`, `registered_domain`, `network_direction`, `terminate`, `date_index_name`; `if` conditions, `on_failure`, `ignore_failure`,
+`community_id`, `registered_domain`, `network_direction`, `terminate`, `date_index_name`, `reroute` (`destination`, or data stream
+`type` / `dataset` / `namespace` with field references and fallbacks; the target index's own pipelines run next,
+with index cycle detection); `if` conditions, `on_failure`, `ignore_failure`,
 `ignore_missing`, `{{field}}` templates. Compared with Elasticsearch through `_simulate` on 92 processor
 configurations (88 agree; the rest are the processors listed below and the type of one JSON parse error) and
 through indexing with every way of naming a pipeline. The newer processors have their own cases in
 `scripts/compat/ingest-*.txt`, all matching Elasticsearch 9.5.7. Date math index names (`<logs-{now/d}>`)
 resolve in request paths, bulk actions and the `_index` a pipeline sets.
 
-Not implemented (a pipeline that uses one is refused): `geoip`, `user_agent`, `redact`, `reroute`, `enrich`,
+Not implemented (a pipeline that uses one is refused): `geoip`, `user_agent`, `redact`, `enrich`,
 `inference`, `attachment`, `circle`, `geo_grid`, `cef`, `set_security_user`.
 
 ## Text analysis

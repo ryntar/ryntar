@@ -1,0 +1,43 @@
+# reroute processor
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"reroute":{}}]},"docs":[{"_index":"logs-foo-bar","_source":{"a":1}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"reroute":{}}]},"docs":[{"_index":"logs-a-b-c","_source":{}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"reroute":{"dataset":"Ab-C/d","namespace":"X Y"}}]},"docs":[{"_index":"logs-foo-bar","_source":{}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"reroute":{"dataset":["{{svc}}","{{data_stream.dataset}}","fb"]}}]},"docs":[{"_index":"logs-foo-bar","_source":{"data_stream":{"dataset":"ds1"}}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"reroute":{"dataset":["{{svc}}"]}}]},"docs":[{"_index":"logs-foo-bar","_source":{"data_stream":{"dataset":"ds1"}}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"reroute":{"dataset":"{{svc}}"}}]},"docs":[{"_index":"logs-foo-bar","_source":{"svc":null,"data_stream":{"type":"T","namespace":"Nn"}}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"reroute":{}}]},"docs":[{"_index":"plain","_source":{}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"reroute":{}}]},"docs":[{"_index":"a-b","_source":{}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"reroute":{"destination":"other"}},{"set":{"field":"z","value":1}}]},"docs":[{"_index":"plain","_source":{}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"reroute":{"destination":"{{x}}"}}]},"docs":[{"_index":"p","_source":{"x":"y"}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"reroute":{"destination":"other","dataset":"x"}}]},"docs":[{"_index":"plain","_source":{}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"reroute":{"dataset":"{{missing}}"}}]},"docs":[{"_index":"logs-a-b","_source":{}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"reroute":{"dataset":"a{{x}}"}}]},"docs":[{"_index":"logs-a-b","_source":{}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"reroute":{}}]},"docs":[{"_index":"logs-a-b-c","_source":{"data_stream":5}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"reroute":{"namespace":"{{ns}}"}}]},"docs":[{"_index":"logs-a-b","_source":{"ns":"N-1*"}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"reroute":{"dataset":"{{d}}","namespace":"{{n}}"}},{"set":{"field":"z","value":1}}]},"docs":[{"_index":"logs-a-b","_source":{"d":"Ab-C/d \\*?\"<>|,#:x","n":"Q-\\*?\"<>|,#: z"}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"reroute":{"dataset":"{{d}}"}}]},"docs":[{"_index":"logs-a-b","_source":{"d":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"reroute":{"dataset":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}]},"docs":[{"_index":"p","_source":{}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"reroute":{"dataset":"{{d}}"}}]},"docs":[{"_index":"logs-a-b","_source":{"d":5}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"reroute":{"dataset":"{{d}}"}}]},"docs":[{"_index":"logs-a-b","_source":{"d":""}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"reroute":{"dataset":"{{d}}"}}]},"docs":[{"_index":"logs-a-b","_source":{"d":"ü-Ä"}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"reroute":{"dataset":"{{ d.e }}"}}]},"docs":[{"_index":"logs-a-b","_source":{"d":{"e":"q"}}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"reroute":{"type":"metrics","dataset":["{{d}}"],"namespace":["a","b"]}}]},"docs":[{"_index":"logs-a-b","_source":{}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"reroute":{"type":"Bad"}}]},"docs":[{"_index":"p","_source":{}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"reroute":{"dataset":5}}]},"docs":[{"_index":"logs-a-b","_source":{}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"reroute":{"foo":1}}]},"docs":[{"_index":"logs-a-b","_source":{}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"reroute":{"dataset":"a_b","namespace":"c_d"}}]},"docs":[{"_index":"logs-x-y","_source":{"event":{"dataset":"old"}}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"reroute":{"tag":"t","if":"true"}},{"set":{"field":"z","value":1}}]},"docs":[{"_index":"logs-a-b","_source":{"event":5}}]}
+!PUT /_ingest/pipeline/rr-inner {"processors":[{"reroute":{"destination":"x"}},{"set":{"field":"i","value":1}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"pipeline":{"name":"rr-inner"}},{"set":{"field":"after","value":1}}]},"docs":[{"_source":{}}]}
+!PUT /_ingest/pipeline/ra {"processors":[{"reroute":{"destination":"rb"}}]}
+!PUT /_ingest/pipeline/rb {"processors":[{"set":{"field":"b","value":1}},{"reroute":{"destination":"ra"}}]}
+!PUT /_ingest/pipeline/fin {"processors":[{"set":{"field":"f","value":1}}]}
+!PUT /ra {"settings":{"index.default_pipeline":"ra","index.final_pipeline":"fin"}}
+!PUT /rb {"settings":{"index.default_pipeline":"rb"}}
+PUT /ra/_doc/1 {"x":1}
+!PUT /_ingest/pipeline/rb {"processors":[{"set":{"field":"b","value":1}}]}
+PUT /ra/_doc/1?refresh=true {"x":1}
+GET /rb/_doc/1
+POST /_bulk?refresh=true {"index":{"_index":"ra","_id":"2"}}\n{"x":2}\n
+GET /rb/_doc/2
+!DELETE /ra,rb
