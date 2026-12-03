@@ -69,6 +69,7 @@ pub enum Filter {
     FrenchLightStem,
     ItalianLightStem,
     PortugueseLightStem,
+    Stem(fn(&str) -> String),
     /// `elision`: the articles (lowercase) whose apostrophe form is dropped
     Elision(Arc<std::collections::HashSet<String>>),
     ArabicNormalization,
@@ -631,6 +632,7 @@ impl Filter {
             Filter::FrenchLightStem => map(toks, &crate::langstem::french_light),
             Filter::ItalianLightStem => map(toks, &crate::langstem::italian_light),
             Filter::PortugueseLightStem => map(toks, &crate::langstem::portuguese_light),
+            Filter::Stem(f) => map(toks, f),
             Filter::Elision(articles) => map(toks, &|w| crate::langstem::elide(w, articles)),
             Filter::ArabicNormalization => map(toks, &crate::stem::arabic_normalize),
             Filter::ArabicStem => map(toks, &crate::stem::arabic_stem),
@@ -963,6 +965,38 @@ pub fn builtin(name: &str) -> Option<Analyzer> {
                 Filter::Lowercase,
                 stop_words(Language::Italian),
                 Filter::ItalianLightStem,
+            ],
+        ),
+        "bulgarian" => std_analyzer(
+            name,
+            vec![
+                Filter::Lowercase,
+                stop_words(Language::Bulgarian),
+                Filter::Stem(crate::langstem::bulgarian),
+            ],
+        ),
+        "czech" => std_analyzer(
+            name,
+            vec![
+                Filter::Lowercase,
+                stop_words(Language::Czech),
+                Filter::Stem(crate::langstem::czech),
+            ],
+        ),
+        "latvian" => std_analyzer(
+            name,
+            vec![
+                Filter::Lowercase,
+                stop_words(Language::Latvian),
+                Filter::Stem(crate::langstem::latvian),
+            ],
+        ),
+        "indonesian" => std_analyzer(
+            name,
+            vec![
+                Filter::Lowercase,
+                stop_words(Language::Indonesian),
+                Filter::Stem(crate::langstem::indonesian),
             ],
         ),
         "portuguese" => std_analyzer(
