@@ -17,6 +17,7 @@ mod datastream;
 mod datemath;
 mod dictseg;
 mod docapi;
+mod eql;
 mod error;
 mod geo;
 mod hitfields;

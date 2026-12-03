@@ -694,7 +694,7 @@ fn similarity(a: &str, b: &str) -> f64 {
     1.0 - prev[b.len()] as f64 / longer as f64
 }
 
-fn verification(problems: Vec<((usize, usize), String)>) -> EsError {
+pub(crate) fn verification(problems: Vec<((usize, usize), String)>) -> EsError {
     let n = problems.len();
     let mut reason = format!("Found {n} problem{}", if n == 1 { "" } else { "s" });
     for ((l, c), p) in problems {
