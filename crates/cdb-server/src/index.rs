@@ -1818,6 +1818,13 @@ impl Index {
     /// A `flattened` object: every leaf is a keyword value of the field itself and of the hidden field of
     /// its key (`field.key.subkey`), which is created when the key is first seen.
     fn index_flattened(&self, root: &str, v: &J, out: &mut ParsedDoc) -> EsResult<()> {
+        let declared = self.mapping().get(root).and_then(|f| f.declared.clone());
+        match declared.as_deref() {
+            Some("rank_features") => return self.index_rank_features(root, v, out),
+            // (an object that is one value)
+            Some("histogram") => return self.index_value(root, v, out),
+            _ => {}
+        }
         fn leaves(prefix: &str, v: &J, out: &mut Vec<(String, J)>) {
             match v {
                 J::Object(o) => {
@@ -1855,6 +1862,58 @@ impl Index {
         }
         out.mixed = true;
         self.index_value(root, &J::Array(all), out)
+    }
+
+    /// A `rank_features` object: each key is a feature, a hidden `rank_feature` field (`field.key`); the
+    /// field itself holds nothing.
+    fn index_rank_features(&self, root: &str, v: &J, out: &mut ParsedDoc) -> EsResult<()> {
+        let fail = |why: String| {
+            let mut e = EsError::document_parsing(format!("[1:1] failed to parse: {why}"));
+            e.extra
+                .push(("caused_by".into(), J::Object(EsError::illegal(why).cause())));
+            e
+        };
+        let o = match v {
+            J::Object(o) => o,
+            J::Null => return Ok(()),
+            other => {
+                let token = match other {
+                    J::Number(_) => "VALUE_NUMBER",
+                    J::String(_) => "VALUE_STRING",
+                    J::Bool(_) => "VALUE_BOOLEAN",
+                    _ => "START_ARRAY",
+                };
+                return Err(fail(format!(
+                    "[rank_features] fields must be json objects, expected a START_OBJECT but got: {token}"
+                )));
+            }
+        };
+        for (k, x) in o {
+            if !x.is_number() && !x.is_string() {
+                return Err(fail(format!(
+                    "[rank_features] fields take hashes that map a feature to a strictly positive float, but got unexpected token {}",
+                    if x.is_object() { "START_OBJECT" } else { "START_ARRAY" }
+                )));
+            }
+            let value = x
+                .as_f64()
+                .or_else(|| x.as_str().and_then(|t| t.parse().ok()))
+                .unwrap_or(f64::NAN);
+            if !(value >= f32::MIN_POSITIVE as f64) || value > f32::MAX as f64 {
+                return Err(fail(format!(
+                    "featureValue must be a positive normal float, got: {value:?} for feature {k} on field {root} which is less than the minimum positive normal float: 1.1754944E-38"
+                )));
+            }
+            let key = format!("{root}.{k}");
+            if self.mapping().get(&key).is_none() {
+                self.mapping
+                    .write()
+                    .map_err(|_| EsError::new(500, "exception", "mapping lock"))?
+                    .flattened_key(&key, root)?;
+            }
+            self.index_value(&key, x, out)?;
+        }
+        Ok(())
     }
 
     fn index_value(&self, path: &str, v: &J, out: &mut ParsedDoc) -> EsResult<()> {
@@ -1977,6 +2036,15 @@ impl Index {
                     def.path
                 )));
             }
+            // a histogram is kept in `_source` only; one value marks the document for `exists`
+            let zero = J::from(0.0);
+            let marker = [&zero];
+            let values: &[&J] = if def.declared.as_deref() == Some("histogram") {
+                histogram_check(def, values)?;
+                &marker
+            } else {
+                values
+            };
             let take = if matches!(def.ty, FType::GeoShape) {
                 1
             } else {
@@ -4407,6 +4475,67 @@ fn rank_feature_check(def: &FieldDef, values: &[&J]) -> EsResult<()> {
                 "featureValue must be a positive normal float, got: {x:?} for feature {} on field _feature which is \
                  less than the minimum positive normal float: 1.1754944E-38",
                 def.path
+            ))));
+        }
+    }
+    Ok(())
+}
+
+/// A `histogram` value: `{"values": [increasing numbers], "counts": [non-negative integers]}` of one length.
+fn histogram_check(def: &FieldDef, values: &[&J]) -> EsResult<()> {
+    let field = &def.path;
+    let fail = |cause: EsError| {
+        let mut e = EsError::document_parsing(format!("[1:1] failed to parse field [{field}] of type [histogram]"));
+        e.extra.push(("caused_by".into(), J::Object(cause.cause())));
+        e.inner = Some(Box::new(cause));
+        e
+    };
+    let parse = |why: String| EsError::document_parsing(format!("[1:1] error parsing field [{field}], {why}"));
+    for v in values {
+        let Some(o) = v.as_object() else {
+            let token = match v {
+                J::Number(_) => "VALUE_NUMBER",
+                J::String(_) => "VALUE_STRING",
+                J::Bool(_) => "VALUE_BOOLEAN",
+                _ => "START_ARRAY",
+            };
+            return Err(fail(EsError::parsing(format!(
+                "Failed to parse object: expecting token of type [START_OBJECT] but found [{token}]"
+            ))));
+        };
+        if let Some(k) = o.keys().find(|k| *k != "values" && *k != "counts") {
+            return Err(fail(parse(format!("with unknown parameter [{k}]"))));
+        }
+        let nums = |k: &str| -> EsResult<Vec<f64>> {
+            let a = o
+                .get(k)
+                .and_then(|x| x.as_array())
+                .ok_or_else(|| fail(parse(format!("expected field called [{k}]"))))?;
+            a.iter()
+                .map(|x| {
+                    x.as_f64()
+                        .ok_or_else(|| fail(parse(format!("[{k}] must be an array of numbers"))))
+                })
+                .collect()
+        };
+        let vals = nums("values")?;
+        let counts = nums("counts")?;
+        for w in vals.windows(2) {
+            if w[1] < w[0] {
+                return Err(fail(parse(format!(
+                    "[values] values must be in increasing order, got [{:?}] but previous value was [{:?}]",
+                    w[1], w[0]
+                ))));
+            }
+        }
+        if let Some(c) = counts.iter().find(|c| **c < 0.0) {
+            return Err(fail(parse(format!("[counts] elements must be >= 0 but got {c}"))));
+        }
+        if vals.len() != counts.len() {
+            return Err(fail(parse(format!(
+                "expected same length from [values] and [counts] but got [{} != {}]",
+                vals.len(),
+                counts.len()
             ))));
         }
     }

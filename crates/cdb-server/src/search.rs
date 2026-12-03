@@ -1343,8 +1343,8 @@ fn key_sources(specs: &[SortSpec], ctx: &ShardCtx<'_>, st: &SegState) -> EsResul
                         None => s.desc,
                     };
                     let mv = if largest { multi.cloned() } else { None };
-                    if f.declared.as_deref() == Some("rank_feature") {
-                        return Err(rank_feature_no_values());
+                    if let Some(t @ ("rank_feature" | "rank_features" | "histogram")) = f.declared.as_deref() {
+                        return Err(rank_feature_no_values(t));
                     }
                     match (&f.ty, mv) {
                         (FType::Ip | FType::Version, _) if s.missing_value.is_some() => {
@@ -2480,8 +2480,12 @@ mod source_filter_tests {
 }
 
 /// `rank_feature` fields keep no doc values.
-pub fn rank_feature_no_values() -> EsError {
-    EsError::illegal("[rank_feature] fields do not support sorting, scripting or aggregating")
+pub fn rank_feature_no_values(t: &str) -> EsError {
+    if t == "histogram" {
+        // (its aggregations are not implemented)
+        return EsError::unsupported("sorting, scripting or aggregating on [histogram] fields");
+    }
+    EsError::illegal(format!("[{t}] fields do not support sorting, scripting or aggregating"))
 }
 
 /// The sort positions (as bits) whose keys are `ip` keys in this index, and (bits 64 and up) those whose

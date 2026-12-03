@@ -1,0 +1,19 @@
+!DELETE /hq
+!PUT /hq {"mappings":{"properties":{"h":{"type":"histogram"},"r":{"type":"rank_features"},"rn":{"type":"rank_features","positive_score_impact":false}}}}
+PUT /hq/_doc/1?refresh=true {"h":{"values":[0.1,0.5,1],"counts":[3,7,2]},"r":{"a":2,"b":0.5},"rn":{"a":4}}
+PUT /hq/_doc/3?refresh=true {"r":{"a":8},"rn":{"a":1}}
+PUT /hq/_doc/2 {"h":{"values":[0.5,0.1],"counts":[3,7]}}
+PUT /hq/_doc/2 {"h":{"values":[0.1],"counts":[3,7]}}
+PUT /hq/_doc/2 {"h":5}
+PUT /hq/_doc/2 {"r":5}
+PUT /hq/_doc/2 {"r":{"a":-1}}
+GET /hq/_search {"query":{"term":{"h":1}}}
+GET /hq/_search {"query":{"exists":{"field":"h"}}}
+GET /hq/_search {"query":{"rank_feature":{"field":"r.a"}}}
+GET /hq/_search {"query":{"rank_feature":{"field":"r.b","log":{"scaling_factor":1}}}}
+GET /hq/_search {"query":{"rank_feature":{"field":"rn.a"}}}
+GET /hq/_search {"query":{"rank_feature":{"field":"r.zz"}}}
+GET /hq/_search {"query":{"rank_feature":{"field":"r"}}}
+GET /hq/_search {"sort":[{"r":"asc"}]}
+GET /hq/_mapping
+!DELETE /hq

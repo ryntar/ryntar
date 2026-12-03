@@ -320,6 +320,31 @@ pub enum Q {
 }
 
 impl Q {
+    /// The field a leaf query searches, when it has one (`exists` aside).
+    pub fn searched_field(&self) -> Option<&str> {
+        match self {
+            Q::RankFeature { field, .. }
+            | Q::Term { field, .. }
+            | Q::Terms { field, .. }
+            | Q::Range { field, .. }
+            | Q::Prefix { field, .. }
+            | Q::Match { field, .. }
+            | Q::MatchPhrase { field, .. }
+            | Q::MatchPhrasePrefix { field, .. }
+            | Q::MultiTerm { field, .. }
+            | Q::Fuzzy { field, .. }
+            | Q::BoolPrefix { field, .. }
+            | Q::GeoBox { field, .. }
+            | Q::GeoShape { field, .. }
+            | Q::GeoGrid { field, .. }
+            | Q::GeoCircle { field, .. }
+            | Q::GeoDistance { field, .. }
+            | Q::TermsSet { field, .. }
+            | Q::DistanceFeature { field, .. } => Some(field),
+            _ => None,
+        }
+    }
+
     /// The queries directly inside this one.
     pub fn children(&self) -> Vec<&Q> {
         match self {
@@ -1954,6 +1979,18 @@ impl<'a> ShardCtx<'a> {
             let scores = need.then(|| const_scores(&docs, rows, boost));
             Res { docs, scores }
         };
+        if let Some(f) = q.searched_field().and_then(|f| self.field(f)) {
+            if f.declared.as_deref() == Some("histogram") {
+                let why = format!(
+                    "[histogram] field do not support searching, use dedicated aggregations instead: [{}]",
+                    f.path
+                );
+                let mut e = EsError::new(400, "query_shard_exception", format!("failed to create query: {why}"));
+                e.extra
+                    .push(("caused_by".into(), J::Object(EsError::illegal(why).cause())));
+                return Err(e);
+            }
+        }
         if let Some((docs, boost)) = self.id_query(q, st)? {
             if self.scope.is_some() {
                 return Ok(filt(self.nested_ids(q, st)?, boost));

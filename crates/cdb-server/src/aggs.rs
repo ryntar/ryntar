@@ -2471,8 +2471,8 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
                 f.path, ctx.index.name
             )));
         }
-        if f.declared.as_deref() == Some("rank_feature") {
-            return Err(crate::search::rank_feature_no_values());
+        if let Some(t @ ("rank_feature" | "rank_features" | "histogram")) = f.declared.as_deref() {
+            return Err(crate::search::rank_feature_no_values(t));
         }
         if matches!(f.ty, FType::Ip) {
             ip_field_check(d, f)?;

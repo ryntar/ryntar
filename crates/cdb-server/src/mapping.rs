@@ -369,8 +369,8 @@ impl Mapping {
             "integer" => FType::Integer,
             "short" => FType::Short,
             "byte" => FType::Byte,
-            "double" | "scaled_float" => FType::Double,
-            "float" | "rank_feature" => FType::Float,
+            "double" | "scaled_float" | "histogram" => FType::Double,
+            "float" | "rank_feature" | "rank_features" => FType::Float,
             "half_float" => FType::HalfFloat,
             "date" | "date_nanos" => FType::Date { format: date_format(v) },
             "boolean" => FType::Boolean,
@@ -704,7 +704,7 @@ impl Mapping {
                     };
                     self.add_field(&path, ty, &path, 0)?;
                     self.apply_options(&path, v)?;
-                    if declared_type == "flattened" {
+                    if matches!(declared_type, "flattened" | "rank_features" | "histogram") {
                         self.flattened.insert(path.clone());
                     }
                     if sayt {
@@ -960,9 +960,23 @@ impl Mapping {
         if self.fields.contains_key(path) {
             return Ok(());
         }
-        self.add_field(path, FType::Keyword { ignore_above: None }, root, 0)?;
+        // (a feature of a `rank_features` field is a `rank_feature` field of its own)
+        let features = self
+            .fields
+            .get(root)
+            .filter(|r| r.declared.as_deref() == Some("rank_features"))
+            .map(|r| r.extra.clone());
+        let ty = match features {
+            Some(_) => FType::Float,
+            None => FType::Keyword { ignore_above: None },
+        };
+        self.add_field(path, ty, root, 0)?;
         if let Some(f) = self.fields.get_mut(path) {
             f.hidden = true;
+            if let Some(extra) = features {
+                f.declared = Some("rank_feature".into());
+                f.extra = extra;
+            }
         }
         Ok(())
     }
