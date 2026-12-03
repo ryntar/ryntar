@@ -485,6 +485,8 @@ pub enum GridCell {
     Hash(u64, u32),
     /// a map tile: zoom, x, y (not validated)
     Tile(i64, i64, i64),
+    /// an H3 cell
+    Hex(h3o::CellIndex),
 }
 
 impl GridCell {
@@ -497,6 +499,20 @@ impl GridCell {
                 "Invalid geotile_grid hash string of {text}. Must be three integers in a form \"zoom/x/y\"."
             )),
         }
+    }
+
+    /// An H3 address; the error is Elasticsearch's.
+    pub fn hex(text: &str) -> Result<GridCell, crate::error::EsError> {
+        let bad = || crate::error::EsError::illegal(format!("Invalid h3 address [{text}]"));
+        let v = u64::from_str_radix(text, 16).map_err(|_| {
+            let mut e = bad();
+            e.extra.push((
+                "caused_by".into(),
+                serde_json::json!({"type": "number_format_exception", "reason": format!("For input string: \"{text}\" under radix 16")}),
+            ));
+            e
+        })?;
+        h3o::CellIndex::try_from(v).map(GridCell::Hex).map_err(|_| bad())
     }
 
     /// The points of the cell in Lucene's 32-bit encoding, bounds included: (min_lat, max_lat, min_lon,
@@ -522,6 +538,7 @@ impl GridCell {
                 let ((a, b), (c, d)) = (range(lat, lat_bits), range(lon, lon_bits));
                 Ok((a, b, c, d))
             }
+            GridCell::Hex(_) => Ok((i32::MIN as i64, i32::MAX as i64, i32::MIN as i64, i32::MAX as i64)),
             GridCell::Tile(z, x, y) => {
                 if !(0..=MAX_ZOOM as i64).contains(&z) || x < 0 || y < 0 || x >= 1 << z || y >= 1 << z {
                     return Err(format!("Zoom/X/Y combination is not valid: {z}/{x}/{y}"));
@@ -547,6 +564,32 @@ impl GridCell {
         let (y, x) = (enc_lat(lat), enc_lon(lon));
         y >= rect.0 && y <= rect.1 && x >= rect.2 && x <= rect.3
     }
+}
+
+/// The rows whose point lies in an H3 cell: the cell of its resolution the point (as doc values hold it) is in.
+#[cold]
+#[inline(never)]
+pub fn hex_docs(
+    cell: h3o::CellIndex,
+    la: &crate::index::Dv,
+    lo: &crate::index::Dv,
+    rows: u32,
+    live: impl Fn(u32) -> bool,
+) -> roaring::RoaringBitmap {
+    let mut docs = roaring::RoaringBitmap::new();
+    let res = cell.resolution();
+    for r in 0..rows {
+        if !live(r) {
+            continue;
+        }
+        if let (Some(lat), Some(lon)) = (la.f64(r as usize), lo.f64(r as usize)) {
+            let (lat, lon) = quantize(lat, lon);
+            if h3o::LatLng::new(lat, lon).is_ok_and(|p| p.to_cell(res) == cell) {
+                docs.insert(r);
+            }
+        }
+    }
+    docs
 }
 
 /// The number of characters of the geohash cells that are no larger than `meters`

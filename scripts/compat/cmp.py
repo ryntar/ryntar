@@ -4,13 +4,15 @@
 import http.client,json,sys,re,os
 def call(port,m,p,b):
     c=http.client.HTTPConnection("localhost",port,timeout=120)
-    c.request(m,p,b,{"Content-Type":"application/x-ndjson" if "_bulk" in p else "application/json"})
+    c.request(m,p,b.encode() if b else b,{"Content-Type":"application/x-ndjson" if "_bulk" in p else "application/json"})
     r=c.getresponse(); d=r.read()
     try: return r.status,json.loads(d)
     except Exception: return r.status,d.decode(errors='replace')
-DROP={"took","uuid","creation_date","index_uuid","_shards","cluster_uuid","node","_primary_term"}
+DROP={"took","uuid","creation_date","index_uuid","_shards","cluster_uuid","node","_primary_term",
+      # ES|QL execution statistics and clock times
+      "cpu_nanos","completion_time_in_millis","start_time_in_millis","expiration_time_in_millis","documents_found","values_loaded","rows_emitted","bytes_read","read_nanos"}
 def norm(x):
-    if isinstance(x,dict): return {k:norm(v) for k,v in x.items() if k not in DROP}
+    if isinstance(x,dict): return {k:norm(v) for k,v in x.items() if k not in DROP and k!="timestamp"}
     if isinstance(x,list): return [norm(v) for v in x]
     return x
 ok=bad=0

@@ -8,6 +8,7 @@ name = "ryntar-server"
 path = "src/main.rs"
 
 [dependencies]
+libm = "0.2"
 cdb-common.workspace = true
 cdb-codec.workspace = true
 cdb-format.workspace = true
@@ -43,6 +44,7 @@ sha2 = "0.10"
 md-5 = "0.10"
 base64 = "0.22"
 idna = "1"
+h3o = { version = "0.11", default-features = false }
 
 [lints]
 workspace = true

@@ -123,7 +123,7 @@ fn response(t0: Instant, s: Stats, action: &str) -> EsResult<Response> {
 
 /// Scrolls over the documents matching `search` in `index` and hands every page of hits to `batch`, which
 /// returns `false` to stop early. The scroll context is released on every exit path.
-fn scan(
+pub(crate) fn scan(
     srv: &Server,
     index: &str,
     mut search: J,

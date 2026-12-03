@@ -409,13 +409,27 @@ pub enum NumsOp {
     GeoCentroid,
 }
 
+/// Elasticsearch's `CompensatedSum.add` over (sum, compensation).
+#[inline]
+fn compensated_add(s: &mut [f64], v: f64) {
+    if !v.is_finite() || !s[0].is_finite() {
+        s[0] += v;
+        return;
+    }
+    let corrected = v - s[1];
+    let t = s[0] + corrected;
+    s[1] = (t - s[0]) - corrected;
+    s[0] = t;
+}
+
 impl NumsOp {
     fn start(self) -> Vec<f64> {
         let (hi, lo) = (f64::INFINITY, f64::NEG_INFINITY);
         match self {
             NumsOp::WeightedAvg => vec![0.0, 0.0],
             NumsOp::GeoBounds => vec![lo, hi, hi, lo, hi, lo],
-            NumsOp::GeoCentroid => vec![0.0, 0.0, 0.0],
+            // latitude sum and its compensation, longitude sum and its compensation, count
+            NumsOp::GeoCentroid => vec![0.0, 0.0, 0.0, 0.0, 0.0],
         }
     }
 
@@ -439,16 +453,23 @@ impl NumsOp {
                 }
             }
             NumsOp::GeoCentroid => {
-                acc[0] += a;
-                acc[1] += b;
-                acc[2] += 1.0;
+                // as Elasticsearch: the coordinates of the doc values, in compensated sums
+                let (lat, lon) = crate::geo::quantize(a, b);
+                compensated_add(&mut acc[0..2], lat);
+                compensated_add(&mut acc[2..4], lon);
+                acc[4] += 1.0;
             }
         }
     }
 
     fn merge(self, acc: &mut [f64], other: &[f64]) {
         match self {
-            NumsOp::WeightedAvg | NumsOp::GeoCentroid => acc.iter_mut().zip(other).for_each(|(x, y)| *x += y),
+            NumsOp::WeightedAvg => acc.iter_mut().zip(other).for_each(|(x, y)| *x += y),
+            NumsOp::GeoCentroid => {
+                compensated_add(&mut acc[0..2], other[0]);
+                compensated_add(&mut acc[2..4], other[2]);
+                acc[4] += other[4];
+            }
             NumsOp::GeoBounds => {
                 for (i, (x, y)) in acc.iter_mut().zip(other).enumerate() {
                     // top and the right edges grow, bottom and the left edges shrink
@@ -4963,10 +4984,10 @@ fn render(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
         (Kind::Nums { op, wrap, .. }, St::Nums(acc)) => match op {
             NumsOp::WeightedAvg => json!({"value": if acc[1] == 0.0 { J::Null } else { num_json(acc[0] / acc[1]) }}),
             NumsOp::GeoCentroid => {
-                if acc[2] == 0.0 {
+                if acc[4] == 0.0 {
                     json!({"count": 0})
                 } else {
-                    json!({"location": {"lat": acc[0] / acc[2], "lon": acc[1] / acc[2]}, "count": acc[2] as u64})
+                    json!({"location": {"lat": acc[0] / acc[4], "lon": acc[2] / acc[4]}, "count": acc[4] as u64})
                 }
             }
             NumsOp::GeoBounds => {

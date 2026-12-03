@@ -191,6 +191,11 @@ Left: making `geo_bounds` / `geo_centroid` print the reference's numbers (it agg
   is never built there, so it does not fail).
 * 103 low-severity findings of the original audit.
 
+## 2a. ES|QL and the `geopoint` track — done in test mode (2026-12-04)
+
+All 62 operations give the reference's outcome (3 licence refusals on both). Left: pushing `STATS` (count,
+centroid, grid) into the index so that the full 60M-document corpus can run; other ES|QL commands and functions.
+
 ## 3a. Findings of the production-readiness session (2026-12-02)
 
 * **Segments and file descriptors under overwrite — fixed on 2026-12-03.** The server had no automatic merging;

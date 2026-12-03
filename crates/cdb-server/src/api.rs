@@ -608,6 +608,7 @@ impl Server {
             (_, ["_ingest", "pipeline", rest @ ..]) => crate::ingest::route(self, req, rest),
             ("POST", ["_index_template", "_simulate_index", name]) => ok(self.templates().simulate(name)),
             ("POST" | "GET", [target, "_eql", "search"]) => ok(crate::eql::search(self, target, &body_json(req)?)?),
+            ("POST" | "GET", ["_query"]) => crate::esql::handle(self, req),
             ("POST" | "GET", ["_sql"]) => crate::sql::handle(self, &body_json(req)?, req.param("format")),
             (_, ["_sql", other]) => Err(EsError::unsupported(format!("_sql/{other}"))),
             ("PUT", ["_ilm", "policy", name]) => ok(crate::ilm::put(self, name, &req.body)?),
@@ -6077,7 +6078,8 @@ mod server_tests {
         );
         assert_eq!(
             r["center"],
-            json!({"location": {"lat": 43.5, "lon": -70.0}, "count": 6})
+            // the coordinates as doc values hold them (quantized), as Elasticsearch reports them
+            json!({"location": {"lat": 43.49999998463318, "lon": -70.00000001862645}, "count": 6})
         );
         assert_eq!(r["nowhere"], json!({}));
         assert_eq!(bad(json!({"x": {"geo_bounds": {"field": "k"}}})), 400);

@@ -1416,6 +1416,16 @@ fn parse_plain(v: &J) -> EsResult<Q> {
             let shape = p
                 .get("shape")
                 .ok_or_else(|| EsError::parsing("[geo_shape] requires [shape] or [indexed_shape]"))?;
+            // a shape in WKT: as GeoJSON
+            let wkt;
+            let shape = match shape {
+                J::String(text) => {
+                    wkt = crate::esql::wkt_geojson(text)
+                        .ok_or_else(|| EsError::parsing("failed to parse geo_shape shape"))?;
+                    &wkt
+                }
+                other => other,
+            };
             let relation = p
                 .get("relation")
                 .and_then(|x| x.as_str())
@@ -1505,11 +1515,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                     crate::geo::GridCell::Hash(cell, len)
                 }
                 "geotile" => crate::geo::GridCell::tile(id).map_err(EsError::illegal)?,
-                "geohex" => {
-                    return Err(EsError::illegal(
-                        "[geo_grid] query does not support the [geohex] grid on this server",
-                    ))
-                }
+                "geohex" => crate::geo::GridCell::hex(id)?,
                 other => return Err(bad(format!("Invalid grid name [{other}]"))),
             };
             Q::GeoGrid {
@@ -2658,13 +2664,17 @@ impl<'a> ShardCtx<'a> {
                             e
                         })?;
                         let (la, lo) = (st.seg.dv(f.col)?, st.seg.dv(f.col + 1)?);
-                        for r in 0..rows {
-                            if !st.live(r) {
-                                continue;
-                            }
-                            if let (Some(lat), Some(lon)) = (la.f64(r as usize), lo.f64(r as usize)) {
-                                if crate::geo::GridCell::holds(&rect, lat, lon) {
-                                    docs.insert(r);
+                        if let crate::geo::GridCell::Hex(h) = cell {
+                            docs = crate::geo::hex_docs(*h, &la, &lo, rows, |r| st.live(r));
+                        } else {
+                            for r in 0..rows {
+                                if !st.live(r) {
+                                    continue;
+                                }
+                                if let (Some(lat), Some(lon)) = (la.f64(r as usize), lo.f64(r as usize)) {
+                                    if crate::geo::GridCell::holds(&rect, lat, lon) {
+                                        docs.insert(r);
+                                    }
                                 }
                             }
                         }

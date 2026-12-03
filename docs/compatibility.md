@@ -88,7 +88,8 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | optimistic concurrency: `if_seq_no` + `if_primary_term` on `_doc`, `_create`, `DELETE` and bulk actions; `seq_no_primary_term` and `version` in search | yes |
 | ingest pipelines | yes, see "Ingest pipelines" |
 | tasks: `GET /_tasks` (`actions`, `nodes`, `group_by`), `GET /_tasks/{id}` | yes, for the one operation that can run in the background: `_forcemerge?wait_for_completion=false`. Results of finished tasks are kept in memory (the last 1000) and are lost on restart; `_tasks/_cancel`, `_cat/tasks`, `wait_for_completion=false` of `_reindex` / `_update_by_query` / `_delete_by_query` — no |
-| ILM, `_sql`, `_eql`, ES\|QL (`_query`) | no |
+| ILM, `_sql`, `_eql` | no |
+| ES\|QL (`POST /_query`) | a subset, see "ES\|QL" |
 
 ## Indexes and mappings
 
@@ -187,7 +188,8 @@ all of these on `_id` too (`range` on `_id` is an error, as in ES), `constant_sc
 wildcards), `combined_fields`, `geo_bounding_box` (corners as two opposite points, four edges or WKT `BBOX`),
 `geo_distance` (`distance` with units, `distance_type` arc / plane), `geo_shape` on shape and point fields
 (`intersects`, `disjoint`, `within`, `contains`; envelope / polygon / point; `indexed_shape`; a `circle` with a
-`radius` on point fields only), `geo_polygon`, `geo_grid` (`geohash` and `geotile` cells; `geohex` is refused).
+`radius` on point fields only), `geo_polygon`, `geo_grid` (`geohash`, `geotile` and `geohex` cells; H3 through the `h3o` crate). A `geo_shape` `shape` may be
+given as a WKT string.
 A point is accepted as `{lat, lon}`, `[lon, lat]`, `"lat,lon"`, a geohash, WKT `POINT` or GeoJSON.
 
 Compound and scoring queries: `boosting`, `function_score` (`weight`, `field_value_factor` with every modifier,
@@ -439,8 +441,8 @@ Elasticsearch gives only under a paid licence (`geohex_grid`, `geo_line`, `categ
 Known deviations in what is supported: a `format` on a numeric field (a Java `DecimalFormat` pattern) is
 ignored, and `extended_stats` over a date field has no `*_as_string` members; a `composite` under a `terms`
 aggregation is computed where ES refuses it; metrics over a keyword field give null where ES refuses the field;
-`geo_bounds` and `geo_centroid` work on the coordinates as given, where ES rounds them to its 32-bit doc values
-(differences from the 8th decimal), and read the first value of a multi-valued field, as `weighted_avg` does;
+`geo_bounds` works on the coordinates as given, where ES rounds them to its 32-bit doc values (differences from the
+8th decimal; `geo_centroid` rounds and sums as ES does), and both read the first value of a multi-valued field, as `weighted_avg` does;
 `doc_count_error_upper_bound` per bucket (`show_term_doc_count_error`) is not reported; the `_doc` sort values
 and the tie order of equal hits in a `top_hits` follow this server's document order, which is that of ES only
 until segments merge; `docvalue_fields` of a `geo_point` prints GeoJSON, as `fields` does. The `script_fields` of a
@@ -529,6 +531,25 @@ shingles) is put before it.
 
 BM25 with Lucene arithmetic (float, SmallFloat norms, k1 + 1 in the weight) — `_score` matches ES to 1e-5.
 
+## ES|QL
+
+`POST /_query` (and `GET`) runs a subset of ES|QL, enough for the Rally `geopoint` track. Commands: `FROM`, `ROW`,
+`WHERE`, `EVAL`, `STATS ... BY`, `SORT`, `LIMIT`, `KEEP`, `DROP`; others answer an explicit unsupported error.
+Functions: `TO_GEOPOINT`, `TO_GEOSHAPE`, `TO_STRING`, `TO_GEOHASH`, `TO_GEOTILE`, `TO_GEOHEX`, `TO_DOUBLE`, `TO_LONG`,
+`TO_INTEGER`, `TO_BOOLEAN`, `ST_DISTANCE` (Lucene `SloppyMath.haversinMeters`, bit for bit), `ST_INTERSECTS`,
+`ST_DISJOINT`, `ST_WITHIN`, `ST_CONTAINS`, `ST_GEOHASH`, `ST_GEOTILE`, `ST_X`, `ST_Y`; aggregates `COUNT`, `MIN`,
+`MAX`, `SUM`, `AVG`, `ST_CENTROID_AGG`. A function ES knows but ryntar lacks is refused as unsupported; an unknown
+name gets ES's "did you mean" suggestions. `ST_GEOHEX` answers the licence error the basic-licence reference gives.
+Parse errors, unknown columns and indices, and unsortable types give the reference's messages.
+
+`WHERE` conditions on geo functions are pushed into the search as a filter (`geo_shape`, `geo_distance`,
+`geo_grid`), and every row is then checked again; rows are read in pages from `_source`, so `LIMIT` stops early,
+`STATS` aggregates in a hash table and `SORT` + `LIMIT` keeps a top-n. An implicit `LIMIT 1000` applies; the most
+is 10000. The response carries the same keys as ES 9.5.7; the statistics (`documents_found`, `cpu_nanos`, ...) are
+this server's own counts. Not supported: a `format` other than json, `params`, `profile`,
+async queries. Aggregations are not pushed into the index, so a `STATS` over tens of millions of documents is
+slow: the full `geopoint` corpus (60M documents) was not run.
+
 ## Rally
 
 Elastic Rally 2.13.0 runs against this server: `esrally race --pipeline=benchmark-only --target-hosts=HOST:PORT
@@ -544,7 +565,7 @@ by another race make their queries fail.
 | `nested` | passes, 8 operations, no errors | — |
 | `dense_vector` | passes, 11 operations, no errors | — (recall is 1.0 by construction: the search is exact) |
 | `nyc_taxis` | passes, 8 operations, no errors | — |
-| `geopoint` | finishes, 35 of 62 operations fail | all `*-esql` operations: no ES\|QL (`POST /_query`); `geoGrid_geohex`, `geoGrid_aggs_geohex`: no H3 grid (`geohex`) |
+| `geopoint` | finishes, 59 of 62 operations pass, the same outcome per operation as the reference | `geoGrid_geohex-esql`, `geoGrid_aggs_geohex`, `geoGrid_aggs_geohex-esql`: licence refusal, as ES 9.5.7 under a basic licence |
 
 What Rally reads besides the track's own requests: `_nodes/stats` and `_nodes` (telemetry), `_stats?level=shards`
 (summary), `_forcemerge?wait_for_completion=false` with `GET /_tasks/{id}` (tracks that merge in `polling`
@@ -554,6 +575,14 @@ here the number of vectors the exact scan scored).
 Numbers Rally prints that mean nothing here, because the server does not keep these counters: cumulative
 indexing, merge, refresh and flush times and counts, GC times, segment memory. Throughput, latency, service
 time, error rate, store size and segment count are real.
+
+### `geopoint` per operation (2026-12-04, test mode)
+
+| operations | ES 9.5.7 (basic) | ryntar |
+|---|---|---|
+| 59 operations: indexing, `geo_shape` / `geo_bounding_box` / `geo_distance` / `geo_polygon` / `geo_grid` queries, `geohash_grid` / `geotile_grid` / `geo_centroid` aggregations, their `*-esql` forms | success | success; responses match the reference (rows without `SORT` as a set) |
+| `geoGrid_geohex-esql`, `geoGrid_aggs_geohex-esql` | `verification_exception`, licence non-compliant | same |
+| `geoGrid_aggs_geohex` | 403 `security_exception` | same |
 
 ## Known differences
 
