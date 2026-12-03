@@ -162,7 +162,11 @@ Left: making `geo_bounds` / `geo_centroid` print the reference's numbers (it agg
   `grok.rs`, `scripts/compat/ingest-grok.txt`: the legacy pattern library without the composite log patterns
   such as `COMBINEDAPACHELOG`, which are refused as unknown; look-arounds and atomic groups are dropped, since
   the `regex` crate has none), and so is `uri_parts`.
-* Text analysis: the remaining language analyzers (seven exist), user dictionaries for `kuromoji` / `nori`, the ICU
+* Text analysis: danish, dutch, finnish, french, hungarian, italian, norwegian, portuguese, romanian, swedish
+  and an exact cjk analyzer were added (with the `cjk_bigram` and `elision` filters; they match ES token for
+  token). Still missing: bulgarian, czech, latvian, indonesian, greek, persian, sorani, bengali, galician,
+  brazilian, and the Snowball languages rust-stemmers lacks (catalan, basque, armenian, irish, estonian,
+  lithuanian, serbian), which are refused; user dictionaries for `kuromoji` / `nori`, the ICU
   tokenizer on rare characters (about 8,700 code points differ).
 * Cluster mode: the top-level `knn` section is refused; `nested`, vectors and ingest were not run on several
   nodes.

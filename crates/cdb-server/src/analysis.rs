@@ -66,6 +66,11 @@ pub enum Filter {
     GermanNormalization,
     GermanLightStem,
     SpanishLightStem,
+    FrenchLightStem,
+    ItalianLightStem,
+    PortugueseLightStem,
+    /// `elision`: the articles (lowercase) whose apostrophe form is dropped
+    Elision(Arc<std::collections::HashSet<String>>),
     ArabicNormalization,
     ArabicStem,
     HindiNormalization,
@@ -86,6 +91,8 @@ pub enum Filter {
     Synonyms(Arc<Synonyms>),
     /// `cjk_width`: full-width ASCII to ASCII, half-width katakana to full-width
     CjkWidth,
+    /// `cjk_bigram`: runs of adjacent Han, Hiragana, Katakana and Hangul become overlapping bigrams
+    CjkBigram,
     /// `kuromoji_stemmer`: the final prolonged sound mark of a katakana word of this length or more is dropped
     KatakanaStem(usize),
     /// `hiragana_uppercase` / `katakana_uppercase` (`true`): small kana become full-size
@@ -573,6 +580,7 @@ impl Filter {
             }),
             Filter::IcuFolding => map(toks, &icu_fold),
             Filter::CjkWidth => map(toks, &crate::kuromoji::cjk_width),
+            Filter::CjkBigram => cjk_bigram(toks),
             Filter::KatakanaStem(minimum) => map(toks, &|s| crate::kuromoji::katakana_stem(s, *minimum)),
             Filter::KanaUppercase(katakana) => map(toks, &|s| crate::kuromoji::kana_uppercase(s, *katakana)),
             Filter::Dictionary(_) => toks,
@@ -581,7 +589,30 @@ impl Filter {
             Filter::Porter => map(toks, &crate::stem::porter),
             Filter::Snowball(alg) => {
                 let st = rust_stemmers::Stemmer::create(*alg);
-                if matches!(alg, rust_stemmers::Algorithm::Russian) {
+                if matches!(alg, rust_stemmers::Algorithm::Romanian) {
+                    // the current algorithm (and Lucene's analyzer) uses `ș` / `ț` with a comma below; the
+                    // bundled one knows the cedilla forms only: stem with those, give back the comma forms
+                    map(toks, &|s| {
+                        let cedilla: String = s
+                            .chars()
+                            .map(|c| match c {
+                                'ș' => 'ş',
+                                'ț' => 'ţ',
+                                'Ș' => 'Ş',
+                                'Ț' => 'Ţ',
+                                c => c,
+                            })
+                            .collect();
+                        st.stem(&cedilla)
+                            .chars()
+                            .map(|c| match c {
+                                'ş' => 'ș',
+                                'ţ' => 'ț',
+                                c => c,
+                            })
+                            .collect()
+                    })
+                } else if matches!(alg, rust_stemmers::Algorithm::Russian) {
                     // the current Russian algorithm starts by writing `ё` as `е`; the bundled one predates that
                     map(toks, &|s| {
                         if s.contains('ё') {
@@ -597,6 +628,10 @@ impl Filter {
             Filter::GermanNormalization => map(toks, &crate::stem::german_normalize),
             Filter::GermanLightStem => map(toks, &crate::stem::german_light),
             Filter::SpanishLightStem => map(toks, &crate::stem::spanish_light),
+            Filter::FrenchLightStem => map(toks, &crate::langstem::french_light),
+            Filter::ItalianLightStem => map(toks, &crate::langstem::italian_light),
+            Filter::PortugueseLightStem => map(toks, &crate::langstem::portuguese_light),
+            Filter::Elision(articles) => map(toks, &|w| crate::langstem::elide(w, articles)),
             Filter::ArabicNormalization => map(toks, &crate::stem::arabic_normalize),
             Filter::ArabicStem => map(toks, &crate::stem::arabic_stem),
             Filter::HindiNormalization => map(toks, &crate::stem::hindi_normalize),
@@ -703,6 +738,86 @@ impl Analyzer {
     }
 }
 
+/// Whether a token is one Lucene's `CJKBigramFilter` cuts: Han, Hiragana, Katakana or Hangul.
+fn cjk_token(t: &str) -> bool {
+    !t.is_empty()
+        && t.chars().all(|c| {
+            is_ideo(c)
+                || is_hiragana(c)
+                || is_katakana(c)
+                || ('\u{AC00}'..='\u{D7AF}').contains(&c)
+                || ('\u{1100}'..='\u{11FF}').contains(&c)
+                || ('\u{3130}'..='\u{318F}').contains(&c)
+        })
+}
+
+/// Lucene's `CJKBigramFilter` (no unigrams): the characters of adjacent CJK tokens form overlapping bigrams;
+/// a lone character stays a unigram. Positions follow the increments, as Lucene counts them.
+fn cjk_bigram(toks: Vec<Token>) -> Vec<Token> {
+    // (term, position increment, start, end)
+    let mut out: Vec<(String, u32, usize, usize)> = Vec::new();
+    let mut prev_pos: i64 = -1;
+    let mut i = 0;
+    while i < toks.len() {
+        let inc = (toks[i].pos as i64 - prev_pos).max(0) as u32;
+        if !cjk_token(&toks[i].term) {
+            prev_pos = toks[i].pos as i64;
+            out.push((toks[i].term.clone(), inc, toks[i].start, toks[i].end));
+            i += 1;
+            continue;
+        }
+        // a run of adjacent CJK tokens, as characters with their offsets
+        let mut chars: Vec<(char, usize, usize)> = Vec::new();
+        let mut j = i;
+        while j < toks.len() && cjk_token(&toks[j].term) && (j == i || toks[j].start == toks[j - 1].end) {
+            let t = &toks[j];
+            let n = t.term.chars().count();
+            let same_len = t.end - t.start == t.term.len();
+            let mut at = t.start;
+            for (k, c) in t.term.chars().enumerate() {
+                // (offsets per character when the token covers its text as is; else the token's own)
+                let (s, e) = if same_len {
+                    (at, at + c.len_utf8())
+                } else {
+                    (
+                        if k == 0 { t.start } else { t.end },
+                        if k + 1 == n { t.end } else { t.start },
+                    )
+                };
+                at += c.len_utf8();
+                chars.push((c, s, e));
+            }
+            prev_pos = t.pos as i64;
+            j += 1;
+        }
+        if chars.len() == 1 {
+            out.push((chars[0].0.to_string(), inc, chars[0].1, chars[0].2));
+        } else {
+            for (k, w) in chars.windows(2).enumerate() {
+                out.push((
+                    format!("{}{}", w[0].0, w[1].0),
+                    if k == 0 { inc } else { 1 },
+                    w[0].1,
+                    w[1].2,
+                ));
+            }
+        }
+        i = j;
+    }
+    let mut pos: i64 = -1;
+    out.into_iter()
+        .map(|(term, inc, start, end)| {
+            pos += inc as i64;
+            Token {
+                term,
+                pos: pos.max(0) as u32,
+                start,
+                end,
+            }
+        })
+        .collect()
+}
+
 fn std_analyzer(name: &str, filters: Vec<Filter>) -> Analyzer {
     Analyzer {
         name: name.into(),
@@ -774,6 +889,88 @@ pub fn builtin(name: &str) -> Option<Analyzer> {
                 Filter::Lowercase,
                 stop_words(Language::Spanish),
                 Filter::SpanishLightStem,
+            ],
+        ),
+        "danish" => std_analyzer(
+            name,
+            vec![
+                Filter::Lowercase,
+                stop_words(Language::Danish),
+                Filter::Snowball(A::Danish),
+            ],
+        ),
+        "finnish" => std_analyzer(
+            name,
+            vec![
+                Filter::Lowercase,
+                stop_words(Language::Finnish),
+                Filter::Snowball(A::Finnish),
+            ],
+        ),
+        "hungarian" => std_analyzer(
+            name,
+            vec![
+                Filter::Lowercase,
+                stop_words(Language::Hungarian),
+                Filter::Snowball(A::Hungarian),
+            ],
+        ),
+        "norwegian" => std_analyzer(
+            name,
+            vec![
+                Filter::Lowercase,
+                stop_words(Language::Norwegian),
+                Filter::Snowball(A::Norwegian),
+            ],
+        ),
+        "swedish" => std_analyzer(
+            name,
+            vec![
+                Filter::Lowercase,
+                stop_words(Language::Swedish),
+                Filter::Snowball(A::Swedish),
+            ],
+        ),
+        "romanian" => std_analyzer(
+            name,
+            vec![
+                Filter::Lowercase,
+                stop_words(Language::Romanian),
+                Filter::Snowball(A::Romanian),
+            ],
+        ),
+        "dutch" => std_analyzer(
+            name,
+            vec![
+                Filter::Lowercase,
+                stop_words(Language::Dutch),
+                Filter::Snowball(A::Dutch),
+            ],
+        ),
+        "french" => std_analyzer(
+            name,
+            vec![
+                elision(FRENCH_ARTICLES),
+                Filter::Lowercase,
+                stop_words(Language::French),
+                Filter::FrenchLightStem,
+            ],
+        ),
+        "italian" => std_analyzer(
+            name,
+            vec![
+                elision(ITALIAN_ARTICLES),
+                Filter::Lowercase,
+                stop_words(Language::Italian),
+                Filter::ItalianLightStem,
+            ],
+        ),
+        "portuguese" => std_analyzer(
+            name,
+            vec![
+                Filter::Lowercase,
+                stop_words(Language::Portuguese),
+                Filter::PortugueseLightStem,
             ],
         ),
         "turkish" => std_analyzer(
@@ -864,12 +1061,15 @@ pub fn builtin(name: &str) -> Option<Analyzer> {
             filters: vec![Filter::Lowercase],
             approximate: false,
         },
-        "cjk" => Analyzer {
-            name: name.into(),
-            tokenizer: Tokenizer::Standard { max_len: 255 },
-            filters: vec![Filter::Lowercase],
-            approximate: true,
-        },
+        "cjk" => std_analyzer(
+            name,
+            vec![
+                Filter::CjkWidth,
+                Filter::Lowercase,
+                Filter::CjkBigram,
+                stop_words(Language::Cjk),
+            ],
+        ),
         _ => return None,
     })
 }
@@ -963,6 +1163,25 @@ fn parse_filter(spec: &J, defs: &J) -> EsResult<Vec<Filter>> {
         "porter_stem" => vec![Filter::Porter],
         "decimal_digit" => vec![Filter::DecimalDigit],
         "cjk_width" => vec![Filter::CjkWidth],
+        "cjk_bigram" => {
+            if d.as_object().is_some_and(|o| o.keys().any(|k| k != "type")) {
+                return Err(EsError::unsupported("options of the [cjk_bigram] token filter"));
+            }
+            vec![Filter::CjkBigram]
+        }
+        "elision" => {
+            if d.get("articles_case").and_then(|x| x.as_bool()) == Some(true) || d.get("articles_path").is_some() {
+                return Err(EsError::unsupported(
+                    "[articles_case] / [articles_path] of the [elision] token filter",
+                ));
+            }
+            match d.get("articles").and_then(|x| x.as_array()) {
+                Some(a) => vec![Filter::Elision(Arc::new(
+                    a.iter().filter_map(|x| x.as_str().map(|s| s.to_lowercase())).collect(),
+                ))],
+                None => vec![elision(FRENCH_ARTICLES)],
+            }
+        }
         "kuromoji_baseform" => vec![Filter::Dictionary(DictionaryStep::JapaneseBaseForm)],
         "kuromoji_part_of_speech" => vec![Filter::Dictionary(DictionaryStep::JapaneseStopTags(string_list(
             d, "stoptags",
@@ -1142,8 +1361,16 @@ fn parse_tokenizer(spec: &J, defs: &J) -> EsResult<Tokenizer> {
     })
 }
 
+const FRENCH_ARTICLES: &str = "l m t qu n s j d c jusqu quoiqu lorsqu puisqu";
+const ITALIAN_ARTICLES: &str = "c l all dall dell nell sull coll pell gl agl dagl degl negl sugl un m t s v d";
+
+fn elision(articles: &str) -> Filter {
+    Filter::Elision(Arc::new(articles.split_whitespace().map(String::from).collect()))
+}
+
 /// A language whose default stop words are a list of Lucene's (`data/stopwords`).
 #[derive(Clone, Copy)]
+#[allow(dead_code)] // (languages whose analyzers are still to come)
 enum Language {
     Russian,
     German,
@@ -1151,6 +1378,34 @@ enum Language {
     Turkish,
     Arabic,
     Hindi,
+    Danish,
+    Dutch,
+    Finnish,
+    French,
+    Hungarian,
+    Italian,
+    Norwegian,
+    Portuguese,
+    Swedish,
+    Irish,
+    Romanian,
+    Greek,
+    Bulgarian,
+    Czech,
+    Latvian,
+    Indonesian,
+    Persian,
+    Sorani,
+    Galician,
+    Bengali,
+    Catalan,
+    Basque,
+    Armenian,
+    Estonian,
+    Cjk,
+    Brazilian,
+    Lithuanian,
+    Serbian,
 }
 
 /// The stop filter of a language analyzer with the language's default list.
@@ -1164,6 +1419,34 @@ fn stop_words(language: Language) -> Filter {
         Language::Turkish => (include_str!("../data/stopwords/turkish.txt"), false),
         Language::Arabic => (include_str!("../data/stopwords/arabic.txt"), false),
         Language::Hindi => (include_str!("../data/stopwords/hindi.txt"), false),
+        Language::Danish => (include_str!("../data/stopwords/danish.txt"), true),
+        Language::Dutch => (include_str!("../data/stopwords/dutch.txt"), true),
+        Language::Finnish => (include_str!("../data/stopwords/finnish.txt"), true),
+        Language::French => (include_str!("../data/stopwords/french.txt"), true),
+        Language::Hungarian => (include_str!("../data/stopwords/hungarian.txt"), true),
+        Language::Italian => (include_str!("../data/stopwords/italian.txt"), true),
+        Language::Norwegian => (include_str!("../data/stopwords/norwegian.txt"), true),
+        Language::Portuguese => (include_str!("../data/stopwords/portuguese.txt"), true),
+        Language::Swedish => (include_str!("../data/stopwords/swedish.txt"), true),
+        Language::Irish => (include_str!("../data/stopwords/irish.txt"), true),
+        Language::Romanian => (include_str!("../data/stopwords/romanian.txt"), false),
+        Language::Greek => (include_str!("../data/stopwords/greek.txt"), false),
+        Language::Bulgarian => (include_str!("../data/stopwords/bulgarian.txt"), false),
+        Language::Czech => (include_str!("../data/stopwords/czech.txt"), false),
+        Language::Latvian => (include_str!("../data/stopwords/latvian.txt"), false),
+        Language::Indonesian => (include_str!("../data/stopwords/indonesian.txt"), false),
+        Language::Persian => (include_str!("../data/stopwords/persian.txt"), false),
+        Language::Sorani => (include_str!("../data/stopwords/sorani.txt"), false),
+        Language::Galician => (include_str!("../data/stopwords/galician.txt"), false),
+        Language::Bengali => (include_str!("../data/stopwords/bengali.txt"), false),
+        Language::Catalan => (include_str!("../data/stopwords/catalan.txt"), false),
+        Language::Basque => (include_str!("../data/stopwords/basque.txt"), false),
+        Language::Armenian => (include_str!("../data/stopwords/armenian.txt"), false),
+        Language::Estonian => (include_str!("../data/stopwords/estonian.txt"), false),
+        Language::Cjk => (include_str!("../data/stopwords/cjk.txt"), false),
+        Language::Brazilian => (include_str!("../data/stopwords/brazilian.txt"), false),
+        Language::Lithuanian => (include_str!("../data/stopwords/lithuanian.txt"), false),
+        Language::Serbian => (include_str!("../data/stopwords/serbian.txt"), false),
     };
     let words = list
         .lines()

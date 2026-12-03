@@ -31,6 +31,7 @@ mod ingest;
 mod ip;
 mod join;
 mod kuromoji;
+mod langstem;
 mod lattice;
 mod mapping;
 mod merge_policy;
