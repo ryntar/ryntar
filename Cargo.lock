@@ -222,6 +222,7 @@ dependencies = [
  "icu_properties",
  "icu_provider",
  "icu_segmenter",
+ "idna",
  "indexmap",
  "jiff",
  "libc",

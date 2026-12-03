@@ -1052,6 +1052,35 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                 remove(doc, field);
             }
         }
+        "registered_domain" => {
+            let field = need_str(kind, cfg, "field")?;
+            let ignore = flag(cfg, "ignore_missing", true);
+            let fqdn = match read(doc, field, ignore)? {
+                None => None,
+                Some(J::String(s)) => Some(s.clone()),
+                Some(other) => {
+                    return Err(failed(format!(
+                        "field [{field}] of type [{}] cannot be cast to [java.lang.String]",
+                        java_type(other)
+                    )))
+                }
+            };
+            let target = opt_str(cfg, "target_field").unwrap_or("");
+            let prefix = if target.is_empty() {
+                String::new()
+            } else {
+                format!("{target}.")
+            };
+            match fqdn.as_deref().and_then(registered_domain) {
+                Some(parts) => {
+                    for (k, v) in parts {
+                        set(doc, &format!("{prefix}{k}"), J::String(v))?;
+                    }
+                }
+                None if ignore => {}
+                None => return Err(failed("unable to set domain information for document")),
+            }
+        }
         "community_id" => {
             let ignore = flag(cfg, "ignore_missing", true);
             let name =
@@ -1161,6 +1190,104 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
         }
     }
     Ok(Step::Next)
+}
+
+/// The public suffix list as httpclient's `PublicSuffixMatcher` holds it: rule → whether it is a private one.
+struct Psl {
+    rules: std::collections::HashMap<String, bool>,
+    exceptions: std::collections::HashMap<String, bool>,
+}
+
+fn psl() -> &'static Psl {
+    static PSL: std::sync::OnceLock<Psl> = std::sync::OnceLock::new();
+    PSL.get_or_init(|| {
+        let mut p = Psl {
+            rules: Default::default(),
+            exceptions: Default::default(),
+        };
+        let mut private = false;
+        for line in include_str!("../data/psl/public_suffix_list.dat").lines() {
+            let line = line.trim();
+            if line.contains("===BEGIN PRIVATE DOMAINS===") {
+                private = true;
+            }
+            if line.is_empty() || line.starts_with("//") {
+                continue;
+            }
+            let rule = line.split_whitespace().next().unwrap_or("");
+            match rule.strip_prefix('!') {
+                Some(e) => p.exceptions.insert(e.to_string(), private),
+                None => p.rules.insert(rule.to_string(), private),
+            };
+        }
+        p
+    })
+}
+
+/// Java's `IDN.toUnicode`, leniently: a label it cannot decode stays as it is.
+fn idn_unicode(s: &str) -> String {
+    if !s.contains("xn--") {
+        return s.to_string();
+    }
+    match idna::domain_to_unicode(s) {
+        (u, Ok(())) => u,
+        _ => s.to_string(),
+    }
+}
+
+/// `PublicSuffixMatcher.getDomainRoot(domain)` (any type of rule): the registered domain of a host name.
+/// A private rule (such as `github.io`) is itself the root; an ICANN one is the suffix below it.
+fn domain_root(domain: &str) -> Option<String> {
+    if domain.starts_with('.') {
+        return None;
+    }
+    let p = psl();
+    let lower = domain.to_lowercase();
+    let mut root: Option<String> = None;
+    let mut segment = Some(lower.as_str());
+    while let Some(seg) = segment {
+        let key = idn_unicode(seg);
+        if p.exceptions.contains_key(&key) {
+            return Some(seg.to_string());
+        }
+        if let Some(private) = p.rules.get(&key) {
+            return if *private { Some(seg.to_string()) } else { root };
+        }
+        let next = seg.find('.').map(|i| &seg[i + 1..]);
+        if let Some(n) = next {
+            if let Some(private) = p.rules.get(&format!("*.{}", idn_unicode(n))) {
+                return if *private { Some(seg.to_string()) } else { root };
+            }
+        }
+        root = Some(seg.to_string());
+        segment = next;
+    }
+    root
+}
+
+/// `RegisteredDomain.parseRegisteredDomainInfo`: the parts of a host name, in the order ES writes them.
+fn registered_domain(fqdn: &str) -> Option<Vec<(&'static str, String)>> {
+    if fqdn.trim().is_empty() {
+        return None;
+    }
+    let Some(root) = domain_root(fqdn) else {
+        // a public suffix itself
+        let matches = domain_root(fqdn.strip_prefix('.').unwrap_or(fqdn)).is_none();
+        return matches.then(|| vec![("top_level_domain", fqdn.to_string()), ("domain", fqdn.to_string())]);
+    };
+    let i = root.find('.').map_or(0, |i| i + 1);
+    if i == 0 || i >= root.len() {
+        return None;
+    }
+    let mut out = vec![
+        ("domain", fqdn.to_string()),
+        ("registered_domain", root.clone()),
+        ("top_level_domain", root[i..].to_string()),
+    ];
+    if let Some(s) = fqdn.rfind(&format!(".{root}")).filter(|s| *s > 0) {
+        out.push(("subdomain", fqdn[..s].to_string()));
+    }
+    Some(out)
 }
 
 /// Java's class name of a JSON value, as Jackson maps it.
@@ -1506,7 +1633,8 @@ fn run_pipeline(pipeline: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
     }
 }
 
-const KNOWN: [&str; 30] = [
+const KNOWN: [&str; 31] = [
+    "registered_domain",
     "community_id",
     "fingerprint",
     "grok",
@@ -1588,11 +1716,12 @@ fn validate(def: &J) -> EsResult<()> {
                 "grok" => &["field", "patterns"],
                 "uri_parts" => &["field"],
                 "fingerprint" => &["fields"],
+                "registered_domain" => &["field"],
                 _ => &[],
             };
             if let Some(missing) = required.iter().find(|k| cfg.get(**k).is_none_or(|v| v.is_null())) {
                 let mut e = bad(format!("[{missing}] required property is missing"));
-                if kind == "grok" || kind == "fingerprint" {
+                if matches!(kind.as_str(), "grok" | "fingerprint" | "registered_domain") {
                     e.extra.push(("property_name".into(), J::String(missing.to_string())));
                 }
                 return Err(e.with_processor(kind));
