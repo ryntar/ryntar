@@ -874,6 +874,417 @@ pub fn galician(w: &str) -> String {
         .collect()
 }
 
+/// `SoraniNormalizer`.
+pub fn sorani_norm(w: &str) -> String {
+    let mut s: Vec<char> = w.chars().collect();
+    let mut i = 0;
+    while i < s.len() {
+        let last = i + 1 == s.len();
+        match s[i] {
+            '\u{64a}' | '\u{649}' => s[i] = '\u{6cc}',
+            '\u{643}' => s[i] = '\u{6a9}',
+            '\u{200c}' => {
+                if i > 0 && s[i - 1] == '\u{647}' {
+                    s[i - 1] = '\u{6d5}';
+                }
+                s.remove(i);
+                continue;
+            }
+            '\u{647}' if last => s[i] = '\u{6d5}',
+            '\u{629}' => s[i] = '\u{6d5}',
+            '\u{6be}' => s[i] = '\u{647}',
+            '\u{631}' if i == 0 => s[i] = '\u{695}',
+            '\u{692}' => s[i] = '\u{695}',
+            '\u{640}' | '\u{64b}'..='\u{652}' => {
+                s.remove(i);
+                continue;
+            }
+            c if is_format(c) => {
+                s.remove(i);
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    s.into_iter().collect()
+}
+
+/// Java's `Character.getType(c) == FORMAT` (general category Cf).
+fn is_format(c: char) -> bool {
+    use icu_properties::props::GeneralCategory;
+    icu_properties::CodePointMapData::<GeneralCategory>::new().get(c) == GeneralCategory::Format
+}
+
+/// `SoraniStemmer`.
+pub fn sorani(w: &str) -> String {
+    let s: Vec<char> = w.chars().collect();
+    let mut len = s.len();
+    let e = |len: usize, x: &str| ends(&s, len, x);
+    if len > 5 && e(len, "دا") {
+        len -= 2;
+    } else if len > 4 && e(len, "نا") {
+        len -= 1;
+    } else if len > 6 && e(len, "ەوە") {
+        len -= 3;
+    }
+    if len > 6 && (e(len, "مان") || e(len, "یان") || e(len, "تان")) {
+        len -= 3;
+    }
+    const RULES: [(usize, &str, usize); 18] = [
+        (6, "ێکی", 3),
+        (7, "یەکی", 4),
+        (5, "ێک", 2),
+        (6, "یەک", 3),
+        (6, "ەکە", 3),
+        (5, "کە", 2),
+        (7, "ەکان", 4),
+        (6, "کان", 3),
+        (7, "یانی", 4),
+        (6, "انی", 3),
+        (6, "یان", 3),
+        (5, "ان", 2),
+        (7, "یانە", 4),
+        (6, "انە", 3),
+        (5, "ایە", 2),
+        (5, "ەیە", 2),
+        (4, "ە", 1),
+        (4, "ی", 1),
+    ];
+    let cut = RULES.iter().find(|(m, x, _)| len > *m && e(len, x)).map_or(0, |r| r.2);
+    out(&s, len - cut)
+}
+
+/// `PersianNormalizer`.
+pub fn persian_norm(w: &str) -> String {
+    w.chars()
+        .filter(|c| *c != '\u{654}')
+        .map(|c| match c {
+            '\u{6cc}' | '\u{6d2}' => '\u{64a}',
+            '\u{6a9}' => '\u{643}',
+            '\u{6c0}' | '\u{6c1}' => '\u{647}',
+            c => c,
+        })
+        .collect()
+}
+
+/// `PersianStemmer`: every suffix in turn, each removed when at least two characters stay.
+pub fn persian(w: &str) -> String {
+    let s: Vec<char> = w.chars().collect();
+    let mut len = s.len();
+    for x in ["ات", "ان", "ترين", "تر", "يي", "ي", "ها", "\u{200c}"] {
+        let n = x.chars().count();
+        if len >= n + 2 && ends(&s, len, x) {
+            len -= n;
+        }
+    }
+    out(&s, len)
+}
+
+/// `BengaliNormalizer`.
+pub fn bengali_norm(w: &str) -> String {
+    let mut s: Vec<char> = w.chars().collect();
+    let mut i: isize = 0;
+    while (i as usize) < s.len() {
+        let u = i as usize;
+        let len = s.len();
+        match s[u] {
+            '\u{981}' => {
+                s.remove(u);
+                i -= 1;
+            }
+            '\u{9c0}' => s[u] = '\u{9bf}',
+            '\u{9c2}' => s[u] = '\u{9c1}',
+            '\u{995}' => {
+                if u + 2 < len && s[u + 1] == '\u{9cd}' && s[u + 2] == '\u{9bf}' {
+                    if u == 0 {
+                        s[u] = '\u{996}';
+                        s.remove(u + 2);
+                        s.remove(u + 1);
+                    } else {
+                        s[u + 1] = '\u{996}';
+                        s.remove(u + 2);
+                    }
+                }
+            }
+            '\u{999}' => s[u] = '\u{982}',
+            '\u{9af}' => {
+                if u == 2 && s[u - 1] == '\u{9cd}' {
+                    s[u - 1] = '\u{9c7}';
+                    if u + 1 < len && s[u + 1] == '\u{9be}' {
+                        s.remove(u + 1);
+                    }
+                    s.remove(u);
+                    i -= 1;
+                } else if u >= 1 && s[u - 1] == '\u{9cd}' {
+                    s.remove(u);
+                    s.remove(u - 1);
+                    i -= 2;
+                }
+            }
+            '\u{9ac}' => {
+                if !(u == 0 || s[u - 1] != '\u{9cd}') {
+                    if u == 2 || (u >= 5 && s[u - 3] == '\u{9cd}') {
+                        s.remove(u);
+                        s.remove(u - 1);
+                        i -= 2;
+                    } else if u >= 2 {
+                        s[u - 1] = s[u - 2];
+                        s.remove(u);
+                        i -= 1;
+                    }
+                }
+            }
+            '\u{983}' => {
+                if u + 1 == len {
+                    if len <= 3 {
+                        s[u] = '\u{9b9}';
+                    } else {
+                        s.remove(u);
+                    }
+                } else {
+                    s[u] = s[u + 1];
+                }
+            }
+            '\u{9b6}' | '\u{9b7}' => s[u] = '\u{9b8}',
+            '\u{9a3}' => s[u] = '\u{9a8}',
+            '\u{9dc}' | '\u{9dd}' => s[u] = '\u{9b0}',
+            '\u{9ce}' => s[u] = '\u{9a4}',
+            _ => {}
+        }
+        i += 1;
+    }
+    s.into_iter().collect()
+}
+
+const BN_GROUPS: &[(usize, &[&str], usize)] = &[
+    (
+        9,
+        &["িয়াছিলাম", "িতেছিলাম", "িতেছিলেন", "ইতেছিলেন", "িয়াছিলেন", "ইয়াছিলেন"],
+        8,
+    ),
+    (
+        8,
+        &["িতেছিলি", "িতেছিলে", "িয়াছিলা", "িয়াছিলে", "িতেছিলা", "িয়াছিলি", "য়েদেরকে"],
+        7,
+    ),
+    (
+        7,
+        &["িতেছিস", "িতেছেন", "িয়াছিস", "িয়াছেন", "েছিলাম", "েছিলেন", "েদেরকে"],
+        6,
+    ),
+    (
+        6,
+        &[
+            "িতেছি",
+            "িতেছা",
+            "িতেছে",
+            "ছিলাম",
+            "ছিলেন",
+            "িয়াছি",
+            "িয়াছা",
+            "িয়াছে",
+            "েছিলে",
+            "েছিলা",
+            "য়েদের",
+            "দেরকে",
+        ],
+        5,
+    ),
+    (
+        5,
+        &[
+            "িলাম",
+            "িলেন",
+            "িতাম",
+            "িতেন",
+            "িবেন",
+            "ছিলি",
+            "ছিলে",
+            "ছিলা",
+            "তেছে",
+            "িতেছ",
+            "খানা",
+            "খানি",
+            "গুলো",
+            "গুলি",
+            "য়েরা",
+            "েদের",
+        ],
+        4,
+    ),
+    (
+        4,
+        &[
+            "লাম",
+            "িলি",
+            "ইলি",
+            "িলে",
+            "ইলে",
+            "লেন",
+            "িলা",
+            "ইলা",
+            "তাম",
+            "িতি",
+            "ইতি",
+            "িতে",
+            "ইতে",
+            "তেন",
+            "িতা",
+            "িবা",
+            "ইবা",
+            "িবি",
+            "ইবি",
+            "বেন",
+            "িবে",
+            "ইবে",
+            "ছেন",
+            "য়োন",
+            "য়ের",
+            "েরা",
+            "দের",
+        ],
+        3,
+    ),
+    (
+        3,
+        &[
+            "িস", "েন", "লি", "লে", "লা", "তি", "তে", "তা", "বি", "বে", "বা", "ছি", "ছা", "ছে", "ুন", "ুক", "টা", "টি", "নি",
+            "ের", "তে", "রা", "কে",
+        ],
+        2,
+    ),
+    (2, &["ি", "ী", "া", "ো", "ে", "ব", "ত"], 1),
+];
+
+/// `BengaliStemmer`: the longest suffix group that fits, as Lucene orders them.
+pub fn bengali(w: &str) -> String {
+    let s: Vec<char> = w.chars().collect();
+    let len = s.len();
+    for (min, suffixes, cut) in BN_GROUPS {
+        if len > *min && suffixes.iter().any(|x| ends(&s, len, x)) {
+            return out(&s, len - cut);
+        }
+    }
+    w.to_string()
+}
+
+/// Lucene's `IndicNormalizer`: decomposed (multi-part) forms of a letter become the composed one. The
+/// table is Lucene's: offsets in the script block (ISCII layout), the third part (-1: none, 0xFF: ZWJ),
+/// the composed offset, and the scripts it holds for.
+const INDIC: [[i32; 5]; 72] = [
+    [5, 62, 69, 17, 9],
+    [5, 62, 70, 18, 1],
+    [5, 62, 71, 19, 9],
+    [5, 62, 72, 20, 9],
+    [5, 62, -1, 6, 31],
+    [5, 69, -1, 114, 1],
+    [5, 69, -1, 13, 8],
+    [5, 70, -1, 4, 1],
+    [5, 71, -1, 15, 8],
+    [5, 72, -1, 16, 12],
+    [5, 73, -1, 17, 9],
+    [5, 74, -1, 18, 1],
+    [5, 75, -1, 19, 9],
+    [5, 76, -1, 20, 13],
+    [6, 69, -1, 17, 9],
+    [6, 70, -1, 18, 1],
+    [6, 71, -1, 19, 9],
+    [6, 72, -1, 20, 9],
+    [7, 87, -1, 8, 256],
+    [9, 65, -1, 10, 1],
+    [9, 87, -1, 10, 288],
+    [14, 70, -1, 16, 256],
+    [15, 69, -1, 13, 1],
+    [15, 70, -1, 14, 1],
+    [15, 71, -1, 16, 1],
+    [15, 87, -1, 16, 16],
+    [18, 62, -1, 19, 256],
+    [18, 76, -1, 20, 192],
+    [18, 85, -1, 19, 64],
+    [18, 87, -1, 20, 288],
+    [19, 87, -1, 20, 16],
+    [21, 60, -1, 88, 1],
+    [22, 60, -1, 89, 5],
+    [23, 60, -1, 90, 5],
+    [28, 60, -1, 91, 5],
+    [33, 60, -1, 92, 19],
+    [34, 60, -1, 93, 19],
+    [35, 77, 255, 122, 256],
+    [36, 77, 255, 78, 2],
+    [40, 60, -1, 41, 1],
+    [40, 77, 255, 123, 256],
+    [43, 60, -1, 94, 5],
+    [47, 60, -1, 95, 3],
+    [44, 65, 65, 11, 64],
+    [48, 60, -1, 49, 1],
+    [48, 77, 255, 124, 256],
+    [50, 77, 255, 125, 256],
+    [51, 60, -1, 52, 1],
+    [51, 77, 255, 126, 256],
+    [53, 65, -1, 46, 64],
+    [62, 69, -1, 73, 9],
+    [62, 70, -1, 74, 1],
+    [62, 71, -1, 75, 9],
+    [62, 72, -1, 76, 9],
+    [63, 85, -1, 64, 128],
+    [65, 65, -1, 66, 4],
+    [70, 62, -1, 74, 288],
+    [70, 66, 85, 75, 128],
+    [70, 66, -1, 74, 128],
+    [70, 70, -1, 72, 256],
+    [70, 85, -1, 71, 192],
+    [70, 86, -1, 72, 192],
+    [70, 87, -1, 76, 288],
+    [71, 62, -1, 75, 306],
+    [71, 87, -1, 76, 18],
+    [74, 85, -1, 75, 128],
+    [114, 63, -1, 7, 4],
+    [114, 64, -1, 8, 4],
+    [114, 71, -1, 15, 4],
+    [115, 65, -1, 9, 4],
+    [115, 66, -1, 10, 4],
+    [115, 75, -1, 19, 4],
+];
+
+pub fn indic_norm(w: &str) -> String {
+    // (block start, flag): Devanagari … Malayalam
+    fn script(c: char) -> Option<(u32, i32)> {
+        let c = c as u32;
+        (0x0900..0x0D80).contains(&c).then(|| {
+            let k = (c - 0x0900) / 0x80;
+            (0x0900 + k * 0x80, 1 << k)
+        })
+    }
+    let mut s: Vec<char> = w.chars().collect();
+    let mut pos = 0;
+    while pos < s.len() {
+        if let Some((base, flag)) = script(s[pos]) {
+            let ch0 = (s[pos] as u32 - base) as i32;
+            if pos + 1 < s.len() && script(s[pos + 1]).map(|x| x.0) == Some(base) {
+                let ch1 = (s[pos + 1] as u32 - base) as i32;
+                let ch2 = match s.get(pos + 2) {
+                    Some('\u{200d}') => 0xFF,
+                    Some(c) if script(*c).map(|x| x.0) == Some(base) => (*c as u32 - base) as i32,
+                    _ => -1,
+                };
+                if let Some(r) = INDIC
+                    .iter()
+                    .find(|r| r[0] == ch0 && r[4] & flag != 0 && r[1] == ch1 && (r[2] < 0 || r[2] == ch2))
+                {
+                    s[pos] = char::from_u32(base + r[3] as u32).unwrap_or(s[pos]);
+                    s.remove(pos + 1);
+                    if r[2] >= 0 {
+                        s.remove(pos + 1);
+                    }
+                }
+            }
+        }
+        pos += 1;
+    }
+    s.into_iter().collect()
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

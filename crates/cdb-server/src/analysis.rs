@@ -21,6 +21,8 @@ pub enum Tokenizer {
     Standard {
         max_len: usize,
     },
+    /// The standard tokenizer after `PersianCharFilter`: a zero-width non-joiner separates words
+    StandardZwnj,
     /// ICU tokenizer: UAX#29 rules, with Chinese / Japanese and Southeast Asian text cut by dictionary.
     /// `nfkc` — the text is normalized (NFKC) before it is cut, as the `icu_normalizer` character filter of
     /// `icu_analyzer` does: the dictionary then sees the normalized spelling.
@@ -391,6 +393,8 @@ impl Tokenizer {
     pub fn tokenize(&self, text: &str, out: &mut Vec<Token>) {
         match self {
             Tokenizer::Standard { max_len } => crate::uax29::tokenize(text, *max_len, out),
+            // (U+2000 is a space of the same length in UTF-8 and UTF-16, so offsets stay)
+            Tokenizer::StandardZwnj => crate::uax29::tokenize(&text.replace('\u{200c}', "\u{2000}"), 255, out),
             Tokenizer::Icu { nfkc: false } => icu_tokens(text, 255, out),
             Tokenizer::Icu { nfkc: true } => {
                 // the character filter of icu_analyzer: tokens are cut from the normalized text and carry
@@ -638,7 +642,7 @@ impl Filter {
             Filter::ArabicStem => map(toks, &crate::stem::arabic_stem),
             Filter::HindiNormalization => map(toks, &crate::stem::hindi_normalize),
             Filter::HindiStem => map(toks, &crate::stem::hindi_stem),
-            Filter::IndicNormalization => map(toks, &|s| s.nfc().collect()),
+            Filter::IndicNormalization => map(toks, &crate::langstem::indic_norm),
             Filter::DecimalDigit => map(toks, &|s| s.chars().map(|c| ascii_digit(c).unwrap_or(c)).collect()),
             Filter::Apostrophe => map(toks, &|s| match s.find(['\'', '\u{2019}']) {
                 Some(i) => s[..i].to_string(),
@@ -1005,6 +1009,40 @@ pub fn builtin(name: &str) -> Option<Analyzer> {
                 Filter::Lowercase,
                 stop_words(Language::Galician),
                 Filter::Stem(crate::langstem::galician),
+            ],
+        ),
+        "sorani" => std_analyzer(
+            name,
+            vec![
+                Filter::Stem(crate::langstem::sorani_norm),
+                Filter::Lowercase,
+                Filter::DecimalDigit,
+                stop_words(Language::Sorani),
+                Filter::Stem(crate::langstem::sorani),
+            ],
+        ),
+        "persian" => Analyzer {
+            name: name.into(),
+            tokenizer: Tokenizer::StandardZwnj,
+            filters: vec![
+                Filter::Lowercase,
+                Filter::DecimalDigit,
+                Filter::ArabicNormalization,
+                Filter::Stem(crate::langstem::persian_norm),
+                stop_words(Language::Persian),
+                Filter::Stem(crate::langstem::persian),
+            ],
+            approximate: false,
+        },
+        "bengali" => std_analyzer(
+            name,
+            vec![
+                Filter::Lowercase,
+                Filter::DecimalDigit,
+                Filter::IndicNormalization,
+                Filter::Stem(crate::langstem::bengali_norm),
+                stop_words(Language::Bengali),
+                Filter::Stem(crate::langstem::bengali),
             ],
         ),
         "portuguese" => std_analyzer(
