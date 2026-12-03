@@ -1,0 +1,275 @@
+//! Grok: named patterns that expand to regular expressions, with `%{NAME:field:type}` captures.
+//!
+//! The library is the legacy (non-ECS) one Elasticsearch uses by default, written for the `regex` crate:
+//! look-arounds are dropped and atomic groups become plain groups, which only matters for rare inputs.
+//! A pattern that is not in the library is an error, as in Elasticsearch.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use regex::Regex;
+use serde_json::{json, Value as J};
+
+const LIBRARY: &[(&str, &str)] = &[
+    ("USERNAME", r"[a-zA-Z0-9._-]+"),
+    ("USER", r"%{USERNAME}"),
+    (
+        "EMAILLOCALPART",
+        r"[a-zA-Z0-9!#$%&'*+\-/=?^_`{|}~]{1,64}(?:\.[a-zA-Z0-9!#$%&'*+\-/=?^_`{|}~]{1,62}){0,63}",
+    ),
+    ("EMAILADDRESS", r"%{EMAILLOCALPART}@%{HOSTNAME}"),
+    ("INT", r"(?:[+-]?(?:[0-9]+))"),
+    ("BASE10NUM", r"(?:[+-]?(?:(?:[0-9]+(?:\.[0-9]+)?)|(?:\.[0-9]+)))"),
+    ("NUMBER", r"(?:%{BASE10NUM})"),
+    ("BASE16NUM", r"(?:[+-]?(?:0x)?(?:[0-9A-Fa-f]+))"),
+    ("POSINT", r"\b(?:[1-9][0-9]*)\b"),
+    ("NONNEGINT", r"\b(?:[0-9]+)\b"),
+    ("WORD", r"\b\w+\b"),
+    ("NOTSPACE", r"\S+"),
+    ("SPACE", r"\s*"),
+    ("DATA", r".*?"),
+    ("GREEDYDATA", r".*"),
+    (
+        "QUOTEDSTRING",
+        r#"(?:"(?:\\.|[^\\"]+)+"|""|(?:'(?:\\.|[^\\']+)+')|''|(?:`(?:\\.|[^\\`]+)+`)|``)"#,
+    ),
+    ("QS", r"%{QUOTEDSTRING}"),
+    ("UUID", r"[A-Fa-f0-9]{8}-(?:[A-Fa-f0-9]{4}-){3}[A-Fa-f0-9]{12}"),
+    (
+        "URN",
+        r"urn:[0-9A-Za-z][0-9A-Za-z-]{0,31}:(?:%[0-9a-fA-F]{2}|[0-9A-Za-z()+,.:=@;$_!*'/?#-])+",
+    ),
+    ("MAC", r"(?:%{CISCOMAC}|%{WINDOWSMAC}|%{COMMONMAC})"),
+    ("CISCOMAC", r"(?:(?:[A-Fa-f0-9]{4}\.){2}[A-Fa-f0-9]{4})"),
+    ("WINDOWSMAC", r"(?:(?:[A-Fa-f0-9]{2}-){5}[A-Fa-f0-9]{2})"),
+    ("COMMONMAC", r"(?:(?:[A-Fa-f0-9]{2}:){5}[A-Fa-f0-9]{2})"),
+    (
+        "IPV6",
+        r"(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){6}%{IPV4}|::(?:[fF]{4}(?::0{1,4})?:)?%{IPV4}|(?:[0-9A-Fa-f]{1,4}:){1,6}:[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){1,5}(?::[0-9A-Fa-f]{1,4}){1,2}|(?:[0-9A-Fa-f]{1,4}:){1,4}(?::[0-9A-Fa-f]{1,4}){1,3}|(?:[0-9A-Fa-f]{1,4}:){1,3}(?::[0-9A-Fa-f]{1,4}){1,4}|(?:[0-9A-Fa-f]{1,4}:){1,2}(?::[0-9A-Fa-f]{1,4}){1,5}|[0-9A-Fa-f]{1,4}:(?::[0-9A-Fa-f]{1,4}){1,6}|:(?::[0-9A-Fa-f]{1,4}){1,7}|(?:[0-9A-Fa-f]{1,4}:){1,7}:|::)(?:%.+)?",
+    ),
+    (
+        "IPV4",
+        r"(?:(?:25[0-5]|2[0-4][0-9]|[0-1]?[0-9]{1,2})[.](?:25[0-5]|2[0-4][0-9]|[0-1]?[0-9]{1,2})[.](?:25[0-5]|2[0-4][0-9]|[0-1]?[0-9]{1,2})[.](?:25[0-5]|2[0-4][0-9]|[0-1]?[0-9]{1,2}))",
+    ),
+    ("IP", r"(?:%{IPV6}|%{IPV4})"),
+    (
+        "HOSTNAME",
+        r"\b(?:[0-9A-Za-z][0-9A-Za-z-]{0,62})(?:\.(?:[0-9A-Za-z][0-9A-Za-z-]{0,62}))*(?:\.?|\b)",
+    ),
+    ("IPORHOST", r"(?:%{IP}|%{HOSTNAME})"),
+    ("HOSTPORT", r"%{IPORHOST}:%{POSINT}"),
+    ("PATH", r"(?:%{UNIXPATH}|%{WINPATH})"),
+    ("UNIXPATH", r"(?:/[[:alnum:]_%!$@:.,+~-]*)+"),
+    ("TTY", r"(?:/dev/(?:pts|tty(?:[pq])?)(?:\w+)?/?(?:[0-9]+))"),
+    ("WINPATH", r"(?:[A-Za-z]+:|\\)(?:\\[^\\?*]*)+"),
+    ("URIPROTO", r"[A-Za-z](?:[A-Za-z0-9+\-.]+)+"),
+    ("URIHOST", r"%{IPORHOST}(?::%{POSINT})?"),
+    ("URIPATH", r"(?:/[A-Za-z0-9$.+!*'(){},~:;=@#%&_\-]*)+"),
+    ("URIQUERY", r"[A-Za-z0-9$.+!*'|(){},~@#%&/=:;_?\-\[\]<>]*"),
+    ("URIPARAM", r"\?%{URIQUERY}"),
+    ("URIPATHPARAM", r"%{URIPATH}(?:%{URIPARAM})?"),
+    (
+        "URI",
+        r"%{URIPROTO}://(?:%{USER}(?::[^@]*)?@)?(?:%{URIHOST})?(?:%{URIPATHPARAM})?",
+    ),
+    (
+        "MONTH",
+        r"\b(?:[Jj]an(?:uary|uar)?|[Ff]eb(?:ruary|ruar)?|[Mm](?:a|ä)?r(?:ch|z)?|[Aa]pr(?:il)?|[Mm]a(?:y|i)?|[Jj]un(?:e|i)?|[Jj]ul(?:y|i)?|[Aa]ug(?:ust)?|[Ss]ep(?:tember)?|[Oo](?:c|k)?t(?:ober)?|[Nn]ov(?:ember)?|[Dd]e(?:c|z)(?:ember)?)\b",
+    ),
+    ("MONTHNUM", r"(?:0?[1-9]|1[0-2])"),
+    ("MONTHNUM2", r"(?:0[1-9]|1[0-2])"),
+    ("MONTHDAY", r"(?:(?:0[1-9])|(?:[12][0-9])|(?:3[01])|[1-9])"),
+    (
+        "DAY",
+        r"(?:Mon(?:day)?|Tue(?:sday)?|Wed(?:nesday)?|Thu(?:rsday)?|Fri(?:day)?|Sat(?:urday)?|Sun(?:day)?)",
+    ),
+    ("YEAR", r"(?:\d\d){1,2}"),
+    ("HOUR", r"(?:2[0123]|[01]?[0-9])"),
+    ("MINUTE", r"(?:[0-5][0-9])"),
+    ("SECOND", r"(?:(?:[0-5]?[0-9]|60)(?:[:.,][0-9]+)?)"),
+    ("TIME", r"%{HOUR}:%{MINUTE}(?::%{SECOND})"),
+    ("DATE_US", r"%{MONTHNUM}[/-]%{MONTHDAY}[/-]%{YEAR}"),
+    ("DATE_EU", r"%{MONTHDAY}[./-]%{MONTHNUM}[./-]%{YEAR}"),
+    ("ISO8601_TIMEZONE", r"(?:Z|[+-]%{HOUR}(?::?%{MINUTE}))"),
+    ("ISO8601_SECOND", r"%{SECOND}"),
+    (
+        "TIMESTAMP_ISO8601",
+        r"%{YEAR}-%{MONTHNUM}-%{MONTHDAY}[T ]%{HOUR}:?%{MINUTE}(?::?%{SECOND})?%{ISO8601_TIMEZONE}?",
+    ),
+    ("DATE", r"%{DATE_US}|%{DATE_EU}"),
+    ("DATESTAMP", r"%{DATE}[- ]%{TIME}"),
+    ("TZ", r"(?:[APMCE][SD]T|UTC)"),
+    ("DATESTAMP_RFC822", r"%{DAY} %{MONTH} %{MONTHDAY} %{YEAR} %{TIME} %{TZ}"),
+    (
+        "DATESTAMP_RFC2822",
+        r"%{DAY}, %{MONTHDAY} %{MONTH} %{YEAR} %{TIME} %{ISO8601_TIMEZONE}",
+    ),
+    ("DATESTAMP_OTHER", r"%{DAY} %{MONTH} %{MONTHDAY} %{TIME} %{TZ} %{YEAR}"),
+    (
+        "DATESTAMP_EVENTLOG",
+        r"%{YEAR}%{MONTHNUM2}%{MONTHDAY}%{HOUR}%{MINUTE}%{SECOND}",
+    ),
+    ("HTTPDATE", r"%{MONTHDAY}/%{MONTH}/%{YEAR}:%{TIME} %{INT}"),
+    ("SYSLOGTIMESTAMP", r"%{MONTH} +%{MONTHDAY} %{TIME}"),
+    ("PROG", r"[\x21-\x5a\x5c\x5e-\x7e]+"),
+    ("SYSLOGPROG", r"%{PROG:program}(?:\[%{POSINT:pid}\])?"),
+    ("SYSLOGHOST", r"%{IPORHOST}"),
+    ("SYSLOGFACILITY", r"<%{NONNEGINT:facility}.%{NONNEGINT:priority}>"),
+    (
+        "LOGLEVEL",
+        r"(?:[Aa]lert|ALERT|[Tt]race|TRACE|[Dd]ebug|DEBUG|[Nn]otice|NOTICE|[Ii]nfo?(?:rmation)?|INFO?(?:RMATION)?|[Ww]arn?(?:ing)?|WARN?(?:ING)?|[Ee]rr?(?:or)?|ERR?(?:OR)?|[Cc]rit?(?:ical)?|CRIT?(?:ICAL)?|[Ff]atal|FATAL|[Ss]evere|SEVERE|EMERG(?:ENCY)?|[Ee]merg(?:ency)?)",
+    ),
+];
+
+/// A capture of a compiled expression: its regex group, the field it sets and the type it converts to.
+#[derive(Clone)]
+struct Capture {
+    group: String,
+    field: String,
+    typ: Option<String>,
+}
+
+pub struct Grok {
+    re: Regex,
+    captures: Vec<Capture>,
+}
+
+fn library() -> &'static HashMap<&'static str, &'static str> {
+    static LIB: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
+    LIB.get_or_init(|| LIBRARY.iter().copied().collect())
+}
+
+/// Expands `%{...}` references into a regex; `stack` holds the patterns being expanded (to find cycles).
+fn expand(
+    pattern: &str,
+    custom: &HashMap<String, String>,
+    captures: &mut Vec<Capture>,
+    stack: &mut Vec<String>,
+) -> Result<String, String> {
+    let mut out = String::new();
+    let mut rest = pattern;
+    while let Some(i) = rest.find("%{") {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 2..];
+        let Some(end) = after.find('}') else {
+            out.push_str(&rest[i..]);
+            rest = "";
+            break;
+        };
+        let spec = &after[..end];
+        rest = &after[end + 1..];
+        let mut parts = spec.splitn(3, ':');
+        let name = parts.next().unwrap_or_default();
+        let field = parts.next();
+        let typ = parts.next();
+        let body = custom
+            .get(name)
+            .map(String::as_str)
+            .or_else(|| library().get(name).copied())
+            .ok_or_else(|| format!("Unable to find pattern [{name}] in Grok's pattern dictionary"))?;
+        if stack.iter().any(|s| s == name) {
+            return Err(format!("circular reference in pattern [{name}][{}]", stack.join("=>")));
+        }
+        stack.push(name.to_string());
+        let inner = expand(body, custom, captures, stack)?;
+        stack.pop();
+        match field {
+            Some(f) => {
+                let group = format!("g{}", captures.len());
+                captures.push(Capture {
+                    group: group.clone(),
+                    field: f.to_string(),
+                    typ: typ.map(String::from),
+                });
+                out.push_str(&format!("(?P<{group}>{inner})"));
+            }
+            None => out.push_str(&format!("(?:{inner})")),
+        }
+    }
+    out.push_str(rest);
+    // regular named groups `(?<name>...)` capture too
+    Ok(out)
+}
+
+impl Grok {
+    pub fn compile(pattern: &str, custom: &HashMap<String, String>) -> Result<Arc<Grok>, String> {
+        static CACHE: OnceLock<Mutex<HashMap<String, Arc<Grok>>>> = OnceLock::new();
+        let key = format!("{pattern}\u{0}{:?}", {
+            let mut c: Vec<_> = custom.iter().collect();
+            c.sort();
+            c
+        });
+        let cache = CACHE.get_or_init(Default::default);
+        if let Some(g) = cache.lock().ok().and_then(|c| c.get(&key).cloned()) {
+            return Ok(g);
+        }
+        let mut captures = Vec::new();
+        let mut text = expand(pattern, custom, &mut captures, &mut Vec::new())?;
+        // Oniguruma's `(?<name>...)` is the regex crate's `(?P<name>...)`
+        let named = Regex::new(r"\(\?<([A-Za-z_][A-Za-z0-9_.\[\]@]*)>").map_err(|e| e.to_string())?;
+        let mut extra = Vec::new();
+        text = named
+            .replace_all(&text, |c: &regex::Captures| {
+                let group = format!("n{}", extra.len());
+                extra.push(Capture {
+                    group: group.clone(),
+                    field: c[1].to_string(),
+                    typ: None,
+                });
+                format!("(?P<{group}>")
+            })
+            .into_owned();
+        captures.extend(extra);
+        let re = Regex::new(&text).map_err(|e| e.to_string())?;
+        let g = Arc::new(Grok { re, captures });
+        if let Ok(mut c) = cache.lock() {
+            if c.len() > 1000 {
+                c.clear();
+            }
+            c.insert(key, g.clone());
+        }
+        Ok(g)
+    }
+
+    /// The fields a match of `text` sets, in capture order; `None` when it does not match.
+    pub fn captures(&self, text: &str) -> Option<Vec<(String, J)>> {
+        let m = self.re.captures(text)?;
+        let mut out: Vec<(String, J)> = Vec::new();
+        for c in &self.captures {
+            let Some(v) = m.name(&c.group) else { continue };
+            let v = v.as_str();
+            let value = match c.typ.as_deref() {
+                Some("int" | "long") => v.parse::<i64>().map(J::from).unwrap_or(J::Null),
+                Some("float" | "double") => v.parse::<f64>().map(|f| json!(f)).unwrap_or(J::Null),
+                Some("boolean") => J::Bool(v.eq_ignore_ascii_case("true")),
+                _ => J::String(v.to_string()),
+            };
+            // (a field named twice keeps its first value)
+            if !out.iter().any(|(f, _)| f == &c.field) {
+                out.push((c.field.clone(), value));
+            }
+        }
+        Some(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Grok;
+
+    #[test]
+    fn library_patterns() {
+        let none = Default::default();
+        let g = Grok::compile("%{IP:c} %{WORD:m} %{URIPATHPARAM:r} %{NUMBER:b:int}", &none).unwrap();
+        let caps = g.captures("55.3.244.1 GET /index.html?a=1 15824").unwrap();
+        assert_eq!(caps[0].1, "55.3.244.1");
+        assert_eq!(caps[3].1, 15824);
+        let g = Grok::compile("%{SYSLOGTIMESTAMP:t} %{SYSLOGHOST:h} %{SYSLOGPROG}:", &none).unwrap();
+        let caps = g.captures("Jan  2 03:04:05 host1 sshd[123]: ok").unwrap();
+        assert_eq!(caps.len(), 4);
+        assert!(Grok::compile("%{NOPE}", &none).is_err());
+        for (name, _) in super::LIBRARY {
+            assert!(Grok::compile(&format!("%{{{name}}}"), &none).is_ok(), "{name}");
+        }
+    }
+}

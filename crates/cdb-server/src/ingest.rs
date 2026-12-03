@@ -954,11 +954,167 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             }
             set(doc, opt_str(cfg, "target_field").unwrap_or(field), J::Array(a))?;
         }
+        "grok" => {
+            let field = need_str(kind, cfg, "field")?;
+            let Some(v) = read(doc, field, ignore_missing)? else {
+                return Ok(Step::Next);
+            };
+            let J::String(value) = v.clone() else {
+                return Err(failed(format!(
+                    "field [{field}] of type [{}] cannot be cast to [java.lang.String]",
+                    type_name(v)
+                )));
+            };
+            let custom = grok_definitions(cfg);
+            let patterns = cfg
+                .get("patterns")
+                .and_then(|p| p.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let mut matched = None;
+            for (i, p) in patterns.iter().enumerate() {
+                let g = crate::grok::Grok::compile(p.as_str().unwrap_or_default(), &custom).map_err(failed)?;
+                if let Some(caps) = g.captures(&value) {
+                    matched = Some((i, caps));
+                    break;
+                }
+            }
+            let Some((i, caps)) = matched else {
+                return Err(failed(format!(
+                    "Provided Grok expressions do not match field value: [{value}]"
+                )));
+            };
+            for (f, v) in caps {
+                set(doc, &f, v)?;
+            }
+            if flag(cfg, "trace_match", false) && patterns.len() > 1 {
+                set(doc, "_ingest._grok_match_index", J::String(i.to_string()))?;
+            }
+        }
+        "uri_parts" => {
+            let field = need_str(kind, cfg, "field")?;
+            let Some(v) = read(doc, field, ignore_missing)? else {
+                return Ok(Step::Next);
+            };
+            let original = text(v);
+            let mut parts = uri_parts(&original).ok_or_else(|| failed(format!("unable to parse URI [{original}]")))?;
+            if flag(cfg, "keep_original", true) {
+                parts.insert("original".into(), J::String(original.clone()));
+            }
+            set(doc, opt_str(cfg, "target_field").unwrap_or("url"), J::Object(parts))?;
+            if flag(cfg, "remove_if_successful", false) {
+                remove(doc, field);
+            }
+        }
         other => {
             return Err(bad(format!("No processor type exists with name [{other}]")));
         }
     }
     Ok(Step::Next)
+}
+
+fn grok_definitions(cfg: &J) -> std::collections::HashMap<String, String> {
+    cfg.get("pattern_definitions")
+        .and_then(|d| d.as_object())
+        .map(|o| o.iter().map(|(k, v)| (k.clone(), text(v))).collect())
+        .unwrap_or_default()
+}
+
+fn uri_path(path: &str, out: &mut serde_json::Map<String, J>) {
+    out.insert("path".into(), J::String(path.into()));
+    let last = path.rsplit('/').next().unwrap_or_default();
+    if let Some((_, ext)) = last.rsplit_once('.') {
+        if !ext.is_empty() {
+            out.insert("extension".into(), J::String(ext.into()));
+        }
+    }
+}
+
+/// The parts of a URI as the `uri_parts` processor gives them (ECS `url.*`).
+fn uri_parts(s: &str) -> Option<serde_json::Map<String, J>> {
+    let mut out = serde_json::Map::new();
+    let Some((scheme, rest)) = s.split_once("://") else {
+        // a relative reference: a path, with a query and a fragment
+        let (rest, fragment) = match s.split_once('#') {
+            Some((r, f)) => (r, Some(f)),
+            None => (s, None),
+        };
+        let (path, query) = match rest.split_once('?') {
+            Some((p, q)) => (p, Some(q)),
+            None => (rest, None),
+        };
+        if path.contains(':') || path.contains(' ') {
+            return None;
+        }
+        uri_path(path, &mut out);
+        if let Some(q) = query {
+            out.insert("query".into(), J::String(q.into()));
+        }
+        if let Some(f) = fragment {
+            out.insert("fragment".into(), J::String(f.into()));
+        }
+        return Some(out);
+    };
+    if scheme.is_empty()
+        || !scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        return None;
+    }
+    out.insert("scheme".into(), J::String(scheme.into()));
+    let (rest, fragment) = match rest.split_once('#') {
+        Some((r, f)) => (r, Some(f)),
+        None => (rest, None),
+    };
+    let (rest, query) = match rest.split_once('?') {
+        Some((r, q)) => (r, Some(q)),
+        None => (rest, None),
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    let (user_info, host) = match authority.rsplit_once('@') {
+        Some((u, h)) => (Some(u), h),
+        None => (None, authority),
+    };
+    let (domain, port) = if host.starts_with('[') {
+        // (an IPv6 address keeps its brackets)
+        let end = host.find(']')? + 1;
+        (&host[..end], host[end..].strip_prefix(':'))
+    } else {
+        match host.rsplit_once(':') {
+            Some((d, p)) => (d, Some(p)),
+            None => (host, None),
+        }
+    };
+    if domain.is_empty() {
+        return None;
+    }
+    out.insert("domain".into(), J::String(domain.into()));
+    if let Some(p) = port {
+        out.insert("port".into(), J::from(p.parse::<u64>().ok()?));
+    }
+    uri_path(path, &mut out);
+    if let Some(q) = query {
+        out.insert("query".into(), J::String(q.into()));
+    }
+    if let Some(f) = fragment {
+        out.insert("fragment".into(), J::String(f.into()));
+    }
+    if let Some(u) = user_info {
+        out.insert("user_info".into(), J::String(u.into()));
+        let (name, pw) = match u.split_once(':') {
+            Some((n, p)) => (n, Some(p)),
+            None => (u, None),
+        };
+        out.insert("username".into(), J::String(name.into()));
+        if let Some(p) = pw {
+            out.insert("password".into(), J::String(p.into()));
+        }
+    }
+    Some(out)
 }
 
 fn run_pipeline(pipeline: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
@@ -979,7 +1135,9 @@ fn run_pipeline(pipeline: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
     }
 }
 
-const KNOWN: [&str; 26] = [
+const KNOWN: [&str; 28] = [
+    "grok",
+    "uri_parts",
     "set",
     "remove",
     "rename",
@@ -1054,10 +1212,37 @@ fn validate(def: &J) -> EsResult<()> {
                 "fail" => &["message"],
                 "pipeline" => &["name"],
                 "foreach" => &["field", "processor"],
+                "grok" => &["field", "patterns"],
+                "uri_parts" => &["field"],
                 _ => &[],
             };
             if let Some(missing) = required.iter().find(|k| cfg.get(**k).is_none_or(|v| v.is_null())) {
-                return Err(bad(format!("[{missing}] required property is missing")).with_processor(kind));
+                let mut e = bad(format!("[{missing}] required property is missing"));
+                if kind == "grok" {
+                    e.extra.push(("property_name".into(), J::String(missing.to_string())));
+                }
+                return Err(e.with_processor(kind));
+            }
+            if kind == "grok" {
+                let custom = grok_definitions(cfg);
+                let patterns = cfg
+                    .get("patterns")
+                    .and_then(|p| p.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                if patterns.is_empty() {
+                    let mut e = bad("[patterns] List of patterns must not be empty");
+                    e.extra.push(("property_name".into(), J::String("patterns".into())));
+                    return Err(e.with_processor(kind));
+                }
+                for p in &patterns {
+                    let p = p.as_str().unwrap_or_default();
+                    if let Err(why) = crate::grok::Grok::compile(p, &custom) {
+                        let mut e = bad(format!("[patterns] Invalid regex pattern found in: [{p}]. {why}"));
+                        e.extra.push(("property_name".into(), J::String("patterns".into())));
+                        return Err(e.with_processor(kind));
+                    }
+                }
             }
             if let Some(c) = cfg.get("if").and_then(|x| x.as_str()) {
                 crate::painless::compile(c)?;

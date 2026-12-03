@@ -20,6 +20,7 @@ mod docapi;
 mod eql;
 mod error;
 mod geo;
+mod grok;
 mod hitfields;
 mod hll;
 mod hll_tables;

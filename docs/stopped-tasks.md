@@ -146,8 +146,11 @@ Left: making `geo_bounds` / `geo_centroid` print the reference's numbers (it agg
   sorting and `search_after`, `terms` / `rare_terms` / `significant_terms` / `cardinality` /
   `value_count` / `top_metrics`, `fields`; refused: `composite` / `multi_terms` sources, `top_hits` sorted
   on it, a custom sort `missing`, scripts.
-* Ingest processors: `grok`, `geoip`, `user_agent`, `fingerprint`, `uri_parts`, `community_id` and the others
-  listed in `compatibility.md`.
+* Ingest processors: `geoip` and `user_agent` (they need the MaxMind and uap-core databases), `fingerprint`,
+  `community_id`, `registered_domain` and the others listed in `compatibility.md`. `grok` is done (2026-12-03,
+  `grok.rs`, `scripts/compat/ingest-grok.txt`: the legacy pattern library without the composite log patterns
+  such as `COMBINEDAPACHELOG`, which are refused as unknown; look-arounds and atomic groups are dropped, since
+  the `regex` crate has none), and so is `uri_parts`.
 * Text analysis: the remaining language analyzers (seven exist), user dictionaries for `kuromoji` / `nori`, the ICU
   tokenizer on rare characters (about 8,700 code points differ).
 * Cluster mode: the top-level `knn` section is refused; `nested`, vectors and ingest were not run on several
