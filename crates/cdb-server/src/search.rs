@@ -1301,6 +1301,7 @@ fn key_sources(specs: &[SortSpec], ctx: &ShardCtx<'_>, st: &SegState) -> EsResul
                 let (keys, like, missing) = crate::nested::sort_keys(ctx, st, s, ns)?;
                 KeySrc::Nested(keys, like, missing)
             }
+            SortField::Field(name) if name == "_id" => return Err(id_fielddata()),
             SortField::Field(name) => match ctx.mapping.get(name) {
                 None => KeySrc::Missing(missing_num(s, false).unwrap_or(SK::S(None))),
                 Some(f) if f.nested.is_some() && crate::nested::sort_needs_context(ctx, f) => {
@@ -4184,4 +4185,11 @@ mod request_limit_tests {
         assert!(r.to_string().contains("minGram must be greater than zero"), "{r}");
         let _ = std::fs::remove_dir_all(dir);
     }
+}
+
+/// Sorting or aggregating on `_id`: ES keeps no field data for it (`indices.id_field_data.enabled` is false).
+pub fn id_fielddata() -> EsError {
+    EsError::illegal(
+        "Fielddata access on the _id field is disallowed, you can re-enable it by updating the dynamic cluster setting: indices.id_field_data.enabled",
+    )
 }

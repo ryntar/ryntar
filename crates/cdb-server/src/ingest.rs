@@ -1264,8 +1264,30 @@ fn validate(def: &J) -> EsResult<()> {
     check(o.get("on_failure"), "on_failure")
 }
 
+/// The time a document entered the pipeline, as Java prints a `ZonedDateTime`: the fraction of a second in
+/// groups of three digits, as many as it needs (ES's clock has nanoseconds).
+fn ingest_timestamp() -> String {
+    let d = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let ms = d.as_millis() as i64;
+    let base = crate::datemath::format_date(None, ms - ms.rem_euclid(1000), &crate::tz::Zone::UTC);
+    let head = base.split('.').next().unwrap_or(&base).trim_end_matches('Z');
+    let n = d.subsec_nanos();
+    let frac = if n == 0 {
+        String::new()
+    } else if n.is_multiple_of(1_000_000) {
+        format!(".{:03}", n / 1_000_000)
+    } else if n.is_multiple_of(1000) {
+        format!(".{:06}", n / 1000)
+    } else {
+        format!(".{n:09}")
+    };
+    format!("{head}{frac}Z")
+}
+
 fn new_doc(index: &str, id: Option<&str>, source: J) -> J {
-    let now = crate::datemath::format_date(None, crate::util::now_ms() as i64, &crate::tz::Zone::UTC);
+    let now = ingest_timestamp();
     let mut d = Map::new();
     d.insert("_index".into(), J::String(index.into()));
     d.insert("_id".into(), id.map_or(J::Null, |i| J::String(i.into())));

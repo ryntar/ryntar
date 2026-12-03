@@ -2463,6 +2463,9 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
         | Kind::IpPrefix { field, .. } => Some(field.as_str()),
         _ => None,
     };
+    if field_name == Some("_id") {
+        return Err(crate::search::id_fielddata());
+    }
     let field = field_name.and_then(|f| ctx.mapping.get(f)).cloned();
     if let Some(f) = &field {
         if f.ty.is_text() {

@@ -170,8 +170,10 @@ Left: making `geo_bounds` / `geo_centroid` print the reference's numbers (it agg
   tokenizer on rare characters (about 8,700 code points differ).
 * Cluster mode: the top-level `knn` section works (the coordinator finds each clause's nearest documents
   first and matches them by id with their scores), but a `query` beside it is scored with per-shard
-  statistics, where ES runs a DFS phase; `profile` of such a search is refused; `nested`, vectors and ingest were not run on several
-  nodes.
+  statistics, where ES runs a DFS phase; `profile` of such a search is refused. On a local three-node cluster (2026-12-04) the stand
+  matched 498/498, and `nested` queries, sorts and aggregations, vectors and ingest matched the single
+  node; ingest pipelines (named or the index's default / final) now run on the coordinator — before, a
+  cluster wrote documents without them.
 * Small response differences — mostly done (2026-12-03), checked against Elasticsearch with
   `scripts/compat/cmp.py` on the request files beside it: `GET _mapping/field`; `_field_caps` with
   `inference`, the full list of metadata fields, `filters`, `indices` of unmapped entries, parents of matched

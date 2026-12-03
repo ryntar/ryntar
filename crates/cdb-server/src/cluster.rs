@@ -3152,6 +3152,7 @@ fn parse_bulk(n: &Node, req: &Request, default_index: Option<&&str>) -> EsResult
     let mut pos = 0;
     // each index name is resolved (and auto-created) once per request, not once per operation
     let mut resolved: HashMap<String, EsResult<Arc<Index>>> = HashMap::new();
+    let ingest_any = req.param("pipeline").is_some() || crate::ingest::any_index_pipeline(&n.server);
     while let Some(line) = lines.next() {
         let meta: J = serde_json::from_slice(line)
             .map_err(|e| EsError::illegal(format!("Malformed action/metadata line [{}]: {e}", pos + 1)))?;
@@ -3159,7 +3160,7 @@ fn parse_bulk(n: &Node, req: &Request, default_index: Option<&&str>) -> EsResult
             .as_object()
             .and_then(|o| o.iter().next())
             .ok_or_else(|| EsError::illegal("Malformed action/metadata line"))?;
-        let idx = m
+        let mut idx = m
             .get("_index")
             .and_then(|x| x.as_str())
             .map(String::from)
@@ -3171,14 +3172,47 @@ fn parse_bulk(n: &Node, req: &Request, default_index: Option<&&str>) -> EsResult
                     "Validation Failed: 1: index is missing;",
                 )
             })?;
-        let id = m
+        let mut id = m
             .get("_id")
             .map(|x| x.as_str().map(String::from).unwrap_or_else(|| x.to_string()));
-        let src = match action.as_str() {
+        let mut src = match action.as_str() {
             "index" | "create" | "update" => lines.next().ok_or_else(|| EsError::illegal("The bulk request must be terminated by a newline [\\n]"))?.to_vec(),
             "delete" => vec![],
             other => return Err(EsError::illegal(format!("Malformed action/metadata line [{}], expected one of [create, delete, index, update] but found [{other}]", pos + 1))),
         };
+        // ingest pipelines run on the coordinator, before the document is routed to its shard
+        if matches!(action.as_str(), "index" | "create") && (ingest_any || m.get("pipeline").is_some()) {
+            let requested = m.get("pipeline").and_then(|p| p.as_str()).or(req.param("pipeline"));
+            match crate::ingest::apply(&n.server, requested, &idx, id.as_deref(), &src) {
+                Ok(crate::ingest::Ingested::Unchanged) => {}
+                Ok(crate::ingest::Ingested::Doc {
+                    index,
+                    id: new_id,
+                    source,
+                }) => {
+                    idx = index;
+                    id = new_id;
+                    src = source;
+                }
+                Ok(crate::ingest::Ingested::Dropped) => {
+                    errs.push((pos, action.clone(), json!({
+                        "_index": idx, "_id": id.as_deref().unwrap_or("auto-generated"), "_version": -3, "result": "noop",
+                        "_shards": {"total": 0, "successful": 0, "failed": 0}, "status": 200
+                    })));
+                    pos += 1;
+                    continue;
+                }
+                Err(e) => {
+                    errs.push((
+                        pos,
+                        action.clone(),
+                        crate::api::Server::item_err(&idx, id.as_deref().unwrap_or(""), &e),
+                    ));
+                    pos += 1;
+                    continue;
+                }
+            }
+        }
         let target = match resolved.get(&idx) {
             Some(r) => r.clone(),
             None => {
@@ -3246,15 +3280,33 @@ fn bulk(n: &Node, req: &Request, default_index: Option<&&str>) -> EsResult<Respo
 }
 
 fn single_write(n: &Node, req: &Request, idx: &str, id: Option<&&str>, create: bool) -> EsResult<Response> {
-    let index = write_index(n, idx)?;
+    // an ingest pipeline may rewrite the document, send it elsewhere or drop it
+    let mut target = (idx.to_string(), id.map(|s| s.to_string()));
+    let mut src = req.body.clone();
+    if req.param("pipeline").is_some() || crate::ingest::any_index_pipeline(&n.server) {
+        match crate::ingest::apply(&n.server, req.param("pipeline"), idx, id.copied(), &req.body)? {
+            crate::ingest::Ingested::Unchanged => {}
+            crate::ingest::Ingested::Doc { index, id, source } => {
+                target = (index, id);
+                src = source;
+            }
+            crate::ingest::Ingested::Dropped => {
+                return ok(json!({
+                    "_index": idx, "_id": target.1.as_deref().unwrap_or("auto-generated"), "_version": -3,
+                    "result": "noop", "_shards": {"total": 0, "successful": 0, "failed": 0}
+                }));
+            }
+        }
+    }
+    let index = write_index(n, &target.0)?;
     let create = create || req.param("op_type") == Some("create");
-    let id = id.map(|s| s.to_string()).unwrap_or_else(util::new_id);
+    let id = target.1.unwrap_or_else(util::new_id);
     let op = WOp {
         pos: 0,
         action: if create { "create" } else { "index" }.into(),
         index,
         id,
-        src: req.body.clone(),
+        src,
         retry: 0,
         cas: crate::api::Server::cas_param(req)?,
     };
