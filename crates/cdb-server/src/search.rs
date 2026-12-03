@@ -2968,6 +2968,7 @@ pub fn search_with(
 fn query_type(q: &Q) -> &'static str {
     match q {
         Q::MatchAll(_) | Q::IndexName { .. } => "MatchAllDocsQuery",
+        Q::Runtime { .. } => "StringScriptFieldTermQuery",
         Q::MatchNone => "MatchNoDocsQuery",
         Q::Term { .. } => "TermQuery",
         Q::Terms { .. } => "TermInSetQuery",

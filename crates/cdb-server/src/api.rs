@@ -2148,6 +2148,23 @@ impl Server {
         let t0 = Instant::now();
         let mut body = self.search_body(req)?;
         crate::rewrite::rewrite(self, &mut body, idx.copied())?;
+        let runtime = crate::runtime::rewrite(&mut body)?;
+        // runtime fields are computed from `_source`: it is read, and dropped again if not wanted
+        let keep_source = match body.get("_source") {
+            None | Some(J::Bool(true)) => true,
+            Some(J::Bool(false)) => false,
+            Some(_) if runtime.fields.is_empty() => true,
+            Some(_) => {
+                return Err(EsError::unsupported(
+                    "a [_source] filter together with runtime [fields]",
+                ))
+            }
+        };
+        if !runtime.fields.is_empty() {
+            if let Some(o) = body.as_object_mut() {
+                o.remove("_source");
+            }
+        }
         if let Some(i) = idx {
             self.cat().apply_alias_filters(i, &mut body);
         }
@@ -2218,7 +2235,7 @@ impl Server {
             format!("{}?{:?}", body, params)
         });
         // a request relative to `now` gives a different answer every millisecond: its text is not a cache key
-        let cache_key = cache_key.filter(|k| !crate::datemath::mentions_now(k));
+        let cache_key = cache_key.filter(|k| !crate::datemath::mentions_now(k) && runtime.fields.is_empty());
         // cache of the finished response: key — snapshot versions of all shards of the request + the request; a hit is served without reduction
         let resp_key = cache_key.as_ref().map(|k| {
             let mut s = String::with_capacity(k.len() + targets.len() * 40 + 2);
@@ -2238,6 +2255,13 @@ impl Server {
         }
         let (mut out, page) =
             search::search_cached(&targets, &sreq, &self.pool, cache_key).map_err(|e| shard_error(e, &targets))?;
+        let mapping_of = |name: &str| {
+            targets
+                .iter()
+                .find(|t| t.index.name == name)
+                .map(|t| std::sync::Arc::new(t.index.mapping().clone()))
+        };
+        crate::runtime::fill_hits(&mut out, &runtime, &mapping_of, keep_source)?;
         if let Some(ka) = scroll {
             let id = util::new_id();
             let mut scrolls = self
@@ -2446,6 +2470,7 @@ impl Server {
             .unwrap_or(json!({"match_all": {}}));
         let mut count_body = json!({"query": q, "size": 0, "track_total_hits": true, "sort": ["_doc"]});
         crate::rewrite::rewrite(self, &mut count_body, idx.copied())?;
+        crate::runtime::rewrite(&mut count_body)?;
         if let Some(i) = idx {
             self.cat().apply_alias_filters(i, &mut count_body);
         }

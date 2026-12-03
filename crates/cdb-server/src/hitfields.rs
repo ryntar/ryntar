@@ -734,6 +734,7 @@ pub fn describe(q: &Q) -> String {
     let bound = |v: &Option<J>| v.as_ref().map_or("*".to_string(), &text);
     match q {
         Q::MatchAll(_) | Q::IndexName { .. } => "*:*".into(),
+        Q::Runtime { field, .. } => format!("{}:runtime", field.name),
         Q::MatchNone => "MatchNoDocsQuery(\"\")".into(),
         Q::Term { field, value, .. } => format!("{field}:{}", text(value)),
         Q::Terms { field, values, .. } => {

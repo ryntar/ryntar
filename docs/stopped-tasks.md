@@ -105,8 +105,12 @@ Left: making `geo_bounds` / `geo_centroid` print the reference's numbers (it agg
 
 ## 3. Not started
 
-* APIs: suggesters (`term`, `phrase`, `completion`), data streams, ILM, rollover, `_sql`, `_eql`,
-  `runtime_mappings`. Filtered aliases are done (2026-12-03): the filter applies to search, `_count` and the
+* APIs: suggesters (`term`, `phrase`, `completion`), data streams, ILM, rollover, `_sql`, `_eql`.
+  `runtime_mappings` in part (2026-12-03, `runtime.rs`, `scripts/compat/runtime-fields.txt`): types
+  `keyword`, `long`, `double`, `boolean`, painless scripts with `emit`, `doc[...]` and `params`, or no
+  script (read from `_source`); `term`, `terms`, `range`, `exists`, `prefix`, `wildcard`, `match` queries
+  and `fields`. Refused: aggregations, sorting and other queries on runtime fields, `date` / `ip` /
+  `geo_point` / `composite` types, `runtime` in index mappings. Filtered aliases are done (2026-12-03): the filter applies to search, `_count` and the
   by-query APIs (an index reached directly or through an unfiltered alias is not filtered), queries on
   `_index` (`term`, `terms`, `prefix`, `wildcard`) work, `scripts/compat/filtered-aliases.txt`; left: errors
   inside `bool` clause arrays are not wrapped in `[bool] failed to parse field [...]`, and alias

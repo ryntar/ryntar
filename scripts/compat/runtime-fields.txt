@@ -1,0 +1,15 @@
+!DELETE /rt
+!PUT /rt {"mappings":{"properties":{"k":{"type":"keyword"},"n":{"type":"integer"},"t":{"type":"text","fields":{"raw":{"type":"keyword"}}}}}}
+!POST /_bulk?refresh=true {"index":{"_index":"rt","_id":"1"}}\n{"k":"a","n":1,"t":"Hello World"}\n{"index":{"_index":"rt","_id":"2"}}\n{"k":"b","n":7,"t":"Foo"}\n{"index":{"_index":"rt","_id":"3"}}\n{"k":"a","n":3}\n
+POST /rt/_search {"runtime_mappings":{"d":{"type":"long","script":"emit(doc['n'].value * 2)"}},"query":{"range":{"d":{"gte":5}}},"sort":[{"n":"asc"}]}
+POST /rt/_search {"runtime_mappings":{"d":{"type":"long","script":"emit(doc['n'].value * 2)"}},"query":{"term":{"d":14}},"fields":["d"]}
+POST /rt/_search {"runtime_mappings":{"u":{"type":"keyword","script":"emit(doc['k'].value.toUpperCase())"}},"query":{"terms":{"u":["A"]}},"fields":["u","k"],"sort":[{"n":"asc"}]}
+POST /rt/_search {"runtime_mappings":{"r":{"type":"keyword","script":"if (doc['t.raw'].size() > 0) { emit(doc['t.raw'].value) }"}},"query":{"exists":{"field":"r"}},"fields":["r"],"sort":[{"n":"asc"}],"_source":false}
+POST /rt/_search {"runtime_mappings":{"k2":{"type":"keyword"}},"query":{"prefix":{"k2":"b"}},"fields":["k2"]}
+POST /rt/_count {"runtime_mappings":{"d":{"type":"double","script":"emit(doc['n'].value / 2.0)"}},"query":{"range":{"d":{"lt":2}}}}
+POST /rt/_search {"runtime_mappings":{"d":{"type":"long","script":"emit(doc['n'].value)"}},"query":{"bool":{"filter":[{"wildcard":{"k":"a"}},{"range":{"d":{"gt":1}}}]}},"fields":["d"]}
+POST /rt/_search {"runtime_mappings":{"m":{"type":"keyword","script":"emit(params.p)","params":{"p":"x"}}},"query":{"match":{"m":"x"}},"size":0}
+POST /rt/_search {"runtime_mappings":{"m":{"type":"keyword","script":{"source":"emit(params.p)","params":{"p":"x"}}}},"query":{"match":{"m":"x"}},"size":0}
+POST /rt/_search {"runtime_mappings":{"d":{"type":"long","script":"emit(doc['missing'].value)"}},"query":{"exists":{"field":"d"}}}
+POST /rt/_search {"runtime_mappings":{"d":{"type":"long","script":"emit(doc['n'].value)"}},"size":0,"aggs":{"x":{"terms":{"field":"d"}}}}
+POST /rt/_search {"runtime_mappings":{"d":{"type":"long","script":"emit(doc['n'].value)"}},"sort":[{"d":"desc"}]}

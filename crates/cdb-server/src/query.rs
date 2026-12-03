@@ -86,6 +86,12 @@ pub enum Fuzz {
 pub enum Q {
     MatchAll(f32),
     MatchNone,
+    /// a query on a runtime field of the request (see `runtime`)
+    Runtime {
+        field: Arc<crate::runtime::RuntimeField>,
+        pred: Arc<crate::runtime::Pred>,
+        boost: f32,
+    },
     /// a query on `_index`: every document of a matching index, none of the others
     IndexName {
         names: Vec<String>,
@@ -756,6 +762,17 @@ fn parse_plain(v: &J) -> EsResult<Q> {
     Ok(match name.as_str() {
         "match_all" => Q::MatchAll(boost_of(body)),
         "match_none" => Q::MatchNone,
+        "__runtime" => {
+            let field = body["field"].as_str().unwrap_or("");
+            let kind = body["kind"].as_str().unwrap_or("");
+            let rf = crate::runtime::RuntimeField::parse(field, &body["def"])?;
+            let (pred, boost) = crate::runtime::Pred::parse(kind, &body["query"], field)?;
+            Q::Runtime {
+                field: Arc::new(rf),
+                pred: Arc::new(pred),
+                boost,
+            }
+        }
         "term" => {
             let (field, p) = single_field(name, body)?;
             match p {
@@ -1877,6 +1894,20 @@ impl<'a> ShardCtx<'a> {
             Q::MatchAll(b) => filt(all_rows(st), *b),
             Q::IndexName { names, pattern, boost } if Q::index_name_matches(names, pattern, &self.index.name) => {
                 filt(all_rows(st), *boost)
+            }
+            Q::Runtime { field, pred, boost } => {
+                let mut docs = RoaringBitmap::new();
+                let compiled = field.compile()?;
+                for row in 0..st.seg.rows {
+                    if !st.live(row) {
+                        continue;
+                    }
+                    let src: J = serde_json::from_slice(&st.seg.source(row)?).unwrap_or(J::Null);
+                    if pred.test(field, &field.values(&compiled, &src, self.mapping)?) {
+                        docs.insert(row);
+                    }
+                }
+                filt(docs, *boost)
             }
             Q::IndexName { .. } | Q::MatchNone => Res {
                 docs: RoaringBitmap::new(),

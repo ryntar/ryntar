@@ -63,7 +63,7 @@ impl V {
         }
     }
 
-    fn list(items: Vec<V>) -> V {
+    pub fn list(items: Vec<V>) -> V {
         V::List(Rc::new(RefCell::new(items)))
     }
 
@@ -751,6 +751,10 @@ impl Parser {
                         Expr::Static(w, name, vec![])
                     }
                 }
+                "emit" if self.is("(") => {
+                    self.i += 1;
+                    Expr::Static(String::new(), w, self.arguments()?)
+                }
                 _ => Expr::Var(w),
             },
             other => return Err(compile_err(format!("unexpected [{other:?}]"))),
@@ -1097,6 +1101,10 @@ impl Run {
                 V::Null if *safe => V::Null,
                 V::Map(m) => m.borrow().get(name).cloned().unwrap_or(V::Null),
                 V::List(l) if name == "length" => V::Int(l.borrow().len() as i64),
+                // the doc values of a field (`doc['f'].value`)
+                V::List(l) if name == "value" => l.borrow().first().cloned().ok_or_else(|| {
+                    err("A document doesn't have a value for a field! Use doc[<field>].size()==0 to check if a document is missing a field!")
+                })?,
                 V::Null => return Err(err(format!("cannot access field [{name}] of a null value"))),
                 other => return Err(err(format!("[{}] has no field [{name}]", other.type_name()))),
             },
@@ -1127,6 +1135,17 @@ impl Run {
             }
             Expr::Static(class, name, args) => {
                 let vals: Vec<V> = args.iter().map(|a| self.eval(a)).collect::<EsResult<_>>()?;
+                if class.is_empty() {
+                    // `emit(value)` of a runtime field script: the values go to the list the caller passed
+                    let Some(V::List(out)) = self.lookup(EMITTED) else {
+                        return Err(err("[emit] is only available in runtime field scripts"));
+                    };
+                    match vals.as_slice() {
+                        [v] => out.borrow_mut().push(v.clone()),
+                        _ => return Err(err("[emit] takes one value")),
+                    }
+                    return Ok(V::Null);
+                }
                 static_call(class, name, &vals)?
             }
             Expr::New(ty, args) => match ty.as_str() {
@@ -1322,6 +1341,7 @@ impl Run {
                 "indexOf" => V::Int(l.borrow().iter().position(|x| equal(x, &a[0])).map_or(-1, |i| i as i64)),
                 "size" | "length" => V::Int(l.borrow().len() as i64),
                 "isEmpty" => V::Bool(l.borrow().is_empty()),
+                "getValue" => l.borrow().first().cloned().unwrap_or(V::Null),
                 "get" => {
                     let l = l.borrow();
                     l[as_index(arg(0)?, l.len())?].clone()
@@ -1555,6 +1575,9 @@ fn static_call(class: &str, name: &str, a: &[V]) -> EsResult<V> {
         _ => return Err(err(format!("[{class}.{name}] is not available"))),
     })
 }
+
+/// The variable holding the values a runtime field script emits.
+pub const EMITTED: &str = "__emitted";
 
 impl Program {
     /// Runs the script with the given variables (`ctx`, `params`, ...) and returns what it returned. The

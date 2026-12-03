@@ -43,6 +43,7 @@ mod querystring;
 mod raft;
 mod ranges;
 mod rewrite;
+mod runtime;
 mod scorefn;
 mod script;
 mod search;
