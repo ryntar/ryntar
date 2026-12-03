@@ -110,7 +110,11 @@ Left: making `geo_bounds` / `geo_centroid` print the reference's numbers (it agg
   `index.lifecycle.*` settings are refused; `in_use_by` is always empty.
 * APIs: the `phrase` suggester (`completion` and `term` are done, 2026-12-03, `suggest.rs`,
   `scripts/compat/completion.txt`, `term-suggest.txt`; refused: completion `fuzzy`, `regex`, `contexts`,
-  analyzers other than `simple`; `term` on keyword fields), `_eql`.
+  analyzers other than `simple`; `term` on keyword fields).
+  `_eql` in part (2026-12-03, `eql.rs`, `scripts/compat/eql.txt`): event queries (`<category> where`, `any
+  where`) with `==`, `!=`, `<`..`>=`, `:`, `in`, `not in`, `and`, `or`, `not`, `null`; `| head`, `| tail`;
+  `size`, `filter`, `timestamp_field`, `event_category_field`. Refused: sequences, samples, functions, other
+  pipes, `~` operators, `like`, `regex`, async options.
   `_sql` in part (2026-12-03, `sql.rs`, `scripts/compat/sql.txt`): `SELECT` of columns, `*` and `COUNT`/`SUM`/
   `AVG`/`MIN`/`MAX` (`COUNT(DISTINCT)`), `WHERE` (comparisons, `AND`/`OR`/`NOT`, `IS NULL`, `LIKE`, `IN`,
   `BETWEEN`, `MATCH`, `QUERY`), `GROUP BY` columns, `HAVING`, `ORDER BY`, `LIMIT`; formats json, txt, csv.
