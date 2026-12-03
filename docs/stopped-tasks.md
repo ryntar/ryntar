@@ -168,7 +168,9 @@ Left: making `geo_bounds` / `geo_centroid` print the reference's numbers (it agg
   brazilian, and the Snowball languages rust-stemmers lacks (catalan, basque, armenian, irish, estonian,
   lithuanian, serbian), which are refused; user dictionaries for `kuromoji` / `nori`, the ICU
   tokenizer on rare characters (about 8,700 code points differ).
-* Cluster mode: the top-level `knn` section is refused; `nested`, vectors and ingest were not run on several
+* Cluster mode: the top-level `knn` section works (the coordinator finds each clause's nearest documents
+  first and matches them by id with their scores), but a `query` beside it is scored with per-shard
+  statistics, where ES runs a DFS phase; `profile` of such a search is refused; `nested`, vectors and ingest were not run on several
   nodes.
 * Small response differences — mostly done (2026-12-03), checked against Elasticsearch with
   `scripts/compat/cmp.py` on the request files beside it: `GET _mapping/field`; `_field_caps` with

@@ -3419,6 +3419,9 @@ fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
     let t0 = Instant::now();
     let mut b = n.server.search_body(req)?;
     crate::rewrite::rewrite(&n.server, &mut b, idx.copied())?;
+    if b.get("knn").is_some_and(|k| !k.is_null()) {
+        knn_by_id(n, req, idx, &mut b)?;
+    }
     let pit = b.get("pit").cloned();
     if let Some(o) = b.as_object_mut() {
         o.remove("pit");
@@ -3480,6 +3483,79 @@ fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
         out["pit_id"] = p["id"].clone();
     }
     ok(crate::api::with_took_first(out, t0))
+}
+
+/// The `knn` section of a search in cluster mode. The segments of the shards are on other nodes, so each
+/// clause first finds its `k` nearest documents over all shards (as a `knn` query, whose shards each return
+/// their own nearest `k`), and the section becomes a query that matches these documents by index and id,
+/// each scored with its similarity (`constant_score` keeps the f32 score exactly), added to `query`.
+fn knn_by_id(n: &Node, req: &Request, idx: Option<&&str>, b: &mut J) -> EsResult<()> {
+    if b.get("profile") == Some(&J::Bool(true)) {
+        return Err(EsError::unsupported(
+            "[profile] of a search with a [knn] section in cluster mode",
+        ));
+    }
+    let size = b.get("size").and_then(|s| s.as_u64()).unwrap_or(10) as usize;
+    let with_query = b.get("query").is_some();
+    // (checks the section as the single-node search does)
+    crate::vectors::parse_section(&b["knn"], size, with_query)?;
+    let clauses: Vec<J> = match b.get_mut("knn").map(J::take) {
+        Some(J::Array(a)) => a,
+        Some(one) => vec![one],
+        None => vec![],
+    };
+    let params: Vec<(String, String)> = req.query.iter().filter(|(k, _)| k != "scroll").cloned().collect();
+    let mut should = Vec::new();
+    for mut c in clauses {
+        let name = c.as_object_mut().and_then(|o| o.remove("_name"));
+        let k = c.get("k").and_then(|k| k.as_u64()).map_or(size, |k| k as usize);
+        c["k"] = json!(k);
+        let sub = json!({"size": k, "_source": false, "track_total_hits": false, "query": {"knn": c}});
+        let sreq = SearchReq::parse(&sub, &params)?;
+        let exec = Remote {
+            node: n,
+            shards: n.rshards(idx.copied().unwrap_or("_all"), req)?,
+            body: sub,
+            params: params.clone(),
+            used: Mutex::new(HashMap::new()),
+        };
+        let out = search::search_with(&exec, &sreq, &n.server.pool, false)?.0;
+        let each: Vec<J> = out["hits"]["hits"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|h| {
+                json!({"constant_score": {
+                    "filter": {"bool": {"filter": [{"ids": {"values": [h["_id"]]}}, {"term": {"_index": h["_index"]}}]}},
+                    "boost": h["_score"]}})
+            })
+            .collect();
+        let mut q = json!({"bool": {"should": each}});
+        if each_is_empty(&q) {
+            q = json!({"match_none": {}});
+        }
+        if let Some(name) = name {
+            q = json!({"bool": {"must": [q], "_name": name}});
+        }
+        should.push(q);
+    }
+    if let Some(o) = b.as_object_mut() {
+        o.remove("knn");
+        if let Some(q) = o.remove("query") {
+            should.push(q);
+        }
+        let query = if should.len() == 1 {
+            should.pop().unwrap_or(J::Null)
+        } else {
+            json!({"bool": {"should": should}})
+        };
+        o.insert("query".into(), query);
+    }
+    Ok(())
+}
+
+fn each_is_empty(q: &J) -> bool {
+    q["bool"]["should"].as_array().is_some_and(|a| a.is_empty())
 }
 
 impl RShard {
