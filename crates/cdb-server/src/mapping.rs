@@ -357,7 +357,7 @@ impl Mapping {
             .unwrap_or("standard")
             .to_string();
         Ok(Some(match t {
-            "keyword" | "constant_keyword" | "wildcard" | "completion" => FType::Keyword {
+            "keyword" | "constant_keyword" | "wildcard" | "completion" | "join" => FType::Keyword {
                 ignore_above: v.get("ignore_above").and_then(|x| x.as_u64()).map(|x| x as usize),
             },
             "text" | "match_only_text" => FType::Text {
@@ -704,8 +704,25 @@ impl Mapping {
                     };
                     self.add_field(&path, ty, &path, 0)?;
                     self.apply_options(&path, v)?;
-                    if matches!(declared_type, "flattened" | "rank_features" | "histogram") {
+                    if matches!(declared_type, "flattened" | "rank_features" | "histogram" | "join") {
                         self.flattened.insert(path.clone());
+                    }
+                    if declared_type == "join" {
+                        crate::join::check_mapping(&path, v)?;
+                        if let Some(f) = self.fields.get_mut(&path) {
+                            f.extra
+                                .entry("eager_global_ordinals".to_string())
+                                .or_insert(J::Bool(true));
+                        }
+                        // the parent ids of children, per parent relation
+                        let parents: Vec<String> = self
+                            .fields
+                            .get(&path)
+                            .map(|f| crate::join::relations(f).into_iter().map(|(p, _)| p).collect())
+                            .unwrap_or_default();
+                        for p in parents {
+                            self.flattened_key(&format!("{path}#{p}"), &path)?;
+                        }
                     }
                     if sayt {
                         for (suffix, sh) in [("._2gram", 2u8), ("._3gram", 3), ("._index_prefix", 255)] {

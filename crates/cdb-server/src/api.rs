@@ -1719,6 +1719,7 @@ impl Server {
             Option<(u64, u64)>,
         );
         let mut ops: Vec<Op> = Vec::new();
+        let mut routed: Vec<bool> = Vec::new();
         // (position of the action, its `pipeline`)
         let mut op_pipelines: Vec<(usize, String)> = Vec::new();
         // documents rewritten by a pipeline: (index, id, source); the actions borrow the sources from here
@@ -1758,6 +1759,7 @@ impl Server {
             if let Some(p) = m.get("pipeline").and_then(|x| x.as_str()) {
                 op_pipelines.push((ops.len(), p.to_string()));
             }
+            routed.push(m.get("routing").or(m.get("_routing")).is_some() || req.param("routing").is_some());
             ops.push((action.clone(), idx, id, src, retry, Self::cas_meta(m)?));
         }
         // ingest pipelines: named in the request, in an action, or set on an index. Most requests have none,
@@ -1823,6 +1825,7 @@ impl Server {
                                     "[1:1] failed to parse: root must be an object",
                                 ));
                             }
+                            crate::join::routing_check(&index, &v, routed[i])?;
                             Some(index.parse_doc(&v)?)
                         }
                         _ => None,
@@ -1988,6 +1991,9 @@ impl Server {
             create || target.1.is_none(),
             Some(rewritten.as_deref().unwrap_or(&req.body)),
         )?;
+        if let Ok(doc) = serde_json::from_slice::<J>(rewritten.as_deref().unwrap_or(&req.body)) {
+            crate::join::routing_check(&index, &doc, req.param("routing").is_some())?;
+        }
         let (id, o) = self.do_index(
             &index,
             target.1,
@@ -2210,7 +2216,15 @@ impl Server {
     fn search(&self, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
         let t0 = Instant::now();
         let mut body = self.search_body(req)?;
-        crate::rewrite::rewrite(self, &mut body, idx.copied())?;
+        // (a query the rewrite refuses fails on the shards, as in Elasticsearch: reported once they are known)
+        let rewritten = crate::rewrite::rewrite(self, &mut body, idx.copied());
+        if let Err(e) = rewritten {
+            if e.typ != "query_shard_exception" {
+                return Err(e);
+            }
+            let targets = self.targets(idx.copied().unwrap_or("_all"), req)?;
+            return Err(shard_error(e, &targets));
+        }
         let runtime = crate::runtime::rewrite(&mut body)?;
         let suggest = body.as_object_mut().and_then(|o| o.remove("suggest"));
         // a request with suggestions and no query finds no hits (Elasticsearch runs only the suggesters)
@@ -2544,7 +2558,13 @@ impl Server {
             .or_else(|| body.get("query").cloned())
             .unwrap_or(json!({"match_all": {}}));
         let mut count_body = json!({"query": q, "size": 0, "track_total_hits": true, "sort": ["_doc"]});
-        crate::rewrite::rewrite(self, &mut count_body, idx.copied())?;
+        if let Err(e) = crate::rewrite::rewrite(self, &mut count_body, idx.copied()) {
+            if e.typ != "query_shard_exception" {
+                return Err(e);
+            }
+            let targets = self.targets(idx.copied().unwrap_or("_all"), req)?;
+            return Err(shard_error(e, &targets));
+        }
         crate::runtime::rewrite(&mut count_body)?;
         if let Some(i) = idx {
             self.cat().apply_alias_filters(i, &mut count_body);

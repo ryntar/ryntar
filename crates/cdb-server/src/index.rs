@@ -1823,6 +1823,17 @@ impl Index {
             Some("rank_features") => return self.index_rank_features(root, v, out),
             // (an object that is one value)
             Some("histogram") => return self.index_value(root, v, out),
+            Some("join") => {
+                let def = self.mapping().get(root).cloned();
+                if let Some(def) = def {
+                    let (name, parent) = crate::join::values(&def, v)?;
+                    self.index_value(root, &J::String(name), out)?;
+                    if let Some((field, id)) = parent {
+                        self.index_value(&field, &J::String(id), out)?;
+                    }
+                }
+                return Ok(());
+            }
             _ => {}
         }
         fn leaves(prefix: &str, v: &J, out: &mut Vec<(String, J)>) {

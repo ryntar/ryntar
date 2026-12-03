@@ -32,8 +32,10 @@ fn mentions(body: &J) -> bool {
     fn walk(v: &J) -> bool {
         match v {
             J::Object(o) => o.iter().any(|(k, x)| {
-                matches!(k.as_str(), "more_like_this" | "indexed_shape")
-                    || (k == "terms" && x.as_object().is_some_and(|t| t.values().any(|f| f.is_object())))
+                matches!(
+                    k.as_str(),
+                    "more_like_this" | "indexed_shape" | "has_child" | "has_parent" | "parent_id"
+                ) || (k == "terms" && x.as_object().is_some_and(|t| t.values().any(|f| f.is_object())))
                     || walk(x)
             }),
             J::Array(a) => a.iter().any(walk),
@@ -119,6 +121,19 @@ fn query(srv: &Server, v: &mut J, default_index: Option<&str>, depth: usize) -> 
             for x in a {
                 query(srv, x, default_index, depth + 1)?;
             }
+        }
+        J::Object(o)
+            if o.len() == 1
+                && o.keys()
+                    .any(|k| matches!(k.as_str(), "has_child" | "has_parent" | "parent_id")) =>
+        {
+            let (k, x) = o.iter().next().map(|(k, x)| (k.clone(), x.clone())).unwrap_or_default();
+            let target = default_index.unwrap_or("_all");
+            *v = match k.as_str() {
+                "has_child" => crate::join::has_child(srv, target, &x)?,
+                "has_parent" => crate::join::has_parent(srv, target, &x)?,
+                _ => crate::join::parent_id(srv, target, &x)?,
+            };
         }
         J::Object(o) => {
             for (k, x) in o.iter_mut() {

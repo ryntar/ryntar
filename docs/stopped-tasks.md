@@ -135,7 +135,12 @@ Left: making `geo_bounds` / `geo_centroid` print the reference's numbers (it agg
   `_index` (`term`, `terms`, `prefix`, `wildcard`) work, `scripts/compat/filtered-aliases.txt`; left: errors
   inside `bool` clause arrays are not wrapped in `[bool] failed to parse field [...]`, and alias
   `routing` is not applied.
-* Field types: `join` (with `has_child` / `has_parent`), `percolator`. `rank_features` is done
+* Field types: `percolator`. `join` in part (2026-12-03, `join.rs`, `scripts/compat/join.txt`): relations,
+  checks at indexing (routing required for children), `has_child` (all score modes, `min_children` /
+  `max_children`), `has_parent` (`score`), `parent_id`, rewritten on the coordinator over at most 10,000 inner
+  matches (more is refused). Refused: `inner_hits`, the `children` / `parent` aggregations. Differences: the
+  hidden `<field>#<parent>` field holds only children's parent ids (Elasticsearch adds each parent's own id,
+  so `parent_id` scores can differ); custom routing is not stored, so hits have no `_routing`. `rank_features` is done
   (2026-12-03, `scripts/compat/rank-features-histogram.txt`: each feature is a hidden `rank_feature` field).
   `histogram` in part: validated and kept in `_source`, `exists` works, other queries refused as in ES;
   its aggregations and sorting are refused. Indexing errors of both report position `[1:1]`. `rank_feature` is done (2026-12-03,

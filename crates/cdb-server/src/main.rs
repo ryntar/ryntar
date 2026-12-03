@@ -29,6 +29,7 @@ mod ilm;
 mod index;
 mod ingest;
 mod ip;
+mod join;
 mod kuromoji;
 mod lattice;
 mod mapping;
