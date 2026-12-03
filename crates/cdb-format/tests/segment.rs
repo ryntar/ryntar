@@ -169,6 +169,28 @@ fn verify(seg: &SegmentReader, c: &Cols) -> Result<()> {
         .count();
     assert!(fp < 100, "bloom: {fp} false positives out of 2000");
     assert!(seg.dict_get(&mu, n as u32).is_err());
+    // many keys at once, sorted, with absent ones among them: the same codes as one lookup per key
+    for (col, step) in [(&mu, 1usize), (&mu, 3), (&mu, 997), (&mk, 1), (&mk, 2)] {
+        let mut keys: Vec<Vec<u8>> = vec![b"".to_vec(), b"zzz-missing".to_vec(), vec![0xff; 4]];
+        let count = col.kw.unwrap().dict_count as usize;
+        for code in (0..count).step_by(step) {
+            let k = seg.dict_get(col, code as u32)?.to_vec();
+            let mut absent = k.clone();
+            absent.push(0);
+            keys.push(k);
+            keys.push(absent);
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        let refs: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
+        let mut expect = Vec::new();
+        for k in &refs {
+            if let Some(code) = seg.dict_lookup(col, k)? {
+                expect.push(code);
+            }
+        }
+        assert_eq!(seg.dict_lookup_sorted(col, &refs)?, expect, "step {step}");
+    }
     Ok(())
 }
 

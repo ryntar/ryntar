@@ -968,6 +968,36 @@ impl SegmentReader {
         Ok((within < ch.len() && ch.get(within) == key).then_some((c * DICT_CHUNK + within) as u32))
     }
 
+    /// The codes of many keys, given sorted and distinct, in their order (keys that are absent are left out):
+    /// one walk through the dictionary from the previous key's place instead of a search from the start per
+    /// key, without the Bloom filter (a miss costs a comparison or two here).
+    pub fn dict_lookup_sorted(&self, meta: &ColumnMeta, keys: &[&[u8]]) -> Result<Vec<u32>> {
+        let idx = self.dict_index(meta)?;
+        let n = idx.first.len();
+        let mut out = Vec::with_capacity(keys.len());
+        // the chunk of the previous key and the place in it after that key
+        let mut cur: Option<(usize, Arc<StrVec>)> = None;
+        let (mut c, mut within) = (0usize, 0usize);
+        for &key in keys {
+            // the last chunk whose first value is ≤ the key
+            let pp = gallop(c, n, |i| idx.first.get(i) <= key);
+            if pp == 0 {
+                continue;
+            }
+            if pp - 1 != c || cur.is_none() {
+                c = pp - 1;
+                cur = Some((c, self.dict_chunk(meta, &idx, c)?));
+                within = 0;
+            }
+            let Some((_, ch)) = cur.as_ref() else { continue };
+            within = gallop(within, ch.len(), |i| ch.get(i) < key);
+            if within < ch.len() && ch.get(within) == key {
+                out.push((c * DICT_CHUNK + within) as u32);
+            }
+        }
+        Ok(out)
+    }
+
     /// Bloom filter check; `None` — there is no filter.
     pub fn bloom_may_contain(&self, meta: &ColumnMeta, key_bytes: &[u8]) -> Result<Option<bool>> {
         let kw = Self::kw(meta)?;
@@ -1027,6 +1057,21 @@ impl SegmentReader {
         self.cache.insert(key, bm.clone(), 32 + bm.serialized_size());
         Ok(Some(bm))
     }
+}
+
+/// `partition_point` over `[from, n)` that probes `from`, `from + 1`, `from + 3`, … before the binary search:
+/// cheap when the answer is near `from`, as for a sorted run of keys.
+fn gallop(from: usize, n: usize, pred: impl Fn(usize) -> bool) -> usize {
+    let (mut lo, mut step) = (from, 1);
+    while lo < n && pred(lo) {
+        let next = lo + step;
+        if next >= n || !pred(next) {
+            return lo + 1 + partition_point(next.min(n) - lo - 1, |i| pred(lo + 1 + i));
+        }
+        lo = next;
+        step *= 2;
+    }
+    lo
 }
 
 fn partition_point(n: usize, pred: impl Fn(usize) -> bool) -> usize {

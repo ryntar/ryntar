@@ -394,14 +394,22 @@ impl SegmentView {
         match meta.ty {
             ColType::Keyword => {
                 let mut codes: Vec<i64> = Vec::new();
-                for v in values {
-                    if let Some(code) = v
-                        .as_bytes()
-                        .map(|b| self.reader.dict_lookup(&meta, b))
-                        .transpose()?
-                        .flatten()
-                    {
-                        codes.push(code as i64);
+                if values.len() > 64 {
+                    // many terms: one sorted walk through the dictionary
+                    let mut keys: Vec<&[u8]> = values.iter().filter_map(|v| v.as_bytes()).collect();
+                    keys.sort_unstable();
+                    keys.dedup();
+                    codes.extend(self.reader.dict_lookup_sorted(&meta, &keys)?.into_iter().map(i64::from));
+                } else {
+                    for v in values {
+                        if let Some(code) = v
+                            .as_bytes()
+                            .map(|b| self.reader.dict_lookup(&meta, b))
+                            .transpose()?
+                            .flatten()
+                        {
+                            codes.push(code as i64);
+                        }
                     }
                 }
                 codes.sort_unstable();
@@ -469,6 +477,25 @@ impl SegmentView {
     /// Rows where the integer value (or dictionary code) is in a sorted list.
     fn scan_codes(&self, meta: &ColumnMeta, want: &[i64], restrict: Option<&RoaringBitmap>) -> Result<RoaringBitmap> {
         let (lo, hi) = (want[0], want[want.len() - 1]);
+        // a large set over a moderate span of codes: a bit per code instead of a binary search per row
+        let span = hi.checked_sub(lo).map(|d| d as u64 + 1).unwrap_or(u64::MAX);
+        let bits: Option<Vec<u64>> = (want.len() > 64 && span <= 1 << 26).then(|| {
+            let mut b = vec![0u64; (span as usize).div_ceil(64)];
+            for w in want {
+                let i = (w - lo) as usize;
+                b[i / 64] |= 1 << (i % 64);
+            }
+            b
+        });
+        let has = |v: i64| match &bits {
+            Some(b) => {
+                v >= lo && v <= hi && {
+                    let i = (v - lo) as usize;
+                    b[i / 64] >> (i % 64) & 1 == 1
+                }
+            }
+            None => want.binary_search(&v).is_ok(),
+        };
         self.scan_blocks(
             meta,
             restrict,
@@ -480,7 +507,7 @@ impl SegmentView {
             |mn, mx| mn == mx && want.binary_search(&(mn as i64)).is_ok(),
             |blk, sc| {
                 if let Some(c) = blk.const_i64() {
-                    return Ok(Bitmap::new(blk.rows(), want.binary_search(&c).is_ok()));
+                    return Ok(Bitmap::new(blk.rows(), has(c)));
                 }
                 blk.decode_i64(&mut sc.i)?;
                 let vals = &sc.i;
@@ -488,10 +515,10 @@ impl SegmentView {
                     let w = want[0];
                     Bitmap::from_fn(vals.len(), |i| vals[i] == w)
                 } else {
-                    Bitmap::from_fn(vals.len(), |i| want.binary_search(&vals[i]).is_ok())
+                    Bitmap::from_fn(vals.len(), |i| has(vals[i]))
                 })
             },
-            |blk, i| Ok(blk.get_i64(i)?.is_some_and(|v| want.binary_search(&v).is_ok())),
+            |blk, i| Ok(blk.get_i64(i)?.is_some_and(has)),
         )
     }
 

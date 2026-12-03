@@ -2869,7 +2869,10 @@ impl<'a> ShardCtx<'a> {
                 None
             };
             // postings are sorted: the map is built in a single pass
-            docs = RoaringBitmap::from_sorted_iter(p.docs.iter().copied().filter(|d| st.live(*d))).unwrap_or_default();
+            docs = postings_bitmap(&p.docs, rows);
+            if let Some(dead) = st.deletes.as_deref() {
+                docs -= dead;
+            }
             if let (Some(s), Some(sim)) = (scores.as_mut(), sim.as_ref()) {
                 for (i, &d) in p.docs.iter().enumerate() {
                     s[d as usize] = sim.score(p.freqs[i] as f32, tf.norms[d as usize]);
@@ -4269,6 +4272,35 @@ pub fn highlight_terms(q: &Q, field: &str, ctx: &ShardCtx<'_>, out: &mut Vec<Str
         _ => {}
     }
     Ok(())
+}
+
+/// The bitmap of a sorted postings list. A dense list (a common term) is laid out as bits first and converted
+/// container by container: inserting millions of rows one by one cost most of a `match` on such a term.
+fn postings_bitmap(docs: &[u32], rows: u32) -> RoaringBitmap {
+    if (docs.len() as u64) * 64 < rows as u64 {
+        return RoaringBitmap::from_sorted_iter(docs.iter().copied()).unwrap_or_default();
+    }
+    let mut bytes = vec![0u8; (rows as usize).div_ceil(8)];
+    for &d in docs {
+        bytes[d as usize / 8] |= 1 << (d % 8);
+    }
+    RoaringBitmap::from_lsb0_bytes(0, &bytes)
+}
+
+#[cfg(test)]
+mod postings_bitmap_tests {
+    use super::postings_bitmap;
+
+    #[test]
+    fn dense_and_sparse_lists_give_the_same_rows() {
+        for rows in [1u32, 63, 64, 1000, 70_000, 200_003] {
+            for step in [1u32, 2, 7, 100, 5000] {
+                let docs: Vec<u32> = (0..rows).step_by(step as usize).collect();
+                let got: Vec<u32> = postings_bitmap(&docs, rows).iter().collect();
+                assert_eq!(got, docs, "rows {rows} step {step}");
+            }
+        }
+    }
 }
 
 #[cfg(test)]

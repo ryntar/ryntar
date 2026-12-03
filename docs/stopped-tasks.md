@@ -18,7 +18,7 @@ requests.
   percentile service time) on 25 of 30 operations. Earlier runs the same day: 5 of 30 (first run, 5,157 s),
   then 13 of 30 after the first round of fixes below. Now: the sorts 1.9-7x faster (2-12 ms vs 7-29 ms) apart
   from the two below, `default` 1.8 vs 4.2 ms, `term` 1.5 vs 3.4 ms, `scroll` 102 vs 187 ms, the script
-  queries 1.2-2.7x, `country_agg_*` 2.4x. Still slower: `large_terms` and its variants (107-112 ms vs
+  queries 1.2-2.7x, `country_agg_*` 2.4x. Still slower then (fixed in the third round below): `large_terms` and its variants (107-112 ms vs
   92-100 ms), `sort_country_code_no_can_match_shortcut` (10.4 vs 10.1 ms), bulk indexing (107k vs 129k
   docs/s; `index-append` p90 636 vs 583 ms).
 * Search fixes found with that run (2026-12-03), each checked old binary against new on the full geonames
@@ -59,6 +59,29 @@ requests.
   index/create operations takes each shard's lock once for its documents (→ 106.5k). Bulk responses
   identical to the old binary on duplicate ids, `create` conflicts, CAS and parse errors. Left: JSON parsing
   into `serde_json::Value` and the per-key mapping lookups in `parse_into`.
+* Third round (2026-12-03, binary against binary on the same data; not yet a full Rally run). All five
+  operations that were still slower now beat Elasticsearch:
+  - Bulk indexing 107k → 364k docs/s (Rally `index-append` alone on an empty server, 11.4M documents in 34 s
+    instead of 106 s; p90 service time 621 → 328 ms; Elasticsearch 129k / 583 ms). The track's 70 s warm-up
+    is now longer than the whole task, so the figures come from a copy of the track with a 10 s warm-up. The
+    cause was not JSON parsing: every key of every document read the mapping lock three to five times, and
+    with all cores parsing they contended on the lock's counter (60% of the parse in the profile). A document
+    whose keys are all mapped fields or objects — no `copy_to`, alias, range, vector, nested or flattened —
+    is now parsed under one read of the mapping (`Index::parse_known`); anything else falls back to the old
+    path, which may extend the mapping.
+  - `large_terms` 116 → 45 ms p90, `large_filtered_terms` 116 → 50 ms, `large_prohibited_terms` 118 → 51 ms
+    (Elasticsearch 92-100 ms). The 45,000 terms were looked up in the dictionary one by one from the start
+    (Bloom filter, then about 23 scattered comparisons each, on every shard); with more than 64 terms they
+    are sorted and found in one walk that gallops from the previous term's place
+    (`SegmentReader::dict_lookup_sorted`). The block scan tested each row by a binary search over the codes;
+    a large set over a moderate span of codes is now a bitset (`scan_codes`).
+  - `sort_country_code_no_can_match_shortcut` 10.5 → 5.9 ms p90 (Elasticsearch 10.1 ms): the postings of a
+    common term (`america`) were inserted into a roaring bitmap row by row; a dense list is now laid out as
+    bits and converted container by container (`postings_bitmap` in `query.rs`), deletes subtracted at once.
+  Latencies with a request every 0.5 s on one keep-alive connection, after force-merge. Responses identical
+  between the old and new binary on the full geonames index with and without 5.2M deleted documents, and on
+  bulk edge cases (duplicate ids, `create` conflicts, CAS, parse and type errors, dynamic mapping, `copy_to`,
+  `null_value`, nested, flattened, disabled objects); stand 498/498.
 * Not done: full runs of the other tracks. `docs/rally/geonames-es.md` is the Elasticsearch
   side (5,731 s). Fix the merge policy (3a) first, or the numbers will be distorted.
 * How to run: start the server on an empty data directory, then

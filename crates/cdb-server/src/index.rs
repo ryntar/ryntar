@@ -1425,6 +1425,9 @@ impl Index {
                 "[1:1] failed to parse: root must be an object",
             ));
         };
+        if let Some(out) = self.parse_known(root)? {
+            return Ok(out);
+        }
         let mut out = ParsedDoc::default();
         let mut state = NestState {
             count: 0,
@@ -1440,6 +1443,86 @@ impl Index {
         }
         self.finish_doc(&mut out, None)?;
         Ok(out)
+    }
+
+    /// The common case of `parse_doc` under one read of the mapping: every key is a mapped field or a mapped
+    /// object, and no field has `copy_to`, is an alias, a range or a vector; the mapping has no nested or
+    /// flattened fields. `None` — something else was met, and the document is parsed again by `parse_into`,
+    /// which may extend the mapping. Bulk indexing runs this on every core: a read of the mapping lock per key
+    /// made all of them contend on its counter.
+    fn parse_known(&self, root: &serde_json::Map<String, J>) -> EsResult<Option<ParsedDoc>> {
+        let mut out = ParsedDoc::default();
+        {
+            let m = self.mapping();
+            if !m.nested.is_empty() || !m.flattened.is_empty() {
+                return Ok(None);
+            }
+            let has_disabled = !m.disabled.is_empty();
+            let mut stack: Vec<(String, &serde_json::Map<String, J>)> = vec![(String::new(), root)];
+            let mut key = String::new();
+            while let Some((prefix, obj)) = stack.pop() {
+                for (k, v) in obj {
+                    let path = if prefix.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{prefix}.{k}")
+                    };
+                    if has_disabled && m.disabled.contains(&path) {
+                        continue;
+                    }
+                    let Some(f) = m.get(&path) else {
+                        match v {
+                            J::Null => continue,
+                            J::Object(o) if m.objects.contains(&path) => {
+                                stack.push((path, o));
+                                continue;
+                            }
+                            _ => return Ok(None),
+                        }
+                    };
+                    if f.alias_of.is_some()
+                        || !f.copy_to.is_empty()
+                        || matches!(f.ty, FType::Range(_) | FType::DenseVector(_))
+                    {
+                        return Ok(None);
+                    }
+                    if let J::Object(o) = v {
+                        if !matches!(f.ty, FType::GeoPoint | FType::GeoShape | FType::Ip) {
+                            stack.push((path, o));
+                            continue;
+                        }
+                    }
+                    // as in `index_value_from`
+                    let null = f.null_value.as_ref();
+                    let values: Vec<&J> = match v {
+                        J::Array(a)
+                            if !matches!(f.ty, FType::GeoPoint) || a.first().is_some_and(|x| !x.is_number()) =>
+                        {
+                            a.iter()
+                                .filter_map(|x| if x.is_null() { null } else { Some(x) })
+                                .collect()
+                        }
+                        J::Null => null.into_iter().collect(),
+                        x => vec![x],
+                    };
+                    if values.is_empty() {
+                        continue;
+                    }
+                    key.clear();
+                    key.push_str(&path);
+                    key.push('.');
+                    let subs = m
+                        .fields
+                        .range::<str, _>((std::ops::Bound::Excluded(key.as_str()), std::ops::Bound::Unbounded))
+                        .take_while(|(k, _)| k.starts_with(key.as_str()))
+                        .map(|(_, s)| s)
+                        .filter(|s| s.source_path == path && !s.hidden && s.alias_of.is_none());
+                    self.index_defs(std::iter::once(f).chain(subs), &values, &mut out)?;
+                }
+            }
+        }
+        self.finish_doc(&mut out, None)?;
+        Ok(Some(out))
     }
 
     /// Parses the fields of an object into `out`: the document, or (`scope`) the nested object of that path.
