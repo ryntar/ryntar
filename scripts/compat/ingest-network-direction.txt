@@ -1,0 +1,27 @@
+# network_direction and terminate processors
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"network_direction":{"internal_networks":["private"]}}]},"docs":[{"_source":{"source":{"ip":"192.168.1.1"},"destination":{"ip":"8.8.8.8"}}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"network_direction":{"internal_networks":["private"]}}]},"docs":[{"_source":{"source":{"ip":"8.8.8.8"},"destination":{"ip":"10.1.1.1"}}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"network_direction":{"internal_networks":["private","loopback"]}}]},"docs":[{"_source":{"source":{"ip":"127.0.0.1"},"destination":{"ip":"172.20.0.1"}}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"network_direction":{"internal_networks":["10.0.0.0/8","2001:db8::/32"]}}]},"docs":[{"_source":{"source":{"ip":"2001:db8::1"},"destination":{"ip":"1.1.1.1"}}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"network_direction":{"internal_networks":["public"]}}]},"docs":[{"_source":{"source":{"ip":"8.8.8.8"},"destination":{"ip":"fd00::1"}}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"network_direction":{"internal_networks":["unicast"]}}]},"docs":[{"_source":{"source":{"ip":"255.255.255.255"},"destination":{"ip":"169.254.1.1"}}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"network_direction":{"internal_networks":["link_local_unicast","multicast"]}}]},"docs":[{"_source":{"source":{"ip":"fe80::1"},"destination":{"ip":"239.1.1.1"}}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"network_direction":{"internal_networks":["link_local_multicast","interface_local_multicast"]}}]},"docs":[{"_source":{"source":{"ip":"224.0.0.5"},"destination":{"ip":"ff01::1"}}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"network_direction":{"internal_networks":["unspecified"],"target_field":"dir"}}]},"docs":[{"_source":{"source":{"ip":"0.0.0.0"},"destination":{"ip":"::"}}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"network_direction":{"internal_networks_field":"nets"}}]},"docs":[{"_source":{"source":{"ip":"10.0.0.1"},"destination":{"ip":"10.0.0.2"},"nets":["10.0.0.0/24"]}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"network_direction":{"internal_networks_field":"nets"}}]},"docs":[{"_source":{"source":{"ip":"10.0.0.1"},"destination":{"ip":"10.0.0.2"}}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"network_direction":{"internal_networks_field":"nets","ignore_missing":false}}]},"docs":[{"_source":{"source":{"ip":"10.0.0.1"},"destination":{"ip":"10.0.0.2"}}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"network_direction":{"internal_networks":["private"]}}]},"docs":[{"_source":{"source":{"ip":"10.0.0.1"}}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"network_direction":{"internal_networks":["private"],"ignore_missing":false}}]},"docs":[{"_source":{"source":{"ip":"10.0.0.1"}}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"network_direction":{"internal_networks":["private"]}}]},"docs":[{"_source":{"source":{"ip":"bad"},"destination":{"ip":"10.0.0.2"}}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"network_direction":{"internal_networks":["10.0.0.1"]}}]},"docs":[{"_source":{"source":{"ip":"10.0.0.1"},"destination":{"ip":"10.0.0.2"}}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"network_direction":{"internal_networks":["nonsense"]}}]},"docs":[{"_source":{"source":{"ip":"10.0.0.1"},"destination":{"ip":"10.0.0.2"}}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"network_direction":{"internal_networks":["private"]}}]},"docs":[{"_source":{"source":{"ip":5},"destination":{"ip":"10.0.0.2"}}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"network_direction":{}}]},"docs":[{"_source":{}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"network_direction":{"internal_networks":["private"],"internal_networks_field":"x"}}]},"docs":[{"_source":{}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"network_direction":{"internal_networks":["{{n}}"]}}]},"docs":[{"_source":{"n":"private","source":{"ip":"10.0.0.1"},"destination":{"ip":"8.8.8.8"}}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"set":{"field":"a","value":1}},{"terminate":{"if":"ctx.a == 1"}},{"set":{"field":"b","value":2}}]},"docs":[{"_source":{}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"terminate":{"tag":"t"}}]},"docs":[{"_source":{"x":1}}]}
+!PUT /_ingest/pipeline/term-inner {"processors":[{"set":{"field":"i","value":1}},{"terminate":{}},{"set":{"field":"j","value":1}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"pipeline":{"name":"term-inner"}},{"set":{"field":"after","value":1}}]},"docs":[{"_source":{}}]}
+POST /_ingest/pipeline/_simulate {"pipeline":{"processors":[{"foreach":{"field":"l","processor":{"terminate":{}}}},{"set":{"field":"after","value":1}}]},"docs":[{"_source":{"l":[1,2]}}]}

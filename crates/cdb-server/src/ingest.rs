@@ -188,6 +188,8 @@ fn render_value(v: &J, doc: &J) -> J {
 enum Step {
     Next,
     Drop,
+    /// a `terminate` processor: no further processor runs
+    Terminate,
 }
 
 struct Cx<'a> {
@@ -493,6 +495,7 @@ fn run_processors(list: &[J], doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
         }
         match run_one(kind, cfg, doc, cx) {
             Ok(Step::Drop) => return Ok(Step::Drop),
+            Ok(Step::Terminate) => return Ok(Step::Terminate),
             Ok(Step::Next) => {}
             Err(e) => {
                 if flag(cfg, "ignore_failure", false) {
@@ -505,8 +508,9 @@ fn run_processors(list: &[J], doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                         if let Some(tag) = opt_str(cfg, "tag") {
                             let _ = set(doc, "_ingest.on_failure_processor_tag", J::String(tag.into()));
                         }
-                        if let Step::Drop = run_processors(handlers, doc, cx)? {
-                            return Ok(Step::Drop);
+                        match run_processors(handlers, doc, cx)? {
+                            Step::Next => {}
+                            stop => return Ok(stop),
                         }
                     }
                     None => return Err(e),
@@ -806,6 +810,7 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             doc["_source"] = J::Object(after);
         }
         "drop" => return Ok(Step::Drop),
+        "terminate" => return Ok(Step::Terminate),
         "fail" => {
             let message = render(need_str(kind, cfg, "message")?, doc);
             return Err(EsError::new(500, "fail_processor_exception", message));
@@ -823,7 +828,11 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                         srv: cx.srv,
                         depth: cx.depth + 1,
                     };
-                    return run_pipeline(p, doc, &inner);
+                    // a `terminate` ends the called pipeline only
+                    return match run_pipeline(p, doc, &inner)? {
+                        Step::Terminate => Ok(Step::Next),
+                        step => Ok(step),
+                    };
                 }
                 None if flag(cfg, "ignore_missing_pipeline", false) => {}
                 None => {
@@ -852,7 +861,11 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             let mut out = Vec::with_capacity(items.len());
             for item in items {
                 set(doc, "_ingest._value", item)?;
-                run_processors(std::slice::from_ref(inner), doc, cx)?;
+                if let Step::Terminate = run_processors(std::slice::from_ref(inner), doc, cx)? {
+                    // the field keeps its items; `_ingest._value` is left empty, as ES leaves it
+                    set(doc, "_ingest._value", J::Null)?;
+                    return Ok(Step::Terminate);
+                }
                 out.push(get(doc, "_ingest._value").cloned().unwrap_or(J::Null));
             }
             remove(doc, "_ingest._value");
@@ -1081,6 +1094,59 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                 None => return Err(failed("unable to set domain information for document")),
             }
         }
+        "network_direction" => {
+            let ignore = flag(cfg, "ignore_missing", true);
+            let name =
+                |key: &str, default: &'static str| -> String { opt_str(cfg, key).unwrap_or(default).to_string() };
+            let string = |f: &str| -> EsResult<Option<String>> {
+                match get(doc, f) {
+                    None if !ignore => Err(missing_field(doc, f)),
+                    None | Some(J::Null) => Ok(None),
+                    Some(J::String(s)) => Ok(Some(s.clone())),
+                    Some(other) => Err(failed(format!(
+                        "field [{f}] of type [{}] cannot be cast to [java.lang.String]",
+                        java_type(other)
+                    ))),
+                }
+            };
+            let src = string(&name("source_ip", "source.ip"))?;
+            let dst = string(&name("destination_ip", "destination.ip"))?;
+            let networks: Option<Vec<String>> =
+                match (cfg.get("internal_networks"), opt_str(cfg, "internal_networks_field")) {
+                    (Some(J::Array(a)), _) => Some(a.iter().map(|x| render(&text(x), doc)).collect()),
+                    (Some(J::String(one)), _) => Some(vec![render(one, doc)]),
+                    (_, Some(f)) => match get(doc, f) {
+                        None if !ignore => return Err(missing_field(doc, f)),
+                        None | Some(J::Null) => None,
+                        Some(J::Array(a)) => Some(a.iter().map(text).collect()),
+                        Some(other) => {
+                            return Err(failed(format!(
+                                "field [{f}] of type [{}] cannot be cast to [java.util.List]",
+                                java_type(other)
+                            )))
+                        }
+                    },
+                    _ => None,
+                };
+            let direction = match (src, dst, networks) {
+                (Some(s), Some(d), Some(nets)) => {
+                    let si = network_internal(&nets, &s)?;
+                    let di = network_internal(&nets, &d)?;
+                    Some(match (si, di) {
+                        (true, true) => "internal",
+                        (true, false) => "outbound",
+                        (false, true) => "inbound",
+                        (false, false) => "external",
+                    })
+                }
+                _ => None,
+            };
+            match direction {
+                Some(d) => set(doc, &name("target_field", "network.direction"), J::String(d.into()))?,
+                None if ignore => {}
+                None => return Err(failed("unable to calculate network direction from document")),
+            }
+        }
         "community_id" => {
             let ignore = flag(cfg, "ignore_missing", true);
             let name =
@@ -1288,6 +1354,72 @@ fn registered_domain(fqdn: &str) -> Option<Vec<(&'static str, String)>> {
         out.push(("subdomain", fqdn[..s].to_string()));
     }
     Some(out)
+}
+
+/// Whether an address is in one of the internal networks of a `network_direction` processor: CIDR ranges
+/// or the named classes of addresses ES knows.
+fn network_internal(networks: &[String], ip: &str) -> EsResult<bool> {
+    use std::net::IpAddr;
+    let addr: IpAddr = ip
+        .parse()
+        .map_err(|_| failed(format!("'{ip}' is not an IP string literal.")))?;
+    let addr = match addr {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(addr, IpAddr::V4),
+        v4 => v4,
+    };
+    let loopback = addr.is_loopback();
+    let unspecified = addr.is_unspecified();
+    let multicast = addr.is_multicast();
+    let (link_local, mc_link_local, mc_node_local, private, broadcast) = match addr {
+        IpAddr::V4(a) => {
+            let o = a.octets();
+            (
+                o[0] == 169 && o[1] == 254,
+                o[0] == 224 && o[1] == 0 && o[2] == 0,
+                false,
+                o[0] == 10 || (o[0] == 172 && (o[1] & 0xf0) == 16) || (o[0] == 192 && o[1] == 168),
+                o == [255, 255, 255, 255],
+            )
+        }
+        IpAddr::V6(a) => {
+            let o = a.octets();
+            (
+                o[0] == 0xfe && (o[1] & 0xc0) == 0x80,
+                o[0] == 0xff && (o[1] & 0x0f) == 2,
+                o[0] == 0xff && (o[1] & 0x0f) == 1,
+                (o[0] & 0xfe) == 0xfc,
+                false,
+            )
+        }
+    };
+    for n in networks {
+        let hit = match n.as_str() {
+            "loopback" => loopback,
+            "unicast" | "global_unicast" => !broadcast && !unspecified && !loopback && !multicast && !link_local,
+            "link_local_unicast" => link_local,
+            "interface_local_multicast" => mc_node_local,
+            "link_local_multicast" => mc_link_local,
+            "multicast" => multicast,
+            "private" => private,
+            "public" => {
+                !loopback && !unspecified && !link_local && !mc_link_local && !mc_node_local && !broadcast && !private
+            }
+            "unspecified" => unspecified,
+            cidr => {
+                let a = crate::ip::parse(ip).ok_or_else(|| failed(format!("'{ip}' is not an IP string literal.")))?;
+                if cidr.contains('/') {
+                    let (lo, hi) = crate::ip::cidr(cidr).map_err(failed)?;
+                    lo <= a && a <= hi
+                } else {
+                    crate::ip::parse(cidr).ok_or_else(|| failed(format!("'{cidr}' is not an IP string literal.")))? == a
+                }
+            }
+        };
+        if hit {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Java's class name of a JSON value, as Jackson maps it.
@@ -1633,7 +1765,9 @@ fn run_pipeline(pipeline: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
     }
 }
 
-const KNOWN: [&str; 31] = [
+const KNOWN: [&str; 33] = [
+    "terminate",
+    "network_direction",
     "registered_domain",
     "community_id",
     "fingerprint",
@@ -1735,6 +1869,28 @@ fn validate(def: &J) -> EsResult<()> {
                 };
                 fingerprint_fields(cfg).map_err(property("fields"))?;
                 fp_digest(opt_str(cfg, "method").unwrap_or("SHA-1"), &[]).map_err(property("method"))?;
+            }
+            if kind == "network_direction" {
+                let property = |reason: &str| {
+                    let mut e = bad(reason);
+                    e.extra
+                        .push(("property_name".into(), J::String("internal_networks".into())));
+                    e.with_processor("network_direction")
+                };
+                match (
+                    cfg.get("internal_networks").is_some(),
+                    cfg.get("internal_networks_field").is_some(),
+                ) {
+                    (false, false) => {
+                        return Err(property(
+                            "[internal_networks] or [internal_networks_field] must be specified",
+                        ))
+                    }
+                    (true, true) => return Err(property(
+                        "[internal_networks] and [internal_networks_field] cannot both be used in the same processor",
+                    )),
+                    _ => {}
+                }
             }
             if kind == "community_id" {
                 if let Some(seed) = cfg.get("seed") {
@@ -2028,7 +2184,7 @@ fn simulate(srv: &Server, req: &Request, id: Option<&str>) -> EsResult<Response>
         doc["_version"] = json!("-3");
         out.push(match run_pipeline(&pipeline, &mut doc, &cx) {
             Ok(Step::Drop) => J::Null,
-            Ok(Step::Next) => json!({ "doc": doc }),
+            Ok(Step::Next | Step::Terminate) => json!({ "doc": doc }),
             Err(e) => json!({ "error": e.to_json()["error"] }),
         });
     }

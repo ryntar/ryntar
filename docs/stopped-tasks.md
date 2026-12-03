@@ -158,9 +158,9 @@ Left: making `geo_bounds` / `geo_centroid` print the reference's numbers (it agg
   `value_count` / `top_metrics`, `fields`; refused: `composite` / `multi_terms` sources, `top_hits` sorted
   on it, a custom sort `missing`, scripts.
 * Ingest processors: `geoip` and `user_agent` (they need the MaxMind and uap-core databases) and the
-  others listed in `compatibility.md`. `fingerprint`, `community_id` and `registered_domain` are done
+  others listed in `compatibility.md`. `fingerprint`, `community_id`, `registered_domain`, `terminate` and `network_direction` are done
   (2026-12-04, `scripts/compat/ingest-fingerprint.txt`, `ingest-community-id.txt`,
-  `ingest-registered-domain.txt`; the public suffix list is the one ES bundles, from httpclient,
+  `ingest-registered-domain.txt`, `ingest-network-direction.txt`; the public suffix list is the one ES bundles, from httpclient,
   `data/psl/`, MPL-2.0), and errors for a missing path name its first missing part, as ES does
   (`ingest-missing-paths.txt`). `grok` is done (2026-12-03,
   `grok.rs`, `scripts/compat/ingest-grok.txt`: the legacy pattern library without the composite log patterns
