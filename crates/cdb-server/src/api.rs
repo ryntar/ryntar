@@ -2149,6 +2149,13 @@ impl Server {
         let mut body = self.search_body(req)?;
         crate::rewrite::rewrite(self, &mut body, idx.copied())?;
         let runtime = crate::runtime::rewrite(&mut body)?;
+        let suggest = body.as_object_mut().and_then(|o| o.remove("suggest"));
+        // a request with suggestions and no query finds no hits (Elasticsearch runs only the suggesters)
+        if suggest.is_some() && body.get("query").is_none() {
+            if let Some(o) = body.as_object_mut() {
+                o.insert("query".into(), json!({"match_none": {}}));
+            }
+        }
         // runtime fields are computed from `_source`: it is read, and dropped again if not wanted
         let keep_source = match body.get("_source") {
             None | Some(J::Bool(true)) => true,
@@ -2235,7 +2242,8 @@ impl Server {
             format!("{}?{:?}", body, params)
         });
         // a request relative to `now` gives a different answer every millisecond: its text is not a cache key
-        let cache_key = cache_key.filter(|k| !crate::datemath::mentions_now(k) && runtime.fields.is_empty());
+        let cache_key =
+            cache_key.filter(|k| !crate::datemath::mentions_now(k) && runtime.fields.is_empty() && suggest.is_none());
         // cache of the finished response: key — snapshot versions of all shards of the request + the request; a hit is served without reduction
         let resp_key = cache_key.as_ref().map(|k| {
             let mut s = String::with_capacity(k.len() + targets.len() * 40 + 2);
@@ -2262,6 +2270,10 @@ impl Server {
                 .map(|t| std::sync::Arc::new(t.index.mapping().clone()))
         };
         crate::runtime::fill_hits(&mut out, &runtime, &mapping_of, keep_source)?;
+        if let Some(sg) = &suggest {
+            out["suggest"] =
+                crate::suggest::run(self, idx.copied().unwrap_or("_all"), sg, body.get("_source"), &targets)?;
+        }
         if let Some(ka) = scroll {
             let id = util::new_id();
             let mut scrolls = self

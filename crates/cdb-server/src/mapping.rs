@@ -357,7 +357,7 @@ impl Mapping {
             .unwrap_or("standard")
             .to_string();
         Ok(Some(match t {
-            "keyword" | "constant_keyword" | "wildcard" => FType::Keyword {
+            "keyword" | "constant_keyword" | "wildcard" | "completion" => FType::Keyword {
                 ignore_above: v.get("ignore_above").and_then(|x| x.as_u64()).map(|x| x as usize),
             },
             "text" | "match_only_text" => FType::Text {
@@ -821,6 +821,34 @@ impl Mapping {
             }
             if declared == "ip" {
                 ip_options(path, o, &mut def.extra)?;
+            }
+            if declared == "completion" {
+                // printed with their defaults; other analysis than the default is not implemented
+                for (k, d) in [
+                    ("analyzer", J::from("simple")),
+                    ("max_input_length", J::from(50)),
+                    ("preserve_position_increments", J::Bool(true)),
+                    ("preserve_separators", J::Bool(true)),
+                ] {
+                    match o.get(k) {
+                        Some(x) if k != "max_input_length" && x != &d => {
+                            return Err(EsError::mapper_parsing(format!(
+                                "not supported by this server: [{k}] [{x}] of the completion field [{path}]"
+                            )))
+                        }
+                        Some(x) => {
+                            def.extra.insert(k.into(), x.clone());
+                        }
+                        None => {
+                            def.extra.insert(k.into(), d);
+                        }
+                    }
+                }
+                if let Some(k) = o.keys().find(|k| matches!(k.as_str(), "contexts" | "search_analyzer")) {
+                    return Err(EsError::mapper_parsing(format!(
+                        "not supported by this server: [{k}] of the completion field [{path}]"
+                    )));
+                }
             }
             if let FType::Range(kind) = &def.ty {
                 crate::ranges::mapping_options(path, kind, o, &mut def.extra)?;

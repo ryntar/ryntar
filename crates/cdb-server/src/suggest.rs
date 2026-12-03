@@ -1,0 +1,369 @@
+//! Suggesters of a search request (`suggest`). The `completion` suggester runs over `completion` fields:
+//! their inputs are indexed, analyzed as the `simple` analyzer does, as the keyword terms of the field; a
+//! prefix query finds the documents, and their `_source` gives the inputs and weights the options show.
+
+use serde_json::{json, Map, Value as J};
+
+use crate::api::Server;
+use crate::error::{EsError, EsResult};
+
+/// The analyzed form of an input or prefix: lowercase words of letters, one space between them (the
+/// `simple` analyzer, separators preserved).
+pub fn analyze(s: &str) -> String {
+    let mut out = String::new();
+    for w in s.split(|c: char| !c.is_alphabetic()).filter(|w| !w.is_empty()) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.extend(w.chars().flat_map(char::to_lowercase));
+    }
+    out
+}
+
+/// The inputs of a completion value with their weights: a string, an array of strings, or
+/// `{"input": ..., "weight": n}`.
+pub fn inputs(v: &J) -> Result<Vec<(String, i64)>, String> {
+    Ok(match v {
+        J::String(s) => vec![(s.clone(), 1)],
+        J::Array(a) => {
+            let mut out = Vec::new();
+            for x in a {
+                out.extend(inputs(x)?);
+            }
+            out
+        }
+        J::Object(o) => {
+            if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "input" | "weight")) {
+                return Err(format!("unknown field name [{k}], must be one of [input, weight]"));
+            }
+            let weight = match o.get("weight") {
+                None => 1,
+                Some(J::Number(n)) => {
+                    let w = n.as_i64().ok_or("weight must be an integer")?;
+                    if !(0..=i32::MAX as i64).contains(&w) {
+                        return Err(format!("weight must be in the interval [0..2147483647], but was [{w}]"));
+                    }
+                    w
+                }
+                Some(J::String(s)) => s.parse().map_err(|_| "weight must be an integer")?,
+                Some(_) => return Err("weight must be a number or a string".into()),
+            };
+            let mut out = Vec::new();
+            match o.get("input") {
+                Some(J::String(s)) => out.push((s.clone(), weight)),
+                Some(J::Array(a)) => {
+                    for x in a {
+                        out.push((x.as_str().ok_or("input must be a string")?.to_string(), weight));
+                    }
+                }
+                Some(J::Null) | None => {}
+                Some(_) => return Err("input must be a string or an array".into()),
+            }
+            out
+        }
+        J::Null => vec![],
+        other => vec![(other.to_string(), 1)],
+    })
+}
+
+/// Values at a dotted path of a source document.
+fn at<'a>(v: &'a J, path: &str) -> Option<&'a J> {
+    if let Some(x) = v.get(path) {
+        return Some(x);
+    }
+    let (head, rest) = path.split_once('.')?;
+    at(v.get(head)?, rest)
+}
+
+/// Runs the suggesters of `suggest` over `index` and returns the `suggest` section of the response.
+/// `source` is the `_source` option of the request: the options show the source as the hits would.
+pub fn run(
+    srv: &Server,
+    index: &str,
+    suggest: &J,
+    source: Option<&J>,
+    targets: &[crate::search::Target],
+) -> EsResult<J> {
+    let o = suggest
+        .as_object()
+        .ok_or_else(|| EsError::parsing("[suggest] must be an object"))?;
+    let global = o.get("text").and_then(|x| x.as_str());
+    let mut out = Map::new();
+    for (name, def) in o {
+        if name == "text" {
+            continue;
+        }
+        let d = def
+            .as_object()
+            .ok_or_else(|| EsError::parsing(format!("suggestion [{name}] must be an object")))?;
+        let text = d.get("prefix").or(d.get("text")).and_then(|x| x.as_str()).or(global);
+        if d.contains_key("regex") {
+            return Err(EsError::unsupported("[regex] completion suggestions"));
+        }
+        let entry = if let Some(c) = d.get("completion") {
+            let text = text.ok_or_else(|| EsError::illegal("[prefix] is required for a completion suggestion"))?;
+            completion(srv, index, text, c, source)?
+        } else if let Some(t) = d.get("term") {
+            let text = text.ok_or_else(|| EsError::illegal("[text] is required for a term suggestion"))?;
+            return_entries(&mut out, name, term(text, t, targets)?);
+            continue;
+        } else if let Some(kind) = d.keys().find(|k| matches!(k.as_str(), "phrase")) {
+            return Err(EsError::unsupported(format!("[{kind}] suggesters")));
+        } else {
+            return Err(EsError::illegal(format!("suggestion [{name}] has no suggester")));
+        };
+        out.insert(name.clone(), J::Array(vec![entry]));
+    }
+    Ok(J::Object(out))
+}
+
+fn completion(srv: &Server, index: &str, text: &str, c: &J, source: Option<&J>) -> EsResult<J> {
+    let field = c
+        .get("field")
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| EsError::illegal("[field] is required for a completion suggestion"))?;
+    if let Some(k) = c.as_object().and_then(|o| {
+        o.keys()
+            .find(|k| !matches!(k.as_str(), "field" | "size" | "skip_duplicates"))
+    }) {
+        return Err(EsError::unsupported(format!("completion suggestion option [{k}]")));
+    }
+    let size = c.get("size").and_then(|x| x.as_u64()).unwrap_or(5) as usize;
+    let skip_dups = c.get("skip_duplicates").and_then(|x| x.as_bool()).unwrap_or(false);
+    let prefix = analyze(text);
+    let found = srv.dispatch(
+        "POST",
+        &format!("/{index}/_search"),
+        vec![],
+        &json!({"query": {"prefix": {field: prefix}}, "size": 10000, "track_total_hits": false}),
+    )?;
+    // the source shown, filtered as the request asks
+    let shown = match source {
+        None => None,
+        Some(f) => Some(srv.dispatch(
+            "POST",
+            &format!("/{index}/_search"),
+            vec![],
+            &json!({"query": {"prefix": {field: prefix}}, "size": 10000, "track_total_hits": false, "_source": f}),
+        )?),
+    };
+    let shown_of = |id: &J, index: &J| -> Option<J> {
+        let s = shown.as_ref()?;
+        s["hits"]["hits"]
+            .as_array()?
+            .iter()
+            .find(|h| &h["_id"] == id && &h["_index"] == index)
+            .and_then(|h| h.get("_source").cloned())
+    };
+    // one option per document: its best input
+    let mut options: Vec<(i64, String, J)> = Vec::new();
+    for h in found["hits"]["hits"].as_array().into_iter().flatten() {
+        let src = match &h["_source"] {
+            J::String(t) if t.starts_with(crate::util::raw_mark()) => {
+                serde_json::from_str(&t[crate::util::raw_mark().len()..]).unwrap_or(J::Null)
+            }
+            v => v.clone(),
+        };
+        let Some(v) = at(&src, field) else { continue };
+        let best = inputs(v)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(i, _)| analyze(i).starts_with(&prefix))
+            .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)));
+        if let Some((input, weight)) = best {
+            let mut opt = Map::new();
+            opt.insert("text".into(), J::String(input.clone()));
+            opt.insert("_index".into(), h["_index"].clone());
+            opt.insert("_id".into(), h["_id"].clone());
+            opt.insert("_score".into(), json!(weight as f64));
+            match source {
+                None => {
+                    opt.insert("_source".into(), src);
+                }
+                Some(_) => {
+                    if let Some(x) = shown_of(&h["_id"], &h["_index"]) {
+                        opt.insert("_source".into(), x);
+                    }
+                }
+            }
+            options.push((weight, input, J::Object(opt)));
+        }
+    }
+    options.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    if skip_dups {
+        let mut seen = std::collections::HashSet::new();
+        options.retain(|(_, t, _)| seen.insert(t.clone()));
+    }
+    options.truncate(size);
+    Ok(json!({
+        "text": text,
+        "offset": 0,
+        "length": text.encode_utf16().count(),
+        "options": options.into_iter().map(|(_, _, o)| o).collect::<Vec<_>>(),
+    }))
+}
+
+fn return_entries(out: &mut Map<String, J>, name: &str, entries: Vec<J>) {
+    out.insert(name.to_string(), J::Array(entries));
+}
+
+/// Edit distance with transpositions (optimal string alignment), as Lucene's fuzzy automata count it.
+fn edits(a: &[char], b: &[char]) -> usize {
+    let (n, m) = (a.len(), b.len());
+    let mut d = vec![vec![0usize; m + 1]; n + 1];
+    for (i, row) in d.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for j in 0..=m {
+        d[0][j] = j;
+    }
+    for i in 1..=n {
+        for j in 1..=m {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            d[i][j] = (d[i - 1][j] + 1).min(d[i][j - 1] + 1).min(d[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                d[i][j] = d[i][j].min(d[i - 2][j - 2] + 1);
+            }
+        }
+    }
+    d[n][m]
+}
+
+/// The `term` suggester: for every term of the analyzed text, the terms of the field's dictionary within a
+/// few edits, scored `1 - edits / shorter length` (Lucene's `DirectSpellChecker`).
+fn term(text: &str, t: &J, targets: &[crate::search::Target]) -> EsResult<Vec<J>> {
+    let o = t
+        .as_object()
+        .ok_or_else(|| EsError::parsing("[term] suggestion must be an object"))?;
+    const KNOWN: &[&str] = &[
+        "field",
+        "analyzer",
+        "size",
+        "shard_size",
+        "sort",
+        "suggest_mode",
+        "max_edits",
+        "prefix_length",
+        "min_word_length",
+        "min_doc_freq",
+        "max_term_freq",
+        "accuracy",
+        "max_inspections",
+        "string_distance",
+        "lowercase_terms",
+    ];
+    if let Some(k) = o.keys().find(|k| !KNOWN.contains(&k.as_str())) {
+        return Err(EsError::parsing(format!("suggester[term] doesn't support field [{k}]")).at_value(k));
+    }
+    if o.get("string_distance")
+        .and_then(|x| x.as_str())
+        .is_some_and(|d| d != "internal")
+    {
+        return Err(EsError::unsupported("[string_distance] other than [internal]"));
+    }
+    let field = o
+        .get("field")
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| EsError::illegal("[field] is a required option for a term suggestion"))?;
+    let num = |k: &str, d: f64| o.get(k).and_then(|x| x.as_f64()).unwrap_or(d);
+    let size = num("size", 5.0) as usize;
+    let max_edits = num("max_edits", 2.0) as usize;
+    if !(1..=2).contains(&max_edits) {
+        return Err(EsError::illegal("Illegal max_edits value: must be 1 or 2"));
+    }
+    let prefix_len = num("prefix_length", 1.0) as usize;
+    let min_word = num("min_word_length", 4.0) as usize;
+    let accuracy = num("accuracy", 0.5) as f32;
+    let (min_df, max_tf) = (num("min_doc_freq", 0.0), num("max_term_freq", 0.01));
+    let mode = o.get("suggest_mode").and_then(|x| x.as_str()).unwrap_or("missing");
+    if !matches!(mode, "missing" | "popular" | "always") {
+        return Err(EsError::illegal(format!("Illegal suggest mode {mode}")));
+    }
+    let by_freq = match o.get("sort").and_then(|x| x.as_str()).unwrap_or("score") {
+        "score" => false,
+        "frequency" => true,
+        other => return Err(EsError::illegal(format!("Illegal suggest sort {other}"))),
+    };
+    // the dictionary of the field over every shard: term → live documents
+    let mut dict: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    let mut num_docs = 0u64;
+    let mut analyzer = None;
+    for tg in targets {
+        let mapping = tg.index.mapping();
+        let Some(f) = mapping.get(field) else { continue };
+        let crate::mapping::FType::Text {
+            analyzer: a,
+            search_analyzer,
+        } = &f.ty
+        else {
+            return Err(EsError::unsupported(format!(
+                "[term] suggestions on the [{}] field [{field}]",
+                f.type_name()
+            )));
+        };
+        if analyzer.is_none() {
+            let name = o
+                .get("analyzer")
+                .and_then(|x| x.as_str())
+                .map(String::from)
+                .unwrap_or_else(|| search_analyzer.clone().unwrap_or_else(|| a.clone()));
+            analyzer = Some(tg.index.analyzers.get(&name)?);
+        }
+        for st in &tg.snap.segs {
+            num_docs += (0..st.seg.rows).filter(|r| st.live(*r)).count() as u64;
+            let tf = st.seg.text_field(f, &tg.index.analyzers)?;
+            for (i, term) in tf.terms.iter().enumerate() {
+                let n = tf.posting(i).docs.iter().filter(|d| st.live(**d)).count() as u64;
+                if n > 0 {
+                    *dict.entry(term.clone()).or_default() += n;
+                }
+            }
+        }
+    }
+    let threshold = |x: f64| if x < 1.0 { x * num_docs as f64 } else { x };
+    let Some(analyzer) = analyzer else { return Ok(vec![]) };
+    let utf16 = |b: usize| text[..b].encode_utf16().count();
+    let mut entries = Vec::new();
+    for tok in analyzer.analyze(text) {
+        let word: Vec<char> = tok.term.chars().collect();
+        let own = dict.get(&tok.term).copied().unwrap_or(0);
+        let mut options: Vec<(f32, u64, String)> = Vec::new();
+        let skip = word.len() < min_word
+            || (mode == "missing" && own > 0)
+            || (mode != "missing" && own as f64 > threshold(max_tf));
+        if !skip {
+            for (cand, &freq) in &dict {
+                if cand == &tok.term || (freq as f64) < threshold(min_df) || (mode == "popular" && freq <= own) {
+                    continue;
+                }
+                let c: Vec<char> = cand.chars().collect();
+                if c.len().abs_diff(word.len()) > max_edits
+                    || c.len() < prefix_len
+                    || c[..prefix_len.min(c.len())] != word[..prefix_len.min(word.len())]
+                {
+                    continue;
+                }
+                let ed = edits(&word, &c);
+                if ed == 0 || ed > max_edits {
+                    continue;
+                }
+                let score = 1.0 - ed as f32 / c.len().min(word.len()) as f32;
+                if score >= accuracy {
+                    options.push((score, freq, cand.clone()));
+                }
+            }
+        }
+        options.sort_by(|a, b| {
+            let (s, f) = (b.0.total_cmp(&a.0), b.1.cmp(&a.1));
+            (if by_freq { f.then(s) } else { s.then(f) }).then(a.2.cmp(&b.2))
+        });
+        options.truncate(size);
+        entries.push(json!({
+            "text": tok.term,
+            "offset": utf16(tok.start),
+            "length": utf16(tok.end) - utf16(tok.start),
+            "options": options.into_iter().map(|(s, f, t)| json!({"text": t, "score": crate::search::score_json(s), "freq": f})).collect::<Vec<_>>(),
+        }));
+    }
+    Ok(entries)
+}

@@ -51,6 +51,7 @@ mod smartcn;
 mod snapshot;
 mod spans;
 mod stem;
+mod suggest;
 mod tasks;
 mod templates;
 mod text;

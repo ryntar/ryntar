@@ -105,7 +105,9 @@ Left: making `geo_bounds` / `geo_centroid` print the reference's numbers (it agg
 
 ## 3. Not started
 
-* APIs: suggesters (`term`, `phrase`, `completion`), data streams, ILM, rollover, `_sql`, `_eql`.
+* APIs: the `phrase` suggester (`completion` and `term` are done, 2026-12-03, `suggest.rs`,
+  `scripts/compat/completion.txt`, `term-suggest.txt`; refused: completion `fuzzy`, `regex`, `contexts`,
+  analyzers other than `simple`; `term` on keyword fields), data streams, ILM, rollover, `_sql`, `_eql`.
   `runtime_mappings` in part (2026-12-03, `runtime.rs`, `scripts/compat/runtime-fields.txt`): types
   `keyword`, `long`, `double`, `boolean`, painless scripts with `emit`, `doc[...]` and `params`, or no
   script (read from `_source`); `term`, `terms`, `range`, `exists`, `prefix`, `wildcard`, `match` queries
@@ -115,7 +117,7 @@ Left: making `geo_bounds` / `geo_centroid` print the reference's numbers (it agg
   `_index` (`term`, `terms`, `prefix`, `wildcard`) work, `scripts/compat/filtered-aliases.txt`; left: errors
   inside `bool` clause arrays are not wrapped in `[bool] failed to parse field [...]`, and alias
   `routing` is not applied.
-* Field types: `completion`, `join` (with `has_child` / `has_parent`), `rank_features`,
+* Field types: `join` (with `has_child` / `has_parent`), `rank_features`,
   `percolator`, `histogram` (refused at mapping). `rank_feature` is done (2026-12-03,
   `scripts/compat/rank-feature.txt`): the `rank_feature` query with `saturation` (default pivot from the
   shard), `log`, `sigmoid`, `linear`, `positive_score_impact: false`, the value checks at indexing, sorting

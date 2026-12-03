@@ -1487,7 +1487,9 @@ impl Index {
                         return Ok(None);
                     }
                     if let J::Object(o) = v {
-                        if !matches!(f.ty, FType::GeoPoint | FType::GeoShape | FType::Ip) {
+                        if !matches!(f.ty, FType::GeoPoint | FType::GeoShape | FType::Ip)
+                            && f.declared.as_deref() != Some("completion")
+                        {
                             stack.push((path, o));
                             continue;
                         }
@@ -1663,11 +1665,19 @@ impl Index {
                 }
                 if let J::Object(o) = v {
                     // an object in place of a declared field (geo_point/geo_shape are parsed below)
-                    let ty = self.mapping().get(&path).map(|f| f.ty.clone());
-                    if !matches!(
-                        ty,
-                        Some(FType::GeoPoint | FType::GeoShape | FType::Ip | FType::Range(_) | FType::DenseVector(_))
-                    ) {
+                    let (ty, completion) = self
+                        .mapping()
+                        .get(&path)
+                        .map(|f| (Some(f.ty.clone()), f.declared.as_deref() == Some("completion")))
+                        .unwrap_or((None, false));
+                    if !completion
+                        && !matches!(
+                            ty,
+                            Some(
+                                FType::GeoPoint | FType::GeoShape | FType::Ip | FType::Range(_) | FType::DenseVector(_)
+                            )
+                        )
+                    {
                         stack.push((path, o));
                         continue;
                     }
@@ -1974,6 +1984,28 @@ impl Index {
             };
             if def.declared.as_deref() == Some("rank_feature") {
                 rank_feature_check(def, &values[..take])?;
+            }
+            if def.declared.as_deref() == Some("completion") {
+                // the inputs, analyzed, are the terms of the field (see `suggest`)
+                let mut keys: Vec<Val> = Vec::new();
+                for v in &values[..take] {
+                    for (input, _) in crate::suggest::inputs(v).map_err(|why| {
+                        let mut e = EsError::document_parsing(format!("[1:1] failed to parse: {why}"));
+                        e.extra
+                            .push(("caused_by".into(), J::Object(EsError::illegal(why).cause())));
+                        e
+                    })? {
+                        keys.push(Val::S(crate::suggest::analyze(&input)));
+                    }
+                }
+                keys.sort_by(Val::cmp_scalar);
+                keys.dedup_by(|a, b| Val::cmp_scalar(a, b).is_eq());
+                let mut keys = keys.into_iter();
+                if let Some(first) = keys.next() {
+                    out.vals.push((def.col, first));
+                    out.extra.extend(keys.map(|v| (def.col, v)));
+                }
+                continue;
             }
             let mut got: Vec<Val> = Vec::with_capacity(take);
             for &x in &values[..take] {
