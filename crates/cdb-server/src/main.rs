@@ -36,6 +36,7 @@ mod index;
 mod ingest;
 mod ip;
 mod join;
+mod joinagg;
 mod kuromoji;
 mod langstem;
 mod lattice;

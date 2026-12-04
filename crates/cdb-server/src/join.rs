@@ -155,6 +155,10 @@ pub fn routing_check(index: &Index, doc: &J, routed: bool) -> EsResult<()> {
 }
 
 /// The join field of the target and its relations.
+pub fn join_field_of(srv: &Server, target: &str) -> EsResult<Option<(String, Vec<(String, String)>)>> {
+    join_field(srv, target)
+}
+
 fn join_field(srv: &Server, target: &str) -> EsResult<Option<(String, Vec<(String, String)>)>> {
     let indices = srv.cat().resolve(target, true)?;
     for i in indices {

@@ -2300,6 +2300,7 @@ impl Server {
             }
             Err(e) => return Err(e),
         };
+        let joins = crate::joinagg::rewrite(self, &mut body, idx.copied().unwrap_or("_all"))?;
         let runtime = match crate::runtime::rewrite(&mut body) {
             Ok(r) => r,
             // a definition is read on the shards in Elasticsearch: its errors are shard failures
@@ -2432,6 +2433,7 @@ impl Server {
         };
         crate::runtime::fill_hits(&mut out, &runtime, &mapping_of, keep_source)?;
         crate::percolate::fill_hits(&mut out, &rewritten.slots);
+        crate::joinagg::fill(self, idx.copied().unwrap_or("_all"), &mut out, &joins)?;
         if let Some(sg) = &suggest {
             out["suggest"] =
                 crate::suggest::run(self, idx.copied().unwrap_or("_all"), sg, body.get("_source"), &targets)?;

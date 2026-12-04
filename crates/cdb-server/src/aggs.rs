@@ -2840,6 +2840,28 @@ fn ignored_column(st: &SegState) -> (Arc<Dv>, Arc<crate::index::MultiCol>) {
     (Arc::new(dv), Arc::new(m))
 }
 
+/// A keyword column of the `_id`s of a segment.
+fn id_column(st: &SegState) -> (Arc<Dv>, Arc<crate::index::MultiCol>) {
+    let rows = st.seg.rows as usize;
+    let mut order: Vec<u32> = (0..rows as u32).collect();
+    order.sort_by(|a, b| st.seg.ids[*a as usize].cmp(&st.seg.ids[*b as usize]));
+    let mut codes = vec![0u32; rows];
+    let mut dict: Vec<Arc<str>> = Vec::with_capacity(rows);
+    for r in order {
+        let id = &st.seg.ids[r as usize];
+        if dict.last().is_none_or(|d| **d != **id) {
+            dict.push(Arc::from(&**id));
+        }
+        codes[r as usize] = dict.len() as u32 - 1;
+    }
+    let dv = Dv::K {
+        codes,
+        valid: None,
+        dict: Arc::new(dict),
+    };
+    (Arc::new(dv), no_multi())
+}
+
 /// The structure a single-valued column is given to send its rows through [`collect_multi`].
 fn no_multi() -> Arc<crate::index::MultiCol> {
     Arc::new(crate::index::MultiCol {
@@ -3044,6 +3066,11 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
             },
         ) => Some(ignored_column(st)),
         (true, _) => return Err(EsError::unsupported("this aggregation on the [_ignored] field")),
+    };
+    // the `_id`s a `children` aggregation collects (see `joinagg`)
+    let ignored = match (field_name == Some(crate::joinagg::ID_FIELD), &d.kind) {
+        (true, Kind::Terms { .. }) => Some(id_column(st)),
+        _ => ignored,
     };
     let ignored = match rt {
         Some(rf) => Some(rf.column(st, ctx.mapping)?),

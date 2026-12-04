@@ -438,7 +438,7 @@ of an emoji) is printed as U+FFFD, and two such halves share that one key.
 Refused with a clear error (400 `not supported by this server`): `significant_text`, `random_sampler`,
 `variable_width_histogram`, `adjacency_matrix`,
 `scripted_metric`, scripts in `string_stats` / `rate`, `cumulative_cardinality`,
-`moving_percentiles`, `children` / `parent`, `time_series`, scripts in place of a field, the `hdr` percentile
+`moving_percentiles`, `time_series`, scripts in place of a field, the `hdr` percentile
 method, custom `moving_fn` scripts, the `geotile_grid` composite source, and in a `top_hits`: `highlight`,
 `explain`, `track_scores`, and `fields` / `docvalue_fields` for hits that are nested objects. The aggregations
 Elasticsearch gives only under a paid licence (`geohex_grid`, `geo_line`, `categorize_text`,
