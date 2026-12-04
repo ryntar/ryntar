@@ -233,10 +233,10 @@ fn opts<'a>(name: &str, body: &'a J, allowed: &[&str]) -> EsResult<&'a Map<Strin
         .as_object()
         .ok_or_else(|| EsError::parsing(format!("[{name}] query malformed, no start_object after query name")))?;
     for k in o.keys() {
-        if k == "inner_hits" {
+        if k == "inner_hits" && name == "parent_id" {
             return Err(EsError::unsupported(format!("[{name}] inner_hits")));
         }
-        if !allowed.contains(&k.as_str()) {
+        if k != "inner_hits" && !allowed.contains(&k.as_str()) {
             return Err(EsError::parsing(format!("[{name}] query does not support [{k}]")));
         }
     }
@@ -248,6 +248,118 @@ fn named(mut q: J, o: &Map<String, J>) -> J {
         q = json!({"bool": {"must": [q], "_name": n}});
     }
     q
+}
+
+/// The `inner_hits` of a join query, filled in after the search (see [`fill_inner_hits`]).
+pub struct InnerSpec {
+    name: String,
+    /// `true`: the children of each hit; `false`: its parent
+    children: bool,
+    field: String,
+    /// the type of the inner documents
+    typ: String,
+    /// the parent relation of the children (`has_child`)
+    parent: String,
+    query: J,
+    opts: Map<String, J>,
+}
+
+thread_local! {
+    static INNER: std::cell::RefCell<Vec<InnerSpec>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Takes the inner hits the join queries rewritten on this thread asked for (searches nest: each one takes
+/// what was there before it and puts it back with [`restore_inner`]).
+pub fn take_inner() -> Vec<InnerSpec> {
+    INNER.with(|v| std::mem::take(&mut *v.borrow_mut()))
+}
+
+pub fn restore_inner(saved: Vec<InnerSpec>) {
+    INNER.with(|v| *v.borrow_mut() = saved);
+}
+
+fn want_inner(o: &Map<String, J>, children: bool, field: &str, typ: &str, parent: &str, query: &J) -> EsResult<()> {
+    let Some(ih) = o.get("inner_hits") else { return Ok(()) };
+    let opts = ih
+        .as_object()
+        .cloned()
+        .ok_or_else(|| EsError::parsing("[inner_hits] must be an object"))?;
+    for k in opts.keys() {
+        if !matches!(
+            k.as_str(),
+            "name" | "from" | "size" | "sort" | "_source" | "version" | "seq_no_primary_term"
+        ) {
+            return Err(EsError::unsupported(format!(
+                "[inner_hits] option [{k}] of a join query"
+            )));
+        }
+    }
+    let name = opts.get("name").and_then(|n| n.as_str()).unwrap_or(typ).to_string();
+    INNER.with(|v| {
+        v.borrow_mut().push(InnerSpec {
+            name,
+            children,
+            field: field.to_string(),
+            typ: typ.to_string(),
+            parent: parent.to_string(),
+            query: query.clone(),
+            opts,
+        })
+    });
+    Ok(())
+}
+
+/// Adds the inner hits of join queries to the hits of a search response.
+pub fn fill_inner_hits(srv: &Server, target: &str, out: &mut J, specs: &[InnerSpec]) -> EsResult<()> {
+    if specs.is_empty() {
+        return Ok(());
+    }
+    let Some(hits) = out.pointer_mut("/hits/hits").and_then(|h| h.as_array_mut()) else {
+        return Ok(());
+    };
+    for h in hits {
+        let id = h["_id"].as_str().unwrap_or_default().to_string();
+        let index = h["_index"].as_str().unwrap_or(target).to_string();
+        let mut all = Map::new();
+        for s in specs {
+            let link = if s.children {
+                json!({"term": {format!("{}#{}", s.field, s.parent): id}})
+            } else {
+                // the hit's parent, from its join field
+                let src = srv
+                    .dispatch(
+                        "GET",
+                        &format!("/{index}/_doc/{}", crate::util::url_encode(&id)),
+                        vec![],
+                        &J::Null,
+                    )
+                    .ok()
+                    .map(|d| d["_source"].clone())
+                    .unwrap_or(J::Null);
+                match src.get(&s.field).and_then(|j| j.get("parent")) {
+                    Some(p) => {
+                        json!({"ids": {"values": [p.as_str().map(String::from).unwrap_or_else(|| p.to_string())]}})
+                    }
+                    None => json!({"match_none": {}}),
+                }
+            };
+            let mut req = json!({
+                "query": {"bool": {"must": [s.query], "filter": [{"term": {s.field.clone(): s.typ}}, link]}},
+                "from": s.opts.get("from").cloned().unwrap_or(json!(0)),
+                "size": s.opts.get("size").cloned().unwrap_or(json!(3)),
+                "track_total_hits": true,
+            });
+            for k in ["sort", "_source", "version", "seq_no_primary_term"] {
+                if let Some(v) = s.opts.get(k) {
+                    req[k] = v.clone();
+                }
+            }
+            let res = srv.dispatch("POST", &format!("/{index}/_search"), vec![], &req)?;
+            all.insert(s.name.clone(), json!({"hits": res["hits"].clone()}));
+        }
+        h["inner_hits"] = J::Object(all);
+    }
+    Ok(())
 }
 
 /// `has_child` → the parents of the children the inner query matches.
@@ -298,6 +410,7 @@ pub fn has_child(srv: &Server, target: &str, body: &J) -> EsResult<J> {
             "[has_child] join field [{field}] doesn't hold [{typ}] as a child"
         )));
     };
+    want_inner(o, true, &field, typ, &parent, &inner)?;
     let q = json!({"bool": {"must": [inner], "filter": [{"term": {field.clone(): typ}}]}});
     let found = matches(srv, target, q, mode != "none")?;
     // per parent: count and the scores of its children
@@ -362,6 +475,7 @@ pub fn has_parent(srv: &Server, target: &str, body: &J) -> EsResult<J> {
             "[has_parent] join field [{field}] doesn't hold [{typ}] as a parent"
         )));
     }
+    want_inner(o, false, &field, typ, "", &inner)?;
     let q = json!({"bool": {"must": [inner], "filter": [{"term": {field.clone(): typ}}]}});
     let found = matches(srv, target, q, score)?;
     let ids: Vec<(String, f64)> = found.into_iter().map(|(id, s, _)| (id, s)).collect();

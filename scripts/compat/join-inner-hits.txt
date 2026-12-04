@@ -1,0 +1,8 @@
+!DELETE /ji
+!PUT /ji {"mappings":{"properties":{"j":{"type":"join","relations":{"question":"answer"}},"tag":{"type":"keyword"},"owner":{"type":"keyword"},"score":{"type":"integer"},"body":{"type":"text"}}}}
+!POST /_bulk?refresh=true {"index":{"_index":"ji","_id":"q1"}}\n{"j":"question","tag":"rust","body":"how to borrow"}\n{"index":{"_index":"ji","_id":"q2"}}\n{"j":"question","tag":"java","body":"how to gc"}\n{"index":{"_index":"ji","_id":"a1","routing":"q1"}}\n{"j":{"name":"answer","parent":"q1"},"owner":"sam","score":3,"body":"use references"}\n{"index":{"_index":"ji","_id":"a2","routing":"q1"}}\n{"j":{"name":"answer","parent":"q1"},"owner":"kim","score":5,"body":"use clone"}\n{"index":{"_index":"ji","_id":"a3","routing":"q2"}}\n{"j":{"name":"answer","parent":"q2"},"owner":"sam","score":1,"body":"it is automatic"}\n
+POST /ji/_search {"query":{"has_child":{"type":"answer","query":{"term":{"owner":"sam"}},"inner_hits":{}}}}
+POST /ji/_search {"query":{"has_child":{"type":"answer","query":{"match":{"body":"use"}},"inner_hits":{"name":"ans","size":1,"sort":[{"score":"desc"}],"_source":["owner"]}}}}
+POST /ji/_search {"query":{"has_parent":{"parent_type":"question","query":{"term":{"tag":"rust"}},"inner_hits":{}}},"sort":["_id"]}
+POST /ji/_search {"query":{"has_child":{"type":"answer","query":{"match_all":{}},"inner_hits":{"from":1}}},"sort":["_id"]}
+!DELETE /ji

@@ -157,7 +157,9 @@ unpaired sides; p-values agree with Elasticsearch to 1-2 ulp (commons-math `logB
   `join` in part (2026-12-03, `join.rs`, `scripts/compat/join.txt`): relations,
   checks at indexing (routing required for children), `has_child` (all score modes, `min_children` /
   `max_children`), `has_parent` (`score`), `parent_id`, rewritten on the coordinator over at most 10,000 inner
-  matches (more is refused). Refused: `inner_hits`. The `children` / `parent` aggregations (2026-12-04, `joinagg.rs`,
+  matches (more is refused). `inner_hits` of `has_child` / `has_parent` are done (2026-12-04,
+  `scripts/compat/join-inner-hits.txt`: `name`, `from`, `size`, `sort`, `_source`; one search per hit; refused
+  on `parent_id`). The `children` / `parent` aggregations (2026-12-04, `joinagg.rs`,
   `scripts/compat/join-aggs.txt`) run on the coordinator: one search per bucket, up to 65536 joined documents a bucket. Differences: the
   hidden `<field>#<parent>` field holds only children's parent ids (Elasticsearch adds each parent's own id,
   so `parent_id` scores can differ). `_routing` is stored per document since 2026-12-04 (a last section of the

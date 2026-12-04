@@ -2313,8 +2313,13 @@ impl Server {
     fn search(&self, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
         let t0 = Instant::now();
         let mut body = self.search_body(req)?;
+        // (the inner hits of join queries this rewrite asks for; those of enclosing searches are kept aside)
+        let saved_inner = crate::join::take_inner();
+        let rewritten = crate::rewrite::rewrite(self, &mut body, idx.copied());
+        let inner = crate::join::take_inner();
+        crate::join::restore_inner(saved_inner);
         // (a query the rewrite refuses fails on the shards, as in Elasticsearch: reported once they are known)
-        let rewritten = match crate::rewrite::rewrite(self, &mut body, idx.copied()) {
+        let rewritten = match rewritten {
             Ok(r) => r,
             Err(e) if e.typ == "query_shard_exception" => {
                 let targets = self.targets(idx.copied().unwrap_or("_all"), req)?;
@@ -2457,6 +2462,7 @@ impl Server {
         crate::runtime::fill_hits(&mut out, &runtime, &mapping_of, keep_source)?;
         crate::percolate::fill_hits(&mut out, &rewritten.slots);
         crate::joinagg::fill(self, idx.copied().unwrap_or("_all"), &mut out, &joins)?;
+        crate::join::fill_inner_hits(self, idx.copied().unwrap_or("_all"), &mut out, &inner)?;
         if let Some(sg) = &suggest {
             out["suggest"] =
                 crate::suggest::run(self, idx.copied().unwrap_or("_all"), sg, body.get("_source"), &targets)?;
