@@ -32,6 +32,7 @@ mod hll;
 mod hll_tables;
 mod http;
 mod ilm;
+mod ilmrun;
 mod index;
 mod ingest;
 mod ip;
@@ -487,6 +488,17 @@ fn main() {
                 }
             })
             .expect("refresher");
+    }
+
+    // index lifecycle policies run on a single node
+    if cluster_node.is_none() {
+        let server = server.clone();
+        let stop = stop.clone();
+        ilmrun::RUNNER.store(true, Ordering::Relaxed);
+        std::thread::Builder::new()
+            .name("ilm".into())
+            .spawn(move || ilmrun::runner(server, stop))
+            .expect("ilm");
     }
 
     // background merges by the merge policy (in a cluster, the node merges its primary copies)

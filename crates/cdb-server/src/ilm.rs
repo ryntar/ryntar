@@ -1,6 +1,5 @@
-//! Index lifecycle policies: `PUT/GET/DELETE _ilm/policy`, `_ilm/status`, `<index>/_ilm/explain`. Policies are
-//! validated and stored the way Elasticsearch prints them, but they never run: putting an index under a
-//! policy (`index.lifecycle.*` settings) is refused, so no index is managed.
+//! Index lifecycle policies: `PUT/GET/DELETE _ilm/policy`. Policies are validated and stored the way
+//! Elasticsearch prints them; `ilmrun` runs them.
 //!
 //! Policies are kept as cluster-wide documents of the section `ilm_policies`:
 //! `{"version", "modified_date", "policy"}`.
@@ -189,6 +188,18 @@ fn normalize(body: &J, raw: &[u8]) -> EsResult<J> {
                     if let Some(a) = acts.keys().find(|a| !allowed(name).contains(&a.as_str())) {
                         return Err(validation(format!("invalid action [{a}] defined in phase [{name}]")));
                     }
+                    if name == "hot" && !acts.contains_key("rollover") {
+                        let need: Vec<&str> = ["forcemerge", "shrink", "searchable_snapshot", "downsample"]
+                            .into_iter()
+                            .filter(|a| acts.contains_key(*a))
+                            .collect();
+                        if !need.is_empty() {
+                            return Err(validation(format!(
+                                "the [{}] action(s) may not be used in the [hot] phase without an accompanying [rollover] action",
+                                need.join(", ")
+                            )));
+                        }
+                    }
                     ph.insert("actions".into(), J::Object(acts));
                     phases_out.insert(name.clone(), J::Object(ph));
                 }
@@ -307,7 +318,11 @@ pub fn get(srv: &Server, names: Option<&str>) -> EsResult<J> {
                 "version": p["version"],
                 "modified_date": crate::util_fmt::date_string(date as i64),
                 "policy": p["policy"],
-                "in_use_by": {"indices": [], "data_streams": [], "composable_templates": []}
+                "in_use_by": {
+                    "indices": crate::ilmrun::users(srv, n),
+                    "data_streams": crate::ilmrun::template_users(srv, n).1,
+                    "composable_templates": crate::ilmrun::template_users(srv, n).0
+                }
             }),
         );
     }
@@ -316,18 +331,16 @@ pub fn get(srv: &Server, names: Option<&str>) -> EsResult<J> {
 
 /// `DELETE _ilm/policy/<name>`.
 pub fn delete(srv: &Server, name: &str) -> EsResult<J> {
+    let mut users = crate::ilmrun::users(srv, name);
+    users.sort();
+    if !users.is_empty() {
+        return Err(EsError::illegal(format!(
+            "Cannot delete policy [{name}]. It is in use by one or more indices: [{}]",
+            users.join(", ")
+        )));
+    }
     if !srv.meta_delete(SECTION, name)? {
         return Err(not_found(name));
     }
     Ok(json!({"acknowledged": true}))
-}
-
-/// `GET <target>/_ilm/explain`: no index is managed.
-pub fn explain(srv: &Server, target: &str) -> EsResult<J> {
-    let indices = srv.cat().resolve(target, false)?;
-    let mut out = Map::new();
-    for i in indices {
-        out.insert(i.name.clone(), json!({"index": i.name, "managed": false}));
-    }
-    Ok(json!({ "indices": out }))
 }

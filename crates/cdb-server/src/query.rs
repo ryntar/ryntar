@@ -671,6 +671,11 @@ fn unknown_query(name: &str) -> EsError {
 }
 
 pub(crate) fn did_you_mean(name: &str, candidates: &[&str]) -> String {
+    did_you_mean_above(name, candidates, 0.5)
+}
+
+/// `did_you_mean` with the least similarity a candidate needs (Elasticsearch's settings use 0.7).
+pub(crate) fn did_you_mean_above(name: &str, candidates: &[&str], least: f32) -> String {
     let lev = |a: &str, b: &str| -> usize {
         let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
         let mut prev: Vec<usize> = (0..=b.len()).collect();
@@ -690,7 +695,7 @@ pub(crate) fn did_you_mean(name: &str, candidates: &[&str]) -> String {
             let longer = name.chars().count().max(c.chars().count()).max(1);
             (1.0 - lev(name, c) as f32 / longer as f32, *c)
         })
-        .filter(|(d, _)| *d > 0.5)
+        .filter(|(d, _)| *d > least)
         .collect();
     close.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(b.1)));
     match close.len() {

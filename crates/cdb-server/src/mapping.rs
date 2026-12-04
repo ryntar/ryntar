@@ -1522,15 +1522,7 @@ impl Settings {
     }
 }
 
-/// Index lifecycle management does not run here: an index can't be put under a policy.
+/// The `index.lifecycle.*` settings (see `ilmrun`).
 fn lifecycle_check(flat: &BTreeMap<String, J>) -> EsResult<()> {
-    match flat
-        .iter()
-        .find(|(k, v)| k.starts_with("index.lifecycle.") && !v.is_null())
-    {
-        Some((k, _)) => Err(EsError::unsupported(format!(
-            "index lifecycle management (setting [{k}])"
-        ))),
-        None => Ok(()),
-    }
+    crate::ilmrun::check_settings(flat)
 }

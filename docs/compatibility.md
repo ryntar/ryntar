@@ -88,7 +88,8 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | optimistic concurrency: `if_seq_no` + `if_primary_term` on `_doc`, `_create`, `DELETE` and bulk actions; `seq_no_primary_term` and `version` in search | yes |
 | ingest pipelines | yes, see "Ingest pipelines" |
 | tasks: `GET /_tasks` (`actions`, `nodes`, `group_by`), `GET /_tasks/{id}` | yes, for the one operation that can run in the background: `_forcemerge?wait_for_completion=false`. Results of finished tasks are kept in memory (the last 1000) and are lost on restart; `_tasks/_cancel`, `_cat/tasks`, `wait_for_completion=false` of `_reindex` / `_update_by_query` / `_delete_by_query` — no |
-| ILM, `_sql`, `_eql` | no |
+| ILM: policies, `index.lifecycle.*` settings, `_ilm/explain`, `retry`, `remove`, `move`, `start` / `stop` / `status` | yes on a single node (`ilmrun.rs`, `scripts/compat/ilm-run.txt`): phases by `min_age`, actions `rollover` (alias or data stream), `set_priority`, `readonly`, `forcemerge`, `allocate`, `migrate` (waits while replicas have nowhere to go, as on a one-node Elasticsearch), `delete`, `unfollow` / `freeze` (nothing to do); `shrink`, `downsample`, `searchable_snapshot`, `wait_for_snapshot` put the index in the `ERROR` step. In cluster mode `index.lifecycle.name` is refused |
+| `_sql`, `_eql` | in part, see the stopped-tasks list |
 | ES\|QL (`POST /_query`) | a subset, see "ES\|QL" |
 
 ## Indexes and mappings

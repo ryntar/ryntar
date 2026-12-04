@@ -46,7 +46,7 @@ pub fn all(srv: &Server) -> std::collections::BTreeMap<String, J> {
     srv.meta(SECTION)
 }
 
-fn indices_of(ds: &J) -> Vec<String> {
+pub(crate) fn indices_of(ds: &J) -> Vec<String> {
     ds["indices"]
         .as_array()
         .into_iter()

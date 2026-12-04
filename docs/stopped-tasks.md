@@ -106,9 +106,10 @@ unpaired sides; p-values agree with Elasticsearch to 1-2 ulp (commons-math `logB
 
 ## 3. Not started
 
-* ILM in part (2026-12-03, `ilm.rs`, `scripts/compat/ilm.txt`): `PUT/GET/DELETE _ilm/policy` with Elasticsearch
-  validation and defaults, `_ilm/status`, `_ilm/explain` (nothing managed). Policies never run: the
-  `index.lifecycle.*` settings are refused; `in_use_by` is always empty.
+* ILM (2026-12-03 policies, `ilm.rs`, `scripts/compat/ilm.txt`; 2026-12-04 execution, `ilmrun.rs`,
+  `scripts/compat/ilm-run.txt`): policies run on a single node (see compatibility.md). Not done: `shrink`,
+  `downsample`, `searchable_snapshot`, `wait_for_snapshot` (ERROR step), `index.lifecycle.parse_origination_date`,
+  automatic retries of failed steps, ILM in cluster mode (refused).
 * APIs: suggesters — `completion` and `term` are done (2026-12-03, `suggest.rs`,
   `scripts/compat/completion.txt`, `term-suggest.txt`; refused: completion `fuzzy`, `regex`, `contexts`,
   analyzers other than `simple`; `term` on keyword fields); `phrase` is done (2026-12-04, `phrase.rs`,

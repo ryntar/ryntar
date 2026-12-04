@@ -614,8 +614,18 @@ impl Server {
             ("GET", ["_ilm", "policy"]) => ok(crate::ilm::get(self, None)?),
             ("GET", ["_ilm", "policy", names]) => ok(crate::ilm::get(self, Some(names))?),
             ("DELETE", ["_ilm", "policy", name]) => ok(crate::ilm::delete(self, name)?),
-            ("GET", ["_ilm", "status"]) => ok(json!({"operation_mode": "RUNNING"})),
-            ("GET", [target, "_ilm", "explain"]) => ok(crate::ilm::explain(self, target)?),
+            ("GET", ["_ilm", "status"]) => ok(json!({"operation_mode": crate::ilmrun::mode(self)})),
+            ("POST", ["_ilm", "start"]) => ok(crate::ilmrun::set_mode(self, true)?),
+            ("POST", ["_ilm", "stop"]) => ok(crate::ilmrun::set_mode(self, false)?),
+            ("GET", [target, "_ilm", "explain"]) => ok(crate::ilmrun::explain(
+                self,
+                target,
+                req.flag("only_managed"),
+                req.flag("only_errors"),
+            )?),
+            ("POST", [target, "_ilm", "retry"]) => ok(crate::ilmrun::retry(self, target)?),
+            ("POST", [target, "_ilm", "remove"]) => ok(crate::ilmrun::remove(self, target)?),
+            ("POST", ["_ilm", "move", index]) => ok(crate::ilmrun::move_to(self, index, &body_json(req)?)?),
             ("PUT", ["_data_stream", name]) => {
                 crate::datastream::create(self, name)?;
                 ok(json!({"acknowledged": true}))
