@@ -495,9 +495,17 @@ Not implemented (a pipeline that uses one is refused): `geoip`, `user_agent`, `r
 
 ## Text analysis
 
-Analyzers: `standard`, `simple`, `stop`, `whitespace`, `keyword`, `english`, `russian`, `german`, `spanish`,
-`turkish`, `arabic`, `hindi`, `icu_analyzer`, `smartcn`, `kuromoji`, `nori`, `thai`. The language analyzers use
-Lucene's default stop word lists; languages other than these seven are not implemented.
+Analyzers: `standard`, `simple`, `stop`, `whitespace`, `keyword`, the language analyzers `arabic`, `armenian`,
+`basque`, `bengali`, `brazilian`, `bulgarian`, `catalan`, `cjk`, `czech`, `danish`, `dutch`, `english`, `estonian`,
+`finnish`, `french`, `galician`, `german`, `greek`, `hindi`, `hungarian`, `indonesian`, `irish`, `italian`,
+`latvian`, `lithuanian`, `norwegian`, `persian`, `portuguese`, `romanian`, `russian`, `serbian`, `sorani`,
+`spanish`, `swedish`, `turkish`, and `icu_analyzer`, `smartcn`, `kuromoji`, `nori`, `thai`. The language analyzers
+use Lucene's default stop word lists and no `stem_exclusion`. The Snowball stemmers that `rust-stemmers` lacks
+(Armenian, Basque, Catalan, Estonian, Irish, Lithuanian, Serbian) are generated from the Snowball revision Lucene
+10.5.2 uses; the Greek and Brazilian stemmers are ports of Lucene's. Each was compared with Elasticsearch on
+thousands of words built from its own suffix tables (2,500 to 74,000 per language), with no difference.
+`_analyze` over an array of texts numbers positions and offsets as Elasticsearch does (a position gap of 100,
+none for the plugin analyzers; one offset unit between values). Token `type` is always `<ALPHANUM>`.
 
 Tokenizers: `standard` (`max_token_length`), `letter`, `icu_tokenizer`, `keyword`, `whitespace`, `edge_ngram` (`token_chars` by Unicode general
 category, like `Character.isLetter`), `thai`, `smartcn_tokenizer`, `kuromoji_tokenizer` (`mode` normal / search /

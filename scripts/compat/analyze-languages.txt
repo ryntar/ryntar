@@ -1,0 +1,13 @@
+# language analyzers; _analyze over several values
+POST /_analyze {"analyzer":"standard","text":["a b","","c the"]}
+POST /_analyze {"analyzer":"english","text":["the a","b"]}
+POST /_analyze {"analyzer":"english","text":["a the","the","b"]}
+POST /_analyze {"analyzer":"catalan","text":["l'home d'aigua","Cantaven"]}
+POST /_analyze {"analyzer":"irish","text":["nAthair h-ainm","T b'fhéidir"]}
+POST /_analyze {"analyzer":"serbian","text":["Кућама","čovekom"]}
+POST /_analyze {"analyzer":"armenian","text":["գրքեր"]}
+POST /_analyze {"analyzer":"basque","text":["etxeak"]}
+POST /_analyze {"analyzer":"estonian","text":["raamatutest"]}
+POST /_analyze {"analyzer":"lithuanian","text":["knygomis"]}
+POST /_analyze {"analyzer":"greek","text":["Οι μεγάλοι ΆΝΘΡΩΠΟΙ","καλησπέρας"]}
+POST /_analyze {"analyzer":"brazilian","text":["As meninas cantavam","Informações"]}

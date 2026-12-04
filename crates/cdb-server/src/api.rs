@@ -2747,7 +2747,19 @@ impl Server {
             ),
         };
         let mut tokens = Vec::new();
-        for t in &texts {
+        // several values are analyzed as one field of several values: positions go on after a gap (100, none for
+        // the analyzers of the plugins), offsets after one unit
+        let gap: i64 = if matches!(an.0.name.as_str(), "kuromoji" | "nori" | "smartcn" | "icu_analyzer") {
+            0
+        } else {
+            100
+        };
+        let mut last_pos: i64 = -1;
+        let mut base_offset = 0usize;
+        for (i, t) in texts.iter().enumerate() {
+            if i > 0 {
+                last_pos += gap;
+            }
             // offsets are in UTF-16 units: one pass over the text gives the unit offset of every byte offset
             let mut units = vec![0usize; t.len() + 1];
             let mut n = 0;
@@ -2756,9 +2768,26 @@ impl Server {
                 n += c.len_utf16();
             }
             units[t.len()] = n;
-            for tok in crate::text::shingle_for(an.1, an.0.analyze(t)) {
-                tokens.push(json!({"token": tok.term, "start_offset": units[tok.start], "end_offset": units[tok.end], "type": "<ALPHANUM>", "position": tok.pos}));
+            let toks = crate::text::shingle_for(an.1, an.0.analyze(t));
+            // the last position counts tokens a filter removed, as Lucene's final position increment does
+            let mut end_pos = toks.iter().map(|t| t.pos as i64).max().unwrap_or(-1);
+            // (a bigram filter ends on its last bigram, not on the last character)
+            if texts.len() > 1
+                && !an
+                    .0
+                    .filters
+                    .iter()
+                    .any(|f| matches!(f, crate::analysis::Filter::CjkBigram))
+            {
+                let mut raw = Vec::new();
+                an.0.tokenizer.tokenize(t, &mut raw);
+                end_pos = end_pos.max(raw.iter().map(|t| t.pos as i64).max().unwrap_or(-1));
             }
+            for tok in toks {
+                tokens.push(json!({"token": tok.term, "start_offset": base_offset + units[tok.start], "end_offset": base_offset + units[tok.end], "type": "<ALPHANUM>", "position": last_pos + 1 + tok.pos as i64}));
+            }
+            last_pos += 1 + end_pos;
+            base_offset += n + 1;
         }
         ok(json!({ "tokens": tokens }))
     }

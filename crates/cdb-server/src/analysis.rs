@@ -636,7 +636,14 @@ impl Filter {
             Filter::FrenchLightStem => map(toks, &crate::langstem::french_light),
             Filter::ItalianLightStem => map(toks, &crate::langstem::italian_light),
             Filter::PortugueseLightStem => map(toks, &crate::langstem::portuguese_light),
-            Filter::Stem(f) => map(toks, f),
+            // a stemmer may leave an empty term, and Lucene keeps it
+            Filter::Stem(f) => toks
+                .into_iter()
+                .map(|mut t| {
+                    t.term = f(&t.term);
+                    t
+                })
+                .collect(),
             Filter::Elision(articles) => map(toks, &|w| crate::langstem::elide(w, articles)),
             Filter::ArabicNormalization => map(toks, &crate::stem::arabic_normalize),
             Filter::ArabicStem => map(toks, &crate::stem::arabic_stem),
@@ -951,6 +958,83 @@ pub fn builtin(name: &str) -> Option<Analyzer> {
                 Filter::Lowercase,
                 stop_words(Language::Dutch),
                 Filter::Snowball(A::Dutch),
+            ],
+        ),
+        "greek" => std_analyzer(
+            name,
+            vec![
+                Filter::Stem(greek_lowercase),
+                stop_words(Language::Greek),
+                Filter::Stem(crate::greekstem::greek_stem),
+            ],
+        ),
+        "brazilian" => std_analyzer(
+            name,
+            vec![
+                Filter::Lowercase,
+                stop_words(Language::Brazilian),
+                Filter::Stem(crate::brstem::brazilian_stem),
+            ],
+        ),
+        "catalan" => std_analyzer(
+            name,
+            vec![
+                elision("d l m n s t"),
+                Filter::Lowercase,
+                stop_words(Language::Catalan),
+                Filter::Stem(snowball_catalan),
+            ],
+        ),
+        "armenian" => std_analyzer(
+            name,
+            vec![
+                Filter::Lowercase,
+                stop_words(Language::Armenian),
+                Filter::Stem(snowball_armenian),
+            ],
+        ),
+        "basque" => std_analyzer(
+            name,
+            vec![
+                Filter::Lowercase,
+                stop_words(Language::Basque),
+                Filter::Stem(snowball_basque),
+            ],
+        ),
+        "estonian" => std_analyzer(
+            name,
+            vec![
+                Filter::Lowercase,
+                stop_words(Language::Estonian),
+                Filter::Stem(snowball_estonian),
+            ],
+        ),
+        "lithuanian" => std_analyzer(
+            name,
+            vec![
+                Filter::Lowercase,
+                stop_words(Language::Lithuanian),
+                Filter::Stem(snowball_lithuanian),
+            ],
+        ),
+        "serbian" => std_analyzer(
+            name,
+            vec![
+                Filter::Lowercase,
+                stop_words(Language::Serbian),
+                Filter::Stem(snowball_serbian),
+                Filter::Stem(serbian_normalize),
+            ],
+        ),
+        "irish" => std_analyzer(
+            name,
+            vec![
+                // the hyphenation prefixes `h`, `n`, `t` standing alone, in either case
+                Filter::Stop(Arc::new(["h", "n", "t", "H", "N", "T"].map(String::from).into())),
+                elision("d m b"),
+                Filter::Stem(irish_lowercase),
+                stop_words(Language::Irish),
+                Filter::Stem(snowball_irish),
             ],
         ),
         "french" => std_analyzer(
@@ -1443,6 +1527,114 @@ fn parse_tokenizer(spec: &J, defs: &J) -> EsResult<Tokenizer> {
 
 const FRENCH_ARTICLES: &str = "l m t qu n s j d c jusqu quoiqu lorsqu puisqu";
 const ITALIAN_ARTICLES: &str = "c l all dall dell nell sull coll pell gl agl dagl degl negl sugl un m t s v d";
+
+fn snowball_catalan(w: &str) -> String {
+    crate::snowball::stem(crate::snowball::Lang::Catalan, w)
+}
+fn snowball_armenian(w: &str) -> String {
+    crate::snowball::stem(crate::snowball::Lang::Armenian, w)
+}
+fn snowball_basque(w: &str) -> String {
+    crate::snowball::stem(crate::snowball::Lang::Basque, w)
+}
+fn snowball_estonian(w: &str) -> String {
+    crate::snowball::stem(crate::snowball::Lang::Estonian, w)
+}
+fn snowball_lithuanian(w: &str) -> String {
+    crate::snowball::stem(crate::snowball::Lang::Lithuanian, w)
+}
+fn snowball_serbian(w: &str) -> String {
+    crate::snowball::stem(crate::snowball::Lang::Serbian, w)
+}
+fn snowball_irish(w: &str) -> String {
+    crate::snowball::stem(crate::snowball::Lang::Irish, w)
+}
+
+/// Lucene's `IrishLowerCaseFilter`: `n` or `t` before an upper-case vowel gets a hyphen (`nAthair` → `n-athair`),
+/// then every character is lower-cased on its own.
+fn irish_lowercase(w: &str) -> String {
+    let chars: Vec<char> = w.chars().collect();
+    let mut out = String::with_capacity(w.len() + 1);
+    let mut start = 0;
+    if chars.len() > 1
+        && matches!(chars[0], 'n' | 't')
+        && matches!(chars[1], 'A' | 'E' | 'I' | 'O' | 'U' | 'Á' | 'É' | 'Í' | 'Ó' | 'Ú')
+    {
+        out.push(chars[0]);
+        out.push('-');
+        start = 1;
+    }
+    for c in &chars[start..] {
+        out.push(java_lower(*c));
+    }
+    out
+}
+
+/// `Character.toLowerCase` of one code point: the simple mapping, one character to one.
+fn java_lower(c: char) -> char {
+    let mut l = c.to_lowercase();
+    match (l.next(), l.next()) {
+        (Some(x), None) => x,
+        _ if c == '\u{130}' => 'i',
+        _ => c,
+    }
+}
+
+/// Lucene's `GreekLowerCaseFilter`: one sigma, no tonos or dialytika.
+fn greek_lowercase(w: &str) -> String {
+    w.chars()
+        .map(|c| match c {
+            '\u{3C2}' => '\u{3C3}',
+            '\u{386}' | '\u{3AC}' => '\u{3B1}',
+            '\u{388}' | '\u{3AD}' => '\u{3B5}',
+            '\u{389}' | '\u{3AE}' => '\u{3B7}',
+            '\u{38A}' | '\u{3AA}' | '\u{3AF}' | '\u{3CA}' | '\u{390}' => '\u{3B9}',
+            '\u{38E}' | '\u{3AB}' | '\u{3CD}' | '\u{3CB}' | '\u{3B0}' => '\u{3C5}',
+            '\u{38C}' | '\u{3CC}' => '\u{3BF}',
+            '\u{38F}' | '\u{3CE}' => '\u{3C9}',
+            '\u{3A2}' => '\u{3C2}',
+            c => java_lower(c),
+        })
+        .collect()
+}
+
+/// Lucene's `SerbianNormalizationFilter`: Cyrillic and Latin Serbian written in plain Latin letters.
+fn serbian_normalize(w: &str) -> String {
+    let mut out = String::with_capacity(w.len());
+    for c in w.chars() {
+        match c {
+            'а' => out.push('a'),
+            'б' => out.push('b'),
+            'в' => out.push('v'),
+            'г' => out.push('g'),
+            'д' => out.push('d'),
+            'ђ' | 'đ' => out.push_str("dj"),
+            'е' => out.push('e'),
+            'ж' | 'з' | 'ž' => out.push('z'),
+            'и' => out.push('i'),
+            'ј' => out.push('j'),
+            'к' => out.push('k'),
+            'л' => out.push('l'),
+            'љ' => out.push_str("lj"),
+            'м' => out.push('m'),
+            'н' => out.push('n'),
+            'њ' => out.push_str("nj"),
+            'о' => out.push('o'),
+            'п' => out.push('p'),
+            'р' => out.push('r'),
+            'с' => out.push('s'),
+            'т' => out.push('t'),
+            'ћ' | 'ц' | 'ч' | 'č' | 'ć' => out.push('c'),
+            'у' => out.push('u'),
+            'ф' => out.push('f'),
+            'х' => out.push('h'),
+            'џ' => out.push_str("dz"),
+            'ш' | 'š' => out.push('s'),
+            c => out.push(c),
+        }
+    }
+    out
+}
 
 fn elision(articles: &str) -> Filter {
     Filter::Elision(Arc::new(articles.split_whitespace().map(String::from).collect()))
