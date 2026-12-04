@@ -1,0 +1,14 @@
+!DELETE /tt
+!PUT /tt {"mappings":{"properties":{"a":{"type":"double"},"b":{"type":"double"},"g":{"type":"keyword"}}}}
+!POST /_bulk?refresh=true {"index":{"_index":"tt","_id":"1"}}\n{"a":1.5,"b":2.0,"g":"x"}\n{"index":{"_index":"tt","_id":"2"}}\n{"a":2.5,"b":3.5,"g":"x"}\n{"index":{"_index":"tt","_id":"3"}}\n{"a":3.0,"b":3.1,"g":"y"}\n{"index":{"_index":"tt","_id":"4"}}\n{"a":4.2,"b":6.0,"g":"y"}\n{"index":{"_index":"tt","_id":"5"}}\n{"a":0.7,"b":2.2,"g":"y"}\n{"index":{"_index":"tt","_id":"6"}}\n{"a":5.0,"g":"x"}\n
+POST /tt/_search {"size":0,"aggs":{"t":{"t_test":{"a":{"field":"a"},"b":{"field":"b"},"type":"paired"}}}}
+POST /tt/_search {"size":0,"aggs":{"t":{"t_test":{"a":{"field":"a"},"b":{"field":"b"},"type":"homoscedastic"}}}}
+POST /tt/_search {"size":0,"aggs":{"t":{"t_test":{"a":{"field":"a"},"b":{"field":"b"},"type":"heteroscedastic","tails":1}}}}
+POST /tt/_search {"size":0,"aggs":{"t":{"t_test":{"a":{"field":"a"},"b":{"field":"b"}}}}}
+POST /tt/_search {"size":0,"aggs":{"t":{"t_test":{"a":{"field":"a","filter":{"term":{"g":"x"}}},"b":{"field":"a","filter":{"term":{"g":"y"}}},"type":"heteroscedastic"}}}}
+POST /tt/_search {"size":0,"aggs":{"g":{"terms":{"field":"g"},"aggs":{"t":{"t_test":{"a":{"field":"a"},"b":{"field":"b"},"type":"paired"}}}}}}
+POST /tt/_search {"size":0,"query":{"term":{"g":"nope"}},"aggs":{"t":{"t_test":{"a":{"field":"a"},"b":{"field":"b"},"type":"paired"}}}}
+POST /tt/_search {"size":0,"aggs":{"t":{"t_test":{"a":{"field":"a"},"b":{"field":"b"},"type":"paired","tails":3}}}}
+POST /tt/_search {"size":0,"aggs":{"t":{"t_test":{"a":{"field":"a"},"type":"paired"}}}}
+POST /tt/_search {"size":0,"aggs":{"t":{"t_test":{"a":{"field":"a","filter":{"term":{"g":"x"}}},"b":{"field":"b"},"type":"paired"}}}}
+!DELETE /tt

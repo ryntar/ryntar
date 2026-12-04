@@ -99,7 +99,8 @@ Done and compared with the reference: `rare_terms`, `top_metrics`, `sampler` / `
 `geohash_grid`, `geotile_grid`; with them the `geo_grid` query and the `circle` shape of `geo_shape` on points.
 The code is in `crates/cdb-server/src/aggs/` (`ext.rs`, `autodate.rs`, `sig.rs`, `geoagg.rs`).
 
-Left: `t_test` (the t distribution of commons-math is hard to match to the bit). Done since: `geo_bounds` /
+`t_test` (2026-12-04, `scripts/compat/t-test.txt`): paired, homoscedastic, heteroscedastic, `tails`, `filter` on
+unpaired sides; p-values agree with Elasticsearch to 1-2 ulp (commons-math `logBeta` is not copied). Done since: `geo_bounds` /
 `geo_centroid` on the reference's doc values, arrays of `geo_point` values, `string_stats`, `matrix_stats`, `rate`
 (`aggs/xstats.rs`), numeric `format` (`decfmt.rs`).
 

@@ -357,6 +357,8 @@ pub enum Kind {
         missing: Vec<Option<f64>>,
         /// `geo_bounds` `wrap_longitude`
         wrap: bool,
+        /// `t_test`: the filters of the two populations
+        filters: Vec<Option<Q>>,
     },
     /// `multi_terms`: buckets by the combination of the values of several fields
     MultiTerms {
@@ -410,6 +412,134 @@ pub enum NumsOp {
     GeoBounds,
     /// [Σ lat, Σ lon, count]
     GeoCentroid,
+    /// `t_test`: type (0 paired, 1 homoscedastic, 2 heteroscedastic) and tails; paired [n, Σd, Σd²],
+    /// otherwise [n, Σ, Σ²] of `a` then of `b`
+    TTest(u8, u8),
+}
+
+/// The regularized incomplete beta function I_x(a, b) (continued fraction, as Apache Commons Math).
+fn reg_beta(x: f64, a: f64, b: f64) -> f64 {
+    if !(0.0..=1.0).contains(&x) || x.is_nan() {
+        return f64::NAN;
+    }
+    if x == 0.0 || x == 1.0 {
+        return x;
+    }
+    if x > (a + 1.0) / (2.0 + b + a) && 1.0 - x <= (b + 1.0) / (2.0 + b + a) {
+        return 1.0 - reg_beta(1.0 - x, b, a);
+    }
+    // continued fraction (modified Lentz), the coefficients of Apache's `Beta.regularizedBeta`
+    let an = |_n: f64| 1.0f64;
+    let bn = |n: f64| {
+        if n % 2.0 == 0.0 {
+            let m = n / 2.0;
+            m * (b - m) * x / ((a + 2.0 * m - 1.0) * (a + 2.0 * m))
+        } else {
+            let m = (n - 1.0) / 2.0;
+            -((a + m) * (a + b + m) * x) / ((a + 2.0 * m) * (a + 2.0 * m + 1.0))
+        }
+    };
+    let small = 1e-50;
+    let mut hprev = an(0.0);
+    if hprev.abs() < small {
+        hprev = small;
+    }
+    let (mut dprev, mut cprev) = (0.0, hprev);
+    let mut hn = hprev;
+    for n in 1..10_000 {
+        let (a_n, b_n) = (an(n as f64), bn(n as f64));
+        let mut dn = a_n + b_n * dprev;
+        if dn.abs() < small {
+            dn = small;
+        }
+        let mut cn = a_n + b_n / cprev;
+        if cn.abs() < small {
+            cn = small;
+        }
+        dn = 1.0 / dn;
+        let delta = cn * dn;
+        hn = hprev * delta;
+        if (delta - 1.0).abs() < 1e-14 {
+            break;
+        }
+        dprev = dn;
+        cprev = cn;
+        hprev = hn;
+    }
+    (a * x.ln() + b * (1.0 - x).ln() - a.ln() - ln_beta(a, b)).exp() / hn
+}
+
+fn ln_gamma(x: f64) -> f64 {
+    // Lanczos approximation (g = 607/128), as Apache's `Gamma.logGamma` for x >= 0.5
+    const G: f64 = 607.0 / 128.0;
+    const C: [f64; 15] = [
+        0.999_999_999_999_997_1,
+        57.156_235_665_862_92,
+        -59.597_960_355_475_49,
+        14.136_097_974_741_746,
+        -0.491_913_816_097_620_2,
+        0.339_946_499_848_118_9e-4,
+        0.465_236_289_270_485_7e-4,
+        -0.983_744_753_048_795_6e-4,
+        0.158_088_703_224_912_5e-3,
+        -0.210_264_441_724_104_9e-3,
+        0.217_439_618_115_212_6e-3,
+        -0.164_318_106_536_763_9e-3,
+        0.844_182_239_838_527_4e-4,
+        -0.261_908_384_015_814_1e-4,
+        0.368_991_826_595_316_2e-5,
+    ];
+    let mut sum = 0.0;
+    for i in (1..15).rev() {
+        sum += C[i] / (x + i as f64);
+    }
+    sum += C[0];
+    let tmp = x + G + 0.5;
+    (x + 0.5) * tmp.ln() - tmp + 0.5 * (2.0 * std::f64::consts::PI).ln() + (sum / x).ln()
+}
+
+fn ln_beta(a: f64, b: f64) -> f64 {
+    ln_gamma(a) + ln_gamma(b) - ln_gamma(a + b)
+}
+
+/// The p-value of a t statistic with `df` degrees of freedom.
+fn t_p_value(t: f64, df: f64, tails: u8) -> f64 {
+    let x = df / (df + t * t);
+    // P(T <= -|t|) = I_x(df/2, 1/2) / 2
+    0.5 * reg_beta(x, df / 2.0, 0.5) * f64::from(tails)
+}
+
+/// The value of a `t_test` from its sums.
+fn t_test_value(kind: u8, tails: u8, acc: &[f64]) -> J {
+    let var = |n: f64, s: f64, q: f64| (q - s * s / n) / (n - 1.0);
+    let (t, df) = if kind == 0 {
+        let (n, s, q) = (acc[0], acc[1], acc[2]);
+        if n < 2.0 {
+            return J::Null;
+        }
+        let m = s / n;
+        (m / (var(n, s, q) / n).sqrt(), n - 1.0)
+    } else {
+        let (n1, s1, q1, n2, s2, q2) = (acc[0], acc[1], acc[2], acc[3], acc[4], acc[5]);
+        if n1 < 2.0 || n2 < 2.0 {
+            return J::Null;
+        }
+        let (m1, m2, v1, v2) = (s1 / n1, s2 / n2, var(n1, s1, q1), var(n2, s2, q2));
+        if kind == 1 {
+            let pooled = ((n1 - 1.0) * v1 + (n2 - 1.0) * v2) / (n1 + n2 - 2.0);
+            ((m1 - m2) / (pooled * (1.0 / n1 + 1.0 / n2)).sqrt(), n1 + n2 - 2.0)
+        } else {
+            let (a, b) = (v1 / n1, v2 / n2);
+            let df = (a + b) * (a + b) / (a * a / (n1 - 1.0) + b * b / (n2 - 1.0));
+            ((m1 - m2) / (a + b).sqrt(), df)
+        }
+    };
+    let p = t_p_value(t.abs(), df, tails);
+    if p.is_finite() {
+        json!(p)
+    } else {
+        J::Null
+    }
 }
 
 /// Elasticsearch's `CompensatedSum.add` over (sum, compensation).
@@ -430,6 +560,7 @@ impl NumsOp {
         let (hi, lo) = (f64::INFINITY, f64::NEG_INFINITY);
         match self {
             NumsOp::WeightedAvg => vec![0.0, 0.0],
+            NumsOp::TTest(..) => vec![0.0; 6],
             NumsOp::GeoBounds => vec![lo, hi, hi, lo, hi, lo],
             // latitude sum and its compensation, longitude sum and its compensation, count
             NumsOp::GeoCentroid => vec![0.0, 0.0, 0.0, 0.0, 0.0],
@@ -443,6 +574,25 @@ impl NumsOp {
             NumsOp::WeightedAvg => {
                 acc[0] += a * b;
                 acc[1] += b;
+            }
+            NumsOp::TTest(0, _) => {
+                let d = a - b;
+                acc[0] += 1.0;
+                acc[1] += d;
+                acc[2] += d * d;
+            }
+            NumsOp::TTest(..) => {
+                // (a missing side comes as NaN)
+                if !a.is_nan() {
+                    acc[0] += 1.0;
+                    acc[1] += a;
+                    acc[2] += a * a;
+                }
+                if !b.is_nan() {
+                    acc[3] += 1.0;
+                    acc[4] += b;
+                    acc[5] += b * b;
+                }
             }
             NumsOp::GeoBounds => {
                 // as Elasticsearch: the coordinates of the doc values
@@ -469,7 +619,7 @@ impl NumsOp {
 
     fn merge(self, acc: &mut [f64], other: &[f64]) {
         match self {
-            NumsOp::WeightedAvg => acc.iter_mut().zip(other).for_each(|(x, y)| *x += y),
+            NumsOp::WeightedAvg | NumsOp::TTest(..) => acc.iter_mut().zip(other).for_each(|(x, y)| *x += y),
             NumsOp::GeoCentroid => {
                 compensated_add(&mut acc[0..2], other[0]);
                 compensated_add(&mut acc[2..4], other[2]);
@@ -1834,6 +1984,7 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                         fields: vec![value.0, weight.0],
                         missing: vec![value.1, weight.1],
                         wrap: false,
+                        filters: vec![],
                     }
                 }
                 "geo_bounds" | "geo_centroid" => Kind::Nums {
@@ -1845,7 +1996,71 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                     fields: vec![field_of(v, k)?],
                     missing: vec![None, None],
                     wrap: v.get("wrap_longitude").and_then(|x| x.as_bool()).unwrap_or(true),
+                    filters: vec![],
                 },
+                "t_test" => {
+                    let kind = match v.get("type").map(|t| t.as_str()) {
+                        None | Some(Some("heteroscedastic")) => 2,
+                        Some(Some("homoscedastic")) => 1,
+                        Some(Some("paired")) => 0,
+                        Some(t) => {
+                            return Err(EsError::illegal(format!(
+                                "Unknown TTestType [{}]",
+                                t.unwrap_or_default()
+                            )))
+                        }
+                    };
+                    let tails = match v.get("tails") {
+                        None => 2,
+                        Some(t) if t.as_i64() == Some(1) || t.as_i64() == Some(2) => t.as_i64().unwrap_or(2) as u8,
+                        Some(t) => {
+                            let mut e = EsError::new(
+                                400,
+                                "x_content_parse_exception",
+                                "[t_test] failed to parse field [tails]",
+                            );
+                            e.extra.push((
+                                "caused_by".into(),
+                                json!({"type": "illegal_argument_exception",
+                                    "reason": format!("[tails] must be 1 or 2. Found [{t}] in [{name}]")}),
+                            ));
+                            return Err(e);
+                        }
+                    };
+                    let mut fields = Vec::new();
+                    let mut missing = Vec::new();
+                    let mut filters = Vec::new();
+                    for key in ["a", "b"] {
+                        let o = v
+                            .get(key)
+                            .ok_or_else(|| EsError::parsing(format!("[t_test] requires [{key}] in [{name}]")))?;
+                        if o.get("script").is_some() {
+                            return Err(EsError::unsupported("scripts in [t_test] aggregations"));
+                        }
+                        fields.push(
+                            o.get("field")
+                                .and_then(|f| f.as_str())
+                                .ok_or_else(|| EsError::parsing(format!("[t_test] [{key}] requires [field]")))?
+                                .to_string(),
+                        );
+                        missing.push(o.get("missing").and_then(|x| x.as_f64()));
+                        filters.push(match o.get("filter") {
+                            Some(f) if kind == 0 => {
+                                let _ = f;
+                                return Err(EsError::illegal("Paired t-test doesn't support filters"));
+                            }
+                            Some(f) => Some(query::parse(f)?),
+                            None => None,
+                        });
+                    }
+                    Kind::Nums {
+                        op: NumsOp::TTest(kind, tails),
+                        fields,
+                        missing,
+                        wrap: false,
+                        filters,
+                    }
+                }
                 "multi_terms" => {
                     let list = v
                         .get("terms")
@@ -2793,6 +3008,13 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
     };
     let docs = match &d.kind {
         Kind::Filter(q) => vec![ctx.eval(q, st, false)?.docs],
+        Kind::Nums { filters, .. } if !filters.is_empty() => filters
+            .iter()
+            .map(|q| match q {
+                Some(q) => Ok(ctx.eval(q, st, false)?.docs),
+                None => Ok(RoaringBitmap::new()),
+            })
+            .collect::<EsResult<_>>()?,
         Kind::Filters { named, .. } => named
             .iter()
             .map(|(_, q)| Ok(ctx.eval(q, st, false)?.docs))
@@ -2832,14 +3054,19 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
     let mut mcomp = Vec::new();
     if let Kind::Nums { op, fields, .. } = &d.kind {
         match op {
-            NumsOp::WeightedAvg => {
+            NumsOp::WeightedAvg | NumsOp::TTest(..) => {
                 for name in fields {
                     comp.push(match ctx.mapping.get(name) {
                         Some(f) if f.ty.is_numeric() => st.seg.dv(f.col)?,
                         Some(f) => {
                             return Err(EsError::illegal(format!(
-                                "Field [{name}] of type [{}] is not supported for aggregation [weighted_avg]",
-                                f.ty.name()
+                                "Field [{name}] of type [{}] is not supported for aggregation [{}]",
+                                f.ty.name(),
+                                if *op == NumsOp::WeightedAvg {
+                                    "weighted_avg"
+                                } else {
+                                    "t_test"
+                                }
                             )))
                         }
                         None => Arc::new(Dv::Missing),
@@ -3221,6 +3448,23 @@ fn collect_rare(
             for (i, sd) in d.subs.iter().enumerate() {
                 collect_one(sd, &mut subs[i], &mut b.subs[i], up, score, &level.ctx, &level.st)?;
             }
+        }
+        (
+            Kind::Nums {
+                op: op @ NumsOp::TTest(k, _),
+                missing,
+                filters,
+                ..
+            },
+            St::Nums(acc),
+        ) if *k != 0 => {
+            let side = |i: usize| -> f64 {
+                if filters.get(i).is_some_and(|f| f.is_some()) && !p.docs[i].contains(row) {
+                    return f64::NAN;
+                }
+                p.comp[i].f64(r).or(missing[i]).unwrap_or(f64::NAN)
+            };
+            op.add(acc, side(0), side(1));
         }
         (Kind::Nums { op, missing, .. }, St::Nums(acc)) => {
             let a = p.comp[0].f64(r).or(missing[0]);
@@ -5294,6 +5538,7 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
         }
         (Kind::Nums { op, wrap, .. }, St::Nums(acc)) => match op {
             NumsOp::WeightedAvg => json!({"value": if acc[1] == 0.0 { J::Null } else { num_json(acc[0] / acc[1]) }}),
+            NumsOp::TTest(k, tails) => json!({"value": t_test_value(*k, *tails, &acc)}),
             NumsOp::GeoCentroid => {
                 if acc[4] == 0.0 {
                     json!({"count": 0})
