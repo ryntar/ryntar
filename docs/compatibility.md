@@ -93,6 +93,10 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 
 ## Indexes and mappings
 
+* index blocks (`scripts/compat/index-blocks.txt`): `index.blocks.write`, `read_only`, `read_only_allow_delete`,
+  `metadata` as settings and through `PUT/DELETE <index>/_block/<block>`, with Elasticsearch's
+  `cluster_block_exception` on document writes, mapping and settings changes, metadata reads and index deletion.
+  The `read` block is refused.
 * types: `keyword` (`ignore_above` → `_ignored`), `text` (analyzer / search_analyzer, multi-fields), `search_as_you_type`
   (`_2gram`, `_3gram`, `_index_prefix`), `long`, `integer`, `short`, `byte`, `double`, `float`, `half_float`,
   `date` (the `format` of the field is what documents and queries are read by), `boolean`, `geo_point`,

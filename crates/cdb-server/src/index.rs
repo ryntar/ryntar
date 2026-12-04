@@ -1431,7 +1431,61 @@ pub fn parse_shape(v: &J) -> Option<Vec<Rings>> {
     })
 }
 
+/// Index blocks (`index.blocks.*`): (setting, id, description), in the order Elasticsearch reports them.
+const BLOCKS: [(&str, u8, &str); 5] = [
+    ("write", 8, "index write (api)"),
+    ("read_only", 5, "index read-only (api)"),
+    ("read_only_allow_delete", 12, "index read-only / allow delete (api)"),
+    ("metadata", 9, "index metadata (api)"),
+    ("read", 7, "index read (api)"),
+];
+
 impl Index {
+    /// Whether the block `index.blocks.<name>` is set.
+    pub fn blocked(&self, name: &str) -> bool {
+        self.settings.read().is_ok_and(|s| {
+            matches!(s.raw.get(format!("index.blocks.{name}")), Some(J::Bool(true)))
+                || s.raw.get(format!("index.blocks.{name}")).and_then(|v| v.as_str()) == Some("true")
+        })
+    }
+
+    /// The `cluster_block_exception` of the set blocks among `names`, if any.
+    pub fn check_blocks(&self, names: &[&str]) -> EsResult<()> {
+        let hit: Vec<String> = BLOCKS
+            .iter()
+            .filter(|(n, _, _)| names.contains(n) && self.blocked(n))
+            .map(|(_, id, d)| format!("FORBIDDEN/{id}/{d}"))
+            .collect();
+        if hit.is_empty() {
+            return Ok(());
+        }
+        Err(EsError::new(
+            403,
+            "cluster_block_exception",
+            format!("index [{}] blocked by: [{}];", self.name, hit.join(", ")),
+        ))
+    }
+
+    /// Writes of documents are refused under a write or read-only block.
+    pub fn check_write_block(&self) -> EsResult<()> {
+        self.check_blocks(&["write", "read_only", "read_only_allow_delete"])
+    }
+
+    /// Reads of mappings and settings are refused under a metadata block.
+    pub fn check_metadata_read_block(&self) -> EsResult<()> {
+        self.check_blocks(&["metadata"])
+    }
+
+    /// Deleting the index is refused under a read-only or metadata block.
+    pub fn check_delete_block(&self) -> EsResult<()> {
+        self.check_blocks(&["read_only", "metadata"])
+    }
+
+    /// Changes of mappings and settings are refused under a read-only or metadata block.
+    pub fn check_metadata_block(&self) -> EsResult<()> {
+        self.check_blocks(&["read_only", "read_only_allow_delete", "metadata"])
+    }
+
     pub fn new(
         name: &str,
         settings: Settings,

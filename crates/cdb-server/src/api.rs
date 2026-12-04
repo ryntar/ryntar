@@ -591,6 +591,8 @@ impl Server {
             ("GET", [idx, "_settings"]) => self.get_settings(idx),
             ("GET", ["_settings"]) => self.get_settings("_all"),
             ("PUT", [idx, "_settings"]) => self.put_settings(idx, req),
+            ("PUT", [idx, "_block", block]) => self.set_block(idx, block, true),
+            ("DELETE", [idx, "_block", block]) => self.set_block(idx, block, false),
             ("PUT" | "POST", [idx, "_doc", id]) => self.index_one(req, idx, Some(id), false),
             ("POST", [idx, "_doc"]) => self.index_one(req, idx, None, false),
             ("PUT" | "POST", [idx, "_create", id]) => self.index_one(req, idx, Some(id), true),
@@ -1255,6 +1257,9 @@ impl Server {
         if list.is_empty() && !expr.contains('*') {
             return Err(EsError::index_not_found(expr));
         }
+        for i in &list {
+            i.check_delete_block()?;
+        }
         for i in list {
             cat.indices.remove(&i.name);
             for m in cat.aliases.values_mut() {
@@ -1292,6 +1297,7 @@ impl Server {
     fn get_mapping(&self, expr: &str) -> EsResult<Response> {
         let mut out = Map::new();
         for i in self.cat().resolve(expr, true)? {
+            i.check_metadata_read_block()?;
             out.insert(i.name.clone(), json!({"mappings": i.mapping().to_json()}));
         }
         ok(J::Object(out))
@@ -1299,7 +1305,11 @@ impl Server {
 
     fn put_mapping(&self, expr: &str, req: &Request) -> EsResult<Response> {
         let body = body_json(req)?;
-        for i in self.cat().resolve(expr, false)? {
+        let list = self.cat().resolve(expr, false)?;
+        for i in &list {
+            i.check_metadata_block()?;
+        }
+        for i in list {
             let mut m = i
                 .mapping
                 .write()
@@ -1319,6 +1329,7 @@ impl Server {
     fn get_settings(&self, expr: &str) -> EsResult<Response> {
         let mut out = Map::new();
         for i in self.cat().resolve(expr, true)? {
+            i.check_metadata_read_block()?;
             let s = i.settings.read().map(|s| s.to_json(&i.name)).unwrap_or(J::Null);
             out.insert(i.name.clone(), json!({ "settings": s }));
         }
@@ -1328,13 +1339,65 @@ impl Server {
     fn put_settings(&self, expr: &str, req: &Request) -> EsResult<Response> {
         let body = body_json(req)?;
         let s = body.get("settings").unwrap_or(&body);
-        for i in self.cat().resolve(expr, false)? {
+        let list = self.cat().resolve(expr, false)?;
+        // (a change of the blocks themselves is always allowed)
+        let mut flat = std::collections::BTreeMap::new();
+        crate::mapping::flatten_settings("", s, &mut flat);
+        let blocks_only = flat
+            .keys()
+            .all(|k| k.starts_with("index.blocks.") || k.starts_with("blocks."));
+        for i in &list {
+            if blocks_only {
+                i.check_blocks(&["metadata"])?;
+            } else {
+                i.check_metadata_block()?;
+            }
+        }
+        if flat
+            .iter()
+            .any(|(k, v)| k.ends_with("blocks.read") && !v.is_null() && v != &json!(false) && v != &json!("false"))
+        {
+            return Err(EsError::unsupported("the index read block (index.blocks.read)"));
+        }
+        for i in list {
             i.settings
                 .write()
                 .map_err(|_| EsError::new(500, "exception", "settings lock"))?
                 .update(s)?;
         }
         ok(json!({"acknowledged": true}))
+    }
+
+    /// `PUT/DELETE <index>/_block/<block>`.
+    fn set_block(&self, expr: &str, block: &str, on: bool) -> EsResult<Response> {
+        if !matches!(
+            block,
+            "write" | "read_only" | "read_only_allow_delete" | "metadata" | "read"
+        ) {
+            return Err(EsError::illegal(format!("No block found with name {block}")));
+        }
+        if block == "read" && on {
+            return Err(EsError::unsupported("the index read block (index.blocks.read)"));
+        }
+        let list = self.cat().resolve(expr, false)?;
+        let mut out = Vec::new();
+        for i in list {
+            let v = if on { json!(true) } else { J::Null };
+            i.settings
+                .write()
+                .map_err(|_| EsError::new(500, "exception", "settings lock"))?
+                .update(&json!({ format!("index.blocks.{block}"): v }))?;
+            out.push(if on {
+                json!({"name": i.name, "blocked": true})
+            } else {
+                json!({"name": i.name, "unblocked": true})
+            });
+        }
+        if on {
+            ok(json!({"acknowledged": true, "shards_acknowledged": true, "indices": out}))
+        } else {
+            ok(json!({"acknowledged": true, "indices": out}))
+        }
     }
 
     fn refresh(&self, expr: Option<&&str>) -> EsResult<Response> {
@@ -1428,6 +1491,12 @@ impl Server {
     }
 
     fn write_target_op(&self, name: &str, create: bool, source: Option<&[u8]>) -> EsResult<Arc<Index>> {
+        let i = self.write_target_unchecked(name, create, source)?;
+        i.check_write_block()?;
+        Ok(i)
+    }
+
+    fn write_target_unchecked(&self, name: &str, create: bool, source: Option<&[u8]>) -> EsResult<Arc<Index>> {
         if let Some(i) = crate::datastream::write_index(self, name, create, source)? {
             return Ok(i);
         }
@@ -2129,6 +2198,7 @@ impl Server {
             .cat()
             .write_index(idx)?
             .ok_or_else(|| EsError::index_not_found(idx))?;
+        index.check_write_block()?;
         let o = index.delete_doc_cas(id, Self::cas_param(req)?)?;
         self.after_write(req, std::slice::from_ref(&index))?;
         let mut b = Self::item_ok(&index, id, &o, 0, Self::forced(req));
