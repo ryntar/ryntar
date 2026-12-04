@@ -3078,6 +3078,28 @@ mod server_tests {
         (Server::new(conf, storage, cache, pool, budget), dir)
     }
 
+    #[test]
+    fn replica_ops_keep_routing() {
+        let (s, dir) = server();
+        assert_eq!(call(&s, "PUT", "/rr", "").0, 200);
+        let index = s.cat().write_index("rr").expect("resolve").expect("index");
+        let shard = util::shard_for_id("1", index.shard_count());
+        index
+            .apply_replica_op(
+                shard,
+                &crate::index::ReplicaOp::IndexRouted {
+                    id: "1".into(),
+                    source: br#"{"n":1}"#.to_vec(),
+                    seq_no: 0,
+                    version: 1,
+                    routing: "abc".into(),
+                },
+            )
+            .expect("apply");
+        assert_eq!(index.get_routing("1").as_deref(), Some("abc"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     fn call(s: &Server, method: &str, path_q: &str, body: &str) -> (u16, J) {
         let (path, q) = path_q.split_once('?').unwrap_or((path_q, ""));
         let query = q

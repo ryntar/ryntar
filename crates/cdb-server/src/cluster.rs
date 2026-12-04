@@ -1537,9 +1537,7 @@ impl Node {
                 .ok_or_else(|| EsError::new(503, "storage_exception", format!("journal vanished: {name}")))?;
             let ops: Vec<ReplicaOp> = bincode::deserialize(&b).map_err(err500)?;
             for op in &ops {
-                let q = match op {
-                    ReplicaOp::Index { seq_no, .. } | ReplicaOp::Delete { seq_no, .. } => *seq_no,
-                };
+                let q = op.seq_no();
                 if q > upto {
                     index.apply_replica_op(shard, op)?;
                     applied += 1;
@@ -2798,6 +2796,7 @@ struct WOp {
     retry: u32,
     /// `if_seq_no` + `if_primary_term`
     cas: Option<(u64, u64)>,
+    routing: Option<String>,
 }
 
 fn write_index(n: &Node, name: &str) -> EsResult<Arc<Index>> {
@@ -2830,7 +2829,7 @@ fn send_ops(n: &Node, ops: Vec<WOp>, refresh: bool) -> EsResult<Vec<(usize, Stri
                     let uuid = ops[0].index.uuid.clone();
                     let payload: Vec<J> = ops
                         .iter()
-                        .map(|o| json!({"action": o.action, "id": o.id, "src": String::from_utf8_lossy(&o.src), "retry": o.retry, "cas": o.cas}))
+                        .map(|o| json!({"action": o.action, "id": o.id, "src": String::from_utf8_lossy(&o.src), "retry": o.retry, "cas": o.cas, "routing": o.routing}))
                         .collect();
                     // `req` identifies this shard bulk across the retries below: the primary applies it once
                     let body = json!({"uuid": uuid, "name": name, "shard": sh, "ops": payload, "refresh": refresh, "req": util::new_id()});
@@ -2943,7 +2942,14 @@ fn shard_bulk(n: &Node, b: &J) -> EsResult<J> {
         let cas: Option<(u64, u64)> = serde_json::from_value(o["cas"].clone()).unwrap_or(None);
         let res: EsResult<(crate::index::OpOutcome, u16)> = (|| match action {
             "index" | "create" => {
-                let (_, out) = srv.do_index(&index, Some(id.clone()), &src, action == "create", cas, None)?;
+                let (_, out) = srv.do_index(
+                    &index,
+                    Some(id.clone()),
+                    &src,
+                    action == "create",
+                    cas,
+                    o["routing"].as_str(),
+                )?;
                 let st = if matches!(out.result, crate::index::OpResult::Created) {
                     201
                 } else {
@@ -2983,11 +2989,20 @@ fn shard_bulk(n: &Node, b: &J) -> EsResult<J> {
                     crate::index::OpResult::NotFound | crate::index::OpResult::Noop => {}
                     _ => {
                         let source = index.get_doc(&id, true)?.map(|x| x.0.to_vec()).unwrap_or_default();
-                        rops.push(ReplicaOp::Index {
-                            id: id.clone(),
-                            source,
-                            seq_no: out.seq_no,
-                            version: out.version,
+                        rops.push(match index.get_routing(&id) {
+                            Some(r) => ReplicaOp::IndexRouted {
+                                id: id.clone(),
+                                source,
+                                seq_no: out.seq_no,
+                                version: out.version,
+                                routing: r.to_string(),
+                            },
+                            None => ReplicaOp::Index {
+                                id: id.clone(),
+                                source,
+                                seq_no: out.seq_no,
+                                version: out.version,
+                            },
                         });
                     }
                 }
@@ -3080,9 +3095,7 @@ fn shard_bulk(n: &Node, b: &J) -> EsResult<J> {
                 // journal object before the acknowledgement: an empty primary recovering from storage replays the
                 // journals newer than the manifest (ADR-0032); removed by GC once a manifest covers them
                 let (lo, hi) = rops.iter().fold((u64::MAX, 0u64), |(lo, hi), op| {
-                    let q = match op {
-                        ReplicaOp::Index { seq_no, .. } | ReplicaOp::Delete { seq_no, .. } => *seq_no,
-                    };
+                    let q = op.seq_no();
                     (lo.min(q), hi.max(q))
                 });
                 let name = format!(
@@ -3253,6 +3266,14 @@ fn parse_bulk(n: &Node, req: &Request, default_index: Option<&&str>) -> EsResult
                     src,
                     retry: m.get("retry_on_conflict").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
                     cas: crate::api::Server::cas_meta(m)?,
+                    routing: n.server.write_routing(
+                        &idx,
+                        m.get("routing")
+                            .or(m.get("_routing"))
+                            .map(|r| r.as_str().map(String::from).unwrap_or_else(|| r.to_string()))
+                            .or_else(|| req.param("routing").map(String::from))
+                            .as_deref(),
+                    )?,
                 });
             }
             Err(e) => errs.push((
@@ -3310,6 +3331,7 @@ fn single_write(n: &Node, req: &Request, idx: &str, id: Option<&&str>, create: b
         src,
         retry: 0,
         cas: crate::api::Server::cas_param(req)?,
+        routing: n.server.write_routing(idx, req.param("routing"))?,
     };
     single_result(send_ops(
         n,
@@ -3332,6 +3354,7 @@ fn single_delete(n: &Node, req: &Request, idx: &str, id: &str) -> EsResult<Respo
         src: vec![],
         retry: 0,
         cas: crate::api::Server::cas_param(req)?,
+        routing: None,
     };
     single_result(send_ops(
         n,
@@ -3350,6 +3373,7 @@ fn single_update(n: &Node, req: &Request, idx: &str, id: &str) -> EsResult<Respo
         src: req.body.clone(),
         retry: req.param("retry_on_conflict").and_then(|x| x.parse().ok()).unwrap_or(0),
         cas: None,
+        routing: None,
     };
     single_result(send_ops(
         n,

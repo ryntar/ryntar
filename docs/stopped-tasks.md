@@ -161,7 +161,8 @@ unpaired sides; p-values agree with Elasticsearch to 1-2 ulp (commons-math `logB
   `scripts/compat/join-aggs.txt`) run on the coordinator: one search per bucket, up to 65536 joined documents a bucket. Differences: the
   hidden `<field>#<parent>` field holds only children's parent ids (Elasticsearch adds each parent's own id,
   so `parent_id` scores can differ). `_routing` is stored per document since 2026-12-04 (a last section of the
-  segment meta file; hits and GET show it; replicas of a cluster do not get it yet). `rank_features` is done
+  segment meta file; hits and GET show it; in a cluster the routing goes to the primary with the write and to replicas in a
+  `ReplicaOp::IndexRouted` journal entry since 2026-12-04 — before, cluster writes dropped it). `rank_features` is done
   (2026-12-03, `scripts/compat/rank-features-histogram.txt`: each feature is a hidden `rank_feature` field).
   `histogram` in part: validated and kept in `_source`, `exists` works, other queries refused as in ES;
   aggregations (2026-12-04, `scripts/compat/histogram-aggs.txt`): `sum`, `avg`, `min`, `max`, `value_count`,

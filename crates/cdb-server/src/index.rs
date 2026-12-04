@@ -4617,6 +4617,24 @@ impl Index {
     /// Apply an operation with the given seq_no/version (replica and journal replay after promotion).
     pub fn apply_replica_op(&self, shard: u32, op: &ReplicaOp) -> EsResult<()> {
         let sh = &self.shards[shard as usize];
+        let (op, routing) = match op {
+            ReplicaOp::IndexRouted {
+                id,
+                source,
+                seq_no,
+                version,
+                routing,
+            } => (
+                &ReplicaOp::Index {
+                    id: id.clone(),
+                    source: source.clone(),
+                    seq_no: *seq_no,
+                    version: *version,
+                },
+                Some(routing.clone()),
+            ),
+            op => (op, None),
+        };
         match op {
             ReplicaOp::Index {
                 id,
@@ -4625,7 +4643,8 @@ impl Index {
                 version,
             } => {
                 let v: J = serde_json::from_slice(source).map_err(|e| EsError::document_parsing(e.to_string()))?;
-                let doc = self.parse_doc(&v)?;
+                let mut doc = self.parse_doc(&v)?;
+                doc.routing = routing;
                 let mut w = sh.lock_settled()?;
                 if let Some(IdEntry {
                     loc: Some(Loc::Seg(s, r)),
@@ -4657,6 +4676,9 @@ impl Index {
                 if over_pending_budget(&w) {
                     self.flush_locked(&mut w, shard)?;
                 }
+            }
+            ReplicaOp::IndexRouted { .. } => {
+                return Err(EsError::new(500, "exception", "replica operation not normalized"))
             }
             ReplicaOp::Delete { id, seq_no, version } => {
                 let mut w = sh.lock_settled()?;
@@ -4755,6 +4777,25 @@ pub enum ReplicaOp {
         seq_no: u64,
         version: u64,
     },
+    /// `Index` of a document with a `_routing` (a variant of its own: journals of the older variants stay
+    /// readable)
+    IndexRouted {
+        id: String,
+        source: Vec<u8>,
+        seq_no: u64,
+        version: u64,
+        routing: String,
+    },
+}
+
+impl ReplicaOp {
+    pub fn seq_no(&self) -> u64 {
+        match self {
+            ReplicaOp::Index { seq_no, .. }
+            | ReplicaOp::Delete { seq_no, .. }
+            | ReplicaOp::IndexRouted { seq_no, .. } => *seq_no,
+        }
+    }
 }
 
 #[cfg(test)]
