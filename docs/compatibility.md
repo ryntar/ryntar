@@ -456,8 +456,7 @@ matched).
 
 Known deviations in what is supported: `extended_stats` over a date field has no `*_as_string` members; a `composite` under a `terms`
 aggregation is computed where ES refuses it; metrics over a keyword field give null where ES refuses the field;
-`geo_bounds` works on the coordinates as given, where ES rounds them to its 32-bit doc values (differences from the
-8th decimal; `geo_centroid` rounds and sums as ES does), and both read the first value of a multi-valued field, as `weighted_avg` does;
+`weighted_avg` reads the first value of a multi-valued field;
 `doc_count_error_upper_bound` per bucket (`show_term_doc_count_error`) is not reported; the `_doc` sort values
 and the tie order of equal hits in a `top_hits` follow this server's document order, which is that of ES only
 until segments merge; `docvalue_fields` of a `geo_point` prints GeoJSON, as `fields` does. The `script_fields` of a
@@ -626,8 +625,12 @@ time, error rate, store size and segment count are real.
 2. **Explicit synonym rules** (`a, b => c`) in `synonym_graph` are rejected; comma-separated groups work.
 3. **Arrays** of keyword, numeric, date and boolean values and arrays of objects are supported with the
    Elasticsearch doc-values semantics (ADR-0033): any value matches a query, sorting takes the smallest value
-   ascending and the largest descending, metrics see every value, a bucket counts a document once. Not
-   supported: arrays of `geo_point`. Arrays of objects are flattened unless the field is `nested`.
+   ascending and the largest descending, metrics see every value, a bucket counts a document once. Arrays of
+   `geo_point` values too: a geo query matches when some point does (`within` when all do), `_geo_distance`
+   sorts and decay functions take the nearest point (or the `mode`), `geo_bounds` / `geo_centroid` see every
+   point, a grid or distance bucket counts a document once. Distances that are sorted, scored or aggregated are
+   Lucene's `SloppyMath.haversinMeters` over the 32-bit doc values, to the bit. Arrays of objects are flattened
+   unless the field is `nested`.
 4. **`reason` texts** in errors match in meaning and type, but not always verbatim (for example, the position `[1:17]`
    in a field parse error).
 5. **Cluster mode** (`--masters`) places replicas and survives the loss of a data node (ADR-0032). A single

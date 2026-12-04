@@ -643,7 +643,7 @@ pub struct XPrep {
     /// the field is not mapped: nothing is collected
     unmapped: bool,
     /// the latitudes and the longitudes of a `geo_point` field
-    geo: Option<(Arc<Dv>, Arc<Dv>)>,
+    geo: Option<crate::index::GeoPts>,
     /// `auto_date_histogram`: the instant the documents without a value have
     missing_instant: Option<i64>,
     /// the aggregations of `xstats`: the column of every field, `None` where it is not mapped
@@ -817,7 +817,7 @@ pub(super) fn prep(d: &AggDef, x: &XDef, ctx: &ShardCtx<'_>, st: &SegState) -> E
             match ctx.mapping.get(field) {
                 None => p.unmapped = true,
                 Some(f) if matches!(f.ty, FType::GeoPoint) => {
-                    p.geo = Some((st.seg.dv(f.col)?, st.seg.dv(f.col + 1)?));
+                    p.geo = Some(crate::index::GeoPts::open(&st.seg, f.col)?);
                 }
                 Some(f) => return Err(unsupported_field(f, x.type_name())),
             }
@@ -956,11 +956,13 @@ pub(super) fn row_terms(dv: &Dv, multi: Option<&crate::index::MultiCol>, row: u3
     keys
 }
 
-/// The point of a row as Elasticsearch's doc values hold it: (latitude, longitude).
-#[inline]
-fn geo_point(xp: &XPrep, row: u32) -> Option<(f64, f64)> {
-    let (la, lo) = xp.geo.as_ref()?;
-    Some(crate::geo::quantize(la.f64(row as usize)?, lo.f64(row as usize)?))
+/// The points of a row as Elasticsearch's doc values hold them: (latitude, longitude).
+fn geo_points(xp: &XPrep, row: u32) -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
+    if let Some(pts) = &xp.geo {
+        pts.each(row, |la, lo| out.push(crate::geo::quantize(la, lo)));
+    }
+    out
 }
 
 /// The buckets of a grid a shard keeps: the fullest ones, of equally full ones those of the larger cell
@@ -1051,12 +1053,13 @@ pub(super) fn collect(
             }
         }
         (XDef::GeoDistance(def), XSt::Buckets(map)) => {
-            let Some((lat, lon)) = geo_point(xp, row) else {
-                return Ok(());
-            };
-            let distance = def.distance(lat, lon);
+            // a document counts once in every range one of its points falls into
+            let distances: Vec<f64> = geo_points(xp, row)
+                .into_iter()
+                .map(|(a, b)| def.distance(a, b))
+                .collect();
             for (i, (_, from, to)) in def.ranges.iter().enumerate() {
-                if distance < *from || to.is_some_and(|to| distance >= to) {
+                if !distances.iter().any(|d| *d >= *from && to.is_none_or(|to| *d < to)) {
                     continue;
                 }
                 let b = map.entry(TKey::I(i as i64)).or_insert_with(|| new_bucket(d));
@@ -1067,13 +1070,19 @@ pub(super) fn collect(
             }
         }
         (XDef::GeoGrid(def), XSt::Buckets(map)) => {
-            let Some(cell) = geo_point(xp, row).and_then(|(lat, lon)| def.cell(lat, lon)) else {
-                return Ok(());
-            };
-            let b = map.entry(TKey::I(cell)).or_insert_with(|| new_bucket(d));
-            b.count += 1;
-            for (i, sd) in d.subs.iter().enumerate() {
-                collect_one(sd, &mut subs[i], &mut b.subs[i], row, score, ctx, st)?;
+            // a document counts once in every cell one of its points lies in
+            let mut cells: Vec<i64> = geo_points(xp, row)
+                .into_iter()
+                .filter_map(|(lat, lon)| def.cell(lat, lon))
+                .collect();
+            cells.sort_unstable();
+            cells.dedup();
+            for cell in cells {
+                let b = map.entry(TKey::I(cell)).or_insert_with(|| new_bucket(d));
+                b.count += 1;
+                for (i, sd) in d.subs.iter().enumerate() {
+                    collect_one(sd, &mut subs[i], &mut b.subs[i], row, score, ctx, st)?;
+                }
             }
         }
         (XDef::AutoDate(def), XSt::Auto(auto)) => {

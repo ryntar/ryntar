@@ -3750,7 +3750,7 @@ mod server_tests {
             call(&s, "GET", "/ord/_doc/1", "").1["_source"]["items"][1]["sku"],
             json!("y2")
         );
-        // points still take one value per document
+        // a document may hold several points
         call(
             &s,
             "PUT",
@@ -3765,7 +3765,7 @@ mod server_tests {
                 r#"{"p":[{"lat":1,"lon":2},{"lat":3,"lon":4}]}"#
             )
             .0,
-            400
+            201
         );
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -6103,7 +6103,12 @@ mod server_tests {
         assert_eq!(r["wmiss"]["value"], json!(3.5));
         assert_eq!(
             r["bounds"],
-            json!({"bounds": {"top_left": {"lat": 46.0, "lon": -70.0}, "bottom_right": {"lat": 41.0, "lon": -70.0}}})
+            // (the coordinates of the doc values, as Elasticsearch aggregates them)
+            {
+                let (top, left) = crate::geo::quantize(46.0, -70.0);
+                let (bottom, right) = crate::geo::quantize(41.0, -70.0);
+                json!({"bounds": {"top_left": {"lat": top, "lon": left}, "bottom_right": {"lat": bottom, "lon": right}}})
+            }
         );
         assert_eq!(
             r["center"],

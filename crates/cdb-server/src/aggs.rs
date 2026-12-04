@@ -445,6 +445,8 @@ impl NumsOp {
                 acc[1] += b;
             }
             NumsOp::GeoBounds => {
+                // as Elasticsearch: the coordinates of the doc values
+                let (a, b) = crate::geo::quantize(a, b);
                 acc[0] = acc[0].max(a);
                 acc[1] = acc[1].min(a);
                 if b >= 0.0 {
@@ -2764,6 +2766,11 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
                 Some(f) if matches!(f.ty, FType::GeoPoint) => {
                     comp.push(st.seg.dv(f.col)?);
                     comp.push(st.seg.dv(f.col + 1)?);
+                    // the further points of documents with several
+                    if let (Some(a), Some(b)) = (st.seg.multi.get(&f.col), st.seg.multi.get(&(f.col + 1))) {
+                        mcomp.push(Some(a.clone()));
+                        mcomp.push(Some(b.clone()));
+                    }
                 }
                 Some(f) => {
                     return Err(EsError::illegal(format!(
@@ -3132,6 +3139,13 @@ fn collect_rare(
             let b = p.comp[1].f64(r).or(missing[1]);
             if let (Some(a), Some(b)) = (a, b) {
                 op.add(acc, a, b);
+            }
+            if let [Some(ma), Some(mb)] = p.mcomp.as_slice() {
+                if let (crate::index::MvVals::F(la), crate::index::MvVals::F(lo)) = (&ma.vals, &mb.vals) {
+                    for i in ma.range(row) {
+                        op.add(acc, la[i], lo[i]);
+                    }
+                }
             }
         }
         (Kind::MultiTerms { sources, .. }, St::MTerms(map, ..)) => {

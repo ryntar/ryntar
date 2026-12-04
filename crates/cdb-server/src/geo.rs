@@ -221,6 +221,134 @@ pub fn haversine_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     2.0 * EARTH_MEAN_RADIUS_M * a.sqrt().min(1.0).asin()
 }
 
+/// Lucene's `SloppyMath.haversinMeters`: the `arc` distance Elasticsearch sorts, scores and aggregates by. Its
+/// cosine and arcsine come from tables (built with fdlibm, as Java's `StrictMath`), so the results match to the bit.
+pub fn sloppy_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    let t = sloppy_tables();
+    let x1 = lat1.to_radians();
+    let x2 = lat2.to_radians();
+    let h1 = 1.0 - t.cos(x1 - x2);
+    let h2 = 1.0 - t.cos((lon1 - lon2).to_radians());
+    let h = h1 + t.cos(x1) * t.cos(x2) * h2;
+    let key = f64::from_bits(h.to_bits() & 0xFFFF_FFFF_FFFF_FFF8);
+    1.27420175428E7 * t.asin((key * 0.5).sqrt().min(1.0))
+}
+
+struct Sloppy {
+    delta_hi: f64,
+    delta_lo: f64,
+    indexer: f64,
+    max_modulo: f64,
+    sin: Vec<f64>,
+    cos: Vec<f64>,
+    asin_max: f64,
+    asin_delta: f64,
+    asin_indexer: f64,
+    asin: [Vec<f64>; 5],
+}
+
+fn sloppy_tables() -> &'static Sloppy {
+    static T: std::sync::OnceLock<Sloppy> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        let pio2_hi = f64::from_bits(4609753056924401664);
+        let pio2_lo = f64::from_bits(4454258360616903473);
+        let (twopi_hi, twopi_lo) = (4.0 * pio2_hi, 4.0 * pio2_lo);
+        let delta_hi = twopi_hi / 2048.0;
+        let delta_lo = twopi_lo / 2048.0;
+        let indexer = 1.0 / (delta_hi + delta_lo);
+        let mut sin = vec![0.0; 2049];
+        let mut cos = vec![0.0; 2049];
+        for i in 0..2049usize {
+            let a = i as f64 * delta_hi + i as f64 * delta_lo;
+            let (mut sv, mut cv) = (libm::sin(a), libm::cos(a));
+            match i {
+                1024 | 2048 => sv = 0.0,
+                512 | 1536 => cv = 0.0,
+                _ => {}
+            }
+            sin[i] = sv;
+            cos[i] = cv;
+        }
+        let asin_max = libm::sin(73.0f64.to_radians());
+        let asin_delta = asin_max / 8192.0;
+        let mut tabs: [Vec<f64>; 5] = std::array::from_fn(|_| vec![0.0; 8193]);
+        for i in 0..8193usize {
+            let x = i as f64 * asin_delta;
+            tabs[0][i] = libm::asin(x);
+            let inv = 1.0 / (1.0 - x * x);
+            let inv05 = libm::sqrt(inv);
+            let inv15 = inv05 * inv;
+            let inv25 = inv15 * inv;
+            let inv35 = inv25 * inv;
+            tabs[1][i] = inv05;
+            tabs[2][i] = x * inv15 * 0.5;
+            tabs[3][i] = (1.0 + 2.0 * x * x) * inv25 * 0.16666666666666666;
+            tabs[4][i] = (5.0 + 2.0 * x * (2.0 + x * (5.0 - 2.0 * x))) * inv35 * 0.041666666666666664;
+        }
+        Sloppy {
+            delta_hi,
+            delta_lo,
+            indexer,
+            max_modulo: 4194303.0 / indexer * 0.99,
+            sin,
+            cos,
+            asin_max,
+            asin_delta,
+            asin_indexer: 1.0 / asin_delta,
+            asin: tabs,
+        }
+    })
+}
+
+impl Sloppy {
+    fn cos(&self, a: f64) -> f64 {
+        let a = a.abs();
+        if a > self.max_modulo {
+            return a.cos();
+        }
+        let mut i = (a * self.indexer + 0.5) as i32;
+        let d = (a - i as f64 * self.delta_hi) - i as f64 * self.delta_lo;
+        i &= 2047;
+        let (c, s) = (self.cos[i as usize], self.sin[i as usize]);
+        c + d * (-s + d * (-c * 0.5 + d * (s * 0.16666666666666666 + d * c * 0.041666666666666664)))
+    }
+
+    fn asin(&self, v: f64) -> f64 {
+        let (v, neg) = if v < 0.0 { (-v, true) } else { (v, false) };
+        let r = if v <= self.asin_max {
+            let i = (v * self.asin_indexer + 0.5) as i32 as usize;
+            let d = v - i as f64 * self.asin_delta;
+            let t = &self.asin;
+            t[0][i] + d * (t[1][i] + d * (t[2][i] + d * (t[3][i] + d * t[4][i])))
+        } else if v < 1.0 {
+            let b = f64::from_bits;
+            let t = (1.0 - v) * 0.5;
+            let p = t
+                * (b(4595172819793696085)
+                    + t * (b(-4623835544539140227i64 as u64)
+                        + t * (b(4596417465768494165)
+                            + t * (b(-4637438604930937029i64 as u64)
+                                + t * (b(4560439845004096136) + t * b(4540259411154564873))))));
+            let q = 1.0
+                + t * (b(-4610777653840302773i64 as u64)
+                    + t * (b(4611733184086379208)
+                        + t * (b(-4618997306433404583i64 as u64) + t * b(4590215604441354882))));
+            let s = t.sqrt();
+            let z = s + s * (p / q);
+            b(4609753056924675352) - ((z + z) - b(4364452196894661639))
+        } else if v == 1.0 {
+            std::f64::consts::FRAC_PI_2
+        } else {
+            return f64::NAN;
+        };
+        if neg {
+            -r
+        } else {
+            r
+        }
+    }
+}
+
 /// `plane` distance in meters: the fast flat approximation, accurate over short distances.
 pub fn plane_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     let x = (lon2 - lon1).to_radians() * ((lat1 + lat2) / 2.0).to_radians().cos();
@@ -293,7 +421,9 @@ pub fn parse_point(v: &serde_json::Value) -> Option<(f64, f64)> {
                 let lat: f64 = it.next()?.parse().ok()?;
                 return Some((lat, lon));
             }
-            geohash_center(s)
+            // a geohash stands for the south-west corner of its cell (Elasticsearch's `resetFromGeoHash`)
+            let (min_lat, _, min_lon, _) = geohash_bounds(s)?;
+            Some((min_lat, min_lon))
         }
         _ => None,
     }
@@ -322,11 +452,6 @@ pub fn geohash_bounds(hash: &str) -> Option<(f64, f64, f64, f64)> {
         }
     }
     Some((lat.0, lat.1, lon.0, lon.1))
-}
-
-fn geohash_center(hash: &str) -> Option<(f64, f64)> {
-    let (a, b, c, d) = geohash_bounds(hash)?;
-    Some(((a + b) / 2.0, (c + d) / 2.0))
 }
 
 #[cfg(test)]
@@ -367,6 +492,7 @@ mod distance_tests {
             Some((41.5, -70.0))
         );
         let (lat, lon) = parse_point(&json!("u4pruydqqvj")).unwrap();
+        assert_eq!(quantize(lat, lon).0, 57.649109959602356);
         assert!((lat - 57.64911).abs() < 1e-5 && (lon - 10.40744).abs() < 1e-5);
         let (a, b, c, d) = geohash_bounds("u4").unwrap();
         assert!(a < 57.6 && 57.6 < b && c < 10.4 && 10.4 < d);
@@ -374,6 +500,12 @@ mod distance_tests {
 }
 
 // ------------------------------------------------------------------ grids
+
+/// The doc value of a point in Elasticsearch: the latitude's 32-bit encoding, then the longitude's (as an
+/// unsigned low half). The points of one document are ordered by it.
+pub fn doc_value(lat: f64, lon: f64) -> i64 {
+    (enc_lat(lat) << 32) | (enc_lon(lon) & 0xffff_ffff)
+}
 
 /// The coordinates of a point as Elasticsearch's doc values hold them: (latitude, longitude) of the lattice
 /// point of Lucene's 32-bit encoding.
@@ -571,22 +703,20 @@ impl GridCell {
 #[inline(never)]
 pub fn hex_docs(
     cell: h3o::CellIndex,
-    la: &crate::index::Dv,
-    lo: &crate::index::Dv,
+    pts: &crate::index::GeoPts,
     rows: u32,
     live: impl Fn(u32) -> bool,
 ) -> roaring::RoaringBitmap {
     let mut docs = roaring::RoaringBitmap::new();
     let res = cell.resolution();
     for r in 0..rows {
-        if !live(r) {
-            continue;
-        }
-        if let (Some(lat), Some(lon)) = (la.f64(r as usize), lo.f64(r as usize)) {
-            let (lat, lon) = quantize(lat, lon);
-            if h3o::LatLng::new(lat, lon).is_ok_and(|p| p.to_cell(res) == cell) {
-                docs.insert(r);
-            }
+        if live(r)
+            && pts.any(r, |lat, lon| {
+                let (lat, lon) = quantize(lat, lon);
+                h3o::LatLng::new(lat, lon).is_ok_and(|p| p.to_cell(res) == cell)
+            })
+        {
+            docs.insert(r);
         }
     }
     docs

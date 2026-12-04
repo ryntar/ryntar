@@ -412,10 +412,10 @@ impl Digits {
         let (mut digits, mut decimal_at) = sci(&format!("{x:e}"));
         let (exact, exact_at) = sci(&format!("{x:.800e}"));
         // of two shortest candidates at an exact tie, Java's FloatingDecimal takes the even one
-        if x.to_bits() == 1 {
-            // Double.MIN_VALUE: Java's digits are 4.9E-324
-            (digits, decimal_at) = (vec![b'4', b'9'], -323);
-        } else if digits.len() > 1 {
+        if digits.len() == 1 {
+            // Java writes at least two digits: the two-digit decimal nearest the value (4.9E-324, not 5E-324)
+            (digits, decimal_at) = sci(&format!("{x:.1e}"));
+        } else {
             let n = digits.len() - 1;
             let alt = format!("{x:.n$e}");
             if alt.parse::<f64>() == Ok(x) {

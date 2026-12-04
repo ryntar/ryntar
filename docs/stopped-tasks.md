@@ -99,9 +99,9 @@ Done and compared with the reference: `rare_terms`, `top_metrics`, `sampler` / `
 `geohash_grid`, `geotile_grid`; with them the `geo_grid` query and the `circle` shape of `geo_shape` on points.
 The code is in `crates/cdb-server/src/aggs/` (`ext.rs`, `autodate.rs`, `sig.rs`, `geoagg.rs`).
 
-Left: making `geo_bounds` / `geo_centroid` print the reference's numbers (it aggregates quantised doc values;
-`geo::quantize` is there for it), then `t_test` (the t distribution of commons-math is hard to match to the bit) (`string_stats`,
-`matrix_stats` and `rate` are done, in `aggs/xstats.rs`; numeric `format` in `decfmt.rs`); arrays of `geo_point` values in one document are still refused at indexing.
+Left: `t_test` (the t distribution of commons-math is hard to match to the bit). Done since: `geo_bounds` /
+`geo_centroid` on the reference's doc values, arrays of `geo_point` values, `string_stats`, `matrix_stats`, `rate`
+(`aggs/xstats.rs`), numeric `format` (`decfmt.rs`).
 
 ## 3. Not started
 

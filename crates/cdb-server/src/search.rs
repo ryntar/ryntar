@@ -958,7 +958,7 @@ enum KeySrc {
     /// one rounded to an integer as an integer field sorts.
     Agg(Arc<Dv>, Arc<crate::index::MultiCol>, SortMode, bool, SK),
     /// Distance from the query points, in the requested unit; `true` — the farthest point counts (mode `max`).
-    Geo(Arc<Dv>, Arc<Dv>, Arc<GeoSort>, Option<SortMode>, bool),
+    Geo(Arc<crate::index::GeoPts>, Arc<GeoSort>, Option<SortMode>, bool),
     /// A script per row. The first runtime error is kept aside and raised once the segment is done, so the
     /// key functions of ordinary sorts stay infallible.
     Script(
@@ -1274,7 +1274,7 @@ fn key_sources(specs: &[SortSpec], ctx: &ShardCtx<'_>, st: &SegState) -> EsResul
                 Some(f) if matches!(f.ty, FType::GeoPoint) => {
                     // an ascending sort takes the nearest of several query points, a descending one the farthest
                     let far = matches!(s.mode, Some(SortMode::Max)) || (s.mode.is_none() && s.desc);
-                    KeySrc::Geo(st.seg.dv(f.col)?, st.seg.dv(f.col + 1)?, g.clone(), s.mode, far)
+                    KeySrc::Geo(Arc::new(crate::index::GeoPts::open(&st.seg, f.col)?), g.clone(), s.mode, far)
                 }
                 Some(f) => {
                     return Err(EsError::illegal(format!(
@@ -1441,34 +1441,43 @@ fn make_key_rare(k: &KeySrc, row: u32, score: f32) -> SK {
                 SK::F(x)
             }
         }
-        KeySrc::Geo(lat, lon, g, mode, far) => match (lat.f64(row as usize), lon.f64(row as usize)) {
-            (Some(la), Some(lo)) => {
-                let dist = |p: &(f64, f64)| {
-                    if g.plane {
+        KeySrc::Geo(pts, g, mode, far) => {
+            // the distances of every point of the document to every point of the sort
+            let mut all: Vec<f64> = Vec::new();
+            pts.each(row, |la, lo| {
+                // (the coordinates of the doc values, as Elasticsearch reads them)
+                let (la, lo) = crate::geo::quantize(la, lo);
+                // (each distance in the unit of the sort, before the mode combines them)
+                all.extend(g.points.iter().map(|p| {
+                    let m = if g.plane {
                         crate::geo::plane_m(la, lo, p.0, p.1)
                     } else {
-                        crate::geo::haversine_m(la, lo, p.0, p.1)
-                    }
-                };
-                let mut all: Vec<f64> = g.points.iter().map(dist).collect();
-                let d = match mode {
-                    Some(SortMode::Avg) => all.iter().sum::<f64>() / all.len() as f64,
-                    Some(SortMode::Median) => {
-                        all.sort_by(|a, b| cmp_f64(*a, *b));
-                        let n = all.len();
-                        if n % 2 == 1 {
-                            all[n / 2]
-                        } else {
-                            (all[n / 2 - 1] + all[n / 2]) / 2.0
-                        }
-                    }
-                    _ if *far => all.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-                    _ => all.iter().copied().fold(f64::INFINITY, f64::min),
-                };
-                SK::F(d / g.unit_m)
+                        crate::geo::sloppy_m(la, lo, p.0, p.1)
+                    };
+                    m / g.unit_m
+                }))
+            });
+            if all.is_empty() {
+                return SK::F(f64::INFINITY);
             }
-            _ => SK::F(f64::INFINITY),
-        },
+            // (in ascending order, as Elasticsearch's sorted values are summed)
+            all.sort_by(|a, b| cmp_f64(*a, *b));
+            let d = match mode {
+                Some(SortMode::Avg) => all.iter().sum::<f64>() / all.len() as f64,
+                Some(SortMode::Median) => {
+                    all.sort_by(|a, b| cmp_f64(*a, *b));
+                    let n = all.len();
+                    if n % 2 == 1 {
+                        all[n / 2]
+                    } else {
+                        (all[n / 2 - 1] + all[n / 2]) / 2.0
+                    }
+                }
+                _ if *far => all.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                _ => all.iter().copied().fold(f64::INFINITY, f64::min),
+            };
+            SK::F(d)
+        }
         KeySrc::Script(bind, sc, err) => {
             let fail = |e: EsError| {
                 if let Ok(mut slot) = err.lock() {
@@ -2579,7 +2588,24 @@ pub fn score_json(s: f32) -> J {
     if s.fract() == 0.0 && s.abs() < 1e15 {
         return serde_json::Number::from_f64(s as f64).map_or(J::Null, J::Number);
     }
-    let txt = format!("{s}");
+    // Java writes at least two significant digits: a subnormal score is 8.4E-45, not 8E-45
+    let short = format!("{s:e}");
+    let digits = short
+        .split('e')
+        .next()
+        .map_or(0, |m| m.chars().filter(char::is_ascii_digit).count());
+    let txt = if digits == 1 {
+        format!("{s:.1e}")
+    } else {
+        // of two shortest decimals at an exact tie, Java takes the even one (0.142578125 is 0.14257812)
+        let n = digits - 1;
+        let even = format!("{s:.n$e}");
+        if even.parse::<f32>() == Ok(s) {
+            even
+        } else {
+            format!("{s}")
+        }
+    };
     serde_json::from_str(&txt).unwrap_or(J::Null)
 }
 

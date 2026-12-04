@@ -1,0 +1,26 @@
+# arrays of geo_point values in one document
+!DELETE /ga
+!PUT /ga {"mappings":{"properties":{"p":{"type":"geo_point"},"n":{"type":"keyword"}}}}
+!POST /ga/_bulk?refresh=true {"index":{"_id":"1"}}\n{"n":"a","p":[[13.4,52.52],[2.35,48.86]]}\n{"index":{"_id":"2"}}\n{"n":"b","p":[{"lat":40.71,"lon":-74.0},"35.68,139.69","u4pruydqqvj"]}\n{"index":{"_id":"3"}}\n{"n":"c","p":{"lat":-33.87,"lon":151.21}}\n{"index":{"_id":"4"}}\n{"n":"d","p":[[-0.13,51.5],[-0.13,51.5]]}\n{"index":{"_id":"5"}}\n{"n":"e"}\n
+GET /ga/_search {"sort":["_id"],"fields":["p"],"docvalue_fields":["p"],"_source":false}
+GET /ga/_search {"query":{"geo_bounding_box":{"p":{"top_left":{"lat":53,"lon":0},"bottom_right":{"lat":45,"lon":20}}}},"sort":["_id"],"_source":false}
+GET /ga/_search {"query":{"geo_distance":{"distance":"500km","p":{"lat":48.0,"lon":2.0}}},"sort":["_id"],"_source":false}
+GET /ga/_search {"query":{"geo_shape":{"p":{"shape":{"type":"envelope","coordinates":[[-10,60],[20,40]]},"relation":"within"}}},"sort":["_id"],"_source":false}
+GET /ga/_search {"query":{"geo_shape":{"p":{"shape":{"type":"envelope","coordinates":[[-10,60],[20,40]]},"relation":"intersects"}}},"sort":["_id"],"_source":false}
+GET /ga/_search {"query":{"geo_shape":{"p":{"shape":{"type":"envelope","coordinates":[[-10,60],[20,40]]},"relation":"disjoint"}}},"sort":["_id"],"_source":false}
+GET /ga/_search {"query":{"geo_grid":{"p":{"geotile":"3/4/2"}}},"sort":["_id"],"_source":false}
+GET /ga/_search {"query":{"geo_grid":{"p":{"geohash":"u"}}},"sort":["_id"],"_source":false}
+GET /ga/_search {"sort":[{"_geo_distance":{"p":{"lat":48.0,"lon":2.0},"order":"asc","unit":"km"}}],"_source":false}
+GET /ga/_search {"sort":[{"_geo_distance":{"p":{"lat":48.0,"lon":2.0},"order":"desc","unit":"km"}}],"_source":false}
+GET /ga/_search {"sort":[{"_geo_distance":{"p":[{"lat":48.0,"lon":2.0},{"lat":0,"lon":0}],"order":"asc","mode":"avg","unit":"km"}}],"_source":false}
+GET /ga/_search {"size":0,"aggs":{"c":{"geo_centroid":{"field":"p"}},"g":{"geohash_grid":{"field":"p","precision":1}},"t":{"geotile_grid":{"field":"p","precision":2}},"d":{"geo_distance":{"field":"p","origin":{"lat":48,"lon":2},"unit":"km","ranges":[{"to":1000},{"from":1000,"to":5000},{"from":5000}]}}}}
+GET /ga/_search {"size":0,"aggs":{"b":{"geo_bounds":{"field":"p"}},"b2":{"geo_bounds":{"field":"p","wrap_longitude":false}}}}
+GET /ga/_search {"size":0,"aggs":{"t":{"terms":{"field":"n"},"aggs":{"c":{"geo_centroid":{"field":"p"}}}}}}
+GET /ga/_search {"sort":["_id"],"_source":false,"script_fields":{"k":{"script":"doc['p'].size()"},"lat":{"script":"doc['p'].size() == 0 ? null : doc['p'].lat"}}}
+GET /ga/_search {"query":{"function_score":{"gauss":{"p":{"origin":{"lat":48,"lon":2},"scale":"100km"}}}},"_source":false}
+GET /ga/_search {"query":{"distance_feature":{"field":"p","origin":{"lat":48,"lon":2},"pivot":"100km"}},"_source":false}
+GET /ga/_search {"query":{"exists":{"field":"p"}},"sort":["_id"],"_source":false}
+!POST /ga/_forcemerge?max_num_segments=1
+GET /ga/_search {"query":{"geo_bounding_box":{"p":{"top_left":{"lat":53,"lon":0},"bottom_right":{"lat":45,"lon":20}}}},"sort":["_id"],"_source":false}
+GET /ga/_search {"size":0,"aggs":{"c":{"geo_centroid":{"field":"p"}},"g":{"geohash_grid":{"field":"p","precision":1}}}}
+!DELETE /ga

@@ -81,7 +81,7 @@ impl DistDef {
         let meters = if self.plane {
             geo::plane_m(self.lat, self.lon, lat, lon)
         } else {
-            geo::haversine_m(self.lat, self.lon, lat, lon)
+            geo::sloppy_m(self.lat, self.lon, lat, lon)
         };
         meters * self.per_meter
     }

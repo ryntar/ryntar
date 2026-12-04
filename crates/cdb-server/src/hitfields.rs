@@ -27,7 +27,7 @@ enum Col {
     /// the vectors of a `dense_vector` field, read by the vector functions
     Vector(crate::vectors::ScriptVec),
     /// latitudes and longitudes of a `geo_point` field
-    Geo(Arc<Dv>, Arc<Dv>),
+    Geo(Arc<Dv>, Arc<Dv>, Option<Arc<MultiCol>>),
 }
 
 impl SegBinding {
@@ -41,7 +41,11 @@ impl SegBinding {
                     FType::DenseVector(spec) => Col::Vector(crate::vectors::ScriptVec::new(f, spec, st)?),
                     _ => Col::Unmapped,
                 },
-                Some(f) if matches!(f.ty, FType::GeoPoint) => Col::Geo(st.seg.dv(f.col)?, st.seg.dv(f.col + 1)?),
+                Some(f) if matches!(f.ty, FType::GeoPoint) => Col::Geo(
+                    st.seg.dv(f.col)?,
+                    st.seg.dv(f.col + 1)?,
+                    st.seg.multi.get(&f.col).cloned(),
+                ),
                 Some(f) => {
                     let dv = st.seg.dv(f.col)?;
                     let mv = st.seg.multi.get(&f.col).cloned();
@@ -75,7 +79,7 @@ impl SegBinding {
     pub fn fast_col(&self, field: &str) -> Option<crate::script::FastCol> {
         match self.cols.iter().find(|(n, _)| n == field)?.1 {
             Col::Num(ref dv, _) => Some(crate::script::FastCol::Num(dv.clone())),
-            Col::Geo(ref la, ref lo) => Some(crate::script::FastCol::Geo(la.clone(), lo.clone())),
+            Col::Geo(ref la, ref lo, _) => Some(crate::script::FastCol::Geo(la.clone(), lo.clone())),
             _ => None,
         }
     }
@@ -132,7 +136,7 @@ impl DocView for RowDoc<'_> {
     fn geo(&self, field: &str) -> EsResult<Option<(f64, f64)>> {
         let r = self.row as usize;
         match self.b.col(field)? {
-            Col::Geo(lat, lon) => Ok(lat.f64(r).zip(lon.f64(r))),
+            Col::Geo(lat, lon, _) => Ok(lat.f64(r).zip(lon.f64(r))),
             _ => Err(EsError::new(
                 400,
                 "script_exception",
@@ -153,7 +157,13 @@ impl DocView for RowDoc<'_> {
             // (the ranges of a document are one value)
             Col::Range(dv, _) => dv.has(self.row as usize) as usize,
             Col::Vector(v) => v.has(self.row) as usize,
-            Col::Geo(lat, _) => lat.has(self.row as usize) as usize,
+            Col::Geo(lat, _, mv) => {
+                if lat.has(self.row as usize) {
+                    1 + mv.as_ref().map_or(0, |m| m.range(self.row).len())
+                } else {
+                    0
+                }
+            }
             Col::Unmapped | Col::Text => 0,
         })
     }

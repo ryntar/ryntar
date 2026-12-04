@@ -314,8 +314,7 @@ enum Bound<'a> {
     },
     /// decay over the distance from a point, in meters
     DecayGeo {
-        lat: Arc<Dv>,
-        lon: Arc<Dv>,
+        pts: crate::index::GeoPts,
         origin: (f64, f64),
         offset: f64,
         curve: Curve,
@@ -429,8 +428,7 @@ fn bind<'a>(f: &'a Func, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Bound<'a
                         .and_then(crate::geo::parse_point)
                         .ok_or_else(|| EsError::illegal("[origin] must be set for geo fields."))?;
                     Bound::DecayGeo {
-                        lat: st.seg.dv(fd.col)?,
-                        lon: st.seg.dv(fd.col + 1)?,
+                        pts: crate::index::GeoPts::open(&st.seg, fd.col)?,
                         origin,
                         offset: offset.as_ref().map(|o| meters(o, "offset")).transpose()?.unwrap_or(0.0),
                         curve: Curve::new(*shape, meters(scale, "scale")?, *decay),
@@ -540,17 +538,23 @@ impl Bound<'_> {
                 None => 1.0,
             },
             Bound::DecayGeo {
-                lat,
-                lon,
+                pts,
                 origin,
                 offset,
                 curve,
-            } => match (lat.f64(row as usize), lon.f64(row as usize)) {
-                (Some(la), Some(lo)) => {
-                    curve.at((crate::geo::haversine_m(origin.0, origin.1, la, lo) - offset).max(0.0))
+            } => {
+                // the nearest point of the document (`multi_value_mode` `min`)
+                let mut d = f64::INFINITY;
+                pts.each(row, |la, lo| {
+                    let (la, lo) = crate::geo::quantize(la, lo);
+                    d = d.min(crate::geo::sloppy_m(origin.0, origin.1, la, lo))
+                });
+                if d.is_finite() {
+                    curve.at((d - offset).max(0.0))
+                } else {
+                    1.0
                 }
-                _ => 1.0,
-            },
+            }
         })
     }
 }
@@ -800,10 +804,19 @@ pub fn eval_distance_feature(
             let o = crate::geo::parse_point(origin)
                 .ok_or_else(|| EsError::illegal("failed to parse [origin] of [distance_feature] as a geo point"))?;
             let p = meters(pivot, "pivot")?;
-            let (lat, lon) = (st.seg.dv(fd.col)?, st.seg.dv(fd.col + 1)?);
+            let pts = crate::index::GeoPts::open(&st.seg, fd.col)?;
             for row in 0..rows {
-                if let (true, Some(la), Some(lo)) = (st.live(row), lat.f64(row as usize), lon.f64(row as usize)) {
-                    put(row, crate::geo::haversine_m(o.0, o.1, la, lo), p);
+                if !st.live(row) {
+                    continue;
+                }
+                // the nearest point of the document
+                let mut d = f64::INFINITY;
+                pts.each(row, |la, lo| {
+                    let (la, lo) = crate::geo::quantize(la, lo);
+                    d = d.min(crate::geo::sloppy_m(o.0, o.1, la, lo))
+                });
+                if d.is_finite() {
+                    put(row, d, p);
                 }
             }
         }

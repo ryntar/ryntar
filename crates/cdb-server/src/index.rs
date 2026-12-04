@@ -86,14 +86,14 @@ impl ParsedDoc {
     fn regroup(&mut self) -> EsResult<()> {
         let mut all: Vec<(u32, Val)> = std::mem::take(&mut self.vals);
         all.append(&mut self.extra);
-        // stable: geo values of one column keep their order (they are not comparable and must stay single)
+        // stable: shapes of one column keep their order (they are not comparable and must stay single)
         all.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| Val::cmp_scalar(&a.1, &b.1)));
         let mut prev: Option<(u32, Val)> = None;
         for (col, v) in all {
             match &prev {
                 Some((c, p)) if *c == col => {
                     match (&v, p) {
-                        (Val::Geo(..) | Val::Shape(..), _) => {
+                        (Val::Shape(..), _) => {
                             return Err(EsError::document_parsing(
                                 "[1:1] failed to parse: several geo values for one field inside an array of objects are not supported by this server",
                             ))
@@ -121,6 +121,7 @@ impl Val {
             (Val::I(x), Val::I(y)) => x.cmp(y),
             (Val::F(x), Val::F(y)) => x.total_cmp(y),
             (Val::S(x), Val::S(y)) => x.as_bytes().cmp(y.as_bytes()),
+            (Val::Geo(a, b), Val::Geo(c, d)) => crate::geo::doc_value(*a, *b).cmp(&crate::geo::doc_value(*c, *d)),
             (Val::Range(x), Val::Range(y)) => Val::cmp_scalar(&x[0], &y[0]).then_with(|| Val::cmp_scalar(&x[1], &y[1])),
             _ => std::cmp::Ordering::Equal,
         }
@@ -335,6 +336,66 @@ fn sorted_dict<'a>(values: impl Iterator<Item = &'a [u8]>) -> Vec<&'a [u8]> {
 
 /// Multi-value structures of a segment by column.
 pub type MultiCols = HashMap<u32, Arc<MultiCol>>;
+
+/// The points of a `geo_point` field in a segment: the first point of every row in the two columns, the
+/// further ones (a document with an array of points) in the multi-value structures of both columns, in the
+/// order of Elasticsearch's doc values (see `geo::doc_value`).
+pub struct GeoPts {
+    pub lat: Arc<Dv>,
+    pub lon: Arc<Dv>,
+    more: Option<(Arc<MultiCol>, Arc<MultiCol>)>,
+}
+
+impl GeoPts {
+    pub fn open(seg: &Seg, col: u32) -> EsResult<GeoPts> {
+        let more = match (seg.multi.get(&col), seg.multi.get(&(col + 1))) {
+            (Some(a), Some(b)) => Some((a.clone(), b.clone())),
+            _ => None,
+        };
+        Ok(GeoPts {
+            lat: seg.dv(col)?,
+            lon: seg.dv(col + 1)?,
+            more,
+        })
+    }
+
+    /// The first point of a row.
+    #[inline]
+    pub fn first(&self, row: u32) -> Option<(f64, f64)> {
+        Some((self.lat.f64(row as usize)?, self.lon.f64(row as usize)?))
+    }
+
+    /// All points of a row, the first one first.
+    pub fn each(&self, row: u32, mut f: impl FnMut(f64, f64)) {
+        let Some((lat, lon)) = self.first(row) else { return };
+        f(lat, lon);
+        if let Some((a, b)) = &self.more {
+            if let (MvVals::F(la), MvVals::F(lo)) = (&a.vals, &b.vals) {
+                for i in a.range(row) {
+                    f(la[i], lo[i]);
+                }
+            }
+        }
+    }
+
+    /// Whether a point of the row satisfies `test` (false for a row without points).
+    pub fn any(&self, row: u32, test: impl Fn(f64, f64) -> bool) -> bool {
+        let mut hit = false;
+        self.each(row, |a, b| hit = hit || test(a, b));
+        hit
+    }
+
+    /// Whether every point of the row satisfies `test` (false for a row without points).
+    pub fn all(&self, row: u32, test: impl Fn(f64, f64) -> bool) -> bool {
+        let mut n = 0;
+        let mut ok = true;
+        self.each(row, |a, b| {
+            n += 1;
+            ok = ok && test(a, b);
+        });
+        n > 0 && ok
+    }
+}
 
 /// Segment meta file: `SegMeta`, then — only when the segment has multi-valued rows, vectors or nested
 /// objects — the multi-value structures, then — only when it has vectors or nested objects — the directory of
@@ -1299,18 +1360,6 @@ pub fn parse_date_str(s: &str) -> Option<i64> {
     Some(((days * 24 + h) * 60 + mi - off) * 60_000 + sec * 1000 + ms)
 }
 
-fn parse_point(v: &J) -> Option<(f64, f64)> {
-    match v {
-        J::Object(o) => Some((json_f64(o.get("lat")?)?, json_f64(o.get("lon")?)?)),
-        J::Array(a) if a.len() >= 2 => Some((json_f64(&a[1])?, json_f64(&a[0])?)),
-        J::String(s) => {
-            let (a, b) = s.split_once(',')?;
-            Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
-        }
-        _ => None,
-    }
-}
-
 type Rings = Vec<Vec<(f64, f64)>>;
 
 pub fn parse_shape(v: &J) -> Option<Vec<Rings>> {
@@ -2045,13 +2094,8 @@ impl Index {
                 // text is indexed lazily from _source (see Seg::text_field)
                 continue;
             }
-            // scalar doc-valued types take any number of values (see `MultiCol`); points keep one per document
-            if matches!(def.ty, FType::GeoPoint) && values.len() > 1 {
-                return Err(EsError::document_parsing(format!(
-                    "[1:1] failed to parse field [{}]: arrays of geo_point values are not supported by this server",
-                    def.path
-                )));
-            }
+            // doc-valued types take any number of values (see `MultiCol`; the further points of a `geo_point`
+            // are in the multi-value structures of both its columns, in the same order: see `GeoPts`)
             // a histogram is kept in `_source` only; one value marks the document for `exists`
             let zero = J::from(0.0);
             let marker = [&zero];
@@ -2170,7 +2214,7 @@ impl Index {
                             })
                         }
                         FType::GeoPoint => {
-                            let (lat, lon) = parse_point(x).ok_or_else(|| bad("geo_point"))?;
+                            let (lat, lon) = crate::geo::parse_point(x).ok_or_else(|| bad("geo_point"))?;
                             Val::Geo(lat, lon)
                         }
                         FType::GeoShape => {
@@ -3154,6 +3198,22 @@ impl Index {
                         .collect();
                     w.write_f64(d.col, &lat, vref)?;
                     w.write_f64(d.col + 1, &lon, vref)?;
+                    if let Some(extra) = extra {
+                        let pts: Vec<(u32, f64, f64)> = extra
+                            .iter()
+                            .filter_map(|(r, v)| {
+                                if let Val::Geo(a, b) = v {
+                                    Some((*r, *a, *b))
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect();
+                        let lats: Vec<(u32, f64)> = pts.iter().map(|p| (p.0, p.1)).collect();
+                        let lons: Vec<(u32, f64)> = pts.iter().map(|p| (p.0, p.2)).collect();
+                        multi.insert(d.col, Arc::new(MultiCol::build(&lats, MvVals::F)));
+                        multi.insert(d.col + 1, Arc::new(MultiCol::build(&lons, MvVals::F)));
+                    }
                 }
                 FType::GeoShape => {
                     for k in 0..4 {

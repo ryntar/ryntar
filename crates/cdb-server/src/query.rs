@@ -2524,15 +2524,14 @@ impl<'a> ShardCtx<'a> {
                 if let Some(f) = f {
                     match f.ty {
                         FType::GeoPoint => {
-                            let (la, lo) = (st.seg.dv(f.col)?, st.seg.dv(f.col + 1)?);
+                            let pts = crate::index::GeoPts::open(&st.seg, f.col)?;
                             for r in 0..rows {
-                                if !st.live(r) {
-                                    continue;
-                                }
-                                if let (Some(lat), Some(lon)) = (la.f64(r as usize), lo.f64(r as usize)) {
-                                    if crate::geo::point_in_box(lat, lon, *top, *left, *bottom, *right) {
-                                        docs.insert(r);
-                                    }
+                                if st.live(r)
+                                    && pts.any(r, |lat, lon| {
+                                        crate::geo::point_in_box(lat, lon, *top, *left, *bottom, *right)
+                                    })
+                                {
+                                    docs.insert(r);
                                 }
                             }
                         }
@@ -2608,25 +2607,23 @@ impl<'a> ShardCtx<'a> {
                 match self.field(field) {
                     None => {}
                     Some(f) if matches!(f.ty, FType::GeoPoint) => {
-                        let (la, lo) = (st.seg.dv(f.col)?, st.seg.dv(f.col + 1)?);
-                        // rows outside the latitude band of the circle are rejected without trigonometry
+                        let pts = crate::index::GeoPts::open(&st.seg, f.col)?;
+                        // points outside the latitude band of the circle are rejected without trigonometry
                         let band = meters / 111_194.9 + 1e-9;
-                        for r in 0..rows {
-                            if !st.live(r) {
-                                continue;
+                        let near = |y: f64, x: f64| {
+                            if (y - lat).abs() > band {
+                                return false;
                             }
-                            if let (Some(y), Some(x)) = (la.f64(r as usize), lo.f64(r as usize)) {
-                                if (y - lat).abs() > band {
-                                    continue;
-                                }
-                                let d = if *plane {
-                                    crate::geo::plane_m(*lat, *lon, y, x)
-                                } else {
-                                    crate::geo::haversine_m(*lat, *lon, y, x)
-                                };
-                                if d <= *meters {
-                                    docs.insert(r);
-                                }
+                            let d = if *plane {
+                                crate::geo::plane_m(*lat, *lon, y, x)
+                            } else {
+                                crate::geo::haversine_m(*lat, *lon, y, x)
+                            };
+                            d <= *meters
+                        };
+                        for r in 0..rows {
+                            if st.live(r) && pts.any(r, near) {
+                                docs.insert(r);
                             }
                         }
                     }
@@ -2663,18 +2660,13 @@ impl<'a> ShardCtx<'a> {
                             )];
                             e
                         })?;
-                        let (la, lo) = (st.seg.dv(f.col)?, st.seg.dv(f.col + 1)?);
+                        let pts = crate::index::GeoPts::open(&st.seg, f.col)?;
                         if let crate::geo::GridCell::Hex(h) = cell {
-                            docs = crate::geo::hex_docs(*h, &la, &lo, rows, |r| st.live(r));
+                            docs = crate::geo::hex_docs(*h, &pts, rows, |r| st.live(r));
                         } else {
                             for r in 0..rows {
-                                if !st.live(r) {
-                                    continue;
-                                }
-                                if let (Some(lat), Some(lon)) = (la.f64(r as usize), lo.f64(r as usize)) {
-                                    if crate::geo::GridCell::holds(&rect, lat, lon) {
-                                        docs.insert(r);
-                                    }
+                                if st.live(r) && pts.any(r, |lat, lon| crate::geo::GridCell::holds(&rect, lat, lon)) {
+                                    docs.insert(r);
                                 }
                             }
                         }
@@ -2700,23 +2692,24 @@ impl<'a> ShardCtx<'a> {
                     None => {}
                     Some(f) if matches!(f.ty, FType::GeoPoint) => {
                         // a point in the circle intersects it and is within it; no point contains a circle
-                        let (la, lo) = (st.seg.dv(f.col)?, st.seg.dv(f.col + 1)?);
+                        let pts = crate::index::GeoPts::open(&st.seg, f.col)?;
                         let band = meters / 111_194.9 + 1e-9;
+                        let inside = |y: f64, x: f64| {
+                            (y - lat).abs() <= band && crate::geo::haversine_m(*lat, *lon, y, x) <= *meters
+                        };
                         for r in 0..rows {
-                            if !st.live(r) {
+                            if !st.live(r) || pts.first(r).is_none() {
                                 continue;
                             }
-                            if let (Some(y), Some(x)) = (la.f64(r as usize), lo.f64(r as usize)) {
-                                let inside =
-                                    (y - lat).abs() <= band && crate::geo::haversine_m(*lat, *lon, y, x) <= *meters;
-                                let hit = match relation.as_str() {
-                                    "contains" => false,
-                                    "disjoint" => !inside,
-                                    _ => inside,
-                                };
-                                if hit {
-                                    docs.insert(r);
-                                }
+                            // (several points: all lie within the circle, or some intersect it, or none does)
+                            let hit = match relation.as_str() {
+                                "contains" => false,
+                                "disjoint" => !pts.any(r, inside),
+                                "within" => pts.all(r, inside),
+                                _ => pts.any(r, inside),
+                            };
+                            if hit {
+                                docs.insert(r);
                             }
                         }
                     }
@@ -2746,29 +2739,26 @@ impl<'a> ShardCtx<'a> {
                     FType::GeoPoint => {
                         // a point intersects a shape when it lies in it, and is then within it too; a point
                         // contains only the query that is this very point
-                        let (la, lo) = (st.seg.dv(f.col)?, st.seg.dv(f.col + 1)?);
+                        // (several points: within when all are in the shape, intersecting when some is)
+                        let pts = crate::index::GeoPts::open(&st.seg, f.col)?;
                         let query_point = match rings.as_slice() {
                             [poly] if poly.len() == 1 && poly[0].len() == 1 => Some(poly[0][0]),
                             _ => None,
                         };
+                        let in_shape = |lat: f64, lon: f64| {
+                            lat >= a && lat <= b && lon >= c && lon <= d && crate::geo::point_in_shape(lat, lon, rings)
+                        };
                         for r in 0..rows {
-                            if !st.live(r) {
+                            if !st.live(r) || pts.first(r).is_none() {
                                 continue;
                             }
-                            if let (Some(lat), Some(lon)) = (la.f64(r as usize), lo.f64(r as usize)) {
-                                let hit = match relation.as_str() {
-                                    "contains" => query_point == Some((lon, lat)),
-                                    _ => {
-                                        lat >= a
-                                            && lat <= b
-                                            && lon >= c
-                                            && lon <= d
-                                            && crate::geo::point_in_shape(lat, lon, rings)
-                                    }
-                                };
-                                if hit != disjoint {
-                                    docs.insert(r);
-                                }
+                            let hit = match relation.as_str() {
+                                "contains" => pts.any(r, |lat, lon| query_point == Some((lon, lat))),
+                                "within" => pts.all(r, in_shape),
+                                _ => pts.any(r, in_shape),
+                            };
+                            if hit != disjoint {
+                                docs.insert(r);
                             }
                         }
                     }
