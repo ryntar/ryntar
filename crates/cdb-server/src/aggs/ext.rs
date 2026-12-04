@@ -85,7 +85,7 @@ fn zero_deltas(defs: &[AggDef], states: &mut [St]) {
                     }
                 }
                 XSt::Auto(auto) => auto.buckets_mut().for_each(|b| zero_deltas(&d.subs, &mut b.subs)),
-                XSt::TopM { .. } => {}
+                XSt::TopM { .. } | XSt::Stats(_) => {}
             },
             _ => {}
         }
@@ -125,6 +125,8 @@ pub enum XDef {
     GeoDistance(geoagg::DistDef),
     /// `geohash_grid`, `geotile_grid`
     GeoGrid(geoagg::GridDef),
+    /// `string_stats`, `matrix_stats`, `rate`
+    Stats(xstats::SDef),
 }
 
 /// `significant_terms`: the terms that are more frequent in the documents of the bucket than in the
@@ -183,6 +185,7 @@ impl XDef {
             XDef::AutoDate(def) => vec![&def.field],
             XDef::GeoDistance(def) => vec![&def.field],
             XDef::GeoGrid(def) => vec![&def.field],
+            XDef::Stats(def) => def.fields(),
         }
     }
 
@@ -197,6 +200,7 @@ impl XDef {
             XDef::GeoDistance(_) => "geo_distance",
             XDef::GeoGrid(def) if def.tile => "geotile_grid",
             XDef::GeoGrid(_) => "geohash_grid",
+            XDef::Stats(def) => def.type_name(),
         }
     }
 }
@@ -261,6 +265,8 @@ pub enum XSt {
     Sig(SigSt),
     /// `auto_date_histogram`
     Auto(autodate::AutoSt),
+    /// `string_stats`, `matrix_stats`, `rate`
+    Stats(xstats::SSt),
 }
 
 /// The state of a `significant_terms`.
@@ -313,6 +319,7 @@ pub(super) fn new_state(x: &XDef, d: &AggDef) -> XSt {
                 .collect(),
         ),
         XDef::GeoGrid(_) => XSt::Buckets(BMap::default()),
+        XDef::Stats(def) => XSt::Stats(xstats::new_state(def)),
     }
 }
 
@@ -582,7 +589,10 @@ pub(super) fn parse(kind: &str, name: &str, v: &J, subs: &[AggDef]) -> EsResult<
                 map,
             })
         }
-        _ => return Ok(None),
+        other => match xstats::parse(other, name, v, subs)? {
+            Some(def) => XDef::Stats(def),
+            None => return Ok(None),
+        },
     }))
 }
 
@@ -628,16 +638,18 @@ pub struct XPrep {
     geo: Option<(Arc<Dv>, Arc<Dv>)>,
     /// `auto_date_histogram`: the instant the documents without a value have
     missing_instant: Option<i64>,
+    /// the aggregations of `xstats`: the column of every field, `None` where it is not mapped
+    cols: Vec<Option<(Arc<Dv>, Option<Arc<crate::index::MultiCol>>)>>,
 }
 
-fn fielddata_error(f: &FieldDef, ctx: &ShardCtx<'_>) -> EsError {
+pub(super) fn fielddata_error(f: &FieldDef, ctx: &ShardCtx<'_>) -> EsError {
     EsError::illegal(format!(
         "Fielddata is disabled on [{}] in [{}]. Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [{}] in order to load field data by uninverting the inverted index. Note that this can use significant memory.",
         f.path, ctx.index.name, f.path
     ))
 }
 
-fn unsupported_field(f: &FieldDef, agg: &str) -> EsError {
+pub(super) fn unsupported_field(f: &FieldDef, agg: &str) -> EsError {
     EsError::illegal(format!(
         "Field [{}] of type [{}] is not supported for aggregation [{agg}]",
         f.path,
@@ -692,6 +704,7 @@ pub(super) fn prep(d: &AggDef, x: &XDef, ctx: &ShardCtx<'_>, st: &SegState) -> E
         unmapped: false,
         geo: None,
         missing_instant: None,
+        cols: Vec::new(),
     };
     let column = |p: &mut XPrep, f: &FieldDef| -> EsResult<()> {
         p.dv = Some(st.seg.dv(f.col)?);
@@ -801,6 +814,15 @@ pub(super) fn prep(d: &AggDef, x: &XDef, ctx: &ShardCtx<'_>, st: &SegState) -> E
                 Some(f) => return Err(unsupported_field(f, x.type_name())),
             }
         }
+        XDef::Stats(def) => {
+            xstats::check(def, &d.name, ctx)?;
+            for name in def.fields() {
+                p.cols.push(match ctx.mapping.get(name) {
+                    Some(f) => Some((st.seg.dv(f.col)?, st.seg.multi.get(&f.col).cloned())),
+                    None => None,
+                });
+            }
+        }
         XDef::AutoDate(def) => {
             if def.target() > autodate::MAX_TARGET {
                 return Err(EsError::illegal(format!(
@@ -897,7 +919,7 @@ fn sig_filter(def: &SigDef, f: &FieldDef, agg: &str) -> EsResult<Option<Arc<Term
 }
 
 /// The terms of a row, ascending: the distinct terms of a keyword column, every value of a number column.
-fn row_terms(dv: &Dv, multi: Option<&crate::index::MultiCol>, row: u32) -> Vec<TKey> {
+pub(super) fn row_terms(dv: &Dv, multi: Option<&crate::index::MultiCol>, row: u32) -> Vec<TKey> {
     use crate::index::MvVals;
     let r = row as usize;
     let mut keys: Vec<TKey> = match dv {
@@ -955,6 +977,7 @@ pub(super) fn collect(
     let Prep { x: xp, subs, .. } = p;
     let Some(xp) = xp.as_deref() else { return Ok(()) };
     match (x, s) {
+        (XDef::Stats(def), XSt::Stats(st)) => xstats::collect(def, st, &xp.cols, row),
         (XDef::RareTerms { .. }, XSt::Buckets(map)) => {
             let mut keys = match xp.dv.as_deref() {
                 Some(dv) => row_terms(dv, xp.multi.as_deref(), row),
@@ -1518,7 +1541,7 @@ pub(super) fn replay_all<'d>(
                         }
                     }
                     XSt::Sampler { bucket, .. } => replay_all(&d.subs, &mut bucket.subs, ctx, w)?,
-                    XSt::TopM { .. } => {}
+                    XSt::TopM { .. } | XSt::Stats(_) => {}
                 }
             }
             _ => {}
@@ -1725,6 +1748,7 @@ pub(super) fn merge(d: &AggDef, into: &mut XSt, from: XSt) {
         (XSt::Sampler { bucket: a, .. }, XSt::Sampler { bucket: b, .. }) => merge_bucket(&d.subs, a, b, false),
         (XSt::Sig(a), XSt::Sig(b)) => a.parts.extend(b.parts),
         (XSt::Auto(a), XSt::Auto(b)) => a.merge(b),
+        (XSt::Stats(a), XSt::Stats(b)) => xstats::merge(a, b),
         (
             XSt::TopM { rows, parts, .. },
             XSt::TopM {
@@ -1863,6 +1887,7 @@ pub(super) fn finalize(d: &AggDef, s: &mut XSt) {
             let XDef::AutoDate(def) = &**x else { return };
             auto.reduce(d, def);
         }
+        XSt::Stats(_) => {}
         XSt::TopM { rows, parts, .. } => {
             let Kind::X(x) = &d.kind else { return };
             let XDef::TopMetrics { sort, size, .. } = &**x else {
@@ -1949,6 +1974,7 @@ fn key_into(o: &mut Map<String, J>, k: &TKey, fty: Option<&FType>, format: Optio
 pub(super) fn render(d: &AggDef, x: &XDef, s: XSt, cx: &RenderCx<'_>) -> EsResult<J> {
     let ty = |f: &str| cx.types.get(f);
     Ok(match (x, s) {
+        (XDef::Stats(def), XSt::Stats(st)) => xstats::render(def, st, cx.span.get()),
         (
             XDef::RareTerms {
                 field, max_doc_count, ..

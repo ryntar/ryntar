@@ -428,9 +428,15 @@ reference's doc values hold them (Lucene's 32-bit lattice). Differences: `auto_d
 `geo_shape` field; a point that lies within a rounding error of a tile edge may fall into the neighbouring tile
 of a `geotile_grid` (the reference computes the tile row with its own approximation of the cosine).
 
+`string_stats` (with `missing` and `show_distribution`), `matrix_stats` (`fields`, `missing`, `mode`) and `rate`
+(a field's `sum` or `value_count`, or the document count, in a `date_histogram` with any `unit`) answer as the
+reference does, to the bit, including its errors for the invalid unit and interval combinations. One known
+difference: a `string_stats` distribution counts UTF-16 units, as the reference does, but a lone surrogate (half
+of an emoji) is printed as U+FFFD, and two such halves share that one key.
+
 Refused with a clear error (400 `not supported by this server`): `significant_text`, `random_sampler`,
 `variable_width_histogram`, `adjacency_matrix`,
-`scripted_metric`, `string_stats`, `matrix_stats`, `t_test`, `rate`, `cumulative_cardinality`,
+`scripted_metric`, `t_test`, scripts in `string_stats` / `rate`, `cumulative_cardinality`,
 `moving_percentiles`, `children` / `parent`, `time_series`, scripts in place of a field, the `hdr` percentile
 method, custom `moving_fn` scripts, the `geotile_grid` composite source, and in a `top_hits`: `highlight`,
 `explain`, `track_scores`, and `fields` / `docvalue_fields` for hits that are nested objects. The aggregations

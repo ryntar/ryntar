@@ -1,0 +1,749 @@
+//! `string_stats`, `matrix_stats` and `rate`, computed as Elasticsearch 9.5.7 computes them
+//! (`StringStatsAggregator`, `RunningStats` / `MatrixStatsResults`, `NumericRateAggregator`).
+use super::*;
+
+#[derive(Debug)]
+pub enum SDef {
+    Str {
+        field: String,
+        missing: Option<String>,
+        distribution: bool,
+    },
+    Matrix {
+        fields: Vec<String>,
+        missing: HashMap<String, f64>,
+        mode: Mode,
+    },
+    Rate(RateDef),
+}
+
+/// `mode` of a `matrix_stats`: how a field of several values counts.
+#[derive(Debug, Clone, Copy)]
+pub enum Mode {
+    Avg,
+    Min,
+    Max,
+    Sum,
+    Median,
+}
+
+#[derive(Debug)]
+pub struct RateDef {
+    pub field: Option<String>,
+    pub unit: Option<Unit>,
+    pub value_count: bool,
+    /// the date histogram the rate is under, set before a shard is collected
+    pub ctx: Option<RateCtx>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RateCtx {
+    pub interval: f64,
+    pub months: u32,
+    /// the unit of its `calendar_interval`; `None` for a fixed interval
+    pub calendar: Option<&'static str>,
+    /// the histogram is the rate's parent
+    pub direct: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Unit {
+    Second,
+    Minute,
+    Hour,
+    Day,
+    Week,
+    Month,
+    Quarter,
+    Year,
+}
+
+impl Unit {
+    fn parse(s: &str) -> Option<Unit> {
+        Some(match s {
+            "second" | "1s" => Unit::Second,
+            "minute" | "1m" => Unit::Minute,
+            "hour" | "1h" => Unit::Hour,
+            "day" | "1d" => Unit::Day,
+            "week" | "1w" => Unit::Week,
+            "month" | "1M" => Unit::Month,
+            "quarter" | "1q" => Unit::Quarter,
+            "year" | "1y" => Unit::Year,
+            _ => return None,
+        })
+    }
+    fn name(self) -> &'static str {
+        match self {
+            Unit::Second => "second",
+            Unit::Minute => "minute",
+            Unit::Hour => "hour",
+            Unit::Day => "day",
+            Unit::Week => "week",
+            Unit::Month => "month",
+            Unit::Quarter => "quarter",
+            Unit::Year => "year",
+        }
+    }
+    /// months of a month-based unit
+    fn months(self) -> Option<u32> {
+        match self {
+            Unit::Month => Some(1),
+            Unit::Quarter => Some(3),
+            Unit::Year => Some(12),
+            _ => None,
+        }
+    }
+    fn millis(self) -> f64 {
+        match self {
+            Unit::Second => 1_000.0,
+            Unit::Minute => 60_000.0,
+            Unit::Hour => 3_600_000.0,
+            Unit::Day => 86_400_000.0,
+            _ => 604_800_000.0,
+        }
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+pub enum SSt {
+    Str(StrSt),
+    Matrix(Running),
+    Rate { sum: Kahan },
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+pub struct StrSt {
+    count: u64,
+    total: u64,
+    min: i32,
+    max: i32,
+    /// UTF-16 units and their occurrences, in the order they were first met
+    chars: Vec<(u16, u64)>,
+    #[serde(skip)]
+    index: HashMap<u16, usize>,
+}
+
+/// `RunningStats`: the moments of every field and the co-moments of every pair, updated a document at a time.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
+pub struct Running {
+    doc_count: u64,
+    names: Vec<String>,
+    counts: Vec<u64>,
+    sums: Vec<f64>,
+    means: Vec<f64>,
+    m2: Vec<f64>,
+    m3: Vec<f64>,
+    m4: Vec<f64>,
+    /// `cov[i][j - i - 1]` for `i < j`
+    cov: Vec<Vec<f64>>,
+}
+
+pub(super) fn parse(kind: &str, name: &str, v: &J, subs: &[AggDef]) -> EsResult<Option<SDef>> {
+    let no_subs = || {
+        if subs.is_empty() {
+            Ok(())
+        } else {
+            Err(EsError::request(format!(
+                "Aggregator [{name}] of type [{kind}] cannot accept sub-aggregations"
+            )))
+        }
+    };
+    Ok(Some(match kind {
+        "string_stats" => {
+            ext::known_fields(
+                kind,
+                v,
+                &["field", "missing", "show_distribution", "script", "value_type"],
+            )?;
+            if v.get("script").is_some() {
+                return Err(EsError::unsupported("a script in [string_stats]"));
+            }
+            // (sub-aggregations are accepted and never run, as in Elasticsearch)
+            SDef::Str {
+                field: field_of(v, kind)?,
+                missing: v.get("missing").filter(|m| !m.is_null()).map(|m| match m {
+                    J::String(s) => s.clone(),
+                    other => other.to_string(),
+                }),
+                distribution: v.get("show_distribution").and_then(|x| x.as_bool()).unwrap_or(false),
+            }
+        }
+        "matrix_stats" => {
+            if let Some(o) = v.as_object() {
+                for (k, x) in o {
+                    if !matches!(k.as_str(), "fields" | "missing" | "mode" | "format") {
+                        let token = match x {
+                            J::String(_) => "VALUE_STRING",
+                            J::Number(_) => "VALUE_NUMBER",
+                            J::Bool(_) => "VALUE_BOOLEAN",
+                            J::Array(_) => "START_ARRAY",
+                            J::Object(_) => "START_OBJECT",
+                            J::Null => "VALUE_NULL",
+                        };
+                        return Err(EsError::parsing(format!("Unexpected token {token} [{k}] in [{name}].")));
+                    }
+                }
+            }
+            no_subs()?;
+            let fields = match v.get("fields") {
+                Some(J::Array(a)) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
+                Some(J::String(s)) => vec![s.clone()],
+                _ => Vec::new(),
+            };
+            let missing = v
+                .get("missing")
+                .and_then(|m| m.as_object())
+                .map(|o| o.iter().filter_map(|(k, x)| Some((k.clone(), x.as_f64()?))).collect())
+                .unwrap_or_default();
+            let mode = match v.get("mode").and_then(|x| x.as_str()) {
+                None | Some("avg") => Mode::Avg,
+                Some("min") => Mode::Min,
+                Some("max") => Mode::Max,
+                Some("sum") => Mode::Sum,
+                Some("median") => Mode::Median,
+                Some(other) => return Err(EsError::illegal(format!("Unknown MultiValueMode [{other}]"))),
+            };
+            SDef::Matrix { fields, missing, mode }
+        }
+        "rate" => {
+            ext::known_fields(kind, v, &["field", "unit", "mode", "format", "script", "missing"])?;
+            if v.get("script").is_some() || v.get("missing").is_some() {
+                return Err(EsError::unsupported("[script] / [missing] of a [rate] aggregation"));
+            }
+            no_subs()?;
+            let unit = match v.get("unit") {
+                None | Some(J::Null) => None,
+                Some(u) => {
+                    let text = u.as_str().map(String::from).unwrap_or_else(|| u.to_string());
+                    Some(
+                        Unit::parse(&text)
+                            .ok_or_else(|| ext::x_field_error(kind, "unit", format!("Unsupported unit {text}")))?,
+                    )
+                }
+            };
+            let value_count = match v.get("mode").and_then(|x| x.as_str()) {
+                None | Some("sum") => false,
+                Some("value_count") => true,
+                Some(other) => {
+                    return Err(ext::x_field_error(
+                        kind,
+                        "mode",
+                        format!(
+                            "No enum constant org.elasticsearch.xpack.analytics.rate.RateMode.{}",
+                            other.to_uppercase()
+                        ),
+                    ))
+                }
+            };
+            SDef::Rate(RateDef {
+                field: v.get("field").and_then(|x| x.as_str()).map(String::from),
+                unit,
+                value_count,
+                ctx: None,
+            })
+        }
+        _ => return Ok(None),
+    }))
+}
+
+impl SDef {
+    pub(super) fn fields(&self) -> Vec<&str> {
+        match self {
+            SDef::Str { field, .. } => vec![field],
+            SDef::Matrix { fields, .. } => fields.iter().map(String::as_str).collect(),
+            SDef::Rate(r) => r.field.iter().map(String::as_str).collect(),
+        }
+    }
+    pub(super) fn type_name(&self) -> &'static str {
+        match self {
+            SDef::Str { .. } => "string_stats",
+            SDef::Matrix { .. } => "matrix_stats",
+            SDef::Rate(_) => "rate",
+        }
+    }
+}
+
+pub(super) fn new_state(x: &SDef) -> SSt {
+    match x {
+        SDef::Str { .. } => SSt::Str(StrSt {
+            count: 0,
+            total: 0,
+            min: i32::MAX,
+            max: i32::MIN,
+            chars: Vec::new(),
+            index: HashMap::new(),
+        }),
+        SDef::Matrix { .. } => SSt::Matrix(Running::default()),
+        SDef::Rate(_) => SSt::Rate { sum: Kahan::default() },
+    }
+}
+
+/// Gives every `rate` the date histogram it is under.
+pub(super) fn mark_rates(defs: &mut [AggDef], parent: Option<RateCtx>) {
+    for d in defs {
+        if let Kind::X(x) = &mut d.kind {
+            if let Some(ext::XDef::Stats(SDef::Rate(r))) = Arc::get_mut(x) {
+                r.ctx = parent;
+            }
+        }
+        let below = match &d.kind {
+            Kind::Histogram {
+                date: true,
+                interval,
+                months,
+                calendar,
+                ..
+            } => Some(RateCtx {
+                interval: *interval,
+                months: *months,
+                calendar: *calendar,
+                direct: true,
+            }),
+            _ => parent.map(|p| RateCtx { direct: false, ..p }),
+        };
+        mark_rates(&mut d.subs, below);
+    }
+}
+
+/// Checks done when a shard starts collecting: what the reference refuses there.
+pub(super) fn check(x: &SDef, agg: &str, ctx: &ShardCtx<'_>) -> EsResult<()> {
+    match x {
+        SDef::Str { field, .. } => {
+            if let Some(f) = ctx.mapping.get(field) {
+                if f.ty.is_text() {
+                    return Err(ext::fielddata_error(f, ctx));
+                }
+                if !matches!(f.ty, FType::Keyword { .. }) {
+                    return Err(ext::unsupported_field(f, "string_stats"));
+                }
+            }
+        }
+        SDef::Matrix { fields, .. } => {
+            for name in fields {
+                if let Some(f) = ctx.mapping.get(name) {
+                    if !(f.ty.is_numeric() || matches!(f.ty, FType::Date { .. } | FType::Boolean)) {
+                        return Err(EsError::illegal(format!(
+                            "ValuesSource type [org.elasticsearch.search.aggregations.support.ValuesSource$Bytes$WithOrdinals$FieldData] is not supported for aggregation [{agg}]"
+                        )));
+                    }
+                }
+            }
+        }
+        SDef::Rate(r) => {
+            let Some(c) = r.ctx else {
+                return Err(EsError::illegal(
+                    "The rate aggregation can only be used inside a date histogram aggregation or composite aggregation with one date histogram value source",
+                ));
+            };
+            if let Some(f) = r.field.as_deref().and_then(|f| ctx.mapping.get(f)) {
+                if !f.ty.is_numeric() {
+                    return Err(ext::unsupported_field(f, "rate"));
+                }
+            }
+            if let Some(u) = r.unit {
+                match (c.months, u.months(), c.calendar) {
+                    (0, Some(_), Some(cal)) => {
+                        return Err(EsError::illegal(format!(
+                            "Cannot use month-based rate unit [{}] with non-month based calendar interval histogram [{cal}] only week, day, hour, minute and second are supported for this histogram",
+                            u.name()
+                        )))
+                    }
+                    (0, Some(_), None) => {
+                        return Err(EsError::illegal(format!(
+                            "Cannot use month-based rate unit [{}] with fixed interval based histogram, only week, day, hour, minute and second are supported for this histogram",
+                            u.name()
+                        )))
+                    }
+                    (m, None, cal) if m > 0 && !c.direct => {
+                        return Err(EsError::illegal(format!(
+                            "Cannot use non month-based rate unit [{}] with calendar interval histogram [{}] only month, quarter and year are supported for this histogram",
+                            u.name(),
+                            cal.unwrap_or("month")
+                        )))
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The numbers of a row of a column, in the order the column keeps them.
+fn numbers(dv: &Dv, multi: Option<&crate::index::MultiCol>, row: u32) -> Vec<f64> {
+    ext::row_terms(dv, multi, row)
+        .into_iter()
+        .filter_map(|k| match k {
+            TKey::I(i) => Some(i as f64),
+            TKey::F(b) => Some(f64::from_bits(b)),
+            TKey::S(_) => None,
+        })
+        .collect()
+}
+
+type Col = (Arc<Dv>, Option<Arc<crate::index::MultiCol>>);
+
+/// One row.
+pub(super) fn collect(x: &SDef, s: &mut SSt, cols: &[Option<Col>], row: u32) {
+    match (x, s) {
+        (SDef::Str { missing, .. }, SSt::Str(st)) => {
+            let mut values: Vec<Arc<str>> = match &cols[0] {
+                Some((dv, multi)) => ext::row_terms(dv, multi.as_deref(), row)
+                    .into_iter()
+                    .filter_map(|k| match k {
+                        TKey::S(s) => Some(s),
+                        _ => None,
+                    })
+                    .collect(),
+                None => Vec::new(),
+            };
+            if values.is_empty() {
+                match missing {
+                    Some(m) => values.push(Arc::from(m.as_str())),
+                    None => return,
+                }
+            }
+            st.count += values.len() as u64;
+            for v in values {
+                if v.is_empty() {
+                    continue;
+                }
+                let units: Vec<u16> = v.encode_utf16().collect();
+                let len = units.len() as i32;
+                st.total += len as u64;
+                st.min = st.min.min(len);
+                st.max = st.max.max(len);
+                for u in units {
+                    match st.index.get(&u) {
+                        Some(&i) => st.chars[i].1 += 1,
+                        None => {
+                            st.index.insert(u, st.chars.len());
+                            st.chars.push((u, 1));
+                        }
+                    }
+                }
+            }
+        }
+        (SDef::Matrix { fields, missing, mode }, SSt::Matrix(run)) => {
+            let mut names = Vec::new();
+            let mut vals = Vec::new();
+            for (name, col) in fields.iter().zip(cols) {
+                let Some((dv, multi)) = col else { continue };
+                let mut nums = numbers(dv, multi.as_deref(), row);
+                if nums.is_empty() {
+                    match missing.get(name) {
+                        Some(m) => nums.push(*m),
+                        // a document without a value of one of the fields is left out
+                        None => return,
+                    }
+                }
+                names.push(name.as_str());
+                vals.push(pick(&mut nums, *mode));
+            }
+            if !names.is_empty() {
+                run.add(&names, &vals);
+            }
+        }
+        (SDef::Rate(r), SSt::Rate { sum }) => match (&r.field, cols.first().and_then(|c| c.as_ref())) {
+            (None, _) => sum.add(1.0),
+            (Some(_), Some((dv, multi))) => {
+                let nums = numbers(dv, multi.as_deref(), row);
+                if r.value_count {
+                    sum.add(nums.len() as f64);
+                } else {
+                    for n in nums {
+                        sum.add(n);
+                    }
+                }
+            }
+            (Some(_), None) => {}
+        },
+        _ => {}
+    }
+}
+
+fn pick(nums: &mut [f64], mode: Mode) -> f64 {
+    match mode {
+        Mode::Avg => nums.iter().sum::<f64>() / nums.len() as f64,
+        Mode::Sum => nums.iter().sum(),
+        Mode::Min => nums.iter().copied().fold(f64::INFINITY, f64::min),
+        Mode::Max => nums.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+        Mode::Median => {
+            nums.sort_by(f64::total_cmp);
+            let n = nums.len();
+            if n % 2 == 1 {
+                nums[n / 2]
+            } else {
+                (nums[n / 2 - 1] + nums[n / 2]) / 2.0
+            }
+        }
+    }
+}
+
+impl Running {
+    fn add(&mut self, names: &[&str], vals: &[f64]) {
+        if self.names.is_empty() {
+            self.names = names.iter().map(|s| s.to_string()).collect();
+            let n = names.len();
+            self.counts = vec![0; n];
+            self.sums = vec![0.0; n];
+            self.means = vec![0.0; n];
+            self.m2 = vec![0.0; n];
+            self.m3 = vec![0.0; n];
+            self.m4 = vec![0.0; n];
+            self.cov = (0..n).map(|i| vec![0.0; n - i - 1]).collect();
+        }
+        self.doc_count += 1;
+        let dc = self.doc_count as f64;
+        let mut deltas = vec![0.0; vals.len()];
+        for (i, &x) in vals.iter().enumerate() {
+            self.counts[i] += 1;
+            self.sums[i] += x;
+            deltas[i] = x * dc - self.sums[i];
+            if self.counts[i] == 1 {
+                self.means[i] = x;
+                self.m2[i] = 0.0;
+                self.m3[i] = 0.0;
+                self.m4[i] = 0.0;
+            } else {
+                let m1 = self.means[i];
+                let d = x - m1;
+                self.means[i] = m1 + d / dc;
+                let dn = d / dc;
+                let dn2 = dn * dn;
+                let term1 = d * dn * (dc - 1.0);
+                let n2 = (self.doc_count * self.doc_count) as f64;
+                self.m4[i] += term1 * dn2 * (n2 - 3.0 * dc + 3.0) + 6.0 * dn2 * self.m2[i] - 4.0 * dn * self.m3[i];
+                self.m3[i] += term1 * dn * (dc - 2.0) - 3.0 * dn * self.m2[i];
+                self.m2[i] += term1;
+            }
+        }
+        for i in 0..vals.len() {
+            for j in i + 1..vals.len() {
+                let c = &mut self.cov[i][j - i - 1];
+                if self.doc_count > 1 {
+                    *c += 1.0 / (dc * (dc - 1.0)) * deltas[i] * deltas[j];
+                }
+            }
+        }
+    }
+
+    /// `RunningStats.merge`: the moments of two sets of documents together (Chan, Golub and LeVeque).
+    fn merge(&mut self, o: Running) {
+        if o.doc_count == 0 {
+            return;
+        }
+        if self.doc_count == 0 {
+            *self = o;
+            return;
+        }
+        let n_a = self.doc_count as f64;
+        let n_b = o.doc_count as f64;
+        let n = n_a + n_b;
+        let mut deltas = vec![0.0; self.names.len()];
+        for i in 0..self.names.len() {
+            let d = o.means[i] - self.means[i];
+            deltas[i] = d;
+            let d2 = d * d;
+            let d3 = d2 * d;
+            let d4 = d2 * d2;
+            let (m2a, m3a, m4a) = (self.m2[i], self.m3[i], self.m4[i]);
+            let (m2b, m3b, m4b) = (o.m2[i], o.m3[i], o.m4[i]);
+            self.m4[i] = m4a
+                + m4b
+                + d4 * n_a * n_b * (n_a * n_a - n_a * n_b + n_b * n_b) / (n * n * n)
+                + 6.0 * d2 * (n_a * n_a * m2b + n_b * n_b * m2a) / (n * n)
+                + 4.0 * d * (n_a * m3b - n_b * m3a) / n;
+            self.m3[i] = m3a + m3b + d3 * n_a * n_b * (n_a - n_b) / (n * n) + 3.0 * d * (n_a * m2b - n_b * m2a) / n;
+            self.m2[i] = m2a + m2b + d2 * n_a * n_b / n;
+            self.means[i] = (n_a * self.means[i] + n_b * o.means[i]) / n;
+            self.counts[i] += o.counts[i];
+            self.sums[i] += o.sums[i];
+        }
+        for i in 0..self.names.len() {
+            for j in i + 1..self.names.len() {
+                self.cov[i][j - i - 1] += o.cov[i][j - i - 1] + deltas[i] * deltas[j] * n_a * n_b / n;
+            }
+        }
+        self.doc_count += o.doc_count;
+    }
+}
+
+pub(super) fn merge(into: &mut SSt, from: SSt) {
+    match (into, from) {
+        (SSt::Str(a), SSt::Str(b)) => {
+            a.count += b.count;
+            a.total += b.total;
+            a.min = a.min.min(b.min);
+            a.max = a.max.max(b.max);
+            if a.index.len() != a.chars.len() {
+                a.index = a.chars.iter().enumerate().map(|(i, (u, _))| (*u, i)).collect();
+            }
+            for (u, n) in b.chars {
+                match a.index.get(&u) {
+                    Some(&i) => a.chars[i].1 += n,
+                    None => {
+                        a.index.insert(u, a.chars.len());
+                        a.chars.push((u, n));
+                    }
+                }
+            }
+        }
+        (SSt::Matrix(a), SSt::Matrix(b)) => a.merge(b),
+        (SSt::Rate { sum: a }, SSt::Rate { sum: b }) => {
+            a.add(b.value);
+        }
+        _ => {}
+    }
+}
+
+/// The order a Java `HashMap` iterates its keys in, by their hash codes: by bucket of the table (16 buckets,
+/// doubled while more than three quarters are used), then in the order the keys came.
+fn java_hash_order(hashes: &[i32]) -> Vec<usize> {
+    let mut cap = 16usize;
+    while hashes.len() * 4 > cap * 3 {
+        cap *= 2;
+    }
+    let mut idx: Vec<usize> = (0..hashes.len()).collect();
+    idx.sort_by_key(|&i| {
+        let h = hashes[i] as u32;
+        ((h ^ (h >> 16)) as usize) & (cap - 1)
+    });
+    idx
+}
+
+/// `String.hashCode`.
+fn java_string_hash(s: &str) -> i32 {
+    s.encode_utf16()
+        .fold(0i32, |h, c| h.wrapping_mul(31).wrapping_add(c as i32))
+}
+
+/// A double as the reference prints it: `NaN` and the infinities as strings.
+fn dbl(v: f64) -> J {
+    if v.is_nan() {
+        J::String("NaN".into())
+    } else if v.is_infinite() {
+        J::String(if v > 0.0 { "Infinity" } else { "-Infinity" }.into())
+    } else {
+        json!(v)
+    }
+}
+
+pub(super) fn render(x: &SDef, s: SSt, span: Option<f64>) -> J {
+    match (x, s) {
+        (SDef::Str { distribution, .. }, SSt::Str(st)) => {
+            let mut o = Map::new();
+            o.insert("count".into(), json!(st.count));
+            // the distribution: by occurrences, the most first; equal ones in the order of the hash map
+            let order = java_hash_order(&st.chars.iter().map(|(u, _)| *u as i32).collect::<Vec<_>>());
+            let mut dist: Vec<(u16, u64)> = order.into_iter().map(|i| st.chars[i]).collect();
+            dist.sort_by_key(|a| std::cmp::Reverse(a.1));
+            let mut entropy = Kahan::default();
+            for (_, n) in &dist {
+                let p = *n as f64 / st.total as f64;
+                if p > 0.0 {
+                    entropy.add(p * (p.ln() / 2f64.ln()));
+                }
+            }
+            let entropy = -entropy.value;
+            if st.count > 0 {
+                o.insert("min_length".into(), json!(st.min));
+                o.insert("max_length".into(), json!(st.max));
+                o.insert("avg_length".into(), dbl(st.total as f64 / st.count as f64));
+                o.insert("entropy".into(), dbl(entropy));
+                if *distribution {
+                    let mut m = Map::new();
+                    for (u, n) in dist {
+                        let key = String::from_utf16_lossy(&[u]);
+                        m.insert(key, dbl(n as f64 / st.total as f64));
+                    }
+                    o.insert("distribution".into(), J::Object(m));
+                }
+            } else {
+                for k in ["min_length", "max_length", "avg_length"] {
+                    o.insert(k.into(), J::Null);
+                }
+                o.insert("entropy".into(), json!(0.0));
+                if *distribution {
+                    o.insert("distribution".into(), J::Null);
+                }
+            }
+            J::Object(o)
+        }
+        (SDef::Matrix { .. }, SSt::Matrix(run)) => {
+            let mut o = Map::new();
+            o.insert("doc_count".into(), json!(run.doc_count));
+            if run.doc_count == 0 || run.names.is_empty() {
+                return J::Object(o);
+            }
+            let n = run.names.len();
+            let dc = run.doc_count as f64;
+            let nm1 = dc - 1.0;
+            let mut skew = vec![0.0; n];
+            let mut kurt = vec![0.0; n];
+            let mut var = vec![0.0; n];
+            for i in 0..n {
+                let v = run.m2[i];
+                skew[i] = dc.sqrt() * run.m3[i] / v.powf(1.5);
+                kurt[i] = dc * run.m4[i] / (v * v);
+                var[i] = v / nm1;
+            }
+            let cov = |i: usize, j: usize| -> f64 {
+                if i == j {
+                    var[i]
+                } else {
+                    let (a, b) = if i < j { (i, j) } else { (j, i) };
+                    run.cov[a][b - a - 1] / nm1
+                }
+            };
+            let corr = |i: usize, j: usize| -> f64 {
+                if i == j {
+                    1.0
+                } else {
+                    cov(i, j) / (var[i].sqrt() * var[j].sqrt())
+                }
+            };
+            let order = java_hash_order(&run.names.iter().map(|s| java_string_hash(s)).collect::<Vec<_>>());
+            let mut fields = Vec::new();
+            for &i in &order {
+                let mut f = Map::new();
+                f.insert("name".into(), json!(run.names[i]));
+                f.insert("count".into(), json!(run.counts[i]));
+                f.insert("mean".into(), dbl(run.means[i]));
+                f.insert("variance".into(), dbl(var[i]));
+                f.insert("skewness".into(), dbl(skew[i]));
+                f.insert("kurtosis".into(), dbl(kurt[i]));
+                let mut c = Map::new();
+                let mut r = Map::new();
+                for &j in &order {
+                    c.insert(run.names[j].clone(), dbl(cov(i, j)));
+                    r.insert(run.names[j].clone(), dbl(corr(i, j)));
+                }
+                f.insert("covariance".into(), J::Object(c));
+                f.insert("correlation".into(), J::Object(r));
+                fields.push(J::Object(f));
+            }
+            o.insert("fields".into(), J::Array(fields));
+            J::Object(o)
+        }
+        (SDef::Rate(r), SSt::Rate { sum }) => {
+            let value = sum.value;
+            let ratio = match (r.unit, r.ctx) {
+                (None, _) | (_, None) => 1.0,
+                (Some(u), Some(c)) => match (c.months, u.months()) {
+                    (m, Some(um)) if m > 0 => m as f64 / um as f64,
+                    (m, None) if m > 0 => match span {
+                        Some(key) => {
+                            let k = key as i64;
+                            (crate::util_fmt::add_months(k, m) - k) as f64 / u.millis()
+                        }
+                        None => 1.0,
+                    },
+                    _ => c.interval / u.millis(),
+                },
+            };
+            json!({ "value": dbl(value / ratio) })
+        }
+        _ => J::Null,
+    }
+}

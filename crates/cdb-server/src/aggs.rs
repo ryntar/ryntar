@@ -15,6 +15,7 @@ mod autodate;
 mod ext;
 mod geoagg;
 mod sig;
+mod xstats;
 
 /// Compensated sum like `CompensatedSum` in ES.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default)]
@@ -307,6 +308,8 @@ pub enum Kind {
         keyed: bool,
         /// `order` of the buckets in the response, when it is not by key ascending
         order: Option<Vec<(OrderKey, bool)>>,
+        /// the unit of a `calendar_interval` (`day`, `month`, ...)
+        calendar: Option<&'static str>,
     },
     Range {
         field: String,
@@ -1723,6 +1726,19 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                 "histogram" | "date_histogram" => {
                     let date = k == "date_histogram";
                     let mut months = 0u32;
+                    let calendar = v
+                        .get("calendar_interval")
+                        .and_then(|x| x.as_str())
+                        .filter(|_| date)
+                        .map(|c| match c {
+                            "1m" | "minute" => "minute",
+                            "1h" | "hour" => "hour",
+                            "1d" | "day" => "day",
+                            "1w" | "week" => "week",
+                            "1M" | "month" => "month",
+                            "1q" | "quarter" => "quarter",
+                            _ => "year",
+                        });
                     let mut cal_offset = 0.0;
                     let interval = if date {
                         if let Some(c) = v.get("calendar_interval").and_then(|x| x.as_str()) {
@@ -1873,6 +1889,7 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                         bounds,
                         keyed: v.get("keyed").and_then(|x| x.as_bool()).unwrap_or(false),
                         order,
+                        calendar,
                     }
                 }
                 "range" => Kind::Range {
@@ -2110,6 +2127,11 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
             subs,
             format,
         });
+        // the `rate`s below learn their date histogram (an enclosing one marks them again)
+        xstats::mark_rates(
+            std::slice::from_mut(out.last_mut().unwrap_or_else(|| unreachable!())),
+            None,
+        );
     }
     Ok(out)
 }
@@ -4805,6 +4827,8 @@ impl BucketBudget {
 struct RenderCx<'a> {
     types: &'a HashMap<String, FType>,
     budget: BucketBudget,
+    /// the key (wall-clock time) of the date histogram bucket being rendered, for `rate`
+    span: std::cell::Cell<Option<f64>>,
 }
 
 /// Keys of a histogram with `min_doc_count = 0`: every bucket from `first` to `last` inclusive.
@@ -5442,7 +5466,9 @@ fn render(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                     o.insert("key".into(), json!(k));
                 }
                 o.insert("doc_count".into(), json!(b.count));
+                let outer = cx.span.replace(if *date { Some(k) } else { cx.span.get() });
                 render_subs(&d.subs, b.subs, cx, &mut o)?;
+                cx.span.set(outer);
                 out.push(o);
             }
             apply_pipelines(&d.subs, &mut out)?;
@@ -5671,6 +5697,7 @@ pub fn reduce(spec: &J, mut shards: Vec<ShardAggs>) -> EsResult<J> {
     let cx = RenderCx {
         types: &types,
         budget: BucketBudget::new(limits::MAX_BUCKETS),
+        span: Default::default(),
     };
     let mut out = Map::new();
     for (d, s) in defs.iter().zip(states) {
@@ -5831,6 +5858,7 @@ mod limit_tests {
         let cx = RenderCx {
             types: &types,
             budget: BucketBudget::new(limits::MAX_BUCKETS),
+            span: Default::default(),
         };
         let out = render(&defs[0], St::Hist(h, vec![]), &cx).unwrap();
         let keys: Vec<f64> = out["buckets"]
@@ -5850,6 +5878,7 @@ mod limit_tests {
         let cx = RenderCx {
             types: &types,
             budget: BucketBudget::new(limits::MAX_BUCKETS),
+            span: Default::default(),
         };
         let e = render(&defs[0], St::Hist(h, vec![]), &cx).unwrap_err();
         assert_eq!((e.status, e.typ.as_str()), (400, "too_many_buckets_exception"));
@@ -5866,6 +5895,7 @@ mod limit_tests {
             let cx = RenderCx {
                 types: &types,
                 budget: BucketBudget::new(max),
+                span: Default::default(),
             };
             assert_eq!(
                 render(&defs[0], new_state(&defs[0]), &cx).is_ok(),
