@@ -978,6 +978,7 @@ mod tests {
             shards: 1,
             replicas: 0,
             routing: vec![],
+            routed: true,
         };
         let mut meta = serde_json::to_value(meta).unwrap();
         meta["shards"] = json!(shards);

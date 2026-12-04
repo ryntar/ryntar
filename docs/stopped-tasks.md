@@ -199,8 +199,9 @@ unpaired sides; p-values agree with Elasticsearch to 1-2 ulp (commons-math `logB
 * Cluster mode: the top-level `knn` section works (the coordinator finds each clause's nearest documents
   first and matches them by id with their scores); a `query` beside it and `search_type=dfs_query_then_fetch`
   run a DFS phase between nodes (2026-12-04, `scripts/compat/dfs.txt`); `profile` of a `knn` search is
-  refused. Still differing in cluster mode (2026-12-04): data streams (a write creates a plain index) and
-  join `inner_hits`. On a local three-node cluster (2026-12-04) the stand
+  refused. Refused in cluster mode (2026-12-04; before, they acted on one node or
+  were dropped): data streams, `_rollover`, the `_block` API (the `index.blocks.*` settings work and are
+  enforced), join `inner_hits`, ILM. On a local three-node cluster (2026-12-04) the stand
   matched 498/498, and `nested` queries, sorts and aggregations, vectors and ingest matched the single
   node; ingest pipelines (named or the index's default / final) now run on the coordinator — before, a
   cluster wrote documents without them.

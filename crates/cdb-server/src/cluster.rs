@@ -72,6 +72,9 @@ pub struct IndexMeta {
     pub shards: u32,
     pub replicas: u32,
     pub routing: Vec<Routing>,
+    /// documents with a `_routing` live on the shard of their routing (false for indices made before)
+    #[serde(default)]
+    pub routed: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -1185,6 +1188,7 @@ impl Node {
                             if st.replicas != want.replicas
                                 || st.refresh_interval != want.refresh_interval
                                 || st.max_result_window != want.max_result_window
+                                || st.raw != want.raw
                             {
                                 *st = want;
                             }
@@ -1837,6 +1841,7 @@ fn settings_for(im: &IndexMeta) -> EsResult<Settings> {
         s.update(u.get("settings").unwrap_or(u))?;
     }
     s.replicas = im.replicas;
+    s.routed = im.routed;
     Ok(s)
 }
 
@@ -2557,6 +2562,12 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
             ok(json!({"freed": removed}))
         }
         // ---- client APIs that work differently in a cluster
+        // (not carried over to the cluster yet: refused rather than applied on one node only)
+        (_, ["_data_stream", ..]) => Err(EsError::unsupported("data streams in cluster mode")),
+        (_, [_, "_rollover", ..]) => Err(EsError::unsupported("rollover in cluster mode")),
+        (_, [_, "_block", _]) => Err(EsError::unsupported(
+            "the index block API in cluster mode (use index.blocks.* settings)",
+        )),
         ("PUT", [idx]) if !idx.starts_with('_') => create_index(n, idx, req),
         ("DELETE", [idx]) if !idx.starts_with('_') => delete_index(n, idx),
         ("PUT" | "POST", [idx, "_mapping"]) => put_mapping(n, idx, req),
@@ -2676,6 +2687,7 @@ fn create_index_cmd(n: &Node, name: &str, b: &J) -> EsResult<J> {
         shards: settings.shards,
         replicas: settings.replicas,
         routing: vec![],
+        routed: true,
     };
     n.propose_sync(json!({"op": "create_index", "name": name, "meta": meta}))
 }
@@ -2879,6 +2891,15 @@ struct WOp {
 }
 
 fn write_index(n: &Node, name: &str) -> EsResult<Arc<Index>> {
+    let i = write_index_unchecked(n, name)?;
+    i.check_write_block()?;
+    Ok(i)
+}
+
+fn write_index_unchecked(n: &Node, name: &str) -> EsResult<Arc<Index>> {
+    if crate::datastream::get(&n.server, name).is_some() || n.server.templates().data_stream_template(name).is_some() {
+        return Err(EsError::unsupported("data streams in cluster mode"));
+    }
     if let Some(i) = n.server.cat().write_index(name)? {
         return Ok(i);
     }
@@ -3428,6 +3449,7 @@ fn single_delete(n: &Node, req: &Request, idx: &str, id: &str) -> EsResult<Respo
         .cat()
         .write_index(idx)?
         .ok_or_else(|| EsError::index_not_found(idx))?;
+    index.check_write_block()?;
     let op = WOp {
         pos: 0,
         action: "delete".into(),
@@ -3588,6 +3610,11 @@ fn forcemerge(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
 fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
     let t0 = Instant::now();
     let mut b = n.server.search_body(req)?;
+    if join_inner_hits(&b) {
+        return Err(EsError::unsupported(
+            "inner_hits of has_child / has_parent queries in cluster mode",
+        ));
+    }
     crate::rewrite::rewrite(&n.server, &mut b, idx.copied())?;
     let had_knn = b.get("knn").is_some_and(|k| !k.is_null());
     let with_query = b.get("query").is_some();
@@ -3671,6 +3698,17 @@ fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
         out["pit_id"] = p["id"].clone();
     }
     ok(crate::api::with_took_first(out, t0))
+}
+
+/// Whether a request asks for `inner_hits` of a join query.
+fn join_inner_hits(v: &J) -> bool {
+    match v {
+        J::Object(o) => o.iter().any(|(k, x)| {
+            (matches!(k.as_str(), "has_child" | "has_parent") && x.get("inner_hits").is_some()) || join_inner_hits(x)
+        }),
+        J::Array(a) => a.iter().any(join_inner_hits),
+        _ => false,
+    }
 }
 
 /// The `knn` section of a search in cluster mode. The segments of the shards are on other nodes, so each
@@ -4125,6 +4163,7 @@ mod tests {
                 shards: 1,
                 replicas: 1,
                 routing: vec![Routing::default()],
+                routed: true,
             },
         );
         s
