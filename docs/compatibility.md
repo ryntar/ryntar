@@ -500,9 +500,14 @@ Analyzers: `standard`, `simple`, `stop`, `whitespace`, `keyword`, the language a
 `finnish`, `french`, `galician`, `german`, `greek`, `hindi`, `hungarian`, `indonesian`, `irish`, `italian`,
 `latvian`, `lithuanian`, `norwegian`, `persian`, `portuguese`, `romanian`, `russian`, `serbian`, `sorani`,
 `spanish`, `swedish`, `turkish`, and `icu_analyzer`, `smartcn`, `kuromoji`, `nori`, `thai`. The language analyzers
-use Lucene's default stop word lists and no `stem_exclusion`. The Snowball stemmers that `rust-stemmers` lacks
-(Armenian, Basque, Catalan, Estonian, Irish, Lithuanian, Serbian) are generated from the Snowball revision Lucene
-10.5.2 uses; the Greek and Brazilian stemmers are ports of Lucene's. Each was compared with Elasticsearch on
+use Lucene's default stop word lists and no `stem_exclusion`. All Snowball stemmers are generated from the
+Snowball revision Lucene 10.5.2 uses (the bundled `rust-stemmers` versions differed on Danish, Dutch, Finnish,
+French and German words); the Greek and Brazilian stemmers are ports of Lucene's. The `stemmer` token filter
+(`language` or `name`) takes the languages these give, plus `english` / `porter`, `porter2`, `german2`,
+`possessive_english` and the `light_*` stemmers of French, German, Italian, Portuguese and Spanish; the other
+languages Elasticsearch knows (`light_english` / `kstem`, `minimal_*`, `light_russian`, `spanish_plural`, ...)
+are refused, and an unknown one gives the reference's `Invalid stemmer class specified` error. The `snowball`
+filter takes the Snowball class names. Each was compared with Elasticsearch on
 thousands of words built from its own suffix tables (2,500 to 74,000 per language), with no difference.
 `_analyze` over an array of texts numbers positions and offsets as Elasticsearch does (a position gap of 100,
 none for the plugin analyzers; one offset unit between values). Token `type` is always `<ALPHANUM>`.

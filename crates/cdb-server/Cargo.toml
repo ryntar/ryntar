@@ -21,7 +21,6 @@ flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 unicode-segmentation = "1"
 unicode-general-category = "1"
 unicode-normalization.workspace = true
-rust-stemmers = "1"
 mimalloc = { workspace = true }
 libc.workspace = true
 rustc-hash = "2"

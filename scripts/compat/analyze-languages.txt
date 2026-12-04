@@ -11,3 +11,13 @@ POST /_analyze {"analyzer":"estonian","text":["raamatutest"]}
 POST /_analyze {"analyzer":"lithuanian","text":["knygomis"]}
 POST /_analyze {"analyzer":"greek","text":["Οι μεγάλοι ΆΝΘΡΩΠΟΙ","καλησπέρας"]}
 POST /_analyze {"analyzer":"brazilian","text":["As meninas cantavam","Informações"]}
+POST /_analyze {"analyzer":"dutch","text":"ei kind fietsen bromfiets kinderen"}
+POST /_analyze {"tokenizer":"standard","filter":["lowercase",{"type":"stemmer","language":"german"}],"text":"Häuser Bücher laufende"}
+POST /_analyze {"tokenizer":"standard","filter":["lowercase",{"type":"stemmer","name":"light_french"}],"text":"chevaux nationales"}
+POST /_analyze {"tokenizer":"standard","filter":["lowercase",{"type":"stemmer"}],"text":"running cats"}
+POST /_analyze {"tokenizer":"standard","filter":["lowercase",{"type":"stemmer","language":"porter2"}],"text":"generously running"}
+POST /_analyze {"tokenizer":"standard","filter":["lowercase",{"type":"snowball","language":"Porter"}],"text":"generously running"}
+POST /_analyze {"tokenizer":"standard","filter":["lowercase",{"type":"snowball"}],"text":"generously running"}
+POST /_analyze {"tokenizer":"standard","filter":["lowercase",{"type":"snowball","language":"Catalan"}],"text":"cantaven"}
+POST /_analyze {"tokenizer":"standard","filter":[{"type":"stemmer","language":"klingon"}],"text":"a"}
+POST /_analyze {"tokenizer":"standard","filter":[{"type":"snowball","language":"Lovins"}],"text":"a"}

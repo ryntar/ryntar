@@ -64,7 +64,7 @@ pub enum Filter {
     AsciiFolding,
     Stop(Arc<std::collections::HashSet<String>>),
     Porter,
-    Snowball(rust_stemmers::Algorithm),
+    Snowball(crate::snowball::Lang),
     GermanNormalization,
     GermanLightStem,
     SpanishLightStem,
@@ -592,44 +592,14 @@ impl Filter {
             Filter::AsciiFolding => map(toks, &|s| fold_diacritics(s).nfc().collect()),
             Filter::Stop(words) => toks.into_iter().filter(|t| !words.contains(&t.term)).collect(),
             Filter::Porter => map(toks, &crate::stem::porter),
-            Filter::Snowball(alg) => {
-                let st = rust_stemmers::Stemmer::create(*alg);
-                if matches!(alg, rust_stemmers::Algorithm::Romanian) {
-                    // the current algorithm (and Lucene's analyzer) uses `ș` / `ț` with a comma below; the
-                    // bundled one knows the cedilla forms only: stem with those, give back the comma forms
-                    map(toks, &|s| {
-                        let cedilla: String = s
-                            .chars()
-                            .map(|c| match c {
-                                'ș' => 'ş',
-                                'ț' => 'ţ',
-                                'Ș' => 'Ş',
-                                'Ț' => 'Ţ',
-                                c => c,
-                            })
-                            .collect();
-                        st.stem(&cedilla)
-                            .chars()
-                            .map(|c| match c {
-                                'ş' => 'ș',
-                                'ţ' => 'ț',
-                                c => c,
-                            })
-                            .collect()
-                    })
-                } else if matches!(alg, rust_stemmers::Algorithm::Russian) {
-                    // the current Russian algorithm starts by writing `ё` as `е`; the bundled one predates that
-                    map(toks, &|s| {
-                        if s.contains('ё') {
-                            st.stem(&s.replace('ё', "е")).into_owned()
-                        } else {
-                            st.stem(s).into_owned()
-                        }
-                    })
-                } else {
-                    map(toks, &|s| st.stem(s).into_owned())
-                }
-            }
+            // a stemmer may leave an empty term, and Lucene keeps it
+            Filter::Snowball(lang) => toks
+                .into_iter()
+                .map(|mut t| {
+                    t.term = crate::snowball::stem(*lang, &t.term);
+                    t
+                })
+                .collect(),
             Filter::GermanNormalization => map(toks, &crate::stem::german_normalize),
             Filter::GermanLightStem => map(toks, &crate::stem::german_light),
             Filter::SpanishLightStem => map(toks, &crate::stem::spanish_light),
@@ -842,7 +812,7 @@ fn std_analyzer(name: &str, filters: Vec<Filter>) -> Analyzer {
 
 /// Built-in analyzer by name.
 pub fn builtin(name: &str) -> Option<Analyzer> {
-    use rust_stemmers::Algorithm as A;
+    use crate::snowball::Lang as A;
     Some(match name {
         "standard" | "default" => std_analyzer(name, vec![Filter::Lowercase]),
         "simple" => Analyzer {
@@ -954,11 +924,7 @@ pub fn builtin(name: &str) -> Option<Analyzer> {
         ),
         "dutch" => std_analyzer(
             name,
-            vec![
-                Filter::Lowercase,
-                stop_words(Language::Dutch),
-                Filter::Snowball(A::Dutch),
-            ],
+            vec![Filter::Lowercase, stop_words(Language::Dutch), Filter::Stem(dutch_stem)],
         ),
         "greek" => std_analyzer(
             name,
@@ -982,7 +948,7 @@ pub fn builtin(name: &str) -> Option<Analyzer> {
                 elision("d l m n s t"),
                 Filter::Lowercase,
                 stop_words(Language::Catalan),
-                Filter::Stem(snowball_catalan),
+                Filter::Snowball(A::Catalan),
             ],
         ),
         "armenian" => std_analyzer(
@@ -990,7 +956,7 @@ pub fn builtin(name: &str) -> Option<Analyzer> {
             vec![
                 Filter::Lowercase,
                 stop_words(Language::Armenian),
-                Filter::Stem(snowball_armenian),
+                Filter::Snowball(A::Armenian),
             ],
         ),
         "basque" => std_analyzer(
@@ -998,7 +964,7 @@ pub fn builtin(name: &str) -> Option<Analyzer> {
             vec![
                 Filter::Lowercase,
                 stop_words(Language::Basque),
-                Filter::Stem(snowball_basque),
+                Filter::Snowball(A::Basque),
             ],
         ),
         "estonian" => std_analyzer(
@@ -1006,7 +972,7 @@ pub fn builtin(name: &str) -> Option<Analyzer> {
             vec![
                 Filter::Lowercase,
                 stop_words(Language::Estonian),
-                Filter::Stem(snowball_estonian),
+                Filter::Snowball(A::Estonian),
             ],
         ),
         "lithuanian" => std_analyzer(
@@ -1014,7 +980,7 @@ pub fn builtin(name: &str) -> Option<Analyzer> {
             vec![
                 Filter::Lowercase,
                 stop_words(Language::Lithuanian),
-                Filter::Stem(snowball_lithuanian),
+                Filter::Snowball(A::Lithuanian),
             ],
         ),
         "serbian" => std_analyzer(
@@ -1022,7 +988,7 @@ pub fn builtin(name: &str) -> Option<Analyzer> {
             vec![
                 Filter::Lowercase,
                 stop_words(Language::Serbian),
-                Filter::Stem(snowball_serbian),
+                Filter::Snowball(A::Serbian),
                 Filter::Stem(serbian_normalize),
             ],
         ),
@@ -1034,7 +1000,7 @@ pub fn builtin(name: &str) -> Option<Analyzer> {
                 elision("d m b"),
                 Filter::Stem(irish_lowercase),
                 stop_words(Language::Irish),
-                Filter::Stem(snowball_irish),
+                Filter::Snowball(A::Irish),
             ],
         ),
         "french" => std_analyzer(
@@ -1295,6 +1261,33 @@ fn parse_filter(spec: &J, defs: &J) -> EsResult<Vec<Filter>> {
             vec![Filter::EdgeNgram { min, max }]
         }
         "lowercase" => vec![Filter::Lowercase],
+        "stemmer" => {
+            let language = d
+                .get("language")
+                .or_else(|| d.get("name"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("english");
+            vec![match stemmer_filter(language) {
+                Some(f) => f,
+                None if ES_STEMMERS.contains(&language) => {
+                    return Err(EsError::unsupported(format!("stemmer language [{language}]")))
+                }
+                None => return Err(invalid_stemmer(language)),
+            }]
+        }
+        "snowball" => {
+            let language = d.get("language").and_then(|x| x.as_str()).unwrap_or("English");
+            let lang = match language {
+                "Porter" => Some(crate::snowball::Lang::Porter),
+                "English" => Some(crate::snowball::Lang::English),
+                "German2" => Some(crate::snowball::Lang::German),
+                other => match stemmer_filter(&other.to_lowercase()) {
+                    Some(Filter::Snowball(l)) => Some(l),
+                    _ => None,
+                },
+            };
+            vec![Filter::Snowball(lang.ok_or_else(|| invalid_stemmer(language))?)]
+        }
         "stop" => {
             // a list of words, or the name of a predefined list (the English one by default)
             let named = |name: &str| -> EsResult<std::collections::HashSet<String>> {
@@ -1528,26 +1521,106 @@ fn parse_tokenizer(spec: &J, defs: &J) -> EsResult<Tokenizer> {
 const FRENCH_ARTICLES: &str = "l m t qu n s j d c jusqu quoiqu lorsqu puisqu";
 const ITALIAN_ARTICLES: &str = "c l all dall dell nell sull coll pell gl agl dagl degl negl sugl un m t s v d";
 
-fn snowball_catalan(w: &str) -> String {
-    crate::snowball::stem(crate::snowball::Lang::Catalan, w)
+/// The `stemmer` languages Elasticsearch knows; those missing from `stemmer_filter` are refused as unsupported.
+const ES_STEMMERS: [&str; 22] = [
+    "dutch_kp",
+    "kp",
+    "lovins",
+    "light_english",
+    "minimal_english",
+    "light_finnish",
+    "minimal_french",
+    "minimal_galician",
+    "minimal_german",
+    "light_hungarian",
+    "light_norwegian",
+    "minimal_norwegian",
+    "light_nynorsk",
+    "minimal_nynorsk",
+    "minimal_portuguese",
+    "portuguese_rslp",
+    "light_russian",
+    "spanish_plural",
+    "light_swedish",
+    "kstem",
+    "minimal_arabic",
+    "english_minimal",
+];
+
+/// Elasticsearch's error for a stemmer it has no class for: it looks for the Snowball class of that name.
+fn invalid_stemmer(language: &str) -> EsError {
+    let mut cap = language.chars();
+    let class: String = cap
+        .next()
+        .map(|c| c.to_uppercase().chain(cap).collect())
+        .unwrap_or_default();
+    let mut e = EsError::illegal(format!("Invalid stemmer class specified: {class}"));
+    e.extra.push((
+        "caused_by".into(),
+        serde_json::json!({"type": "class_not_found_exception", "reason": format!("org.tartarus.snowball.ext.{class}Stemmer")}),
+    ));
+    e
 }
-fn snowball_armenian(w: &str) -> String {
-    crate::snowball::stem(crate::snowball::Lang::Armenian, w)
+
+/// The filter of a `stemmer` token filter's `language`, as Elasticsearch's `StemmerTokenFilterFactory` picks it.
+fn stemmer_filter(language: &str) -> Option<Filter> {
+    use crate::snowball::Lang as A;
+    Some(match language {
+        "english" | "porter" => Filter::Porter,
+        "porter2" => Filter::Snowball(A::English),
+        "possessive_english" => Filter::EnglishPossessive,
+        "arabic" => Filter::ArabicStem,
+        "german2" => Filter::Snowball(A::German),
+        "armenian" => Filter::Snowball(A::Armenian),
+        "basque" => Filter::Snowball(A::Basque),
+        "bengali" => Filter::Stem(crate::langstem::bengali),
+        "brazilian" => Filter::Stem(crate::brstem::brazilian_stem),
+        "bulgarian" => Filter::Stem(crate::langstem::bulgarian),
+        "catalan" => Filter::Snowball(A::Catalan),
+        "czech" => Filter::Stem(crate::langstem::czech),
+        "danish" => Filter::Snowball(A::Danish),
+        "dutch" => Filter::Snowball(A::Dutch),
+        "estonian" => Filter::Snowball(A::Estonian),
+        "finnish" => Filter::Snowball(A::Finnish),
+        "french" => Filter::Snowball(A::French),
+        "light_french" => Filter::FrenchLightStem,
+        "galician" => Filter::Stem(crate::langstem::galician),
+        "german" => Filter::Snowball(A::German),
+        "light_german" => Filter::GermanLightStem,
+        "greek" => Filter::Stem(crate::greekstem::greek_stem),
+        "hindi" => Filter::HindiStem,
+        "hungarian" => Filter::Snowball(A::Hungarian),
+        "indonesian" => Filter::Stem(crate::langstem::indonesian),
+        "irish" => Filter::Snowball(A::Irish),
+        "italian" => Filter::Snowball(A::Italian),
+        "light_italian" => Filter::ItalianLightStem,
+        "latvian" => Filter::Stem(crate::langstem::latvian),
+        "lithuanian" => Filter::Snowball(A::Lithuanian),
+        "norwegian" => Filter::Snowball(A::Norwegian),
+        "persian" => Filter::Stem(crate::langstem::persian),
+        "portuguese" => Filter::Snowball(A::Portuguese),
+        "light_portuguese" => Filter::PortugueseLightStem,
+        "romanian" => Filter::Snowball(A::Romanian),
+        "russian" => Filter::Snowball(A::Russian),
+        "serbian" => Filter::Snowball(A::Serbian),
+        "sorani" => Filter::Stem(crate::langstem::sorani),
+        "spanish" => Filter::Snowball(A::Spanish),
+        "light_spanish" => Filter::SpanishLightStem,
+        "swedish" => Filter::Snowball(A::Swedish),
+        "turkish" => Filter::Snowball(A::Turkish),
+        _ => return None,
+    })
 }
-fn snowball_basque(w: &str) -> String {
-    crate::snowball::stem(crate::snowball::Lang::Basque, w)
-}
-fn snowball_estonian(w: &str) -> String {
-    crate::snowball::stem(crate::snowball::Lang::Estonian, w)
-}
-fn snowball_lithuanian(w: &str) -> String {
-    crate::snowball::stem(crate::snowball::Lang::Lithuanian, w)
-}
-fn snowball_serbian(w: &str) -> String {
-    crate::snowball::stem(crate::snowball::Lang::Serbian, w)
-}
-fn snowball_irish(w: &str) -> String {
-    crate::snowball::stem(crate::snowball::Lang::Irish, w)
+
+/// The `dutch` analyzer's stemming: Lucene's `DutchAnalyzer` puts a `StemmerOverrideFilter` with four words
+/// before the Snowball stemmer.
+fn dutch_stem(w: &str) -> String {
+    match w {
+        "fiets" | "bromfiets" => w.to_string(),
+        "ei" => "eier".into(),
+        "kind" => "kinder".into(),
+        _ => crate::snowball::stem(crate::snowball::Lang::Dutch, w),
+    }
 }
 
 /// Lucene's `IrishLowerCaseFilter`: `n` or `t` before an upper-case vowel gets a hyphen (`nAthair` → `n-athair`),
