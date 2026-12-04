@@ -146,14 +146,195 @@ pub fn write_index(srv: &Server, name: &str, create_op: bool, source: Option<&[u
         .ok_or_else(|| EsError::index_not_found(name))
 }
 
-/// `POST <stream>/_rollover`: a new backing index becomes the write index.
-pub fn rollover(srv: &Server, name: &str, dry_run: bool) -> EsResult<J> {
+/// A rollover condition: its name (`max_docs`, ...) and limit (a count, milliseconds or bytes).
+pub struct Condition {
+    name: String,
+    limit: u64,
+}
+
+const COUNT: [&str; 4] = [
+    "max_docs",
+    "max_primary_shard_docs",
+    "min_docs",
+    "min_primary_shard_docs",
+];
+const AGE: [&str; 2] = ["max_age", "min_age"];
+const SIZE: [&str; 4] = [
+    "max_size",
+    "max_primary_shard_size",
+    "min_size",
+    "min_primary_shard_size",
+];
+
+/// The `conditions` of a `_rollover` body.
+pub fn parse_conditions(body: &J) -> EsResult<Vec<Condition>> {
+    let Some(o) = body.as_object() else { return Ok(vec![]) };
+    for k in o.keys() {
+        if !matches!(k.as_str(), "conditions" | "mappings" | "settings" | "aliases" | "lazy") {
+            return Err(EsError::x_content(format!("[{{pos}}] [rollover] unknown field [{k}]")).at_key(k));
+        }
+    }
+    let Some(c) = o.get("conditions") else {
+        return Ok(vec![]);
+    };
+    let c = c
+        .as_object()
+        .ok_or_else(|| EsError::x_content("[rollover] failed to parse field [conditions]"))?;
+    let fail = |k: &str, why: String| {
+        let mut e = EsError::x_content(format!("[{{pos}}] [rollover_conditions] failed to parse field [{k}]"));
+        e.extra
+            .push(("caused_by".into(), J::Object(EsError::illegal(why).cause())));
+        EsError::wrapped(e.at_value(k), "[rollover] failed to parse field [conditions]")
+    };
+    let mut out = Vec::new();
+    for (k, v) in c {
+        let text = v.as_str().map(String::from).unwrap_or_else(|| v.to_string());
+        let limit = if COUNT.contains(&k.as_str()) {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                .ok_or_else(|| fail(k, format!("For input string: \"{text}\"")))?
+        } else if AGE.contains(&k.as_str()) {
+            crate::util::parse_duration(&text).map(|d| d.as_millis() as u64).ok_or_else(|| {
+                fail(
+                    k,
+                    format!("failed to parse setting [{k}] with value [{text}] as a time value: unit is missing or unrecognized"),
+                )
+            })?
+        } else if SIZE.contains(&k.as_str()) {
+            byte_size(&text).ok_or_else(|| {
+                fail(
+                    k,
+                    format!("failed to parse setting [{k}] with value [{text}] as a size in bytes: unit is missing or unrecognized"),
+                )
+            })?
+        } else {
+            let e = EsError::x_content(format!("[{{pos}}] [rollover_conditions] unknown field [{k}]")).at_key(k);
+            // (the parser has moved on to the value when the field is reported)
+            return Err(EsError::wrapped(e, "[rollover] failed to parse field [conditions]").at_value(k));
+        };
+        out.push(Condition { name: k.clone(), limit });
+    }
+    if out.iter().any(|c| c.name.starts_with("min_")) && !out.iter().any(|c| c.name.starts_with("max_")) {
+        return Err(EsError::new(
+            400,
+            "action_request_validation_exception",
+            "Validation Failed: 1: at least one max_* rollover condition must be set when using min_* conditions;",
+        ));
+    }
+    Ok(out)
+}
+
+/// `1gb`, `10mb`, `512b`, ... in bytes.
+fn byte_size(s: &str) -> Option<u64> {
+    let s = s.trim().to_ascii_lowercase();
+    let at = s.find(|c: char| !c.is_ascii_digit() && c != '.')?;
+    let (n, u) = s.split_at(at);
+    let n: f64 = n.parse().ok()?;
+    let m: f64 = match u {
+        "b" => 1.0,
+        "kb" | "k" => 1024.0,
+        "mb" | "m" => 1024f64.powi(2),
+        "gb" | "g" => 1024f64.powi(3),
+        "tb" | "t" => 1024f64.powi(4),
+        "pb" | "p" => 1024f64.powi(5),
+        _ => return None,
+    };
+    Some((n * m) as u64)
+}
+
+/// A value as Elasticsearch prints a `TimeValue` / `ByteSizeValue`: the largest unit it reaches, one decimal.
+fn human(v: u64, units: &[(&str, u64)]) -> String {
+    let (u, size) = units
+        .iter()
+        .find(|(_, s)| v >= *s)
+        .copied()
+        .unwrap_or(*units.last().unwrap_or(&("", 1)));
+    let x = v as f64 / size as f64;
+    let t = format!("{x:.1}");
+    format!("{}{u}", t.strip_suffix(".0").unwrap_or(&t))
+}
+
+impl Condition {
+    fn key(&self) -> String {
+        let shown = if AGE.contains(&self.name.as_str()) {
+            if self.limit == 0 {
+                "0s".to_string()
+            } else {
+                human(
+                    self.limit,
+                    &[
+                        ("d", 86_400_000),
+                        ("h", 3_600_000),
+                        ("m", 60_000),
+                        ("s", 1000),
+                        ("ms", 1),
+                    ],
+                )
+            }
+        } else if SIZE.contains(&self.name.as_str()) {
+            human(
+                self.limit,
+                &[
+                    ("pb", 1 << 50),
+                    ("tb", 1 << 40),
+                    ("gb", 1 << 30),
+                    ("mb", 1 << 20),
+                    ("kb", 1 << 10),
+                    ("b", 1),
+                ],
+            )
+        } else {
+            self.limit.to_string()
+        };
+        format!("[{}: {shown}]", self.name)
+    }
+
+    /// Whether the write index meets the condition.
+    fn met(&self, srv: &Server, index: &crate::index::Index) -> bool {
+        let (bytes, shard_bytes, shard_docs) = crate::admin::rollover_numbers(srv, index);
+        let age = {
+            let created: u128 = index
+                .settings
+                .read()
+                .map(|s| s.creation.parse().unwrap_or(0))
+                .unwrap_or(0);
+            crate::util::now_ms().saturating_sub(created) as u64
+        };
+        let v = match self.name.trim_start_matches("max_").trim_start_matches("min_") {
+            "docs" => index.doc_count(),
+            "primary_shard_docs" => shard_docs,
+            "age" => age,
+            "size" => bytes,
+            "primary_shard_size" => shard_bytes,
+            _ => 0,
+        };
+        v >= self.limit
+    }
+}
+
+/// `POST <stream>/_rollover`: a new backing index becomes the write index (when the conditions, if any, are
+/// met: one of the `max_*` ones and all of the `min_*` ones).
+pub fn rollover(srv: &Server, name: &str, dry_run: bool, conditions: &[Condition]) -> EsResult<J> {
     let ds = get(srv, name).ok_or_else(|| EsError::index_not_found(name))?;
     let mut indices = indices_of(&ds);
     let old = indices.last().cloned().unwrap_or_default();
     let generation = ds["generation"].as_u64().unwrap_or(1) + 1;
     let new = backing_name(name, generation);
-    if !dry_run {
+    let mut results = serde_json::Map::new();
+    let mut go = true;
+    if !conditions.is_empty() {
+        let write = srv.cat().indices.get(&old).cloned();
+        let met: Vec<(bool, bool)> = conditions
+            .iter()
+            .map(|c| {
+                let m = write.as_ref().is_some_and(|w| c.met(srv, w));
+                results.insert(c.key(), J::Bool(m));
+                (c.name.starts_with("max_"), m)
+            })
+            .collect();
+        go = met.iter().any(|(max, m)| *max && *m) && met.iter().all(|(max, m)| *max || *m);
+    }
+    if !dry_run && go {
         create_backing(srv, name, &new)?;
         indices.push(new.clone());
         let mut next = ds.clone();
@@ -161,9 +342,10 @@ pub fn rollover(srv: &Server, name: &str, dry_run: bool) -> EsResult<J> {
         next["indices"] = json!(indices);
         srv.meta_put(SECTION, name, next)?;
     }
+    let done = !dry_run && go;
     Ok(json!({
-        "acknowledged": !dry_run, "shards_acknowledged": !dry_run, "old_index": old, "new_index": new,
-        "rolled_over": !dry_run, "dry_run": dry_run, "lazy": false, "conditions": {}
+        "acknowledged": done, "shards_acknowledged": done, "old_index": old, "new_index": new,
+        "rolled_over": done, "dry_run": dry_run, "lazy": false, "conditions": results
     }))
 }
 

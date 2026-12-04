@@ -189,6 +189,23 @@ impl EsError {
     /// Puts `line` and `col` of the key the error is about, found in the body (the first place `"key"` is a
     /// key there); `{pos}` in the reason of a cause becomes `line:col`.
     pub fn place(&mut self, body: &[u8]) {
+        // a wrapper is placed where its cause is, or at a place of its own
+        if self.wrap && self.at.is_some() {
+            let own = self.at.take().and_then(|b| crate::error::position(body, &b.0, b.1));
+            if let Some(i) = self.inner.as_mut() {
+                i.place(body);
+                let pos = own
+                    .map(|(l, c)| format!("{l}:{c}"))
+                    .or_else(|| i.pos())
+                    .unwrap_or_else(|| "1:1".into());
+                self.reason = self.reason.replace("{pos}", &pos);
+                let cause = i.cause();
+                if let Some(c) = self.extra.iter_mut().find(|(k, _)| k == "caused_by") {
+                    c.1 = J::Object(cause);
+                }
+            }
+            return;
+        }
         let Some((key, value)) = self.at.take().map(|b| *b) else {
             if let Some(i) = self.inner.as_mut() {
                 i.place(body);
@@ -211,6 +228,11 @@ impl EsError {
             if let Some(J::String(r)) = v.get_mut("reason") {
                 *r = r.replace("{pos}", &pos);
             }
+        }
+        // (a parser exception carries its place in the message only)
+        if self.typ == "x_content_parse_exception" {
+            self.reason = self.reason.replace("{pos}", &pos);
+            return;
         }
         // (before the cause, as Elasticsearch prints them)
         let at = self

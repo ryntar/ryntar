@@ -124,7 +124,9 @@ Left: `t_test` (the t distribution of commons-math is hard to match to the bit).
   Elasticsearch fails with 500.
   Data streams in part (2026-12-03, `datastream.rs`, `scripts/compat/data-streams.txt`): auto-creation from a
   template with `data_stream`, `PUT/GET/DELETE _data_stream`, create-only writes with `@timestamp`, reads over
-  all backing indices, `_rollover` without conditions. Refused: rollover conditions, alias rollover, data
+  all backing indices, `_rollover` with or without conditions (2026-12-04, `max_*` / `min_*` docs, age, size
+  and primary shard docs / size, `scripts/compat/rollover-conditions.txt`; sizes are this server's own).
+  Refused: alias rollover, data
   stream options (`hidden`, `allow_custom_routing`), failure store, lifecycle.
   `runtime_mappings` in part (2026-12-03, `runtime.rs`, `scripts/compat/runtime-fields.txt`): types
   `keyword`, `long`, `double`, `boolean`, painless scripts with `emit`, `doc[...]` and `params`, or no

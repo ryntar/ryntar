@@ -63,6 +63,15 @@ fn numbers(srv: &Server, i: &Index) -> IndexNumbers {
     n
 }
 
+/// (store bytes, largest primary shard in bytes, most documents of a primary shard) of an index.
+pub(crate) fn rollover_numbers(srv: &Server, i: &Index) -> (u64, u64, u64) {
+    let shards = shard_numbers(srv, i);
+    let total = shards.iter().map(|s| s.bytes).sum();
+    let size = shards.iter().map(|s| s.bytes).max().unwrap_or(0);
+    let docs = shards.iter().map(|s| s.docs).max().unwrap_or(0);
+    (total, size, docs)
+}
+
 fn replicas(i: &Index) -> u32 {
     i.settings.read().map(|s| s.replicas).unwrap_or(0)
 }

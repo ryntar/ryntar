@@ -1,0 +1,18 @@
+!DELETE /_data_stream/logs-rq
+!PUT /_index_template/rtq {"index_patterns":["logs-rq*"],"data_stream":{}}
+!POST /logs-rq/_doc?refresh=true {"@timestamp":"2026-01-01T00:00:00Z"}
+!POST /logs-rq/_doc?refresh=true {"@timestamp":"2026-01-01T00:00:00Z"}
+POST /logs-rq/_rollover?dry_run=true {"conditions":{"max_docs":5}}
+POST /logs-rq/_rollover?dry_run=true {"conditions":{"max_docs":2,"max_age":"7d"}}
+POST /logs-rq/_rollover?dry_run=true {"conditions":{"max_docs":1,"min_docs":3}}
+POST /logs-rq/_rollover?dry_run=true {"conditions":{"max_primary_shard_docs":2,"max_size":"1gb","max_primary_shard_size":"10mb","min_age":"0ms"}}
+POST /logs-rq/_rollover?dry_run=true {"conditions":{"bogus":1}}
+POST /logs-rq/_rollover?dry_run=true {"conditions":{"max_docs":"x"}}
+POST /logs-rq/_rollover?dry_run=true {"conditions":{"max_age":"7x"}}
+POST /logs-rq/_rollover?dry_run=true {"conditions":{"max_docs":1},"zz":1}
+POST /logs-rq/_rollover?dry_run=true {"conditions":{"min_docs":1}}
+POST /logs-rq/_rollover {"conditions":{"max_docs":10}}
+POST /logs-rq/_rollover {"conditions":{"max_docs":2}}
+GET /_data_stream/logs-rq?filter_path=data_streams.generation
+!DELETE /_data_stream/logs-rq
+!DELETE /_index_template/rtq

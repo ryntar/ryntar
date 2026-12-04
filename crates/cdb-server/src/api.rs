@@ -1232,17 +1232,13 @@ impl Server {
     /// `POST <target>/_rollover`: data streams only; conditions are not evaluated.
     fn rollover(&self, req: &Request, target: &str) -> EsResult<Response> {
         let body = body_json(req)?;
-        if body
-            .get("conditions")
-            .is_some_and(|c| c.as_object().is_some_and(|o| !o.is_empty()))
-        {
-            return Err(EsError::unsupported("rollover [conditions]"));
-        }
+        let conditions = crate::datastream::parse_conditions(&body)?;
         if crate::datastream::get(self, target).is_some() {
             return ok(crate::datastream::rollover(
                 self,
                 target,
                 req.param("dry_run") == Some("true"),
+                &conditions,
             )?);
         }
         let cat = self.cat();
