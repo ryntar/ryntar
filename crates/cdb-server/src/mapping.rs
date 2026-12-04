@@ -710,6 +710,10 @@ impl Mapping {
                     ) {
                         self.flattened.insert(path.clone());
                     }
+                    if declared_type == "histogram" {
+                        // the (value, count) pairs, for aggregations (see `aggs::hist_pairs`)
+                        self.flattened_key(&format!("{path}#hist"), &path)?;
+                    }
                     if declared_type == "join" {
                         crate::join::check_mapping(&path, v)?;
                         if let Some(f) = self.fields.get_mut(&path) {

@@ -1962,7 +1962,27 @@ impl Index {
         match declared.as_deref() {
             Some("rank_features") => return self.index_rank_features(root, v, out),
             // (an object that is one value)
-            Some("histogram") => return self.index_value(root, v, out),
+            Some("histogram") => {
+                self.index_value(root, v, out)?;
+                // the pairs of non-zero counts, "value count", in a hidden keyword field
+                let nums = |k: &str| -> Vec<f64> {
+                    v.get(k)
+                        .and_then(|a| a.as_array())
+                        .map(|a| a.iter().filter_map(|x| x.as_f64()).collect())
+                        .unwrap_or_default()
+                };
+                let pairs: Vec<J> = nums("values")
+                    .iter()
+                    .zip(nums("counts"))
+                    .filter(|(_, c)| *c > 0.0)
+                    .map(|(v, c)| J::String(format!("{v:?} {}", c as i64)))
+                    .collect();
+                let key = format!("{root}#hist");
+                if !pairs.is_empty() && self.mapping().get(&key).is_some() {
+                    self.index_value(&key, &J::Array(pairs), out)?;
+                }
+                return Ok(());
+            }
             Some("percolator") => {
                 // the query is kept in `_source`; one value marks the document for `exists`
                 crate::percolate::check_query(self, root, v)?;

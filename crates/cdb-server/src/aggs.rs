@@ -2784,6 +2784,78 @@ enum Special {
     TopHits,
     /// a `Kind::X`: see [`ext::collect`]
     X,
+    /// an aggregation over a `histogram` field: its (value, count) pairs, see [`collect_hist`]
+    HistField,
+}
+
+/// The (value, count) pairs of a row of a `histogram` field's hidden column.
+fn hist_pairs(p: &Prep, row: u32) -> Vec<(f64, u64)> {
+    let mut out = Vec::new();
+    let Some(Dv::K { codes, dict, .. }) = p.dv.as_deref() else {
+        return out;
+    };
+    let r = row as usize;
+    let parse = |code: u32| {
+        dict.get(code as usize).and_then(|s| {
+            let (v, c) = s.split_once(' ')?;
+            Some((v.parse::<f64>().ok()?, c.parse::<u64>().ok()?))
+        })
+    };
+    if p.dv.as_ref().is_some_and(|dv| dv.has(r)) {
+        out.extend(parse(codes[r]));
+    }
+    if let Some(m) = &p.multi {
+        if let crate::index::MvVals::K(cs) = &m.vals {
+            for i in m.range(row) {
+                out.extend(parse(cs[i]));
+            }
+        }
+    }
+    out
+}
+
+/// One document of an aggregation over a `histogram` field: every value counts as many times as its count.
+fn collect_hist(d: &AggDef, p: &Prep, s: &mut St, row: u32) -> EsResult<()> {
+    let pairs = hist_pairs(p, row);
+    match (&d.kind, s) {
+        (Kind::Metric { kind, .. }, St::Met(m)) => {
+            for (v, c) in pairs {
+                m.count += c;
+                if *kind != MetricKind::ValueCount {
+                    m.sum.add(v * c as f64);
+                    m.min = m.min.min(v);
+                    m.max = m.max.max(v);
+                }
+            }
+        }
+        (Kind::Percentiles { .. }, St::Pct(dg)) => {
+            for (v, c) in pairs {
+                for _ in 0..c {
+                    dg.add(v);
+                }
+            }
+        }
+        (Kind::Range { ranges, .. }, St::Many(bs)) => {
+            for (v, c) in pairs {
+                for (j, (_, from, to)) in ranges.iter().enumerate() {
+                    if from.is_none_or(|f| v >= f) && to.is_none_or(|t| v < t) {
+                        bs[j].count += c;
+                    }
+                }
+            }
+        }
+        (Kind::Histogram { interval, offset, .. }, St::Hist(h, _)) => {
+            for (v, c) in pairs {
+                let key = f2key(((v - offset) / interval).floor() * interval + offset);
+                if h.len() >= limits::MAX_SHARD_HISTOGRAM_BUCKETS && !h.contains_key(&key) {
+                    return Err(limits::too_many_buckets(limits::MAX_SHARD_HISTOGRAM_BUCKETS));
+                }
+                h.entry(key).or_insert_with(|| Bucket { count: 0, subs: vec![] }).count += c;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// The `_ignored` metafield of a segment as a keyword column: per row the smallest name of a field the
@@ -3000,7 +3072,45 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
                 f.path, ctx.index.name
             )));
         }
-        if let Some(t @ ("rank_feature" | "rank_features" | "histogram")) = f.declared.as_deref() {
+        if f.declared.as_deref() == Some("histogram") {
+            let ok = d.subs.is_empty()
+                && match &d.kind {
+                    Kind::Metric {
+                        kind, missing: None, ..
+                    } => matches!(
+                        kind,
+                        MetricKind::Sum | MetricKind::Avg | MetricKind::Min | MetricKind::Max | MetricKind::ValueCount
+                    ),
+                    Kind::Percentiles {
+                        ranks: false,
+                        missing: None,
+                        shape,
+                        ..
+                    } => !matches!(shape, PctShape::Mad),
+                    Kind::Range { date: None, .. } => true,
+                    Kind::Histogram {
+                        date: false,
+                        months: 0,
+                        hard_bounds: (None, None),
+                        has_missing: false,
+                        ..
+                    } => true,
+                    _ => false,
+                };
+            let hidden = ctx.mapping.get(&format!("{}#hist", f.path)).cloned();
+            match (ok, hidden) {
+                (true, Some(h)) => return hist_prep(h, st),
+                (false, _) if d.subs.is_empty() => {
+                    return Err(EsError::illegal(format!(
+                        "Field [{}] of type [histogram] is not supported for aggregation [{}]",
+                        f.path,
+                        agg_name(d)
+                    )))
+                }
+                _ => return Err(EsError::unsupported("this aggregation over a [histogram] field")),
+            }
+        }
+        if let Some(t @ ("rank_feature" | "rank_features")) = f.declared.as_deref() {
             return Err(crate::search::rank_feature_no_values(t));
         }
         if matches!(f.ty, FType::Ip) {
@@ -3232,6 +3342,33 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
         seen: Vec::new(),
         const_key,
         subs: d.subs.iter().map(|s| prep(s, ctx, st)).collect::<EsResult<_>>()?,
+    })
+}
+
+/// An aggregation over a `histogram` field: the column of its (value, count) pairs.
+#[cold]
+#[inline(never)]
+fn hist_prep<'a>(hidden: FieldDef, st: &SegState) -> EsResult<Prep<'a>> {
+    let dv = st.seg.dv(hidden.col)?;
+    let multi = st.seg.multi.get(&hidden.col).cloned().or_else(|| Some(no_multi()));
+    Ok(Prep {
+        nest: None,
+        x: None,
+        comp: Vec::new(),
+        mcomp: Vec::new(),
+        top: None,
+        special: Special::HistField,
+        skip: false,
+        range: None,
+        multi,
+        dv: Some(dv),
+        field: Some(hidden),
+        docs: Vec::new(),
+        root: false,
+        slots: Vec::new(),
+        seen: Vec::new(),
+        const_key: None,
+        subs: Vec::new(),
     })
 }
 
@@ -3944,6 +4081,9 @@ fn collect_multi(
     ctx: &ShardCtx<'_>,
     st: &SegState,
 ) -> EsResult<()> {
+    if p.special == Special::HistField {
+        return collect_hist(d, p, s, row);
+    }
     if p.special != Special::No {
         return collect_special(d, p, s, row, score, ctx, st);
     }
@@ -3973,7 +4113,12 @@ fn range_agg(f: &FieldDef, st: &SegState) -> EsResult<Option<Arc<RangeAgg>>> {
 #[cold]
 #[inline(never)]
 fn vector_field_error(d: &AggDef, f: &FieldDef) -> EsError {
-    let agg = match &d.kind {
+    crate::vectors::no_agg(&f.path, agg_name(d), &d.name)
+}
+
+/// The type of an aggregation as its errors name it.
+fn agg_name(d: &AggDef) -> &'static str {
+    match &d.kind {
         Kind::Metric { kind, .. } => match kind {
             MetricKind::Sum => "sum",
             MetricKind::Min => "min",
@@ -3993,9 +4138,9 @@ fn vector_field_error(d: &AggDef, f: &FieldDef) -> EsError {
         Kind::Range { .. } => "range",
         Kind::IpRange { .. } => "ip_range",
         Kind::IpPrefix { .. } => "ip_prefix",
+        Kind::Composite { .. } => "composite",
         _ => "this",
-    };
-    crate::vectors::no_agg(&f.path, agg, &d.name)
+    }
 }
 
 /// What aggregations do with a range field, as in Elasticsearch: `value_count`, `cardinality` and `missing`

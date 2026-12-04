@@ -158,7 +158,9 @@ unpaired sides; p-values agree with Elasticsearch to 1-2 ulp (commons-math `logB
   segment meta file; hits and GET show it; replicas of a cluster do not get it yet). `rank_features` is done
   (2026-12-03, `scripts/compat/rank-features-histogram.txt`: each feature is a hidden `rank_feature` field).
   `histogram` in part: validated and kept in `_source`, `exists` works, other queries refused as in ES;
-  its aggregations and sorting are refused. Indexing errors of both report position `[1:1]` (the common field
+  aggregations (2026-12-04, `scripts/compat/histogram-aggs.txt`): `sum`, `avg`, `min`, `max`, `value_count`,
+  `histogram`, `range`, `percentiles`, `boxplot` over the (value, count) pairs, kept in a hidden keyword field
+  `<field>#hist`; other aggregations refused as in ES, sub-aggregations under them refused; sorting refused. Indexing errors of both report position `[1:1]` (the common field
   errors give the place, the id and the preview since 2026-12-04: `docpos.rs`, `scripts/compat/doc-errors.txt`;
   integer types check their range and float types finite values; an object in a scalar field is refused). `rank_feature` is done (2026-12-03,
   `scripts/compat/rank-feature.txt`): the `rank_feature` query with `saturation` (default pivot from the
