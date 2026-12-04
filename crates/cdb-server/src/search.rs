@@ -202,6 +202,10 @@ pub struct SearchReq {
     /// request body; a `knn` section searches this way, as in Elasticsearch): the segments of every shard,
     /// by index uuid.
     pub dfs: Option<Arc<AllSegments>>,
+    /// term statistics of all shards from a DFS phase between nodes (cluster mode)
+    pub dfs_stats: Option<Arc<crate::query::DfsStats>>,
+    /// the DFS phase between nodes: where a shard records the statistics it looks up
+    pub dfs_collect: Option<Arc<std::sync::Mutex<crate::query::DfsStats>>>,
     /// the nested queries of `query` and `post_filter` that ask for `inner_hits` (empty for most requests)
     pub inner: Vec<Arc<crate::nested::NestedQ>>,
     /// `query` or `post_filter` has a nested query: its paths are checked on every shard, with or without
@@ -833,6 +837,8 @@ impl SearchReq {
                 None => param("_source_exclude_vectors").map(|x| x == "true"),
             },
             dfs: None,
+            dfs_stats: None,
+            dfs_collect: None,
         })
     }
 
@@ -1768,6 +1774,8 @@ pub fn run_shard(
     if let Some(dfs) = &req.dfs {
         ctx.stat_segs = dfs.0.get(&t.index.uuid).cloned();
     }
+    ctx.dfs_stats = req.dfs_stats.clone();
+    ctx.dfs_collect = req.dfs_collect.clone();
     // `search_after` gives the values of `ip` sorts as addresses; the keys are compared in their stored form
     let ip_after = match after {
         Some(a) => ip_after_keys(specs, a, &mapping)?,
@@ -3469,6 +3477,7 @@ pub(crate) fn fetch_in(
                     if let Some(dfs) = &req.dfs {
                         ctx.stat_segs = dfs.0.get(&t.index.uuid).cloned();
                     }
+                    ctx.dfs_stats = req.dfs_stats.clone();
                     crate::nested::inner_hits(&ctx, t.shard, st, c.row, &req.inner, inner_cache)?
                 }
             };

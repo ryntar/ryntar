@@ -2653,6 +2653,15 @@ impl Index {
         Ok(())
     }
 
+    /// The shard of a document: by its routing (when it has one) or its `_id`.
+    pub fn shard_of(&self, id: &str, routing: Option<&str>) -> u32 {
+        let n = self.shard_count();
+        match routing {
+            Some(r) if self.settings.read().is_ok_and(|s| s.routed) => util::shard_for_id(r, n),
+            _ => util::shard_for_id(id, n),
+        }
+    }
+
     /// Index (create or replace) a document. `create` — error 409 if the document already exists.
     pub fn index_doc(
         &self,
@@ -2662,7 +2671,7 @@ impl Index {
         create: bool,
         if_seq: Option<(u64, u64)>,
     ) -> EsResult<OpOutcome> {
-        let sh = util::shard_for_id(&id, self.shard_count());
+        let sh = self.shard_of(&id, doc.routing.as_deref());
         let shard = &self.shards[sh as usize];
         let w = shard
             .write
@@ -2680,7 +2689,7 @@ impl Index {
         let n = self.shard_count();
         let mut by_shard: Vec<Vec<(usize, NewDoc)>> = (0..n).map(|_| Vec::new()).collect();
         for (i, d) in docs.into_iter().enumerate() {
-            by_shard[util::shard_for_id(&d.id, n) as usize].push((i, d));
+            by_shard[self.shard_of(&d.id, d.doc.routing.as_deref()) as usize].push((i, d));
         }
         let total: usize = by_shard.iter().map(|v| v.len()).sum();
         let mut out: Vec<Option<EsResult<OpOutcome>>> = (0..total).map(|_| None).collect();
@@ -2820,8 +2829,8 @@ impl Index {
     }
 
     /// Delete a document; with `if_seq` — only if it is still the version with that sequence number.
-    pub fn delete_doc_cas(&self, id: &str, if_seq: Option<(u64, u64)>) -> EsResult<OpOutcome> {
-        let sh = util::shard_for_id(id, self.shard_count());
+    pub fn delete_doc_cas(&self, id: &str, routing: Option<&str>, if_seq: Option<(u64, u64)>) -> EsResult<OpOutcome> {
+        let sh = self.shard_of(id, routing);
         let shard = &self.shards[sh as usize];
         let mut w = shard
             .write
@@ -2870,8 +2879,8 @@ impl Index {
 
     /// Current (including not yet published) document version: (source, seq_no, version) — for update and GET.
     /// The `_routing` a document was written with.
-    pub fn get_routing(&self, id: &str) -> Option<Arc<str>> {
-        let shard = &self.shards[util::shard_for_id(id, self.shard_count()) as usize];
+    pub fn get_routing(&self, id: &str, routing: Option<&str>) -> Option<Arc<str>> {
+        let shard = &self.shards[self.shard_of(id, routing) as usize];
         let w = shard.write.lock().ok()?;
         match w.ids.get(id).copied()? {
             IdEntry {
@@ -2894,8 +2903,8 @@ impl Index {
         }
     }
 
-    pub fn get_doc(&self, id: &str, realtime: bool) -> EsResult<Option<(Arc<[u8]>, u64, u64)>> {
-        let sh = util::shard_for_id(id, self.shard_count());
+    pub fn get_doc(&self, id: &str, routing: Option<&str>, realtime: bool) -> EsResult<Option<(Arc<[u8]>, u64, u64)>> {
+        let sh = self.shard_of(id, routing);
         let shard = &self.shards[sh as usize];
         if realtime {
             let w = shard

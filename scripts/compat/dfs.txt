@@ -1,0 +1,20 @@
+!PUT /dfsx {"settings":{"number_of_shards":3,"number_of_replicas":0},"mappings":{"properties":{"t":{"type":"text"}}}}
+!POST /dfsx/_bulk?refresh=true {"index":{"_id":"1","routing":"a"}}\n{"t":"quick brown fox"}\n{"index":{"_id":"2","routing":"b"}}\n{"t":"quick quick dog"}\n{"index":{"_id":"3","routing":"c"}}\n{"t":"lazy brown dog jumps"}\n{"index":{"_id":"4","routing":"a"}}\n{"t":"fox fox fox"}\n{"index":{"_id":"5","routing":"b"}}\n{"t":"the end"}\n
+GET /dfsx/_search?search_type=dfs_query_then_fetch {"query":{"match":{"t":"quick fox"}}}
+GET /dfsx/_search?search_type=query_then_fetch {"query":{"match":{"t":"quick fox"}}}
+GET /dfsx/_search?search_type=dfs_query_then_fetch {"query":{"match_phrase":{"t":"brown dog"}},"explain":false}
+GET /dfsx/_search?search_type=bogus {"query":{"match":{"t":"quick"}}}
+GET /dfsx/_search?explain=true&filter_path=hits.hits._shard,hits.hits._id {"query":{"match_all":{}}}
+GET /dfsx/_search?routing=a&filter_path=hits.hits._id,_shards.total {"query":{"match_all":{}}}
+GET /dfsx/_search?routing=a,c&filter_path=hits.hits._id,_shards.total {"query":{"match_all":{}}}
+GET /dfsx/_doc/4
+GET /dfsx/_doc/4?routing=a
+POST /dfsx/_update/4?routing=a {"doc":{"x":1}}
+GET /dfsx/_doc/4?routing=a&_source=false
+DELETE /dfsx/_doc/4
+DELETE /dfsx/_doc/4?routing=a
+POST /_aliases {"actions":[{"add":{"index":"dfsx","alias":"dfsa","routing":"b"}}]}
+GET /dfsa/_search?filter_path=hits.hits._id,_shards.total {"query":{"match_all":{}}}
+PUT /dfsa/_doc/7?refresh=true {"t":"via alias"}
+GET /dfsx/_doc/7?routing=b
+!DELETE /dfsx

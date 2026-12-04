@@ -1858,9 +1858,58 @@ struct Remote<'a> {
     params: Vec<(String, String)>,
     /// where the query phase ran: (node, snapshot token)
     used: Mutex<HashMap<usize, (String, String)>>,
+    /// term statistics of all shards from the DFS phase
+    dfs: Option<J>,
 }
 
 impl Remote<'_> {
+    /// The DFS phase: each shard's term statistics for the query, summed (as Elasticsearch's
+    /// `dfs_query_then_fetch` does before the query phase).
+    fn collect_dfs(&self) -> EsResult<J> {
+        let results: Vec<EsResult<crate::query::DfsStats>> = std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..self.shards.len())
+                .map(|i| {
+                    sc.spawn(move || {
+                        let rs = &self.shards[i];
+                        let body = json!({"uuid": rs.uuid, "shard": rs.shard, "idx": i, "body": self.body, "params": self.params, "k": 1, "ctx": rs.ctx.as_ref().map(|c| c.1.clone())});
+                        let mut last = EsError::new(
+                            503,
+                            "no_shard_available_action_exception",
+                            format!("[{}][{}] no started copies", rs.index, rs.shard),
+                        );
+                        for n in self.order(i) {
+                            let res = if n == self.node.conf.id {
+                                self.node.shard_dfs(&body)
+                            } else {
+                                match self.node.node_addr(&n) {
+                                    Some(addr) => self
+                                        .node
+                                        .post(&addr, "/_internal/shard/dfs", &body)
+                                        .and_then(|v| serde_json::from_value(v).map_err(err500)),
+                                    None => continue,
+                                }
+                            };
+                            match res {
+                                Ok(st) => return Ok(st),
+                                Err(e) if e.status == 400 => return Err(e),
+                                Err(e) => last = e,
+                            }
+                        }
+                        Err(last)
+                    })
+                })
+                .collect();
+            hs.into_iter()
+                .map(|h| h.join().unwrap_or_else(|_| Err(err500("dfs panicked"))))
+                .collect()
+        });
+        let mut all = crate::query::DfsStats::default();
+        for r in results {
+            all.add(&r?);
+        }
+        serde_json::to_value(all).map_err(err500)
+    }
+
     fn order(&self, i: usize) -> Vec<String> {
         let rs = &self.shards[i];
         if let Some((n, _)) = &rs.ctx {
@@ -1905,7 +1954,7 @@ impl ShardExec for Remote<'_> {
                 .as_ref()
                 .and_then(|c| bincode::serialize(c).ok())
                 .map(|b| hex(&b));
-            let body = json!({"uuid": rs.uuid, "shard": rs.shard, "idx": i, "body": self.body, "params": self.params, "k": k, "ctx": rs.ctx.as_ref().map(|c| c.1.clone()), "cursor": cursor});
+            let body = json!({"uuid": rs.uuid, "shard": rs.shard, "idx": i, "body": self.body, "params": self.params, "k": k, "ctx": rs.ctx.as_ref().map(|c| c.1.clone()), "cursor": cursor, "dfs": self.dfs});
             let res = if n == self.node.conf.id {
                 self.node.shard_query(&body)
             } else {
@@ -2181,6 +2230,22 @@ fn unhex(s: &str) -> Vec<u8> {
 impl Node {
     /// Query phase on a shard of this node: snapshot (current or pinned) → shard result + snapshot token.
     pub fn shard_query(&self, b: &J) -> EsResult<(ShardResult, String)> {
+        self.shard_query_with(b, None)
+    }
+
+    /// The DFS phase on a shard: the query runs and the term statistics it looks up come back.
+    pub fn shard_dfs(&self, b: &J) -> EsResult<crate::query::DfsStats> {
+        let c = Arc::new(Mutex::new(crate::query::DfsStats::default()));
+        self.shard_query_with(b, Some(c.clone()))?;
+        let stats = c.lock().map_err(err500)?.clone();
+        Ok(stats)
+    }
+
+    fn shard_query_with(
+        &self,
+        b: &J,
+        collect: Option<Arc<Mutex<crate::query::DfsStats>>>,
+    ) -> EsResult<(ShardResult, String)> {
         let (index, shard, snap) = match b["ctx"].as_str() {
             Some(c) => {
                 let mut m = self.ctxs.lock().map_err(err500)?;
@@ -2214,6 +2279,10 @@ impl Node {
         };
         let params: Vec<(String, String)> = serde_json::from_value(b["params"].clone()).unwrap_or_default();
         let mut req = SearchReq::parse(&b["body"], &params)?;
+        if !b["dfs"].is_null() {
+            req.dfs_stats = Some(Arc::new(serde_json::from_value(b["dfs"].clone()).map_err(err500)?));
+        }
+        req.dfs_collect = collect;
         if let Some(c) = b["cursor"].as_str() {
             req.cursor = Some(bincode::deserialize(&unhex(c)).map_err(|_| EsError::illegal("invalid scroll cursor"))?);
         }
@@ -2301,8 +2370,12 @@ impl Node {
         let mut out = Vec::new();
         for i in list {
             let Some(im) = s.indices.get(&i.name) else { continue };
+            let routed = self.server.routing_shards(expr, req, &i)?;
             for (sh, r) in im.routing.iter().enumerate() {
                 if only.as_ref().is_some_and(|o| !o.contains(&(sh as u32))) {
+                    continue;
+                }
+                if routed.as_ref().is_some_and(|k| !k.contains(&(sh as u32))) {
                     continue;
                 }
                 let copies = r
@@ -2381,6 +2454,9 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
             }),
             Err(e) => Err(e),
         },
+        ("POST", ["_internal", "shard", "dfs"]) => n
+            .shard_dfs(&body(req))
+            .and_then(|st| ok(serde_json::to_value(st).unwrap_or(J::Null))),
         ("POST", ["_internal", "shard", "fetch"]) => n.shard_fetch(&body(req)).and_then(|h| ok(J::Array(h))),
         ("POST", ["_internal", "shard", "bulk"]) => shard_bulk_once(n, &body(req)).and_then(ok),
         ("POST", ["_internal", "shard", "replicate"]) => replica_ops(n, &body(req)).and_then(ok),
@@ -2461,9 +2537,10 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         ("POST", ["_internal", "shard", "get"]) => {
             let b = body(req);
             n.index_by_uuid(b["uuid"].as_str().unwrap_or("")).and_then(|i| {
-                match i.get_doc(b["id"].as_str().unwrap_or(""), true)? {
+                match i.get_doc(b["id"].as_str().unwrap_or(""), b["routing"].as_str(), true)? {
                     Some((src, seq, ver)) => {
-                        ok(json!({"found": true, "source": String::from_utf8_lossy(&src), "seq": seq, "version": ver}))
+                        let routing = i.get_routing(b["id"].as_str().unwrap_or(""), b["routing"].as_str());
+                        ok(json!({"found": true, "source": String::from_utf8_lossy(&src), "seq": seq, "version": ver, "routing": routing.as_deref()}))
                     }
                     None => ok(json!({"found": false})),
                 }
@@ -2491,7 +2568,9 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         ("POST", [idx, "_doc"]) => single_write(n, req, idx, None, false),
         ("DELETE", [idx, "_doc", id]) => single_delete(n, req, idx, id),
         ("POST", [idx, "_update", id]) => single_update(n, req, idx, id),
-        ("GET" | "HEAD", [idx, "_doc", id]) => get_doc(n, idx, id),
+        ("GET" | "HEAD", [idx, "_doc", id]) => {
+            get_doc(n, idx, id, req.param("routing"), req.param("_source") == Some("false"))
+        }
         ("POST" | "GET", ["_refresh"]) => refresh(n, "_all"),
         ("POST" | "GET", [idx, "_refresh"]) => refresh(n, idx),
         ("POST", ["_forcemerge"]) => forcemerge(n, "_all", req),
@@ -2818,7 +2897,7 @@ fn write_index(n: &Node, name: &str) -> EsResult<Arc<Index>> {
 fn send_ops(n: &Node, ops: Vec<WOp>, refresh: bool) -> EsResult<Vec<(usize, String, J)>> {
     let mut groups: BTreeMap<(String, u32), Vec<WOp>> = BTreeMap::new();
     for op in ops {
-        let sh = util::shard_for_id(&op.id, op.index.shard_count());
+        let sh = op.index.shard_of(&op.id, op.routing.as_deref());
         groups.entry((op.index.name.clone(), sh)).or_default().push(op);
     }
     let results: Vec<EsResult<Vec<(usize, String, J)>>> = std::thread::scope(|sc| {
@@ -2958,7 +3037,7 @@ fn shard_bulk(n: &Node, b: &J) -> EsResult<J> {
                 Ok((out, st))
             }
             "delete" => {
-                let out = index.delete_doc_cas(&id, cas)?;
+                let out = index.delete_doc_cas(&id, o["routing"].as_str(), cas)?;
                 let st = if matches!(out.result, crate::index::OpResult::NotFound) {
                     404
                 } else {
@@ -2969,7 +3048,7 @@ fn shard_bulk(n: &Node, b: &J) -> EsResult<J> {
             _ => {
                 let body: J = serde_json::from_slice(&src).map_err(|e| EsError::x_content(e.to_string()))?;
                 let retry = o["retry"].as_u64().unwrap_or(0) as u32;
-                let out = srv.do_update(&index, &id, &body, retry)?;
+                let out = srv.do_update(&index, &id, o["routing"].as_str(), &body, retry)?;
                 let st = if matches!(out.result, crate::index::OpResult::Created) {
                     201
                 } else {
@@ -2988,8 +3067,11 @@ fn shard_bulk(n: &Node, b: &J) -> EsResult<J> {
                     }),
                     crate::index::OpResult::NotFound | crate::index::OpResult::Noop => {}
                     _ => {
-                        let source = index.get_doc(&id, true)?.map(|x| x.0.to_vec()).unwrap_or_default();
-                        rops.push(match index.get_routing(&id) {
+                        let source = index
+                            .get_doc(&id, o["routing"].as_str(), true)?
+                            .map(|x| x.0.to_vec())
+                            .unwrap_or_default();
+                        rops.push(match index.get_routing(&id, o["routing"].as_str()) {
                             Some(r) => ReplicaOp::IndexRouted {
                                 id: id.clone(),
                                 source,
@@ -3354,7 +3436,7 @@ fn single_delete(n: &Node, req: &Request, idx: &str, id: &str) -> EsResult<Respo
         src: vec![],
         retry: 0,
         cas: crate::api::Server::cas_param(req)?,
-        routing: None,
+        routing: n.server.write_routing(idx, req.param("routing"))?,
     };
     single_result(send_ops(
         n,
@@ -3373,7 +3455,7 @@ fn single_update(n: &Node, req: &Request, idx: &str, id: &str) -> EsResult<Respo
         src: req.body.clone(),
         retry: req.param("retry_on_conflict").and_then(|x| x.parse().ok()).unwrap_or(0),
         cas: None,
-        routing: None,
+        routing: n.server.write_routing(idx, req.param("routing"))?,
     };
     single_result(send_ops(
         n,
@@ -3406,11 +3488,11 @@ fn single_result(r: Vec<(usize, String, J)>) -> EsResult<Response> {
     Ok(Response::json(st, serde_json::to_vec(&it).unwrap_or_default()))
 }
 
-fn get_doc(n: &Node, idx: &str, id: &str) -> EsResult<Response> {
+fn get_doc(n: &Node, idx: &str, id: &str, routing: Option<&str>, no_source: bool) -> EsResult<Response> {
     let list = n.server.cat().resolve(idx, false)?;
     let s = n.sm.get();
     for index in &list {
-        let sh = util::shard_for_id(id, index.shard_count());
+        let sh = index.shard_of(id, routing);
         let r = s
             .indices
             .get(&index.name)
@@ -3427,12 +3509,23 @@ fn get_doc(n: &Node, idx: &str, id: &str) -> EsResult<Response> {
             let Some(addr) = s.nodes.get(&c).map(|x| x.addr.clone()) else {
                 continue;
             };
-            if let Ok(v) = n.post(&addr, "/_internal/shard/get", &json!({"uuid": index.uuid, "id": id})) {
+            if let Ok(v) = n.post(
+                &addr,
+                "/_internal/shard/get",
+                &json!({"uuid": index.uuid, "id": id, "routing": routing}),
+            ) {
                 if v["found"].as_bool() == Some(true) {
                     let src: J = serde_json::from_str(v["source"].as_str().unwrap_or("null")).unwrap_or(J::Null);
-                    return ok(
-                        json!({"_index": index.name, "_id": id, "_version": v["version"], "_seq_no": v["seq"], "_primary_term": 1, "found": true, "_source": src}),
-                    );
+                    let mut out = json!({"_index": index.name, "_id": id, "_version": v["version"], "_seq_no": v["seq"], "_primary_term": 1});
+                    // (without `_source` Elasticsearch loads no stored metadata fields)
+                    if let Some(r) = v["routing"].as_str().filter(|_| !no_source) {
+                        out["_routing"] = json!(r);
+                    }
+                    out["found"] = json!(true);
+                    if !no_source {
+                        out["_source"] = src;
+                    }
+                    return ok(out);
                 }
                 break;
             }
@@ -3496,13 +3589,23 @@ fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
     let t0 = Instant::now();
     let mut b = n.server.search_body(req)?;
     crate::rewrite::rewrite(&n.server, &mut b, idx.copied())?;
-    if b.get("knn").is_some_and(|k| !k.is_null()) {
+    let had_knn = b.get("knn").is_some_and(|k| !k.is_null());
+    let with_query = b.get("query").is_some();
+    if had_knn {
         knn_by_id(n, req, idx, &mut b)?;
     }
+    let had_knn = had_knn && with_query;
     let pit = b.get("pit").cloned();
     if let Some(o) = b.as_object_mut() {
         o.remove("pit");
     }
+    // a search with a `knn` section and a query scores the query with the statistics of all shards, as
+    // `dfs_query_then_fetch` does
+    let dfs = match req.param("search_type") {
+        None | Some("query_then_fetch") => had_knn && b.get("query").is_some(),
+        Some("dfs_query_then_fetch") => true,
+        Some(other) => return Err(EsError::illegal(format!("No search type for [{other}]"))),
+    };
     let params: Vec<(String, String)> = req.query.iter().filter(|(k, _)| k != "scroll").cloned().collect();
     let sreq = SearchReq::parse(&b, &params)?;
     let shards = match &pit {
@@ -3535,25 +3638,33 @@ fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
         // scroll: pin shard snapshots and return the first page
         let ms = ka.as_millis() as u64;
         let pinned = pin(n, shards, ms)?;
-        let exec = Remote {
+        let mut exec = Remote {
             node: n,
             shards: pinned.iter().map(|x| x.clone_rs()).collect(),
             body: b.clone(),
             params: params.clone(),
             used: Mutex::new(HashMap::new()),
+            dfs: None,
         };
+        if dfs {
+            exec.dfs = Some(exec.collect_dfs()?);
+        }
         let (mut o, page) = search::search_with(&exec, &sreq, &n.server.pool, allow_partial)?;
-        let st = json!({"ctx": encode_rs(&pinned), "body": b, "params": params, "cursor": encode_cursor(page.last()), "ms": ms});
+        let st = json!({"ctx": encode_rs(&pinned), "body": b, "params": params, "cursor": encode_cursor(page.last()), "ms": ms, "dfs": exec.dfs});
         o["_scroll_id"] = J::String(format!("cdbS{}", hex(st.to_string().as_bytes())));
         o
     } else {
-        let exec = Remote {
+        let mut exec = Remote {
             node: n,
             shards,
             body: b.clone(),
             params: params.clone(),
             used: Mutex::new(HashMap::new()),
+            dfs: None,
         };
+        if dfs {
+            exec.dfs = Some(exec.collect_dfs()?);
+        }
         search::search_with(&exec, &sreq, &n.server.pool, allow_partial)?.0
     };
     if let Some(p) = pit {
@@ -3595,6 +3706,7 @@ fn knn_by_id(n: &Node, req: &Request, idx: Option<&&str>, b: &mut J) -> EsResult
             body: sub,
             params: params.clone(),
             used: Mutex::new(HashMap::new()),
+            dfs: None,
         };
         let out = search::search_with(&exec, &sreq, &n.server.pool, false)?.0;
         let each: Vec<J> = out["hits"]["hits"]
@@ -3820,6 +3932,7 @@ fn count(n: &Node, req: &Request, idx: &str) -> EsResult<Response> {
         body,
         params: vec![],
         used: Mutex::new(HashMap::new()),
+        dfs: None,
     };
     let (out, _) = search::search_with(&exec, &sreq, &n.server.pool, true)?;
     let mut sh = out["_shards"].clone();
@@ -3945,6 +4058,8 @@ fn scroll(n: &Node, req: &Request, path_id: Option<&str>) -> EsResult<Response> 
         body: body.clone(),
         params: params.clone(),
         used: Mutex::new(HashMap::new()),
+        // (the statistics of the DFS phase of the first page)
+        dfs: Some(st["dfs"].clone()).filter(|d| !d.is_null()),
     };
     let (mut out, page) = search::search_with(&exec, &sreq, &n.server.pool, true)?;
     let mut next = st.clone();

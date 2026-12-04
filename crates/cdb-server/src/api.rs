@@ -1456,24 +1456,65 @@ impl Server {
 
     /// The index a write goes to; `create` — the write creates a document (a data stream takes no other),
     /// `source` — the document, checked for what a data stream requires.
-    /// A search routing (the `routing` parameter, or an alias's `search_routing`) picks shards in
-    /// Elasticsearch; documents are not placed by routing here, so it is only honoured where it changes
-    /// nothing: on indices of one shard.
-    fn check_search_routing(&self, expr: &str, req: &Request, targets: &[Target]) -> EsResult<()> {
-        let mut routed = req.param("routing").is_some();
-        if !routed {
-            let cat = self.cat();
-            routed = expr.split(',').any(|part| {
-                cat.aliases
-                    .iter()
-                    .filter(|(a, _)| util::wildcard(part.trim(), a))
-                    .any(|(_, m)| m.values().any(|x| x.search_routing.is_some()))
-            });
+    /// A search routing (the `routing` parameter, or an alias's `search_routing`) picks the shards its
+    /// values lead to: per index, those shards (`None` — all). Indices made before documents were placed by
+    /// routing keep it only where it changes nothing: with one shard.
+    pub(crate) fn routing_shards(&self, expr: &str, req: &Request, index: &Index) -> EsResult<Option<Vec<u32>>> {
+        let values: Vec<String> = match req.param("routing") {
+            Some(r) => r.split(',').map(|x| x.trim().to_string()).collect(),
+            None => {
+                let cat = self.cat();
+                let mut v = Vec::new();
+                for part in expr.split(',') {
+                    for (_, m) in cat.aliases.iter().filter(|(a, _)| util::wildcard(part.trim(), a)) {
+                        if let Some(r) = m.get(&index.name).and_then(|meta| meta.search_routing.as_ref()) {
+                            v.extend(r.split(',').map(|x| x.trim().to_string()));
+                        }
+                    }
+                }
+                if v.is_empty() {
+                    return Ok(None);
+                }
+                v
+            }
+        };
+        let n = index.shard_count();
+        if n == 1 {
+            return Ok(None);
         }
-        if routed && targets.iter().any(|t| t.index.shard_count() > 1) {
-            return Err(EsError::unsupported("search routing over indices of several shards"));
+        if !index.settings.read().is_ok_and(|s| s.routed) {
+            return Err(EsError::unsupported(
+                "search routing over an index of several shards made by an older version of this server",
+            ));
         }
-        Ok(())
+        let mut shards: Vec<u32> = values.iter().map(|r| index.shard_of("", Some(r))).collect();
+        shards.sort_unstable();
+        shards.dedup();
+        Ok(Some(shards))
+    }
+
+    fn route_targets(&self, expr: &str, req: &Request, targets: Vec<Target>) -> EsResult<Vec<Target>> {
+        if req.param("routing").is_none()
+            && !self
+                .cat()
+                .aliases
+                .values()
+                .any(|m| m.values().any(|x| x.search_routing.is_some()))
+        {
+            return Ok(targets);
+        }
+        let mut keep: HashMap<String, Option<Vec<u32>>> = HashMap::new();
+        let mut out = Vec::with_capacity(targets.len());
+        for t in targets {
+            if !keep.contains_key(&t.index.name) {
+                let k = self.routing_shards(expr, req, &t.index)?;
+                keep.insert(t.index.name.clone(), k);
+            }
+            if keep[&t.index.name].as_ref().is_none_or(|k| k.contains(&t.shard)) {
+                out.push(t);
+            }
+        }
+        Ok(out)
     }
 
     /// The routing of a write through `name`: an alias's `index_routing`, which a different `routing`
@@ -1630,10 +1671,17 @@ impl Server {
 
     /// `_update` with a script: the script changes `ctx._source` and may turn the update into a deletion or
     /// into nothing (`ctx.op`). Like a partial update, the write is conditional on the version it read.
-    fn scripted_update(&self, index: &Index, id: &str, body: &J, script: &J) -> EsResult<crate::index::OpOutcome> {
+    fn scripted_update(
+        &self,
+        index: &Index,
+        id: &str,
+        routing: Option<&str>,
+        body: &J,
+        script: &J,
+    ) -> EsResult<crate::index::OpOutcome> {
         let def = self.script_def(script)?;
-        let current = index.get_doc(id, true)?;
-        let shard = util::shard_for_id(id, index.shard_count());
+        let current = index.get_doc(id, routing, true)?;
+        let shard = index.shard_of(id, routing);
         let (source, based_on, op, version) = match &current {
             Some((src, seq, ver)) => (
                 serde_json::from_slice::<J>(src).map_err(|e| EsError::new(500, "exception", e.to_string()))?,
@@ -1648,7 +1696,8 @@ impl Server {
                 }
                 Some(up) => {
                     let bytes = serde_json::to_vec(up).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
-                    let parsed = index.parse_doc(up)?;
+                    let mut parsed = index.parse_doc(up)?;
+                    parsed.routing = routing.map(String::from);
                     return index.index_doc(id.to_string(), Arc::from(bytes), parsed, true, None);
                 }
                 None => {
@@ -1673,7 +1722,10 @@ impl Server {
                 let bytes = serde_json::to_vec(&src).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
                 let mut parsed = index.parse_doc(&src)?;
                 // (an update keeps the routing of the document)
-                parsed.routing = index.get_routing(id).map(|r| r.to_string());
+                parsed.routing = index
+                    .get_routing(id, routing)
+                    .map(|r| r.to_string())
+                    .or(routing.map(String::from));
                 let mut o = index.index_doc(id.to_string(), Arc::from(bytes), parsed, based_on.is_none(), based_on)?;
                 if o.version > 1 {
                     o.result = OpResult::Updated;
@@ -1681,7 +1733,7 @@ impl Server {
                 Ok(o)
             }
             crate::painless::Outcome::Delete => match based_on {
-                Some(cas) => index.delete_doc_cas(id, Some(cas)),
+                Some(cas) => index.delete_doc_cas(id, routing, Some(cas)),
                 None => Ok(crate::index::OpOutcome {
                     result: OpResult::Noop,
                     version: 0,
@@ -1780,26 +1832,33 @@ impl Server {
         &self,
         index: &Index,
         id: &str,
+        routing: Option<&str>,
         body: &J,
         retry_on_conflict: u32,
     ) -> EsResult<crate::index::OpOutcome> {
         let mut attempt = 0;
         loop {
-            match self.update_once(index, id, body) {
+            match self.update_once(index, id, routing, body) {
                 Err(e) if e.status == 409 && attempt < retry_on_conflict => attempt += 1,
                 r => return r,
             }
         }
     }
 
-    fn update_once(&self, index: &Index, id: &str, body: &J) -> EsResult<crate::index::OpOutcome> {
+    fn update_once(
+        &self,
+        index: &Index,
+        id: &str,
+        routing: Option<&str>,
+        body: &J,
+    ) -> EsResult<crate::index::OpOutcome> {
         if let Some(script) = body.get("script") {
-            return self.scripted_update(index, id, body, script);
+            return self.scripted_update(index, id, routing, body, script);
         }
         let doc = body.get("doc");
         let upsert = body.get("upsert");
         let doc_as_upsert = body.get("doc_as_upsert").and_then(|x| x.as_bool()).unwrap_or(false);
-        let current = index.get_doc(id, true)?;
+        let current = index.get_doc(id, routing, true)?;
         // what the write must still find in the index: the version that was merged, or no document at all
         let based_on = current.as_ref().map(|(_, seq, _)| (*seq, crate::index::PRIMARY_TERM));
         let merged = match (current, doc) {
@@ -1813,7 +1872,7 @@ impl Server {
                         result: OpResult::Noop,
                         version: ver,
                         seq_no: seq,
-                        shard: util::shard_for_id(id, index.shard_count()),
+                        shard: index.shard_of(id, routing),
                     });
                 }
                 cur
@@ -1822,7 +1881,7 @@ impl Server {
             (None, _) if upsert.is_some() => upsert.cloned().unwrap_or(J::Null),
             (None, _) => {
                 let mut e = EsError::new(404, "document_missing_exception", format!("[{id}]: document missing"));
-                let sh = util::shard_for_id(id, index.shard_count());
+                let sh = index.shard_of(id, routing);
                 e.extra = vec![
                     ("index_uuid".into(), J::String(index.uuid.clone())),
                     ("shard".into(), J::String(sh.to_string())),
@@ -1841,7 +1900,10 @@ impl Server {
         let bytes = serde_json::to_vec(&merged).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
         let mut parsed = index.parse_doc(&merged)?;
         // (an update keeps the routing of the document)
-        parsed.routing = index.get_routing(id).map(|r| r.to_string());
+        parsed.routing = index
+            .get_routing(id, routing)
+            .map(|r| r.to_string())
+            .or(routing.map(String::from));
         let mut o = index.index_doc(id.to_string(), Arc::from(bytes), parsed, based_on.is_none(), based_on)?;
         if o.version > 1 {
             o.result = OpResult::Updated;
@@ -2098,7 +2160,7 @@ impl Server {
                                 "Validation Failed: 1: id is missing;",
                             )
                         })?;
-                        let o = index.delete_doc_cas(&id, *cas)?;
+                        let o = index.delete_doc_cas(&id, routings[i].as_deref(), *cas)?;
                         let st = if matches!(o.result, OpResult::NotFound) {
                             404
                         } else {
@@ -2116,7 +2178,7 @@ impl Server {
                         })?;
                         let body: J = serde_json::from_slice(src.unwrap_or(b"{}"))
                             .map_err(|e| EsError::x_content(e.to_string()))?;
-                        let o = self.do_update(&index, &id, &body, *retry)?;
+                        let o = self.do_update(&index, &id, routings[i].as_deref(), &body, *retry)?;
                         let st = if matches!(o.result, OpResult::Created) {
                             201
                         } else {
@@ -2209,7 +2271,8 @@ impl Server {
             .write_index(idx)?
             .ok_or_else(|| EsError::index_not_found(idx))?;
         index.check_write_block()?;
-        let o = index.delete_doc_cas(id, Self::cas_param(req)?)?;
+        let routing = self.write_routing(idx, req.param("routing"))?;
+        let o = index.delete_doc_cas(id, routing.as_deref(), Self::cas_param(req)?)?;
         self.after_write(req, std::slice::from_ref(&index))?;
         let mut b = Self::item_ok(&index, id, &o, 0, Self::forced(req));
         if let Some(x) = b.as_object_mut() {
@@ -2229,7 +2292,8 @@ impl Server {
         let index = self.write_target(idx)?;
         let body = body_json(req)?;
         let retry = req.param("retry_on_conflict").and_then(|x| x.parse().ok()).unwrap_or(0);
-        let o = self.do_update(&index, id, &body, retry)?;
+        let routing = self.write_routing(idx, req.param("routing"))?;
+        let o = self.do_update(&index, id, routing.as_deref(), &body, retry)?;
         self.after_write(req, std::slice::from_ref(&index))?;
         let mut b = Self::item_ok(&index, id, &o, 0, Self::forced(req));
         if let Some(x) = b.as_object_mut() {
@@ -2249,7 +2313,7 @@ impl Server {
         let list = self.cat().resolve(idx, false)?;
         let realtime = req.param("realtime") != Some("false");
         for index in &list {
-            if let Some((src, seq, ver)) = index.get_doc(id, realtime)? {
+            if let Some((src, seq, ver)) = index.get_doc(id, req.param("routing"), realtime)? {
                 let source: J = serde_json::from_slice(&src).unwrap_or(J::Null);
                 let filter = match (
                     req.param("_source"),
@@ -2273,7 +2337,12 @@ impl Server {
                 };
                 let mut b =
                     json!({"_index": index.name, "_id": id, "_version": ver, "_seq_no": seq, "_primary_term": 1});
-                if let Some(r) = index.get_routing(id) {
+                // (without `_source` Elasticsearch loads no stored metadata fields)
+                let routing = match filter {
+                    search::SourceFilter::None => None,
+                    _ => index.get_routing(id, req.param("routing")),
+                };
+                if let Some(r) = routing {
                     b["_routing"] = J::String(r.to_string());
                 }
                 b["found"] = J::Bool(true);
@@ -2299,7 +2368,7 @@ impl Server {
 
     fn get_source(&self, req: &Request, idx: &str, id: &str) -> EsResult<Response> {
         for index in self.cat().resolve(idx, false)? {
-            if let Some((src, _, _)) = index.get_doc(id, true)? {
+            if let Some((src, _, _)) = index.get_doc(id, req.param("routing"), true)? {
                 if index.has_vectors.load(std::sync::atomic::Ordering::Relaxed) {
                     let exclude = req.param("_source_exclude_vectors").map(|x| x == "true");
                     if let Some(s) = crate::vectors::hit_source(&index, &src, &search::SourceFilter::All, exclude)? {
@@ -2499,8 +2568,17 @@ impl Server {
             }
             None => self.targets(idx.copied().unwrap_or("_all"), req)?,
         };
-        self.check_search_routing(idx.copied().unwrap_or("_all"), req, &targets)?;
-        let sreq = sreq.map_err(|e| shard_parse_error(e, &targets))?;
+        let targets = self.route_targets(idx.copied().unwrap_or("_all"), req, targets)?;
+        let mut sreq = sreq.map_err(|e| shard_parse_error(e, &targets))?;
+        match req.param("search_type") {
+            None | Some("query_then_fetch") => {}
+            // scores with the term statistics of all shards
+            Some("dfs_query_then_fetch") => {
+                use crate::search::ShardExec;
+                sreq.dfs = search::Local(&targets, None).all_segments().map(Arc::new);
+            }
+            Some(other) => return Err(EsError::illegal(format!("No search type for [{other}]"))),
+        }
         let scroll = req.param("scroll").map(parse_keep_alive).transpose()?;
         if scroll.is_some() && sreq.collapse.is_some() {
             return Err(EsError::illegal("cannot use `collapse` in a scroll context"));
@@ -3209,7 +3287,7 @@ mod server_tests {
                 },
             )
             .expect("apply");
-        assert_eq!(index.get_routing("1").as_deref(), Some("abc"));
+        assert_eq!(index.get_routing("1", Some("abc")).as_deref(), Some("abc"));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -3568,7 +3646,7 @@ mod server_tests {
         let index = s.create_index_inner("c", &J::Null).unwrap();
         call(&s, "PUT", "/c/_doc/1", r#"{"a":1}"#);
         // the document changes between the read and the write of an update based on the old version
-        let (_, seq, _) = index.get_doc("1", true).unwrap().unwrap();
+        let (_, seq, _) = index.get_doc("1", None, true).unwrap().unwrap();
         call(&s, "PUT", "/c/_doc/1", r#"{"a":2}"#);
         let stale = index.index_doc(
             "1".into(),
@@ -4551,7 +4629,7 @@ mod server_tests {
 
         // a document changed after the snapshot was taken is a version conflict
         let index = s.cat().indices.get("dst").cloned().unwrap();
-        let before = index.get_doc("d4", true).unwrap().unwrap().1;
+        let before = index.get_doc("d4", None, true).unwrap().unwrap().1;
         call(&s, "PUT", "/dst/_doc/d4", r#"{"k":"g4","v":0}"#);
         let stale = format!(
             "{{\"delete\":{{\"_index\":\"dst\",\"_id\":\"d4\",\"if_seq_no\":{before},\"if_primary_term\":1}}}}\n"

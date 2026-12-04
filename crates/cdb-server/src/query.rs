@@ -1780,6 +1780,43 @@ pub struct Res {
 }
 
 /// Shard context: snapshot, mapping, statistics cache for BM25.
+/// Term statistics of a search over all shards, for a DFS phase between nodes: what each shard's scoring looked
+/// up, summed by the coordinator and handed to every shard. By field path, then term.
+#[derive(serde::Serialize, serde::Deserialize, Default, Clone, Debug)]
+pub struct DfsStats {
+    /// (documents with the field, sum of term frequencies)
+    pub fields: HashMap<String, (u64, u64)>,
+    pub terms: HashMap<String, HashMap<String, u64>>,
+    /// keyword terms: (doc frequency, documents with the field, values of the field)
+    pub keywords: HashMap<String, HashMap<String, (u64, u64, u64)>>,
+}
+
+impl DfsStats {
+    /// Adds the statistics of another shard.
+    pub fn add(&mut self, o: &DfsStats) {
+        for (f, (a, b)) in &o.fields {
+            let e = self.fields.entry(f.clone()).or_default();
+            e.0 += a;
+            e.1 += b;
+        }
+        for (f, m) in &o.terms {
+            let t = self.terms.entry(f.clone()).or_default();
+            for (k, v) in m {
+                *t.entry(k.clone()).or_default() += v;
+            }
+        }
+        for (f, m) in &o.keywords {
+            let t = self.keywords.entry(f.clone()).or_default();
+            for (k, (a, b, c)) in m {
+                let e = t.entry(k.clone()).or_default();
+                e.0 += a;
+                e.1 += b;
+                e.2 += c;
+            }
+        }
+    }
+}
+
 pub struct ShardCtx<'a> {
     pub index: &'a Index,
     pub snap: &'a ShardSnapshot,
@@ -1800,6 +1837,10 @@ pub struct ShardCtx<'a> {
     /// The segments term statistics are taken over when not those of the shard: all shards of the index
     /// (set for a search that scores with index-wide statistics, see `SearchReq::dfs`).
     pub stat_segs: Option<Arc<Vec<SegState>>>,
+    /// statistics of all shards from a DFS phase between nodes (they win over `stat_segs`)
+    pub dfs_stats: Option<Arc<DfsStats>>,
+    /// the DFS phase itself: the statistics this shard looks up are recorded here
+    pub dfs_collect: Option<Arc<std::sync::Mutex<DfsStats>>>,
     /// set when the segments of the context are the tables of a nested path (see `nested`)
     pub(crate) scope: Option<crate::nested::Scope<'a>>,
     /// the contexts of the nested paths evaluated from this one
@@ -1966,6 +2007,8 @@ impl<'a> ShardCtx<'a> {
             expanded: std::sync::Mutex::new(HashMap::new()),
             knn: Default::default(),
             stat_segs: None,
+            dfs_stats: None,
+            dfs_collect: None,
             scope: None,
             kids: std::sync::Mutex::new(Vec::new()),
             runtime: Vec::new(),
@@ -3153,6 +3196,19 @@ impl<'a> ShardCtx<'a> {
     }
 
     fn keyword_term_stats(&self, f: &FieldDef, v: &str) -> EsResult<(u64, u64, u64)> {
+        if let Some(x) = self.dfs_stats.as_ref().and_then(|d| d.keywords.get(&f.path)?.get(v)) {
+            return Ok(*x);
+        }
+        let x = self.local_keyword_term_stats(f, v)?;
+        if let Some(c) = &self.dfs_collect {
+            if let Ok(mut c) = c.lock() {
+                c.keywords.entry(f.path.clone()).or_default().insert(v.to_string(), x);
+            }
+        }
+        Ok(x)
+    }
+
+    fn local_keyword_term_stats(&self, f: &FieldDef, v: &str) -> EsResult<(u64, u64, u64)> {
         use crate::index::Dv;
         let (mut df, mut dc, mut more) = (0u64, 0u64, 0u64);
         for st in self.stat_segments_of(f).iter() {
@@ -3237,6 +3293,19 @@ impl<'a> ShardCtx<'a> {
     }
 
     pub(crate) fn field_stats(&self, f: &FieldDef) -> EsResult<(u64, u64)> {
+        if let Some(v) = self.dfs_stats.as_ref().and_then(|d| d.fields.get(&f.path)) {
+            return Ok(*v);
+        }
+        let v = self.local_field_stats(f)?;
+        if let Some(c) = &self.dfs_collect {
+            if let Ok(mut c) = c.lock() {
+                c.fields.insert(f.path.clone(), v);
+            }
+        }
+        Ok(v)
+    }
+
+    fn local_field_stats(&self, f: &FieldDef) -> EsResult<(u64, u64)> {
         let (mut dc, mut ttf) = (0, 0);
         for st in self.stat_segments_of(f).iter() {
             let tf = st.seg.text_field(f, &self.index.analyzers)?;
@@ -3247,6 +3316,19 @@ impl<'a> ShardCtx<'a> {
     }
 
     pub(crate) fn doc_freq(&self, f: &FieldDef, term: &str) -> EsResult<u64> {
+        if let Some(v) = self.dfs_stats.as_ref().and_then(|d| d.terms.get(&f.path)?.get(term)) {
+            return Ok(*v);
+        }
+        let v = self.local_doc_freq(f, term)?;
+        if let Some(c) = &self.dfs_collect {
+            if let Ok(mut c) = c.lock() {
+                c.terms.entry(f.path.clone()).or_default().insert(term.to_string(), v);
+            }
+        }
+        Ok(v)
+    }
+
+    fn local_doc_freq(&self, f: &FieldDef, term: &str) -> EsResult<u64> {
         let mut df = 0;
         for st in self.stat_segments_of(f).iter() {
             let tf = st.seg.text_field(f, &self.index.analyzers)?;

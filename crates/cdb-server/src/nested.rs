@@ -1584,7 +1584,7 @@ mod tests {
         drop(segs);
 
         // document 1 goes away: the merge drops its objects and renumbers the rest
-        idx.delete_doc_cas("1", None).expect("delete");
+        idx.delete_doc_cas("1", None, None).expect("delete");
         idx.refresh().expect("refresh");
         idx.force_merge(1).expect("merge");
         let segs = idx.shard_segments(0);

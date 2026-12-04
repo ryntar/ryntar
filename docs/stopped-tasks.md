@@ -197,8 +197,10 @@ unpaired sides; p-values agree with Elasticsearch to 1-2 ulp (commons-math `logB
   token), and bulgarian, czech, latvian, indonesian, galician, persian, sorani, bengali (with Lucene's Indic normalizer, which hindi now uses too). greek, brazilian, catalan, basque, armenian, irish, estonian, lithuanian and serbian were added on 2026-12-04 (`scripts/compat/analyze-languages.txt`). Still missing: file user dictionaries (`user_dictionary_rules` of `kuromoji` and `nori` were added on 2026-12-04), the ICU
   tokenizer on rare characters (about 8,700 code points differ).
 * Cluster mode: the top-level `knn` section works (the coordinator finds each clause's nearest documents
-  first and matches them by id with their scores), but a `query` beside it is scored with per-shard
-  statistics, where ES runs a DFS phase; `profile` of such a search is refused. On a local three-node cluster (2026-12-04) the stand
+  first and matches them by id with their scores); a `query` beside it and `search_type=dfs_query_then_fetch`
+  run a DFS phase between nodes (2026-12-04, `scripts/compat/dfs.txt`); `profile` of a `knn` search is
+  refused. Still differing in cluster mode (2026-12-04): data streams (a write creates a plain index) and
+  join `inner_hits`. On a local three-node cluster (2026-12-04) the stand
   matched 498/498, and `nested` queries, sorts and aggregations, vectors and ingest matched the single
   node; ingest pipelines (named or the index's default / final) now run on the coordinator — before, a
   cluster wrote documents without them.

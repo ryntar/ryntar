@@ -1348,6 +1348,10 @@ pub struct Settings {
     /// index.requests.cache.enable (true by default)
     #[serde(default = "default_true")]
     pub request_cache: bool,
+    /// a document with a `_routing` lives on the shard of its routing, as in Elasticsearch (indices made
+    /// before this existed place every document by its `_id`)
+    #[serde(default)]
+    pub routed: bool,
 }
 
 fn default_true() -> bool {
@@ -1454,6 +1458,7 @@ impl Settings {
             uuid,
             request_cache: !matches!(flat.get("index.requests.cache.enable"), Some(J::Bool(false)))
                 && flat.get("index.requests.cache.enable").and_then(|x| x.as_str()) != Some("false"),
+            routed: true,
             raw: J::Object(flat.into_iter().collect()),
         })
     }
