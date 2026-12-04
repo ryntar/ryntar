@@ -157,7 +157,7 @@ Left: making `geo_bounds` / `geo_centroid` print the reference's numbers (it agg
   sorting and `search_after`, `terms` / `rare_terms` / `significant_terms` / `cardinality` /
   `value_count` / `top_metrics`, `fields`; refused: `composite` / `multi_terms` sources, `top_hits` sorted
   on it, a custom sort `missing`, scripts.
-* Ingest processors: `geoip` and `user_agent` (they need the MaxMind and uap-core databases) and the
+* Ingest processors (`reroute` done on 2026-12-04): `geoip` and `user_agent` (they need the MaxMind and uap-core databases) and the
   others listed in `compatibility.md`. `fingerprint`, `community_id`, `registered_domain`, `terminate`, `network_direction` and `date_index_name` are done
   (2026-12-04, `scripts/compat/ingest-fingerprint.txt`, `ingest-community-id.txt`,
   `ingest-registered-domain.txt`, `ingest-network-direction.txt`, `ingest-date-index-name.txt`; date math index names (`<logs-{now/d}>`) resolve in paths, bulk actions and ingest `_index`, without the nested Java parser cause in their parse errors; the public suffix list is the one ES bundles, from httpclient,
@@ -168,9 +168,7 @@ Left: making `geo_bounds` / `geo_centroid` print the reference's numbers (it agg
   the `regex` crate has none), and so is `uri_parts`.
 * Text analysis: danish, dutch, finnish, french, hungarian, italian, norwegian, portuguese, romanian, swedish
   and an exact cjk analyzer were added (with the `cjk_bigram` and `elision` filters; they match ES token for
-  token), and bulgarian, czech, latvian, indonesian, galician, persian, sorani, bengali (with Lucene's Indic normalizer, which hindi now uses too). Still missing: greek,
-  brazilian, and the Snowball languages rust-stemmers lacks (catalan, basque, armenian, irish, estonian,
-  lithuanian, serbian), which are refused; user dictionaries for `kuromoji` / `nori`, the ICU
+  token), and bulgarian, czech, latvian, indonesian, galician, persian, sorani, bengali (with Lucene's Indic normalizer, which hindi now uses too). greek, brazilian, catalan, basque, armenian, irish, estonian, lithuanian and serbian were added on 2026-12-04 (`scripts/compat/analyze-languages.txt`). Still missing: user dictionaries for `kuromoji` / `nori`, the ICU
   tokenizer on rare characters (about 8,700 code points differ).
 * Cluster mode: the top-level `knn` section works (the coordinator finds each clause's nearest documents
   first and matches them by id with their scores), but a `query` beside it is scored with per-shard
