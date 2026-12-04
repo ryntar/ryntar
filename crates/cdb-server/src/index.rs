@@ -49,6 +49,8 @@ pub struct ParsedDoc {
     /// the further values of multi-valued fields, ascending within a column
     pub extra: Vec<(u32, Val)>,
     pub ignored: Vec<String>,
+    /// `_routing`: the routing the document was written with
+    pub routing: Option<String>,
     /// the document has values of range fields, still as [`Val::Range`]
     pub ranges: bool,
     /// a column received values from several places (`copy_to`, the keys of a flattened object): the values
@@ -401,9 +403,33 @@ impl GeoPts {
 /// objects — the multi-value structures, then — only when it has vectors or nested objects — the directory of
 /// its vector file, then — only when it has nested objects — the directory of their tables. Files written
 /// before these existed simply end earlier.
+#[cfg(test)]
 fn encode_meta(meta: &SegMeta, multi: &MultiCols, vectors: &[VecDir], nested: &[NestedTable]) -> EsResult<Vec<u8>> {
+    encode_meta_r(meta, multi, vectors, nested, &HashMap::new())
+}
+
+/// The meta file with `_routing` values: a last section, after all the optional ones (written empty).
+fn encode_meta_r(
+    meta: &SegMeta,
+    multi: &MultiCols,
+    vectors: &[VecDir],
+    nested: &[NestedTable],
+    routing: &HashMap<u32, Arc<str>>,
+) -> EsResult<Vec<u8>> {
     let e = |e: bincode::Error| EsError::new(500, "exception", e.to_string());
     let mut out = bincode::serialize(meta).map_err(e)?;
+    if !routing.is_empty() {
+        let mut cols: Vec<(u32, &MultiCol)> = multi.iter().map(|(c, m)| (*c, &**m)).collect();
+        cols.sort_by_key(|c| c.0);
+        out.extend(bincode::serialize(&cols).map_err(e)?);
+        out.extend(bincode::serialize(vectors).map_err(e)?);
+        let dirs: Vec<&NestedDir> = nested.iter().map(|t| &t.dir).collect();
+        out.extend(bincode::serialize(&dirs).map_err(e)?);
+        let mut rs: Vec<(u32, &str)> = routing.iter().map(|(r, v)| (*r, &**v)).collect();
+        rs.sort_unstable();
+        out.extend(bincode::serialize(&rs).map_err(e)?);
+        return Ok(out);
+    }
     if !multi.is_empty() || !vectors.is_empty() || !nested.is_empty() {
         let mut cols: Vec<(u32, &MultiCol)> = multi.iter().map(|(c, m)| (*c, &**m)).collect();
         cols.sort_by_key(|c| c.0);
@@ -419,7 +445,14 @@ fn encode_meta(meta: &SegMeta, multi: &MultiCols, vectors: &[VecDir], nested: &[
     Ok(out)
 }
 
+#[cfg(test)]
 fn decode_meta(raw: &[u8], base: &str) -> EsResult<(SegMeta, MultiCols, Vec<VecDir>, Vec<NestedDir>)> {
+    decode_meta_r(raw, base).map(|(a, b, c, d, _)| (a, b, c, d))
+}
+
+type Decoded = (SegMeta, MultiCols, Vec<VecDir>, Vec<NestedDir>, HashMap<u32, Arc<str>>);
+
+fn decode_meta_r(raw: &[u8], base: &str) -> EsResult<Decoded> {
     let bad = |e: bincode::Error| EsError::new(500, "corrupt_index_exception", format!("segment meta [{base}]: {e}"));
     let mut cur = std::io::Cursor::new(raw);
     let meta: SegMeta = bincode::deserialize_from(&mut cur).map_err(bad)?;
@@ -445,7 +478,12 @@ fn decode_meta(raw: &[u8], base: &str) -> EsResult<(SegMeta, MultiCols, Vec<VecD
     if (cur.position() as usize) < raw.len() {
         nested = bincode::deserialize_from(&mut cur).map_err(bad)?;
     }
-    Ok((meta, multi, vectors, nested))
+    let mut routing = HashMap::new();
+    if (cur.position() as usize) < raw.len() {
+        let rs: Vec<(u32, String)> = bincode::deserialize_from(&mut cur).map_err(bad)?;
+        routing = rs.into_iter().map(|(r, v)| (r, Arc::from(v))).collect();
+    }
+    Ok((meta, multi, vectors, nested, routing))
 }
 
 #[derive(Clone, Debug)]
@@ -614,6 +652,8 @@ pub struct Seg {
     src_blocks: Vec<(u64, u32, u32)>,
     src_path: String,
     pub ignored: HashMap<u32, Vec<String>>,
+    /// `_routing` of the rows written with one
+    pub routing: HashMap<u32, Arc<str>>,
     /// geo_shape: rings per row, by field path.
     pub shapes: HashMap<String, Arc<Vec<Option<Arc<Vec<Vec<Vec<(f64, f64)>>>>>>>>,
     /// further values of multi-valued columns (empty for most segments)
@@ -1719,7 +1759,32 @@ impl Index {
                         .get(&path)
                         .map(|f| (Some(f.ty.clone()), f.declared.as_deref() == Some("completion")))
                         .unwrap_or((None, false));
+                    let declared = self.mapping().get(&path).and_then(|f| f.declared.clone());
+                    // a plain scalar field cannot take an object: its conversion raises the error
+                    let scalar = declared.as_deref().is_none_or(|d| {
+                        matches!(d, "scaled_float" | "wildcard" | "constant_keyword" | "unsigned_long")
+                    }) && ty.as_ref().is_some_and(|t| {
+                        t.is_text()
+                            || t.is_keyword_column()
+                            || t.is_integer()
+                            || t.is_float()
+                            || matches!(t, FType::Date { .. } | FType::Boolean)
+                    });
+                    if scalar && ty.as_ref().is_some_and(|t| t.is_text()) {
+                        let typ =
+                            declared.unwrap_or_else(|| ty.as_ref().map(|t| t.name().to_string()).unwrap_or_default());
+                        return Err(EsError::doc_field(
+                            &path,
+                            &typ,
+                            v,
+                            EsError::illegal(format!(
+                                "Expected text at {} but found START_OBJECT",
+                                crate::error::DOC_START
+                            )),
+                        ));
+                    }
                     if !completion
+                        && !scalar
                         && !matches!(
                             ty,
                             Some(
@@ -2149,11 +2214,79 @@ impl Index {
                 } else {
                     x
                 };
-                let bad = |t: &str| {
-                    EsError::document_parsing(format!(
-                        "[1:1] failed to parse field [{}] of type [{t}] in document",
-                        def.path
-                    ))
+                let tname = def.declared.clone().unwrap_or_else(|| def.ty.name().to_string());
+                let fail = |cause: EsError| match (x, &def.ty) {
+                    // a number is read as the field's float type first
+                    (J::Number(n), FType::Float | FType::HalfFloat)
+                        if def.scaling.is_none() && n.as_i64().is_none() =>
+                    {
+                        let f = n.as_f64().unwrap_or(0.0) as f32;
+                        let shown = if f.is_infinite() {
+                            "Infinity".to_string()
+                        } else {
+                            crate::esql::jd(f as f64)
+                        };
+                        EsError::doc_field_shown(&def.path, &tname, x, &shown, cause)
+                    }
+                    _ => EsError::doc_field(&def.path, &tname, x, cause),
+                };
+                // (the cause Elasticsearch gives for a value of the wrong kind)
+                let bad = |_: &str| {
+                    fail(match x {
+                        J::Object(_) | J::Array(_) if def.ty.is_keyword_column() => EsError::illegal(format!(
+                            "Expected text at {} but found START_OBJECT",
+                            crate::error::DOC_START
+                        )),
+                        J::Object(_) | J::Array(_) if matches!(def.ty, FType::Date { .. }) => {
+                            EsError::illegal("Cannot parse object or array as a date value")
+                        }
+                        J::Object(_) | J::Array(_)
+                            if (def.ty.is_integer() || def.ty.is_float()) && !matches!(def.ty, FType::Boolean) =>
+                        {
+                            if def.scaling.is_some() {
+                                EsError::jackson(
+                                    "json_parse_exception",
+                                    "Current token (START_OBJECT) not numeric, can not use numeric value accessors",
+                                )
+                            } else {
+                                EsError::illegal("Cannot parse object as number")
+                            }
+                        }
+                        J::Object(_) | J::Array(_) if matches!(def.ty, FType::Boolean) => EsError::jackson(
+                            "json_parse_exception",
+                            "Current token (START_OBJECT) not of boolean type",
+                        ),
+                        J::Bool(b) => EsError::jackson(
+                            "json_parse_exception",
+                            &format!(
+                                "Current token (VALUE_{}) not numeric, can not use numeric value accessors",
+                                if *b { "TRUE" } else { "FALSE" }
+                            ),
+                        ),
+                        J::String(t) if matches!(def.ty, FType::Ip) => {
+                            EsError::illegal(format!("'{t}' is not an IP string literal."))
+                        }
+                        J::String(t) if matches!(def.ty, FType::Boolean) => EsError::illegal(format!(
+                            "Failed to parse value [{t}] as only [true] or [false] are allowed."
+                        )),
+                        J::String(t) if matches!(def.ty, FType::Date { .. }) => {
+                            let fmt = match &def.ty {
+                                FType::Date { format } if !format.is_empty() => format.clone(),
+                                _ => "strict_date_optional_time||epoch_millis".to_string(),
+                            };
+                            let mut e =
+                                EsError::illegal(format!("failed to parse date field [{t}] with format [{fmt}]"));
+                            e.extra.push((
+                                "caused_by".into(),
+                                serde_json::json!({"type": "date_time_parse_exception", "reason": "Failed to parse with all enclosed parsers"}),
+                            ));
+                            e
+                        }
+                        J::String(t) => {
+                            EsError::new(400, "number_format_exception", format!("For input string: \"{t}\""))
+                        }
+                        _ => EsError::illegal(format!("cannot parse [{x}]")),
+                    })
                 };
                 // a count of tokens instead of the value itself
                 if let Some(analyzer) = &def.token_count {
@@ -2187,8 +2320,71 @@ impl Index {
                             _ => return Err(bad("version")),
                         },
                         t if t.is_integer() && !matches!(t, FType::Date { .. } | FType::Boolean) => {
+                            let (lo, hi, an, java) = match t {
+                                FType::Integer => (
+                                    i32::MIN as f64,
+                                    i32::MAX as f64,
+                                    "an integer",
+                                    "int (-2147483648 - 2147483647)",
+                                ),
+                                FType::Short => (i16::MIN as f64, i16::MAX as f64, "a short", "Java short"),
+                                FType::Byte => (i8::MIN as f64, i8::MAX as f64, "a byte", ""),
+                                _ => (
+                                    -9.223372036854776e18,
+                                    9.223372036854776e18,
+                                    "a long",
+                                    "long (-9223372036854775808 - 9223372036854775807)",
+                                ),
+                            };
+                            let unsigned = def.declared.as_deref() == Some("unsigned_long");
                             let n = match x {
-                                J::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f.trunc() as i64)),
+                                J::Number(n) if unsigned => n.as_i64().or_else(|| n.as_f64().map(|f| f.trunc() as i64)),
+                                J::Number(n) => {
+                                    let f = n.as_i64().map(|i| i as f64).or_else(|| n.as_f64()).unwrap_or(f64::NAN);
+                                    let exact_long = n.as_i64().is_some();
+                                    let out = if exact_long && !matches!(t, FType::Integer | FType::Short | FType::Byte)
+                                    {
+                                        false
+                                    } else {
+                                        !(f.trunc() >= lo && f.trunc() <= hi)
+                                            || (!exact_long && f.trunc() >= hi && hi > 1e18)
+                                    };
+                                    if out {
+                                        return Err(fail(if java.is_empty() {
+                                            EsError::illegal(format!("Value [{n}] is out of range for {an}"))
+                                        } else {
+                                            EsError::jackson(
+                                                "input_coercion_exception",
+                                                &format!("Numeric value ({n}) out of range of {java}"),
+                                            )
+                                        }));
+                                    }
+                                    n.as_i64().or_else(|| n.as_f64().map(|f| f.trunc() as i64))
+                                }
+                                J::String(s) if !unsigned => {
+                                    let v = s.trim();
+                                    let f = v.parse::<i64>().ok().map(|i| i as f64).or_else(|| {
+                                        v.parse::<f64>().ok().filter(|f| {
+                                            f.is_finite()
+                                                && !v.contains(|c: char| c.is_alphabetic() && c != 'e' && c != 'E')
+                                        })
+                                    });
+                                    match f {
+                                        None => None,
+                                        Some(f)
+                                            if !(f.trunc() >= lo && f.trunc() <= hi)
+                                                || (v.parse::<i64>().is_err() && f.trunc() >= hi && hi > 1e18) =>
+                                        {
+                                            return Err(fail(EsError::illegal(format!(
+                                                "Value [{v}] is out of range for {an}"
+                                            ))))
+                                        }
+                                        Some(_) => v
+                                            .parse::<i64>()
+                                            .ok()
+                                            .or_else(|| v.parse::<f64>().ok().map(|f| f.trunc() as i64)),
+                                    }
+                                }
                                 J::String(s) => s
                                     .trim()
                                     .parse::<i64>()
@@ -2206,7 +2402,33 @@ impl Index {
                             _ => return Err(bad("boolean")),
                         }),
                         t if t.is_float() => {
-                            let f = json_f64(x).ok_or_else(|| bad(t.name()))?;
+                            let f = match x {
+                                J::String(v) if matches!(v.trim(), "NaN" | "Infinity" | "-Infinity") => {
+                                    return Err(fail(EsError::illegal(format!(
+                                        "[{}] supports only finite values, but got [{}]",
+                                        tname,
+                                        v.trim()
+                                    ))))
+                                }
+                                _ => json_f64(x).ok_or_else(|| bad(t.name()))?,
+                            };
+                            let narrowed = match t {
+                                FType::Float => f as f32 as f64,
+                                FType::HalfFloat if f.abs() > 65504.0 => f64::INFINITY,
+                                _ => f,
+                            };
+                            if !narrowed.is_finite() || !f.is_finite() {
+                                let shown = if matches!(t, FType::HalfFloat) && f.is_finite() {
+                                    crate::esql::jd(f as f32 as f64)
+                                } else if f.is_nan() {
+                                    "NaN".into()
+                                } else {
+                                    "Infinity".into()
+                                };
+                                return Err(fail(EsError::illegal(format!(
+                                    "[{tname}] supports only finite values, but got [{shown}]"
+                                ))));
+                            }
                             Val::F(match t {
                                 FType::Float => f as f32 as f64,
                                 FType::HalfFloat => f as f32 as f64,
@@ -2488,6 +2710,31 @@ impl Index {
     }
 
     /// Current (including not yet published) document version: (source, seq_no, version) — for update and GET.
+    /// The `_routing` a document was written with.
+    pub fn get_routing(&self, id: &str) -> Option<Arc<str>> {
+        let shard = &self.shards[util::shard_for_id(id, self.shard_count()) as usize];
+        let w = shard.write.lock().ok()?;
+        match w.ids.get(id).copied()? {
+            IdEntry {
+                loc: Some(Loc::Pending(i)),
+                ..
+            } => w.pending_doc(i)?.doc.routing.as_deref().map(Arc::from),
+            IdEntry {
+                loc: Some(Loc::Seg(s, r)),
+                ..
+            } => {
+                if let Some(st) = w.flushed.iter().find(|x| x.seg.id == s) {
+                    return st.seg.routing.get(&r).cloned();
+                }
+                drop(w);
+                let snap = shard.snapshot();
+                let st = snap.segs.iter().find(|x| x.seg.id == s)?;
+                st.seg.routing.get(&r).cloned()
+            }
+            _ => None,
+        }
+    }
+
     pub fn get_doc(&self, id: &str, realtime: bool) -> EsResult<Option<(Arc<[u8]>, u64, u64)>> {
         let sh = util::shard_for_id(id, self.shard_count());
         let shard = &self.shards[sh as usize];
@@ -3012,9 +3259,13 @@ impl Index {
         }
         sw.finish()?;
         let mut ignored = HashMap::new();
+        let mut routing = HashMap::new();
         for (row, &(si, r)) in rows.iter().enumerate() {
             if let Some(v) = segs[si as usize].seg.ignored.get(&r) {
                 ignored.insert(row as u32, v.clone());
+            }
+            if let Some(v) = segs[si as usize].seg.routing.get(&r) {
+                routing.insert(row as u32, v.clone());
             }
         }
         // (nested objects have neither an `_id` nor a version of their own)
@@ -3040,7 +3291,7 @@ impl Index {
             ignored: ignored.clone(),
             shapes: shapes.clone(),
         };
-        let mb = encode_meta(&meta, &multi, &vectors, &nested)?;
+        let mb = encode_meta_r(&meta, &multi, &vectors, &nested, &routing)?;
         let mut mw = self.storage.create(&file("meta"))?;
         mw.write_all(&mb)?;
         mw.finish()?;
@@ -3058,6 +3309,7 @@ impl Index {
             src_blocks,
             src_path,
             ignored,
+            routing,
             shapes,
             multi,
             vectors,
@@ -3311,7 +3563,11 @@ impl Index {
         }
         sw.finish()?;
         let mut ignored = HashMap::new();
+        let mut routing = HashMap::new();
         for (row, &i) in order.iter().enumerate() {
+            if let Some(r) = &docs[i].doc.routing {
+                routing.insert(row as u32, Arc::from(r.as_str()));
+            }
             if !docs[i].doc.ignored.is_empty() {
                 let mut v = docs[i].doc.ignored.clone();
                 v.sort();
@@ -3338,7 +3594,7 @@ impl Index {
             ignored: ignored.clone(),
             shapes: shapes.clone(),
         };
-        let mb = encode_meta(&meta, &multi, &vectors, &nested)?;
+        let mb = encode_meta_r(&meta, &multi, &vectors, &nested, &routing)?;
         let mut mw = self.storage.create(&file("meta"))?;
         mw.write_all(&mb)?;
         mw.finish()?;
@@ -3354,6 +3610,7 @@ impl Index {
             src_blocks,
             src_path,
             ignored,
+            routing,
             shapes,
             multi,
             vectors,
@@ -3992,7 +4249,7 @@ impl Index {
         let raw = self
             .storage
             .read_at(&file("meta"), 0, self.storage.size(&file("meta"))? as usize)?;
-        let (m, multi, vectors, dirs) = decode_meta(&raw, base)?;
+        let (m, multi, vectors, dirs, routing) = decode_meta_r(&raw, base)?;
         if !vectors.is_empty() {
             self.has_vectors.store(true, Ordering::Relaxed);
         }
@@ -4020,6 +4277,7 @@ impl Index {
             src_blocks: m.src_blocks,
             src_path: file("src"),
             ignored: m.ignored,
+            routing,
             shapes: m.shapes,
             multi,
             vectors,

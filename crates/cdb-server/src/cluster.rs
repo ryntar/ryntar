@@ -2943,7 +2943,7 @@ fn shard_bulk(n: &Node, b: &J) -> EsResult<J> {
         let cas: Option<(u64, u64)> = serde_json::from_value(o["cas"].clone()).unwrap_or(None);
         let res: EsResult<(crate::index::OpOutcome, u16)> = (|| match action {
             "index" | "create" => {
-                let (_, out) = srv.do_index(&index, Some(id.clone()), &src, action == "create", cas)?;
+                let (_, out) = srv.do_index(&index, Some(id.clone()), &src, action == "create", cas, None)?;
                 let st = if matches!(out.result, crate::index::OpResult::Created) {
                     201
                 } else {

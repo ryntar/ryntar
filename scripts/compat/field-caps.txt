@@ -19,3 +19,6 @@ GET /fc*/_field_caps?fields=k,t&types=keyword
 GET /fc*/_field_caps?fields=_*
 POST /fc*/_field_caps {"fields":["k","t*"],"filters":"-multifield"}
 GET /fc*/_field_caps?fields=*
+!DELETE /fc1
+!DELETE /fc2
+!DELETE /fc3

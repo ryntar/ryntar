@@ -1,0 +1,174 @@
+//! Places in a document's JSON text, for the `[line:col]` of the errors Elasticsearch raises while it parses
+//! a document: the parser stands on the value that failed (its first token, or the closing bracket of an
+//! object or array, which the parser has read through).
+
+use serde_json::Value as J;
+
+/// The place of the first value at the dotted `path` (arrays are transparent) that equals `want`: (line and
+/// column of where the parser stands after reading it, line and column where it starts
+/// (and right after it).
+pub fn locate3(raw: &[u8], path: &str, want: &J) -> Option<((usize, usize), (usize, usize), (usize, usize))> {
+    let text = std::str::from_utf8(raw).ok()?;
+    let mut s = Scan {
+        b: text.as_bytes(),
+        i: 0,
+        path,
+        want,
+        found: None,
+    };
+    s.ws();
+    s.value("", false);
+    s.found
+        .map(|(end, start, after)| (lc(text, end), lc(text, start), lc(text, after)))
+}
+
+/// Line and column (from 1, counted in characters) of a byte offset.
+fn lc(text: &str, at: usize) -> (usize, usize) {
+    let before = &text[..at.min(text.len())];
+    let line = 1 + before.matches('\n').count();
+    let col = 1 + before.rsplit('\n').next().map_or(0, |l| l.chars().count());
+    (line, col)
+}
+
+struct Scan<'a> {
+    b: &'a [u8],
+    i: usize,
+    path: &'a str,
+    want: &'a J,
+    found: Option<(usize, usize, usize)>,
+}
+
+impl Scan<'_> {
+    fn ws(&mut self) {
+        while self.i < self.b.len() && self.b[self.i].is_ascii_whitespace() {
+            self.i += 1;
+        }
+    }
+
+    fn string(&mut self) -> String {
+        let start = self.i;
+        self.i += 1;
+        while self.i < self.b.len() {
+            match self.b[self.i] {
+                b'\\' => self.i += 2,
+                b'"' => {
+                    self.i += 1;
+                    break;
+                }
+                _ => self.i += 1,
+            }
+        }
+        serde_json::from_slice::<String>(&self.b[start..self.i.min(self.b.len())]).unwrap_or_default()
+    }
+
+    /// Reads one value at `path`; `in_array` — an element of an array.
+    fn value(&mut self, path: &str, _in_array: bool) {
+        let start = self.i;
+        let Some(&c) = self.b.get(self.i) else { return };
+        let end;
+        match c {
+            b'{' => {
+                self.i += 1;
+                loop {
+                    self.ws();
+                    match self.b.get(self.i) {
+                        Some(b'}') | None => break,
+                        Some(b',') => {
+                            self.i += 1;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    let k = self.string();
+                    self.ws();
+                    self.i += 1; // ':'
+                    self.ws();
+                    let p = if path.is_empty() { k } else { format!("{path}.{k}") };
+                    self.value(&p, false);
+                }
+                end = self.i;
+                self.i += 1;
+            }
+            b'[' => {
+                self.i += 1;
+                loop {
+                    self.ws();
+                    match self.b.get(self.i) {
+                        Some(b']') | None => break,
+                        Some(b',') => {
+                            self.i += 1;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    self.value(path, true);
+                }
+                end = self.i;
+                self.i += 1;
+            }
+            b'"' => {
+                self.string();
+                end = start;
+            }
+            _ => {
+                while self.i < self.b.len()
+                    && !matches!(self.b[self.i], b',' | b'}' | b']')
+                    && !self.b[self.i].is_ascii_whitespace()
+                {
+                    self.i += 1;
+                }
+                end = start;
+            }
+        }
+        if self.found.is_none() && path == self.path {
+            let got: Option<J> = serde_json::from_slice(&self.b[start..self.i.min(self.b.len())]).ok();
+            if got.as_ref() == Some(self.want) {
+                // (on an object or array the parser stands on its opening bracket)
+                let after = if matches!(c, b'{' | b'[') { start + 1 } else { self.i };
+                self.found = Some((end, start, after));
+            }
+        }
+    }
+}
+
+/// A value as Java prints it (`Object.toString` of what the parser made of it): maps as `{k=v, ...}`, lists
+/// as `[a, b]`, doubles with an exponent as `1.5E30`.
+pub fn preview(v: &J) -> String {
+    match v {
+        J::String(s) => s.clone(),
+        J::Null => "null".into(),
+        J::Bool(b) => b.to_string(),
+        J::Number(n) => match (n.as_i64(), n.as_u64(), n.as_f64()) {
+            (Some(i), _, _) => i.to_string(),
+            (_, Some(u), _) => u.to_string(),
+            (_, _, Some(f)) => crate::esql::jd(f),
+            _ => n.to_string(),
+        },
+        J::Array(a) => format!("[{}]", a.iter().map(preview).collect::<Vec<_>>().join(", ")),
+        J::Object(o) => format!(
+            "{{{}}}",
+            o.iter()
+                .map(|(k, x)| format!("{k}={}", preview(x)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn places() {
+        let at = |raw: &str, p: &str, v: J| locate3(raw.as_bytes(), p, &v).map(|x| x.0);
+        assert_eq!(at(r#"{"a":1, "n":"abc"}"#, "n", json!("abc")), Some((1, 13)));
+        assert_eq!(at(r#"{"o":{"d":"xx"}}"#, "o.d", json!("xx")), Some((1, 11)));
+        assert_eq!(at(r#"{"o.d":"xx"}"#, "o.d", json!("xx")), Some((1, 8)));
+        assert_eq!(at(r#"{"n":[1,"x"]}"#, "n", json!("x")), Some((1, 9)));
+        assert_eq!(at(r#"{"n":{"x":1}}"#, "n", json!({"x":1})), Some((1, 12)));
+        assert_eq!(at("{\n  \"n\": \"abc\"\n}", "n", json!("abc")), Some((2, 8)));
+        assert_eq!(preview(&json!({"a": 1, "b": [1, "x"]})), "{a=1, b=[1, x]}");
+    }
+}

@@ -155,3 +155,4 @@ POST /er/_search {\n  "query": {\n    "matc": {}\n  }\n}
 POST /er/_count {"query":{"match":{"t":{"bogus":1}}}}
 POST /er/_count {"size":3}
 POST /er/_count {"query":{"bad_query":{}}}
+!DELETE /er

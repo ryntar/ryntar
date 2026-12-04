@@ -20,6 +20,7 @@ mod decfmt;
 mod dictseg;
 mod dmname;
 mod docapi;
+mod docpos;
 mod eql;
 mod error;
 mod esql;

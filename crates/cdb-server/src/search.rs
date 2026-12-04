@@ -3236,6 +3236,11 @@ pub(crate) fn fetch_in(
         } else if req.stored != Stored::Nothing {
             h.insert("_id".into(), J::String(st.seg.ids[c.row as usize].to_string()));
         }
+        let routing = if nest.is_none() {
+            st.seg.routing.get(&c.row).cloned()
+        } else {
+            None
+        };
         if req.version || req.seq_no {
             let (version, seq) = match nest {
                 Some(level) => level.version(st, c.row),
@@ -3250,6 +3255,9 @@ pub(crate) fn fetch_in(
             }
         }
         h.insert("_score".into(), if scored { score_json(c.score) } else { J::Null });
+        if let Some(r) = routing {
+            h.insert("_routing".into(), J::String(r.to_string()));
+        }
         if let Some(ig) = st.seg.ignored.get(&c.row) {
             h.insert("_ignored".into(), json!(ig));
         }

@@ -18,3 +18,4 @@ POST /rf/_doc/9 {"pr":[1,2]}
 POST /rf/_doc/9 {"pr":"abc"}
 POST /rf/_search {"size":0,"aggs":{"m":{"max":{"field":"pr"}}}}
 POST /rf/_search {"sort":[{"pr":"desc"}]}
+!DELETE /rf

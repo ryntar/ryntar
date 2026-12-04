@@ -63,3 +63,4 @@ POST /q/_search {"query": {"query_string": {"query": "~", "default_field": "t"}}
 POST /q/_search {"query": {"query_string": {"query": "^", "default_field": "t"}}}
 POST /q/_search {"query": {"query_string": {"query": "a:*:b", "default_field": "t"}}}
 POST /q/_search {"query": {"query_string": {"query": "\"a\" \"b", "default_field": "t"}}}
+!DELETE /q

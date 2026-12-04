@@ -148,10 +148,13 @@ Left: `t_test` (the t distribution of commons-math is hard to match to the bit).
   `max_children`), `has_parent` (`score`), `parent_id`, rewritten on the coordinator over at most 10,000 inner
   matches (more is refused). Refused: `inner_hits`, the `children` / `parent` aggregations. Differences: the
   hidden `<field>#<parent>` field holds only children's parent ids (Elasticsearch adds each parent's own id,
-  so `parent_id` scores can differ); custom routing is not stored, so hits have no `_routing`. `rank_features` is done
+  so `parent_id` scores can differ). `_routing` is stored per document since 2026-12-04 (a last section of the
+  segment meta file; hits and GET show it; replicas of a cluster do not get it yet). `rank_features` is done
   (2026-12-03, `scripts/compat/rank-features-histogram.txt`: each feature is a hidden `rank_feature` field).
   `histogram` in part: validated and kept in `_source`, `exists` works, other queries refused as in ES;
-  its aggregations and sorting are refused. Indexing errors of both report position `[1:1]`. `rank_feature` is done (2026-12-03,
+  its aggregations and sorting are refused. Indexing errors of both report position `[1:1]` (the common field
+  errors give the place, the id and the preview since 2026-12-04: `docpos.rs`, `scripts/compat/doc-errors.txt`;
+  integer types check their range and float types finite values; an object in a scalar field is refused). `rank_feature` is done (2026-12-03,
   `scripts/compat/rank-feature.txt`): the `rank_feature` query with `saturation` (default pivot from the
   shard), `log`, `sigmoid`, `linear`, `positive_score_impact: false`, the value checks at indexing, sorting
   and aggregations refused as in Elasticsearch. `version` is done (2026-12-03, `version.rs`,

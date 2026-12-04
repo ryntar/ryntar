@@ -17,4 +17,10 @@ GET /jq/_count {"query":{"bool":{"must_not":[{"has_child":{"type":"a","query":{"
 GET /jq/_search {"query":{"has_child":{"type":"q","query":{"match_all":{}}}}}
 GET /jq/_search {"query":{"has_parent":{"parent_type":"a","query":{"match_all":{}}}}}
 GET /jq/_mapping
+GET /jq/_doc/3?routing=1
+POST /jq/_update/3?routing=1&refresh=true {"doc":{"t":"x is fine"}}
+GET /jq/_doc/3?routing=1
+POST /jq/_flush
+POST /jq/_forcemerge?max_num_segments=1
+GET /jq/_search {"query":{"ids":{"values":["3"]}},"_source":false}
 !DELETE /jq

@@ -1460,6 +1460,7 @@ impl Server {
         src: &[u8],
         create: bool,
         if_seq: Option<(u64, u64)>,
+        routing: Option<&str>,
     ) -> EsResult<(String, crate::index::OpOutcome)> {
         let parsed: J = serde_json::from_slice(src)
             .map_err(|e| EsError::document_parsing(format!("[1:{}] failed to parse: {e}", e.column())))?;
@@ -1468,8 +1469,12 @@ impl Server {
                 "[1:1] failed to parse: root must be an object",
             ));
         }
-        let doc = index.parse_doc(&parsed)?;
         let id = id.unwrap_or_else(util::new_id);
+        let mut doc = index.parse_doc(&parsed).map_err(|mut e| {
+            e.fill_doc(Some(src), &id);
+            e
+        })?;
+        doc.routing = routing.map(String::from);
         if id.len() > 512 {
             return Err(EsError::illegal(format!(
                 "id [{id}] is too long, must be no longer than 512 bytes but was: {}",
@@ -1542,7 +1547,9 @@ impl Server {
         match outcome {
             crate::painless::Outcome::Index(src) => {
                 let bytes = serde_json::to_vec(&src).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
-                let parsed = index.parse_doc(&src)?;
+                let mut parsed = index.parse_doc(&src)?;
+                // (an update keeps the routing of the document)
+                parsed.routing = index.get_routing(id).map(|r| r.to_string());
                 let mut o = index.index_doc(id.to_string(), Arc::from(bytes), parsed, based_on.is_none(), based_on)?;
                 if o.version > 1 {
                     o.result = OpResult::Updated;
@@ -1708,7 +1715,9 @@ impl Server {
             }
         };
         let bytes = serde_json::to_vec(&merged).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
-        let parsed = index.parse_doc(&merged)?;
+        let mut parsed = index.parse_doc(&merged)?;
+        // (an update keeps the routing of the document)
+        parsed.routing = index.get_routing(id).map(|r| r.to_string());
         let mut o = index.index_doc(id.to_string(), Arc::from(bytes), parsed, based_on.is_none(), based_on)?;
         if o.version > 1 {
             o.result = OpResult::Updated;
@@ -1746,7 +1755,7 @@ impl Server {
             Option<(u64, u64)>,
         );
         let mut ops: Vec<Op> = Vec::new();
-        let mut routed: Vec<bool> = Vec::new();
+        let mut routings: Vec<Option<String>> = Vec::new();
         // (position of the action, its `pipeline`)
         let mut op_pipelines: Vec<(usize, String)> = Vec::new();
         // documents rewritten by a pipeline: (index, id, source); the actions borrow the sources from here
@@ -1787,7 +1796,12 @@ impl Server {
             if let Some(p) = m.get("pipeline").and_then(|x| x.as_str()) {
                 op_pipelines.push((ops.len(), p.to_string()));
             }
-            routed.push(m.get("routing").or(m.get("_routing")).is_some() || req.param("routing").is_some());
+            routings.push(
+                m.get("routing")
+                    .or(m.get("_routing"))
+                    .map(|r| r.as_str().map(String::from).unwrap_or_else(|| r.to_string()))
+                    .or_else(|| req.param("routing").map(String::from)),
+            );
             ops.push((action.clone(), idx, id, src, retry, Self::cas_meta(m)?));
         }
         // ingest pipelines: named in the request, in an action, or set on an index. Most requests have none,
@@ -1856,8 +1870,16 @@ impl Server {
                                     "[1:1] failed to parse: root must be an object",
                                 ));
                             }
-                            crate::join::routing_check(&index, &v, routed[i])?;
-                            Some(index.parse_doc(&v)?)
+                            crate::join::routing_check(&index, &v, routings[i].is_some()).map_err(|mut e| {
+                                e.fill_doc(Some(s), ops[i].2.as_deref().unwrap_or(""));
+                                e
+                            })?;
+                            let mut d = index.parse_doc(&v).map_err(|mut e| {
+                                e.fill_doc(Some(s), ops[i].2.as_deref().unwrap_or(""));
+                                e
+                            })?;
+                            d.routing = routings[i].clone();
+                            Some(d)
                         }
                         _ => None,
                     };
@@ -2027,7 +2049,13 @@ impl Server {
             Some(rewritten.as_deref().unwrap_or(&req.body)),
         )?;
         if let Ok(doc) = serde_json::from_slice::<J>(rewritten.as_deref().unwrap_or(&req.body)) {
-            crate::join::routing_check(&index, &doc, req.param("routing").is_some())?;
+            crate::join::routing_check(&index, &doc, req.param("routing").is_some()).map_err(|mut e| {
+                e.fill_doc(
+                    Some(rewritten.as_deref().unwrap_or(&req.body)),
+                    target.1.as_deref().unwrap_or(""),
+                );
+                e
+            })?;
         }
         let (id, o) = self.do_index(
             &index,
@@ -2035,6 +2063,7 @@ impl Server {
             rewritten.as_deref().unwrap_or(&req.body),
             create,
             Self::cas_param(req)?,
+            req.param("routing"),
         )?;
         self.after_write(req, std::slice::from_ref(&index))?;
         let mut b = Self::item_ok(&index, &id, &o, 0, Self::forced(req));
@@ -2116,7 +2145,12 @@ impl Server {
                     },
                     _ => search::SourceFilter::All,
                 };
-                let mut b = json!({"_index": index.name, "_id": id, "_version": ver, "_seq_no": seq, "_primary_term": 1, "found": true});
+                let mut b =
+                    json!({"_index": index.name, "_id": id, "_version": ver, "_seq_no": seq, "_primary_term": 1});
+                if let Some(r) = index.get_routing(id) {
+                    b["_routing"] = J::String(r.to_string());
+                }
+                b["found"] = J::Bool(true);
                 // an index with vector fields returns `_source` without them, or with them read back
                 let vectors = if index.has_vectors.load(std::sync::atomic::Ordering::Relaxed) {
                     let exclude = req.param("_source_exclude_vectors").map(|x| x == "true");

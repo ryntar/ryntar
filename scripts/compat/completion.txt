@@ -9,3 +9,4 @@ POST /cs/_search {"suggest":{"x":{"text":"nine i","completion":{"field":"s"}}}}
 POST /cs/_search {"size":0,"suggest":{"x":{"prefix":"zzz","completion":{"field":"s"}}}}
 POST /cs/_search {"query":{"term":{"t":"a"}},"suggest":{"x":{"prefix":"ne","completion":{"field":"s"}},"y":{"prefix":"nirvana l","completion":{"field":"s"}}}}
 POST /cs/_doc/9 {"s":{"input":"x","weight":-1}}
+!DELETE /cs

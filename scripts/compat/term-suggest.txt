@@ -7,3 +7,4 @@ POST /ts/_search {"suggest":{"s":{"text":"brpwn","term":{"field":"b","sort":"fre
 POST /ts/_search {"suggest":{"text":"Brown Bera","a":{"term":{"field":"b","suggest_mode":"popular"}},"c":{"term":{"field":"b","max_edits":1,"prefix_length":0}}}}
 POST /ts/_search {"suggest":{"s":{"text":"fox","term":{"field":"b","min_word_length":2}}}}
 POST /ts/_search {"suggest":{"s":{"text":"quikc","term":{"field":"b","bogus":1}}}}
+!DELETE /ts

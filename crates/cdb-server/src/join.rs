@@ -71,8 +71,10 @@ pub fn check_mapping(path: &str, v: &J) -> EsResult<()> {
     Ok(())
 }
 
-fn doc_error(why: String) -> EsError {
-    let mut e = EsError::document_parsing(format!("[1:1] failed to parse: {why}"));
+/// A document parsing error about the join value `v` of field `path` (placed in the document's text later).
+fn doc_error(why: String, path: &str, v: &J) -> EsError {
+    let mut e = EsError::document_parsing(format!("[{}] failed to parse: {why}", crate::error::DOC_POS));
+    e.doc_at = Some(Box::new((path.to_string(), v.clone())));
     e.extra
         .push(("caused_by".into(), J::Object(EsError::illegal(why).cause())));
     e
@@ -95,20 +97,36 @@ pub fn values(def: &FieldDef, v: &J) -> EsResult<(String, Option<(String, String
             });
             (name, parent)
         }
-        _ => return Err(doc_error(format!("join field [{field}] must be a string or an object"))),
+        _ => {
+            return Err(doc_error(
+                format!("join field [{field}] must be a string or an object"),
+                field,
+                v,
+            ))
+        }
     };
     let rels = relations(def);
     let parent_of = rels.iter().find(|(_, c)| *c == name).map(|(p, _)| p.clone());
     let is_parent = rels.iter().any(|(p, _)| *p == name);
     if parent_of.is_none() && !is_parent {
-        return Err(doc_error(format!("unknown join name [{name}] for field [{field}]")));
+        return Err(doc_error(
+            format!("unknown join name [{name}] for field [{field}]"),
+            field,
+            v,
+        ));
     }
     match (parent_of, parent) {
         (Some(p), Some(id)) => Ok((name, Some((format!("{field}#{p}"), id)))),
-        (Some(_), None) => Err(doc_error(format!("[parent] is missing for join field [{field}]"))),
-        (None, Some(_)) => Err(doc_error(format!(
-            "[parent] is not allowed for join field [{field}] of relation [{name}]: it has no parent"
-        ))),
+        (Some(_), None) => Err(doc_error(
+            format!("[parent] is missing for join field [{field}]"),
+            field,
+            v,
+        )),
+        (None, Some(_)) => Err(doc_error(
+            format!("[parent] is not allowed for join field [{field}] of relation [{name}]: it has no parent"),
+            field,
+            v,
+        )),
         (None, None) => Ok((name, None)),
     }
 }
@@ -126,7 +144,11 @@ pub fn routing_check(index: &Index, doc: &J, routed: bool) -> EsResult<()> {
             .and_then(|n| n.as_str())
             .is_some_and(|n| relations(f).iter().any(|(_, c)| c == n));
         if child {
-            return Err(doc_error(format!("[routing] is missing for join field [{}]", f.path)));
+            return Err(doc_error(
+                format!("[routing] is missing for join field [{}]", f.path),
+                &f.path,
+                v.unwrap_or(&J::Null),
+            ));
         }
     }
     Ok(())

@@ -31,3 +31,5 @@ GET /er2/_count?q=m:abc
 POST /er/_search {"query":{"term":{"_ignored":"n"}}}
 POST /er/_search {"query":{"exists":{"field":"_ignored"}}}
 POST /er/_search {"size":0,"aggs":{"i":{"terms":{"field":"_ignored"}}}}
+!DELETE /er
+!DELETE /er2

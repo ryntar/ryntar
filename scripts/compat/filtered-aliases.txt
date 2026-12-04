@@ -27,3 +27,5 @@ POST /fa1/_search {"query":{"bool":{"filter":[{"range":{"n":{"gte":1,"bad":2}}}]
 POST /fa1,fa2/_search {"query":{"term":{"_index":"fa2"}}}
 POST /fa1,fa2/_search {"query":{"prefix":{"_index":"fa"}},"sort":[{"n":"asc"}]}
 POST /fa1,fa2/_search {"query":{"wildcard":{"_index":"*2"}}}
+!DELETE /fa1
+!DELETE /fa2

@@ -13,10 +13,32 @@ pub struct EsError {
     pub at_request: bool,
     /// the key of the request body the error is about, and whether Elasticsearch points at its value or at
     /// the key itself: the place becomes `line` / `col` once the body is known (`EsError::place`)
-    pub at: Option<(String, bool)>,
+    pub at: Option<Box<(String, bool)>>,
+    /// a document parsing error: the field and the value that failed, placed in the document's text once
+    /// it is known (`EsError::fill_doc`)
+    pub doc_at: Option<Box<(String, J)>>,
 }
 
 pub type EsResult<T> = Result<T, EsError>;
+
+/// Marks in the reasons of a document parsing error, replaced by `EsError::fill_doc`: where the parser
+/// stands, where the failed value starts, the document's id.
+pub const DOC_POS: &str = "\u{1}pos";
+pub const DOC_START: &str = "\u{1}start";
+pub const DOC_ID: &str = "\u{1}id";
+/// line and column right after the failed value, the document's text as the JSON parser quotes it
+pub const DOC_AFTER_LINE: &str = "\u{1}aline";
+pub const DOC_AFTER_COL: &str = "\u{1}acol";
+pub const DOC_RAW: &str = "\u{1}raw";
+
+fn fill_json(v: &mut J, fill: &dyn Fn(&mut String)) {
+    match v {
+        J::String(s) => fill(s),
+        J::Object(o) => o.values_mut().for_each(|x| fill_json(x, fill)),
+        J::Array(a) => a.iter_mut().for_each(|x| fill_json(x, fill)),
+        _ => {}
+    }
+}
 
 impl EsError {
     pub fn new(status: u16, typ: &str, reason: impl Into<String>) -> Self {
@@ -28,22 +50,81 @@ impl EsError {
             inner: None,
             at_request: false,
             at: None,
+            doc_at: None,
+        }
+    }
+    /// The error of a document whose field `path` of type `typ` cannot take `value`, for the reason `cause`.
+    pub fn doc_field(path: &str, typ: &str, value: &J, cause: EsError) -> Self {
+        Self::doc_field_shown(path, typ, value, &crate::docpos::preview(value), cause)
+    }
+    /// As `doc_field`, the value previewed as `shown` (as the field's parser read it).
+    pub fn doc_field_shown(path: &str, typ: &str, value: &J, shown: &str, cause: EsError) -> Self {
+        let mut e = Self::document_parsing(format!(
+            "[{DOC_POS}] failed to parse field [{path}] of type [{typ}] in document with id '{DOC_ID}'. \
+             Preview of field's value: '{shown}'"
+        ));
+        e.extra.push(("caused_by".into(), J::Object(cause.cause())));
+        e.doc_at = Some(Box::new((path.to_string(), value.clone())));
+        e
+    }
+    /// An error of the JSON parser (Jackson) while a value was read: `[line:col] msg` with the place in the
+    /// document's text, caused by the parser's own exception of type `inner`.
+    pub fn jackson(inner: &str, msg: &str) -> Self {
+        let tail =
+            format!("{msg}\n at [Source: (byte[])\"{DOC_RAW}\"; line: {DOC_AFTER_LINE}, column: {DOC_AFTER_COL}]");
+        let mut e = Self::x_content(format!("[{DOC_AFTER_LINE}:{DOC_AFTER_COL}] {tail}"));
+        e.extra
+            .push(("caused_by".into(), json!({"type": inner, "reason": tail})));
+        e
+    }
+    /// Puts the place of the failed value in the document's text `raw` and the document's `id` into a
+    /// document parsing error (see `doc_field`).
+    pub fn fill_doc(&mut self, raw: Option<&[u8]>, id: &str) {
+        let Some(at) = self.doc_at.take() else { return };
+        let (end, start, after) =
+            raw.and_then(|r| crate::docpos::locate3(r, &at.0, &at.1))
+                .unwrap_or(((1, 1), (1, 1), (1, 1)));
+        // (Jackson quotes at most 500 bytes of its source)
+        let text = raw.map(|r| String::from_utf8_lossy(r).into_owned()).unwrap_or_default();
+        let quoted = if text.len() > 500 {
+            let mut cut = 500;
+            while !text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            format!("{}\"[truncated {} bytes]", &text[..cut], text.len() - cut)
+        } else {
+            text
+        };
+        let fill = |s: &mut String| {
+            if s.contains(DOC_RAW) {
+                *s = s.replace(DOC_RAW, &quoted);
+            }
+            *s = s
+                .replace(DOC_AFTER_LINE, &after.0.to_string())
+                .replace(DOC_AFTER_COL, &after.1.to_string())
+                .replace(DOC_POS, &format!("{}:{}", end.0, end.1))
+                .replace(DOC_START, &format!("{}:{}", start.0, start.1))
+                .replace(DOC_ID, id);
+        };
+        fill(&mut self.reason);
+        for (_, v) in self.extra.iter_mut() {
+            fill_json(v, &fill);
         }
     }
     /// The error is about the value of `key` in the request body.
     pub fn at_value(mut self, key: &str) -> Self {
-        self.at = Some((key.to_string(), true));
+        self.at = Some(Box::new((key.to_string(), true)));
         self
     }
     /// The error is about the key itself.
     pub fn at_key(mut self, key: &str) -> Self {
-        self.at = Some((key.to_string(), false));
+        self.at = Some(Box::new((key.to_string(), false)));
         self
     }
     /// Puts `line` and `col` of the key the error is about, found in the body (the first place `"key"` is a
     /// key there); `{pos}` in the reason of a cause becomes `line:col`.
     pub fn place(&mut self, body: &[u8]) {
-        let Some((key, value)) = self.at.take() else {
+        let Some((key, value)) = self.at.take().map(|b| *b) else {
             if let Some(i) = self.inner.as_mut() {
                 i.place(body);
             }
@@ -153,6 +234,11 @@ impl EsError {
     }
 
     pub fn to_json(&self) -> J {
+        if self.doc_at.is_some() {
+            let mut e = self.clone();
+            e.fill_doc(None, "");
+            return e.to_json();
+        }
         let cause = self.cause();
         // (a root cause is printed without its own cause)
         let mut root = match &self.inner {
