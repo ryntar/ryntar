@@ -621,7 +621,8 @@ impl Server {
             ("GET", ["_data_stream"]) => ok(crate::datastream::describe(self, None)?),
             ("GET", ["_data_stream", expr]) => ok(crate::datastream::describe(self, Some(expr))?),
             ("DELETE", ["_data_stream", expr]) => ok(crate::datastream::delete(self, expr)?),
-            ("POST", [target, "_rollover"]) => self.rollover(req, target),
+            ("POST", [target, "_rollover"]) => self.rollover(req, target, None),
+            ("POST", [target, "_rollover", new]) => self.rollover(req, target, Some(new)),
             (_, ["_index_template"]) => self.template_api(req, crate::templates::Kind::Index, None),
             (_, ["_index_template", name]) => self.template_api(req, crate::templates::Kind::Index, Some(name)),
             (_, ["_component_template"]) => self.template_api(req, crate::templates::Kind::Component, None),
@@ -1206,11 +1207,16 @@ impl Server {
         ok(json!({"acknowledged": true, "shards_acknowledged": true, "index": name}))
     }
 
-    /// `POST <target>/_rollover`: data streams only; conditions are not evaluated.
-    fn rollover(&self, req: &Request, target: &str) -> EsResult<Response> {
+    /// `POST <target>/_rollover[/<new_index>]` of a data stream or an alias.
+    fn rollover(&self, req: &Request, target: &str, new: Option<&str>) -> EsResult<Response> {
         let body = body_json(req)?;
         let conditions = crate::datastream::parse_conditions(&body)?;
         if crate::datastream::get(self, target).is_some() {
+            if new.is_some() {
+                return Err(EsError::illegal(
+                    "new index name is not supported for data stream rollover",
+                ));
+            }
             return ok(crate::datastream::rollover(
                 self,
                 target,
@@ -1220,14 +1226,26 @@ impl Server {
         }
         let cat = self.cat();
         if cat.aliases.contains_key(target) {
-            return Err(EsError::unsupported("rollover of an alias"));
+            drop(cat);
+            return ok(crate::datastream::rollover_alias(
+                self,
+                target,
+                new,
+                &body,
+                req.param("dry_run") == Some("true"),
+                &conditions,
+            )?);
         }
         if cat.indices.contains_key(target) {
             return Err(EsError::illegal(
                 "rollover target is a [concrete index] but one of [alias,data_stream] was expected",
             ));
         }
-        Err(EsError::index_not_found(target))
+        Err(EsError::new(
+            404,
+            "resource_not_found_exception",
+            format!("rollover target [{target}] does not exist"),
+        ))
     }
 
     pub(crate) fn delete_index(&self, expr: &str) -> EsResult<Response> {

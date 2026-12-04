@@ -135,8 +135,9 @@ unpaired sides; p-values agree with Elasticsearch to 1-2 ulp (commons-math `logB
   template with `data_stream`, `PUT/GET/DELETE _data_stream`, create-only writes with `@timestamp`, reads over
   all backing indices, `_rollover` with or without conditions (2026-12-04, `max_*` / `min_*` docs, age, size
   and primary shard docs / size, `scripts/compat/rollover-conditions.txt`; sizes are this server's own).
-  Refused: alias rollover, data
-  stream options (`hidden`, `allow_custom_routing`), failure store, lifecycle.
+  Alias rollover (2026-12-04, `scripts/compat/alias-rollover.txt`): the write index or the only index of
+  the alias, the next `-000NNN` name or a given one, settings / mappings / aliases of the new index.
+  Refused: data stream options (`hidden`, `allow_custom_routing`), failure store, lifecycle.
   `runtime_mappings` in part (2026-12-03, `runtime.rs`, `scripts/compat/runtime-fields.txt`): types
   `keyword`, `long`, `double`, `boolean`, painless scripts with `emit`, `doc[...]` and `params`, or no
   script (read from `_source`); `term`, `terms`, `range`, `exists`, `prefix`, `wildcard`, `match` queries

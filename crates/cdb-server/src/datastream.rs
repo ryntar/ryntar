@@ -208,7 +208,9 @@ pub fn parse_conditions(body: &J) -> EsResult<Vec<Condition>> {
                 )
             })?
         } else {
-            let e = EsError::x_content(format!("[{{pos}}] [rollover_conditions] unknown field [{k}]")).at_key(k);
+            let all: Vec<&str> = COUNT.iter().chain(AGE.iter()).chain(SIZE.iter()).copied().collect();
+            let hint = crate::query::did_you_mean(k, &all);
+            let e = EsError::x_content(format!("[{{pos}}] [rollover_conditions] unknown field [{k}]{hint}")).at_key(k);
             // (the parser has moved on to the value when the field is reported)
             return Err(EsError::wrapped(e, "[rollover] failed to parse field [conditions]").at_value(k));
         };
@@ -312,6 +314,108 @@ impl Condition {
     }
 }
 
+/// Whether an index meets rollover conditions (one of the `max_*` ones and all of the `min_*` ones; no
+/// conditions — always), and what each condition gave.
+pub fn conditions_met(
+    srv: &Server,
+    index: Option<&crate::index::Index>,
+    conditions: &[Condition],
+) -> (bool, serde_json::Map<String, J>) {
+    let mut results = serde_json::Map::new();
+    if conditions.is_empty() {
+        return (true, results);
+    }
+    let met: Vec<(bool, bool)> = conditions
+        .iter()
+        .map(|c| {
+            let m = index.is_some_and(|w| c.met(srv, w));
+            results.insert(c.key(), J::Bool(m));
+            (c.name.starts_with("max_"), m)
+        })
+        .collect();
+    let go = met.iter().any(|(max, m)| *max && *m) && met.iter().all(|(max, m)| *max || *m);
+    (go, results)
+}
+
+/// The index an alias rolls over to: the number at the end of the name, plus one, in six digits.
+fn next_name(old: &str) -> EsResult<String> {
+    let bad = || EsError::illegal(format!("index name [{old}] does not match pattern '^.*-\\d+$'"));
+    let (prefix, n) = old.rsplit_once('-').ok_or_else(bad)?;
+    if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(bad());
+    }
+    let n: u64 = n.parse().map_err(|_| bad())?;
+    Ok(format!("{prefix}-{:06}", n + 1))
+}
+
+/// `POST <alias>/_rollover[/<new_index>]`: a new index takes over the alias (as its write index when the
+/// alias has one; otherwise the alias moves).
+pub fn rollover_alias(
+    srv: &Server,
+    alias: &str,
+    new_name: Option<&str>,
+    body: &J,
+    dry_run: bool,
+    conditions: &[Condition],
+) -> EsResult<J> {
+    let (old, explicit_write) = {
+        let cat = srv.cat();
+        let members = cat.aliases.get(alias).ok_or_else(|| {
+            EsError::new(
+                404,
+                "resource_not_found_exception",
+                format!("rollover target [{alias}] does not exist"),
+            )
+        })?;
+        let write = members
+            .iter()
+            .find(|(_, m)| m.is_write == Some(true))
+            .map(|(i, _)| i.clone());
+        match write {
+            Some(w) => (w, true),
+            None if members.len() == 1 => (members.keys().next().cloned().unwrap_or_default(), false),
+            None => {
+                return Err(EsError::illegal(format!(
+                    "rollover target [{alias}] does not point to a write index"
+                )))
+            }
+        }
+    };
+    let new = match new_name {
+        Some(n) => n.to_string(),
+        None => next_name(&old)?,
+    };
+    let write = srv.cat().indices.get(&old).cloned();
+    let (go, results) = conditions_met(srv, write.as_deref(), conditions);
+    let done = !dry_run && go;
+    if done {
+        let mut create = serde_json::Map::new();
+        for k in ["settings", "mappings", "aliases"] {
+            if let Some(v) = body.get(k) {
+                create.insert(k.into(), v.clone());
+            }
+        }
+        srv.create_index_inner(&new, &J::Object(create))?;
+        let mut cat = srv.cat_mut();
+        if let Some(members) = cat.aliases.get_mut(alias) {
+            let mut meta = members.get(&old).cloned().unwrap_or_default();
+            if explicit_write {
+                if let Some(m) = members.get_mut(&old) {
+                    m.is_write = Some(false);
+                }
+            } else {
+                members.remove(&old);
+            }
+            meta.is_write = if explicit_write { Some(true) } else { None };
+            members.insert(new.clone(), meta);
+        }
+    }
+    Ok(json!({
+        "acknowledged": done, "shards_acknowledged": done, "old_index": old, "new_index": new,
+        "rolled_over": done, "dry_run": dry_run, "lazy": false, "conditions": results
+    }))
+}
+
 /// `POST <stream>/_rollover`: a new backing index becomes the write index (when the conditions, if any, are
 /// met: one of the `max_*` ones and all of the `min_*` ones).
 pub fn rollover(srv: &Server, name: &str, dry_run: bool, conditions: &[Condition]) -> EsResult<J> {
@@ -320,20 +424,8 @@ pub fn rollover(srv: &Server, name: &str, dry_run: bool, conditions: &[Condition
     let old = indices.last().cloned().unwrap_or_default();
     let generation = ds["generation"].as_u64().unwrap_or(1) + 1;
     let new = backing_name(name, generation);
-    let mut results = serde_json::Map::new();
-    let mut go = true;
-    if !conditions.is_empty() {
-        let write = srv.cat().indices.get(&old).cloned();
-        let met: Vec<(bool, bool)> = conditions
-            .iter()
-            .map(|c| {
-                let m = write.as_ref().is_some_and(|w| c.met(srv, w));
-                results.insert(c.key(), J::Bool(m));
-                (c.name.starts_with("max_"), m)
-            })
-            .collect();
-        go = met.iter().any(|(max, m)| *max && *m) && met.iter().all(|(max, m)| *max || *m);
-    }
+    let write = srv.cat().indices.get(&old).cloned();
+    let (go, results) = conditions_met(srv, write.as_deref(), conditions);
     if !dry_run && go {
         create_backing(srv, name, &new)?;
         indices.push(new.clone());
