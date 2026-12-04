@@ -117,6 +117,7 @@ fn lex(text: &str) -> EsResult<Vec<Token>> {
             ">=" => Some(">="),
             "!=" => Some("!="),
             "<>" => Some("<>"),
+            "::" => Some("::"),
             _ => None,
         };
         if let Some(s) = sym {
@@ -175,6 +176,13 @@ enum Expr {
     Like(Box<Expr>, String, bool),
     In(Box<Expr>, Vec<Expr>, bool),
     Between(Box<Expr>, Box<Expr>, Box<Expr>, bool),
+    /// `+ - * / %`
+    Arith(char, Box<Expr>, Box<Expr>),
+    Neg(Box<Expr>),
+    /// `CAST(x AS t)` / `CONVERT(x, t)` / `x::t`: the target type (upper case); `true` — named after `x`
+    Cast(Box<Expr>, String, bool),
+    /// `CASE [operand] WHEN .. THEN .. [ELSE ..] END`
+    Case(Option<Box<Expr>>, Vec<(Expr, Expr)>, Option<Box<Expr>>),
 }
 
 struct Item {
@@ -203,9 +211,9 @@ struct Parser<'a> {
     text: &'a str,
 }
 
-const RESERVED: [&str; 22] = [
+const RESERVED: [&str; 26] = [
     "SELECT", "FROM", "WHERE", "GROUP", "BY", "HAVING", "ORDER", "LIMIT", "AND", "OR", "NOT", "IS", "NULL", "LIKE",
-    "IN", "BETWEEN", "AS", "ASC", "DESC", "DISTINCT", "TRUE", "FALSE",
+    "IN", "BETWEEN", "AS", "ASC", "DESC", "DISTINCT", "TRUE", "FALSE", "WHEN", "THEN", "ELSE", "END",
 ];
 
 impl Parser<'_> {
@@ -463,14 +471,49 @@ impl Parser<'_> {
         }
         self.predicate()
     }
-    fn predicate(&mut self) -> EsResult<Expr> {
-        let l = self.primary()?;
-        if matches!(self.peek().tok, Tok::Sym("+" | "-" | "/" | "%")) || (self.peek().tok == Tok::Sym("*")) {
-            return Err(EsError::unsupported("arithmetic in SQL expressions"));
+    fn additive(&mut self) -> EsResult<Expr> {
+        let mut l = self.multiplicative()?;
+        while let Tok::Sym(op @ ("+" | "-")) = self.peek().tok {
+            self.next();
+            let r = self.multiplicative()?;
+            l = Expr::Arith(op.chars().next().unwrap_or('+'), Box::new(l), Box::new(r));
         }
+        Ok(l)
+    }
+    fn multiplicative(&mut self) -> EsResult<Expr> {
+        let mut l = self.unary()?;
+        while let Tok::Sym(op @ ("*" | "/" | "%")) = self.peek().tok {
+            self.next();
+            let r = self.unary()?;
+            l = Expr::Arith(op.chars().next().unwrap_or('*'), Box::new(l), Box::new(r));
+        }
+        Ok(l)
+    }
+    fn unary(&mut self) -> EsResult<Expr> {
+        if self.peek().tok == Tok::Sym("-") {
+            self.next();
+            return Ok(match self.unary()? {
+                Expr::Num(n, i) => Expr::Num(-n, i),
+                e => Expr::Neg(Box::new(e)),
+            });
+        }
+        if self.peek().tok == Tok::Sym("+") {
+            self.next();
+            return self.unary();
+        }
+        let mut e = self.primary()?;
+        while self.peek().tok == Tok::Sym("::") {
+            self.next();
+            let (t, _) = self.ident()?;
+            e = Expr::Cast(Box::new(e), t.to_ascii_uppercase(), true);
+        }
+        Ok(e)
+    }
+    fn predicate(&mut self) -> EsResult<Expr> {
+        let l = self.additive()?;
         if let Tok::Sym(op @ ("=" | "!=" | "<>" | "<" | ">" | "<=" | ">=")) = self.peek().tok {
             self.next();
-            let r = self.primary()?;
+            let r = self.additive()?;
             let op = if op == "<>" { "!=" } else { op };
             return Ok(Expr::Cmp(op, Box::new(l), Box::new(r)));
         }
@@ -532,7 +575,7 @@ impl Parser<'_> {
             Tok::Sym("*") => Ok(Expr::Star),
             Tok::Sym("-") => match self.primary()? {
                 Expr::Num(n, i) => Ok(Expr::Num(-n, i)),
-                _ => Err(EsError::unsupported("arithmetic in SQL expressions")),
+                e => Ok(Expr::Neg(Box::new(e))),
             },
             Tok::Sym("(") => {
                 if self.is_kw("SELECT") {
@@ -549,7 +592,54 @@ impl Parser<'_> {
                     "NULL" => return Ok(Expr::Null),
                     "TRUE" => return Ok(Expr::Bool(true)),
                     "FALSE" => return Ok(Expr::Bool(false)),
-                    "CAST" | "CONVERT" | "CASE" | "EXTRACT" | "INTERVAL" => {
+                    "CAST" if self.peek().tok == Tok::Sym("(") => {
+                        self.next();
+                        let e = self.expr()?;
+                        if !self.eat_kw("AS") {
+                            let t = self.peek().clone();
+                            return Err(self.err(&t, "mismatched input"));
+                        }
+                        let (ty, _) = self.ident()?;
+                        self.expect_sym(")")?;
+                        return Ok(Expr::Cast(Box::new(e), ty.to_ascii_uppercase(), false));
+                    }
+                    "CONVERT" if self.peek().tok == Tok::Sym("(") => {
+                        self.next();
+                        let e = self.expr()?;
+                        self.expect_sym(",")?;
+                        let (ty, _) = self.ident()?;
+                        self.expect_sym(")")?;
+                        let ty = ty.to_ascii_uppercase();
+                        let ty = ty.strip_prefix("SQL_").unwrap_or(&ty).to_string();
+                        return Ok(Expr::Cast(Box::new(e), ty, true));
+                    }
+                    "CASE" => {
+                        let operand = if self.is_kw("WHEN") {
+                            None
+                        } else {
+                            Some(Box::new(self.expr()?))
+                        };
+                        let mut arms = Vec::new();
+                        while self.eat_kw("WHEN") {
+                            let w = self.expr()?;
+                            if !self.eat_kw("THEN") {
+                                let t = self.peek().clone();
+                                return Err(self.err(&t, "mismatched input"));
+                            }
+                            arms.push((w, self.expr()?));
+                        }
+                        let other = if self.eat_kw("ELSE") {
+                            Some(Box::new(self.expr()?))
+                        } else {
+                            None
+                        };
+                        if !self.eat_kw("END") {
+                            let t = self.peek().clone();
+                            return Err(self.err(&t, "mismatched input"));
+                        }
+                        return Ok(Expr::Case(operand, arms, other));
+                    }
+                    "EXTRACT" | "INTERVAL" => {
                         return Err(EsError::unsupported(format!("SQL [{up}]")));
                     }
                     _ => {}
@@ -867,6 +957,67 @@ enum Kind {
     Group(usize),
     /// aggregate: function, field (None for `COUNT(*)`)
     Agg(String, Option<String>),
+    /// a scalar expression (of columns, or in grouped queries of group keys and aggregates)
+    Expr(Expr),
+}
+
+/// An aggregate call → (function, field, type) of the aggregation computing it.
+fn agg_spec(
+    schema: &Schema,
+    f: &str,
+    distinct: bool,
+    args: &[Expr],
+    text: &str,
+) -> Result<(String, Option<String>, &'static str), (Option<(usize, usize)>, String)> {
+    match (f, args) {
+        ("COUNT", [Expr::Star]) if !distinct => Ok(("COUNT".into(), None, "long")),
+        (_, [Expr::Col(c, at)]) => {
+            let t = schema
+                .col(c, *at)
+                .map(|(t, _)| t)
+                .map_err(|e| (Some(*at), problem_text(&e)))?;
+            let numeric = is_integer(t) || matches!(t, "double" | "float" | "half_float" | "scaled_float");
+            let (func, typ) = match (f, distinct) {
+                ("COUNT", false) => ("COUNT_FIELD", "long"),
+                ("COUNT", true) => ("COUNT_DISTINCT", "long"),
+                (_, true) => return Err((None, format!("\u{0}{f}(DISTINCT ...)"))),
+                ("SUM", _) if numeric => ("SUM", if is_integer(t) { "long" } else { "double" }),
+                ("AVG", _) if numeric => ("AVG", "double"),
+                ("MIN", _) if numeric || t == "datetime" => ("MIN", t),
+                ("MAX", _) if numeric || t == "datetime" => ("MAX", t),
+                _ => {
+                    return Err((
+                        None,
+                        format!("argument of [{text}] must be [numeric], found value [{c}] type [{t}]"),
+                    ))
+                }
+            };
+            Ok((func.into(), Some(c.clone()), typ))
+        }
+        _ => Err((None, format!("\u{0}this use of {f}"))),
+    }
+}
+
+/// The message of a column problem without its place.
+fn problem_text(e: &EsError) -> String {
+    match e.reason.split_once('\n').map(|(_, p)| p.to_string()) {
+        Some(p) => p.split_once(": ").map(|(_, r)| r.to_string()).unwrap_or(p),
+        None => e.reason.clone(),
+    }
+}
+
+fn has_agg(e: &Expr) -> bool {
+    match e {
+        Expr::Func(f, _, args) => AGGREGATES.contains(&f.as_str()) || args.iter().any(has_agg),
+        Expr::Arith(_, a, b) | Expr::Cmp(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) => has_agg(a) || has_agg(b),
+        Expr::Neg(a) | Expr::Not(a) | Expr::IsNull(a, _) | Expr::Cast(a, _, _) => has_agg(a),
+        Expr::Case(o, arms, other) => {
+            o.as_deref().is_some_and(has_agg)
+                || arms.iter().any(|(w, v)| has_agg(w) || has_agg(v))
+                || other.as_deref().is_some_and(has_agg)
+        }
+        _ => false,
+    }
 }
 
 fn value_of(src: &J, path: &str) -> J {
@@ -993,7 +1144,7 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
 
     let is_agg =
         |e: &Expr| matches!(e, Expr::Func(f, _, _) if matches!(f.as_str(), "COUNT" | "SUM" | "AVG" | "MIN" | "MAX"));
-    let grouped = !sel.group.is_empty() || sel.items.iter().any(|i| is_agg(&i.expr));
+    let grouped = !sel.group.is_empty() || sel.items.iter().any(|i| has_agg(&i.expr));
 
     // group keys
     let mut groups = Vec::new();
@@ -1014,6 +1165,45 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
             _ => return Err(EsError::unsupported("GROUP BY other than columns")),
         }
     }
+
+    // typing of scalar expressions: aggregates inside them become hidden aggregations `x{j}`
+    let hidden: std::cell::RefCell<Vec<(Expr, String, Option<String>, &'static str)>> = Default::default();
+    let bad_at: std::cell::Cell<Option<(usize, usize)>> = Default::default();
+    let col_ty = |c: &str, at: (usize, usize)| -> Result<&'static str, String> {
+        let t = schema.col(c, at).map(|(t, _)| t).map_err(|e| {
+            bad_at.set(Some(at));
+            problem_text(&e)
+        })?;
+        if grouped && !groups.iter().any(|(g, _, _)| g == c) {
+            bad_at.set(Some(at));
+            return Err(format!(
+                "Cannot use non-grouped column [{c}], expected [{}]",
+                groups.iter().map(|g| g.0.clone()).collect::<Vec<_>>().join(", ")
+            ));
+        }
+        Ok(t)
+    };
+    let agg_ty = |e: &Expr| -> Option<Result<&'static str, String>> {
+        let Expr::Func(f, distinct, args) = e else { return None };
+        if !grouped {
+            return None;
+        }
+        let plain = unplaced(e);
+        if let Some(h) = hidden.borrow().iter().find(|h| h.0 == plain) {
+            return Some(Ok(h.3));
+        }
+        Some(match agg_spec(&schema, f, *distinct, args, &written(e)) {
+            Ok((func, field, t)) => {
+                hidden.borrow_mut().push((plain, func, field, t));
+                Ok(t)
+            }
+            Err((at, m)) => {
+                bad_at.set(at);
+                Err(m)
+            }
+        })
+    };
+    let types = |x: &Expr| expr_type(x, &col_ty, &agg_ty, "").unwrap_or("null");
 
     // columns
     let mut columns = Vec::new();
@@ -1064,49 +1254,35 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
             },
             Expr::Func(f, distinct, args) if is_agg(&item.expr) => {
                 let name = item.alias.clone().unwrap_or_else(|| item.text.clone());
-                match (f.as_str(), args.as_slice()) {
-                    ("COUNT", [Expr::Star]) if !distinct => columns.push(Column {
+                match agg_spec(&schema, f, *distinct, args, &item.text) {
+                    Ok((func, field, typ)) => columns.push(Column {
                         name,
-                        typ: "long",
-                        kind: Kind::Agg("COUNT".into(), None),
+                        typ,
+                        kind: Kind::Agg(func, field),
                     }),
-                    (_, [Expr::Col(c, at)]) => {
-                        let (t, _) = schema.col(c, *at)?;
-                        let numeric = is_integer(t) || matches!(t, "double" | "float" | "half_float" | "scaled_float");
-                        let (func, typ) = match (f.as_str(), *distinct) {
-                            ("COUNT", false) => ("COUNT_FIELD", "long"),
-                            ("COUNT", true) => ("COUNT_DISTINCT", "long"),
-                            (_, true) => return Err(EsError::unsupported(format!("{f}(DISTINCT ...)"))),
-                            ("SUM", _) if numeric => ("SUM", if is_integer(t) { "long" } else { "double" }),
-                            ("AVG", _) if numeric => ("AVG", "double"),
-                            ("MIN", _) if numeric || t == "datetime" => ("MIN", t),
-                            ("MAX", _) if numeric || t == "datetime" => ("MAX", t),
-                            _ => {
-                                problems.push((
-                                    item.at,
-                                    format!(
-                                        "argument of [{}] must be [numeric], found value [{c}] type [{t}]",
-                                        item.text
-                                    ),
-                                ));
-                                continue;
-                            }
+                    Err((_, m)) if m.starts_with('\u{0}') => return Err(EsError::unsupported(&m[1..])),
+                    Err((at, m)) => problems.push((at.unwrap_or(item.at), m)),
+                }
+            }
+            Expr::Star => return Err(EsError::unsupported("* in an aggregate query")),
+            e => {
+                bad_at.set(None);
+                match expr_type(e, &col_ty, &agg_ty, &item.text) {
+                    Ok(typ) => {
+                        let name = match (&item.alias, e) {
+                            (Some(a), _) => a.clone(),
+                            (None, Expr::Cast(inner, _, true)) => written(inner),
+                            _ => item.text.clone(),
                         };
                         columns.push(Column {
                             name,
-                            typ,
-                            kind: Kind::Agg(func.into(), Some(c.clone())),
+                            typ: if typ == "null" { "null" } else { typ },
+                            kind: Kind::Expr(e.clone()),
                         });
                     }
-                    _ => return Err(EsError::unsupported(format!("this use of {f}"))),
+                    Err(m) if m.starts_with('\u{0}') => return Err(EsError::unsupported(&m[1..])),
+                    Err(m) => problems.push((bad_at.get().unwrap_or(item.at), m)),
                 }
-            }
-            Expr::Func(f, ..) => return Err(EsError::unsupported(format!("SQL function [{f}]"))),
-            Expr::Star => return Err(EsError::unsupported("* in an aggregate query")),
-            _ => {
-                return Err(EsError::unsupported(
-                    "expressions other than columns and aggregates in SELECT",
-                ))
             }
         }
     }
@@ -1162,14 +1338,26 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
                 v => v.clone(),
             };
             let mut row = Vec::with_capacity(columns.len());
-            for c in &columns {
-                let Kind::Field(f) = &c.kind else { continue };
+            let field = |f: &str, typ: &str| -> EsResult<J> {
                 let source_path = schema
                     .fields
                     .get(f)
                     .map(|(_, d)| d.source_path.clone())
-                    .unwrap_or(f.clone());
-                row.push(shape(value_of(&src, &source_path), c.typ, f)?);
+                    .unwrap_or(f.to_string());
+                shape(value_of(&src, &source_path), typ, f)
+            };
+            for c in &columns {
+                match &c.kind {
+                    Kind::Field(f) => row.push(field(f, c.typ)?),
+                    Kind::Expr(e) => {
+                        let get = |x: &Expr| match x {
+                            Expr::Col(f, _) => field(f, types(x)).unwrap_or(J::Null),
+                            _ => J::Null,
+                        };
+                        row.push(eval_scalar(e, &get, &types)?);
+                    }
+                    _ => {}
+                }
             }
             rows.push(row);
         }
@@ -1189,6 +1377,19 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
                 _ => json!({"max": {"field": f}}),
             };
             aggs.insert(format!("a{i}"), a);
+        }
+    }
+    for (j, (_, func, field, _)) in hidden.borrow().iter().enumerate() {
+        if let Some(f) = field {
+            let a = match func.as_str() {
+                "COUNT_FIELD" => json!({"value_count": {"field": f}}),
+                "COUNT_DISTINCT" => json!({"cardinality": {"field": f}}),
+                "SUM" => json!({"sum": {"field": f}}),
+                "AVG" => json!({"avg": {"field": f}}),
+                "MIN" => json!({"min": {"field": f}}),
+                _ => json!({"max": {"field": f}}),
+            };
+            aggs.insert(format!("x{j}"), a);
         }
     }
     // having: aggregates it names that are not columns become extra aggregations
@@ -1250,6 +1451,40 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
         for (i, c) in columns.iter().enumerate() {
             row.push(match &c.kind {
                 Kind::Group(g) => shape(b["key"][format!("g{g}")].clone(), c.typ, &c.name)?,
+                Kind::Expr(e) => {
+                    let get = |x: &Expr| -> J {
+                        match x {
+                            Expr::Col(c, _) => match groups.iter().position(|(g, _, _)| g == c) {
+                                Some(g) => shape(b["key"][format!("g{g}")].clone(), types(x), c).unwrap_or(J::Null),
+                                None => J::Null,
+                            },
+                            _ => {
+                                let plain = unplaced(x);
+                                let hid = hidden.borrow();
+                                let Some(j) = hid.iter().position(|h| h.0 == plain) else {
+                                    return J::Null;
+                                };
+                                let (_, func, _, t) = &hid[j];
+                                if func == "COUNT" {
+                                    return b["doc_count"].clone();
+                                }
+                                let v = b[format!("x{j}")]["value"].clone();
+                                if *t == "datetime" {
+                                    if v.is_null() {
+                                        v
+                                    } else {
+                                        date_text(&v)
+                                    }
+                                } else if is_integer(t) {
+                                    v.as_f64().map_or(J::Null, |f| json!(f as i64))
+                                } else {
+                                    v
+                                }
+                            }
+                        }
+                    };
+                    eval_scalar(e, &get, &types)?
+                }
                 _ => agg_value(b, c, i),
             });
         }
@@ -1297,6 +1532,10 @@ fn unplaced(e: &Expr) -> Expr {
     match e {
         Expr::Col(c, _) => Expr::Col(c.to_ascii_lowercase(), (0, 0)),
         Expr::Func(f, d, args) => Expr::Func(f.clone(), *d, args.iter().map(unplaced).collect()),
+        Expr::Arith(op, a, b) => Expr::Arith(*op, Box::new(unplaced(a)), Box::new(unplaced(b))),
+        Expr::Cmp(op, a, b) => Expr::Cmp(op, Box::new(unplaced(a)), Box::new(unplaced(b))),
+        Expr::Neg(a) => Expr::Neg(Box::new(unplaced(a))),
+        Expr::Cast(a, t, n) => Expr::Cast(Box::new(unplaced(a)), t.clone(), *n),
         other => other.clone(),
     }
 }
@@ -1442,6 +1681,852 @@ pub fn handle(srv: &Server, body: &J, format: Option<&str>) -> EsResult<crate::h
         }
     })
 }
+
+// ---------------------------------------------------------------- scalar expressions
+
+const NUMERIC: [&str; 8] = [
+    "byte",
+    "short",
+    "integer",
+    "long",
+    "float",
+    "half_float",
+    "scaled_float",
+    "double",
+];
+
+fn numeric(t: &str) -> bool {
+    NUMERIC.contains(&t) || t == "null"
+}
+
+/// The wider of two numeric types (`null` gives way to the other).
+fn wider(a: &'static str, b: &'static str) -> &'static str {
+    if a == "null" {
+        return b;
+    }
+    if b == "null" {
+        return a;
+    }
+    let rank = |t: &str| match t {
+        "double" | "scaled_float" => 7,
+        "float" => 6,
+        "half_float" => 5,
+        "long" => 4,
+        "integer" => 3,
+        "short" => 2,
+        _ => 1,
+    };
+    let w = if rank(a) >= rank(b) { a } else { b };
+    // (integer arithmetic is done at least in int, as in Java)
+    if rank(w) < 3 {
+        "integer"
+    } else if w == "scaled_float" {
+        "double"
+    } else {
+        w
+    }
+}
+
+/// The SQL type a `CAST` target names.
+fn cast_type(t: &str) -> Option<&'static str> {
+    Some(match t {
+        "INTEGER" | "INT" => "integer",
+        "LONG" | "BIGINT" => "long",
+        "SHORT" | "SMALLINT" => "short",
+        "BYTE" | "TINYINT" => "byte",
+        "DOUBLE" | "DOUBLE_PRECISION" => "double",
+        "FLOAT" | "REAL" => "float",
+        "KEYWORD" | "VARCHAR" | "STRING" | "CHAR" => "keyword",
+        "TEXT" => "text",
+        "BOOLEAN" | "BOOL" => "boolean",
+        "DATETIME" | "TIMESTAMP" => "datetime",
+        _ => return None,
+    })
+}
+
+/// Names of the scalar functions and their result types (`same` — the type of the first argument, `wide`
+/// — the wider of the numeric arguments).
+fn scalar_type(f: &str) -> Option<&'static str> {
+    Some(match f {
+        "ABS" | "ROUND" | "TRUNCATE" | "TRUNC" | "SIGN" | "SIGNUM" => "same",
+        "FLOOR" | "CEILING" | "CEIL" => "long",
+        "SQRT" | "POWER" | "POW" | "EXP" | "EXPM1" | "LOG" | "LN" | "LOG10" | "CBRT" | "SIN" | "COS" | "TAN"
+        | "ASIN" | "ACOS" | "ATAN" | "ATAN2" | "SINH" | "COSH" | "COT" | "DEGREES" | "RADIANS" | "PI" | "E"
+        | "RANDOM" | "RAND" => "double",
+        "MOD" => "wide",
+        "UCASE" | "LCASE" | "CONCAT" | "SUBSTRING" | "LEFT" | "RIGHT" | "TRIM" | "LTRIM" | "RTRIM" | "REPLACE"
+        | "CHAR" | "SPACE" | "REPEAT" | "INSERT" => "keyword",
+        "LENGTH" | "CHAR_LENGTH" | "CHARACTER_LENGTH" | "BIT_LENGTH" | "OCTET_LENGTH" | "LOCATE" | "ASCII" => "integer",
+        "STARTS_WITH" => "boolean",
+        "COALESCE" | "IFNULL" | "ISNULL" | "NVL" | "NULLIF" => "same",
+        "GREATEST" | "LEAST" => "wide",
+        "IIF" => "iif",
+        "YEAR" | "MONTH" | "MONTH_OF_YEAR" | "DAY" | "DAY_OF_MONTH" | "DAYOFMONTH" | "DOM" | "HOUR" | "HOUR_OF_DAY"
+        | "MINUTE" | "MINUTE_OF_HOUR" | "SECOND" | "SECOND_OF_MINUTE" | "DAY_OF_WEEK" | "DAYOFWEEK" | "DOW"
+        | "DAY_OF_YEAR" | "DAYOFYEAR" | "DOY" | "QUARTER" => "integer",
+        "MONTH_NAME" | "MONTHNAME" | "DAY_NAME" | "DAYNAME" => "keyword",
+        _ => return None,
+    })
+}
+
+const AGGREGATES: [&str; 5] = ["COUNT", "SUM", "AVG", "MIN", "MAX"];
+
+/// The text an expression was written as, for the messages that quote it.
+fn written(e: &Expr) -> String {
+    match e {
+        Expr::Col(c, _) => c.clone(),
+        Expr::Num(n, true) => format!("{}", *n as i64),
+        Expr::Num(n, false) => format!("{n}"),
+        Expr::Str(s) => format!("'{s}'"),
+        Expr::Arith(op, a, b) => format!("{} {op} {}", written(a), written(b)),
+        Expr::Neg(a) => format!("-{}", written(a)),
+        Expr::Func(f, _, args) => format!("{f}({})", args.iter().map(written).collect::<Vec<_>>().join(", ")),
+        _ => String::new(),
+    }
+}
+
+/// The type of a scalar expression; `col` gives the type of a column (or a problem), `agg` that of an
+/// aggregate call (grouped queries).
+fn expr_type(
+    e: &Expr,
+    col: &dyn Fn(&str, (usize, usize)) -> Result<&'static str, String>,
+    agg: &dyn Fn(&Expr) -> Option<Result<&'static str, String>>,
+    whole: &str,
+) -> Result<&'static str, String> {
+    let ty = |x: &Expr| expr_type(x, col, agg, whole);
+    Ok(match e {
+        Expr::Col(c, at) => col(c, *at)?,
+        Expr::Num(_, true) => "integer",
+        Expr::Num(_, false) => "double",
+        Expr::Str(_) => "keyword",
+        Expr::Bool(_) => "boolean",
+        Expr::Null => "null",
+        Expr::Neg(a) => {
+            let t = ty(a)?;
+            if !numeric(t) {
+                return Err(format!(
+                    "argument of [{whole}] must be [numeric], found value [{}] type [{t}]",
+                    written(a)
+                ));
+            }
+            t
+        }
+        Expr::Arith(_, a, b) => {
+            let (ta, tb) = (ty(a)?, ty(b)?);
+            if !numeric(ta) {
+                return Err(format!(
+                    "first argument of [{whole}] must be [numeric], found value [{}] type [{ta}]",
+                    written(a)
+                ));
+            }
+            if !numeric(tb) {
+                return Err(format!(
+                    "second argument of [{whole}] must be [numeric], found value [{}] type [{tb}]",
+                    written(b)
+                ));
+            }
+            wider(ta, tb)
+        }
+        Expr::Cast(a, t, _) => {
+            ty(a)?;
+            cast_type(t).ok_or_else(|| format!("Invalid data type [{t}] provided"))?
+        }
+        Expr::Case(_, arms, other) => {
+            let mut t = "null";
+            for (w, v) in arms {
+                ty(w)?;
+                let tv = ty(v)?;
+                if t == "null" {
+                    t = tv;
+                }
+            }
+            if let Some(o) = other {
+                let to = ty(o)?;
+                if t == "null" {
+                    t = to;
+                }
+            }
+            t
+        }
+        Expr::Cmp(_, a, b) => {
+            ty(a)?;
+            ty(b)?;
+            "boolean"
+        }
+        Expr::And(a, b) | Expr::Or(a, b) => {
+            ty(a)?;
+            ty(b)?;
+            "boolean"
+        }
+        Expr::Not(a) | Expr::IsNull(a, _) => {
+            ty(a)?;
+            "boolean"
+        }
+        Expr::Func(f, _, args) if AGGREGATES.contains(&f.as_str()) => match agg(e) {
+            Some(r) => r?,
+            None => return Err(format!("aggregate [{f}] outside of a grouped query")),
+        },
+        Expr::Func(f, _, args) => {
+            let Some(kind) = scalar_type(f) else {
+                let mut scored: Vec<(f64, &str)> = ES_FUNCTIONS
+                    .iter()
+                    .map(|k| (similarity(f, k), *k))
+                    .filter(|(d, _)| *d >= 0.5)
+                    .collect();
+                scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal));
+                let names: Vec<&str> = scored.into_iter().map(|(_, k)| k).collect();
+                let hint = match names.as_slice() {
+                    [] => String::new(),
+                    [one] => format!(", did you mean [{one}]?"),
+                    many => format!(", did you mean any of [{}]?", many.join(", ")),
+                };
+                return Err(format!("Unknown function [{f}]{hint}"));
+            };
+            let ts: Vec<&'static str> = args.iter().map(ty).collect::<Result<_, _>>()?;
+            match kind {
+                "same" => ts.iter().copied().find(|t| *t != "null").unwrap_or("null"),
+                "wide" => ts.iter().copied().fold("null", wider),
+                "iif" => ts.get(1).copied().unwrap_or("null"),
+                k => {
+                    if matches!(
+                        f.as_str(),
+                        "SQRT" | "POWER" | "POW" | "EXP" | "LOG" | "LOG10" | "ABS" | "ROUND" | "MOD"
+                    ) {
+                        if let Some((a, t)) = args.iter().zip(&ts).find(|(_, t)| !numeric(t)) {
+                            return Err(format!(
+                                "argument of [{whole}] must be [numeric], found value [{}] type [{t}]",
+                                written(a)
+                            ));
+                        }
+                    }
+                    match k {
+                        "keyword" => "keyword",
+                        "integer" => "integer",
+                        "long" => "long",
+                        "boolean" => "boolean",
+                        _ => "double",
+                    }
+                }
+            }
+        }
+        Expr::Star => return Err("* in an expression".into()),
+        _ => return Err("this expression in SELECT".into()),
+    })
+}
+
+fn num(v: &J) -> Option<f64> {
+    v.as_f64()
+}
+
+fn is_int_value(v: &J) -> bool {
+    v.as_i64().is_some() && !v.to_string().contains('.')
+}
+
+/// A number as the given type holds it.
+fn typed(x: f64, t: &str) -> J {
+    match t {
+        "double" | "float" | "half_float" | "scaled_float" => json!(x),
+        _ => json!(x as i64),
+    }
+}
+
+fn text_of(v: &J) -> Option<String> {
+    match v {
+        J::Null => None,
+        J::String(s) => Some(s.clone()),
+        other => Some(other.to_string()),
+    }
+}
+
+/// Java's `Math.round(x * 10^n) / 10^n` with half up (away from zero for negatives as Elasticsearch rounds).
+fn round_to(x: f64, n: i32) -> f64 {
+    let m = 10f64.powi(n);
+    let y = (x.abs() * m).round() / m;
+    y.copysign(x)
+}
+
+/// (year, month, day, hour, minute, second, weekday from Sunday = 1, day of year) of a date value.
+fn date_parts(v: &J) -> Option<[i64; 8]> {
+    let ms = crate::index::parse_date(v)?;
+    let (y, m, d, rest) = crate::datemath::civil_of(ms);
+    let days = ms.div_euclid(86_400_000);
+    // (1970-01-01 was a Thursday, the 5th day counting from Sunday)
+    let dow = (days + 4).rem_euclid(7) + 1;
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let before = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334][(m - 1) as usize];
+    let doy = before + d + i64::from(leap && m > 2);
+    let secs = rest / 1000;
+    Some([y, m, d, secs / 3600, secs / 60 % 60, secs % 60, dow, doy])
+}
+
+/// Evaluates a scalar expression of type `t`; `get` gives the values of columns and aggregates.
+fn eval_scalar(e: &Expr, get: &dyn Fn(&Expr) -> J, types: &dyn Fn(&Expr) -> &'static str) -> EsResult<J> {
+    let ev = |x: &Expr| eval_scalar(x, get, types);
+    Ok(match e {
+        Expr::Col(..) => get(e),
+        Expr::Func(f, ..) if AGGREGATES.contains(&f.as_str()) => get(e),
+        Expr::Num(n, true) => json!(*n as i64),
+        Expr::Num(n, false) => json!(n),
+        Expr::Str(s) => json!(s),
+        Expr::Bool(b) => json!(b),
+        Expr::Null => J::Null,
+        Expr::Neg(a) => match ev(a)? {
+            J::Null => J::Null,
+            v if is_int_value(&v) => json!(-v.as_i64().unwrap_or(0)),
+            v => json!(-num(&v).unwrap_or(0.0)),
+        },
+        Expr::Arith(op, a, b) => {
+            let (x, y) = (ev(a)?, ev(b)?);
+            if x.is_null() || y.is_null() {
+                return Ok(J::Null);
+            }
+            let t = types(e);
+            if matches!(t, "double" | "float" | "half_float") {
+                let (x, y) = (num(&x).unwrap_or(0.0), num(&y).unwrap_or(0.0));
+                json!(match op {
+                    '+' => x + y,
+                    '-' => x - y,
+                    '*' => x * y,
+                    '/' => x / y,
+                    _ => x % y,
+                })
+            } else {
+                let (x, y) = (x.as_i64().unwrap_or(0), y.as_i64().unwrap_or(0));
+                if matches!(op, '/' | '%') && y == 0 {
+                    return Err(EsError::new(500, "arithmetic_exception", "/ by zero"));
+                }
+                let r = match op {
+                    '+' => x.wrapping_add(y),
+                    '-' => x.wrapping_sub(y),
+                    '*' => x.wrapping_mul(y),
+                    '/' => x / y,
+                    _ => x % y,
+                };
+                // (int arithmetic wraps at 32 bits)
+                json!(if t == "integer" { r as i32 as i64 } else { r })
+            }
+        }
+        Expr::Cast(a, ty, _) => {
+            let v = ev(a)?;
+            let target = cast_type(ty).unwrap_or("keyword");
+            let fail = |v: &J| {
+                let shown = text_of(v).unwrap_or_default();
+                let mut e = EsError::new(
+                    400,
+                    "invalid_argument_exception",
+                    format!("cannot cast [{shown}] to [{target}]"),
+                );
+                e.extra.push((
+                    "caused_by".into(),
+                    json!({"type": "number_format_exception", "reason": format!("For input string: \"{shown}\"")}),
+                ));
+                e
+            };
+            match (&v, target) {
+                (J::Null, _) => J::Null,
+                (_, "keyword" | "text") => J::String(text_of(&v).unwrap_or_default()),
+                (J::Bool(b), t) if numeric(t) => typed(if *b { 1.0 } else { 0.0 }, t),
+                (J::String(s), t) if numeric(t) => match s.trim().parse::<f64>() {
+                    Ok(x) if matches!(t, "double" | "float") || s.trim().parse::<i64>().is_ok() => typed(x, t),
+                    _ => return Err(fail(&v)),
+                },
+                (J::Number(_), t) if numeric(t) => typed(num(&v).unwrap_or(0.0).trunc_if(t), t),
+                (J::String(s), "boolean") => J::Bool(s.eq_ignore_ascii_case("true")),
+                (J::Number(_), "boolean") => J::Bool(num(&v) != Some(0.0)),
+                (_, "datetime") => date_text(&v),
+                _ => v,
+            }
+        }
+        Expr::Case(operand, arms, other) => {
+            let base = operand.as_ref().map(|o| ev(o)).transpose()?;
+            for (w, v) in arms {
+                let hit = match &base {
+                    Some(b) => {
+                        let wv = ev(w)?;
+                        !b.is_null() && cmp_values(b, &wv) == Ordering::Equal
+                    }
+                    None => ev(w)? == J::Bool(true),
+                };
+                if hit {
+                    return ev(v);
+                }
+            }
+            match other {
+                Some(o) => ev(o)?,
+                None => J::Null,
+            }
+        }
+        Expr::Cmp(op, a, b) => {
+            let (x, y) = (ev(a)?, ev(b)?);
+            if x.is_null() || y.is_null() {
+                return Ok(J::Null);
+            }
+            let o = cmp_values(&x, &y);
+            J::Bool(match *op {
+                "=" => o == Ordering::Equal,
+                "!=" => o != Ordering::Equal,
+                "<" => o == Ordering::Less,
+                ">" => o == Ordering::Greater,
+                "<=" => o != Ordering::Greater,
+                _ => o != Ordering::Less,
+            })
+        }
+        Expr::And(a, b) => match (ev(a)?, ev(b)?) {
+            (J::Bool(false), _) | (_, J::Bool(false)) => J::Bool(false),
+            (J::Bool(true), J::Bool(true)) => J::Bool(true),
+            _ => J::Null,
+        },
+        Expr::Or(a, b) => match (ev(a)?, ev(b)?) {
+            (J::Bool(true), _) | (_, J::Bool(true)) => J::Bool(true),
+            (J::Bool(false), J::Bool(false)) => J::Bool(false),
+            _ => J::Null,
+        },
+        Expr::Not(a) => match ev(a)? {
+            J::Bool(b) => J::Bool(!b),
+            _ => J::Null,
+        },
+        Expr::IsNull(a, neg) => J::Bool(ev(a)?.is_null() != *neg),
+        Expr::Func(f, _, args) => {
+            let vals: Vec<J> = args.iter().map(ev).collect::<EsResult<_>>()?;
+            scalar_call(f, &vals, types(e), args.first().map(types).unwrap_or("null"))?
+        }
+        _ => return Err(EsError::unsupported("this expression in SELECT")),
+    })
+}
+
+trait TruncIf {
+    fn trunc_if(self, t: &str) -> f64;
+}
+impl TruncIf for f64 {
+    fn trunc_if(self, t: &str) -> f64 {
+        if matches!(t, "double" | "float" | "half_float" | "scaled_float") {
+            self
+        } else {
+            self.trunc()
+        }
+    }
+}
+
+fn scalar_call(f: &str, a: &[J], t: &str, t0: &str) -> EsResult<J> {
+    let arg = |i: usize| a.get(i).cloned().unwrap_or(J::Null);
+    let n = |i: usize| a.get(i).and_then(num);
+    let s = |i: usize| a.get(i).and_then(text_of);
+    let float0 = matches!(t0, "double" | "float" | "half_float" | "scaled_float");
+    // functions of one number that are null for a null argument
+    let math1 = |g: fn(f64) -> f64| -> J { n(0).map_or(J::Null, |x| json!(g(x))) };
+    Ok(match f {
+        "ABS" => match arg(0) {
+            v if is_int_value(&v) => json!(v.as_i64().unwrap_or(0).abs()),
+            v => n(0).map_or(J::Null, |x| typed(x.abs(), t)).or_null(&v),
+        },
+        "ROUND" | "TRUNCATE" | "TRUNC" => match n(0) {
+            None => J::Null,
+            Some(x) => {
+                let digits = n(1).unwrap_or(0.0) as i32;
+                let m = 10f64.powi(digits);
+                let y = if f == "ROUND" {
+                    round_to(x, digits)
+                } else {
+                    (x * m).trunc() / m
+                };
+                if float0 {
+                    json!(y)
+                } else {
+                    json!(y as i64)
+                }
+            }
+        },
+        "FLOOR" => n(0).map_or(J::Null, |x| if float0 { json!(x.floor()) } else { json!(x as i64) }),
+        "CEILING" | "CEIL" => n(0).map_or(J::Null, |x| if float0 { json!(x.ceil()) } else { json!(x as i64) }),
+        "SIGN" | "SIGNUM" => n(0).map_or(J::Null, |x| {
+            let v = if x > 0.0 {
+                1.0
+            } else if x < 0.0 {
+                -1.0
+            } else {
+                0.0
+            };
+            if float0 {
+                json!(v)
+            } else {
+                json!(v as i64)
+            }
+        }),
+        "SQRT" => math1(f64::sqrt),
+        "CBRT" => math1(f64::cbrt),
+        "EXP" => math1(f64::exp),
+        "EXPM1" => math1(f64::exp_m1),
+        "LOG" | "LN" => math1(f64::ln),
+        "LOG10" => math1(f64::log10),
+        "SIN" => math1(f64::sin),
+        "COS" => math1(f64::cos),
+        "TAN" => math1(f64::tan),
+        "ASIN" => math1(f64::asin),
+        "ACOS" => math1(f64::acos),
+        "ATAN" => math1(f64::atan),
+        "SINH" => math1(f64::sinh),
+        "COSH" => math1(f64::cosh),
+        "COT" => math1(|x| 1.0 / x.tan()),
+        "DEGREES" => math1(f64::to_degrees),
+        "RADIANS" => math1(f64::to_radians),
+        "ATAN2" => match (n(0), n(1)) {
+            (Some(y), Some(x)) => json!(y.atan2(x)),
+            _ => J::Null,
+        },
+        "POWER" | "POW" => match (n(0), n(1)) {
+            (Some(x), Some(y)) => json!(x.powf(y)),
+            _ => J::Null,
+        },
+        "PI" => json!(std::f64::consts::PI),
+        "E" => json!(std::f64::consts::E),
+        "MOD" => match (arg(0), arg(1)) {
+            (J::Null, _) | (_, J::Null) => J::Null,
+            (x, y) if matches!(t, "double" | "float" | "half_float") => {
+                json!(num(&x).unwrap_or(0.0) % num(&y).unwrap_or(0.0))
+            }
+            (x, y) => {
+                let d = y.as_i64().unwrap_or(0);
+                if d == 0 {
+                    return Err(EsError::new(500, "arithmetic_exception", "/ by zero"));
+                }
+                json!(x.as_i64().unwrap_or(0) % d)
+            }
+        },
+        "UCASE" => s(0).map_or(J::Null, |x| json!(x.to_uppercase())),
+        "LCASE" => s(0).map_or(J::Null, |x| json!(x.to_lowercase())),
+        "LENGTH" => s(0).map_or(J::Null, |x| json!(x.trim_end().chars().count())),
+        "CHAR_LENGTH" | "CHARACTER_LENGTH" => s(0).map_or(J::Null, |x| json!(x.chars().count())),
+        "BIT_LENGTH" => s(0).map_or(J::Null, |x| json!(x.len() * 8)),
+        "OCTET_LENGTH" => s(0).map_or(J::Null, |x| json!(x.len())),
+        "CONCAT" => json!(format!("{}{}", s(0).unwrap_or_default(), s(1).unwrap_or_default())),
+        "SUBSTRING" => match (s(0), n(1), n(2)) {
+            (Some(x), Some(start), Some(len)) => {
+                let from = (start as i64 - 1).max(0) as usize;
+                json!(x.chars().skip(from).take(len.max(0.0) as usize).collect::<String>())
+            }
+            _ => J::Null,
+        },
+        "LEFT" => match (s(0), n(1)) {
+            (Some(x), Some(k)) => json!(x.chars().take(k.max(0.0) as usize).collect::<String>()),
+            _ => J::Null,
+        },
+        "RIGHT" => match (s(0), n(1)) {
+            (Some(x), Some(k)) => {
+                let c: Vec<char> = x.chars().collect();
+                let k = (k.max(0.0) as usize).min(c.len());
+                json!(c[c.len() - k..].iter().collect::<String>())
+            }
+            _ => J::Null,
+        },
+        "TRIM" => s(0).map_or(J::Null, |x| json!(x.trim())),
+        "LTRIM" => s(0).map_or(J::Null, |x| json!(x.trim_start())),
+        "RTRIM" => s(0).map_or(J::Null, |x| json!(x.trim_end())),
+        "REPLACE" => match (s(0), s(1), s(2)) {
+            (Some(x), Some(p), Some(r)) => json!(x.replace(&p, &r)),
+            _ => J::Null,
+        },
+        "LOCATE" => match (s(0), s(1)) {
+            (Some(p), Some(x)) => {
+                let from = n(2).map_or(0, |k| (k as i64 - 1).max(0) as usize);
+                let hay: String = x.chars().skip(from).collect();
+                json!(hay.find(&p).map_or(0, |i| hay[..i].chars().count() + from + 1))
+            }
+            _ => J::Null,
+        },
+        "ASCII" => s(0).map_or(J::Null, |x| x.chars().next().map_or(J::Null, |c| json!(c as u32))),
+        "CHAR" => n(0).map_or(J::Null, |k| {
+            char::from_u32(k as u32).map_or(J::Null, |c| json!(c.to_string()))
+        }),
+        "SPACE" => n(0).map_or(J::Null, |k| json!(" ".repeat(k.max(0.0) as usize))),
+        "REPEAT" => match (s(0), n(1)) {
+            (Some(x), Some(k)) => json!(x.repeat(k.max(0.0) as usize)),
+            _ => J::Null,
+        },
+        "INSERT" => match (s(0), n(1), n(2), s(3)) {
+            (Some(x), Some(start), Some(len), Some(r)) => {
+                let c: Vec<char> = x.chars().collect();
+                let from = ((start as i64 - 1).max(0) as usize).min(c.len());
+                let to = (from + len.max(0.0) as usize).min(c.len());
+                json!(format!(
+                    "{}{r}{}",
+                    c[..from].iter().collect::<String>(),
+                    c[to..].iter().collect::<String>()
+                ))
+            }
+            _ => J::Null,
+        },
+        "STARTS_WITH" => match (s(0), s(1)) {
+            (Some(x), Some(p)) => json!(x.starts_with(&p)),
+            _ => J::Null,
+        },
+        "COALESCE" => a.iter().find(|v| !v.is_null()).cloned().unwrap_or(J::Null),
+        "IFNULL" | "ISNULL" | "NVL" => {
+            if arg(0).is_null() {
+                arg(1)
+            } else {
+                arg(0)
+            }
+        }
+        "NULLIF" => {
+            if !arg(0).is_null() && cmp_values(&arg(0), &arg(1)) == Ordering::Equal {
+                J::Null
+            } else {
+                arg(0)
+            }
+        }
+        "GREATEST" | "LEAST" => {
+            let mut best: Option<J> = None;
+            for v in a {
+                if v.is_null() {
+                    return Ok(J::Null);
+                }
+                best = Some(match best {
+                    None => v.clone(),
+                    Some(b) => {
+                        let o = cmp_values(v, &b);
+                        if (f == "GREATEST" && o == Ordering::Greater) || (f == "LEAST" && o == Ordering::Less) {
+                            v.clone()
+                        } else {
+                            b
+                        }
+                    }
+                });
+            }
+            best.map_or(J::Null, |v| match num(&v) {
+                Some(x) => typed(x, t),
+                None => v,
+            })
+        }
+        "IIF" => {
+            if arg(0) == J::Bool(true) {
+                arg(1)
+            } else {
+                arg(2)
+            }
+        }
+        _ => {
+            let Some([y, mo, d, h, mi, se, dow, doy]) = a.first().and_then(date_parts) else {
+                return Ok(J::Null);
+            };
+            match f {
+                "YEAR" => json!(y),
+                "MONTH" | "MONTH_OF_YEAR" => json!(mo),
+                "DAY" | "DAY_OF_MONTH" | "DAYOFMONTH" | "DOM" => json!(d),
+                "HOUR" | "HOUR_OF_DAY" => json!(h),
+                "MINUTE" | "MINUTE_OF_HOUR" => json!(mi),
+                "SECOND" | "SECOND_OF_MINUTE" => json!(se),
+                "DAY_OF_WEEK" | "DAYOFWEEK" | "DOW" => json!(dow),
+                "DAY_OF_YEAR" | "DAYOFYEAR" | "DOY" => json!(doy),
+                "QUARTER" => json!((mo - 1) / 3 + 1),
+                "MONTH_NAME" | "MONTHNAME" => json!(MONTHS[(mo - 1) as usize]),
+                "DAY_NAME" | "DAYNAME" => json!(DAYS[(dow - 1) as usize]),
+                _ => return Err(EsError::unsupported(format!("SQL function [{f}]"))),
+            }
+        }
+    })
+}
+
+trait OrNull {
+    fn or_null(self, v: &J) -> J;
+}
+impl OrNull for J {
+    fn or_null(self, v: &J) -> J {
+        if v.is_null() {
+            J::Null
+        } else {
+            self
+        }
+    }
+}
+
+const MONTHS: [&str; 12] = [
+    "JANUARY",
+    "FEBRUARY",
+    "MARCH",
+    "APRIL",
+    "MAY",
+    "JUNE",
+    "JULY",
+    "AUGUST",
+    "SEPTEMBER",
+    "OCTOBER",
+    "NOVEMBER",
+    "DECEMBER",
+];
+const DAYS: [&str; 7] = [
+    "SUNDAY",
+    "MONDAY",
+    "TUESDAY",
+    "WEDNESDAY",
+    "THURSDAY",
+    "FRIDAY",
+    "SATURDAY",
+];
+
+/// The function names Elasticsearch SQL knows (for "did you mean" hints).
+const ES_FUNCTIONS: &[&str] = &[
+    "AVG",
+    "COUNT",
+    "FIRST",
+    "FIRST_VALUE",
+    "LAST",
+    "LAST_VALUE",
+    "MAX",
+    "MIN",
+    "SUM",
+    "KURTOSIS",
+    "MAD",
+    "PERCENTILE",
+    "PERCENTILE_RANK",
+    "SKEWNESS",
+    "STDDEV_POP",
+    "STDDEV_SAMP",
+    "SUM_OF_SQUARES",
+    "VAR_POP",
+    "VAR_SAMP",
+    "HISTOGRAM",
+    "CASE",
+    "COALESCE",
+    "GREATEST",
+    "IFNULL",
+    "IIF",
+    "ISNULL",
+    "LEAST",
+    "NULLIF",
+    "NVL",
+    "CURDATE",
+    "CURRENT_DATE",
+    "CURRENT_TIME",
+    "CURRENT_TIMESTAMP",
+    "CURTIME",
+    "DATEADD",
+    "DATEDIFF",
+    "DATEPART",
+    "DATETIME_FORMAT",
+    "DATETIME_PARSE",
+    "DATETRUNC",
+    "DATE_ADD",
+    "DATE_DIFF",
+    "DATE_FORMAT",
+    "DATE_PARSE",
+    "DATE_PART",
+    "DATE_TRUNC",
+    "DAY",
+    "DAYNAME",
+    "DAYOFMONTH",
+    "DAYOFWEEK",
+    "DAYOFYEAR",
+    "DAY_NAME",
+    "DAY_OF_MONTH",
+    "DAY_OF_WEEK",
+    "DAY_OF_YEAR",
+    "DOM",
+    "DOW",
+    "DOY",
+    "FORMAT",
+    "HOUR",
+    "HOUR_OF_DAY",
+    "IDOW",
+    "ISODAYOFWEEK",
+    "ISODOW",
+    "ISOWEEK",
+    "ISOWEEKOFYEAR",
+    "ISO_DAY_OF_WEEK",
+    "ISO_WEEK_OF_YEAR",
+    "IW",
+    "IWOY",
+    "MINUTE",
+    "MINUTE_OF_DAY",
+    "MINUTE_OF_HOUR",
+    "MONTH",
+    "MONTHNAME",
+    "MONTH_NAME",
+    "MONTH_OF_YEAR",
+    "NOW",
+    "QUARTER",
+    "SECOND",
+    "SECOND_OF_MINUTE",
+    "TIMESTAMPADD",
+    "TIMESTAMPDIFF",
+    "TIMESTAMP_ADD",
+    "TIMESTAMP_DIFF",
+    "TIME_PARSE",
+    "TODAY",
+    "TO_CHAR",
+    "WEEK",
+    "WEEK_OF_YEAR",
+    "YEAR",
+    "ABS",
+    "ACOS",
+    "ASIN",
+    "ATAN",
+    "ATAN2",
+    "CBRT",
+    "CEIL",
+    "CEILING",
+    "COS",
+    "COSH",
+    "COT",
+    "DEGREES",
+    "E",
+    "EXP",
+    "EXPM1",
+    "FLOOR",
+    "LOG",
+    "LOG10",
+    "MOD",
+    "PI",
+    "POWER",
+    "RADIANS",
+    "RAND",
+    "RANDOM",
+    "ROUND",
+    "SIGN",
+    "SIGNUM",
+    "SIN",
+    "SINH",
+    "SQRT",
+    "TAN",
+    "TRUNC",
+    "TRUNCATE",
+    "ASCII",
+    "BIT_LENGTH",
+    "CHAR",
+    "CHARACTER_LENGTH",
+    "CHAR_LENGTH",
+    "CONCAT",
+    "INSERT",
+    "LCASE",
+    "LEFT",
+    "LENGTH",
+    "LOCATE",
+    "LTRIM",
+    "OCTET_LENGTH",
+    "POSITION",
+    "REPEAT",
+    "REPLACE",
+    "RIGHT",
+    "RTRIM",
+    "SPACE",
+    "STARTS_WITH",
+    "SUBSTRING",
+    "TRIM",
+    "UCASE",
+    "CAST",
+    "CONVERT",
+    "DATABASE",
+    "USER",
+    "ST_ASTEXT",
+    "ST_ASWKT",
+    "ST_DISTANCE",
+    "ST_GEOMETRYTYPE",
+    "ST_GEOMFROMTEXT",
+    "ST_WKTTOSQL",
+    "ST_X",
+    "ST_Y",
+    "ST_Z",
+    "SCORE",
+];
 
 #[cfg(test)]
 mod tests {

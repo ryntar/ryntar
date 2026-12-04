@@ -1,0 +1,20 @@
+!DELETE /ss
+!PUT /ss {"mappings":{"properties":{"i":{"type":"integer"},"l":{"type":"long"},"d":{"type":"double"},"k":{"type":"keyword"},"t":{"type":"text"},"dt":{"type":"date"},"b":{"type":"boolean"}}}}
+!POST /_bulk?refresh=true {"index":{"_index":"ss","_id":"1"}}\n{"i":7,"l":10,"d":2.5,"k":"Abc","dt":"2026-03-15T10:20:30Z","b":true}\n{"index":{"_index":"ss","_id":"2"}}\n{"i":-2,"l":3,"d":-0.75,"k":"xyz ","dt":"2025-12-31T23:59:59Z","b":false}\n{"index":{"_index":"ss","_id":"3"}}\n{"k":"q"}\n
+POST /_sql {"query":"SELECT i + 1, i * l, i / 2, i % 3, d * 2, -i, i - d FROM ss ORDER BY k"}
+POST /_sql {"query":"SELECT i + 1 AS p, l / 4.0 FROM ss ORDER BY k"}
+POST /_sql {"query":"SELECT ABS(i), ROUND(d), ROUND(d, 1), TRUNCATE(d), FLOOR(d), CEILING(d), SIGN(i) FROM ss ORDER BY k"}
+POST /_sql {"query":"SELECT SQRT(l), POWER(i, 2), EXP(0), LOG(1), LOG10(l), MOD(i, 3), PI() FROM ss ORDER BY k"}
+POST /_sql {"query":"SELECT UPPER(k), LOWER(k), LENGTH(k), CHAR_LENGTH(k), CONCAT(k, 'x'), SUBSTRING(k, 2, 2), LEFT(k, 2), RIGHT(k, 2) FROM ss ORDER BY k"}
+POST /_sql {"query":"SELECT TRIM(k), LTRIM(k), RTRIM(k), REPLACE(k, 'b', 'B'), LOCATE('b', k), ASCII(k), UCASE(k), LCASE(k) FROM ss ORDER BY k"}
+POST /_sql {"query":"SELECT COALESCE(i, 0), IFNULL(i, -1), NULLIF(i, 7), GREATEST(i, l), LEAST(i, l), ISNULL(i, 5) FROM ss ORDER BY k"}
+POST /_sql {"query":"SELECT CAST(i AS DOUBLE), CAST(d AS INTEGER), CAST(i AS VARCHAR), CAST(k AS INTEGER) FROM ss WHERE k = 'Abc'"}
+POST /_sql {"query":"SELECT YEAR(dt), MONTH(dt), DAY(dt), HOUR(dt), MINUTE(dt), SECOND(dt), DAY_OF_WEEK(dt), DAY_OF_YEAR(dt) FROM ss ORDER BY k"}
+POST /_sql {"query":"SELECT CASE WHEN i > 0 THEN 'pos' WHEN i < 0 THEN 'neg' ELSE 'none' END AS s, CASE i WHEN 7 THEN 1 ELSE 0 END FROM ss ORDER BY k"}
+POST /_sql {"query":"SELECT k, COUNT(*) * 2, MAX(i) + 1, AVG(d) * 10 FROM ss GROUP BY k ORDER BY k"}
+POST /_sql {"query":"SELECT SUM(i) / COUNT(*), ROUND(AVG(l)) FROM ss"}
+POST /_sql {"query":"SELECT UPPER(k) AS u, COUNT(*) FROM ss GROUP BY k ORDER BY k"}
+POST /_sql {"query":"SELECT i / 0, d / 0 FROM ss WHERE k = 'Abc'"}
+POST /_sql {"query":"SELECT k + 1 FROM ss"}
+POST /_sql {"query":"SELECT IIF(i > 0, 'a', 'b'), CONVERT(i, DOUBLE), i::LONG FROM ss ORDER BY k"}
+!DELETE /ss

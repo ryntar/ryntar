@@ -118,7 +118,10 @@ Left: `t_test` (the t distribution of commons-math is hard to match to the bit).
   `_sql` in part (2026-12-03, `sql.rs`, `scripts/compat/sql.txt`): `SELECT` of columns, `*` and `COUNT`/`SUM`/
   `AVG`/`MIN`/`MAX` (`COUNT(DISTINCT)`), `WHERE` (comparisons, `AND`/`OR`/`NOT`, `IS NULL`, `LIKE`, `IN`,
   `BETWEEN`, `MATCH`, `QUERY`), `GROUP BY` columns, `HAVING`, `ORDER BY`, `LIMIT`; formats json, txt, csv.
-  Refused: cursors (results over `fetch_size`), scalar functions, arithmetic, `CAST`, joins, subqueries,
+  Scalar expressions in `SELECT` (2026-12-04, `scripts/compat/sql-scalar.txt`): `+ - * / %` with Java
+  typing, unary minus, math/string/null/date functions, `CAST`/`CONVERT`/`::`, `CASE`, `IIF`, and in grouped
+  queries over group keys and aggregates. Refused: cursors (results over `fetch_size`), scalar expressions
+  in `WHERE`/`ORDER BY`/`GROUP BY`, joins, subqueries,
   `SHOW`/`DESCRIBE`, `params`, `filter`, `columnar`, `_sql/translate`, time zones other than UTC. Known
   differences: Elasticsearch adds a `cursor` to some grouped results; `NOT <boolean column>` works here where
   Elasticsearch fails with 500.
