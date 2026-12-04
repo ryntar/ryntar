@@ -117,7 +117,9 @@ unpaired sides; p-values agree with Elasticsearch to 1-2 ulp (commons-math `logB
   `pre_filter`/`post_filter`). The `shingle` filter is done with it (`scripts/compat/shingle.txt`).
   `_eql` in part (2026-12-03, `eql.rs`, `scripts/compat/eql.txt`): event queries (`<category> where`, `any
   where`) with `==`, `!=`, `<`..`>=`, `:`, `in`, `not in`, `and`, `or`, `not`, `null`; `| head`, `| tail`;
-  `size`, `filter`, `timestamp_field`, `event_category_field`. Refused: sequences, samples, functions, other
+  `size`, `filter`, `timestamp_field`, `event_category_field`. Sequences (2026-12-04,
+  `scripts/compat/eql-sequence.txt`): `by` (common and per stage), `with maxspan`, `until`, `| head`, `| tail`,
+  `size` keeps the last ones as in ES; up to 10000 events a stage. Refused: samples, functions, other
   pipes, `~` operators, `like`, `regex`, async options.
   `_sql` in part (2026-12-03, `sql.rs`, `scripts/compat/sql.txt`): `SELECT` of columns, `*` and `COUNT`/`SUM`/
   `AVG`/`MIN`/`MAX` (`COUNT(DISTINCT)`), `WHERE` (comparisons, `AND`/`OR`/`NOT`, `IS NULL`, `LIKE`, `IN`,

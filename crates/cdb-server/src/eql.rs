@@ -3,7 +3,7 @@
 //! Supported: `<category> where <condition>` and `any where <condition>`, with `==`, `!=`, `<`, `<=`, `>`,
 //! `>=`, `:` (case-insensitive wildcard), `in`, `not in`, `and`, `or`, `not`, `true`, `false`, `null`; pipes
 //! `| head n` and `| tail n`; request options `size`, `filter`, `timestamp_field`, `event_category_field`.
-//! Sequences, samples, functions and the other pipes are refused.
+//! Sequences (`by`, `with maxspan`, `until`). Samples, functions and the other pipes are refused.
 
 use serde_json::{json, Value as J};
 
@@ -365,8 +365,12 @@ pub fn search(srv: &Server, target: &str, body: &J) -> EsResult<J> {
         srv,
         fields,
     };
-    if p.word("sequence") || p.word("sample") || p.word("join") {
-        return Err(EsError::unsupported("EQL sequences and samples"));
+    if p.word("sample") || p.word("join") {
+        return Err(EsError::unsupported("EQL samples and joins"));
+    }
+    if p.word("sequence") {
+        p.bump();
+        return sequence(srv, target, &obj, &mut p, size, ts, cat_field, started);
     }
     let category = match p.bump() {
         Tok::Word(w) => w,
@@ -455,6 +459,288 @@ pub fn search(srv: &Server, target: &str, body: &J) -> EsResult<J> {
         "took": started.elapsed().as_millis() as u64,
         "timed_out": false,
         "hits": {"total": {"value": events.len(), "relation": "eq"}, "events": events}
+    }))
+}
+
+/// `by f1, f2, ...` (the fields must be known).
+fn keys(p: &mut Parser) -> EsResult<Vec<String>> {
+    let mut out = Vec::new();
+    if !p.word("by") {
+        return Ok(out);
+    }
+    p.bump();
+    loop {
+        let at = p.at();
+        match p.bump() {
+            Tok::Word(w) => {
+                if !p.fields.contains(&w) {
+                    return Err(crate::sql::verification(vec![(at, format!("Unknown column [{w}]"))]));
+                }
+                out.push(w);
+            }
+            _ => {
+                p.pos -= 1;
+                return Err(p.fail("mismatched input"));
+            }
+        }
+        if p.peek() != &Tok::Sym(",") {
+            return Ok(out);
+        }
+        p.bump();
+    }
+}
+
+/// `[ <category> where <condition> ]` → its query.
+fn stage(p: &mut Parser, cat_field: &str) -> EsResult<J> {
+    if p.bump() != Tok::Sym("[") {
+        p.pos -= 1;
+        return Err(p.fail("mismatched input"));
+    }
+    let category = match p.bump() {
+        Tok::Word(w) => w,
+        Tok::Str(s) => s,
+        _ => {
+            p.pos -= 1;
+            return Err(p.fail("mismatched input"));
+        }
+    };
+    if !p.word("where") {
+        return Err(p.fail("missing 'where' at"));
+    }
+    p.bump();
+    let cond = p.or()?;
+    if p.bump() != Tok::Sym("]") {
+        p.pos -= 1;
+        return Err(p.fail("mismatched input"));
+    }
+    let mut filter = vec![cond];
+    if category != "any" {
+        filter.push(json!({"term": {cat_field: {"value": category}}}));
+    }
+    Ok(json!({"bool": {"filter": filter}}))
+}
+
+/// The most events of one stage a sequence query reads.
+const MAX_STAGE_EVENTS: usize = 10_000;
+
+/// `sequence [by k] [with maxspan=t] [..] [by k] [..] ... [until [..]]`: per join key, the latest event of
+/// each stage waits for the next stage; a completed sequence is reported (in the order they complete),
+/// an `until` event drops the pending ones of its key, `maxspan` bounds first to last event.
+#[allow(clippy::too_many_arguments)]
+fn sequence(
+    srv: &Server,
+    target: &str,
+    obj: &serde_json::Map<String, J>,
+    p: &mut Parser,
+    size: usize,
+    ts: &str,
+    cat_field: &str,
+    started: std::time::Instant,
+) -> EsResult<J> {
+    let common = keys(p)?;
+    let mut maxspan: Option<i64> = None;
+    if p.word("with") {
+        p.bump();
+        if !p.word("maxspan") {
+            return Err(p.fail("mismatched input"));
+        }
+        p.bump();
+        if p.bump() != Tok::Sym("=") {
+            p.pos -= 1;
+            return Err(p.fail("mismatched input"));
+        }
+        let n: i64 = match p.bump() {
+            Tok::Num(n) => n.parse().map_err(|_| p.fail("mismatched input"))?,
+            _ => {
+                p.pos -= 1;
+                return Err(p.fail("mismatched input"));
+            }
+        };
+        let unit = match p.peek() {
+            Tok::Word(w) => w.clone(),
+            _ => String::new(),
+        };
+        let ms = match unit.as_str() {
+            "ms" => 1,
+            "s" => 1_000,
+            "m" => 60_000,
+            "h" => 3_600_000,
+            "d" => 86_400_000,
+            _ => return Err(p.fail("mismatched input")),
+        };
+        p.bump();
+        maxspan = Some(n * ms);
+    }
+    let mut stages: Vec<(J, Vec<String>)> = Vec::new();
+    let mut until: Option<(J, Vec<String>)> = None;
+    while p.peek() == &Tok::Sym("[") || p.word("until") {
+        let is_until = p.word("until");
+        if is_until {
+            p.bump();
+        }
+        let q = stage(p, cat_field)?;
+        let mut k = common.clone();
+        k.extend(keys(p)?);
+        if is_until {
+            until = Some((q, k));
+            break;
+        }
+        stages.push((q, k));
+    }
+    if stages.len() < 2 {
+        return Err(p.fail("mismatched input"));
+    }
+    let width = stages[0].1.len();
+    if stages.iter().chain(until.iter()).any(|s| s.1.len() != width) {
+        return Err(EsError::unsupported(
+            "EQL sequences whose stages have different numbers of join keys",
+        ));
+    }
+    // pipes
+    let (mut head, mut tail) = (None, None);
+    while p.peek() == &Tok::Sym("|") {
+        p.bump();
+        let pipe = match p.bump() {
+            Tok::Word(w) => w,
+            _ => {
+                p.pos -= 1;
+                return Err(p.fail("mismatched input"));
+            }
+        };
+        let n = match p.bump() {
+            Tok::Num(n) => n.parse::<usize>().map_err(|_| p.fail("mismatched input"))?,
+            _ => {
+                p.pos -= 1;
+                return Err(p.fail("mismatched input"));
+            }
+        };
+        match pipe.as_str() {
+            "head" => head = Some(n),
+            "tail" => tail = Some(n),
+            _ => return Err(EsError::unsupported(format!("EQL pipe [{pipe}]"))),
+        }
+    }
+    if p.peek() != &Tok::End {
+        return Err(p.fail("extraneous input"));
+    }
+    // the events of every stage, in time order (then index order)
+    let mut events: indexmap::IndexMap<(String, String), (i64, usize, J)> = Default::default();
+    let mut matches: Vec<std::collections::HashSet<(String, String)>> = Vec::new();
+    let all: Vec<&(J, Vec<String>)> = stages.iter().chain(until.iter()).collect();
+    for (q, _) in &all {
+        let mut filter = vec![q.clone()];
+        if let Some(f) = obj.get("filter") {
+            filter.push(f.clone());
+        }
+        let req = json!({
+            "size": MAX_STAGE_EVENTS,
+            "query": {"bool": {"filter": filter}},
+            "sort": ["_doc"],
+            "track_total_hits": MAX_STAGE_EVENTS + 1
+        });
+        let res = srv.dispatch("POST", &format!("/{target}/_search"), vec![], &req)?;
+        let hits = res["hits"]["hits"].as_array().cloned().unwrap_or_default();
+        if res["hits"]["total"]["value"].as_u64().unwrap_or(0) > MAX_STAGE_EVENTS as u64 {
+            return Err(EsError::unsupported(format!(
+                "EQL sequences with more than {MAX_STAGE_EVENTS} events in a stage"
+            )));
+        }
+        let mut set = std::collections::HashSet::new();
+        for (order, h) in hits.into_iter().enumerate() {
+            let key = (
+                h["_index"].as_str().unwrap_or_default().to_string(),
+                h["_id"].as_str().unwrap_or_default().to_string(),
+            );
+            set.insert(key.clone());
+            events.entry(key).or_insert_with(|| {
+                let src = match &h["_source"] {
+                    J::String(s) if s.starts_with(crate::util::raw_mark()) => {
+                        serde_json::from_str(&s[crate::util::raw_mark().len()..]).unwrap_or(J::Null)
+                    }
+                    v => v.clone(),
+                };
+                let t = crate::index::parse_date(&value_at(&src, ts)).unwrap_or(i64::MIN);
+                (
+                    t,
+                    order,
+                    json!({"_index": h["_index"], "_id": h["_id"], "_source": src}),
+                )
+            });
+        }
+        matches.push(set);
+    }
+    let mut order: Vec<((String, String), (i64, usize, J))> = events.into_iter().collect();
+    order.sort_by(|a, b| (a.1 .0, &a.0 .0, a.1 .1).cmp(&(b.1 .0, &b.0 .0, b.1 .1)));
+    let n = stages.len();
+    let key_of = |src: &J, fields: &[String]| -> Vec<J> { fields.iter().map(|f| value_at(src, f)).collect() };
+    // pending[stage][join key] = the events so far (indices into `order`)
+    let mut pending: Vec<std::collections::HashMap<String, Vec<usize>>> = vec![Default::default(); n];
+    let mut done: Vec<(Vec<J>, Vec<usize>)> = Vec::new();
+    for (i, (id, (t, _, ev))) in order.iter().enumerate() {
+        if let Some((_, uk)) = &until {
+            if matches[n].contains(id) {
+                let k = serde_json::to_string(&key_of(&ev["_source"], uk)).unwrap_or_default();
+                for st in pending.iter_mut() {
+                    st.remove(&k);
+                }
+                continue;
+            }
+        }
+        for s in (0..n).rev() {
+            if !matches[s].contains(id) {
+                continue;
+            }
+            let kv = key_of(&ev["_source"], &stages[s].1);
+            let k = serde_json::to_string(&kv).unwrap_or_default();
+            if s == 0 {
+                pending[0].insert(k, vec![i]);
+                continue;
+            }
+            let Some(mut seq) = pending[s - 1].remove(&k) else {
+                continue;
+            };
+            if let Some(span) = maxspan {
+                if t - order[seq[0]].1 .0 > span {
+                    continue;
+                }
+            }
+            seq.push(i);
+            if s == n - 1 {
+                done.push((kv, seq));
+            } else {
+                pending[s].insert(k, seq);
+            }
+        }
+    }
+    if let Some(h) = head {
+        done.truncate(h);
+    }
+    // (`tail` and the request's `size` keep the last ones)
+    for keep in [tail, Some(size)].into_iter().flatten() {
+        if done.len() > keep {
+            done.drain(..done.len() - keep);
+        }
+    }
+    let sequences: Vec<J> = done
+        .into_iter()
+        .map(|(kv, seq)| {
+            let mut o = serde_json::Map::new();
+            if width > 0 {
+                o.insert("join_keys".into(), J::Array(kv));
+            }
+            o.insert(
+                "events".into(),
+                J::Array(seq.iter().map(|&i| order[i].1 .2.clone()).collect()),
+            );
+            J::Object(o)
+        })
+        .collect();
+    Ok(json!({
+        "is_partial": false,
+        "is_running": false,
+        "took": started.elapsed().as_millis() as u64,
+        "timed_out": false,
+        "hits": {"total": {"value": sequences.len(), "relation": "eq"}, "sequences": sequences}
     }))
 }
 
