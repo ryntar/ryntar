@@ -60,7 +60,40 @@ pub enum FuncKind {
         scale: J,
         offset: Option<J>,
         decay: f64,
+        /// how the distances of a document with several values combine
+        mode: DecayMode,
     },
+}
+
+/// `multi_value_mode` of a decay function.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DecayMode {
+    Min,
+    Max,
+    Avg,
+    Sum,
+    Median,
+}
+
+impl DecayMode {
+    fn pick(self, ds: &[f64]) -> f64 {
+        match self {
+            DecayMode::Min => ds.iter().copied().fold(f64::INFINITY, f64::min),
+            DecayMode::Max => ds.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+            DecayMode::Sum => ds.iter().sum(),
+            DecayMode::Avg => ds.iter().sum::<f64>() / ds.len() as f64,
+            DecayMode::Median => {
+                let mut v = ds.to_vec();
+                v.sort_by(|a, b| a.total_cmp(b));
+                let n = v.len();
+                if n % 2 == 1 {
+                    v[n / 2]
+                } else {
+                    (v[n / 2 - 1] + v[n / 2]) / 2.0
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -178,6 +211,22 @@ fn parse_func(o: &serde_json::Map<String, J>, top_level: bool) -> EsResult<Optio
                     .cloned()
                     .ok_or_else(|| bad(format!("[{k}] requires [scale]")))?;
                 let decay = params.get("decay").and_then(|x| x.as_f64()).unwrap_or(0.5);
+                let mode = match spec.get("multi_value_mode") {
+                    None => DecayMode::Min,
+                    Some(m) => match m.as_str().map(|s| s.to_ascii_lowercase()).as_deref() {
+                        Some("min") => DecayMode::Min,
+                        Some("max") => DecayMode::Max,
+                        Some("avg") => DecayMode::Avg,
+                        Some("sum") => DecayMode::Sum,
+                        Some("median") => DecayMode::Median,
+                        _ => {
+                            return Err(EsError::illegal(format!(
+                                "Illegal sort mode: {}",
+                                m.as_str().map(String::from).unwrap_or_else(|| m.to_string())
+                            )))
+                        }
+                    },
+                };
                 if !(decay > 0.0 && decay < 1.0) {
                     return Err(EsError::illegal("decay must be in the range (0..1)"));
                 }
@@ -189,6 +238,7 @@ fn parse_func(o: &serde_json::Map<String, J>, top_level: bool) -> EsResult<Optio
                         scale,
                         offset: params.get("offset").cloned(),
                         decay,
+                        mode,
                     },
                     k,
                 )?;
@@ -308,9 +358,11 @@ enum Bound<'a> {
     /// decay over a number or a date: |value - origin| in the units of the column
     DecayNum {
         dv: Arc<Dv>,
+        multi: Option<Arc<crate::index::MultiCol>>,
         origin: f64,
         offset: f64,
         curve: Curve,
+        mode: DecayMode,
     },
     /// decay over the distance from a point, in meters
     DecayGeo {
@@ -318,6 +370,7 @@ enum Bound<'a> {
         origin: (f64, f64),
         offset: f64,
         curve: Curve,
+        mode: DecayMode,
     },
     /// the field is not mapped: the function is neutral
     Neutral,
@@ -419,6 +472,7 @@ fn bind<'a>(f: &'a Func, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Bound<'a
             scale,
             offset,
             decay,
+            mode,
         } => match ctx.mapping.get(field) {
             None => Bound::Neutral,
             Some(fd) => match &fd.ty {
@@ -432,6 +486,7 @@ fn bind<'a>(f: &'a Func, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Bound<'a
                         origin,
                         offset: offset.as_ref().map(|o| meters(o, "offset")).transpose()?.unwrap_or(0.0),
                         curve: Curve::new(*shape, meters(scale, "scale")?, *decay),
+                        mode: *mode,
                     }
                 }
                 FType::Date { .. } => {
@@ -444,6 +499,8 @@ fn bind<'a>(f: &'a Func, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Bound<'a
                     };
                     Bound::DecayNum {
                         dv: st.seg.dv(fd.col)?,
+                        multi: st.seg.multi.get(&fd.col).cloned(),
+                        mode: *mode,
                         origin,
                         offset: offset
                             .as_ref()
@@ -459,6 +516,8 @@ fn bind<'a>(f: &'a Func, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Bound<'a
                         .ok_or_else(|| EsError::illegal("[origin] must be set for numeric fields."))?;
                     Bound::DecayNum {
                         dv: st.seg.dv(fd.col)?,
+                        multi: st.seg.multi.get(&fd.col).cloned(),
+                        mode: *mode,
                         origin: number(origin, "origin")?,
                         offset: offset.as_ref().map(|o| number(o, "offset")).transpose()?.unwrap_or(0.0),
                         curve: Curve::new(*shape, number(scale, "scale")?, *decay),
@@ -530,11 +589,28 @@ impl Bound<'_> {
             }
             Bound::DecayNum {
                 dv,
+                multi,
                 origin,
                 offset,
                 curve,
+                mode,
             } => match dv.f64(row as usize) {
-                Some(v) => curve.at(((v - origin).abs() - offset).max(0.0)),
+                Some(v) => {
+                    let dist = |v: f64| ((v - origin).abs() - offset).max(0.0);
+                    let more = multi.as_ref().map(|m| m.range(row)).filter(|r| !r.is_empty());
+                    match (more, multi.as_deref()) {
+                        (Some(r), Some(m)) => {
+                            let mut ds = vec![dist(v)];
+                            match &m.vals {
+                                crate::index::MvVals::I(x) => ds.extend(x[r].iter().map(|&y| dist(y as f64))),
+                                crate::index::MvVals::F(x) => ds.extend(x[r].iter().map(|&y| dist(y))),
+                                crate::index::MvVals::K(_) => {}
+                            }
+                            curve.at(mode.pick(&ds))
+                        }
+                        _ => curve.at(dist(v)),
+                    }
+                }
                 None => 1.0,
             },
             Bound::DecayGeo {
@@ -542,17 +618,18 @@ impl Bound<'_> {
                 origin,
                 offset,
                 curve,
+                mode,
             } => {
-                // the nearest point of the document (`multi_value_mode` `min`)
-                let mut d = f64::INFINITY;
+                // the distances of the document's points, combined by `multi_value_mode`
+                let mut ds = Vec::new();
                 pts.each(row, |la, lo| {
                     let (la, lo) = crate::geo::quantize(la, lo);
-                    d = d.min(crate::geo::sloppy_m(origin.0, origin.1, la, lo))
+                    ds.push((crate::geo::sloppy_m(origin.0, origin.1, la, lo) - offset).max(0.0))
                 });
-                if d.is_finite() {
-                    curve.at((d - offset).max(0.0))
-                } else {
+                if ds.is_empty() {
                     1.0
+                } else {
+                    curve.at(mode.pick(&ds))
                 }
             }
         })

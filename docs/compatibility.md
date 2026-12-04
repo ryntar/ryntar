@@ -193,7 +193,8 @@ given as a WKT string.
 A point is accepted as `{lat, lon}`, `[lon, lat]`, `"lat,lon"`, a geohash, WKT `POINT` or GeoJSON.
 
 Compound and scoring queries: `boosting`, `function_score` (`weight`, `field_value_factor` with every modifier,
-`script_score`, `random_score`, decay `gauss` / `exp` / `linear` over numbers, dates and points; per-function
+`script_score`, `random_score`, decay `gauss` / `exp` / `linear` over numbers, dates and points (`multi_value_mode` `min` / `max` / `avg` /
+`sum` / `median` over the distances of every value); per-function
 `filter`; `score_mode`, `boost_mode`, `max_boost`, `min_score`), `script_score` (`min_score`), `script`,
 `distance_feature` (dates and points), `pinned` (`ids` / `docs`), `terms_set` (`minimum_should_match_field`,
 `_script`, or a constant), `more_like_this` (texts, artificial documents and stored documents; all the term

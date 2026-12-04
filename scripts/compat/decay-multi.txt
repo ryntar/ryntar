@@ -1,0 +1,13 @@
+!DELETE /dm
+!PUT /dm {"mappings":{"properties":{"n":{"type":"integer"},"d":{"type":"date"},"g":{"type":"geo_point"},"f":{"type":"double"}}}}
+!POST /_bulk?refresh=true {"index":{"_index":"dm","_id":"1"}}\n{"n":[1,10,30],"d":["2026-01-01","2026-01-20"],"g":[[0,0],[1,1]],"f":[0.5,2.5]}\n{"index":{"_index":"dm","_id":"2"}}\n{"n":12,"d":"2026-01-10","g":[0.5,0.5],"f":1}\n{"index":{"_index":"dm","_id":"3"}}\n{"x":1}\n
+POST /dm/_search {"query":{"function_score":{"gauss":{"n":{"origin":10,"scale":5}}}},"_source":false}
+POST /dm/_search {"query":{"function_score":{"gauss":{"n":{"origin":10,"scale":5},"multi_value_mode":"max"}}},"_source":false}
+POST /dm/_search {"query":{"function_score":{"exp":{"n":{"origin":10,"scale":5,"offset":1},"multi_value_mode":"avg"}}},"_source":false}
+POST /dm/_search {"query":{"function_score":{"linear":{"n":{"origin":10,"scale":50},"multi_value_mode":"sum"}}},"_source":false}
+POST /dm/_search {"query":{"function_score":{"gauss":{"d":{"origin":"2026-01-10","scale":"5d"},"multi_value_mode":"avg"}}},"_source":false}
+POST /dm/_search {"query":{"function_score":{"gauss":{"g":{"origin":[0,0],"scale":"100km"},"multi_value_mode":"max"}}},"_source":false}
+POST /dm/_search {"query":{"function_score":{"exp":{"f":{"origin":1,"scale":1},"multi_value_mode":"sum"}}},"_source":false}
+POST /dm/_search {"query":{"function_score":{"gauss":{"n":{"origin":10,"scale":5},"multi_value_mode":"median"}}},"_source":false}
+POST /dm/_search {"query":{"function_score":{"gauss":{"n":{"origin":10,"scale":5},"multi_value_mode":"bogus"}}},"_source":false}
+!DELETE /dm
