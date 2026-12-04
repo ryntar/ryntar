@@ -48,6 +48,57 @@ const MAX_UNKNOWN_WORD_LENGTH: usize = 1024;
 
 const TYPE_MORPHEME: u8 = 0;
 const TYPE_COMPOUND: u8 = 1;
+/// a user dictionary word: its `extra` is the entry
+const TYPE_USER: u8 = u8::MAX;
+/// Lucene's `UserDictionary`: a user word costs this, and connects as a common noun (`NNG`)
+const USER_COST: i32 = -100000;
+const USER_LEFT: u16 = 1781;
+const USER_RIGHT: u16 = 3533;
+const USER_RIGHT_CODA: u16 = 3535;
+const USER_RIGHT_NO_CODA: u16 = 3534;
+const NNG: u8 = 18;
+
+/// A user dictionary: words, each with the lengths of the segments it comes apart into.
+#[derive(PartialEq, Eq, Debug)]
+pub struct UserDict {
+    entries: Vec<(Vec<u16>, Vec<usize>)>,
+}
+
+impl UserDict {
+    /// Rules `word [segment...]` (`#` starts a comment).
+    pub fn parse(rules: &[String]) -> Result<UserDict, String> {
+        let mut entries = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for (i, line) in rules.iter().enumerate() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let mut words = line.split_whitespace();
+            let word = words.next().unwrap_or_default();
+            if !seen.insert(word.to_string()) {
+                return Err(format!(
+                    "Found duplicate term [{word}] in user dictionary at line [{}]",
+                    i + 1
+                ));
+            }
+            let lens: Vec<usize> = words.map(|w| w.encode_utf16().count()).collect();
+            entries.push((word.encode_utf16().collect(), lens));
+        }
+        Ok(UserDict { entries })
+    }
+
+    /// The longest entry that starts at `pos`.
+    fn longest(&self, text: &[u16], pos: usize) -> Option<usize> {
+        let mut best: Option<usize> = None;
+        for (i, (s, _)) in self.entries.iter().enumerate() {
+            if text[pos..].starts_with(s) && best.is_none_or(|b| self.entries[b].0.len() < s.len()) {
+                best = Some(i);
+            }
+        }
+        best
+    }
+}
 
 /// What happens to a compound word: kept whole, replaced by its parts, or both.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -299,7 +350,7 @@ impl Link for Arc {
 }
 
 /// The cheapest segmentation of a piece of text: (end, arc) of each word.
-fn segment(text: &[u16], d: &Dict) -> Vec<(usize, Arc)> {
+fn segment(text: &[u16], d: &Dict, user: Option<&UserDict>) -> Vec<(usize, Arc)> {
     let n = text.len();
     let scripts = CodePointMapData::<Script>::new();
     let mut lattice = Lattice::new(
@@ -329,7 +380,7 @@ fn segment(text: &[u16], d: &Dict) -> Vec<(usize, Arc)> {
                 least_arc = i as u32;
             }
         }
-        let mut cost = least + m.cost as i32;
+        let mut cost = least + if m.kind == TYPE_USER { USER_COST } else { m.cost as i32 };
         if start > from && ATTACHING & (1 << m.left_pos) != 0 {
             cost += SPACE_PENALTY;
         }
@@ -367,7 +418,31 @@ fn segment(text: &[u16], d: &Dict) -> Vec<(usize, Arc)> {
         // every dictionary word that starts here: narrow the range of surfaces unit by unit
         let mut any = false;
         let u = text[pos];
-        let (mut lo, mut hi) = (d.by_unit[u as usize] as usize, d.by_unit[u as usize + 1] as usize);
+        // the longest user word that starts here stands in for the system dictionary
+        if let Some((i, ud)) = user.and_then(|ud| ud.longest(text, pos).map(|i| (i, ud))) {
+            let len = ud.entries[i].0.len();
+            let last = text[pos + len - 1];
+            let right = match last {
+                0xAC00..=0xD7A3 if !(last - 0xAC00).is_multiple_of(28) => USER_RIGHT_CODA,
+                0xAC00..=0xD7A3 => USER_RIGHT_NO_CODA,
+                _ => USER_RIGHT,
+            };
+            let m = Morph {
+                left: USER_LEFT,
+                right,
+                cost: 0,
+                kind: TYPE_USER,
+                left_pos: NNG,
+                extra: i as u32,
+            };
+            add(&mut lattice, from, pos, pos + len, &m);
+            any = true;
+        }
+        let (mut lo, mut hi) = if any {
+            (0, 0)
+        } else {
+            (d.by_unit[u as usize] as usize, d.by_unit[u as usize + 1] as usize)
+        };
         let mut len = 1;
         while lo < hi {
             if d.bounds[lo + 1] - d.bounds[lo] == len as u32 {
@@ -444,7 +519,7 @@ struct Word {
 }
 
 /// Options of the tokenizer, with the steps of the `nori` filters that need the dictionary entry of a word.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Options {
     pub mode: Decompound,
     pub discard_punctuation: bool,
@@ -452,6 +527,8 @@ pub struct Options {
     pub stop: u64,
     /// `nori_readingform`: a word written in Hanja is replaced by its Hangul reading
     pub reading: bool,
+    /// `user_dictionary_rules`
+    pub user: Option<std::sync::Arc<UserDict>>,
 }
 
 impl Options {
@@ -461,6 +538,7 @@ impl Options {
         discard_punctuation: true,
         stop: 0,
         reading: false,
+        user: None,
     };
 }
 
@@ -494,7 +572,7 @@ pub fn tokenize(text: &str, o: &Options, out: &mut Vec<Token>) {
         .get((d.chars[' ' as usize] & 0x3F) as usize)
         .and_then(|list| list.first())
         .map_or(0, |m| m.left_pos);
-    for (end, arc) in segment(&all, d) {
+    for (end, arc) in segment(&all, d, o.user.as_deref()) {
         let w = Word {
             start: arc.start as usize,
             end,
@@ -511,6 +589,29 @@ pub fn tokenize(text: &str, o: &Options, out: &mut Vec<Token>) {
             pos += 1;
         }
         let surface = || String::from_utf16_lossy(&all[w.start..w.end]);
+        if m.kind == TYPE_USER {
+            // a user word comes apart into its segments, pieces of the text from its start
+            let lens = o
+                .user
+                .as_ref()
+                .map(|ud| ud.entries[m.extra as usize].1.clone())
+                .unwrap_or_default();
+            if lens.is_empty() || o.mode != Decompound::Discard {
+                emit(surface(), NNG, w.start, w.end, pos);
+            }
+            if !lens.is_empty() && o.mode != Decompound::None {
+                let mut at = w.start;
+                for len in lens {
+                    let end = (at + len).min(w.end);
+                    emit(String::from_utf16_lossy(&all[at..end]), NNG, at, end, pos);
+                    pos += 1;
+                    at = end;
+                }
+            } else {
+                pos += 1;
+            }
+            continue;
+        }
         let (read, parts) = d.extra_of(m);
         let whole = || {
             if o.reading && !read.is_empty() {

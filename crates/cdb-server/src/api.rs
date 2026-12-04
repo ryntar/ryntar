@@ -2868,8 +2868,11 @@ impl Server {
                 Some(crate::analysis::Filter::Shingle(o)) if !o.sep.is_empty() => Some(o.clone()),
                 _ => None,
             };
-            // (kuromoji types its tokens as words)
-            let ty = if matches!(an.0.tokenizer, crate::analysis::Tokenizer::Kuromoji(_)) {
+            // (kuromoji and nori type their tokens as words)
+            let ty = if matches!(
+                an.0.tokenizer,
+                crate::analysis::Tokenizer::Kuromoji(_) | crate::analysis::Tokenizer::Nori(_)
+            ) {
                 "word"
             } else {
                 "<ALPHANUM>"

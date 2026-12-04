@@ -1604,7 +1604,13 @@ fn parse_tokenizer(spec: &J, defs: &J) -> EsResult<Tokenizer> {
             })
         }
         "nori_tokenizer" => {
-            reject_settings(d, "nori_tokenizer", &["user_dictionary", "user_dictionary_rules"])?;
+            reject_settings(d, "nori_tokenizer", &["user_dictionary"])?;
+            let user = match string_list(d, "user_dictionary_rules") {
+                Some(rules) => Some(std::sync::Arc::new(
+                    crate::nori::UserDict::parse(&rules).map_err(EsError::illegal)?,
+                )),
+                None => None,
+            };
             let mode = match d.get("decompound_mode").and_then(|x| x.as_str()).unwrap_or("discard") {
                 "none" => crate::nori::Decompound::None,
                 "discard" => crate::nori::Decompound::Discard,
@@ -1614,6 +1620,7 @@ fn parse_tokenizer(spec: &J, defs: &J) -> EsResult<Tokenizer> {
             Tokenizer::Nori(crate::nori::Options {
                 mode,
                 discard_punctuation: flag(d, "discard_punctuation", true),
+                user,
                 ..crate::nori::Options::TOKENIZER
             })
         }
@@ -2074,7 +2081,7 @@ mod tests {
         );
         assert!(reg.get("plain").unwrap().filters.is_empty());
         // options that are not implemented are refused, not ignored
-        let bad = serde_json::json!({"analyzer": {"a": {"tokenizer": {"type": "nori_tokenizer", "user_dictionary_rules": ["x"]}}}});
+        let bad = serde_json::json!({"analyzer": {"a": {"tokenizer": {"type": "nori_tokenizer", "user_dictionary": "x.txt"}}}});
         assert!(Registry::from_settings(&bad).is_err());
     }
 

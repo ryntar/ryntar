@@ -192,7 +192,7 @@ unpaired sides; p-values agree with Elasticsearch to 1-2 ulp (commons-math `logB
   the `regex` crate has none), and so is `uri_parts`.
 * Text analysis: danish, dutch, finnish, french, hungarian, italian, norwegian, portuguese, romanian, swedish
   and an exact cjk analyzer were added (with the `cjk_bigram` and `elision` filters; they match ES token for
-  token), and bulgarian, czech, latvian, indonesian, galician, persian, sorani, bengali (with Lucene's Indic normalizer, which hindi now uses too). greek, brazilian, catalan, basque, armenian, irish, estonian, lithuanian and serbian were added on 2026-12-04 (`scripts/compat/analyze-languages.txt`). Still missing: `kuromoji` file user dictionaries and `nori` user dictionaries (kuromoji `user_dictionary_rules` were added on 2026-12-04), the ICU
+  token), and bulgarian, czech, latvian, indonesian, galician, persian, sorani, bengali (with Lucene's Indic normalizer, which hindi now uses too). greek, brazilian, catalan, basque, armenian, irish, estonian, lithuanian and serbian were added on 2026-12-04 (`scripts/compat/analyze-languages.txt`). Still missing: file user dictionaries (`user_dictionary_rules` of `kuromoji` and `nori` were added on 2026-12-04), the ICU
   tokenizer on rare characters (about 8,700 code points differ).
 * Cluster mode: the top-level `knn` section works (the coordinator finds each clause's nearest documents
   first and matches them by id with their scores), but a `query` beside it is scored with per-shard

@@ -554,8 +554,10 @@ offsets:
 
 `kuromoji_tokenizer` takes inline `user_dictionary_rules` (`surface,segments,readings,part of speech`): the longest
 user word at a position replaces the system dictionary there and comes out as its segments
-(`scripts/compat/kuromoji-user-dict.txt`). Not implemented, and refused with an error rather than ignored: file
-user dictionaries (`user_dictionary`), `nori` user rules, `nbest_cost` / `nbest_examples`, the filters `kuromoji_readingform`, `kuromoji_number`,
+(`scripts/compat/kuromoji-user-dict.txt`); `nori_tokenizer` takes `user_dictionary_rules` (`word [segment...]`) the
+same way, as common nouns (`scripts/compat/nori-user-dict.txt`; `_analyze` does not report the `positionLength` of a
+compound kept whole in `mixed` mode). Not implemented, and refused with an error rather than ignored: file user
+dictionaries (`user_dictionary`), `nbest_cost` / `nbest_examples`, the filters `kuromoji_readingform`, `kuromoji_number`,
 `kuromoji_completion`, `nori_number`, the `kuromoji_iteration_mark` character filter. A filter that reads dictionary
 attributes (part of speech, base form, reading) is applied where the tokenizer produces the word, whatever its
 place in the filter list; this differs from the reference only when a filter that restructures tokens (synonyms,
