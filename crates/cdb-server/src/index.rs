@@ -1690,6 +1690,23 @@ impl Index {
                     if v.is_null() {
                         continue;
                     }
+                    // a concrete value where the mapping has an object
+                    if self.mapping().objects.contains(&path) {
+                        let concrete = match v {
+                            J::Array(a) => a.iter().find(|x| !x.is_null() && !x.is_object()),
+                            x if !x.is_object() => Some(x),
+                            _ => None,
+                        };
+                        if let Some(c) = concrete {
+                            let named = if v.is_array() { "null" } else { path.as_str() };
+                            let mut e = EsError::document_parsing(format!(
+                                "[{}] object mapping for [{path}] tried to parse field [{named}] as object, but found a concrete value",
+                                crate::error::DOC_POS
+                            ));
+                            e.doc_at = Some(Box::new((path.clone(), c.clone())));
+                            return Err(e);
+                        }
+                    }
                     let probe = match v {
                         J::Array(a) => a.iter().find(|x| !x.is_null()),
                         x => Some(x),
@@ -1815,10 +1832,19 @@ impl Index {
                 match out.vals.iter().find(|(c, _)| c == col) {
                     None => out.vals.push((*col, Val::S(value.clone()))),
                     Some((_, Val::S(given))) if given == value => {}
-                    Some(_) => {
-                        return Err(EsError::document_parsing(format!(
-                            "[1:1] failed to parse field [{path}] of type [constant_keyword] in document. [constant_keyword] field [{path}] only accepts values that are equal to the value defined in the mappings [{value}]"
-                        )))
+                    Some((_, got)) => {
+                        let shown = match got {
+                            Val::S(s) => s.to_string(),
+                            _ => String::new(),
+                        };
+                        return Err(EsError::doc_field(
+                            path,
+                            "constant_keyword",
+                            &J::String(shown.clone()),
+                            EsError::illegal(format!(
+                                "[constant_keyword] field [{path}] only accepts values that are equal to the value defined in the mappings, but got [{shown}]"
+                            )),
+                        ));
                     }
                 }
             }
@@ -1997,12 +2023,14 @@ impl Index {
     /// A `rank_features` object: each key is a feature, a hidden `rank_feature` field (`field.key`); the
     /// field itself holds nothing.
     fn index_rank_features(&self, root: &str, v: &J, out: &mut ParsedDoc) -> EsResult<()> {
-        let fail = |why: String| {
-            let mut e = EsError::document_parsing(format!("[1:1] failed to parse: {why}"));
+        let fail_at = |why: String, path: &str, at: &J| {
+            let mut e = EsError::document_parsing(format!("[{}] failed to parse: {why}", crate::error::DOC_POS));
             e.extra
                 .push(("caused_by".into(), J::Object(EsError::illegal(why).cause())));
+            e.doc_at = Some(Box::new((path.to_string(), at.clone())));
             e
         };
+        let fail = |why: String| fail_at(why, root, v);
         let o = match v {
             J::Object(o) => o,
             J::Null => return Ok(()),
@@ -2030,9 +2058,9 @@ impl Index {
                 .or_else(|| x.as_str().and_then(|t| t.parse().ok()))
                 .unwrap_or(f64::NAN);
             if !(value >= f32::MIN_POSITIVE as f64) || value > f32::MAX as f64 {
-                return Err(fail(format!(
+                return Err(fail_at(format!(
                     "featureValue must be a positive normal float, got: {value:?} for feature {k} on field {root} which is less than the minimum positive normal float: 1.1754944E-38"
-                )));
+                ), &format!("{root}.{k}"), x));
             }
             let key = format!("{root}.{k}");
             if self.mapping().get(&key).is_none() {
@@ -2436,7 +2464,57 @@ impl Index {
                             })
                         }
                         FType::GeoPoint => {
-                            let (lat, lon) = crate::geo::parse_point(x).ok_or_else(|| bad("geo_point"))?;
+                            // (geo_point errors name neither the document nor the value)
+                            let plain = |cause: EsError, root: bool| {
+                                let mut e = EsError::document_parsing(format!(
+                                    "[{}] failed to parse field [{}] of type [geo_point]",
+                                    crate::error::DOC_POS,
+                                    def.path
+                                ));
+                                e.extra.push(("caused_by".into(), J::Object(cause.cause())));
+                                if root {
+                                    e.inner = Some(Box::new(cause));
+                                }
+                                e.doc_at = Some(Box::new((def.path.clone(), x.clone())));
+                                e
+                            };
+                            let Some((lat, lon)) = crate::geo::parse_point(x) else {
+                                if let J::String(t) = x {
+                                    let t = t.trim();
+                                    if !t.contains(',') && !t.to_ascii_uppercase().starts_with("POINT") {
+                                        if let Some(c) =
+                                            t.chars().find(|c| !"0123456789bcdefghjkmnpqrstuvwxyz".contains(*c))
+                                        {
+                                            let why = format!("unsupported symbol [{c}] in geohash [{t}]");
+                                            let mut p = EsError::new(400, "parse_exception", why.clone());
+                                            p.extra
+                                                .push(("caused_by".into(), J::Object(EsError::illegal(why).cause())));
+                                            return Err(plain(p, true));
+                                        }
+                                    }
+                                }
+                                return Err(bad("geo_point"));
+                            };
+                            if !(-90.0..=90.0).contains(&lat) {
+                                return Err(plain(
+                                    EsError::illegal(format!(
+                                        "illegal latitude value [{}] for {}",
+                                        crate::esql::jd(lat),
+                                        def.path
+                                    )),
+                                    false,
+                                ));
+                            }
+                            if !(-180.0..=180.0).contains(&lon) {
+                                return Err(plain(
+                                    EsError::illegal(format!(
+                                        "illegal longitude value [{}] for {}",
+                                        crate::esql::jd(lon),
+                                        def.path
+                                    )),
+                                    false,
+                                ));
+                            }
                             Val::Geo(lat, lon)
                         }
                         FType::GeoShape => {
@@ -4778,21 +4856,15 @@ mod multi_tests {
 
 /// A `rank_feature` value: one per document, a positive normal float (Lucene's `FeatureField`).
 fn rank_feature_check(def: &FieldDef, values: &[&J]) -> EsResult<()> {
-    let fail = |cause: EsError| {
-        let mut e = EsError::document_parsing(format!(
-            "[1:1] failed to parse field [{}] of type [rank_feature] in document",
-            def.path
-        ));
-        e.extra.push(("caused_by".into(), J::Object(cause.cause())));
-        e
-    };
+    let fail_on = |v: &J, cause: EsError| EsError::doc_field(&def.path, "rank_feature", v, cause);
     if values.len() > 1 {
-        return Err(fail(EsError::illegal(format!(
+        return Err(fail_on(values[1], EsError::illegal(format!(
             "[rank_feature] fields do not support indexing multiple values for the same field [{}] in the same document",
             def.path
         ))));
     }
     for v in values {
+        let fail = |cause: EsError| fail_on(v, cause);
         let x = match v {
             J::Number(n) => n.as_f64().unwrap_or(0.0),
             J::String(s) => s.trim().parse::<f64>().map_err(|_| {
@@ -4818,14 +4890,17 @@ fn rank_feature_check(def: &FieldDef, values: &[&J]) -> EsResult<()> {
 /// A `histogram` value: `{"values": [increasing numbers], "counts": [non-negative integers]}` of one length.
 fn histogram_check(def: &FieldDef, values: &[&J]) -> EsResult<()> {
     let field = &def.path;
-    let fail = |cause: EsError| {
-        let mut e = EsError::document_parsing(format!("[1:1] failed to parse field [{field}] of type [histogram]"));
+    let pos = crate::error::DOC_POS;
+    let fail_at = |cause: EsError, path: &str, at: &J| {
+        let mut e = EsError::document_parsing(format!("[{pos}] failed to parse field [{field}] of type [histogram]"));
         e.extra.push(("caused_by".into(), J::Object(cause.cause())));
         e.inner = Some(Box::new(cause));
+        e.doc_at = Some(Box::new((path.to_string(), at.clone())));
         e
     };
-    let parse = |why: String| EsError::document_parsing(format!("[1:1] error parsing field [{field}], {why}"));
+    let parse = |why: String| EsError::document_parsing(format!("[{pos}] error parsing field [{field}], {why}"));
     for v in values {
+        let fail = |cause: EsError| fail_at(cause, field, v);
         let Some(o) = v.as_object() else {
             let token = match v {
                 J::Number(_) => "VALUE_NUMBER",
@@ -4833,9 +4908,12 @@ fn histogram_check(def: &FieldDef, values: &[&J]) -> EsResult<()> {
                 J::Bool(_) => "VALUE_BOOLEAN",
                 _ => "START_ARRAY",
             };
-            return Err(fail(EsError::parsing(format!(
+            let mut e = EsError::parsing(format!(
                 "Failed to parse object: expecting token of type [START_OBJECT] but found [{token}]"
-            ))));
+            ));
+            e.extra.push(("line".into(), J::String(crate::error::DOC_LINE.into())));
+            e.extra.push(("col".into(), J::String(crate::error::DOC_COL.into())));
+            return Err(fail(e));
         };
         if let Some(k) = o.keys().find(|k| *k != "values" && *k != "counts") {
             return Err(fail(parse(format!("with unknown parameter [{k}]"))));
@@ -4854,12 +4932,17 @@ fn histogram_check(def: &FieldDef, values: &[&J]) -> EsResult<()> {
         };
         let vals = nums("values")?;
         let counts = nums("counts")?;
-        for w in vals.windows(2) {
+        for (i, w) in vals.windows(2).enumerate() {
             if w[1] < w[0] {
-                return Err(fail(parse(format!(
-                    "[values] values must be in increasing order, got [{:?}] but previous value was [{:?}]",
-                    w[1], w[0]
-                ))));
+                let at = o["values"].get(i + 1).cloned().unwrap_or(J::Null);
+                return Err(fail_at(
+                    parse(format!(
+                        "[values] values must be in increasing order, got [{:?}] but previous value was [{:?}]",
+                        w[1], w[0]
+                    )),
+                    &format!("{field}.values"),
+                    &at,
+                ));
             }
         }
         if let Some(c) = counts.iter().find(|c| **c < 0.0) {

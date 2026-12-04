@@ -30,11 +30,32 @@ pub const DOC_ID: &str = "\u{1}id";
 pub const DOC_AFTER_LINE: &str = "\u{1}aline";
 pub const DOC_AFTER_COL: &str = "\u{1}acol";
 pub const DOC_RAW: &str = "\u{1}raw";
+/// line and column of where the parser stands, as numbers (`line` / `col` of a cause)
+pub const DOC_LINE: &str = "\u{1}line";
+pub const DOC_COL: &str = "\u{1}col";
+
+/// `line` / `col` filled in as text become numbers.
+fn numbers(extra: &mut [(String, J)]) {
+    for (k, v) in extra.iter_mut() {
+        if k == "line" || k == "col" {
+            if let Some(n) = v.as_str().and_then(|s| s.parse::<u64>().ok()) {
+                *v = json!(n);
+            }
+        }
+    }
+}
 
 fn fill_json(v: &mut J, fill: &dyn Fn(&mut String)) {
     match v {
         J::String(s) => fill(s),
-        J::Object(o) => o.values_mut().for_each(|x| fill_json(x, fill)),
+        J::Object(o) => {
+            o.values_mut().for_each(|x| fill_json(x, fill));
+            for k in ["line", "col"] {
+                if let Some(n) = o.get(k).and_then(|x| x.as_str()).and_then(|s| s.parse::<u64>().ok()) {
+                    o.insert(k.into(), json!(n));
+                }
+            }
+        }
         J::Array(a) => a.iter_mut().for_each(|x| fill_json(x, fill)),
         _ => {}
     }
@@ -100,6 +121,8 @@ impl EsError {
                 *s = s.replace(DOC_RAW, &quoted);
             }
             *s = s
+                .replace(DOC_LINE, &end.0.to_string())
+                .replace(DOC_COL, &end.1.to_string())
                 .replace(DOC_AFTER_LINE, &after.0.to_string())
                 .replace(DOC_AFTER_COL, &after.1.to_string())
                 .replace(DOC_POS, &format!("{}:{}", end.0, end.1))
@@ -109,6 +132,14 @@ impl EsError {
         fill(&mut self.reason);
         for (_, v) in self.extra.iter_mut() {
             fill_json(v, &fill);
+        }
+        numbers(&mut self.extra);
+        if let Some(i) = self.inner.as_mut() {
+            fill(&mut i.reason);
+            for (_, v) in i.extra.iter_mut() {
+                fill_json(v, &fill);
+            }
+            numbers(&mut i.extra);
         }
     }
     /// The error is about the value of `key` in the request body.

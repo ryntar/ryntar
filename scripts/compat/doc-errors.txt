@@ -37,4 +37,13 @@ PUT /pz/_doc/5 {"w":{"a":1}}
 PUT /pz/_doc/5 {"s":{"a":1}}
 PUT /pz/_doc/5 {"l":[1,{"a":2}]}
 GET /pz/_search {"size":0}
+!PUT /pz/_mapping {"properties":{"ob":{"properties":{"x":{"type":"keyword"}}},"ck":{"type":"constant_keyword","value":"v"},"gp":{"type":"geo_point"},"dt":{"type":"date","format":"yyyy-MM-dd"}}}
+PUT /pz/_doc/6 {"ob":"str"}
+PUT /pz/_doc/6 {"ob":["a"]}
+PUT /pz/_doc/6 {"ck":"w"}
+PUT /pz/_doc/6 {"gp":"abc"}
+PUT /pz/_doc/6 {"gp":{"lat":100,"lon":1}}
+PUT /pz/_doc/6 {"gp":[1]}
+PUT /pz/_doc/6 {"dt":"2024/01/01"}
+PUT /pz/_doc/6 {"k":["a",{"b":1}]}
 !DELETE /pz
