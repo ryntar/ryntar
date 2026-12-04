@@ -1,0 +1,4 @@
+POST /_analyze {"tokenizer":{"type":"kuromoji_tokenizer","user_dictionary_rules":["東京スカイツリー,東京 スカイツリー,トウキョウ スカイツリー,カスタム名詞"]},"text":"東京スカイツリーの最寄り駅はとうきょうスカイツリー駅です"}
+POST /_analyze {"tokenizer":{"type":"kuromoji_tokenizer","user_dictionary_rules":["関西国際空港,関西 国際 空港,カンサイ コクサイ クウコウ,カスタム名詞"]},"text":"関西国際空港に行った"}
+POST /_analyze {"tokenizer":{"type":"kuromoji_tokenizer","user_dictionary_rules":["東京スカイツリー,東京 スカイツリー,トウキョウ,カスタム名詞"]},"text":"東京"}
+POST /_analyze {"tokenizer":{"type":"kuromoji_tokenizer","user_dictionary_rules":["a,a,a,b","a,a,a,b"]},"text":"a"}

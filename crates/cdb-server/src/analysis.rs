@@ -1574,13 +1574,21 @@ fn parse_tokenizer(spec: &J, defs: &J) -> EsResult<Tokenizer> {
             reject_settings(
                 d,
                 "kuromoji_tokenizer",
-                &[
-                    "user_dictionary",
-                    "user_dictionary_rules",
-                    "nbest_cost",
-                    "nbest_examples",
-                ],
+                &["user_dictionary", "nbest_cost", "nbest_examples"],
             )?;
+            let user = match string_list(d, "user_dictionary_rules") {
+                Some(rules) => Some(std::sync::Arc::new(crate::kuromoji::UserDict::parse(&rules).map_err(
+                    |e| {
+                        // (ES checks duplicates itself; Lucene's parse errors are runtime ones)
+                        if e.starts_with("Found duplicate") {
+                            EsError::illegal(e)
+                        } else {
+                            EsError::new(500, "runtime_exception", e)
+                        }
+                    },
+                )?)),
+                None => None,
+            };
             let mode = match d.get("mode").and_then(|x| x.as_str()).unwrap_or("search") {
                 "normal" => crate::kuromoji::Mode::Normal,
                 "search" => crate::kuromoji::Mode::Search,
@@ -1591,6 +1599,7 @@ fn parse_tokenizer(spec: &J, defs: &J) -> EsResult<Tokenizer> {
                 mode,
                 discard_punctuation: flag(d, "discard_punctuation", true),
                 discard_compound: flag(d, "discard_compound_token", false),
+                user,
                 ..crate::kuromoji::Options::tokenizer()
             })
         }

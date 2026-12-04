@@ -2868,8 +2868,14 @@ impl Server {
                 Some(crate::analysis::Filter::Shingle(o)) if !o.sep.is_empty() => Some(o.clone()),
                 _ => None,
             };
+            // (kuromoji types its tokens as words)
+            let ty = if matches!(an.0.tokenizer, crate::analysis::Tokenizer::Kuromoji(_)) {
+                "word"
+            } else {
+                "<ALPHANUM>"
+            };
             for tok in toks {
-                let mut v = json!({"token": tok.term, "start_offset": base_offset + units[tok.start], "end_offset": base_offset + units[tok.end], "type": "<ALPHANUM>", "position": last_pos + 1 + tok.pos as i64});
+                let mut v = json!({"token": tok.term, "start_offset": base_offset + units[tok.start], "end_offset": base_offset + units[tok.end], "type": ty, "position": last_pos + 1 + tok.pos as i64});
                 if let Some(o) = &shingle {
                     let n = tok.term.matches(o.sep.as_str()).count() + 1;
                     if n >= 2 {

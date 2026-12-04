@@ -274,6 +274,80 @@ pub struct Options {
     pub base_form: bool,
     /// `kuromoji_part_of_speech`: per part of speech, whether its words are dropped (leaving a position)
     pub stop: Option<std::sync::Arc<[bool]>>,
+    /// `user_dictionary_rules`
+    pub user: Option<std::sync::Arc<UserDict>>,
+}
+
+/// A user dictionary (Lucene's `UserDictionary`): surfaces and the segments each is given as.
+#[derive(PartialEq, Eq, Debug)]
+pub struct UserDict {
+    /// (surface in UTF-16 units, lengths of its segments in units)
+    entries: Vec<(Vec<u16>, Vec<usize>)>,
+}
+
+/// The part of speech that marks a user dictionary word on the lattice (its `base` is the entry).
+const USER_POS: u16 = u16::MAX;
+const USER_COST: i16 = i16::MIN;
+const USER_ID: u16 = 5;
+
+impl UserDict {
+    /// Rules `surface,segmentation,readings,part of speech` (`#` starts a comment).
+    pub fn parse(rules: &[String]) -> Result<UserDict, String> {
+        let mut entries: Vec<(Vec<u16>, Vec<usize>)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for (i, line) in rules.iter().enumerate() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let parts: Vec<&str> = line.split(',').map(str::trim).collect();
+            if parts.len() < 4 {
+                return Err(format!(
+                    "Illegal user dictionary entry {line} - the format is not right"
+                ));
+            }
+            let segs: Vec<&str> = parts[1].split_whitespace().collect();
+            let readings: Vec<&str> = parts[2].split_whitespace().collect();
+            if segs.len() != readings.len() {
+                return Err(format!(
+                    "Illegal user dictionary entry {} - the number of segmentations ({}) does not the match number of readings ({})",
+                    parts[0],
+                    segs.len(),
+                    readings.len()
+                ));
+            }
+            if !seen.insert(parts[0].to_string()) {
+                return Err(format!(
+                    "Found duplicate term [{}] in user dictionary at line [{}]",
+                    parts[0],
+                    i + 1
+                ));
+            }
+            let surface: Vec<u16> = parts[0].encode_utf16().collect();
+            let lens: Vec<usize> = segs.iter().map(|x| x.encode_utf16().count()).collect();
+            if lens.iter().sum::<usize>() != surface.len() {
+                return Err(format!(
+                    "Illegal user dictionary entry {} - the concatenated segmentation ({}) does not match the surface form ({})",
+                    parts[0],
+                    segs.concat(),
+                    parts[0]
+                ));
+            }
+            entries.push((surface, lens));
+        }
+        Ok(UserDict { entries })
+    }
+
+    /// The longest entry that starts at `pos`.
+    fn longest(&self, text: &[u16], pos: usize) -> Option<usize> {
+        let mut best: Option<usize> = None;
+        for (i, (s, _)) in self.entries.iter().enumerate() {
+            if text[pos..].starts_with(s) && best.is_none_or(|b| self.entries[b].0.len() < s.len()) {
+                best = Some(i);
+            }
+        }
+        best
+    }
 }
 
 impl Options {
@@ -286,6 +360,7 @@ impl Options {
             fold_width: false,
             base_form: false,
             stop: None,
+            user: None,
         }
     }
     /// The tokenizer of the `kuromoji` analyzer, with its base form and part-of-speech filters.
@@ -517,10 +592,27 @@ fn segment(text: &[u16], d: &Dict, o: &Options) -> Vec<Word> {
         if pos >= n {
             break;
         }
-        // every dictionary word that starts here: narrow the range of surfaces unit by unit
+        // the longest user word that starts here stands in for the system dictionary
         let mut any = false;
         let u = text[pos];
-        let (mut lo, mut hi) = (d.by_unit[u as usize] as usize, d.by_unit[u as usize + 1] as usize);
+        if let Some(i) = o.user.as_ref().and_then(|ud| ud.longest(text, pos)) {
+            let len = o.user.as_ref().map_or(0, |ud| ud.entries[i].0.len());
+            let m = Morph {
+                left: USER_ID,
+                right: USER_ID,
+                cost: USER_COST,
+                pos: USER_POS,
+                base: i as u32,
+            };
+            add(&mut lattice, pos, pos + len, &m, false);
+            any = true;
+        }
+        // every dictionary word that starts here: narrow the range of surfaces unit by unit
+        let (mut lo, mut hi) = if any {
+            (0, 0)
+        } else {
+            (d.by_unit[u as usize] as usize, d.by_unit[u as usize + 1] as usize)
+        };
         let mut len = 1;
         while lo < hi {
             if d.bounds[lo + 1] - d.bounds[lo] == len as u32 {
@@ -604,6 +696,28 @@ pub fn tokenize(text: &str, o: &Options, out: &mut Vec<Token>) {
             pos += 1;
         }
         last_start = w.start;
+        if w.pos == USER_POS {
+            // a user word is given as its segments, one position each
+            let lens = o
+                .user
+                .as_ref()
+                .map(|ud| ud.entries[w.base as usize].1.clone())
+                .unwrap_or_default();
+            let mut at = w.start;
+            for (k, l) in lens.iter().enumerate() {
+                if k > 0 {
+                    pos += 1;
+                }
+                out.push(Token {
+                    term: String::from_utf16_lossy(&all[at..at + l]),
+                    pos,
+                    start: byte_of[at],
+                    end: byte_of[at + l],
+                });
+                at += l;
+            }
+            continue;
+        }
         if o.stop
             .as_ref()
             .is_some_and(|stop| stop.get(w.pos as usize) == Some(&true))
