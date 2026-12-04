@@ -4071,8 +4071,9 @@ mod server_tests {
         // a word over all fields skips the fields it cannot be a value of; a number also matches numbers
         assert_eq!(qs("42"), "4");
         assert_eq!(qs("unknown_field:x"), "");
-        // an explicit field of a strict type is not lenient
-        assert_eq!(run(json!({"query_string": {"query": "n:abc"}})).0, 400);
+        // lenient defaults to true when the default field is `*`; an explicit default field is strict
+        assert_eq!(qs("n:abc"), "");
+        assert_eq!(run(json!({"query_string": {"query": "n:abc", "default_field": "title"}})).0, 400);
         assert_eq!(qsp(json!({"query": "n:abc OR title:bear", "lenient": true})), "3");
         // boosts change the order, not the set
         let (_, v) = call(

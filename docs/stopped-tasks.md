@@ -155,7 +155,7 @@ Left: `t_test` (the t distribution of commons-math is hard to match to the bit).
   and aggregations refused as in Elasticsearch. `version` is done (2026-12-03, `version.rs`,
   `scripts/compat/version-field.txt`): order, `term` / `terms` / `range` / `prefix` / `wildcard` / `match`,
   sorting and `search_after`, `terms` / `rare_terms` / `significant_terms` / `cardinality` /
-  `value_count` / `top_metrics`, `fields`; refused: `composite` / `multi_terms` sources, `top_hits` sorted
+  `value_count` / `top_metrics`, `fields`, `composite` sources (2026-12-04); refused: `multi_terms` sources, `top_hits` sorted
   on it, a custom sort `missing`, scripts.
 * Ingest processors (`reroute` done on 2026-12-04): `geoip` and `user_agent` (they need the MaxMind and uap-core databases) and the
   others listed in `compatibility.md`. `fingerprint`, `community_id`, `registered_domain`, `terminate`, `network_direction` and `date_index_name` are done
@@ -185,8 +185,8 @@ Left: `t_test` (the t distribution of commons-math is hard to match to the bit).
   `ignored_field_values`; `query_string` syntax errors in Lucene's JavaCC wording, nested as a failed shard
   (`qsyntax.rs`, 62 of 63 samples of `query-string-syntax.txt`), whitespace before `^`, pure negatives
   scored 0. Left: `a~0.5~` (Elasticsearch rejects the fuzziness before it reaches the syntax error),
-  aggregations on `_ignored` (refused for now), errors of a query on an index without documents (the query
-  is never built there, so it does not fail).
+  that is all. Done on 2026-12-04: `terms` / `cardinality` / `value_count` on `_ignored`; `query_string`
+  errors on an index without documents; `lenient` defaults to true when the default field is `*`.
 * 103 low-severity findings of the original audit.
 
 ## 2a. ES|QL and the `geopoint` track — done in test mode (2026-12-04)

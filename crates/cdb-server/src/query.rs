@@ -3656,6 +3656,18 @@ impl<'a> ShardCtx<'a> {
     pub(crate) fn keyword_doc_freq(&self, f: &FieldDef, value: &str) -> EsResult<u64> {
         Ok(self.keyword_term_stats(f, value)?.0)
     }
+    /// Builds what a shard builds before it reads any row: the expansion of `query_string` queries, whose
+    /// errors (a value a field cannot hold) fail a shard even when it has no documents, as in Elasticsearch.
+    pub fn build_check(&self, q: &Q) -> EsResult<()> {
+        match q {
+            Q::QueryString { ast, opts } => {
+                self.query_string(ast, opts)?;
+            }
+            Q::Tolerant { lenient: true, .. } => return Ok(()),
+            _ => {}
+        }
+        q.children().into_iter().try_for_each(|c| self.build_check(c))
+    }
 
     /// The ordinary queries a query string stands for in this index.
     pub(crate) fn query_string(

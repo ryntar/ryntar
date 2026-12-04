@@ -534,6 +534,8 @@ pub struct CompSource {
     pub missing_bucket: bool,
     /// the field is an `ip` field: keys are stored keys, printed as addresses (set by `bind_ip`)
     pub ip: bool,
+    /// the field is a `version` field: keys are stored keys, printed as versions (set by `bind_ip`)
+    pub version: bool,
     /// `missing` of a `multi_terms` term: the value documents without one count as
     pub missing: Option<J>,
 }
@@ -659,6 +661,7 @@ impl CompSource {
         match (k, &self.kind) {
             (None, _) => J::Null,
             (Some(TKey::S(s)), _) if self.ip => J::String(crate::ip::key_text(s)),
+            (Some(TKey::S(s)), _) if self.version => J::String(crate::version::text(s)),
             (Some(TKey::S(s)), _) => J::String(s.to_string()),
             (Some(TKey::I(local)), CompKind::Date { zone, format, .. }) => {
                 let utc = crate::tz::Zone::UTC;
@@ -894,6 +897,7 @@ fn parse_composite(name: &str, v: &J) -> EsResult<Kind> {
                 .is_some_and(|o| o.eq_ignore_ascii_case("desc")),
             missing_bucket: body.get("missing_bucket").and_then(|x| x.as_bool()).unwrap_or(false),
             ip: false,
+            version: false,
             missing: None,
         });
     }
@@ -1085,9 +1089,6 @@ fn bind_ip(defs: &mut [AggDef], ty: &dyn Fn(&str) -> Option<FType>) -> EsResult<
                     *f = Arc::new(f.for_version(&d.name)?);
                 }
             }
-            Kind::Composite { sources, .. } if sources.iter().any(|s| is_version(&s.field)) => {
-                return Err(EsError::unsupported("[composite] sources on [version] fields"));
-            }
             Kind::MultiTerms { sources, .. } if sources.iter().any(|s| is_version(&s.field)) => {
                 return Err(EsError::unsupported("[multi_terms] on [version] fields"));
             }
@@ -1109,6 +1110,15 @@ fn bind_ip(defs: &mut [AggDef], ty: &dyn Fn(&str) -> Option<FType>) -> EsResult<
                 }
             }
             Kind::Composite { sources, after, .. } => {
+                // versions are stored as keys (see `version`); `after` gives them as text
+                for s in sources.iter_mut().filter(|s| is_version(&s.field)) {
+                    s.version = true;
+                    if let Some(a) = after.as_mut().and_then(|a| a.get_mut(&s.name)) {
+                        if let Some(t) = a.as_str() {
+                            *a = J::String(crate::version::key(t));
+                        }
+                    }
+                }
                 for s in sources.iter_mut().filter(|s| is_ip(&s.field)) {
                     s.ip = true;
                     if let Some(a) = after.as_mut().and_then(|a| a.get_mut(&s.name)).filter(|a| !a.is_null()) {
@@ -1855,6 +1865,7 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                             desc: false,
                             missing_bucket: false,
                             ip: false,
+                            version: false,
                             missing: t.get("missing").filter(|m| !m.is_null()).cloned(),
                         });
                     }
@@ -2560,6 +2571,60 @@ enum Special {
     X,
 }
 
+/// The `_ignored` metafield of a segment as a keyword column: per row the smallest name of a field the
+/// document ignored, the further names in the multi-value structure.
+fn ignored_column(st: &SegState) -> (Arc<Dv>, Arc<crate::index::MultiCol>) {
+    let rows = st.seg.rows as usize;
+    let mut dict: Vec<Arc<str>> = st
+        .seg
+        .ignored
+        .values()
+        .flatten()
+        .map(|f| Arc::from(f.as_str()))
+        .collect();
+    dict.sort();
+    dict.dedup();
+    let code = |f: &str| dict.binary_search_by(|d| (**d).cmp(f)).unwrap_or(0) as u32;
+    let mut codes = vec![0u32; rows];
+    let mut has = vec![false; rows];
+    let mut extra: Vec<(u32, Vec<u32>)> = Vec::new();
+    for (row, fields) in &st.seg.ignored {
+        let mut cs: Vec<u32> = fields.iter().map(|f| code(f)).collect();
+        cs.sort_unstable();
+        cs.dedup();
+        let Some((first, rest)) = cs.split_first() else {
+            continue;
+        };
+        if let Some(r) = codes.get_mut(*row as usize) {
+            *r = *first;
+            has[*row as usize] = true;
+        }
+        if !rest.is_empty() {
+            extra.push((*row, rest.to_vec()));
+        }
+    }
+    extra.sort_by_key(|e| e.0);
+    let mut m = crate::index::MultiCol {
+        rows: Vec::new(),
+        offs: Vec::new(),
+        vals: crate::index::MvVals::K(Vec::new()),
+    };
+    let mut vals = Vec::new();
+    for (row, cs) in extra {
+        m.rows.push(row);
+        m.offs.push(vals.len() as u32);
+        vals.extend(cs);
+    }
+    m.offs.push(vals.len() as u32);
+    m.vals = crate::index::MvVals::K(vals);
+    let dv = Dv::K {
+        codes,
+        valid: Some(cdb_codec::Bitmap::from_fn(rows, |i| has[i])),
+        dict: Arc::new(dict),
+    };
+    (Arc::new(dv), Arc::new(m))
+}
+
 /// The structure a single-valued column is given to send its rows through [`collect_multi`].
 fn no_multi() -> Arc<crate::index::MultiCol> {
     Arc::new(crate::index::MultiCol {
@@ -2740,9 +2805,20 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
         }
         _ => vec![],
     };
-    if field_name == Some("_ignored") {
-        return Err(EsError::unsupported("aggregations on the [_ignored] field"));
-    }
+    // `_ignored`: a keyword column of the names of the fields each document had ignored, built for the segment
+    let ignored = match (field_name == Some("_ignored"), &d.kind) {
+        (false, _) => None,
+        (
+            true,
+            Kind::Terms { .. }
+            | Kind::Cardinality { .. }
+            | Kind::Metric {
+                kind: MetricKind::ValueCount,
+                ..
+            },
+        ) => Some(ignored_column(st)),
+        (true, _) => return Err(EsError::unsupported("this aggregation on the [_ignored] field")),
+    };
     let const_key = (field_name == Some("_index")).then(|| TKey::S(Arc::from(ctx.index.name.as_str())));
     let mut comp = Vec::new();
     let mut mcomp = Vec::new();
@@ -2855,6 +2931,10 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
         ),
         (None, Some(f)) => st.seg.multi.get(&f.col).cloned(),
         (None, None) => None,
+    };
+    let (dv, multi) = match ignored {
+        Some((dv, m)) => (Some(dv), Some(m)),
+        None => (dv, multi),
     };
     let multi = match special {
         Special::No => multi,

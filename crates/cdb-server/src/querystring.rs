@@ -154,7 +154,9 @@ impl Opts {
             f => crate::query::parse_fuzz(f)?,
         };
         Ok(Opts {
-            lenient: p.get("lenient").and_then(|x| x.as_bool()).unwrap_or(false),
+            // (a query over the default fields, `*`, is lenient unless told otherwise, even for the fields
+            // its text names)
+            lenient: p.get("lenient").and_then(|x| x.as_bool()).unwrap_or(all_fields),
             all_fields,
             fields,
             and,

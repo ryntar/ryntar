@@ -1717,6 +1717,9 @@ pub fn run_shard(
     let need_scores = req.needs_scores();
     let mut ctx = ShardCtx::new(&t.index, &t.snap, &mapping, need_scores);
     ctx.knn.k = req.size;
+    if t.snap.segs.is_empty() {
+        ctx.build_check(&req.query)?;
+    }
     if let Some(dfs) = &req.dfs {
         ctx.stat_segs = dfs.0.get(&t.index.uuid).cloned();
     }
