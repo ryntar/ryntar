@@ -1965,7 +1965,7 @@ impl Index {
             Some("histogram") => return self.index_value(root, v, out),
             Some("percolator") => {
                 // the query is kept in `_source`; one value marks the document for `exists`
-                crate::percolate::check_query(self, v)?;
+                crate::percolate::check_query(self, root, v)?;
                 return self.index_value(root, &J::String(String::new()), out);
             }
             Some("join") => {
@@ -2211,9 +2211,16 @@ impl Index {
                 let mut keys: Vec<Val> = Vec::new();
                 for v in &values[..take] {
                     for (input, _) in crate::suggest::inputs(v).map_err(|why| {
-                        let mut e = EsError::document_parsing(format!("[1:1] failed to parse: {why}"));
+                        let mut e =
+                            EsError::document_parsing(format!("[{}] failed to parse: {why}", crate::error::DOC_POS));
+                        // (a bad weight is reported where it is)
+                        let at = match v.get("weight") {
+                            Some(w) if why.starts_with("weight") => (format!("{}.weight", def.path), w.clone()),
+                            _ => (def.path.clone(), (*v).clone()),
+                        };
                         e.extra
                             .push(("caused_by".into(), J::Object(EsError::illegal(why).cause())));
+                        e.doc_at = Some(Box::new(at));
                         e
                     })? {
                         keys.push(Val::S(crate::suggest::analyze(&input)));

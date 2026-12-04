@@ -134,15 +134,14 @@ Left: `t_test` (the t distribution of commons-math is hard to match to the bit).
   `boolean` runtime fields, `date` / `ip` /
   `geo_point` / `composite` types, `runtime` in index mappings. Filtered aliases are done (2026-12-03): the filter applies to search, `_count` and the
   by-query APIs (an index reached directly or through an unfiltered alias is not filtered), queries on
-  `_index` (`term`, `terms`, `prefix`, `wildcard`) work, `scripts/compat/filtered-aliases.txt`; left: errors
-  inside `bool` clause arrays are not wrapped in `[bool] failed to parse field [...]`, and alias
-  `routing` is not applied.
+  `_index` (`term`, `terms`, `prefix`, `wildcard`) work, `scripts/compat/filtered-aliases.txt`; errors of
+  `bool` clauses are wrapped in `[bool] failed to parse field [...]` (2026-12-04, `scripts/compat/bool-errors.txt`,
+  and `_count` wraps them once more in `Failed to parse`); left: alias `routing` is not applied.
 * Field types: `percolator` in part (2026-12-03, `percolate.rs`, `scripts/compat/percolator.txt`): stored
   queries are checked at indexing; `percolate` with `document`, `documents` or `index`/`id` runs every stored
   query (at most 10,000) against a temporary hidden index of the given documents and reports
-  `_percolator_document_slot`. Difference: Elasticsearch scores full-text stored queries with its in-memory
-  index (lower scores, about score / (k1 + 1)); here they are scored as in a regular index. Indexing errors
-  report positions within the query.
+  `_percolator_document_slot`. Full-text stored queries score as Lucene's memory index does (BM25 without the
+  `k1 + 1` multiplier, 2026-12-04); indexing errors report their place in the document.
   `join` in part (2026-12-03, `join.rs`, `scripts/compat/join.txt`): relations,
   checks at indexing (routing required for children), `has_child` (all score modes, `min_children` /
   `max_children`), `has_parent` (`score`), `parent_id`, rewritten on the coordinator over at most 10,000 inner

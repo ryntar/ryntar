@@ -993,11 +993,17 @@ fn parse_plain(v: &J) -> EsResult<Q> {
             }
         }
         "exists" => Q::Exists {
-            field: body
-                .get("field")
-                .and_then(|f| f.as_str())
-                .ok_or_else(|| EsError::parsing("[exists] must be provided with a [field]"))?
-                .to_string(),
+            field: match body
+                .as_object()
+                .and_then(|o| o.keys().find(|k| !matches!(k.as_str(), "field" | "boost" | "_name")))
+            {
+                Some(k) => return Err(EsError::parsing(format!("[exists] query does not support [{k}]")).at_value(k)),
+                None => body,
+            }
+            .get("field")
+            .and_then(|f| f.as_str())
+            .ok_or_else(|| EsError::parsing("[exists] must be provided with a [field]"))?
+            .to_string(),
             boost: boost_of(body),
         },
         "ids" => Q::Ids(
@@ -1128,11 +1134,15 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                     return Err(EsError::parsing(format!("[bool] query does not support [{k}]")));
                 }
             }
+            // a clause that fails to parse is reported as the field of `bool` it is in
+            let clause = |k: &str| {
+                list(body.get(k)).map_err(|e| EsError::wrapped(e, &format!("[bool] failed to parse field [{k}]")))
+            };
             Q::Bool {
-                must: list(body.get("must"))?,
-                filter: list(body.get("filter"))?,
-                should: list(body.get("should"))?,
-                must_not: list(body.get("must_not"))?,
+                must: clause("must")?,
+                filter: clause("filter")?,
+                should: clause("should")?,
+                must_not: clause("must_not")?,
                 msm: body.get("minimum_should_match").cloned(),
                 boost: boost_of(body),
             }
@@ -1954,6 +1964,16 @@ impl<'a> ShardCtx<'a> {
             scope: None,
             kids: std::sync::Mutex::new(Vec::new()),
             runtime: Vec::new(),
+        }
+    }
+
+    /// A BM25 scorer as this index scores. The temporary index of a `percolate` query scores as Lucene's
+    /// memory index does, without the `k1 + 1` multiplier Elasticsearch's own similarity adds.
+    pub fn bm25(&self, boost: f32, idf: f32, doc_count: u64, sum_ttf: u64) -> Bm25 {
+        if self.index.name.starts_with(crate::percolate::TEMP_PREFIX) {
+            Bm25::plain(boost, idf, doc_count, sum_ttf)
+        } else {
+            Bm25::new(boost, idf, doc_count, sum_ttf)
         }
     }
 
@@ -3123,7 +3143,7 @@ impl<'a> ShardCtx<'a> {
         };
         // a keyword has no norms (every document counts as one term long), but the average length is that
         // of the field: its values per document
-        let sim = Bm25::new(boost, idf(df, dc), dc, values);
+        let sim = self.bm25(boost, idf(df, dc), dc, values);
         Ok(sim.score(1.0, 1))
     }
 
@@ -3208,7 +3228,7 @@ impl<'a> ShardCtx<'a> {
     /// BM25 term scorer from shard statistics (as in term_res).
     pub(crate) fn term_sim(&self, f: &FieldDef, term: &str, boost: f32) -> EsResult<Bm25> {
         let (dc, ttf) = self.field_stats(f)?;
-        Ok(Bm25::new(boost, idf(self.doc_freq(f, term)?, dc), dc, ttf))
+        Ok(self.bm25(boost, idf(self.doc_freq(f, term)?, dc), dc, ttf))
     }
 
     pub(crate) fn field_stats(&self, f: &FieldDef) -> EsResult<(u64, u64)> {
@@ -3325,7 +3345,7 @@ impl<'a> ShardCtx<'a> {
         let mut scores = need.then(|| vec![0f32; rows as usize]);
         if let Some(p) = tf.term(term) {
             let sim = if need {
-                Some(Bm25::new(boost, idf(self.doc_freq(f, term)?, dc), dc, ttf))
+                Some(self.bm25(boost, idf(self.doc_freq(f, term)?, dc), dc, ttf))
             } else {
                 None
             };
@@ -3373,7 +3393,7 @@ impl<'a> ShardCtx<'a> {
         }
         let docs: RoaringBitmap = freq.keys().copied().collect();
         let scores = need.then(|| {
-            let sim = Bm25::new(boost, idf(df, dc), dc, ttf);
+            let sim = self.bm25(boost, idf(df, dc), dc, ttf);
             let mut s = vec![0f32; rows as usize];
             for (d, fr) in &freq {
                 s[*d as usize] = sim.score(*fr as f32, tf.norms[*d as usize]);
@@ -3477,7 +3497,7 @@ impl<'a> ShardCtx<'a> {
             }
         }
         let scores = if need {
-            let sim = Bm25::new(boost, sum_idf()? as f32, dc, ttf);
+            let sim = self.bm25(boost, sum_idf()? as f32, dc, ttf);
             let mut s = vec![0f32; rows as usize];
             for (d, fr) in &freqs {
                 s[*d as usize] = sim.score(*fr, tf.norms[*d as usize]);
@@ -3825,7 +3845,7 @@ impl<'a> ShardCtx<'a> {
         let mut sc = need.then(|| vec![0f64; rows as usize]);
         for (term, b) in &exp.terms {
             if let Some(p) = tf.term(term) {
-                let sim = Bm25::new(boost * b, idf(exp.df, dc), dc, ttf);
+                let sim = self.bm25(boost * b, idf(exp.df, dc), dc, ttf);
                 for (i, &d) in p.docs.iter().enumerate() {
                     if st.live(d) {
                         docs.insert(d);
@@ -4144,7 +4164,7 @@ impl<'a> ShardCtx<'a> {
             let mut s = vec![0f32; rows as usize];
             let score = |c: u32| {
                 weights.binary_search_by_key(&c, |w| w.0).ok().map_or(0.0, |i| {
-                    Bm25::new(
+                    self.bm25(
                         boost * weights[i].1,
                         idf(exp.df, exp.doc_count),
                         exp.doc_count,

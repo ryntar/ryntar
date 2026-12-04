@@ -17,6 +17,8 @@ pub struct EsError {
     /// a document parsing error: the field and the value that failed, placed in the document's text once
     /// it is known (`EsError::fill_doc`)
     pub doc_at: Option<Box<(String, J)>>,
+    /// `inner` is the cause of this error, which is placed where its cause is (`EsError::wrapped`)
+    pub wrap: bool,
 }
 
 pub type EsResult<T> = Result<T, EsError>;
@@ -32,6 +34,8 @@ pub const DOC_AFTER_COL: &str = "\u{1}acol";
 pub const DOC_RAW: &str = "\u{1}raw";
 /// line and column of where the parser stands, as numbers (`line` / `col` of a cause)
 pub const DOC_LINE: &str = "\u{1}line";
+/// `<mark>N;`: column N of the failed value's own text, as a column of the document (line 1)
+pub const DOC_SHIFT: &str = "\u{1}shift";
 pub const DOC_COL: &str = "\u{1}col";
 
 /// `line` / `col` filled in as text become numbers.
@@ -72,7 +76,30 @@ impl EsError {
             at_request: false,
             at: None,
             doc_at: None,
+            wrap: false,
         }
+    }
+    /// `[line:col] what` caused by a parsing error `e`, at the same place (a field of an object that failed
+    /// to parse). Errors that are not about the request's text stay as they are.
+    pub fn wrapped(e: EsError, what: &str) -> Self {
+        if !(e.wrap || e.at.is_some() || matches!(e.typ.as_str(), "parsing_exception" | "x_content_parse_exception")) {
+            return e;
+        }
+        let mut w = Self::x_content(format!("[{{pos}}] {what}"));
+        w.extra.push(("caused_by".into(), J::Object(e.cause())));
+        w.inner = Some(Box::new(e));
+        w.wrap = true;
+        w
+    }
+    /// `line:col` of where this error is placed, once it is.
+    pub fn pos(&self) -> Option<String> {
+        let get = |k: &str| self.extra.iter().find(|(x, _)| x == k).and_then(|(_, v)| v.as_u64());
+        if let (Some(l), Some(c)) = (get("line"), get("col")) {
+            return Some(format!("{l}:{c}"));
+        }
+        let r = self.reason.strip_prefix('[')?;
+        let (p, _) = r.split_once(']')?;
+        (p.contains(':') && !p.contains('{')).then(|| p.to_string())
     }
     /// The error of a document whose field `path` of type `typ` cannot take `value`, for the reason `cause`.
     pub fn doc_field(path: &str, typ: &str, value: &J, cause: EsError) -> Self {
@@ -117,6 +144,13 @@ impl EsError {
             text
         };
         let fill = |s: &mut String| {
+            while let Some(i) = s.find(DOC_SHIFT) {
+                let rest = &s[i + DOC_SHIFT.len()..];
+                let Some(j) = rest.find(';') else { break };
+                let n: usize = rest[..j].parse().unwrap_or(1);
+                let col = start.1 + n - 1;
+                *s = format!("{}{col}{}", &s[..i], &rest[j + 1..]);
+            }
             if s.contains(DOC_RAW) {
                 *s = s.replace(DOC_RAW, &quoted);
             }
@@ -158,6 +192,14 @@ impl EsError {
         let Some((key, value)) = self.at.take().map(|b| *b) else {
             if let Some(i) = self.inner.as_mut() {
                 i.place(body);
+                if self.wrap {
+                    let pos = i.pos().unwrap_or_else(|| "1:1".into());
+                    self.reason = self.reason.replace("{pos}", &pos);
+                    let cause = i.cause();
+                    if let Some(c) = self.extra.iter_mut().find(|(k, _)| k == "caused_by") {
+                        c.1 = J::Object(cause);
+                    }
+                }
             }
             return;
         };
@@ -272,9 +314,18 @@ impl EsError {
         }
         let cause = self.cause();
         // (a root cause is printed without its own cause)
-        let mut root = match &self.inner {
-            Some(i) => i.cause(),
-            None => cause.clone(),
+        // (the root of wrapped errors is the innermost one)
+        let mut deepest = self;
+        while deepest.wrap {
+            match &deepest.inner {
+                Some(i) => deepest = i,
+                None => break,
+            }
+        }
+        let mut root = match (&self.inner, std::ptr::eq(deepest, self)) {
+            (_, false) => deepest.cause(),
+            (Some(i), true) => i.cause(),
+            (None, true) => cause.clone(),
         };
         root.remove("caused_by");
         // (top-level-only details of a request failure)

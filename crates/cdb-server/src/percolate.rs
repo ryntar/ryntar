@@ -18,14 +18,49 @@ use crate::index::Index;
 
 const MAX_QUERIES: usize = 10_000;
 
+/// The name prefix of the temporary indices documents are percolated in.
+pub const TEMP_PREFIX: &str = ".percolate-";
+
 /// The slots each matching stored query matched: (index, id) → slots.
 pub type Slots = HashMap<(String, String), Vec<usize>>;
 
-fn wrap_doc_error(e: EsError) -> EsError {
-    let mut out = EsError::document_parsing(format!("[1:1] failed to parse: {}", e.reason));
+/// A stored query's error as a document parsing error at `pos` (a place mark, see `error::DOC_POS`).
+fn wrap_doc_error(e: EsError, pos: &str, path: &str, v: &J) -> EsError {
+    let mut out = EsError::document_parsing(format!("[{pos}] failed to parse: {}", e.reason));
     out.extra.push(("caused_by".into(), J::Object(e.cause())));
     out.inner = Some(Box::new(e));
+    out.doc_at = Some(Box::new((path.to_string(), v.clone())));
     out
+}
+
+/// Places counted in the query alone (line 1) become places in the document: column marks shifted by
+/// where the query starts (see `error::DOC_SHIFT`).
+fn shift(e: &mut EsError) -> Option<String> {
+    let line = e
+        .extra
+        .iter()
+        .find(|(k, _)| k == "line")
+        .and_then(|(_, v)| v.as_u64())?;
+    let col = e.extra.iter().find(|(k, _)| k == "col").and_then(|(_, v)| v.as_u64())?;
+    if line != 1 {
+        return None;
+    }
+    let mark = format!("{}{col};", crate::error::DOC_SHIFT);
+    for (k, v) in e.extra.iter_mut() {
+        if k == "col" {
+            *v = J::String(mark.clone());
+        }
+        if let Some(J::String(r)) = v.get_mut("reason") {
+            if let Some(rest) = r.strip_prefix("[1:") {
+                if let Some((n, tail)) = rest.split_once(']') {
+                    if let Ok(c) = n.parse::<u64>() {
+                        *r = format!("[1:{}{c};]{tail}", crate::error::DOC_SHIFT);
+                    }
+                }
+            }
+        }
+    }
+    Some(format!("1:{mark}"))
 }
 
 /// Fields a query names (keys of leaf queries and `field` / `fields` values), for the mapping check.
@@ -80,17 +115,20 @@ fn fields_of(q: &J, out: &mut Vec<String>) {
 }
 
 /// Checks a stored query when its document is indexed.
-pub fn check_query(index: &Index, v: &J) -> EsResult<()> {
+pub fn check_query(index: &Index, path: &str, v: &J) -> EsResult<()> {
+    use crate::error::{DOC_AFTER_COL, DOC_AFTER_LINE, DOC_POS};
     if !v.is_object() {
-        return Err(wrap_doc_error(EsError::parsing(
-            "[_na] query malformed, must start with start_object",
-        )));
+        let mut e = EsError::parsing("[_na] query malformed, must start with start_object");
+        e.extra.push(("line".into(), J::String(DOC_AFTER_LINE.into())));
+        e.extra.push(("col".into(), J::String(DOC_AFTER_COL.into())));
+        return Err(wrap_doc_error(e, &format!("{DOC_AFTER_LINE}:{DOC_AFTER_COL}"), path, v));
     }
     let mapping = index.mapping();
     crate::query::parse(v).map_err(|mut e| {
-        // (positions are counted in the query itself here)
+        // (positions are counted in the query itself here, then shifted to where it starts)
         e.place(&serde_json::to_vec(v).unwrap_or_default());
-        wrap_doc_error(e)
+        let pos = shift(&mut e).unwrap_or_else(|| DOC_POS.to_string());
+        wrap_doc_error(e, &pos, path, v)
     })?;
     let mut fields = Vec::new();
     fields_of(v, &mut fields);
@@ -102,7 +140,7 @@ pub fn check_query(index: &Index, v: &J) -> EsResult<()> {
         );
         e.extra.push(("index_uuid".into(), J::String(index.uuid.clone())));
         e.extra.push(("index".into(), J::String(index.name.clone())));
-        return Err(wrap_doc_error(e));
+        return Err(wrap_doc_error(e, DOC_POS, path, v));
     }
     Ok(())
 }
@@ -199,7 +237,7 @@ pub fn rewrite(srv: &Server, target: &str, body: &J, slots: &mut Slots) -> EsRes
     let analysis = settings[&first.name]["settings"]["index"]["analysis"].clone();
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let temp = format!(
-        ".percolate-{}-{}",
+        "{TEMP_PREFIX}{}-{}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     );

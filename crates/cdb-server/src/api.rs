@@ -250,6 +250,16 @@ impl Server {
             Ok(r) => r,
             Err(mut e) => {
                 e.place(&req.body);
+                // `_count` reports a body that failed to parse as a parsing error of its own, at the same place
+                if e.typ == "x_content_parse_exception" && e.wrap && req.path.ends_with("/_count") {
+                    let pos = e.pos().unwrap_or_else(|| "1:1".into());
+                    let (l, c) = pos.split_once(':').unwrap_or(("1", "1"));
+                    let mut p = EsError::parsing("Failed to parse");
+                    p.extra.push(("line".into(), json!(l.parse::<u64>().unwrap_or(1))));
+                    p.extra.push(("col".into(), json!(c.parse::<u64>().unwrap_or(1))));
+                    p.extra.push(("caused_by".into(), J::Object(e.cause())));
+                    e = p;
+                }
                 crate::obs::count(
                     "errors_total",
                     &[("type", e.typ.as_str()), ("status", &e.status.to_string())],

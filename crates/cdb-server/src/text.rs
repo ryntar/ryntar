@@ -370,6 +370,14 @@ pub struct Bm25 {
 
 impl Bm25 {
     pub fn new(boost: f32, idf: f32, doc_count: u64, sum_ttf: u64) -> Bm25 {
+        let mut s = Self::plain(boost, idf, doc_count, sum_ttf);
+        // as in ES 9 (Lucene BM25Similarity with the k1 + 1 multiplier in the weight)
+        s.weight = boost * idf * (K1 + 1.0);
+        s
+    }
+
+    /// Lucene's own BM25 (no `k1 + 1` multiplier), as its memory index scores.
+    pub fn plain(boost: f32, idf: f32, doc_count: u64, sum_ttf: u64) -> Bm25 {
         let avgdl = if doc_count == 0 {
             1.0
         } else {
@@ -379,9 +387,8 @@ impl Bm25 {
         for (i, c) in cache.iter_mut().enumerate() {
             *c = 1.0 / (K1 * ((1.0 - B) + B * byte4_to_int(i as u8) as f32 / avgdl));
         }
-        // as in ES 9 (Lucene BM25Similarity with the k1 + 1 multiplier in the weight)
         Bm25 {
-            weight: boost * idf * (K1 + 1.0),
+            weight: boost * idf,
             cache,
         }
     }

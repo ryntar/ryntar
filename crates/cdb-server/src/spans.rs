@@ -4,7 +4,7 @@ use crate::error::{EsError, EsResult};
 use crate::index::SegState;
 use crate::multiterm::TermMatcher;
 use crate::query::{Res, ShardCtx};
-use crate::text::{idf, Bm25, Postings, TextField};
+use crate::text::{idf, Postings, TextField};
 use roaring::RoaringBitmap;
 use serde_json::{Map, Value as J};
 use std::sync::Arc;
@@ -732,7 +732,7 @@ pub fn eval(ctx: &ShardCtx<'_>, q: &Positional, boost: f32, st: &SegState, need:
         for t in &terms {
             sum_idf += idf(ctx.doc_freq(f, t)?, dc);
         }
-        Some(Bm25::new(boost, sum_idf, dc, ttf))
+        Some(ctx.bm25(boost, sum_idf, dc, ttf))
     } else {
         None
     };
