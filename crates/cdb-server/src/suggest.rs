@@ -107,8 +107,10 @@ pub fn run(
             let text = text.ok_or_else(|| EsError::illegal("[text] is required for a term suggestion"))?;
             return_entries(&mut out, name, term(text, t, targets)?);
             continue;
-        } else if let Some(kind) = d.keys().find(|k| matches!(k.as_str(), "phrase")) {
-            return Err(EsError::unsupported(format!("[{kind}] suggesters")));
+        } else if let Some(p) = d.get("phrase") {
+            let text = text.ok_or_else(|| EsError::illegal("[text] is required for a phrase suggestion"))?;
+            return_entries(&mut out, name, crate::phrase::phrase(text, p, targets)?);
+            continue;
         } else {
             return Err(EsError::illegal(format!("suggestion [{name}] has no suggester")));
         };
@@ -208,7 +210,7 @@ fn return_entries(out: &mut Map<String, J>, name: &str, entries: Vec<J>) {
 }
 
 /// Edit distance with transpositions (optimal string alignment), as Lucene's fuzzy automata count it.
-fn edits(a: &[char], b: &[char]) -> usize {
+pub fn edits(a: &[char], b: &[char]) -> usize {
     let (n, m) = (a.len(), b.len());
     let mut d = vec![vec![0usize; m + 1]; n + 1];
     for (i, row) in d.iter_mut().enumerate() {

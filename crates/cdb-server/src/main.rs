@@ -50,6 +50,7 @@ mod objstore;
 mod obs;
 mod painless;
 mod percolate;
+mod phrase;
 mod pipeline;
 mod qsyntax;
 mod query;

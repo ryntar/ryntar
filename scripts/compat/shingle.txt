@@ -1,0 +1,7 @@
+POST /_analyze {"tokenizer":"standard","filter":["shingle"],"text":"the quick brown fox"}
+POST /_analyze {"tokenizer":"standard","filter":[{"type":"shingle","min_shingle_size":2,"max_shingle_size":3,"output_unigrams":false}],"text":"the quick brown fox"}
+POST /_analyze {"tokenizer":"standard","filter":["stop",{"type":"shingle","max_shingle_size":3}],"text":"the quick and the brown fox"}
+POST /_analyze {"tokenizer":"standard","filter":[{"type":"shingle","output_unigrams":false,"output_unigrams_if_no_shingles":true}],"text":"fox"}
+POST /_analyze {"tokenizer":"standard","filter":[{"type":"shingle","token_separator":"+","filler_token":"*"}],"text":"one two"}
+POST /_analyze {"tokenizer":"standard","filter":[{"type":"shingle","max_shingle_size":6}],"text":"one two"}
+POST /_analyze {"tokenizer":"standard","filter":[{"type":"shingle","max_shingle_size":1}],"text":"one two"}

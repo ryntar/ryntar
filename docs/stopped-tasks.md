@@ -109,9 +109,12 @@ unpaired sides; p-values agree with Elasticsearch to 1-2 ulp (commons-math `logB
 * ILM in part (2026-12-03, `ilm.rs`, `scripts/compat/ilm.txt`): `PUT/GET/DELETE _ilm/policy` with Elasticsearch
   validation and defaults, `_ilm/status`, `_ilm/explain` (nothing managed). Policies never run: the
   `index.lifecycle.*` settings are refused; `in_use_by` is always empty.
-* APIs: the `phrase` suggester (`completion` and `term` are done, 2026-12-03, `suggest.rs`,
+* APIs: suggesters — `completion` and `term` are done (2026-12-03, `suggest.rs`,
   `scripts/compat/completion.txt`, `term-suggest.txt`; refused: completion `fuzzy`, `regex`, `contexts`,
-  analyzers other than `simple`; `term` on keyword fields).
+  analyzers other than `simple`; `term` on keyword fields); `phrase` is done (2026-12-04, `phrase.rs`,
+  `scripts/compat/phrase-suggest.txt`: direct generators, stupid backoff and laplace smoothing, `gram_size` up
+  to 3, `max_errors`, `confidence`, `highlight`; refused: `collate`, `linear_interpolation`, generator
+  `pre_filter`/`post_filter`). The `shingle` filter is done with it (`scripts/compat/shingle.txt`).
   `_eql` in part (2026-12-03, `eql.rs`, `scripts/compat/eql.txt`): event queries (`<category> where`, `any
   where`) with `==`, `!=`, `<`..`>=`, `:`, `in`, `not in`, `and`, `or`, `not`, `null`; `| head`, `| tail`;
   `size`, `filter`, `timestamp_field`, `event_category_field`. Refused: sequences, samples, functions, other

@@ -2834,8 +2834,24 @@ impl Server {
                 an.0.tokenizer.tokenize(t, &mut raw);
                 end_pos = end_pos.max(raw.iter().map(|t| t.pos as i64).max().unwrap_or(-1));
             }
+            // a shingle filter at the end: its shingles are typed and span positions
+            let shingle = match an.0.filters.last() {
+                Some(crate::analysis::Filter::Shingle(o)) if !o.sep.is_empty() => Some(o.clone()),
+                _ => None,
+            };
             for tok in toks {
-                tokens.push(json!({"token": tok.term, "start_offset": base_offset + units[tok.start], "end_offset": base_offset + units[tok.end], "type": "<ALPHANUM>", "position": last_pos + 1 + tok.pos as i64}));
+                let mut v = json!({"token": tok.term, "start_offset": base_offset + units[tok.start], "end_offset": base_offset + units[tok.end], "type": "<ALPHANUM>", "position": last_pos + 1 + tok.pos as i64});
+                if let Some(o) = &shingle {
+                    let n = tok.term.matches(o.sep.as_str()).count() + 1;
+                    if n >= 2 {
+                        v["type"] = json!("shingle");
+                        let len = n + 1 - if o.unigrams { 1 } else { o.min };
+                        if len > 1 {
+                            v["positionLength"] = json!(len);
+                        }
+                    }
+                }
+                tokens.push(v);
             }
             last_pos += 1 + end_pos;
             base_offset += n + 1;

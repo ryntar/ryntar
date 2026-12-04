@@ -86,10 +86,8 @@ pub enum Filter {
         min: usize,
         max: usize,
     },
-    #[allow(dead_code)]
-    Shingle {
-        size: usize,
-    },
+    /// `shingle`: word n-grams of `min..=max` tokens (`unigrams` — the single tokens too)
+    Shingle(Arc<ShingleOpts>),
     /// synonym_graph / synonym: groups of equivalent word sequences.
     Synonyms(Arc<Synonyms>),
     /// `cjk_width`: full-width ASCII to ASCII, half-width katakana to full-width
@@ -649,22 +647,72 @@ impl Filter {
                 }
                 out
             }
-            Filter::Shingle { size } => {
-                let mut out = Vec::new();
-                for w in toks.windows(*size) {
-                    let term = w.iter().map(|t| t.term.as_str()).collect::<Vec<_>>().join(" ");
-                    out.push(Token {
-                        term,
-                        pos: w[0].pos,
-                        start: w[0].start,
-                        end: w[size - 1].end,
-                    });
-                }
-                out
-            }
+            Filter::Shingle(o) => shingles(o, toks),
             Filter::Synonyms(syn) => apply_synonyms(syn, toks),
         }
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct ShingleOpts {
+    pub min: usize,
+    pub max: usize,
+    pub unigrams: bool,
+    pub unigrams_if_none: bool,
+    pub sep: String,
+    pub filler: String,
+}
+
+/// Lucene's `ShingleFilter`: at every position the token itself (if `unigrams`), then the shingles of
+/// `min..=max` tokens starting there; a position left empty (a removed stop word) is the filler token.
+fn shingles(o: &ShingleOpts, toks: Vec<Token>) -> Vec<Token> {
+    // one slot per position, with fillers in the gaps
+    let mut slots: Vec<Token> = Vec::with_capacity(toks.len());
+    for t in toks {
+        let from = slots.last().map_or(0, |l| l.pos + 1);
+        {
+            for p in from..t.pos {
+                slots.push(Token {
+                    term: o.filler.clone(),
+                    pos: p,
+                    start: t.start,
+                    end: t.start,
+                });
+            }
+        }
+        if slots.last().is_some_and(|l| l.pos == t.pos) {
+            // (stacked tokens: the first one takes part)
+            continue;
+        }
+        slots.push(t);
+    }
+    let mut out = Vec::new();
+    let mut any = false;
+    for i in 0..slots.len() {
+        if o.unigrams && slots[i].term != o.filler {
+            out.push(slots[i].clone());
+        }
+        for n in o.min.max(2)..=o.max {
+            if i + n > slots.len() {
+                break;
+            }
+            let w = &slots[i..i + n];
+            if w.iter().all(|t| t.term == o.filler) {
+                continue;
+            }
+            any = true;
+            out.push(Token {
+                term: w.iter().map(|t| t.term.as_str()).collect::<Vec<_>>().join(&o.sep),
+                pos: w[0].pos,
+                start: w[0].start,
+                end: w[n - 1].end,
+            });
+        }
+    }
+    if !any && !o.unigrams && o.unigrams_if_none {
+        return slots.into_iter().filter(|t| t.term != o.filler).collect();
+    }
+    out
 }
 
 /// Synonyms: each matched sequence is replaced by all variants of the group at the same position.
@@ -1259,6 +1307,52 @@ fn parse_filter(spec: &J, defs: &J) -> EsResult<Vec<Filter>> {
         "edge_ngram" | "edgeNGram" => {
             let (min, max) = gram_bounds(d)?;
             vec![Filter::EdgeNgram { min, max }]
+        }
+        "shingle" => {
+            let int = |k: &str, def: usize| -> EsResult<usize> {
+                match d.get(k) {
+                    None | Some(J::Null) => Ok(def),
+                    Some(J::Number(n)) if n.as_u64().is_some() => Ok(n.as_u64().unwrap_or(0) as usize),
+                    Some(J::String(s)) => s
+                        .trim()
+                        .parse()
+                        .map_err(|_| EsError::illegal(format!("Failed to parse value [{s}] for setting [{k}]"))),
+                    Some(other) => Err(EsError::illegal(format!(
+                        "Failed to parse value [{other}] for setting [{k}]"
+                    ))),
+                }
+            };
+            let flag = |k: &str, def: bool| match d.get(k) {
+                Some(J::Bool(b)) => *b,
+                Some(J::String(s)) => s == "true",
+                _ => def,
+            };
+            let (min, max) = (int("min_shingle_size", 2)?, int("max_shingle_size", 2)?);
+            let unigrams = flag("output_unigrams", true);
+            if max < 2 {
+                return Err(EsError::illegal("Max shingle size must be >= 2"));
+            }
+            if min < 2 {
+                return Err(EsError::illegal("Min shingle size must be >= 2"));
+            }
+            if min > max {
+                return Err(EsError::illegal("Min shingle size must be <= max shingle size"));
+            }
+            let diff = max - min + usize::from(unigrams);
+            if diff > 3 {
+                return Err(EsError::illegal(format!(
+                    "In Shingle TokenFilter the difference between max_shingle_size and min_shingle_size (and +1 if outputting unigrams) must be less than or equal to: [3] but was [{diff}]. This limit can be set by changing the [index.max_shingle_diff] index level setting."
+                )));
+            }
+            let text = |k: &str, def: &str| d.get(k).and_then(|x| x.as_str()).unwrap_or(def).to_string();
+            vec![Filter::Shingle(Arc::new(ShingleOpts {
+                min,
+                max,
+                unigrams,
+                unigrams_if_none: flag("output_unigrams_if_no_shingles", false),
+                sep: text("token_separator", " "),
+                filler: text("filler_token", "_"),
+            }))]
         }
         "lowercase" => vec![Filter::Lowercase],
         "stemmer" => {
