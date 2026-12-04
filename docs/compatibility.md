@@ -444,8 +444,17 @@ Elasticsearch gives only under a paid licence (`geohex_grid`, `geo_line`, `categ
 `frequent_item_sets`, `bucket_count_ks_test`, `bucket_correlation`, `change_point`) answer 403
 `security_exception`, as the reference does.
 
-Known deviations in what is supported: a `format` on a numeric field (a Java `DecimalFormat` pattern) is
-ignored, and `extended_stats` over a date field has no `*_as_string` members; a `composite` under a `terms`
+A `format` on a number field is a Java `DecimalFormat` pattern, printed as the reference prints it (the
+symbols of `Locale.ROOT`, HALF_EVEN rounding, scientific and engineering notation, `%` / `‰`, negative
+subpatterns): the `*_as_string` members of the metrics (`min` … `extended_stats`, `percentiles`, `boxplot`,
+`median_absolute_deviation`, `weighted_avg`, `rate`), the keys of `terms`, `histogram` and `range` buckets
+(the generated `range` keys too), and the values of the pipeline aggregations. A malformed pattern, or a `format`
+on a field type that takes none, fails as in the reference; `cardinality`, `multi_terms` and the `terms` /
+`histogram` sources of a `composite` refuse the option as it does. One difference: Java writes
+`Double.MIN_VALUE` and a few other subnormal numbers with digits of its own (only `Double.MIN_VALUE` is
+matched).
+
+Known deviations in what is supported: `extended_stats` over a date field has no `*_as_string` members; a `composite` under a `terms`
 aggregation is computed where ES refuses it; metrics over a keyword field give null where ES refuses the field;
 `geo_bounds` works on the coordinates as given, where ES rounds them to its 32-bit doc values (differences from the
 8th decimal; `geo_centroid` rounds and sums as ES does), and both read the first value of a multi-valued field, as `weighted_avg` does;

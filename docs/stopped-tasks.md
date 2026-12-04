@@ -100,8 +100,8 @@ Done and compared with the reference: `rare_terms`, `top_metrics`, `sampler` / `
 The code is in `crates/cdb-server/src/aggs/` (`ext.rs`, `autodate.rs`, `sig.rs`, `geoagg.rs`).
 
 Left: making `geo_bounds` / `geo_centroid` print the reference's numbers (it aggregates quantised doc values;
-`geo::quantize` is there for it), then `t_test` (the t distribution of commons-math is hard to match to the bit) and numeric
-`format` (`string_stats`, `matrix_stats` and `rate` are done, in `aggs/xstats.rs`); arrays of `geo_point` values in one document are still refused at indexing.
+`geo::quantize` is there for it), then `t_test` (the t distribution of commons-math is hard to match to the bit) (`string_stats`,
+`matrix_stats` and `rate` are done, in `aggs/xstats.rs`; numeric `format` in `decfmt.rs`); arrays of `geo_point` values in one document are still refused at indexing.
 
 ## 3. Not started
 

@@ -189,6 +189,14 @@ impl XDef {
         }
     }
 
+    /// the field an aggregation prints by its `format`, for the kinds that do
+    pub(super) fn format_field(&self) -> Option<&str> {
+        match self {
+            XDef::Stats(def) => def.format_field(),
+            _ => None,
+        }
+    }
+
     fn type_name(&self) -> &'static str {
         match self {
             XDef::RareTerms { .. } => "rare_terms",

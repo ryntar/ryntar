@@ -16,6 +16,7 @@ mod byquery;
 mod cluster;
 mod datastream;
 mod datemath;
+mod decfmt;
 mod dictseg;
 mod dmname;
 mod docapi;

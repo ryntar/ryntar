@@ -839,6 +839,14 @@ fn parse_composite(name: &str, v: &J) -> EsResult<Kind> {
             .filter(|o| o.len() == 1)
             .and_then(|o| o.iter().next())
             .ok_or_else(|| EsError::parsing(format!("[composite] source [{src_name}] must have one type")))?;
+        if matches!(ty.as_str(), "terms" | "histogram") && body.get("format").is_some() {
+            let mut e = EsError::x_content("[composite] failed to parse field [sources]");
+            e.extra = vec![(
+                "caused_by".into(),
+                json!({"type": "x_content_parse_exception", "reason": format!("[{ty}] unknown field [format]")}),
+            )];
+            return Err(e);
+        }
         let kind = match ty.as_str() {
             "terms" => CompKind::Terms,
             "histogram" => {
@@ -1198,9 +1206,166 @@ fn bind_ip(defs: &mut [AggDef], ty: &dyn Fn(&str) -> Option<FType>) -> EsResult<
             }
             _ => {}
         }
+        let checked = match &d.kind {
+            Kind::Metric { field, .. } => Some(field.as_str()),
+            _ => number_field(d),
+        };
+        if let (Some(f), Some(field)) = (&d.format, checked) {
+            match ty(field) {
+                Some(t) if is_number_type(&t) => {
+                    crate::decfmt::DecFmt::parse(f).map_err(EsError::illegal)?;
+                }
+                Some(FType::Date { .. }) | None => {}
+                Some(t) => {
+                    return Err(EsError::illegal(format!(
+                        "Field [{field}] of type [{}] does not support custom formats",
+                        t.name()
+                    )));
+                }
+            }
+        }
         bind_ip(&mut d.subs, ty)?;
     }
     Ok(())
+}
+
+fn is_number_type(t: &FType) -> bool {
+    matches!(
+        t,
+        FType::Long | FType::Integer | FType::Short | FType::Byte | FType::Double | FType::Float | FType::HalfFloat
+    )
+}
+
+/// The field whose values an aggregation prints by its `format` (as `*_as_string`), for the kinds that do.
+fn number_field(d: &AggDef) -> Option<&str> {
+    match &d.kind {
+        Kind::Metric { kind, field, .. } if *kind != MetricKind::ValueCount => Some(field),
+        Kind::ExtStats { field, .. }
+        | Kind::Percentiles { field, .. }
+        | Kind::Terms { field, .. }
+        | Kind::Histogram { field, date: false, .. }
+        | Kind::Range { field, date: None, .. } => Some(field),
+        Kind::Nums {
+            op: NumsOp::WeightedAvg,
+            fields,
+            ..
+        } => fields.first().map(|f| f.as_str()),
+        Kind::X(x) => x.format_field(),
+        _ => None,
+    }
+}
+
+/// The `format` of an aggregation over a number field, as Java's `DecimalFormat` (see `decfmt`).
+fn number_format(d: &AggDef, types: &dyn Fn(&str) -> Option<FType>) -> Option<crate::decfmt::DecFmt> {
+    let f = d.format.as_deref()?;
+    let field = number_field(d)?;
+    types(field).filter(is_number_type)?;
+    crate::decfmt::DecFmt::parse(f).ok()
+}
+
+/// The keys of a metric that print a number, each with a `*_as_string` twin under a `format`.
+const NUMBER_KEYS: &[&str] = &[
+    "value",
+    "min",
+    "max",
+    "avg",
+    "sum",
+    "sum_of_squares",
+    "variance",
+    "variance_population",
+    "variance_sampling",
+    "std_deviation",
+    "std_deviation_population",
+    "std_deviation_sampling",
+    "q1",
+    "q2",
+    "q3",
+    "lower",
+    "upper",
+];
+
+/// A number of a response as the format prints it: `Infinity` / `NaN` are written as strings.
+fn format_number(f: &crate::decfmt::DecFmt, v: &J, integer: bool) -> Option<String> {
+    match v {
+        J::Number(n) if integer && n.is_i64() => n.as_i64().map(|i| f.i64(i)),
+        J::Number(n) => n.as_f64().map(|x| f.f64(x)),
+        J::String(s) => match s.as_str() {
+            "Infinity" => Some(f.f64(f64::INFINITY)),
+            "-Infinity" => Some(f.f64(f64::NEG_INFINITY)),
+            "NaN" => Some(f.f64(f64::NAN)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Adds the `*_as_string` members a `format` gives to a rendered aggregation: metric values, percentiles,
+/// bucket keys. Sub-aggregations are left to themselves.
+pub(crate) fn add_number_strings(j: &mut J, f: &crate::decfmt::DecFmt) {
+    let Some(o) = j.as_object_mut() else { return };
+    if let Some(buckets) = o.get_mut("buckets") {
+        let each: Vec<&mut J> = match buckets {
+            J::Array(a) => a.iter_mut().collect(),
+            J::Object(m) => m.values_mut().collect(),
+            _ => vec![],
+        };
+        for b in each {
+            let Some(b) = b.as_object_mut() else { continue };
+            for k in ["min", "key", "max"] {
+                let ks = format!("{k}_as_string");
+                if b.contains_key(&ks) {
+                    continue;
+                }
+                if let Some(t) = b.get(k).and_then(|v| format_number(f, v, k == "key")) {
+                    b.insert(ks, J::String(t));
+                }
+            }
+        }
+        return;
+    }
+    if o.get("count").is_some_and(|c| c.as_u64() == Some(0)) {
+        return;
+    }
+    if let Some(values) = o.get_mut("values") {
+        match values {
+            J::Object(m) => {
+                let add: Vec<(String, String)> = m
+                    .iter()
+                    .filter(|(k, _)| !k.ends_with("_as_string"))
+                    .filter_map(|(k, v)| Some((format!("{k}_as_string"), format_number(f, v, false)?)))
+                    .collect();
+                for (k, t) in add {
+                    m.insert(k, J::String(t));
+                }
+            }
+            J::Array(a) => {
+                for e in a.iter_mut().filter_map(|e| e.as_object_mut()) {
+                    if let Some(t) = e.get("value").and_then(|v| format_number(f, v, false)) {
+                        e.insert("value_as_string".into(), J::String(t));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for k in NUMBER_KEYS {
+        let ks = format!("{k}_as_string");
+        if o.contains_key(&ks) {
+            continue;
+        }
+        if let Some(t) = o.get(*k).and_then(|v| format_number(f, v, false)) {
+            o.insert(ks, J::String(t));
+        }
+    }
+    if let Some(J::Object(b)) = o.get("std_deviation_bounds") {
+        let m: Map<String, J> = b
+            .iter()
+            .filter_map(|(k, v)| Some((k.clone(), J::String(format_number(f, v, false)?))))
+            .collect();
+        if !m.is_empty() {
+            o.insert("std_deviation_bounds_as_string".into(), J::Object(m));
+        }
+    }
 }
 
 /// The aggregations that take numbers refuse an `ip` field, as Elasticsearch does.
@@ -2118,6 +2283,16 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
             .find_map(|(_, v)| v.get("format"))
             .and_then(|f| f.as_str())
             .map(String::from);
+        if format.is_some() {
+            let refused = match &kind {
+                Kind::Cardinality { .. } => Some("cardinality"),
+                Kind::MultiTerms { .. } => Some("multi_terms"),
+                _ => None,
+            };
+            if let Some(t) = refused {
+                return Err(EsError::x_content(format!("[{t}] unknown field [format]")));
+            }
+        }
         if let (Some(f), Kind::Histogram { date: true, .. } | Kind::Range { date: Some(_), .. }) = (&format, &kind) {
             crate::datemath::check_format(f).map_err(EsError::illegal)?;
         }
@@ -4866,6 +5041,16 @@ fn gap_keys(first: f64, last: f64, interval: f64, months: u32, budget: &BucketBu
 }
 
 fn render(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
+    let mut j = render_kind(d, s, cx)?;
+    if !matches!(d.kind, Kind::Range { .. }) {
+        if let Some(f) = number_format(d, &|f: &str| cx.types.get(f).cloned()) {
+            add_number_strings(&mut j, &f);
+        }
+    }
+    Ok(j)
+}
+
+fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
     let types = cx.types;
     let ty = |f: &str| types.get(f).cloned();
     Ok(match (&d.kind, s) {
@@ -5001,7 +5186,7 @@ fn render(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                 // no values: the extremes of an empty set and undefined quartiles, as Elasticsearch prints them
                 _ => json!({
                     "min": "Infinity", "max": "-Infinity", "q1": "NaN", "q2": "NaN", "q3": "NaN",
-                    "lower": "NaN", "upper": "NaN"
+                    "lower": "NaN", "upper": "-Infinity"
                 }),
             }
         }
@@ -5231,12 +5416,15 @@ fn render(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
             let as_date = date
                 .as_ref()
                 .or_else(|| matches!(fty, Some(FType::Date { .. })).then_some(&utc));
-            let text = |v: f64| match as_date {
-                Some((format, zone)) => {
+            let numf = number_format(d, &|f: &str| cx.types.get(f).cloned());
+            let text = |v: f64| match (as_date, &numf) {
+                (Some((format, zone)), _) => {
                     crate::datemath::format_date(date_format(format.as_deref(), fty.as_ref()), v as i64, zone)
                 }
-                None => fmt_num(v),
+                (None, Some(f)) => f.f64(v),
+                (None, None) => fmt_num(v),
             };
+            let strings = as_date.is_some() || numf.is_some();
             for ((key, from, to), b) in ranges.iter().zip(bs) {
                 let k = key
                     .clone()
@@ -5245,13 +5433,13 @@ fn render(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                 o.insert("key".into(), J::String(k.clone()));
                 if let Some(f) = from {
                     o.insert("from".into(), json!(f));
-                    if as_date.is_some() {
+                    if strings {
                         o.insert("from_as_string".into(), J::String(text(*f)));
                     }
                 }
                 if let Some(t) = to {
                     o.insert("to".into(), json!(t));
-                    if as_date.is_some() {
+                    if strings {
                         o.insert("to_as_string".into(), J::String(text(*t)));
                     }
                 }
@@ -5575,7 +5763,10 @@ fn sibling_pipelines(defs: &[AggDef], o: &mut Map<String, J>) -> EsResult<()> {
     for d in defs {
         if let Kind::Pipe(p) = &d.kind {
             if p.is_sibling() {
-                let v = crate::pipeline::apply_sibling(p, o)?;
+                let mut v = crate::pipeline::apply_sibling(p, o)?;
+                if let Some(f) = pipeline_format(d)? {
+                    add_number_strings(&mut v, &f);
+                }
                 o.insert(d.name.clone(), v);
             }
         }
@@ -5608,8 +5799,33 @@ fn path_value(b: &Map<String, J>, path: &str) -> Option<f64> {
 }
 
 /// bucket_script and bucket_sort over buckets (after the reduce).
+/// The `format` of a pipeline aggregation: it prints the numbers the pipeline computes.
+fn pipeline_format(d: &AggDef) -> EsResult<Option<crate::decfmt::DecFmt>> {
+    d.format
+        .as_deref()
+        .map(|f| crate::decfmt::DecFmt::parse(f).map_err(EsError::illegal))
+        .transpose()
+}
+
 fn apply_pipelines(subs: &[AggDef], buckets: &mut Vec<Map<String, J>>) -> EsResult<()> {
     for d in subs {
+        apply_pipeline(d, buckets)?;
+        if !matches!(d.kind, Kind::Pipe(_) | Kind::BucketScript { .. }) {
+            continue;
+        }
+        if let Some(f) = pipeline_format(d)? {
+            for b in buckets.iter_mut() {
+                if let Some(v) = b.get_mut(&d.name) {
+                    add_number_strings(v, &f);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn apply_pipeline(d: &AggDef, buckets: &mut Vec<Map<String, J>>) -> EsResult<()> {
+    {
         match &d.kind {
             Kind::BucketScript { paths, script } => {
                 let prog = script::compile(script)?;
@@ -5727,9 +5943,9 @@ impl ShardAggs {
                     | Kind::Percentiles { field, .. } => Some(field),
                     _ => None,
                 };
-                if let Some(f) = f {
+                for f in f.map(String::as_str).into_iter().chain(number_field(d)) {
                     if let Some(fd) = ctx.mapping.get(f) {
-                        out.insert(f.clone(), fd.ty.clone());
+                        out.insert(f.to_string(), fd.ty.clone());
                     }
                 }
                 if let Kind::MultiTerms { sources, .. } | Kind::Composite { sources, .. } = &d.kind {

@@ -254,6 +254,12 @@ impl SDef {
             SDef::Rate(r) => r.field.iter().map(String::as_str).collect(),
         }
     }
+    pub(super) fn format_field(&self) -> Option<&str> {
+        match self {
+            SDef::Rate(r) => r.field.as_deref(),
+            _ => None,
+        }
+    }
     pub(super) fn type_name(&self) -> &'static str {
         match self {
             SDef::Str { .. } => "string_stats",
