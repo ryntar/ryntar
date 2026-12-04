@@ -130,7 +130,7 @@ impl EsError {
         // Elasticsearch names the cause of the first failed shard, unless it is one of its own exceptions; a
         // Java exception is reported once more inside itself
         match inner.typ.as_str() {
-            "query_shard_exception" => {}
+            "query_shard_exception" | "mapper_parsing_exception" => {}
             "illegal_argument_exception" if !cause.contains_key("caused_by") => {
                 let mut outer = cause.clone();
                 outer.insert("caused_by".into(), J::Object(cause));

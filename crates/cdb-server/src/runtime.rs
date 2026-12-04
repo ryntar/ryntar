@@ -4,7 +4,8 @@
 //! They can be queried (`term`, `terms`, `range`, `exists`, `prefix`, `wildcard`, `match`) and returned in
 //! `fields`. The queries are found in the request body before it is parsed and replaced by a `__runtime`
 //! query that computes the field for every document of a segment; every other use of a runtime field
-//! (aggregations, sorting, other queries) is refused rather than answered as if the field were unmapped.
+//! (other queries, highlighting, ...) is refused rather than answered as if the field were unmapped.
+//! Aggregations and sorting read a column computed from `_source` for every segment (`RuntimeField::column`).
 
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -39,7 +40,17 @@ impl RuntimeField {
             .and_then(|x| x.as_str())
             .ok_or_else(|| EsError::parsing(format!("No type specified for runtime field [{name}]")))?;
         if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "type" | "script")) {
-            return Err(EsError::unsupported(format!("runtime field option [{k}]")));
+            if matches!(
+                k.as_str(),
+                "format" | "on_script_error" | "fields" | "meta" | "null_value"
+            ) {
+                return Err(EsError::unsupported(format!("runtime field option [{k}]")));
+            }
+            return Err(EsError::new(
+                400,
+                "mapper_parsing_exception",
+                format!("unknown parameter [{k}] on runtime field [{name}] of type [{typ}]"),
+            ));
         }
         if !TYPES.contains(&typ) {
             return Err(EsError::unsupported(format!("runtime fields of type [{typ}]")));
@@ -85,6 +96,111 @@ impl RuntimeField {
             }
         };
         raw.iter().filter(|v| !v.is_null()).map(|v| self.convert(v)).collect()
+    }
+
+    /// The field over the rows of a segment as a column, for aggregations and sorting: per row the smallest
+    /// value, the further ones (ascending) in the multi-value structure.
+    pub fn column(
+        &self,
+        st: &crate::index::SegState,
+        mapping: &Mapping,
+    ) -> EsResult<(Arc<crate::index::Dv>, Arc<crate::index::MultiCol>)> {
+        use crate::index::{Dv, MultiCol, MvVals};
+        let compiled = self.compile()?;
+        let rows = st.seg.rows as usize;
+        let mut per: Vec<Vec<J>> = vec![Vec::new(); rows];
+        for row in 0..st.seg.rows {
+            if !st.live(row) {
+                continue;
+            }
+            let src: J = serde_json::from_slice(&st.seg.source(row)?).unwrap_or(J::Null);
+            per[row as usize] = self.values(&compiled, &src, mapping)?;
+        }
+        let has: Vec<bool> = per.iter().map(|v| !v.is_empty()).collect();
+        let valid = Some(cdb_codec::Bitmap::from_fn(rows, |i| has[i]));
+        let mut m = MultiCol {
+            rows: Vec::new(),
+            offs: Vec::new(),
+            vals: MvVals::I(Vec::new()),
+        };
+        let dv = match self.typ.as_str() {
+            "keyword" => {
+                let mut dict: Vec<Arc<str>> = per.iter().flatten().filter_map(|v| v.as_str()).map(Arc::from).collect();
+                dict.sort();
+                dict.dedup();
+                let code = |s: &str| dict.binary_search_by(|d| (**d).cmp(s)).unwrap_or(0) as u32;
+                let mut codes = vec![0u32; rows];
+                let mut vals = Vec::new();
+                for (row, v) in per.iter().enumerate() {
+                    let mut cs: Vec<u32> = v.iter().filter_map(|x| x.as_str()).map(code).collect();
+                    cs.sort_unstable();
+                    cs.dedup();
+                    if let Some((first, rest)) = cs.split_first() {
+                        codes[row] = *first;
+                        if !rest.is_empty() {
+                            m.rows.push(row as u32);
+                            m.offs.push(vals.len() as u32);
+                            vals.extend_from_slice(rest);
+                        }
+                    }
+                }
+                m.vals = MvVals::K(vals);
+                Dv::K {
+                    codes,
+                    valid,
+                    dict: Arc::new(dict),
+                }
+            }
+            "long" => {
+                let mut out = vec![0i64; rows];
+                let mut vals = Vec::new();
+                for (row, v) in per.iter().enumerate() {
+                    let mut xs: Vec<i64> = v.iter().filter_map(|x| x.as_i64()).collect();
+                    xs.sort_unstable();
+                    if let Some((first, rest)) = xs.split_first() {
+                        out[row] = *first;
+                        if !rest.is_empty() {
+                            m.rows.push(row as u32);
+                            m.offs.push(vals.len() as u32);
+                            vals.extend_from_slice(rest);
+                        }
+                    }
+                }
+                m.vals = MvVals::I(vals);
+                Dv::I { vals: out, valid }
+            }
+            "double" => {
+                let mut out = vec![0f64; rows];
+                let mut vals = Vec::new();
+                for (row, v) in per.iter().enumerate() {
+                    let mut xs: Vec<f64> = v.iter().filter_map(|x| x.as_f64()).collect();
+                    xs.sort_by(|a, b| a.total_cmp(b));
+                    if let Some((first, rest)) = xs.split_first() {
+                        out[row] = *first;
+                        if !rest.is_empty() {
+                            m.rows.push(row as u32);
+                            m.offs.push(vals.len() as u32);
+                            vals.extend_from_slice(rest);
+                        }
+                    }
+                }
+                m.vals = MvVals::F(vals);
+                Dv::F { vals: out, valid }
+            }
+            t => {
+                return Err(EsError::unsupported(format!(
+                    "aggregations and sorting on the runtime field [{}] of type [{t}]",
+                    self.name
+                )))
+            }
+        };
+        let n = match &m.vals {
+            MvVals::I(v) => v.len(),
+            MvVals::F(v) => v.len(),
+            MvVals::K(v) => v.len(),
+        };
+        m.offs.push(n as u32);
+        Ok((Arc::new(dv), Arc::new(m)))
     }
 
     fn convert(&self, v: &J) -> EsResult<J> {
@@ -288,16 +404,21 @@ pub fn rewrite(body: &mut J) -> EsResult<Requested> {
             }
         }
     }
-    for key in [
-        "aggs",
-        "aggregations",
-        "sort",
-        "docvalue_fields",
-        "highlight",
-        "collapse",
-        "script_fields",
-        "rescore",
-    ] {
+    // aggregations and sorting read the fields as columns computed per segment (see `column`)
+    let mut cols = Map::new();
+    for key in ["aggs", "aggregations", "sort"] {
+        if let Some(v) = o.get(key) {
+            for n in &parsed {
+                if mentions(v, std::slice::from_ref(n)).is_some() {
+                    cols.insert(n.clone(), defs[n].clone());
+                }
+            }
+        }
+    }
+    if !cols.is_empty() {
+        o.insert("__runtime_cols".into(), J::Object(cols));
+    }
+    for key in ["docvalue_fields", "highlight", "collapse", "script_fields", "rescore"] {
         if let Some(n) = o.get(key).and_then(|v| mentions(v, &parsed)) {
             return Err(EsError::unsupported(format!("[{key}] on the runtime field [{n}]")));
         }

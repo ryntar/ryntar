@@ -2260,7 +2260,16 @@ impl Server {
             }
             Err(e) => return Err(e),
         };
-        let runtime = crate::runtime::rewrite(&mut body)?;
+        let runtime = match crate::runtime::rewrite(&mut body) {
+            Ok(r) => r,
+            // a definition is read on the shards in Elasticsearch: its errors are shard failures
+            Err(e) if e.typ == "mapper_parsing_exception" => {
+                let targets = self.targets(idx.copied().unwrap_or("_all"), req)?;
+                let name = targets.first().map(|t| t.index.name.as_str()).unwrap_or("");
+                return Err(EsError::shard_failure(e, name));
+            }
+            Err(e) => return Err(e),
+        };
         let suggest = body.as_object_mut().and_then(|o| o.remove("suggest"));
         // a request with suggestions and no query finds no hits (Elasticsearch runs only the suggesters)
         if suggest.is_some() && body.get("query").is_none() {
@@ -4073,7 +4082,10 @@ mod server_tests {
         assert_eq!(qs("unknown_field:x"), "");
         // lenient defaults to true when the default field is `*`; an explicit default field is strict
         assert_eq!(qs("n:abc"), "");
-        assert_eq!(run(json!({"query_string": {"query": "n:abc", "default_field": "title"}})).0, 400);
+        assert_eq!(
+            run(json!({"query_string": {"query": "n:abc", "default_field": "title"}})).0,
+            400
+        );
         assert_eq!(qsp(json!({"query": "n:abc OR title:bear", "lenient": true})), "3");
         // boosts change the order, not the set
         let (_, v) = call(

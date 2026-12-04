@@ -13,3 +13,10 @@ POST /rt/_search {"runtime_mappings":{"m":{"type":"keyword","script":{"source":"
 POST /rt/_search {"runtime_mappings":{"d":{"type":"long","script":"emit(doc['missing'].value)"}},"query":{"exists":{"field":"d"}}}
 POST /rt/_search {"runtime_mappings":{"d":{"type":"long","script":"emit(doc['n'].value)"}},"size":0,"aggs":{"x":{"terms":{"field":"d"}}}}
 POST /rt/_search {"runtime_mappings":{"d":{"type":"long","script":"emit(doc['n'].value)"}},"sort":[{"d":"desc"}]}
+POST /rt/_search {"runtime_mappings":{"u":{"type":"keyword","script":"emit(doc['k'].value.toUpperCase())"}},"size":0,"aggs":{"x":{"terms":{"field":"u"}},"c":{"cardinality":{"field":"u"}}}}
+POST /rt/_search {"runtime_mappings":{"h":{"type":"double","script":"emit(doc['n'].value / 2.0)"}},"size":0,"aggs":{"a":{"avg":{"field":"h"}},"s":{"stats":{"field":"h"}},"hh":{"histogram":{"field":"h","interval":1}}}}
+POST /rt/_search {"runtime_mappings":{"u":{"type":"keyword","script":"emit(doc['k'].value.toUpperCase())"}},"sort":[{"u":"desc"},{"n":"asc"}],"_source":false}
+POST /rt/_search {"runtime_mappings":{"m":{"type":"long","script":"emit(doc['n'].value); emit(doc['n'].value + 10)"}},"sort":[{"m":{"order":"desc","mode":"min"}}],"_source":false,"aggs":{"t":{"terms":{"field":"m"}},"x":{"max":{"field":"m"}}}}
+POST /rt/_search {"runtime_mappings":{"m":{"type":"long","script":"emit(doc['n'].value); emit(doc['n'].value + 10)"}},"sort":[{"m":{"order":"asc","mode":"avg"}}],"_source":false}
+POST /rt/_search {"runtime_mappings":{"u":{"type":"keyword","script":"emit(doc['k'].value)"}},"size":0,"aggs":{"k":{"terms":{"field":"k"},"aggs":{"u":{"terms":{"field":"u"}}}}}}
+!DELETE /rt

@@ -129,7 +129,9 @@ Left: `t_test` (the t distribution of commons-math is hard to match to the bit).
   `runtime_mappings` in part (2026-12-03, `runtime.rs`, `scripts/compat/runtime-fields.txt`): types
   `keyword`, `long`, `double`, `boolean`, painless scripts with `emit`, `doc[...]` and `params`, or no
   script (read from `_source`); `term`, `terms`, `range`, `exists`, `prefix`, `wildcard`, `match` queries
-  and `fields`. Refused: aggregations, sorting and other queries on runtime fields, `date` / `ip` /
+  and `fields`; aggregations and sorting on `keyword` / `long` / `double` runtime fields (2026-12-04: a
+  column computed from `_source` per segment). Refused: other queries, aggregations and sorting on
+  `boolean` runtime fields, `date` / `ip` /
   `geo_point` / `composite` types, `runtime` in index mappings. Filtered aliases are done (2026-12-03): the filter applies to search, `_count` and the
   by-query APIs (an index reached directly or through an unfiltered alias is not filtered), queries on
   `_index` (`term`, `terms`, `prefix`, `wildcard`) work, `scripts/compat/filtered-aliases.txt`; left: errors

@@ -2751,7 +2751,11 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
     if field_name == Some("_id") {
         return Err(crate::search::id_fielddata());
     }
-    let field = field_name.and_then(|f| ctx.mapping.get(f)).cloned();
+    let rt = field_name.and_then(|f| ctx.runtime_field(f)).cloned();
+    let field = field_name
+        .filter(|_| rt.is_none())
+        .and_then(|f| ctx.mapping.get(f))
+        .cloned();
     if let Some(f) = &field {
         if f.ty.is_text() {
             return Err(EsError::illegal(format!(
@@ -2818,6 +2822,10 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
             },
         ) => Some(ignored_column(st)),
         (true, _) => return Err(EsError::unsupported("this aggregation on the [_ignored] field")),
+    };
+    let ignored = match rt {
+        Some(rf) => Some(rf.column(st, ctx.mapping)?),
+        None => ignored,
     };
     let const_key = (field_name == Some("_index")).then(|| TKey::S(Arc::from(ctx.index.name.as_str())));
     let mut comp = Vec::new();

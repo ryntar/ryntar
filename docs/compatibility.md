@@ -219,7 +219,7 @@ BM25 breakdown of term scores in Lucene's wording; other queries are explained b
 type), `stored_fields` (`_none_`, or a list — only `_source` is stored), `script_fields`, `collapse` (keyword and
 numeric fields, `inner_hits`), `rescore` (query rescorer: `window_size`, weights, `score_mode`), `indices_boost`,
 `profile` (one entry per shard with the query-phase time; no per-clause breakdown; with a `knn` section also `dfs.knn` per clause), `stats` and `ext` (accepted).
-The `knn` section: see "Vectors and kNN search". Not supported: `suggest`, `runtime_mappings`, highlighter types other than `unified`.
+The `knn` section: see "Vectors and kNN search". `runtime_mappings`: see `docs/stopped-tasks.md`. Not supported: `suggest`, highlighter types other than `unified`.
 
 Dates in `range`: date math (`now-1d/d`, `2026-01-01||+1M/M`; units `y M w d h H m s`), `format` (named formats
 and Java-style patterns, `||`-separated), `time_zone` (UTC offsets and IANA names such as `Europe/Berlin`, with daylight saving). Incomplete dates and `/unit` round down

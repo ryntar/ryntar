@@ -190,6 +190,8 @@ pub struct SearchReq {
     /// `indices_boost`: (index name or pattern, boost); the first match applies
     pub indices_boost: Vec<(String, f32)>,
     pub profile: bool,
+    /// runtime fields read by aggregations and sorting (see `runtime::RuntimeField::column`)
+    pub runtime: Vec<Arc<crate::runtime::RuntimeField>>,
     /// `timeout`: the instant after which shards stop and report what they have
     pub deadline: Option<Instant>,
     /// the `knn` section: nearest-vector clauses whose documents join those of `query` (see `vectors`)
@@ -491,6 +493,7 @@ impl SearchReq {
                     | "rescore"
                     | "indices_boost"
                     | "profile"
+                    | "__runtime_cols"
                     | "stats"
                     | "ext"
                     | "knn"
@@ -813,6 +816,13 @@ impl SearchReq {
             rescore,
             indices_boost,
             profile: flag("profile")?,
+            runtime: match o.get("__runtime_cols") {
+                Some(J::Object(m)) => m
+                    .iter()
+                    .map(|(n, d)| crate::runtime::RuntimeField::parse(n, d).map(Arc::new))
+                    .collect::<EsResult<_>>()?,
+                _ => Vec::new(),
+            },
             deadline,
             knn: match knn_def {
                 Some(k) => crate::vectors::parse_section(k, size, query_def.is_some())?,
@@ -1305,6 +1315,40 @@ fn key_sources(specs: &[SortSpec], ctx: &ShardCtx<'_>, st: &SegState) -> EsResul
             SortField::Field(name) if name == "_index" => {
                 KeySrc::Missing(SK::S(Some(Arc::from(ctx.index.name.as_str()))))
             }
+            SortField::Field(name) if ctx.runtime_field(name).is_some() => {
+                let rf = ctx.runtime_field(name).cloned().unwrap_or_else(|| unreachable!());
+                let (dv, mv) = rf.column(st, ctx.mapping)?;
+                let largest = match s.mode {
+                    Some(SortMode::Max) => true,
+                    Some(_) => false,
+                    None => s.desc,
+                };
+                let int = rf.typ == "long";
+                match (rf.typ.as_str(), s.mode) {
+                    ("keyword", Some(SortMode::Sum | SortMode::Avg | SortMode::Median)) => {
+                        return Err(EsError::illegal(format!(
+                            "sort mode is not supported for runtime field [{name}] of type [keyword]: use [min] or [max]"
+                        )))
+                    }
+                    (_, Some(mode @ (SortMode::Sum | SortMode::Avg | SortMode::Median))) => {
+                        KeySrc::Agg(dv, mv, mode, int, missing_num(s, int)?)
+                    }
+                    ("keyword", _) => {
+                        let m = s.missing_value.as_ref().map(|v| {
+                            Arc::from(v.as_str().map(String::from).unwrap_or_else(|| v.to_string()))
+                        });
+                        if largest {
+                            KeySrc::SMax(dv, mv, m)
+                        } else {
+                            KeySrc::S(dv, m)
+                        }
+                    }
+                    ("double", _) if largest => KeySrc::FMax(dv, mv, missing_num(s, false)?),
+                    ("double", _) => KeySrc::F(dv, missing_num(s, false)?),
+                    (_, _) if largest => KeySrc::IMax(dv, mv, missing_num(s, true)?),
+                    _ => KeySrc::I(dv, missing_num(s, true)?),
+                }
+            }
             SortField::Field(name) => match ctx.mapping.get(name) {
                 None => KeySrc::Missing(missing_num(s, false).unwrap_or(SK::S(None))),
                 Some(f) if f.nested.is_some() && crate::nested::sort_needs_context(ctx, f) => {
@@ -1717,6 +1761,7 @@ pub fn run_shard(
     let need_scores = req.needs_scores();
     let mut ctx = ShardCtx::new(&t.index, &t.snap, &mapping, need_scores);
     ctx.knn.k = req.size;
+    ctx.runtime = req.runtime.clone();
     if t.snap.segs.is_empty() {
         ctx.build_check(&req.query)?;
     }

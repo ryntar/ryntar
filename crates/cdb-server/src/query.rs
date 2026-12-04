@@ -1789,6 +1789,8 @@ pub struct ShardCtx<'a> {
     pub(crate) scope: Option<crate::nested::Scope<'a>>,
     /// the contexts of the nested paths evaluated from this one
     pub(crate) kids: std::sync::Mutex<Vec<(String, Arc<ShardCtx<'a>>)>>,
+    /// runtime fields of the request read by aggregations and sorting
+    pub runtime: Vec<Arc<crate::runtime::RuntimeField>>,
 }
 
 /// A term expanded over the dictionaries of all segments of the shard.
@@ -1951,7 +1953,13 @@ impl<'a> ShardCtx<'a> {
             stat_segs: None,
             scope: None,
             kids: std::sync::Mutex::new(Vec::new()),
+            runtime: Vec::new(),
         }
+    }
+
+    /// The runtime field of the request of this name (a mapped field of the same name is shadowed).
+    pub fn runtime_field(&self, name: &str) -> Option<&Arc<crate::runtime::RuntimeField>> {
+        self.runtime.iter().find(|f| f.name == name)
     }
 
     /// The segments BM25 statistics are computed over.
