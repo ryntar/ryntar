@@ -85,19 +85,6 @@ pub(crate) fn window_error(e: EsError, index: &str) -> EsError {
     }
 }
 
-/// Elasticsearch wraps the errors of shard execution in `search_phase_execution_exception`; a number a
-/// field cannot hold is a `query_shard_exception` "failed to create query" caused by it.
-/// Alias routing is not implemented: refused rather than ignored.
-fn check_alias_options(alias: &J) -> EsResult<()> {
-    match ["routing", "index_routing", "search_routing"]
-        .iter()
-        .find(|k| alias.get(**k).is_some())
-    {
-        Some(k) => Err(EsError::unsupported(format!("alias [{k}]"))),
-        None => Ok(()),
-    }
-}
-
 /// An alias filter must be a valid query.
 fn check_alias_filter(alias: &str, f: &J) -> EsResult<()> {
     SearchReq::parse(&json!({ "query": f }), &[])
@@ -839,8 +826,8 @@ impl Server {
                     a.clone(),
                     i.clone(),
                     if meta.filter.is_some() { "*".into() } else { "-".into() },
-                    "-".into(),
-                    "-".into(),
+                    meta.index_routing.clone().unwrap_or_else(|| "-".into()),
+                    meta.search_routing.clone().unwrap_or_else(|| "-".into()),
                     meta.is_write.map_or("-".into(), |w| w.to_string()),
                 ]);
             }
@@ -880,6 +867,12 @@ impl Server {
                     }
                     if let Some(f) = &meta.filter {
                         o.insert("filter".into(), f.clone());
+                    }
+                    if let Some(r) = &meta.index_routing {
+                        o.insert("index_routing".into(), J::String(r.clone()));
+                    }
+                    if let Some(r) = &meta.search_routing {
+                        o.insert("search_routing".into(), J::String(r.clone()));
                     }
                     am.insert(a.clone(), J::Object(o));
                     found = true;
@@ -1050,16 +1043,10 @@ impl Server {
                             return Err(EsError::new(400, "invalid_alias_name_exception", format!("Invalid alias name [{n}]: an index or data stream exists with the same name as the alias")));
                         }
                         for t in &targets {
-                            aliases.entry(n.clone()).or_default().insert(
-                                t.clone(),
-                                AliasMeta {
-                                    is_write: p.get("is_write_index").and_then(|x| x.as_bool()),
-                                    filter: {
-                                        check_alias_options(p)?;
-                                        p.get("filter").cloned()
-                                    },
-                                },
-                            );
+                            aliases
+                                .entry(n.clone())
+                                .or_default()
+                                .insert(t.clone(), AliasMeta::from_def(p));
                         }
                     }
                 }
@@ -1105,20 +1092,16 @@ impl Server {
 
     fn put_alias(&self, idx: &str, name: &str, req: &Request) -> EsResult<Response> {
         let body = body_json(req)?;
-        check_alias_options(&body)?;
         if let Some(f) = body.get("filter") {
             check_alias_filter(name, f)?;
         }
         let mut cat = self.cat_mut();
         let targets: Vec<String> = cat.resolve(idx, false)?.iter().map(|i| i.name.clone()).collect();
         for t in targets {
-            cat.aliases.entry(name.to_string()).or_default().insert(
-                t,
-                AliasMeta {
-                    is_write: body.get("is_write_index").and_then(|x| x.as_bool()),
-                    filter: body.get("filter").cloned(),
-                },
-            );
+            cat.aliases
+                .entry(name.to_string())
+                .or_default()
+                .insert(t, AliasMeta::from_def(&body));
         }
         ok(json!({"acknowledged": true, "errors": false}))
     }
@@ -1198,20 +1181,14 @@ impl Server {
             self.cache.clone(),
         )?);
         if let Some(a) = body.get("aliases").and_then(|x| x.as_object()) {
-            for ad in a.values() {
-                check_alias_options(ad)?;
-            }
             for (an, f) in a.iter().filter_map(|(an, ad)| Some((an, ad.get("filter")?))) {
                 check_alias_filter(an, f)?;
             }
             for (an, ad) in a {
-                cat.aliases.entry(an.clone()).or_default().insert(
-                    name.to_string(),
-                    AliasMeta {
-                        is_write: ad.get("is_write_index").and_then(|x| x.as_bool()),
-                        filter: ad.get("filter").cloned(),
-                    },
-                );
+                cat.aliases
+                    .entry(an.clone())
+                    .or_default()
+                    .insert(name.to_string(), AliasMeta::from_def(ad));
             }
         }
         cat.indices.insert(name.to_string(), idx.clone());
@@ -1388,6 +1365,50 @@ impl Server {
 
     /// The index a write goes to; `create` — the write creates a document (a data stream takes no other),
     /// `source` — the document, checked for what a data stream requires.
+    /// A search routing (the `routing` parameter, or an alias's `search_routing`) picks shards in
+    /// Elasticsearch; documents are not placed by routing here, so it is only honoured where it changes
+    /// nothing: on indices of one shard.
+    fn check_search_routing(&self, expr: &str, req: &Request, targets: &[Target]) -> EsResult<()> {
+        let mut routed = req.param("routing").is_some();
+        if !routed {
+            let cat = self.cat();
+            routed = expr.split(',').any(|part| {
+                cat.aliases
+                    .iter()
+                    .filter(|(a, _)| util::wildcard(part.trim(), a))
+                    .any(|(_, m)| m.values().any(|x| x.search_routing.is_some()))
+            });
+        }
+        if routed && targets.iter().any(|t| t.index.shard_count() > 1) {
+            return Err(EsError::unsupported("search routing over indices of several shards"));
+        }
+        Ok(())
+    }
+
+    /// The routing of a write through `name`: an alias's `index_routing`, which a different `routing`
+    /// parameter contradicts, or the parameter itself.
+    pub(crate) fn write_routing(&self, name: &str, given: Option<&str>) -> EsResult<Option<String>> {
+        let cat = self.cat();
+        let Some(members) = cat.aliases.get(name) else {
+            return Ok(given.map(String::from));
+        };
+        let routed: Vec<&String> = members.values().filter_map(|m| m.index_routing.as_ref()).collect();
+        let Some(r) = routed.first() else {
+            return Ok(given.map(String::from));
+        };
+        if r.contains(',') {
+            return Err(EsError::illegal(format!(
+                "index/indexing allowed only with a single routing value, alias [{name}] has several routing values associated with it [{r}]"
+            )));
+        }
+        match given {
+            Some(g) if g != r.as_str() => Err(EsError::illegal(format!(
+                "Alias [{name}] has index routing associated with it [{r}], and was provided with routing value [{g}], rejecting operation"
+            ))),
+            _ => Ok(Some(r.to_string())),
+        }
+    }
+
     fn write_target_op(&self, name: &str, create: bool, source: Option<&[u8]>) -> EsResult<Arc<Index>> {
         if let Some(i) = crate::datastream::write_index(self, name, create, source)? {
             return Ok(i);
@@ -1802,12 +1823,12 @@ impl Server {
             if let Some(p) = m.get("pipeline").and_then(|x| x.as_str()) {
                 op_pipelines.push((ops.len(), p.to_string()));
             }
-            routings.push(
-                m.get("routing")
-                    .or(m.get("_routing"))
-                    .map(|r| r.as_str().map(String::from).unwrap_or_else(|| r.to_string()))
-                    .or_else(|| req.param("routing").map(String::from)),
-            );
+            let given = m
+                .get("routing")
+                .or(m.get("_routing"))
+                .map(|r| r.as_str().map(String::from).unwrap_or_else(|| r.to_string()))
+                .or_else(|| req.param("routing").map(String::from));
+            routings.push(self.write_routing(&idx, given.as_deref())?);
             ops.push((action.clone(), idx, id, src, retry, Self::cas_meta(m)?));
         }
         // ingest pipelines: named in the request, in an action, or set on an index. Most requests have none,
@@ -2031,6 +2052,7 @@ impl Server {
 
     fn index_one(&self, req: &Request, idx: &str, id: Option<&&str>, create: bool) -> EsResult<Response> {
         let create = create || req.param("op_type") == Some("create");
+        let routing = self.write_routing(idx, req.param("routing"))?;
         // an ingest pipeline may rewrite the document, send it elsewhere or drop it
         let mut target = (idx.to_string(), id.map(|s| s.to_string()));
         let mut rewritten: Option<Vec<u8>> = None;
@@ -2055,7 +2077,7 @@ impl Server {
             Some(rewritten.as_deref().unwrap_or(&req.body)),
         )?;
         if let Ok(doc) = serde_json::from_slice::<J>(rewritten.as_deref().unwrap_or(&req.body)) {
-            crate::join::routing_check(&index, &doc, req.param("routing").is_some()).map_err(|mut e| {
+            crate::join::routing_check(&index, &doc, routing.is_some()).map_err(|mut e| {
                 e.fill_doc(
                     Some(rewritten.as_deref().unwrap_or(&req.body)),
                     target.1.as_deref().unwrap_or(""),
@@ -2069,7 +2091,7 @@ impl Server {
             rewritten.as_deref().unwrap_or(&req.body),
             create,
             Self::cas_param(req)?,
-            req.param("routing"),
+            routing.as_deref(),
         )?;
         self.after_write(req, std::slice::from_ref(&index))?;
         let mut b = Self::item_ok(&index, &id, &o, 0, Self::forced(req));
@@ -2374,6 +2396,7 @@ impl Server {
             }
             None => self.targets(idx.copied().unwrap_or("_all"), req)?,
         };
+        self.check_search_routing(idx.copied().unwrap_or("_all"), req, &targets)?;
         let sreq = sreq.map_err(|e| shard_parse_error(e, &targets))?;
         let scroll = req.param("scroll").map(parse_keep_alive).transpose()?;
         if scroll.is_some() && sreq.collapse.is_some() {

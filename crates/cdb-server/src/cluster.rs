@@ -244,8 +244,8 @@ fn apply_cmd(s: &mut CState, c: &J) -> J {
                                 s.aliases.entry(an.clone()).or_default().insert(
                                     name.clone(),
                                     AliasMeta {
-                                        is_write: ad.get("is_write_index").and_then(|x| x.as_bool()),
                                         filter: None,
+                                        ..AliasMeta::from_def(ad)
                                     },
                                 );
                             }

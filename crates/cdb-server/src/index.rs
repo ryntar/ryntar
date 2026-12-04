@@ -3965,6 +3965,29 @@ pub type MetaDocs = BTreeMap<String, BTreeMap<String, J>>;
 pub struct AliasMeta {
     pub is_write: Option<bool>,
     pub filter: Option<J>,
+    #[serde(default)]
+    pub index_routing: Option<String>,
+    #[serde(default)]
+    pub search_routing: Option<String>,
+}
+
+impl AliasMeta {
+    /// An alias as its definition gives it (`routing` sets both routings).
+    pub fn from_def(d: &J) -> AliasMeta {
+        let text = |k: &str| {
+            d.get(k).filter(|v| !v.is_null()).map(|v| match v {
+                J::String(s) => s.clone(),
+                other => other.to_string(),
+            })
+        };
+        let both = text("routing");
+        AliasMeta {
+            is_write: d.get("is_write_index").and_then(|x| x.as_bool()),
+            filter: d.get("filter").cloned(),
+            index_routing: text("index_routing").or(both.clone()),
+            search_routing: text("search_routing").or(both),
+        }
+    }
 }
 
 impl Catalog {

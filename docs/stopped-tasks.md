@@ -145,7 +145,10 @@ unpaired sides; p-values agree with Elasticsearch to 1-2 ulp (commons-math `logB
   by-query APIs (an index reached directly or through an unfiltered alias is not filtered), queries on
   `_index` (`term`, `terms`, `prefix`, `wildcard`) work, `scripts/compat/filtered-aliases.txt`; errors of
   `bool` clauses are wrapped in `[bool] failed to parse field [...]` (2026-12-04, `scripts/compat/bool-errors.txt`,
-  and `_count` wraps them once more in `Failed to parse`); left: alias `routing` is not applied.
+  and `_count` wraps them once more in `Failed to parse`); alias `routing` / `index_routing` / `search_routing` are done (2026-12-04,
+  `scripts/compat/alias-routing.txt`): writes through the alias take its routing (a different one is refused),
+  `_alias` and `_cat/aliases` show them; a search routing (alias or parameter) is refused on indices of
+  several shards, since documents are not placed by routing here.
 * Field types: `percolator` in part (2026-12-03, `percolate.rs`, `scripts/compat/percolator.txt`): stored
   queries are checked at indexing; `percolate` with `document`, `documents` or `index`/`id` runs every stored
   query (at most 10,000) against a temporary hidden index of the given documents and reports
