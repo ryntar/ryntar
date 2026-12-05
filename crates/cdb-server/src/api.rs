@@ -3545,6 +3545,37 @@ mod server_tests {
     }
 
     #[test]
+    fn aliases_before_targets_and_wkt_shapes() {
+        let (s, dir) = server();
+        let map = r#"{"mappings":{"properties":{"a":{"properties":{"p":{"type":"alias","path":"z.name"}}},"z":{"properties":{"name":{"type":"keyword"}}},"g":{"type":"geo_shape"}}}}"#;
+        assert_eq!(call(&s, "PUT", "/m", map).0, 200);
+        let (status, v) = call(
+            &s,
+            "PUT",
+            "/m/_doc/1?refresh=true",
+            r#"{"z":{"name":"x"},"g":"POINT (2.35 48.86)"}"#,
+        );
+        assert_eq!(status, 201, "{v}");
+        let (_, v) = call(&s, "POST", "/m/_search", r#"{"query":{"term":{"a.p":"x"}}}"#);
+        assert_eq!(v["hits"]["total"]["value"], 1);
+        let (_, v) = call(
+            &s,
+            "POST",
+            "/m/_search",
+            r#"{"query":{"geo_grid":{"g":{"geohash":"u09"}}}}"#,
+        );
+        assert_eq!(v["hits"]["total"]["value"], 1);
+        let (_, v) = call(
+            &s,
+            "POST",
+            "/m/_search",
+            r#"{"size":0,"aggs":{"h":{"geohash_grid":{"field":"g","precision":3}}}}"#,
+        );
+        assert_eq!(v["aggregations"]["h"]["buckets"][0]["key"], "u09");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
     fn request_cache_never_serves_stale_results() {
         let (s, dir) = server();
         call(&s, "POST", "/_bulk?refresh=true", &bulk_body("rc", 30));

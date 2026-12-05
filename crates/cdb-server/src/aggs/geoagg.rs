@@ -107,6 +107,9 @@ struct TileBox {
     max_y: u32,
 }
 
+/// The most cells one `geo_shape` polygon is counted in.
+const MAX_SHAPE_CELLS: u64 = 65_536;
+
 /// `geohash_grid`, `geotile_grid` and `geohex_grid`: a bucket per cell of a grid.
 #[derive(Debug)]
 pub struct GridDef {
@@ -295,6 +298,112 @@ impl GridDef {
         }
         // (the number Elasticsearch orders the cells by: the bits, then the length)
         Some((cell << 4 | self.precision as u64) as i64)
+    }
+
+    /// The cells a `geo_shape` value is counted in: the cell of a point, every cell a polygon intersects.
+    pub fn shape_cells(&self, shape: &[Vec<Vec<(f64, f64)>>]) -> EsResult<Vec<i64>> {
+        if let [poly] = shape {
+            if let [ring] = poly.as_slice() {
+                if let [(lon, lat)] = ring.as_slice() {
+                    let (lat, lon) = geo::quantize(*lat, *lon);
+                    return Ok(self.cell(lat, lon).into_iter().collect());
+                }
+            }
+        }
+        let too_many = || {
+            crate::error::EsError::illegal(format!(
+                "a [geo_shape] polygon covers more than {MAX_SHAPE_CELLS} cells of the grid; this server counts \
+                 polygons in at most that many cells"
+            ))
+        };
+        if self.hex {
+            // from the cells of the vertices, the neighbours a polygon reaches (its parts are connected)
+            let res = h3o::Resolution::try_from(self.precision as u8).map_err(|_| too_many())?;
+            let mut seen = std::collections::HashSet::new();
+            let mut todo: Vec<h3o::CellIndex> = shape
+                .iter()
+                .flatten()
+                .flatten()
+                .filter_map(|&(lon, lat)| h3o::LatLng::new(lat, lon).ok().map(|p| p.to_cell(res)))
+                .collect();
+            let mut out = Vec::new();
+            while let Some(c) = todo.pop() {
+                if !seen.insert(c) {
+                    continue;
+                }
+                if seen.len() as u64 > MAX_SHAPE_CELLS {
+                    return Err(too_many());
+                }
+                let mut ring: Vec<(f64, f64)> = c.boundary().iter().map(|p| (p.lng(), p.lat())).collect();
+                ring.push(ring[0]);
+                let r = vec![vec![ring]];
+                if !geo::shapes_intersect(shape, &r, geo::bbox(&r)) {
+                    continue;
+                }
+                let centre = h3o::LatLng::from(c);
+                if let Some(id) = self.cell(centre.lat(), centre.lng()) {
+                    out.push(id);
+                }
+                todo.extend(c.grid_disk::<Vec<_>>(1));
+            }
+            out.sort_unstable();
+            out.dedup();
+            return Ok(out);
+        }
+        let (min_lat, max_lat, min_lon, max_lon) = geo::bbox(shape);
+        let rect = |s: f64, n: f64, w: f64, e: f64| vec![vec![vec![(w, n), (e, n), (e, s), (w, s), (w, n)]]];
+        let mut out = Vec::new();
+        // (cells are tested by their centres: the cell keeps its bounds filter)
+        let take = |s: f64, n: f64, w: f64, e: f64, out: &mut Vec<i64>| {
+            let r = rect(s, n, w, e);
+            if geo::shapes_intersect(shape, &r, geo::bbox(&r)) {
+                if let Some(c) = self.cell((s + n) / 2.0, (w + e) / 2.0) {
+                    out.push(c);
+                }
+            }
+        };
+        if self.tile {
+            let n = 1u32 << self.precision;
+            let (x0, x1) = (geo::tile_x(min_lon, n), geo::tile_x(max_lon, n));
+            let (y0, y1) = (geo::tile_y(max_lat, n), geo::tile_y(min_lat, n));
+            if (x1 - x0 + 1) as u64 * (y1 - y0 + 1) as u64 > MAX_SHAPE_CELLS {
+                return Err(too_many());
+            }
+            for x in x0..=x1 {
+                for y in y0..=y1 {
+                    let (north, west, south, east) = geo::tile_rect(self.precision, x, y);
+                    take(south, north, west, east, &mut out);
+                }
+            }
+        } else {
+            let bits = 5 * self.precision;
+            let (w, h) = (
+                360.0 / (1u64 << bits.div_ceil(2)) as f64,
+                180.0 / (1u64 << (bits / 2)) as f64,
+            );
+            let (nx, ny) = (
+                ((max_lon - min_lon) / w).floor() as u64 + 2,
+                ((max_lat - min_lat) / h).floor() as u64 + 2,
+            );
+            if nx * ny > MAX_SHAPE_CELLS {
+                return Err(too_many());
+            }
+            let col0 = ((min_lon + 180.0) / w).floor();
+            let row0 = ((min_lat + 90.0) / h).floor();
+            for i in 0..nx {
+                for j in 0..ny {
+                    let west = -180.0 + (col0 + i as f64) * w;
+                    let south = -90.0 + (row0 + j as f64) * h;
+                    if west >= 180.0 || south >= 90.0 {
+                        continue;
+                    }
+                    take(south, south + h, west, west + w, &mut out);
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        Ok(out)
     }
 
     /// The key of a cell as the response prints it.

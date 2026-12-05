@@ -1403,6 +1403,10 @@ pub fn parse_date_str(s: &str) -> Option<i64> {
 type Rings = Vec<Vec<(f64, f64)>>;
 
 pub fn parse_shape(v: &J) -> Option<Vec<Rings>> {
+    // a WKT string (`POINT`, `POLYGON`, `MULTIPOLYGON`, `BBOX`)
+    if let J::String(s) = v {
+        return parse_shape(&crate::esql::wkt_geojson(s)?);
+    }
     let t = v.get("type")?.as_str()?.to_ascii_lowercase();
     let pt = |p: &J| -> Option<(f64, f64)> {
         let a = p.as_array()?;

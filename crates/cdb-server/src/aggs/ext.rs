@@ -645,6 +645,8 @@ pub struct XPrep {
     unmapped: bool,
     /// the latitudes and the longitudes of a `geo_point` field
     geo: Option<crate::index::GeoPts>,
+    /// the shapes of a `geo_shape` field, per row
+    shapes: Option<Arc<Vec<Option<Arc<Vec<Vec<Vec<(f64, f64)>>>>>>>>,
     /// `auto_date_histogram`: the instant the documents without a value have
     missing_instant: Option<i64>,
     /// the aggregations of `xstats`: the column of every field, `None` where it is not mapped
@@ -712,6 +714,7 @@ pub(super) fn prep(d: &AggDef, x: &XDef, ctx: &ShardCtx<'_>, st: &SegState) -> E
         int_sort: false,
         unmapped: false,
         geo: None,
+        shapes: None,
         missing_instant: None,
         cols: Vec::new(),
     };
@@ -819,6 +822,9 @@ pub(super) fn prep(d: &AggDef, x: &XDef, ctx: &ShardCtx<'_>, st: &SegState) -> E
                 None => p.unmapped = true,
                 Some(f) if matches!(f.ty, FType::GeoPoint) => {
                     p.geo = Some(crate::index::GeoPts::open(&st.seg, f.col)?);
+                }
+                Some(f) if matches!(f.ty, FType::GeoShape) && matches!(x, XDef::GeoGrid(_)) => {
+                    p.shapes = Some(st.seg.shapes.get(&f.path).cloned().unwrap_or_default());
                 }
                 Some(f) => return Err(unsupported_field(f, x.type_name())),
             }
@@ -1072,10 +1078,16 @@ pub(super) fn collect(
         }
         (XDef::GeoGrid(def), XSt::Buckets(map)) => {
             // a document counts once in every cell one of its points lies in
-            let mut cells: Vec<i64> = geo_points(xp, row)
-                .into_iter()
-                .filter_map(|(lat, lon)| def.cell(lat, lon))
-                .collect();
+            let mut cells: Vec<i64> = match &xp.shapes {
+                Some(sh) => match sh.get(row as usize) {
+                    Some(Some(x)) => def.shape_cells(x)?,
+                    _ => Vec::new(),
+                },
+                None => geo_points(xp, row)
+                    .into_iter()
+                    .filter_map(|(lat, lon)| def.cell(lat, lon))
+                    .collect(),
+            };
             cells.sort_unstable();
             cells.dedup();
             for cell in cells {

@@ -629,6 +629,34 @@ impl Mapping {
 
     /// Parse `properties` (recursively, with a prefix).
     pub fn merge_properties(&mut self, prefix: &str, props: &Map<String, J>) -> EsResult<()> {
+        // aliases are resolved once the whole mapping is in, so that they may point to fields declared after them
+        let mut aliases = Vec::new();
+        self.merge_props(prefix, props, &mut aliases)?;
+        for (path, name, target) in aliases {
+            let mut def = self.fields.get(&target).cloned().ok_or_else(|| {
+                EsError::mapper_parsing(format!(
+                    "Invalid [path] value [{target}] for field alias [{name}]: an alias must refer to an existing field in the mappings."
+                ))
+            })?;
+            if def.alias_of.is_some() {
+                return Err(EsError::mapper_parsing(format!(
+                    "Invalid [path] value [{target}] for field alias [{name}]: an alias cannot refer to another alias."
+                )));
+            }
+            def.path = path.clone();
+            def.alias_of = Some(target);
+            def.copy_to.clear();
+            self.fields.insert(path, def);
+        }
+        Ok(())
+    }
+
+    fn merge_props(
+        &mut self,
+        prefix: &str,
+        props: &Map<String, J>,
+        aliases: &mut Vec<(String, String, String)>,
+    ) -> EsResult<()> {
         for (name, v) in props {
             let path = if prefix.is_empty() {
                 name.clone()
@@ -646,20 +674,7 @@ impl Mapping {
                     let target = v.get("path").and_then(|x| x.as_str()).ok_or_else(|| {
                         EsError::mapper_parsing(format!("Field [path] is required on field alias [{path}]"))
                     })?;
-                    let mut def = self.fields.get(target).cloned().ok_or_else(|| {
-                        EsError::mapper_parsing(format!(
-                            "Invalid [path] value [{target}] for field alias [{name}]: an alias must refer to an existing field in the mappings."
-                        ))
-                    })?;
-                    if def.alias_of.is_some() {
-                        return Err(EsError::mapper_parsing(format!(
-                            "Invalid [path] value [{target}] for field alias [{name}]: an alias cannot refer to another alias."
-                        )));
-                    }
-                    def.path = path.clone();
-                    def.alias_of = Some(target.to_string());
-                    def.copy_to.clear();
-                    self.fields.insert(path.clone(), def);
+                    aliases.push((path.clone(), name.clone(), target.to_string()));
                 }
                 None if declared_type == "nested" || self.nested.contains_key(&path) => {
                     if declared_type != "nested" {
@@ -669,7 +684,7 @@ impl Mapping {
                     }
                     self.declare_nested(&path, v.as_object().unwrap_or(&Map::new()))?;
                     if let Some(p) = v.get("properties").and_then(|p| p.as_object()) {
-                        self.merge_properties(&path, p)?;
+                        self.merge_props(&path, p, aliases)?;
                     }
                 }
                 None => {
@@ -688,7 +703,7 @@ impl Mapping {
                         self.objects.insert(path.clone());
                     }
                     if let Some(p) = v.get("properties").and_then(|p| p.as_object()) {
-                        self.merge_properties(&path, p)?;
+                        self.merge_props(&path, p, aliases)?;
                     }
                 }
                 Some(_) if self.nested.contains_key(&path) => {

@@ -2747,6 +2747,27 @@ impl<'a> ShardCtx<'a> {
                             }
                         }
                     }
+                    Some(f) if matches!(f.ty, FType::GeoShape) => {
+                        // a shape is in every cell it intersects
+                        let cell_rings = cell.rings().map_err(|why| {
+                            let mut e = shard_error(format!("failed to create query: {why}"));
+                            e.extra = vec![(
+                                "caused_by".into(),
+                                serde_json::json!({"type": "illegal_argument_exception", "reason": why}),
+                            )];
+                            e
+                        })?;
+                        let qb = crate::geo::bbox(&cell_rings);
+                        if let Some(sh) = st.seg.shapes.get(&f.path) {
+                            for r in 0..rows {
+                                if let (true, Some(Some(x))) = (st.live(r), sh.get(r as usize)) {
+                                    if crate::geo::shapes_intersect(x, &cell_rings, qb) {
+                                        docs.insert(r);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     Some(f) => {
                         return Err(shard_error(format!(
                             "Field [{field}] is of unsupported type [{}] for [geo_grid] query",

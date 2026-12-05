@@ -607,6 +607,8 @@ by another race make their queries fail.
 | `nested` | passes, 8 operations, no errors | — |
 | `dense_vector` | passes, 11 operations, no errors | — (recall is 1.0 by construction: the search is exact) |
 | `nyc_taxis` | passes, 8 operations, no errors | — |
+| `metricbeat` | finishes, all 7 operations pass (test mode, 2026-12-05) | — |
+| `geopointshape` | finishes, all 21 operations pass (test mode, 2026-12-05) | — |
 | `geopoint` | finishes, all 62 operations pass | — (ES 9.5.7 under a basic licence refuses the 3 `geohex` operations) |
 
 What Rally reads besides the track's own requests: `_nodes/stats` and `_nodes` (telemetry), `_stats?level=shards`
@@ -658,3 +660,12 @@ time, error rate, store size and segment count are real.
    A document id may contain a slash when it is sent encoded (`%2F`), as in Elasticsearch.
 8. **Durability**: data persists across restarts (catalog and shard manifests, ADR-0027); in cluster mode every
    acknowledged bulk is journaled in the object store before the response (ADR-0032).
+
+### Mapping and `geo_shape` notes (2026-12-05)
+
+* A field alias may point to a field declared after it in the same mapping.
+* `geo_shape` values may be WKT strings (`POINT`, `POLYGON`, `MULTIPOLYGON`, `BBOX`); other WKT types are refused.
+* `geo_grid` queries and the `geohash_grid` / `geotile_grid` / `geohex_grid` aggregations run on `geo_shape`
+  fields: a shape counts in every cell it intersects (at most 65,536 cells per shape, otherwise an error).
+  ES needs a paid licence for the aggregations on shapes.
+* ES|QL reads `geo_shape` columns (points, polygons, multipolygons, envelopes) and the `ST_*` relations on them.

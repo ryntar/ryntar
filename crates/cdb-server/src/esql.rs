@@ -808,6 +808,7 @@ impl Ty {
             "double" | "float" | "half_float" | "scaled_float" => Ty::Double,
             "boolean" => Ty::Boolean,
             "geo_point" => Ty::GeoPoint,
+            "geo_shape" => Ty::GeoShape,
             _ => Ty::Unsupported,
         }
     }
@@ -2838,6 +2839,20 @@ fn source_value(src: &J, path: &str, ty: Ty) -> EsResult<V> {
                 None => V::Null,
             }
         }
+        Ty::GeoShape => match v {
+            J::Null => V::Null,
+            J::Array(a) if a.len() == 1 => return source_value(&json!({"x": a[0]}), "x", ty),
+            J::Array(a) if a.is_empty() => V::Null,
+            J::Array(_) => return Err(multi()),
+            _ => match shape_of_source(v) {
+                Some(sh) => V::Shape(Box::new(sh)),
+                None => {
+                    return Err(unsupported(format!(
+                        "the geo_shape value of [{path}] is not supported in ES|QL by this server (only points, polygons, multipolygons and envelopes)"
+                    )))
+                }
+            },
+        },
         _ => match v {
             J::Null => V::Null,
             J::Array(a) if a.len() == 1 => return source_value(&json!({"x": a[0]}), "x", ty),
@@ -2859,6 +2874,31 @@ fn source_value(src: &J, path: &str, ty: Ty) -> EsResult<V> {
             J::Bool(b) if ty == Ty::Keyword => V::S(b.to_string()),
             _ => V::Null,
         },
+    })
+}
+
+/// A `geo_shape` source value (WKT or GeoJSON) as a shape.
+fn shape_of_source(v: &J) -> Option<Shape> {
+    if let J::String(t) = v {
+        return parse_wkt(t);
+    }
+    let ty = v.get("type")?.as_str()?.to_ascii_lowercase();
+    let c = v.get("coordinates")?;
+    let pt = |x: &J| -> Option<(f64, f64)> { Some((x.get(0)?.as_f64()?, x.get(1)?.as_f64()?)) };
+    let ring = |x: &J| -> Option<Vec<(f64, f64)>> { x.as_array()?.iter().map(pt).collect() };
+    let poly = |x: &J| -> Option<Rings> { x.as_array()?.iter().map(ring).collect() };
+    Some(match ty.as_str() {
+        "point" => {
+            let (lon, lat) = pt(c)?;
+            Shape::Point(lat, lon)
+        }
+        "polygon" => Shape::Polys(vec![poly(c)?]),
+        "multipolygon" => Shape::Polys(c.as_array()?.iter().map(poly).collect::<Option<_>>()?),
+        "envelope" => {
+            let ((minx, maxy), (maxx, miny)) = (pt(c.get(0)?)?, pt(c.get(1)?)?);
+            Shape::BBox(minx, maxx, maxy, miny)
+        }
+        _ => return None,
     })
 }
 

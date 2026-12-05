@@ -690,6 +690,27 @@ impl GridCell {
         }
     }
 
+    /// The outline of the cell as a polygon of (lon, lat) rings.
+    pub fn rings(&self) -> Result<Vec<Vec<Vec<(f64, f64)>>>, String> {
+        let rect = |s: f64, n: f64, w: f64, e: f64| vec![vec![vec![(w, n), (e, n), (e, s), (w, s), (w, n)]]];
+        match *self {
+            GridCell::Hash(cell, len) => {
+                let (s, n, w, e) = geohash_rect(cell, len);
+                Ok(rect(s, n, w, e))
+            }
+            GridCell::Tile(z, x, y) => {
+                self.encoded()?;
+                let (n, w, s, e) = tile_rect(z as u32, x as u32, y as u32);
+                Ok(rect(s, n, w, e))
+            }
+            GridCell::Hex(c) => {
+                let mut ring: Vec<(f64, f64)> = c.boundary().iter().map(|p| (p.lng(), p.lat())).collect();
+                ring.push(ring[0]);
+                Ok(vec![vec![ring]])
+            }
+        }
+    }
+
     /// Whether the cell holds a point.
     #[inline]
     pub fn holds(rect: &(i64, i64, i64, i64), lat: f64, lon: f64) -> bool {
