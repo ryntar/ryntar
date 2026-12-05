@@ -814,6 +814,11 @@ impl Ty {
     }
 }
 
+/// Whether the parts of a shape are lines: one ring each, not closed.
+fn is_lines(polys: &[Rings]) -> bool {
+    !polys.is_empty() && polys.iter().all(crate::geo::is_line)
+}
+
 #[derive(Clone, Debug)]
 enum Shape {
     Point(f64, f64),
@@ -842,6 +847,14 @@ impl Shape {
             Shape::BBox(minx, maxx, maxy, miny) => {
                 json!({"type": "envelope", "coordinates": [[minx, maxy], [maxx, miny]]})
             }
+            Shape::Polys(ref polys) if is_lines(polys) => {
+                let l = |r: &Vec<Vec<(f64, f64)>>| J::Array(r[0].iter().map(|&(x, y)| json!([x, y])).collect());
+                if polys.len() == 1 {
+                    json!({"type": "linestring", "coordinates": l(&polys[0])})
+                } else {
+                    json!({"type": "multilinestring", "coordinates": J::Array(polys.iter().map(l).collect())})
+                }
+            }
             Shape::Polys(ref polys) => {
                 let p = |r: &Vec<Vec<(f64, f64)>>| -> J {
                     J::Array(
@@ -862,6 +875,18 @@ impl Shape {
         match *self {
             Shape::Point(lat, lon) => format!("POINT ({} {})", jd(lon), jd(lat)),
             Shape::BBox(a, b, c, d) => format!("BBOX ({}, {}, {}, {})", jd(a), jd(b), jd(c), jd(d)),
+            Shape::Polys(ref polys) if is_lines(polys) => {
+                let l = |r: &Vec<Vec<(f64, f64)>>| {
+                    let pts: Vec<String> = r[0].iter().map(|&(x, y)| format!("{} {}", jd(x), jd(y))).collect();
+                    format!("({})", pts.join(", "))
+                };
+                if polys.len() == 1 {
+                    format!("LINESTRING {}", l(&polys[0]))
+                } else {
+                    let ls: Vec<String> = polys.iter().map(l).collect();
+                    format!("MULTILINESTRING ({})", ls.join(", "))
+                }
+            }
             Shape::Polys(ref polys) => {
                 let poly = |r: &Vec<Vec<(f64, f64)>>| {
                     let rings: Vec<String> = r
@@ -1073,6 +1098,27 @@ fn parse_wkt(s: &str) -> Option<Shape> {
         let inner = strip(&t[t.len() - rest.len()..])?;
         return Some(Shape::Polys(vec![poly(&inner)?]));
     }
+    let line = |body: &str| -> Option<Rings> {
+        let r = ring(body)?;
+        (r.len() >= 2).then(|| crate::geo::line_part(r))
+    };
+    if let Some(rest) = upper.strip_prefix("MULTILINESTRING") {
+        let inner = strip(&t[t.len() - rest.len()..])?;
+        let mut lines = Vec::new();
+        let mut rest = inner.trim();
+        while !rest.is_empty() {
+            let open = rest.strip_prefix('(')?;
+            let close = open.find(')')?;
+            lines.push(line(&open[..close])?);
+            rest = open[close + 1..].trim_start();
+            rest = rest.strip_prefix(',').unwrap_or(rest).trim_start();
+        }
+        return (!lines.is_empty()).then_some(Shape::Polys(lines));
+    }
+    if let Some(rest) = upper.strip_prefix("LINESTRING") {
+        let inner = strip(&t[t.len() - rest.len()..])?;
+        return Some(Shape::Polys(vec![line(&inner)?]));
+    }
     None
 }
 
@@ -1154,6 +1200,8 @@ enum Fun {
     StGeotile,
     StGeohex,
     StX,
+    StEnvelope,
+    StSimplify,
     StY,
     /// TO_STRING of a grid cell of the given type
     CellString(Ty),
@@ -1195,8 +1243,8 @@ struct Ctx<'a> {
     src: &'a str,
 }
 
-const KNOWN_AGGS: [&str; 6] = ["count", "min", "max", "sum", "avg", "st_centroid_agg"];
-const KNOWN_FUNS: [&str; 21] = [
+const KNOWN_AGGS: [&str; 7] = ["count", "min", "max", "sum", "avg", "st_centroid_agg", "st_extent_agg"];
+const KNOWN_FUNS: [&str; 23] = [
     "to_geopoint",
     "to_geoshape",
     "to_string",
@@ -1217,6 +1265,8 @@ const KNOWN_FUNS: [&str; 21] = [
     "st_geohex",
     "st_x",
     "st_y",
+    "st_envelope",
+    "st_simplify",
     "to_str",
 ];
 
@@ -1560,6 +1610,42 @@ impl<'a> Ctx<'a> {
                 };
                 Ok((E::Fun(f, args.into_iter().map(|a| a.0).collect()), t))
             }
+            "st_envelope" => {
+                self.arity(n, &args, 1, 1)?;
+                let (_, t, a) = &args[0];
+                if !matches!(t, Ty::GeoPoint | Ty::GeoShape | Ty::Null) {
+                    return Err(self.type_err(
+                        n,
+                        "",
+                        a,
+                        *t,
+                        "geo_point, geo_shape, cartesian_point or cartesian_shape",
+                    ));
+                }
+                Ok((
+                    E::Fun(Fun::StEnvelope, args.into_iter().map(|a| a.0).collect()),
+                    Ty::GeoShape,
+                ))
+            }
+            "st_simplify" => {
+                self.arity(n, &args, 2, 2)?;
+                let (_, t, a) = &args[0];
+                if !matches!(t, Ty::GeoPoint | Ty::GeoShape | Ty::Null) {
+                    return Err(self.type_err(
+                        n,
+                        "first ",
+                        a,
+                        *t,
+                        "geo_point, geo_shape, cartesian_point or cartesian_shape",
+                    ));
+                }
+                let (_, t1, a1) = &args[1];
+                if !(t1.numeric() || *t1 == Ty::Null) {
+                    return Err(self.type_err(n, "second ", a1, *t1, "numeric"));
+                }
+                let ty = *t;
+                Ok((E::Fun(Fun::StSimplify, args.into_iter().map(|a| a.0).collect()), ty))
+            }
             "st_x" | "st_y" => {
                 self.arity(n, &args, 1, 1)?;
                 let (_, t, a) = &args[0];
@@ -1856,6 +1942,48 @@ fn call(f: Fun, a: &[V], w: &mut Warnings) -> V {
             V::Cell(c) => V::S(cell_text(ty, *c)),
             _ => V::Null,
         },
+        Fun::StEnvelope => match &a[0] {
+            V::P(lat, lon) => V::Shape(Box::new(Shape::BBox(*lon, *lon, *lat, *lat))),
+            V::Shape(s) => {
+                let (miny, maxy, minx, maxx) = crate::geo::bbox(&s.rings());
+                V::Shape(Box::new(Shape::BBox(minx, maxx, maxy, miny)))
+            }
+            _ => V::Null,
+        },
+        Fun::StSimplify => match (&a[0], a[1].f64()) {
+            (V::P(..), Some(_)) => a[0].clone(),
+            (V::Shape(s), Some(tol)) => match &**s {
+                Shape::Polys(polys) => {
+                    let lines = is_lines(polys);
+                    let out: Vec<Rings> = polys
+                        .iter()
+                        .filter_map(|p| {
+                            let rings: Rings = p.iter().map(|r| douglas_peucker(r, tol)).collect();
+                            // a polygon whose outer ring collapses is dropped
+                            let keep = if lines {
+                                rings[0].len() >= 2
+                            } else {
+                                rings[0].len() >= 4
+                            };
+                            keep.then(|| {
+                                if lines {
+                                    rings
+                                } else {
+                                    rings.into_iter().filter(|r| r.len() >= 4).collect()
+                                }
+                            })
+                        })
+                        .collect();
+                    if out.is_empty() {
+                        V::Null
+                    } else {
+                        V::Shape(Box::new(Shape::Polys(out)))
+                    }
+                }
+                other => V::Shape(Box::new(other.clone())),
+            },
+            _ => V::Null,
+        },
         Fun::StX => match &a[0] {
             V::P(lat, lon) => V::D(quantized(*lat, *lon).1),
             _ => V::Null,
@@ -1865,6 +1993,40 @@ fn call(f: Fun, a: &[V], w: &mut Warnings) -> V {
             _ => V::Null,
         },
     }
+}
+
+/// Douglas–Peucker simplification of a line or a ring, its ends kept.
+fn douglas_peucker(pts: &[(f64, f64)], tol: f64) -> Vec<(f64, f64)> {
+    if pts.len() < 3 {
+        return pts.to_vec();
+    }
+    let mut keep = vec![false; pts.len()];
+    keep[0] = true;
+    keep[pts.len() - 1] = true;
+    let mut stack = vec![(0, pts.len() - 1)];
+    while let Some((i, j)) = stack.pop() {
+        let ((x0, y0), (x1, y1)) = (pts[i], pts[j]);
+        let (dx, dy) = (x1 - x0, y1 - y0);
+        let len2 = dx * dx + dy * dy;
+        let mut best = (0.0, i);
+        for (k, &(x, y)) in pts.iter().enumerate().take(j).skip(i + 1) {
+            let d = if len2 == 0.0 {
+                ((x - x0).powi(2) + (y - y0).powi(2)).sqrt()
+            } else {
+                let t = (((x - x0) * dx + (y - y0) * dy) / len2).clamp(0.0, 1.0);
+                ((x - x0 - t * dx).powi(2) + (y - y0 - t * dy).powi(2)).sqrt()
+            };
+            if d > best.0 {
+                best = (d, k);
+            }
+        }
+        if best.0 > tol {
+            keep[best.1] = true;
+            stack.push((i, best.1));
+            stack.push((best.1, j));
+        }
+    }
+    pts.iter().zip(keep).filter(|(_, k)| *k).map(|(p, _)| *p).collect()
 }
 
 /// A spatial relation between two geometries, as the `geo_shape` query evaluates it for points.
@@ -2115,6 +2277,7 @@ enum AggKind {
     Sum,
     Avg,
     Centroid,
+    Extent,
 }
 
 #[derive(Clone)]
@@ -2133,6 +2296,11 @@ struct AggState {
     best: Option<V>,
     x: (f64, f64),
     y: (f64, f64),
+    /// `ST_CENTROID_AGG` over shapes: the dimension summed and the sum of the weights
+    dim: Option<u8>,
+    weight: f64,
+    /// `ST_EXTENT_AGG`: min x, max x, min y, max y
+    ext: Option<(f64, f64, f64, f64)>,
 }
 
 fn kahan(s: &mut (f64, f64), v: f64) {
@@ -2186,13 +2354,39 @@ impl Agg {
                     st.best = Some(v);
                 }
             }
-            AggKind::Centroid => {
-                if let V::P(lat, lon) = v {
+            AggKind::Centroid => match v {
+                V::P(lat, lon) => {
                     let (qlat, qlon) = quantized(lat, lon);
                     kahan(&mut st.x, qlon);
                     kahan(&mut st.y, qlat);
                     st.n += 1;
+                    st.weight += 1.0;
                 }
+                V::Shape(s) => {
+                    if let Some((dim, wt, lat, lon)) = crate::geo::shape_centroid(&s.rings()) {
+                        if st.dim.is_none_or(|d| dim > d) {
+                            (st.x, st.y, st.weight, st.dim) = ((0.0, 0.0), (0.0, 0.0), 0.0, Some(dim));
+                        }
+                        if st.dim == Some(dim) {
+                            kahan(&mut st.x, lon);
+                            kahan(&mut st.y, lat);
+                            st.weight += wt;
+                        }
+                        st.n += 1;
+                    }
+                }
+                _ => {}
+            },
+            AggKind::Extent => {
+                let (miny, maxy, minx, maxx) = match &v {
+                    V::P(lat, lon) => (*lat, *lat, *lon, *lon),
+                    V::Shape(s) => crate::geo::bbox(&s.rings()),
+                    _ => return,
+                };
+                st.ext = Some(match st.ext {
+                    None => (minx, maxx, miny, maxy),
+                    Some((a, b, c, d)) => (a.min(minx), b.max(maxx), c.min(miny), d.max(maxy)),
+                });
             }
         }
     }
@@ -2217,12 +2411,16 @@ impl Agg {
             }
             AggKind::Min | AggKind::Max => st.best.clone().unwrap_or(V::Null),
             AggKind::Centroid => {
-                if st.n == 0 {
+                if st.n == 0 || st.weight == 0.0 {
                     V::Null
                 } else {
-                    V::P(st.y.0 / st.n as f64, st.x.0 / st.n as f64)
+                    V::P(st.y.0 / st.weight, st.x.0 / st.weight)
                 }
             }
+            AggKind::Extent => match st.ext {
+                Some((minx, maxx, miny, maxy)) => V::Shape(Box::new(Shape::BBox(minx, maxx, maxy, miny))),
+                None => V::Null,
+            },
         }
     }
 }
@@ -2456,10 +2654,16 @@ fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, extra_filter: Option<J>) -> EsR
                         match lower.as_str() {
                             "count" => (AggKind::Count, e, Ty::Long),
                             "st_centroid_agg" => {
-                                if t != Ty::GeoPoint {
-                                    return Err(cx.err(&a.expr, format!("argument of [{}] must be [geo_point or cartesian_point], found value [{}] type [{}]", cx.text(&a.expr), cx.text(&args[0]), t.name())));
+                                if !matches!(t, Ty::GeoPoint | Ty::GeoShape) {
+                                    return Err(cx.err(&a.expr, format!("argument of [{}] must be [geo_point, cartesian_point, geo_shape or cartesian_shape], found value [{}] type [{}]", cx.text(&a.expr), cx.text(&args[0]), t.name())));
                                 }
                                 (AggKind::Centroid, e, Ty::GeoPoint)
+                            }
+                            "st_extent_agg" => {
+                                if !matches!(t, Ty::GeoPoint | Ty::GeoShape) {
+                                    return Err(cx.err(&a.expr, format!("argument of [{}] must be [geo_point, cartesian_point, geo_shape or cartesian_shape], found value [{}] type [{}]", cx.text(&a.expr), cx.text(&args[0]), t.name())));
+                                }
+                                (AggKind::Extent, e, Ty::GeoShape)
                             }
                             "sum" | "avg" => {
                                 if !t.numeric() {
@@ -2893,6 +3097,13 @@ fn shape_of_source(v: &J) -> Option<Shape> {
             Shape::Point(lat, lon)
         }
         "polygon" => Shape::Polys(vec![poly(c)?]),
+        "linestring" => Shape::Polys(vec![crate::geo::line_part(ring(c)?)]),
+        "multilinestring" => Shape::Polys(
+            c.as_array()?
+                .iter()
+                .map(|l| ring(l).map(crate::geo::line_part))
+                .collect::<Option<_>>()?,
+        ),
         "multipolygon" => Shape::Polys(c.as_array()?.iter().map(poly).collect::<Option<_>>()?),
         "envelope" => {
             let ((minx, maxy), (maxx, miny)) = (pt(c.get(0)?)?, pt(c.get(1)?)?);

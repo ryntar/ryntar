@@ -609,6 +609,8 @@ by another race make their queries fail.
 | `nyc_taxis` | passes, 8 operations, no errors | — |
 | `metricbeat` | finishes, all 7 operations pass (test mode, 2026-12-05) | — |
 | `geopointshape` | finishes, all 21 operations pass (test mode, 2026-12-05) | — |
+| `geoshape` | finishes, all 54 operations pass (test mode, 2026-12-05) | — |
+| `eql` | finishes, all 25 operations pass (test mode, 2026-12-05) | — |
 | `geopoint` | finishes, all 62 operations pass | — (ES 9.5.7 under a basic licence refuses the 3 `geohex` operations) |
 
 What Rally reads besides the track's own requests: `_nodes/stats` and `_nodes` (telemetry), `_stats?level=shards`
@@ -668,4 +670,17 @@ time, error rate, store size and segment count are real.
 * `geo_grid` queries and the `geohash_grid` / `geotile_grid` / `geohex_grid` aggregations run on `geo_shape`
   fields: a shape counts in every cell it intersects (at most 65,536 cells per shape, otherwise an error).
   ES needs a paid licence for the aggregations on shapes.
-* ES|QL reads `geo_shape` columns (points, polygons, multipolygons, envelopes) and the `ST_*` relations on them.
+* ES|QL reads `geo_shape` columns (points, lines, polygons, multipolygons, envelopes) and the `ST_*` relations on
+  them; `ST_ENVELOPE`, `ST_SIMPLIFY` (Douglas–Peucker), `ST_EXTENT_AGG`, and `ST_CENTROID_AGG` over shapes.
+* `geo_shape` values may also be `LINESTRING` / `MULTILINESTRING` (WKT or GeoJSON). `geo_bounds` and
+  `geo_centroid` run on `geo_shape` fields; the centroid weighs polygons by area and lines by length, and only
+  the highest dimension counts, as in ES (planar weights, so the last digits may differ from ES).
+* `dynamic` set on a plain object (not only on a `nested` one) governs the new fields under it.
+
+### EQL notes (2026-12-05)
+
+* Functions `startsWith`, `endsWith`, `stringContains`, `concat`, `length`, `between` and their `~` forms. A
+  condition with functions is evaluated on the `_source` of the events a wider query finds, at most 10,000 of
+  them per query or sequence stage (otherwise an error).
+* Optional join keys (`by ?field`): an event without the field joins as null. An event without a required
+  key takes no part in a sequence.

@@ -350,7 +350,19 @@ impl GridDef {
             out.dedup();
             return Ok(out);
         }
-        let (min_lat, max_lat, min_lon, max_lon) = geo::bbox(shape);
+        let (mut min_lat, mut max_lat, mut min_lon, mut max_lon) = geo::bbox(shape);
+        // only the cells the bounds take in (a box across the date line is left whole)
+        if let Some([top, left, bottom, right]) = self.bounds {
+            min_lat = min_lat.max(bottom);
+            max_lat = max_lat.min(top);
+            if left <= right {
+                min_lon = min_lon.max(left);
+                max_lon = max_lon.min(right);
+            }
+            if min_lat > max_lat || min_lon > max_lon {
+                return Ok(Vec::new());
+            }
+        }
         let rect = |s: f64, n: f64, w: f64, e: f64| vec![vec![vec![(w, n), (e, n), (e, s), (w, s), (w, n)]]];
         let mut out = Vec::new();
         // (cells are tested by their centres: the cell keeps its bounds filter)

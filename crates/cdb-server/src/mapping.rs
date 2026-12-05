@@ -503,10 +503,29 @@ impl Mapping {
 
     /// `dynamic` in force for a new field at `path`: that of the innermost nested object that sets one,
     /// otherwise that of the mapping.
-    fn dynamic_at(&self, path: &str) -> (Dynamic, Option<&str>) {
-        for n in self.nested_chain(path).into_iter().rev() {
-            if let Some(d) = self.nested[n].dynamic {
-                return (d, Some(n));
+    fn dynamic_at<'a>(&'a self, path: &str) -> (Dynamic, Option<&'a str>) {
+        // the innermost enclosing object (nested or not) that sets one
+        let mut end = path.len();
+        while let Some(i) = path[..end].rfind('.') {
+            end = i;
+            let parent = &path[..end];
+            if let Some((k, n)) = self.nested.get_key_value(parent) {
+                if let Some(d) = n.dynamic {
+                    return (d, Some(k.as_str()));
+                }
+            }
+            if let Some((k, o)) = self.declared.get_key_value(parent) {
+                let d = match o.get("dynamic") {
+                    Some(J::Bool(true)) => Some(Dynamic::True),
+                    Some(J::Bool(false)) => Some(Dynamic::False),
+                    Some(J::String(s)) if s == "true" => Some(Dynamic::True),
+                    Some(J::String(s)) if s == "false" => Some(Dynamic::False),
+                    Some(J::String(s)) if s == "strict" => Some(Dynamic::Strict),
+                    _ => None,
+                };
+                if let Some(d) = d {
+                    return (d, Some(k.as_str()));
+                }
             }
         }
         (self.dynamic, None)
@@ -1055,11 +1074,7 @@ impl Mapping {
 
     /// Type for a new field from a document value (dynamic: true), taking dynamic_templates into account.
     pub fn dynamic_field(&mut self, path: &str, v: &J) -> EsResult<Option<()>> {
-        let (dynamic, within) = if self.nested.is_empty() {
-            (self.dynamic, None)
-        } else {
-            self.dynamic_at(path)
-        };
+        let (dynamic, within) = self.dynamic_at(path);
         match dynamic {
             Dynamic::False => return Ok(None),
             Dynamic::Strict if within.is_some() => {

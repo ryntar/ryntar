@@ -563,7 +563,9 @@ impl NumsOp {
             NumsOp::TTest(..) => vec![0.0; 6],
             NumsOp::GeoBounds => vec![lo, hi, hi, lo, hi, lo],
             // latitude sum and its compensation, longitude sum and its compensation, count
-            NumsOp::GeoCentroid => vec![0.0, 0.0, 0.0, 0.0, 0.0],
+            // (and the dimension the sums are of, and the sum of the weights: a shape field weighs its lines
+            // by length and its polygons by area, and only the highest dimension counts)
+            NumsOp::GeoCentroid => vec![0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0],
         }
     }
 
@@ -613,6 +615,8 @@ impl NumsOp {
                 compensated_add(&mut acc[0..2], lat);
                 compensated_add(&mut acc[2..4], lon);
                 acc[4] += 1.0;
+                acc[5] = acc[5].max(0.0);
+                acc[6] += 1.0;
             }
         }
     }
@@ -621,9 +625,15 @@ impl NumsOp {
         match self {
             NumsOp::WeightedAvg | NumsOp::TTest(..) => acc.iter_mut().zip(other).for_each(|(x, y)| *x += y),
             NumsOp::GeoCentroid => {
-                compensated_add(&mut acc[0..2], other[0]);
-                compensated_add(&mut acc[2..4], other[2]);
-                acc[4] += other[4];
+                let count = acc[4] + other[4];
+                if other[5] > acc[5] {
+                    acc.copy_from_slice(other);
+                } else if other[5] == acc[5] {
+                    compensated_add(&mut acc[0..2], other[0]);
+                    compensated_add(&mut acc[2..4], other[2]);
+                    acc[6] += other[6];
+                }
+                acc[4] = count;
             }
             NumsOp::GeoBounds => {
                 for (i, (x, y)) in acc.iter_mut().zip(other).enumerate() {
@@ -633,6 +643,22 @@ impl NumsOp {
             }
         }
     }
+}
+
+/// One shape of a `geo_centroid`: `lat`, `lon` are its weighted sums, `w` their weight, of dimension `dim`.
+fn centroid_add(acc: &mut [f64], dim: u8, w: f64, lat: f64, lon: f64) {
+    let dim = dim as f64;
+    if dim > acc[5] {
+        acc[0..4].fill(0.0);
+        acc[6] = 0.0;
+        acc[5] = dim;
+    }
+    if dim == acc[5] {
+        compensated_add(&mut acc[0..2], lat);
+        compensated_add(&mut acc[2..4], lon);
+        acc[6] += w;
+    }
+    acc[4] += 1.0;
 }
 
 /// What a `top_hits` returns with a hit besides its source.
@@ -655,6 +681,8 @@ pub enum PctShape {
     Mad,
     Boxplot,
 }
+
+type ShapeCol = Arc<Vec<Option<Arc<Vec<Vec<Vec<(f64, f64)>>>>>>>;
 
 /// Whether an aggregation is computed from the output of others (nothing is collected for it).
 fn is_pipeline(kind: &Kind) -> bool {
@@ -2746,6 +2774,8 @@ struct Prep<'a> {
     multi: Option<Arc<crate::index::MultiCol>>,
     /// columns of the sources of a composite aggregation
     comp: Vec<Arc<Dv>>,
+    /// `geo_bounds` / `geo_centroid` over a `geo_shape` field: the shapes of the segment, per row
+    shapes: Option<ShapeCol>,
     /// nothing to collect per row: a pipeline aggregation (computed after the reduce), or a bucket no
     /// document can fall into
     skip: bool,
@@ -3187,6 +3217,7 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
     let const_key = (field_name == Some("_index")).then(|| TKey::S(Arc::from(ctx.index.name.as_str())));
     let mut comp = Vec::new();
     let mut mcomp = Vec::new();
+    let mut shapes = None;
     if let Kind::Nums { op, fields, .. } = &d.kind {
         match op {
             NumsOp::WeightedAvg | NumsOp::TTest(..) => {
@@ -3217,6 +3248,11 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
                         mcomp.push(Some(a.clone()));
                         mcomp.push(Some(b.clone()));
                     }
+                }
+                Some(f) if matches!(f.ty, FType::GeoShape) => {
+                    shapes = Some(st.seg.shapes.get(&f.path).cloned().unwrap_or_default());
+                    comp.push(Arc::new(Dv::Missing));
+                    comp.push(Arc::new(Dv::Missing));
                 }
                 Some(f) => {
                     return Err(EsError::illegal(format!(
@@ -3323,6 +3359,7 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
         _ => None,
     };
     Ok(Prep {
+        shapes,
         nest: None,
         x,
         comp,
@@ -3350,6 +3387,7 @@ fn hist_prep<'a>(hidden: FieldDef, st: &SegState) -> EsResult<Prep<'a>> {
     let dv = st.seg.dv(hidden.col)?;
     let multi = st.seg.multi.get(&hidden.col).cloned().or_else(|| Some(no_multi()));
     Ok(Prep {
+        shapes: None,
         nest: None,
         x: None,
         comp: Vec::new(),
@@ -3388,6 +3426,7 @@ fn prep_nested<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Pr
         None => Vec::new(),
     };
     Ok(Prep {
+        shapes: None,
         nest: nest.map(Box::new),
         x: None,
         comp: Vec::new(),
@@ -3627,6 +3666,17 @@ fn collect_rare(
                 p.comp[i].f64(r).or(missing[i]).unwrap_or(f64::NAN)
             };
             op.add(acc, side(0), side(1));
+        }
+        (Kind::Nums { op, .. }, St::Nums(acc)) if p.shapes.is_some() => {
+            if let Some(Some(shape)) = p.shapes.as_ref().and_then(|sh| sh.get(row as usize)) {
+                if *op == NumsOp::GeoBounds {
+                    for &(lon, lat) in shape.iter().flatten().flatten() {
+                        op.add(acc, lat, lon);
+                    }
+                } else if let Some((dim, w, lat, lon)) = crate::geo::shape_centroid(shape) {
+                    centroid_add(acc, dim, w, lat, lon);
+                }
+            }
         }
         (Kind::Nums { op, missing, .. }, St::Nums(acc)) => {
             let a = p.comp[0].f64(r).or(missing[0]);
@@ -5713,7 +5763,7 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                 if acc[4] == 0.0 {
                     json!({"count": 0})
                 } else {
-                    json!({"location": {"lat": acc[0] / acc[4], "lon": acc[2] / acc[4]}, "count": acc[4] as u64})
+                    json!({"location": {"lat": acc[0] / acc[6], "lon": acc[2] / acc[6]}, "count": acc[4] as u64})
                 }
             }
             NumsOp::GeoBounds => {

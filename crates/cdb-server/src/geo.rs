@@ -61,7 +61,8 @@ pub fn bbox(polys: &[Rings]) -> (f64, f64, f64, f64) {
 fn point_in_ring(x: f64, y: f64, ring: &[(f64, f64)]) -> bool {
     let mut inside = false;
     let n = ring.len();
-    if n < 3 {
+    // (a line, a ring that does not close, has no inside)
+    if n < 3 || ring.first() != ring.last() {
         return false;
     }
     let mut j = n - 1;
@@ -76,7 +77,28 @@ fn point_in_ring(x: f64, y: f64, ring: &[(f64, f64)]) -> bool {
     inside
 }
 
+/// A line as a part of a shape: one ring that does not close, or a closed one followed by an empty marker ring.
+pub fn line_part(r: Vec<(f64, f64)>) -> Rings {
+    if r.len() >= 2 && r.first() == r.last() {
+        vec![r, Vec::new()]
+    } else {
+        vec![r]
+    }
+}
+
+/// Whether a part of a shape is a line.
+pub fn is_line(p: &Rings) -> bool {
+    match p.as_slice() {
+        [r] => r.len() >= 2 && r.first() != r.last(),
+        [r, m] => r.len() >= 2 && m.is_empty(),
+        _ => false,
+    }
+}
+
 fn point_in_poly(x: f64, y: f64, poly: &Rings) -> bool {
+    if is_line(poly) {
+        return false;
+    }
     match poly.split_first() {
         Some((outer, holes)) => point_in_ring(x, y, outer) && !holes.iter().any(|h| point_in_ring(x, y, h)),
         None => false,
@@ -199,6 +221,72 @@ pub fn shape_within(inner: &[Rings], outer: &[Rings]) -> bool {
         }
     }
     any
+}
+
+/// The centroid of a shape as weighted sums: (dimension, weight, latitude × weight, longitude × weight).
+/// Only the parts of the highest dimension count: polygons by area, lines by length, points one each.
+pub fn shape_centroid(shape: &[Rings]) -> Option<(u8, f64, f64, f64)> {
+    let dim_of = |p: &Rings| -> u8 {
+        if is_line(p) {
+            return 1;
+        }
+        match p.first() {
+            Some(r) if r.len() >= 4 && r.first() == r.last() => 2,
+            Some(r) if r.len() >= 2 => 1,
+            _ => 0,
+        }
+    };
+    let dim = shape.iter().map(dim_of).max()?;
+    let (mut w, mut y, mut x) = (0.0, 0.0, 0.0);
+    for p in shape.iter().filter(|p| dim_of(p) == dim) {
+        match dim {
+            2 => {
+                for (i, r) in p.iter().enumerate() {
+                    // shoelace: the signed area and the centroid of the ring, holes taken away
+                    let (mut a, mut cx, mut cy) = (0.0, 0.0, 0.0);
+                    for e in r.windows(2) {
+                        let ((x0, y0), (x1, y1)) = (e[0], e[1]);
+                        let c = x0 * y1 - x1 * y0;
+                        a += c;
+                        cx += (x0 + x1) * c;
+                        cy += (y0 + y1) * c;
+                    }
+                    if a == 0.0 {
+                        continue;
+                    }
+                    let (area, sign) = ((a / 2.0).abs(), if i == 0 { 1.0 } else { -1.0 });
+                    x += sign * area * (cx / (3.0 * a));
+                    y += sign * area * (cy / (3.0 * a));
+                    w += sign * area;
+                }
+            }
+            1 => {
+                for r in p {
+                    for e in r.windows(2) {
+                        let ((x0, y0), (x1, y1)) = (e[0], e[1]);
+                        let l = ((x1 - x0).powi(2) + (y1 - y0).powi(2)).sqrt();
+                        x += l * (x0 + x1) / 2.0;
+                        y += l * (y0 + y1) / 2.0;
+                        w += l;
+                    }
+                }
+            }
+            _ => {
+                for &(px, py) in p.iter().flatten() {
+                    x += px;
+                    y += py;
+                    w += 1.0;
+                }
+            }
+        }
+    }
+    if w <= 0.0 {
+        // degenerate (no area, no length): its vertices
+        let pts: Vec<(f64, f64)> = shape.iter().flatten().flatten().copied().collect();
+        let n = pts.len() as f64;
+        return (n > 0.0).then(|| (0, n, pts.iter().map(|p| p.1).sum(), pts.iter().map(|p| p.0).sum()));
+    }
+    Some((dim, w, y, x))
 }
 
 pub fn shapes_intersect(shape: &[Rings], query: &[Rings], qb: (f64, f64, f64, f64)) -> bool {

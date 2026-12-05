@@ -3576,6 +3576,47 @@ mod server_tests {
     }
 
     #[test]
+    fn eql_functions_object_dynamic_and_lines() {
+        let (s, dir) = server();
+        let map = r#"{"mappings":{"properties":{"@timestamp":{"type":"date"},"event":{"properties":{"category":{"type":"keyword"}}},"process":{"properties":{"name":{"type":"keyword"},"pid":{"type":"long"}}},"x":{"type":"object","dynamic":false},"g":{"type":"geo_shape"}}}}"#;
+        assert_eq!(call(&s, "PUT", "/e", map).0, 200);
+        for (i, (n, pid)) in [("sshd", 1), ("bash", 2), ("ssh-agent", 3)].iter().enumerate() {
+            let doc = json!({"@timestamp": format!("2020-01-01T00:00:0{i}Z"), "event": {"category": "process"},
+                "process": {"name": n, "pid": pid}, "x": {"big": 9223372036854775808u64},
+                "g": "LINESTRING (0 0, 2 2)"});
+            let (status, v) = call(&s, "PUT", &format!("/e/_doc/{i}?refresh=true"), &doc.to_string());
+            assert_eq!(status, 201, "{v}");
+        }
+        let eql = |q: &str| call(&s, "POST", "/e/_eql/search", &json!({"query": q}).to_string()).1;
+        let v = eql(r#"process where startsWith(concat(process.name, " ", process.pid), "ssh") and process.pid != 3"#);
+        assert_eq!(v["hits"]["total"]["value"], 1, "{v}");
+        let v = eql(r#"process where startsWith~(process.name, "SSH") == false"#);
+        assert_eq!(v["hits"]["events"][0]["_source"]["process"]["name"], "bash", "{v}");
+        let v = eql(r#"sequence by ?nope [process where true] [process where true]"#);
+        assert_eq!(v["hits"]["sequences"][0]["join_keys"], json!([null]), "{v}");
+        let (_, v) = call(&s, "GET", "/e/_mapping/field/x.big", "");
+        assert_eq!(v["e"]["mappings"], json!({}));
+        let (_, v) = call(
+            &s,
+            "POST",
+            "/e/_search",
+            r#"{"size":0,"aggs":{"c":{"geo_centroid":{"field":"g"}},"b":{"geo_bounds":{"field":"g"}}}}"#,
+        );
+        assert_eq!(
+            v["aggregations"]["c"]["location"],
+            json!({"lat": 1.0, "lon": 1.0}),
+            "{v}"
+        );
+        assert_eq!(
+            v["aggregations"]["b"]["bounds"]["top_left"]["lat"]
+                .as_f64()
+                .map(|x| x.round()),
+            Some(2.0)
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
     fn request_cache_never_serves_stale_results() {
         let (s, dir) = server();
         call(&s, "POST", "/_bulk?refresh=true", &bulk_body("rc", 30));

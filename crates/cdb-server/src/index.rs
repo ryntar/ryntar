@@ -1430,7 +1430,18 @@ pub fn parse_shape(v: &J) -> Option<Vec<Rings>> {
                 (p1.0, p1.1),
             ]]]
         }
-        "linestring" | "multipoint" => vec![vec![ring(c?)?]],
+        "linestring" => vec![crate::geo::line_part(ring(c?)?)],
+        "multipoint" => c?
+            .as_array()?
+            .iter()
+            .map(|q| pt(q).map(|q| vec![vec![q]]))
+            .collect::<Option<Vec<_>>>()?,
+        // every line a part of its own
+        "multilinestring" => c?
+            .as_array()?
+            .iter()
+            .map(|l| ring(l).map(crate::geo::line_part))
+            .collect::<Option<Vec<_>>>()?,
         _ => return None,
     })
 }

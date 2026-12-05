@@ -7,7 +7,8 @@ requests.
 ## 1. Rally against ryntar — done in test mode (2026-12-03)
 
 `esrally race --pipeline=benchmark-only` completes against a server built from `main` on `geonames`, `http_logs`,
-`pmc`, `nested`, `dense_vector`, `nyc_taxis` without errors and on `geopoint` with 35 of 62 operations failing
+`pmc`, `nested`, `dense_vector`, `nyc_taxis` without errors (in test mode, 2026-12-05, also `metricbeat`,
+`geopointshape`, `geoshape`, `eql`, `noaa`, `percolator`, `so` and all of `geopoint`) and on `geopoint` with 35 of 62 operations failing
 (`compatibility.md`, section "Rally"): only ES|QL and the H3 grid (`geohex`), which are not planned.
 
 * Added for it: the `expression` script language and `.lat` / `.lon`, `[0]`, `decayGeoGauss` in scripts,
