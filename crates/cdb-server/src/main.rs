@@ -193,6 +193,50 @@ fn tune_allocator() {
     }
 }
 
+/// Raises the soft limit of open files to the hard limit (on macOS also capped by `kern.maxfilesperproc`),
+/// as search engines need: every open segment holds file descriptors, and a shell or tmux on macOS starts
+/// processes with a soft limit of 256. Returns the limit in force.
+#[cfg(unix)]
+fn raise_open_files_limit() -> u64 {
+    let mut rl = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: getrlimit writes into the struct passed by pointer
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } != 0 {
+        return 0;
+    }
+    let mut want = rl.rlim_max;
+    #[cfg(target_os = "macos")]
+    {
+        let mut per_proc: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>();
+        // SAFETY: reads one int sysctl into a buffer of its size
+        let ok = unsafe {
+            libc::sysctlbyname(
+                c"kern.maxfilesperproc".as_ptr(),
+                (&mut per_proc as *mut libc::c_int).cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        } == 0;
+        if ok && per_proc > 0 {
+            want = want.min(per_proc as libc::rlim_t);
+        }
+    }
+    if want > rl.rlim_cur {
+        let new = libc::rlimit { rlim_cur: want, rlim_max: rl.rlim_max };
+        // SAFETY: setrlimit reads the struct passed by pointer; raising the soft limit up to the hard one is allowed
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &new) } == 0 {
+            return want as u64;
+        }
+    }
+    rl.rlim_cur as u64
+}
+
+#[cfg(not(unix))]
+fn raise_open_files_limit() -> u64 {
+    0
+}
+
 fn main() {
     tune_allocator();
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -212,6 +256,14 @@ fn main() {
         }
     };
     cfg.apply_logging();
+    let open_files = raise_open_files_limit();
+    if open_files != 0 && open_files < 32_768 {
+        // (Elasticsearch asks for 65535 in production mode; macOS caps a process at kern.maxfilesperproc,
+        // 61440 by default, so only a limit well below that is worth a warning)
+        cdb_common::log!(Module::Core, Level::Warn,
+            "the open files limit is low: segments may fail to open under load; raise it (ulimit -n 65535)";
+            limit = open_files.to_string().as_str());
+    }
     // the server's own flags are read from the raw arguments (parse_cli does not know about them)
     let rest = args.clone();
     // like Elasticsearch, the default is loopback only: listening on other interfaces is an explicit decision
