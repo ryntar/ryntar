@@ -1,7 +1,0 @@
-POST /_analyze {"tokenizer":{"type":"nori_tokenizer","user_dictionary_rules":["c++","C샤프","세종","세종시 세종 시"]},"text":"세종시는 c++ 언어를 쓴다"}
-POST /_analyze {"tokenizer":{"type":"nori_tokenizer","decompound_mode":"mixed","user_dictionary_rules":["세종시 세종 시"]},"text":"세종시"}
-POST /_analyze {"tokenizer":{"type":"nori_tokenizer","decompound_mode":"none","user_dictionary_rules":["세종시 세종 시"]},"text":"세종시"}
-POST /_analyze {"tokenizer":{"type":"nori_tokenizer","user_dictionary_rules":["너무나도","가곡역 가곡 역"]},"text":"너무나도 가곡역에 가고 싶다"}
-POST /_analyze {"tokenizer":{"type":"nori_tokenizer","user_dictionary_rules":["세종시 세종 사"]},"text":"세종시"}
-POST /_analyze {"tokenizer":{"type":"nori_tokenizer","user_dictionary_rules":["세종","세종"]},"text":"세종"}
-POST /_analyze {"tokenizer":{"type":"nori_tokenizer","user_dictionary_rules":["# comment","세종"]},"text":"세종"}

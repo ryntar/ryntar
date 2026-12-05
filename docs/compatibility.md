@@ -1,5 +1,7 @@
 # ryntar-server compatibility with Elasticsearch 9.5.7
 
+Paths `scripts/...` (except `scripts/sanitizers.sh` and `scripts/bench_compare.py`), `examples/...` and `docs/stopped-tasks.md` refer to the parent repository [ryntar/main](https://github.com/ryntar/main), which holds the comparison scripts, benchmarks and reports.
+
 The reference is Elasticsearch 9.5.7 from the bench (`docker-compose.yml` in the root of the bench repository). Goal: a Go application using the
 official `go-elasticsearch/v9` client works with `ryntar-server` by changing only the address.
 

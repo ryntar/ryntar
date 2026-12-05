@@ -24,4 +24,4 @@ The ES documentation does not describe many details on which the responses depen
 compare numbers directly.
 
 **Risk.** The rules were verified on version 9.5.7; if the reference version changes, they must be re-verified the same way
-(scripts in `scripts/server/`).
+(scripts in `scripts/server/` of the parent repository ryntar/main).

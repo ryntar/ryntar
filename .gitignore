@@ -4,8 +4,4 @@ target/
 cmp/
 
 # benchmark / test run outputs (kept locally, published separately)
-/docs/prodtest-results/
-/docs/perf-results/
-/docs/bench-*.json
-/docs/server-bench*.json
 __pycache__/

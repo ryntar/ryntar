@@ -1,5 +1,5 @@
 //! `ryntar hwprobe` — what this machine can physically do: memory, disk, CRC and decoding throughput.
-//! These numbers give the theoretical limits for the scenarios in docs/bench.md.
+//! These numbers give the theoretical limits for the scenarios in docs/bench.md of the parent repository ryntar/main.
 use cdb_common::Result;
 use std::io::{Read, Write};
 use std::time::Instant;
