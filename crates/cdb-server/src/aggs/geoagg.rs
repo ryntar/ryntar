@@ -107,11 +107,13 @@ struct TileBox {
     max_y: u32,
 }
 
-/// `geohash_grid` and `geotile_grid`: a bucket per cell of a grid.
+/// `geohash_grid`, `geotile_grid` and `geohex_grid`: a bucket per cell of a grid.
 #[derive(Debug)]
 pub struct GridDef {
     pub field: String,
     pub tile: bool,
+    /// H3 cells (`geohex_grid`)
+    pub hex: bool,
     pub precision: u32,
     pub size: usize,
     pub shard_size: usize,
@@ -123,6 +125,7 @@ pub struct GridDef {
 impl GridDef {
     pub fn parse(kind: &str, name: &str, v: &J) -> EsResult<GridDef> {
         let tile = kind == "geotile_grid";
+        let hex = kind == "geohex_grid";
         known_fields(kind, v, &["field", "precision", "size", "shard_size", "bounds"])?;
         let whole = |x: &J| match x {
             J::Number(n) => n.as_i64(),
@@ -131,12 +134,13 @@ impl GridDef {
         };
         let precision = match v.get("precision") {
             None if tile => 7,
+            None if hex => 5,
             None => 5,
             Some(p) => {
                 let n = match (whole(p), tile) {
                     (Some(n), _) => n,
                     // the cells of a geohash grid may be given by their size
-                    (None, false) if p.is_string() && geo::parse_distance(p).is_some_and(|m| m >= 0.0) => {
+                    (None, false) if !hex && p.is_string() && geo::parse_distance(p).is_some_and(|m| m >= 0.0) => {
                         geo::geohash_len_for(geo::parse_distance(p).unwrap_or(0.0)) as i64
                     }
                     (None, _) => {
@@ -147,6 +151,8 @@ impl GridDef {
                 };
                 let (low, high, what) = if tile {
                     (0, 29, "geotile_grid")
+                } else if hex {
+                    (0, 15, "geohex_grid")
                 } else {
                     (1, 12, "geohash aggregation")
                 };
@@ -210,6 +216,7 @@ impl GridDef {
         Ok(GridDef {
             field: required_field(v)?,
             tile,
+            hex,
             precision,
             size,
             shard_size,
@@ -238,6 +245,37 @@ impl GridDef {
             }
             return Some((x as i64) << 29 | y as i64);
         }
+        if self.hex {
+            let res = h3o::Resolution::try_from(self.precision as u8).ok()?;
+            let cell = h3o::LatLng::new(lat, lon).ok()?.to_cell(res);
+            if let Some([top, left, bottom, right]) = self.bounds {
+                if !in_bounds(lat, lon, top, left, bottom, right) {
+                    // (a cell counts when its bounding box overlaps the box)
+                    let ring = cell.boundary();
+                    let lats = ring.iter().map(|p| p.lat());
+                    let (min_lat, max_lat) = lats.fold((f64::MAX, f64::MIN), |(a, b), x| (a.min(x), b.max(x)));
+                    let lons: Vec<f64> = ring.iter().map(|p| p.lng()).collect();
+                    let (mut min_lon, mut max_lon) = lons
+                        .iter()
+                        .fold((f64::MAX, f64::MIN), |(a, b), &x| (a.min(x), b.max(x)));
+                    if max_lon - min_lon > 180.0 {
+                        // the cell crosses the antimeridian: take it whole in longitude
+                        (min_lon, max_lon) = (-180.0, 180.0);
+                    }
+                    let inside = bottom <= max_lat
+                        && top >= min_lat
+                        && if right < left {
+                            left <= max_lon || right >= min_lon
+                        } else {
+                            left <= max_lon && right >= min_lon
+                        };
+                    if !inside {
+                        return None;
+                    }
+                }
+            }
+            return Some(u64::from(cell) as i64);
+        }
         let cell = geo::geohash_cell(lat, lon, self.precision);
         if let Some([top, left, bottom, right]) = self.bounds {
             if !in_bounds(lat, lon, top, left, bottom, right) {
@@ -263,6 +301,8 @@ impl GridDef {
     pub fn key(&self, cell: i64) -> String {
         if self.tile {
             format!("{}/{}/{}", self.precision, cell >> 29, cell & ((1 << 29) - 1))
+        } else if self.hex {
+            format!("{:x}", cell as u64)
         } else {
             geo::geohash_text(cell as u64 >> 4, self.precision)
         }

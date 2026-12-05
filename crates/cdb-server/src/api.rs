@@ -4881,7 +4881,7 @@ mod server_tests {
             (status, &v["error"]["root_cause"][0]["type"]),
             (400, &json!("invalid_path"))
         );
-        let (status, v) = fail(json!({"geohex_grid": {"field": "k"}}));
+        let (status, v) = fail(json!({"geo_line": {"point": {"field": "k"}, "sort": {"field": "k"}}}));
         assert_eq!((status, &v["error"]["type"]), (403, &json!("security_exception")));
         let (status, _) =
             fail(json!({"date_histogram": {"field": "d", "calendar_interval": "month", "format": "bogus_q"}}));

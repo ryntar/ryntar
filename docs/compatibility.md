@@ -448,9 +448,10 @@ Refused with a clear error (400 `not supported by this server`): `significant_te
 `moving_percentiles`, `time_series`, scripts in place of a field, the `hdr` percentile
 method, custom `moving_fn` scripts, the `geotile_grid` composite source, and in a `top_hits`: `highlight`,
 `explain`, `track_scores`, and `fields` / `docvalue_fields` for hits that are nested objects. The aggregations
-Elasticsearch gives only under a paid licence (`geohex_grid`, `geo_line`, `categorize_text`,
+Elasticsearch gives only under a paid licence (`geo_line`, `categorize_text`,
 `frequent_item_sets`, `bucket_count_ks_test`, `bucket_correlation`, `change_point`) answer 403
-`security_exception`, as the reference does.
+`security_exception`, as the reference does. `geohex_grid` (H3 cells through the `h3o` crate, `precision`
+0–15, default 5, `bounds`) is served although the basic-licence reference refuses it.
 
 A `format` on a number field is a Java `DecimalFormat` pattern, printed as the reference prints it (the
 symbols of `Locale.ROOT`, HALF_EVEN rounding, scientific and engineering notation, `%` / `‰`, negative
@@ -580,7 +581,7 @@ Functions: `TO_GEOPOINT`, `TO_GEOSHAPE`, `TO_STRING`, `TO_GEOHASH`, `TO_GEOTILE`
 `TO_INTEGER`, `TO_BOOLEAN`, `ST_DISTANCE` (Lucene `SloppyMath.haversinMeters`, bit for bit), `ST_INTERSECTS`,
 `ST_DISJOINT`, `ST_WITHIN`, `ST_CONTAINS`, `ST_GEOHASH`, `ST_GEOTILE`, `ST_X`, `ST_Y`; aggregates `COUNT`, `MIN`,
 `MAX`, `SUM`, `AVG`, `ST_CENTROID_AGG`. A function ES knows but ryntar lacks is refused as unsupported; an unknown
-name gets ES's "did you mean" suggestions. `ST_GEOHEX` answers the licence error the basic-licence reference gives.
+name gets ES's "did you mean" suggestions. `ST_GEOHEX` is served (precision 0–15, optional bounds shape); the basic-licence reference refuses it.
 Parse errors, unknown columns and indices, and unsortable types give the reference's messages.
 
 `WHERE` conditions on geo functions are pushed into the search as a filter (`geo_shape`, `geo_distance`,
@@ -606,7 +607,7 @@ by another race make their queries fail.
 | `nested` | passes, 8 operations, no errors | — |
 | `dense_vector` | passes, 11 operations, no errors | — (recall is 1.0 by construction: the search is exact) |
 | `nyc_taxis` | passes, 8 operations, no errors | — |
-| `geopoint` | finishes, 59 of 62 operations pass, the same outcome per operation as the reference | `geoGrid_geohex-esql`, `geoGrid_aggs_geohex`, `geoGrid_aggs_geohex-esql`: licence refusal, as ES 9.5.7 under a basic licence |
+| `geopoint` | finishes, all 62 operations pass | — (ES 9.5.7 under a basic licence refuses the 3 `geohex` operations) |
 
 What Rally reads besides the track's own requests: `_nodes/stats` and `_nodes` (telemetry), `_stats?level=shards`
 (summary), `_forcemerge?wait_for_completion=false` with `GET /_tasks/{id}` (tracks that merge in `polling`
@@ -622,8 +623,8 @@ time, error rate, store size and segment count are real.
 | operations | ES 9.5.7 (basic) | ryntar |
 |---|---|---|
 | 59 operations: indexing, `geo_shape` / `geo_bounding_box` / `geo_distance` / `geo_polygon` / `geo_grid` queries, `geohash_grid` / `geotile_grid` / `geo_centroid` aggregations, their `*-esql` forms | success | success; responses match the reference (rows without `SORT` as a set) |
-| `geoGrid_geohex-esql`, `geoGrid_aggs_geohex-esql` | `verification_exception`, licence non-compliant | same |
-| `geoGrid_aggs_geohex` | 403 `security_exception` | same |
+| `geoGrid_geohex-esql`, `geoGrid_aggs_geohex-esql` | `verification_exception`, licence non-compliant | success (2026-12-05) |
+| `geoGrid_aggs_geohex` | 403 `security_exception` | success (2026-12-05) |
 
 ## Known differences
 

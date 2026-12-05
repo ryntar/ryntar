@@ -1151,6 +1151,7 @@ enum Fun {
     StRel(Rel),
     StGeohash,
     StGeotile,
+    StGeohex,
     StX,
     StY,
     /// TO_STRING of a grid cell of the given type
@@ -1360,9 +1361,6 @@ impl<'a> Ctx<'a> {
                 if !KNOWN_FUNS.contains(&lower.as_str()) {
                     return Err(function_error(self.src, n.at, name));
                 }
-                if lower == "st_geohex" {
-                    return Err(self.err(n, format!("current license is non-compliant for [{}]", self.text(n))));
-                }
                 let mut typed = Vec::new();
                 for a in args {
                     if matches!(a.ast, Ast::Star) {
@@ -1537,7 +1535,7 @@ impl<'a> Ctx<'a> {
                     Ty::Boolean,
                 ))
             }
-            "st_geohash" | "st_geotile" => {
+            "st_geohash" | "st_geotile" | "st_geohex" => {
                 self.arity(n, &args, 2, 3)?;
                 let (_, t0, a0) = &args[0];
                 if !matches!(t0, Ty::GeoPoint | Ty::Null) {
@@ -1554,6 +1552,8 @@ impl<'a> Ctx<'a> {
                 }
                 let (f, t) = if name == "st_geohash" {
                     (Fun::StGeohash, Ty::Geohash)
+                } else if name == "st_geohex" {
+                    (Fun::StGeohex, Ty::Geohex)
                 } else {
                     (Fun::StGeotile, Ty::Geotile)
                 };
@@ -1675,7 +1675,7 @@ fn eval(e: &E, row: &[V], w: &mut Warnings) -> V {
 }
 
 fn call(f: Fun, a: &[V], w: &mut Warnings) -> V {
-    if a.first().is_some_and(V::is_null) && !matches!(f, Fun::StGeohash | Fun::StGeotile) {
+    if a.first().is_some_and(V::is_null) && !matches!(f, Fun::StGeohash | Fun::StGeotile | Fun::StGeohex) {
         return V::Null;
     }
     match f {
@@ -1797,12 +1797,21 @@ fn call(f: Fun, a: &[V], w: &mut Warnings) -> V {
                 None => V::Null,
             },
         },
-        Fun::StGeohash | Fun::StGeotile => {
+        Fun::StGeohash | Fun::StGeotile | Fun::StGeohex => {
             let (V::P(lat, lon), V::I(p)) = (&a[0], &a[1]) else {
                 return V::Null;
             };
             let p = *p;
-            let (cell, ty) = if f == Fun::StGeohash {
+            let (cell, ty) = if f == Fun::StGeohex {
+                if !(0..=15).contains(&p) {
+                    w.0.push(format!("java.lang.IllegalArgumentException: Invalid geohex_grid precision of {p}. Must be between 0 and 15."));
+                    return V::Null;
+                }
+                let (Ok(res), Ok(ll)) = (h3o::Resolution::try_from(p as u8), h3o::LatLng::new(*lat, *lon)) else {
+                    return V::Null;
+                };
+                (u64::from(ll.to_cell(res)), Ty::Geohex)
+            } else if f == Fun::StGeohash {
                 if !(1..=12).contains(&p) {
                     w.0.push(format!("java.lang.IllegalArgumentException: Invalid geohash_grid precision of {p}. Must be between 1 and 12."));
                     return V::Null;
@@ -1817,14 +1826,23 @@ fn call(f: Fun, a: &[V], w: &mut Warnings) -> V {
             };
             if let Some(b) = a.get(2) {
                 let V::Shape(s) = b else { return V::Null };
-                let (minlat, maxlat, minlon, maxlon) = cell_rect(ty, cell).unwrap_or_default();
-                let cell_box = vec![vec![vec![
-                    (minlon, maxlat),
-                    (maxlon, maxlat),
-                    (maxlon, minlat),
-                    (minlon, minlat),
-                    (minlon, maxlat),
-                ]]];
+                let cell_box = if ty == Ty::Geohex {
+                    let Ok(c) = h3o::CellIndex::try_from(cell) else {
+                        return V::Null;
+                    };
+                    let mut ring: Vec<(f64, f64)> = c.boundary().iter().map(|p| (p.lng(), p.lat())).collect();
+                    ring.push(ring[0]);
+                    vec![vec![ring]]
+                } else {
+                    let (minlat, maxlat, minlon, maxlon) = cell_rect(ty, cell).unwrap_or_default();
+                    vec![vec![vec![
+                        (minlon, maxlat),
+                        (maxlon, maxlat),
+                        (maxlon, minlat),
+                        (minlon, minlat),
+                        (minlon, maxlat),
+                    ]]]
+                };
                 let r = s.rings();
                 let qb = crate::geo::bbox(&r);
                 if !crate::geo::shapes_intersect(&cell_box, &r, qb) {

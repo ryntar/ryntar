@@ -22,8 +22,6 @@ POST /_query {"query": "FROM gpq | WHERE ST_GEOHASH(location, 2) == TO_GEOHASH(\
 POST /_query {"query": "FROM gpq | WHERE ST_GEOTILE(location, 6) == TO_GEOTILE(\"6/31/21\") | STATS count=COUNT(*)"}
 POST /_query {"query": "FROM gpq | WHERE ST_Intersects(location, TO_GEOSHAPE(\"BBOX(-0.2, -0.1, 51.6, 51.5)\")) | EVAL geohash = ST_GEOHASH(location, 5, TO_GEOSHAPE(\"BBOX(-0.2, -0.1, 51.6, 51.5)\")) | STATS count = COUNT(*) BY geohash | SORT count DESC, geohash ASC"}
 POST /_query {"query": "FROM gpq | WHERE ST_Intersects(location, TO_GEOSHAPE(\"BBOX(-0.2, -0.1, 51.6, 51.5)\")) | EVAL geotile = ST_GEOTILE(location, 13, TO_GEOSHAPE(\"BBOX(-0.2, -0.1, 51.6, 51.5)\")) | STATS count = COUNT(*) BY geotile | SORT count DESC, geotile ASC"}
-POST /_query {"query": "FROM gpq | WHERE ST_GEOHEX(location, 1) == TO_GEOHEX(\"811fbffffffffff\") | LIMIT 10"}
-POST /_query {"query": "FROM gpq | EVAL geohex = ST_GEOHEX(location, 6, TO_GEOSHAPE(\"BBOX(2.20, 2.40, 48.95, 48.75)\")) | STATS count = COUNT(*) BY geohex"}
 POST /_query {"query": "ROW a = TO_GEOPOINT(\"POINT(-0.1485188 51.5250666)\") | EVAL d = ST_Distance(a, TO_GEOPOINT(\"POINT(0 0)\")), x = ST_X(a), y = ST_Y(a), s = a::string"}
 POST /_query {"query": "ROW s = TO_GEOSHAPE(\"BBOX(2.20, 2.40, 48.95, 48.75)\"), p = TO_GEOSHAPE(\"POLYGON((-0.1 49.0, 5.0 48.0, 15.0 49.0, 14.0 60.0, -0.1 61.0, -0.1 49.0))\"), h = TO_GEOHEX(\"811fbffffffffff\"), t = TO_GEOTILE(\"6/32/22\"), g = TO_GEOHASH(\"u0\")"}
 POST /_query {"query": "ROW d = 12345678.5, e = 1.0e-5, f = 100000000.0, g = 0.001, h = 5, i = 3000000000"}

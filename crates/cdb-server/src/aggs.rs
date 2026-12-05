@@ -2474,15 +2474,13 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                     }
                 }
                 // aggregations Elasticsearch itself refuses without a paid licence: the same refusal
-                "geohex_grid"
-                | "geo_line"
+                "geo_line"
                 | "categorize_text"
                 | "frequent_item_sets"
                 | "bucket_count_ks_test"
                 | "bucket_correlation"
                 | "change_point" => {
                     let feature = match k.as_str() {
-                        "geohex_grid" => "geo-hex-agg",
                         "geo_line" => "geo-line-agg",
                         "categorize_text" => "categorize-text-agg",
                         "frequent_item_sets" => "frequent-items-agg",

@@ -207,6 +207,7 @@ impl XDef {
             XDef::AutoDate(_) => "auto_date_histogram",
             XDef::GeoDistance(_) => "geo_distance",
             XDef::GeoGrid(def) if def.tile => "geotile_grid",
+            XDef::GeoGrid(def) if def.hex => "geohex_grid",
             XDef::GeoGrid(_) => "geohash_grid",
             XDef::Stats(def) => def.type_name(),
         }
@@ -524,7 +525,7 @@ pub(super) fn parse(kind: &str, name: &str, v: &J, subs: &[AggDef]) -> EsResult<
         }
         "auto_date_histogram" => XDef::AutoDate(autodate::AutoDef::parse(name, v)?),
         "geo_distance" => XDef::GeoDistance(geoagg::DistDef::parse(name, v)?),
-        "geohash_grid" | "geotile_grid" => XDef::GeoGrid(geoagg::GridDef::parse(kind, name, v)?),
+        "geohash_grid" | "geotile_grid" | "geohex_grid" => XDef::GeoGrid(geoagg::GridDef::parse(kind, name, v)?),
         "significant_terms" => {
             known_fields(
                 kind,

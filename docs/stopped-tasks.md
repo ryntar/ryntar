@@ -220,7 +220,8 @@ unpaired sides; p-values agree with Elasticsearch to 1-2 ulp (commons-math `logB
 
 ## 2a. ES|QL and the `geopoint` track — done in test mode (2026-12-04)
 
-All 62 operations give the reference's outcome (3 licence refusals on both). Left: pushing `STATS` (count,
+All 62 operations succeed; the 3 `geohex` ones (refused by the basic-licence reference) are served since
+2026-12-05. Left: pushing `STATS` (count,
 centroid, grid) into the index so that the full 60M-document corpus can run; other ES|QL commands and functions.
 
 ## 3a. Findings of the production-readiness session (2026-12-02)
