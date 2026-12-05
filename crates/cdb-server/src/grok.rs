@@ -139,6 +139,10 @@ fn library() -> &'static HashMap<&'static str, &'static str> {
     LIB.get_or_init(|| LIBRARY.iter().copied().collect())
 }
 
+/// Bounds on the expanded regex, so nested pattern definitions cannot grow exponentially.
+const MAX_EXPANDED_LEN: usize = 1 << 20;
+const MAX_CAPTURES: usize = 10_000;
+
 /// Expands `%{...}` references into a regex; `stack` holds the patterns being expanded (to find cycles).
 fn expand(
     pattern: &str,
@@ -173,6 +177,11 @@ fn expand(
         stack.push(name.to_string());
         let inner = expand(body, custom, captures, stack)?;
         stack.pop();
+        if out.len() + inner.len() > MAX_EXPANDED_LEN || captures.len() >= MAX_CAPTURES {
+            return Err(format!(
+                "grok pattern expands beyond the limit of [{MAX_EXPANDED_LEN}] characters or [{MAX_CAPTURES}] captures"
+            ));
+        }
         match field {
             Some(f) => {
                 let group = format!("g{}", captures.len());
@@ -256,6 +265,16 @@ impl Grok {
 #[cfg(test)]
 mod tests {
     use super::Grok;
+
+    #[test]
+    fn exponential_definitions_rejected() {
+        let mut custom = std::collections::HashMap::new();
+        for i in 0..40 {
+            custom.insert(format!("P{i}"), format!("%{{P{n}}}%{{P{n}}}", n = i + 1));
+        }
+        custom.insert("P40".to_string(), "a".to_string());
+        assert!(Grok::compile("%{P0}", &custom).is_err());
+    }
 
     #[test]
     fn library_patterns() {

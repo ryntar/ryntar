@@ -457,11 +457,14 @@ fn advance(srv: &Server, i: &Arc<Index>) -> EsResult<()> {
             // (after the last phase the index stays where it is)
             let Some(next) = next else { break };
             let def = phases[*next].clone();
-            let min_age = def
-                .get("min_age")
-                .and_then(|m| m.as_str())
-                .and_then(crate::util::parse_duration)
-                .map_or(0, |d| d.as_millis() as u64);
+            // (an unparsable min_age never makes a phase due)
+            let min_age = match def.get("min_age").and_then(|m| m.as_str()).map(str::trim) {
+                None | Some("0") => 0,
+                Some(m) => match crate::util::parse_duration(m) {
+                    Some(d) => d.as_millis() as u64,
+                    None => break,
+                },
+            };
             if now().saturating_sub(lifecycle_date(i, &st)) < min_age {
                 break;
             }

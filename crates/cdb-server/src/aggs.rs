@@ -116,8 +116,9 @@ impl TermFilter {
                     o.get(k)
                         .and_then(|x| x.as_u64())
                         .ok_or_else(|| EsError::parsing(format!("[include] partitioning requires [{k}]")))
+                        .and_then(|x| u32::try_from(x).map_err(|_| EsError::illegal(format!("[{k}] is out of range: {x}"))))
                 };
-                let (part, of) = (n("partition")? as u32, n("num_partitions")? as u32);
+                let (part, of) = (n("partition")?, n("num_partitions")?);
                 if of == 0 || part >= of {
                     return Err(EsError::illegal(format!(
                         "partition must be >=0 and < num_partitions, found partition [{part}] and num_partitions [{of}]"
@@ -902,14 +903,14 @@ fn sort_multi(
     order: &[(OrderKey, bool)],
     subs: &[AggDef],
 ) {
-    list.sort_by(|a, b| {
+    sort_by_cached(list, order, subs, |t| &t.1, |a, ka, b, kb| {
         let by_key = cmp_comp(sources, &a.0, &b.0);
-        for (k, desc) in order {
+        for (i, (k, desc)) in order.iter().enumerate() {
             let o = match k {
                 OrderKey::Count => a.1.count.cmp(&b.1.count),
                 OrderKey::Key => by_key,
-                OrderKey::Path(p) => {
-                    let o = cmp_path(subs, &a.1, &b.1, p, *desc);
+                OrderKey::Path(_) => {
+                    let o = cmp_opt(ka[i], kb[i], *desc);
                     if o.is_ne() {
                         return o;
                     }
@@ -971,6 +972,21 @@ fn comp_page(
     }
     list.sort_by(|a, b| cmp_comp(sources, &a.0, &b.0));
     list
+}
+
+/// A `from`/`to` bound of a `range` aggregation: a number, or a numeric string as Elasticsearch coerces it;
+/// null or absent is unbounded, anything else a 400 (never silently unbounded).
+fn range_bound(r: &J, key: &str) -> EsResult<Option<f64>> {
+    match r.get(key) {
+        None | Some(J::Null) => Ok(None),
+        Some(J::Number(n)) => Ok(n.as_f64()),
+        Some(J::String(s)) => s
+            .trim()
+            .parse::<f64>()
+            .map(Some)
+            .map_err(|_| EsError::illegal(format!("For input string: \"{s}\""))),
+        Some(other) => Err(EsError::illegal(format!("[{key}] must be a number, got [{other}]"))),
+    }
 }
 
 /// Fixed or calendar interval of a date histogram: (interval in ms, calendar months, offset of the week grid).
@@ -1042,6 +1058,9 @@ fn parse_composite(name: &str, v: &J) -> EsResult<Kind> {
             }
             "date_histogram" => {
                 let (interval, months, offset) = date_interval(body)?;
+                if months == 0 && (interval.is_nan() || interval <= 0.0) {
+                    return Err(EsError::illegal("Zero or negative time interval not supported"));
+                }
                 let zone = match body.get("time_zone").and_then(|x| x.as_str()) {
                     None => None,
                     Some(z) => Some(
@@ -2320,15 +2339,16 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                         .and_then(|r| r.as_array())
                         .map(|a| {
                             a.iter()
-                                .map(|r| {
-                                    (
+                                .map(|r| -> EsResult<_> {
+                                    Ok((
                                         r.get("key").and_then(|x| x.as_str()).map(String::from),
-                                        r.get("from").and_then(|x| x.as_f64()),
-                                        r.get("to").and_then(|x| x.as_f64()),
-                                    )
+                                        range_bound(r, "from")?,
+                                        range_bound(r, "to")?,
+                                    ))
                                 })
-                                .collect()
+                                .collect::<EsResult<Vec<_>>>()
                         })
+                        .transpose()?
                         .unwrap_or_default(),
                     keyed: v.get("keyed").and_then(|x| x.as_bool()).unwrap_or(false),
                     date: None,
@@ -2848,7 +2868,7 @@ fn collect_hist(d: &AggDef, p: &Prep, s: &mut St, row: u32) -> EsResult<()> {
     match (&d.kind, s) {
         (Kind::Metric { kind, .. }, St::Met(m)) => {
             for (v, c) in pairs {
-                m.count += c;
+                m.count = m.count.saturating_add(c);
                 if *kind != MetricKind::ValueCount {
                     m.sum.add(v * c as f64);
                     m.min = m.min.min(v);
@@ -2858,16 +2878,14 @@ fn collect_hist(d: &AggDef, p: &Prep, s: &mut St, row: u32) -> EsResult<()> {
         }
         (Kind::Percentiles { .. }, St::Pct(dg)) => {
             for (v, c) in pairs {
-                for _ in 0..c {
-                    dg.add(v);
-                }
+                dg.add_weighted(v, c);
             }
         }
         (Kind::Range { ranges, .. }, St::Many(bs)) => {
             for (v, c) in pairs {
                 for (j, (_, from, to)) in ranges.iter().enumerate() {
                     if from.is_none_or(|f| v >= f) && to.is_none_or(|t| v < t) {
-                        bs[j].count += c;
+                        bs[j].count = bs[j].count.saturating_add(c);
                     }
                 }
             }
@@ -2878,7 +2896,8 @@ fn collect_hist(d: &AggDef, p: &Prep, s: &mut St, row: u32) -> EsResult<()> {
                 if h.len() >= limits::MAX_SHARD_HISTOGRAM_BUCKETS && !h.contains_key(&key) {
                     return Err(limits::too_many_buckets(limits::MAX_SHARD_HISTOGRAM_BUCKETS));
                 }
-                h.entry(key).or_insert_with(|| Bucket { count: 0, subs: vec![] }).count += c;
+                let b = h.entry(key).or_insert_with(|| Bucket { count: 0, subs: vec![] });
+                b.count = b.count.saturating_add(c);
             }
         }
         _ => {}
@@ -5164,20 +5183,6 @@ fn cmp_key(a: &TKey, b: &TKey) -> std::cmp::Ordering {
     }
 }
 
-/// Two buckets by the value at a path of their sub-aggregations, in the direction given: a bucket without a
-/// value comes last either way (`Comparators.compareDiscardNaN` of Elasticsearch).
-fn cmp_path(subs: &[AggDef], a: &Bucket, b: &Bucket, path: &str, desc: bool) -> std::cmp::Ordering {
-    use std::cmp::Ordering::*;
-    let value = |b: &Bucket| bucket_path_value(subs, b, path).filter(|v| !v.is_nan());
-    match (value(a), value(b)) {
-        (None, None) => Equal,
-        (None, Some(_)) => Greater,
-        (Some(_), None) => Less,
-        (Some(x), Some(y)) if desc => y.total_cmp(&x),
-        (Some(x), Some(y)) => x.total_cmp(&y),
-    }
-}
-
 /// The final cut of a terms-like aggregation over buckets already in their order, as the reduce of
 /// Elasticsearch makes it; returns the documents of the buckets cut off. In key order the first `size`
 /// buckets that reach `min_doc_count` are kept and every bucket after them counts as cut off; in any other
@@ -5208,13 +5213,82 @@ fn cut_buckets<K>(list: &mut Vec<(K, Bucket)>, size: usize, min_doc_count: u64, 
 }
 
 fn sort_buckets(list: &mut [(TKey, Bucket)], order: &[(OrderKey, bool)], subs: &[AggDef]) {
-    list.sort_by(|a, b| bucket_cmp(a, b, order, subs));
+    sort_by_cached(list, order, subs, |t| &t.1, |a, ka, b, kb| bucket_cmp(a, ka, b, kb, order));
+}
+
+/// Whether an order needs the value of a sub-aggregation (costly to compute: see [`sort_by_cached`]).
+fn has_path(order: &[(OrderKey, bool)]) -> bool {
+    order.iter().any(|(k, _)| matches!(k, OrderKey::Path(_)))
+}
+
+/// Per order criterion the sub-aggregation value of a bucket (`None` for a non-path criterion or no value).
+fn path_keys(subs: &[AggDef], b: &Bucket, order: &[(OrderKey, bool)]) -> Vec<Option<f64>> {
+    order
+        .iter()
+        .map(|(k, _)| match k {
+            OrderKey::Path(p) => bucket_path_value(subs, b, p).filter(|v| !v.is_nan()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Two buckets by their precomputed sub-aggregation values, in the direction given: a bucket without a
+/// value comes last either way (`Comparators.compareDiscardNaN` of Elasticsearch).
+fn cmp_opt(x: Option<f64>, y: Option<f64>, desc: bool) -> std::cmp::Ordering {
+    use std::cmp::Ordering::*;
+    match (x, y) {
+        (None, None) => Equal,
+        (None, Some(_)) => Greater,
+        (Some(_), None) => Less,
+        (Some(x), Some(y)) if desc => y.total_cmp(&x),
+        (Some(x), Some(y)) => x.total_cmp(&y),
+    }
+}
+
+/// A stable sort whose comparator gets each element's [`path_keys`], computed once per element: a
+/// percentiles or cardinality value is expensive and would otherwise be recomputed on every comparison.
+fn sort_by_cached<T>(
+    list: &mut [T],
+    order: &[(OrderKey, bool)],
+    subs: &[AggDef],
+    bucket: impl Fn(&T) -> &Bucket,
+    cmp: impl Fn(&T, &[Option<f64>], &T, &[Option<f64>]) -> std::cmp::Ordering,
+) {
+    let keys: Vec<Vec<Option<f64>>> = if has_path(order) {
+        list.iter().map(|t| path_keys(subs, bucket(t), order)).collect()
+    } else {
+        vec![vec![None; order.len()]; list.len()]
+    };
+    let mut perm: Vec<usize> = (0..list.len()).collect();
+    perm.sort_by(|&i, &j| cmp(&list[i], &keys[i], &list[j], &keys[j]));
+    // place element perm[k] at k, cycle by cycle
+    for start in 0..perm.len() {
+        if perm[start] == start {
+            continue;
+        }
+        let mut j = start;
+        loop {
+            let k = perm[j];
+            perm[j] = j;
+            if k == start {
+                break;
+            }
+            list.swap(j, k);
+            j = k;
+        }
+    }
 }
 
 /// Best `n` buckets in `order` (linear selection + sorting only the selected ones).
 fn top_buckets(list: &mut Vec<(TKey, Bucket)>, n: usize, order: &[(OrderKey, bool)], subs: &[AggDef]) {
+    if n > 0 && list.len() > n && has_path(order) {
+        sort_buckets(list, order, subs);
+        list.truncate(n);
+        return;
+    }
     if n > 0 && list.len() > n {
-        list.select_nth_unstable_by(n - 1, |a, b| bucket_cmp(a, b, order, subs));
+        let none = vec![None; order.len()];
+        list.select_nth_unstable_by(n - 1, |a, b| bucket_cmp(a, &none, b, &none, order));
         list.truncate(n);
     } else if n == 0 {
         list.clear();
@@ -5224,17 +5298,18 @@ fn top_buckets(list: &mut Vec<(TKey, Bucket)>, n: usize, order: &[(OrderKey, boo
 
 fn bucket_cmp(
     a: &(TKey, Bucket),
+    ka: &[Option<f64>],
     b: &(TKey, Bucket),
+    kb: &[Option<f64>],
     order: &[(OrderKey, bool)],
-    subs: &[AggDef],
 ) -> std::cmp::Ordering {
     {
-        for (k, desc) in order {
+        for (i, (k, desc)) in order.iter().enumerate() {
             let o = match k {
                 OrderKey::Count => a.1.count.cmp(&b.1.count),
                 OrderKey::Key => cmp_key(&a.0, &b.0),
-                OrderKey::Path(p) => {
-                    let o = cmp_path(subs, &a.1, &b.1, p, *desc);
+                OrderKey::Path(_) => {
+                    let o = cmp_opt(ka[i], kb[i], *desc);
                     if o != std::cmp::Ordering::Equal {
                         return o;
                     }
@@ -6169,13 +6244,13 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
             if let Some(order) = order {
                 // (a stable sort: buckets that compare equal stay in key order)
                 entries.retain(|(_, b)| b.count >= *min_doc_count);
-                entries.sort_by(|a, b| {
-                    for (k, desc) in order {
+                sort_by_cached(&mut entries[..], order, &d.subs, |t| &t.1, |a, ka, b, kb| {
+                    for (i, (k, desc)) in order.iter().enumerate() {
                         let o = match k {
                             OrderKey::Count => a.1.count.cmp(&b.1.count),
                             OrderKey::Key => a.0.total_cmp(&b.0),
-                            OrderKey::Path(p) => {
-                                let o = cmp_path(&d.subs, &a.1, &b.1, p, *desc);
+                            OrderKey::Path(_) => {
+                                let o = cmp_opt(ka[i], kb[i], *desc);
                                 if o.is_ne() {
                                     return o;
                                 }
@@ -6479,7 +6554,7 @@ pub fn reduce(spec: &J, mut shards: Vec<ShardAggs>) -> EsResult<J> {
     finalize_subs(&defs, &mut states);
     let cx = RenderCx {
         types: &types,
-        budget: BucketBudget::new(limits::MAX_BUCKETS),
+        budget: BucketBudget::new(limits::max_buckets()),
         span: Default::default(),
     };
     let mut out = Map::new();

@@ -325,7 +325,7 @@ impl UserDict {
             }
             let surface: Vec<u16> = parts[0].encode_utf16().collect();
             let lens: Vec<usize> = segs.iter().map(|x| x.encode_utf16().count()).collect();
-            if lens.iter().sum::<usize>() != surface.len() {
+            if surface.is_empty() || lens.iter().sum::<usize>() != surface.len() {
                 return Err(format!(
                     "Illegal user dictionary entry {} - the concatenated segmentation ({}) does not match the surface form ({})",
                     parts[0],

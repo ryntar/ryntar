@@ -108,11 +108,13 @@ impl Bitmap {
         &mut self.words
     }
     pub fn and_assign(&mut self, o: &Bitmap) {
+        debug_assert_eq!(self.words.len(), o.words.len(), "bitmap length mismatch");
         for (a, b) in self.words.iter_mut().zip(&o.words) {
             *a &= b;
         }
     }
     pub fn or_assign(&mut self, o: &Bitmap) {
+        debug_assert_eq!(self.words.len(), o.words.len(), "bitmap length mismatch");
         for (a, b) in self.words.iter_mut().zip(&o.words) {
             *a |= b;
         }

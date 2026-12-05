@@ -11,6 +11,9 @@ use crate::analysis::{Analyzer, Filter};
 use crate::error::{EsError, EsResult};
 use crate::search::Target;
 
+/// Most correction paths one phrase suggestion explores.
+const MAX_PATHS: usize = 1_000_000;
+
 /// The terms of a field: (document frequency, total term frequency) per term.
 struct Dict {
     terms: HashMap<String, (u64, u64)>,
@@ -44,7 +47,7 @@ impl Dict {
                 max_doc += (0..st.seg.rows).filter(|r| st.live(*r)).count() as u64;
                 let tf = st.seg.text_field(f, &tg.index.analyzers)?;
                 for (i, term) in tf.terms.iter().enumerate() {
-                    let p = tf.posting(i);
+                    let p = tf.try_posting(i)?;
                     let (mut df, mut ttf) = (0u64, 0u64);
                     for (d, fr) in p.docs.iter().zip(&p.freqs) {
                         if st.live(*d) {
@@ -422,21 +425,20 @@ pub fn phrase(text: &str, p: &J, targets: &[Target]) -> EsResult<Vec<J>> {
     if gens.is_empty() {
         gens.push(generator(json!({"field": field}).as_object().unwrap_or(&Map::new()))?);
     }
-    let mut dicts: Vec<Dict> = Vec::new();
+    // (the dictionary of the suggest field is loaded once; a generator over another field loads its own once)
+    let mut other: HashMap<&str, Dict> = HashMap::new();
     for g in &gens {
-        dicts.push(if g.field == field {
-            Dict::load(field, targets)?.map(|d| d.0).unwrap_or(Dict {
-                terms: HashMap::new(),
-                sum_ttf: 0,
-                max_doc: 0,
-            })
-        } else {
+        if g.field != field && !other.contains_key(g.field.as_str()) {
             match Dict::load(&g.field, targets)? {
-                Some((d, _)) => d,
+                Some((d, _)) => other.insert(g.field.as_str(), d),
                 None => return Err(EsError::illegal(format!("no mapping found for field [{}]", g.field))),
-            }
-        });
+            };
+        }
     }
+    let dicts: Vec<&Dict> = gens
+        .iter()
+        .map(|g| other.get(g.field.as_str()).unwrap_or(&dict))
+        .collect();
     let utf16_len = text.encode_utf16().count();
     let entry = |options: Vec<J>| json!({"text": text, "offset": 0, "length": utf16_len, "options": options});
     let tokens = words.analyze(text);
@@ -444,7 +446,7 @@ pub fn phrase(text: &str, p: &J, targets: &[Target]) -> EsResult<Vec<J>> {
         return Ok(vec![entry(vec![])]);
     }
     // candidate sets: the input's own term and the candidates of every generator, best `shard_size` kept
-    let first = &dicts[0];
+    let first = dicts[0];
     let mut sets: Vec<(Candidate, Vec<Candidate>)> = Vec::new();
     for tok in &tokens {
         let ttf = first.ttf(&tok.term);
@@ -503,27 +505,46 @@ pub fn phrase(text: &str, p: &J, targets: &[Target]) -> EsResult<Vec<J>> {
         model: &Model,
         cutoff: f64,
         found: &mut Vec<(f64, Vec<&'a Candidate>)>,
-    ) {
+        budget: &mut usize,
+    ) -> bool {
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
         let pos = path.len();
         if pos == sets.len() {
             let s = model.score(path);
             if s > cutoff {
                 found.push((s, path.clone()));
             }
-            return;
+            return true;
         }
         path.push(&sets[pos].0);
-        walk(sets, path, left, model, cutoff, found);
+        let ok = walk(sets, path, left, model, cutoff, found, budget);
         path.pop();
+        if !ok {
+            return false;
+        }
         if left > 0 {
             for c in &sets[pos].1 {
                 path.push(c);
-                walk(sets, path, left - 1, model, cutoff, found);
+                let ok = walk(sets, path, left - 1, model, cutoff, found, budget);
                 path.pop();
+                if !ok {
+                    return false;
+                }
             }
         }
+        true
     }
-    walk(&sets, &mut Vec::new(), errors, &model, cutoff, &mut found);
+    // every correction is enumerated: the work grows as (candidates + 1)^errors, so it is bounded and a request
+    // over the bound fails rather than pinning a search thread
+    let mut budget = MAX_PATHS;
+    if !walk(&sets, &mut Vec::new(), errors, &model, cutoff, &mut found, &mut budget) {
+        return Err(EsError::illegal(format!(
+            "[phrase] suggestion would explore more than [{MAX_PATHS}] corrections; lower [max_errors], [shard_size] or [token_limit]"
+        )));
+    }
     found.sort_by(|a, b| {
         b.0.total_cmp(&a.0).then_with(|| {
             for (x, y) in a.1.iter().zip(&b.1) {

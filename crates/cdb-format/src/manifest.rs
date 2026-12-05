@@ -35,7 +35,7 @@ pub struct SegmentEntry {
 
 impl SegmentEntry {
     pub fn live_rows(&self) -> u64 {
-        self.rows - self.deletes.as_ref().map_or(0, |d| d.count)
+        self.rows.saturating_sub(self.deletes.as_ref().map_or(0, |d| d.count))
     }
 }
 

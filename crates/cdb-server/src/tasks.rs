@@ -120,16 +120,8 @@ pub fn get(id: &str) -> EsResult<Response> {
 
 /// Whether an action matches one of the patterns of `actions` (`*` stands for any characters).
 fn action_matches(patterns: &str, action: &str) -> bool {
-    fn glob(p: &[u8], s: &[u8]) -> bool {
-        match p.split_first() {
-            None => s.is_empty(),
-            Some((b'*', rest)) => (0..=s.len()).any(|i| glob(rest, &s[i..])),
-            Some((c, rest)) => s.first() == Some(c) && glob(rest, &s[1..]),
-        }
-    }
-    patterns
-        .split(',')
-        .any(|p| glob(p.trim().as_bytes(), action.as_bytes()))
+    // linear greedy matcher: the pattern comes from the query string
+    patterns.split(',').any(|p| crate::util::wildcard(p.trim(), action))
 }
 
 /// `GET /_tasks`: the running tasks (`actions`, `nodes`, `group_by` = `nodes` | `parents` | `none`).

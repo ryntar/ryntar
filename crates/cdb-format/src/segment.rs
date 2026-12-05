@@ -134,10 +134,11 @@ impl SegmentWriter {
 
     fn emit(&mut self, bytes: &[u8]) -> Result<(u64, u32, u32)> {
         let off = self.pos;
+        let len = u32::try_from(bytes.len()).map_err(|_| Error::corrupt("segment chunk exceeds 4 GiB"))?;
         self.w.write_all(bytes)?;
         self.hasher.update(bytes);
         self.pos += bytes.len() as u64;
-        Ok((off, bytes.len() as u32, crc(bytes)))
+        Ok((off, len, crc(bytes)))
     }
 
     fn check_rows(&mut self, id: u32, n: usize) -> Result<()> {
@@ -634,7 +635,7 @@ impl SegmentReader {
                 meta_crc: r.u32()?,
                 ty: ColType::from_u8(r.u8()?)?,
             };
-            if prev.is_some_and(|p| p >= ent.id) || ent.meta_off < 8 || ent.meta_off + ent.meta_len as u64 > dir_off {
+            if prev.is_some_and(|p| p >= ent.id) || ent.meta_off < 8 || ent.meta_off.checked_add(ent.meta_len as u64).is_none_or(|e| e > dir_off) {
                 return Err(Error::corrupt(format!("{path}: column directory entry invalid")));
             }
             prev = Some(ent.id);

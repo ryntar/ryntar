@@ -138,6 +138,9 @@ pub struct Running {
     cov: Vec<Vec<f64>>,
 }
 
+/// Most fields of one `matrix_stats` (its state holds a covariance per pair of fields).
+const MAX_MATRIX_FIELDS: usize = 256;
+
 pub(super) fn parse(kind: &str, name: &str, v: &J, subs: &[AggDef]) -> EsResult<Option<SDef>> {
     let no_subs = || {
         if subs.is_empty() {
@@ -185,11 +188,21 @@ pub(super) fn parse(kind: &str, name: &str, v: &J, subs: &[AggDef]) -> EsResult<
                 }
             }
             no_subs()?;
-            let fields = match v.get("fields") {
+            let mut fields: Vec<String> = match v.get("fields") {
                 Some(J::Array(a)) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
                 Some(J::String(s)) => vec![s.clone()],
                 _ => Vec::new(),
             };
+            // Elasticsearch keys the fields by name: a repeated field counts once
+            let mut seen = std::collections::HashSet::new();
+            fields.retain(|f| seen.insert(f.clone()));
+            // the state is quadratic in the number of fields (covariances): bound it
+            if fields.len() > MAX_MATRIX_FIELDS {
+                return Err(EsError::illegal(format!(
+                    "[{name}] matrix_stats supports at most [{MAX_MATRIX_FIELDS}] fields, got [{}]",
+                    fields.len()
+                )));
+            }
             let missing = v
                 .get("missing")
                 .and_then(|m| m.as_object())
@@ -543,6 +556,10 @@ impl Running {
             *self = o;
             return;
         }
+        if self.names != o.names {
+            self.merge_by_name(o);
+            return;
+        }
         let n_a = self.doc_count as f64;
         let n_b = o.doc_count as f64;
         let n = n_a + n_b;
@@ -572,6 +589,86 @@ impl Running {
             }
         }
         self.doc_count += o.doc_count;
+    }
+
+    /// Covariance of fields `i` and `j` (`i != j`).
+    fn cov_at(&self, i: usize, j: usize) -> f64 {
+        let (i, j) = if i < j { (i, j) } else { (j, i) };
+        self.cov[i][j - i - 1]
+    }
+
+    /// [`Running::merge`] of states over different field lists (shards of indices that map different
+    /// fields): fields are matched by name, never by position. A field (or pair) known to one side only
+    /// keeps that side's moments.
+    fn merge_by_name(&mut self, o: Running) {
+        let mut names = self.names.clone();
+        for n in &o.names {
+            if !names.contains(n) {
+                names.push(n.clone());
+            }
+        }
+        let ia: Vec<Option<usize>> = names.iter().map(|n| self.names.iter().position(|x| x == n)).collect();
+        let ib: Vec<Option<usize>> = names.iter().map(|n| o.names.iter().position(|x| x == n)).collect();
+        let k = names.len();
+        let n_a = self.doc_count as f64;
+        let n_b = o.doc_count as f64;
+        let n = n_a + n_b;
+        let mut r = Running {
+            doc_count: self.doc_count + o.doc_count,
+            names,
+            counts: vec![0; k],
+            sums: vec![0.0; k],
+            means: vec![0.0; k],
+            m2: vec![0.0; k],
+            m3: vec![0.0; k],
+            m4: vec![0.0; k],
+            cov: (0..k).map(|i| vec![0.0; k - i - 1]).collect(),
+        };
+        let mut deltas = vec![0.0; k];
+        for i in 0..k {
+            match (ia[i], ib[i]) {
+                (Some(a), Some(b)) => {
+                    let d = o.means[b] - self.means[a];
+                    deltas[i] = d;
+                    let (d2, d3, d4) = (d * d, d * d * d, d * d * d * d);
+                    let (m2a, m3a, m4a) = (self.m2[a], self.m3[a], self.m4[a]);
+                    let (m2b, m3b, m4b) = (o.m2[b], o.m3[b], o.m4[b]);
+                    r.m4[i] = m4a
+                        + m4b
+                        + d4 * n_a * n_b * (n_a * n_a - n_a * n_b + n_b * n_b) / (n * n * n)
+                        + 6.0 * d2 * (n_a * n_a * m2b + n_b * n_b * m2a) / (n * n)
+                        + 4.0 * d * (n_a * m3b - n_b * m3a) / n;
+                    r.m3[i] =
+                        m3a + m3b + d3 * n_a * n_b * (n_a - n_b) / (n * n) + 3.0 * d * (n_a * m2b - n_b * m2a) / n;
+                    r.m2[i] = m2a + m2b + d2 * n_a * n_b / n;
+                    r.means[i] = (n_a * self.means[a] + n_b * o.means[b]) / n;
+                    r.counts[i] = self.counts[a] + o.counts[b];
+                    r.sums[i] = self.sums[a] + o.sums[b];
+                }
+                (Some(a), None) => {
+                    (r.counts[i], r.sums[i], r.means[i]) = (self.counts[a], self.sums[a], self.means[a]);
+                    (r.m2[i], r.m3[i], r.m4[i]) = (self.m2[a], self.m3[a], self.m4[a]);
+                }
+                (None, Some(b)) => {
+                    (r.counts[i], r.sums[i], r.means[i]) = (o.counts[b], o.sums[b], o.means[b]);
+                    (r.m2[i], r.m3[i], r.m4[i]) = (o.m2[b], o.m3[b], o.m4[b]);
+                }
+                (None, None) => unreachable!("every name comes from one side"),
+            }
+        }
+        for i in 0..k {
+            for j in i + 1..k {
+                r.cov[i][j - i - 1] = match (ia[i], ia[j], ib[i], ib[j]) {
+                    (Some(ai), Some(aj), Some(bi), Some(bj)) => {
+                        self.cov_at(ai, aj) + o.cov_at(bi, bj) + deltas[i] * deltas[j] * n_a * n_b / n
+                    }
+                    (Some(ai), Some(aj), _, _) => self.cov_at(ai, aj),
+                    (_, _, Some(bi), Some(bj)) => o.cov_at(bi, bj),
+                    _ => 0.0,
+                };
+            }
+        }
+        *self = r;
     }
 }
 
@@ -751,5 +848,32 @@ pub(super) fn render(x: &SDef, s: SSt, span: Option<f64>) -> J {
             json!({ "value": dbl(value / ratio) })
         }
         _ => J::Null,
+    }
+}
+
+#[cfg(test)]
+mod merge_tests {
+    use super::Running;
+
+    fn run(names: &[&str], rows: &[&[f64]]) -> Running {
+        let mut r = Running::default();
+        for v in rows {
+            r.add(names, v);
+        }
+        r
+    }
+
+    #[test]
+    fn merge_matches_fields_by_name() {
+        let mut a = run(&["x", "y"], &[&[1.0, 10.0], &[2.0, 20.0]]);
+        let b = run(&["y"], &[&[30.0]]);
+        a.merge(b);
+        assert_eq!(a.names, vec!["x".to_string(), "y".to_string()]);
+        assert_eq!(a.counts, vec![2, 3]);
+        assert_eq!(a.sums, vec![3.0, 60.0]);
+        // other order of the same fields
+        let mut c = run(&["x", "y"], &[&[1.0, 10.0]]);
+        c.merge(run(&["y", "x"], &[&[20.0, 2.0]]));
+        assert_eq!(c.sums, vec![3.0, 30.0]);
     }
 }

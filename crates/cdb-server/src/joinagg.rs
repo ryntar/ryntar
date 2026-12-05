@@ -47,7 +47,7 @@ pub fn rewrite(srv: &Server, body: &mut J, target: &str) -> EsResult<Vec<JoinAgg
 fn walk(srv: &Server, v: &mut J, target: &str, out: &mut Vec<JoinAgg>, depth: usize) -> EsResult<()> {
     let Some(named) = v.as_object_mut() else { return Ok(()) };
     if depth > 64 {
-        return Ok(());
+        return Err(EsError::illegal("aggregations are nested too deeply for a [children]/[parent] aggregation"));
     }
     for (name, def) in named.iter_mut() {
         let Some(o) = def.as_object_mut() else { continue };

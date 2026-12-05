@@ -1717,7 +1717,7 @@ impl Node {
                     }
                 }
                 let _ = self
-                    .propose(json!({"op": "shard_failed", "name": index.name, "shard": shard, "node": self.conf.id}));
+                    .propose(json!({"op": "shard_failed", "name": index.name, "shard": shard, "node": self.conf.id, "term": term}));
                 return Err(EsError::new(409, "shard_not_in_primary_mode_exception", format!("[{}][{shard}] local copy does not descend from the latest manifest {lname} (base {base:?}, term {term}/{lt})", index.name)));
             }
         }
@@ -2227,8 +2227,9 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 fn unhex(s: &str) -> Vec<u8> {
-    (0..s.len() / 2)
-        .filter_map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok())
+    let b = s.as_bytes();
+    (0..b.len() / 2)
+        .filter_map(|i| std::str::from_utf8(&b[i * 2..i * 2 + 2]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()))
         .collect()
 }
 
@@ -3175,7 +3176,7 @@ fn shard_bulk(n: &Node, b: &J) -> EsResult<J> {
                 .iter()
                 .filter(|x| r.is_started(x) && !failed.iter().any(|f| &f.0 == *x))
                 .count();
-            let need_durable = im.replicas > 0 && started_acked == 0;
+            let need_durable = started_acked == 0;
             for (rep, _) in failed {
                 crate::obs::count(
                     "replication_failures_total",

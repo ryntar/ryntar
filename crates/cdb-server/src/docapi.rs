@@ -691,8 +691,16 @@ pub fn termvectors(srv: &Server, req: &Request, index: &str, id: Option<&str>) -
                 _ => continue,
             };
             let mut last = 0;
+            // byte offset → UTF-16 offset, built once per value (offsets are reported in UTF-16 units)
+            let mut prefix = vec![0usize; text.len() + 1];
+            let mut units = 0usize;
+            for (b, c) in text.char_indices() {
+                prefix[b] = units;
+                units += c.len_utf16();
+            }
+            prefix[text.len()] = units;
             for tok in analyzer.analyze(&text) {
-                let utf16 = |byte: usize| text[..byte].chars().map(|c| c.len_utf16()).sum::<usize>();
+                let utf16 = |byte: usize| prefix.get(byte).copied().unwrap_or(units);
                 terms.entry(tok.term.clone()).or_default().push((
                     pos_base + tok.pos,
                     off_base + utf16(tok.start),
@@ -701,7 +709,7 @@ pub fn termvectors(srv: &Server, req: &Request, index: &str, id: Option<&str>) -
                 last = last.max(tok.pos + 1);
             }
             pos_base += last + 100;
-            off_base += text.chars().map(|c| c.len_utf16()).sum::<usize>() + 1;
+            off_base += units + 1;
         }
         if terms.is_empty() {
             continue;

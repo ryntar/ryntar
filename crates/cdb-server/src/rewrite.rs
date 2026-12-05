@@ -16,7 +16,7 @@ fn fetch(srv: &Server, index: &str, id: &str, routing: Option<&str>) -> EsResult
         .unwrap_or_default();
     let (status, v) = srv.call(
         "GET",
-        &format!("/{index}/_doc/{}", crate::util::url_encode(id)),
+        &format!("/{}/_doc/{}", crate::util::url_encode(index), crate::util::url_encode(id)),
         query,
         &J::Null,
     );

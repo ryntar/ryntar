@@ -1562,7 +1562,13 @@ fn parse_tokenizer(spec: &J, defs: &J) -> EsResult<Tokenizer> {
             classes: string_list(d, "token_chars").unwrap_or_default(),
         },
         "standard" => Tokenizer::Standard {
-            max_len: d.get("max_token_length").and_then(|x| x.as_u64()).unwrap_or(255) as usize,
+            max_len: match d.get("max_token_length").filter(|x| !x.is_null()).map(|x| x.as_i64().or_else(|| x.as_str()?.trim().parse().ok())) {
+                None => 255,
+                Some(Some(n)) if (1..=1_048_576).contains(&n) => n as usize,
+                Some(Some(n)) if n > 0 => return Err(EsError::illegal(format!("maxTokenLength may not exceed 1048576, got {n}"))),
+                Some(Some(n)) => return Err(EsError::illegal(format!("maxTokenLength must be greater than 0, got {n}"))),
+                Some(None) => return Err(EsError::illegal("Failed to parse value for setting [max_token_length]")),
+            },
         },
         "keyword" => Tokenizer::Keyword,
         "whitespace" => Tokenizer::Whitespace,

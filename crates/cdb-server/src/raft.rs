@@ -646,13 +646,37 @@ impl Raft {
             let leader = i.leader.clone();
             drop(i);
             if let Some(addr) = leader.and_then(|l| self.peers.iter().find(|p| p.0 == l).map(|p| p.1.clone())) {
-                if let Ok(r) = self
+                match self
                     .request(&addr, "propose")
                     .timeout(Duration::from_secs(20))
                     .send_string(&cmd.to_string())
                 {
-                    let v: J = serde_json::from_str(&r.into_string().unwrap_or_default()).unwrap_or(J::Null);
-                    return Ok(v["result"].clone());
+                    Ok(r) => {
+                        let v: J = serde_json::from_str(&r.into_string().unwrap_or_default()).unwrap_or(J::Null);
+                        return Ok(v["result"].clone());
+                    }
+                    // the request never reached the leader: nothing was appended, retrying is safe
+                    Err(ureq::Error::Transport(t))
+                        if matches!(t.kind(), ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::Dns) => {}
+                    // the leader answered with an error: report it, the command may already be in its log,
+                    // so re-proposing could apply it twice
+                    Err(ureq::Error::Status(code, r)) => {
+                        let v: J = serde_json::from_str(&r.into_string().unwrap_or_default()).unwrap_or(J::Null);
+                        let e = &v["error"];
+                        return Err(EsError::new(
+                            code,
+                            e["type"].as_str().unwrap_or("failed_to_commit_cluster_state_exception"),
+                            e["reason"].as_str().unwrap_or("failed to commit cluster state update"),
+                        ));
+                    }
+                    // sent, but no answer: the outcome is unknown, never re-propose
+                    Err(e) => {
+                        return Err(EsError::new(
+                            503,
+                            "failed_to_commit_cluster_state_exception",
+                            format!("outcome of the cluster state update is unknown: {e}"),
+                        ))
+                    }
                 }
             }
             if Instant::now() > deadline {

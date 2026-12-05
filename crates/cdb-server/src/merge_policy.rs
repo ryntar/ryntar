@@ -45,7 +45,7 @@ impl SegSize {
         if self.rows == 0 {
             0.0
         } else {
-            (self.rows - self.live) as f64 / self.rows as f64
+            self.rows.saturating_sub(self.live) as f64 / self.rows as f64
         }
     }
 }
@@ -127,7 +127,7 @@ pub fn pick(segs: &[SegSize]) -> Option<Vec<usize>> {
     // deleted rows: once they are too large a share of the shard, rewrite the segments that hold most of them
     let rows: u64 = segs.iter().map(|s| s.rows).sum();
     let live: u64 = segs.iter().map(|s| s.live).sum();
-    if rows == 0 || (rows - live) as f64 / rows as f64 <= MAX_DELETED_FRACTION {
+    if rows == 0 || rows.saturating_sub(live) as f64 / rows as f64 <= MAX_DELETED_FRACTION {
         return None;
     }
     let mut dirty: Vec<usize> = (0..segs.len())

@@ -62,6 +62,9 @@ impl TableOptions {
     fn write_opts(&self) -> Result<WriteOpts> {
         let compression = Compression::parse(&self.compression)
             .ok_or_else(|| Error::invalid(format!("unknown compression '{}'", self.compression)))?;
+        if !(16..=1 << 20).contains(&self.block_rows) {
+            return Err(Error::invalid(format!("block_rows {} out of range 16..=1048576", self.block_rows)));
+        }
         Ok(WriteOpts {
             block_rows: self.block_rows,
             compression,
@@ -1116,24 +1119,29 @@ impl Txn<'_> {
                 })
                 .collect()
         });
+        // all or nothing: when one shard's segment failed, the segments of the other shards are dropped
+        // (never staged), so a later commit cannot publish part of the batch
+        let mut ok = Vec::with_capacity(results.len());
+        let mut first_err = None;
+        for r in results {
+            match r {
+                Ok(s) => ok.push(s),
+                Err(e) => first_err = first_err.or(Some(e)),
+            }
+        }
+        if let Some(e) = first_err {
+            for s in ok {
+                let _ = t.storage.delete(&s.entry.file);
+            }
+            return Err(e);
+        }
         let mut staged = self
             .staged
             .lock()
             .map_err(|_| Error::Unavailable("txn lock poisoned".into()))?;
-        let mut first_err = None;
-        for r in results {
-            match r {
-                Ok(s) => staged.push(s),
-                Err(e) => first_err = first_err.or(Some(e)),
-            }
-        }
-        match first_err {
-            Some(e) => Err(e),
-            None => {
-                METRICS.ingest_rows_total.add(batch.rows as u64);
-                Ok(())
-            }
-        }
+        staged.extend(ok);
+        METRICS.ingest_rows_total.add(batch.rows as u64);
+        Ok(())
     }
 
     /// Publish all prepared batches as one atomic version. Returns the version number.

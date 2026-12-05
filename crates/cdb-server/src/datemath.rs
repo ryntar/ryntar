@@ -365,6 +365,14 @@ fn parse_with(format: &str, s: &str) -> Result<Option<Parsed>, String> {
     })
 }
 
+/// Dynamic mapping's `date_detection`: the first of `formats` (each may be `a||b`) that parses `s`.
+pub fn detect_date_format<'a>(formats: &'a [String], s: &str) -> Option<&'a str> {
+    formats.iter().map(String::as_str).find(|f| {
+        f.split("||")
+            .any(|p| matches!(parse_with(p.trim(), s), Ok(Some(_))))
+    })
+}
+
 fn parse_absolute(s: &str, o: &DateOpts) -> Result<Parsed, String> {
     let formats = o.format.as_deref().unwrap_or("strict_date_optional_time||epoch_millis");
     for f in formats.split("||") {
@@ -656,14 +664,27 @@ pub fn format_date(format: Option<&str>, utc: i64, zone: &crate::tz::Zone) -> St
 
 /// Whether a request body contains date math relative to `now`: such a request must not be served from a
 /// cache keyed by its text.
+/// (`now` as a word anywhere, so date math inside `query_string` / scripts counts too; a false positive
+/// only skips the cache.)
 pub fn mentions_now(body: &str) -> bool {
-    body.contains("\"now")
+    let b = body.as_bytes();
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    body.match_indices("now").any(|(i, _)| {
+        (i == 0 || !word(b[i - 1])) && b.get(i + 3).is_none_or(|c| !word(*c))
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn mentions_now_in_query_string() {
+        assert!(mentions_now(r#"{"range":{"t":{"gte":"now-1h"}}}"#));
+        assert!(mentions_now(r#"{"query_string":{"query":"t:[now-1h TO now]"}}"#));
+        assert!(!mentions_now(r#"{"match":{"f":"known nowhere"}}"#));
+    }
 
     fn ms(date: &str) -> i64 {
         let p = parse_iso(date).unwrap();

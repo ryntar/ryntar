@@ -441,7 +441,7 @@ fn create(n: &Node, repo: &str, snap: &str, b: &J) -> EsResult<Response> {
         .or_else(|| r["settings"]["max_snapshots"].as_str().and_then(|x| x.parse().ok()))
     {
         let done: Vec<J> = read_snaps(st)?.into_iter().filter(|v| !in_progress(v)).collect();
-        for old in done.iter().take(done.len().saturating_sub(max as usize)) {
+        for old in done.iter().take(done.len().saturating_sub(max.max(1) as usize)) {
             if let Some(name) = old["snapshot"].as_str() {
                 if let Err(e) = delete_inner(st, repo, name) {
                     cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "snapshot retention failed"; snapshot = name, error = e.reason.as_str());
@@ -550,6 +550,8 @@ struct RestoreIndex {
     /// per shard: (sequence number, segments)
     shards: Vec<(u64, Vec<SegFile>)>,
     aliases: Vec<(String, AliasMeta)>,
+    /// restored segment base (under the new index uuid) -> segment base recorded in the snapshot
+    sources: HashMap<String, String>,
 }
 
 /// Parses and validates one index of a snapshot payload. The payload is repository content — external,
@@ -584,6 +586,7 @@ fn plan_index(target: &str, v: &J) -> EsResult<RestoreIndex> {
         o.remove("aliases");
     }
     let mut shards = Vec::with_capacity(raw_shards.len());
+    let mut sources = HashMap::new();
     for (sh, man) in raw_shards.iter().enumerate() {
         let seq = man["seq"]
             .as_u64()
@@ -591,9 +594,9 @@ fn plan_index(target: &str, v: &J) -> EsResult<RestoreIndex> {
         if man["segs"].as_array().is_none_or(|a| a.len() > MAX_SEGS_PER_SHARD) {
             return Err(bad(format!("shard {sh}: segs is missing or too long")));
         }
-        let segs: Vec<SegFile> =
+        let mut segs: Vec<SegFile> =
             serde_json::from_value(man["segs"].clone()).map_err(|e| bad(format!("shard {sh}: {e}")))?;
-        for f in &segs {
+        for f in &mut segs {
             if f.files.is_empty() || f.files.len() > MAX_FILES_PER_SEG {
                 return Err(bad(format!(
                     "shard {sh}: segment [{}] has {} files",
@@ -604,6 +607,19 @@ fn plan_index(target: &str, v: &J) -> EsResult<RestoreIndex> {
             for (ext, _, _) in &f.files {
                 validate_seg_file(&f.base, ext).map_err(|e| bad(format!("shard {sh}: {}", e.reason)))?;
             }
+            // the restored index gets its own copies of every segment file, under its new uuid: objects of a
+            // live index (the snapshot's source, or any other) are never shared, overwritten or deleted
+            let rest = f.base.split_once('/').map(|(_, r)| r.to_string()).unwrap_or_else(|| f.base.clone());
+            let new_base = format!("{}/{rest}", meta.uuid);
+            for (ext, _, _) in &f.files {
+                validate_seg_file(&new_base, ext).map_err(|e| bad(format!("shard {sh}: {}", e.reason)))?;
+            }
+            if let Some(prev) = sources.insert(new_base.clone(), f.base.clone()) {
+                if prev != f.base {
+                    return Err(bad(format!("shard {sh}: segments [{prev}] and [{}] collide", f.base)));
+                }
+            }
+            f.base = new_base;
         }
         shards.push((seq, segs));
     }
@@ -618,6 +634,7 @@ fn plan_index(target: &str, v: &J) -> EsResult<RestoreIndex> {
         meta,
         shards,
         aliases,
+        sources,
     })
 }
 
@@ -719,9 +736,11 @@ fn restore(n: &Node, repo: &str, snap: &str, b: &J) -> EsResult<Response> {
     }
     // every blob must be present in the repository with the recorded size before the first byte is copied
     let mut files: HashMap<String, (String, u64, u32)> = HashMap::new();
-    for f in plan.iter().flat_map(|p| p.shards.iter().flat_map(|(_, segs)| segs)) {
+    for p in &plan {
+      for f in p.shards.iter().flat_map(|(_, segs)| segs) {
+        let src = p.sources.get(&f.base).unwrap_or(&f.base);
         for (ext, size, crc) in &f.files {
-            let blob = blob_name(&f.base, ext);
+            let blob = blob_name(src, ext);
             let prev = files.insert(format!("idx/{}.{ext}", f.base), (blob.clone(), *size, *crc));
             if prev.is_some_and(|p| p != (blob.clone(), *size, *crc)) {
                 return Err(restore_err(format!(
@@ -729,6 +748,7 @@ fn restore(n: &Node, repo: &str, snap: &str, b: &J) -> EsResult<Response> {
                 )));
             }
         }
+      }
     }
     for (blob, size, _) in files.values() {
         match st.head(blob)? {
@@ -750,10 +770,7 @@ fn restore(n: &Node, repo: &str, snap: &str, b: &J) -> EsResult<Response> {
         done: false,
     };
     for (dst, (blob, size, crc)) in &files {
-        // segment files are immutable and content-addressed by name: an existing one of the right size is reused
-        if n.store.head(dst)? == Some(*size) {
-            continue;
-        }
+        // every dst lives under a fresh index uuid, so nothing there belongs to another index
         staged.objects.push(dst.clone());
         let (len, c) = objstore::copy_object(&*st, blob, &*n.store, dst)?
             .ok_or_else(|| restore_err(format!("[{repo}:{snap}] missing blob {blob}")))?;
@@ -984,6 +1001,15 @@ mod tests {
         meta["shards"] = json!(shards);
         let shard = json!({"seq": 5, "segs": [{"id": 1, "base": base, "files": [[ext, 3, 7]], "deletes": null}]});
         json!({"meta": meta, "shards": vec![shard; shard_entries], "aliases": {}})
+    }
+
+    #[test]
+    fn restore_plan_gives_the_restored_index_its_own_segment_objects() {
+        let p = plan_index("restored", &index_payload(1, 1, "u/0/seg-00000001", "seg")).unwrap();
+        let base = &p.shards[0].1[0].base;
+        assert_eq!(base, &format!("{}/0/seg-00000001", p.meta.uuid));
+        assert_ne!(p.meta.uuid, "u");
+        assert_eq!(p.sources.get(base).map(String::as_str), Some("u/0/seg-00000001"));
     }
 
     #[test]

@@ -44,17 +44,37 @@ fn priority(body: &J) -> u64 {
 }
 
 /// Whether some string matches both wildcard patterns (only `*` is special in index patterns).
+/// (dynamic programming over suffix pairs: O(len(a) * len(b)), no recursion)
 fn globs_intersect(a: &str, b: &str) -> bool {
-    fn go(a: &[u8], b: &[u8]) -> bool {
-        match (a.first(), b.first()) {
-            (None, None) => true,
-            (Some(b'*'), _) => go(&a[1..], b) || (!b.is_empty() && go(a, &b[1..])),
-            (_, Some(b'*')) => go(a, &b[1..]) || (!a.is_empty() && go(&a[1..], b)),
-            (Some(x), Some(y)) if x == y => go(&a[1..], &b[1..]),
-            _ => false,
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let (n, m) = (a.len(), b.len());
+    // ok[i][j]: the suffixes a[i..] and b[j..] share a match
+    let w = m + 1;
+    let mut ok = vec![false; (n + 1) * w];
+    for i in (0..=n).rev() {
+        for j in (0..=m).rev() {
+            ok[i * w + j] = match (a.get(i), b.get(j)) {
+                (None, None) => true,
+                (Some(b'*'), _) => ok[(i + 1) * w + j] || (j < m && ok[i * w + j + 1]),
+                (_, Some(b'*')) => ok[i * w + j + 1] || (i < n && ok[(i + 1) * w + j]),
+                (Some(x), Some(y)) if x == y => ok[(i + 1) * w + j + 1],
+                _ => false,
+            };
         }
     }
-    go(a.as_bytes(), b.as_bytes())
+    ok[0]
+}
+
+#[cfg(test)]
+mod glob_tests {
+    #[test]
+    fn intersect() {
+        assert!(super::globs_intersect("logs-*", "*-2024"));
+        assert!(!super::globs_intersect("a*", "b*"));
+        assert!(super::globs_intersect("abc", "a*c"));
+        let long = "*a".repeat(200) + "b";
+        assert!(!super::globs_intersect(&long, &("*a".repeat(200) + "c")));
+    }
 }
 
 /// Settings in the one shape they are merged in: flat keys with the `index.` prefix.

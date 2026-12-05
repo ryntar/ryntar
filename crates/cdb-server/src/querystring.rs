@@ -252,8 +252,10 @@ pub fn parse_simple_query_string(p: &J) -> EsResult<Q> {
         s: text.chars().collect(),
         at: 0,
         and: opts.and,
+        depth: 0,
+        too_deep: false,
     }
-    .parse();
+    .parse()?;
     Ok(Q::QueryString {
         ast: Arc::new(node),
         opts: Arc::new(opts),
@@ -727,7 +729,15 @@ struct Simple {
     s: Vec<char>,
     at: usize,
     and: bool,
+    /// parentheses open around the current position
+    depth: usize,
+    /// the query nests deeper than [`SIMPLE_MAX_DEPTH`]
+    too_deep: bool,
 }
+
+/// Bound on the parentheses nesting and on the height of the tree built by `simple_query_string`: the
+/// parser, the expansion and the drop of the tree recurse over it.
+const SIMPLE_MAX_DEPTH: usize = 256;
 
 /// Accumulator of Lucene's `SimpleQueryParser`: operators fold the clauses left to right.
 #[derive(Default)]
@@ -736,20 +746,32 @@ struct State {
     current: Option<Occur>,
     previous: Option<Occur>,
     not: u32,
+    /// height of `top`
+    height: usize,
 }
 
 impl Simple {
-    fn parse(mut self) -> Node {
-        self.sub().unwrap_or(Node::MatchNone)
+    fn parse(mut self) -> EsResult<Node> {
+        let node = self.sub().map_or(Node::MatchNone, |(n, _)| n);
+        if self.too_deep {
+            return Err(EsError::parsing(format!(
+                "[simple_query_string] query nests deeper than {SIMPLE_MAX_DEPTH} levels"
+            )));
+        }
+        Ok(node)
     }
 
     fn peek(&self) -> Option<char> {
         self.s.get(self.at).copied()
     }
 
-    fn push(&self, st: &mut State, mut branch: Node) {
+    fn push(&mut self, st: &mut State, mut branch: Node, mut bh: usize) {
+        if self.too_deep {
+            return;
+        }
         if st.not % 2 == 1 {
             branch = Node::Bool(vec![(Occur::Must, Node::MatchAll), (Occur::MustNot, branch)]);
+            bh += 1;
         }
         st.not = 0;
         let op = st
@@ -757,19 +779,31 @@ impl Simple {
             .take()
             .unwrap_or(if self.and { Occur::Must } else { Occur::Should });
         st.top = Some(match st.top.take() {
-            None => branch,
+            None => {
+                st.height = bh;
+                branch
+            }
             Some(Node::Bool(mut clauses)) if st.previous == Some(op) => {
+                st.height = st.height.max(bh + 1);
                 clauses.push((op, branch));
                 Node::Bool(clauses)
             }
             // the operator changed: what was built so far becomes one clause of a new level
-            Some(top) => Node::Bool(vec![(op, top), (op, branch)]),
+            Some(top) => {
+                st.height = st.height.max(bh) + 1;
+                Node::Bool(vec![(op, top), (op, branch)])
+            }
         });
+        if st.height > SIMPLE_MAX_DEPTH {
+            self.too_deep = true;
+            st.top = None;
+            self.at = self.s.len();
+        }
         st.previous = Some(op);
     }
 
     /// Clauses up to `)` or the end.
-    fn sub(&mut self) -> Option<Node> {
+    fn sub(&mut self) -> Option<(Node, usize)> {
         let mut st = State::default();
         while let Some(c) = self.peek() {
             match c {
@@ -779,8 +813,16 @@ impl Simple {
                 }
                 '(' => {
                     self.at += 1;
-                    if let Some(n) = self.sub() {
-                        self.push(&mut st, n);
+                    if self.depth >= SIMPLE_MAX_DEPTH {
+                        self.too_deep = true;
+                        self.at = self.s.len();
+                        break;
+                    }
+                    self.depth += 1;
+                    let sub = self.sub();
+                    self.depth -= 1;
+                    if let Some((n, h)) = sub {
+                        self.push(&mut st, n, h);
                     }
                 }
                 '+' => {
@@ -814,6 +856,7 @@ impl Simple {
                                 text,
                                 slop,
                             },
+                            1,
                         );
                     }
                 }
@@ -850,11 +893,11 @@ impl Simple {
                     } else {
                         Node::Text { field: None, text }
                     };
-                    self.push(&mut st, node);
+                    self.push(&mut st, node, 1);
                 }
             }
         }
-        st.top
+        st.top.map(|n| (n, st.height))
     }
 
     /// `~N` right after a term or phrase; a `~` without digits is not an operator.
@@ -1411,8 +1454,30 @@ mod tests {
             s: text.chars().collect(),
             at: 0,
             and,
+            depth: 0,
+            too_deep: false,
         }
         .parse()
+        .unwrap()
+    }
+
+    fn simple_err(text: &str) -> bool {
+        Simple {
+            s: text.chars().collect(),
+            at: 0,
+            and: false,
+            depth: 0,
+            too_deep: false,
+        }
+        .parse()
+        .is_err()
+    }
+
+    #[test]
+    fn simple_deep_nesting_is_an_error() {
+        assert!(simple_err(&"(".repeat(100_000)));
+        assert!(simple_err(&"a +b |".repeat(100_000)));
+        assert!(!simple_err(&"(a +b | c)".repeat(100)));
     }
 
     #[test]

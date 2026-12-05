@@ -191,7 +191,7 @@ impl TextField {
         let mut data = Vec::new();
         let mut offs: Vec<(u64, u32)> = Vec::with_capacity(self.terms.len());
         for i in 0..self.terms.len() {
-            let b = bincode::serialize(self.posting(i)).map_err(e)?;
+            let b = bincode::serialize(self.try_posting(i)?).map_err(e)?;
             offs.push((data.len() as u64, b.len() as u32));
             data.extend_from_slice(&b);
         }
@@ -241,23 +241,40 @@ impl TextField {
         })
     }
 
-    /// Postings of a term by number (lazy loading from disk).
-    pub fn posting(&self, i: usize) -> &Postings {
-        self.postings[i].get_or_init(|| {
-            let p: Postings = match &self.lazy {
-                Some(l) => l
-                    .offs
-                    .get(i)
-                    .and_then(|(o, n)| l.storage.read_at(&l.path, l.base + o, *n as usize).ok())
-                    .and_then(|b| bincode::deserialize(&b).ok())
-                    .unwrap_or_default(),
-                None => Postings::default(),
-            };
+    /// Postings of a term by number (lazy loading from disk). A read or decode error is returned, not cached:
+    /// a later call reads again.
+    pub fn try_posting(&self, i: usize) -> EsResult<&Postings> {
+        if let Some(p) = self.postings[i].get() {
+            return Ok(&**p);
+        }
+        let p: Postings = match &self.lazy {
+            Some(l) => {
+                let bad = |m: String| crate::error::EsError::new(500, "corrupt_index_exception", format!("{}: {m}", l.path));
+                let (o, n) = l.offs.get(i).ok_or_else(|| bad(format!("no postings for term {i}")))?;
+                let b = l
+                    .storage
+                    .read_at(&l.path, l.base + o, *n as usize)
+                    .map_err(|e| crate::error::EsError::new(500, "exception", format!("{}: {e}", l.path)))?;
+                bincode::deserialize(&b).map_err(|e| bad(e.to_string()))?
+            }
+            None => Postings::default(),
+        };
+        let p: &Postings = self.postings[i].get_or_init(|| {
             if let Some(k) = self.cache_key.get() {
                 crate::index::STRUCTS.grow(*k, p.bytes());
             }
             Box::new(p)
-        })
+        });
+        Ok(p)
+    }
+
+    /// [`Self::try_posting`] for callers that cannot return an error: a storage error panics (the request
+    /// fails with a 500) rather than reading as a term without documents.
+    pub fn posting(&self, i: usize) -> &Postings {
+        match self.try_posting(i) {
+            Ok(p) => p,
+            Err(e) => panic!("postings of term {i} cannot be read: {}", e.reason),
+        }
     }
 
     pub fn term(&self, t: &str) -> Option<&Postings> {

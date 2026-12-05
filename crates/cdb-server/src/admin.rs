@@ -469,6 +469,67 @@ fn flatten(prefix: &str, v: &J, out: &mut std::collections::BTreeMap<String, J>)
     }
 }
 
+/// Cluster settings that only describe shard allocation / logging / recovery: on a single node they have
+/// nothing to change, so they are stored and echoed as ES does.
+const NOOP_SETTING_PREFIXES: &[&str] = &[
+    "cluster.routing.allocation.",
+    "cluster.routing.rebalance.",
+    "cluster.info.",
+    "logger.",
+    "indices.recovery.",
+    "xpack.monitoring.collection.",
+];
+
+/// Refuses a cluster setting ES does not know (as ES does) or one whose effect this server does not
+/// implement (unless the value is the one in effect), instead of acknowledging it silently.
+fn check_cluster_setting(section: &str, key: &str, value: &str) -> EsResult<()> {
+    if key == "indices.lifecycle.poll_interval" {
+        if crate::util::parse_duration(value).is_none() {
+            return Err(EsError::illegal(format!(
+                "failed to parse setting [{key}] with value [{value}] as a time value: unit is missing or unrecognized"
+            )));
+        }
+        return Ok(());
+    }
+    if NOOP_SETTING_PREFIXES.iter().any(|p| key.starts_with(p)) {
+        return Ok(());
+    }
+    if key == "search.max_buckets" {
+        return match value.parse::<i64>() {
+            Ok(n) if n >= 0 => Ok(()),
+            Ok(n) => Err(EsError::illegal(format!(
+                "Failed to parse value [{n}] for setting [{key}] must be >= 0"
+            ))),
+            Err(_) => Err(EsError::illegal(format!(
+                "Failed to parse value [{value}] for setting [{key}]"
+            ))),
+        };
+    }
+    let effective = match key {
+        "action.destructive_requires_name" => crate::util::destructive_requires_name().to_string(),
+        "action.auto_create_index" => "true".to_string(),
+        _ => return Err(EsError::illegal(format!("{section} setting [{key}], not recognized"))),
+    };
+    if value == effective {
+        Ok(())
+    } else {
+        Err(EsError::illegal(format!(
+            "{section} setting [{key}] cannot be changed on this server: only the value [{effective}] is supported"
+        )))
+    }
+}
+
+/// Applies the dynamic cluster settings this server implements (`search.max_buckets`), transient over
+/// persistent over the default, from the cluster settings in force.
+pub fn sync_cluster_settings(srv: &Server) {
+    let cs = srv.meta("cluster_settings");
+    let n = ["transient", "persistent"]
+        .iter()
+        .find_map(|s| cs.get(*s)?.get("search.max_buckets")?.as_str()?.parse::<usize>().ok())
+        .unwrap_or(crate::query::limits::MAX_BUCKETS);
+    crate::query::limits::set_max_buckets(n);
+}
+
 /// `PUT /_cluster/settings`: settings are stored (and returned) as given; `null` removes one.
 pub fn cluster_settings_put(srv: &Server, req: &Request) -> EsResult<Response> {
     let body = body_json(req)?;
@@ -486,6 +547,20 @@ pub fn cluster_settings_put(srv: &Server, req: &Request) -> EsResult<Response> {
             "action_request_validation_exception",
             "Validation Failed: 1: no settings to update;",
         ));
+    }
+    // (validated as a whole first: a refused setting changes nothing)
+    for section in ["persistent", "transient"] {
+        let Some(change) = o.get(section) else { continue };
+        let mut flat = std::collections::BTreeMap::new();
+        flatten("", change, &mut flat);
+        for (k, v) in &flat {
+            let text = match v {
+                J::Null => continue,
+                J::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            check_cluster_setting(section, k, &text)?;
+        }
     }
     let stored = srv.meta("cluster_settings");
     let mut out = json!({"acknowledged": true, "persistent": {}, "transient": {}});
@@ -857,7 +932,9 @@ fn sort_rows(req: &Request, cols: &[&str], rows: &mut [Vec<String>]) {
     rows.sort_by(|a, b| {
         for (i, desc) in &keys {
             let o = match (a[*i].parse::<f64>(), b[*i].parse::<f64>()) {
-                (Ok(x), Ok(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
+                (Ok(x), Ok(y)) => x.total_cmp(&y),
+                (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+                (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
                 _ => a[*i].cmp(&b[*i]),
             };
             let o = if *desc { o.reverse() } else { o };

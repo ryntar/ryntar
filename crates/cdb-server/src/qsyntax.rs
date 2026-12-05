@@ -991,6 +991,23 @@ impl Parser {
 
 /// Checks the syntax of a `query_string` as Lucene's classic parser does; the error, worded as Lucene
 /// words it, or `None` when the syntax is valid.
+/// Whether parentheses nest deeper than the query parser accepts (64), which also bounds the
+/// recursion of this parser.
+fn too_deep(toks: &[Tok]) -> bool {
+    let mut nesting = 0usize;
+    for t in toks {
+        if t.kind == k::LPAREN {
+            nesting += 1;
+            if nesting > 64 {
+                return true;
+            }
+        } else if t.kind == k::RPAREN {
+            nesting = nesting.saturating_sub(1);
+        }
+    }
+    false
+}
+
 pub fn check(text: &str) -> Option<SyntaxError> {
     let mut lexer = Lexer::new(text);
     let mut toks = Vec::new();
@@ -1005,6 +1022,9 @@ pub fn check(text: &str) -> Option<SyntaxError> {
             }
             // the parser reads tokens as it goes: a lexical error after a syntax error is not reached
             Err(e) => {
+                if too_deep(&toks) {
+                    return Some(e);
+                }
                 let mut p = Parser {
                     toks: toks.clone(),
                     gen: 0,
@@ -1023,6 +1043,10 @@ pub fn check(text: &str) -> Option<SyntaxError> {
                 };
             }
         }
+    }
+    // the recursive descent below has no depth bound; the query parser rejects deeper nesting itself
+    if too_deep(&toks) {
+        return None;
     }
     let mut p = Parser {
         toks,
@@ -1045,6 +1069,12 @@ impl Parser {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn deep_nesting_does_not_recurse() {
+        let q = format!("{}a{}", "(".repeat(200_000), ")".repeat(200_000));
+        assert!(check(&q).is_none());
+    }
+
     use super::check;
 
     /// Compares with messages recorded from Elasticsearch: `QS_SAMPLES=file.json cargo test qsyntax -- --ignored`.

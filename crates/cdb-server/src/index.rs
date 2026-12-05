@@ -486,6 +486,40 @@ fn decode_meta_r(raw: &[u8], base: &str) -> EsResult<Decoded> {
     Ok((meta, multi, vectors, nested, routing))
 }
 
+/// An `unsigned_long` value (number or numeric string, a decimal part is truncated as ES does). Values are stored
+/// as `i64`: negatives are rejected like ES, values above `i64::MAX` are reported unsupported rather than clamped.
+fn unsigned_long(v: &str) -> EsResult<i64> {
+    let out = || EsError::illegal(format!("Value [{v}] is out of range for unsigned_long"));
+    if let Ok(u) = v.parse::<u64>() {
+        return i64::try_from(u).map_err(|_| {
+            EsError::new(
+                400,
+                "illegal_argument_exception",
+                format!("unsigned_long values above 9223372036854775807 are not supported, got [{v}]"),
+            )
+        });
+    }
+    if v.parse::<i64>().is_ok_and(|i| i < 0) {
+        return Err(out());
+    }
+    match v.parse::<f64>() {
+        Ok(f) if f.is_finite() && !v.contains(|c: char| c.is_alphabetic() && c != 'e' && c != 'E') => {
+            let t = f.trunc();
+            if t < 0.0 || t >= 1.8446744073709552e19 {
+                Err(out())
+            } else if t >= 9.223372036854775807e18 {
+                unsigned_long(&format!("{t:.0}"))
+            } else {
+                Ok(t as i64)
+            }
+        }
+        _ => Err(EsError::illegal(format!("For input string: \"{v}\""))),
+    }
+}
+
+/// Cap on the distinct keys of `flattened` / `rank_features` fields an index keeps in its mapping.
+const MAX_FLATTENED_KEYS: usize = 100_000;
+
 #[derive(Clone, Debug)]
 pub struct PendingDoc {
     pub id: String,
@@ -1025,7 +1059,8 @@ impl Seg {
 
     fn save_text(&self, col: u32, t: &TextField) -> EsResult<()> {
         let p = self.text_path(col);
-        let tmp = format!("{p}.tmp");
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let tmp = format!("{p}.{}.tmp", TMP_SEQ.fetch_add(1, Ordering::Relaxed));
         let b = t.to_bytes()?;
         let mut w = self.storage.create(&tmp)?;
         w.write_all(&b)?;
@@ -1310,7 +1345,7 @@ fn json_f64(v: &J) -> Option<f64> {
 /// Date → epoch milliseconds. ISO-8601 (date, date-time, zone) and epoch_millis are supported.
 pub fn parse_date(v: &J) -> Option<i64> {
     match v {
-        J::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
+        J::Number(n) => n.as_i64().or_else(|| n.as_f64().filter(|f| f.abs() < 9.2e18).map(|f| f as i64)),
         J::String(s) => parse_date_str(s),
         _ => None,
     }
@@ -1325,11 +1360,11 @@ pub fn parse_date_as(v: &J, format: &str) -> Option<i64> {
     let formats: Vec<&str> = format.split("||").map(str::trim).collect();
     match v {
         J::Number(n) => {
-            let x = n.as_i64().or_else(|| n.as_f64().map(|f| f as i64))?;
+            let x = n.as_i64().or_else(|| n.as_f64().filter(|f| f.abs() < 9.2e18).map(|f| f as i64))?;
             if formats.contains(&"epoch_millis") {
                 Some(x)
             } else if formats.contains(&"epoch_second") {
-                Some(x * 1000)
+                x.checked_mul(1000)
             } else {
                 None
             }
@@ -1353,6 +1388,9 @@ pub fn parse_date_as(v: &J, format: &str) -> Option<i64> {
 
 pub fn parse_date_str(s: &str) -> Option<i64> {
     let s = s.trim();
+    if !s.is_ascii() {
+        return None; // (the fixed byte offsets below need ASCII; no date format takes other characters)
+    }
     if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit() || b == b'-') && !s[1..].contains('-') {
         return s.parse().ok();
     }
@@ -1388,6 +1426,17 @@ pub fn parse_date_str(s: &str) -> Option<i64> {
             let om: i64 = rest[4..6].parse().ok()?;
             off = sign * (oh * 60 + om);
         }
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let month_days = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if !(1..=12).contains(&month)
+        || !(1..=month_days[(month - 1) as usize]).contains(&day)
+        || !(0..24).contains(&h)
+        || !(0..60).contains(&mi)
+        || !(0..60).contains(&sec)
+        || !(-18 * 60..=18 * 60).contains(&off)
+    {
+        return None;
     }
     // days since the epoch (days_from_civil algorithm)
     let y = if month <= 2 { year - 1 } else { year };
@@ -2097,10 +2146,7 @@ impl Index {
         for (key, values) in by_key {
             if key != root {
                 if self.mapping().get(&key).is_none() {
-                    self.mapping
-                        .write()
-                        .map_err(|_| EsError::new(500, "exception", "mapping lock"))?
-                        .flattened_key(&key, root)?;
+                    self.add_flattened_key(&key, root)?;
                 }
                 self.index_value(&key, &J::Array(values), out)?;
             }
@@ -2153,14 +2199,36 @@ impl Index {
             }
             let key = format!("{root}.{k}");
             if self.mapping().get(&key).is_none() {
-                self.mapping
-                    .write()
-                    .map_err(|_| EsError::new(500, "exception", "mapping lock"))?
-                    .flattened_key(&key, root)?;
+                self.add_flattened_key(&key, root)?;
             }
             self.index_value(&key, x, out)?;
         }
         Ok(())
+    }
+
+    /// Adds the hidden field of a `flattened` / `rank_features` key. These fields do not count against
+    /// `index.mapping.total_fields.limit` (as in ES), but they live in the mapping here, so their number is capped
+    /// to keep documents with random keys from growing it without bound.
+    fn add_flattened_key(&self, key: &str, root: &str) -> EsResult<()> {
+        let mut m = self
+            .mapping
+            .write()
+            .map_err(|_| EsError::new(500, "exception", "mapping lock"))?;
+        if m.get(key).is_some() {
+            return Ok(());
+        }
+        let limit = self
+            .settings
+            .read()
+            .map(|s| s.total_fields_limit)
+            .unwrap_or(1000)
+            .saturating_add(MAX_FLATTENED_KEYS);
+        if m.fields.len() >= limit {
+            return Err(EsError::illegal(format!(
+                "Limit of [{MAX_FLATTENED_KEYS}] distinct keys of flattened and rank_features fields has been exceeded while adding [{key}]"
+            )));
+        }
+        m.flattened_key(key, root)
     }
 
     fn index_value(&self, path: &str, v: &J, out: &mut ParsedDoc) -> EsResult<()> {
@@ -2462,7 +2530,7 @@ impl Index {
                             };
                             let unsigned = def.declared.as_deref() == Some("unsigned_long");
                             let n = match x {
-                                J::Number(n) if unsigned => n.as_i64().or_else(|| n.as_f64().map(|f| f.trunc() as i64)),
+                                J::Number(n) if unsigned => Some(unsigned_long(&n.to_string()).map_err(|e| fail(e))?),
                                 J::Number(n) => {
                                     let f = n.as_i64().map(|i| i as f64).or_else(|| n.as_f64()).unwrap_or(f64::NAN);
                                     let exact_long = n.as_i64().is_some();
@@ -2509,11 +2577,7 @@ impl Index {
                                             .or_else(|| v.parse::<f64>().ok().map(|f| f.trunc() as i64)),
                                     }
                                 }
-                                J::String(s) => s
-                                    .trim()
-                                    .parse::<i64>()
-                                    .ok()
-                                    .or_else(|| s.trim().parse::<f64>().ok().map(|f| f.trunc() as i64)),
+                                J::String(s) => Some(unsigned_long(s.trim()).map_err(|e| fail(e))?),
                                 _ => None,
                             };
                             Val::I(n.ok_or_else(|| bad(t.name()))?)
@@ -2956,7 +3020,8 @@ impl Index {
         for st in &snap.segs {
             if let Some(&r) = st.seg.id_map.get(id) {
                 if st.live(r) {
-                    return Ok(Some((st.seg.source(r)?, 0, 1)));
+                    let (version, seq_no) = st.seg.vers.get(r as usize).copied().unwrap_or((1, 0));
+                    return Ok(Some((st.seg.source(r)?, seq_no, version)));
                 }
             }
         }
@@ -2975,26 +3040,30 @@ impl Index {
     /// Flush the shard buffer into an unpublished segment (bounds memory when refresh_interval = -1).
     fn flush_locked(&self, w: &mut ShardWrite, shard_id: u32) -> EsResult<()> {
         // (callers hold the state settled: no batch is in flight, so every buffered number is in `pending`)
-        let pending = std::mem::take(&mut w.pending);
         let base = w.base;
+        // live versions from the buffer (last write per _id)
+        let keep: Vec<usize> = (0..w.pending.len())
+            .filter(|&i| {
+                matches!(w.ids.get(w.pending[i].id.as_str()), Some(IdEntry { loc: Some(Loc::Pending(j)), .. }) if *j as usize == base as usize + i)
+            })
+            .collect();
+        // the segment is built before the buffer is cleared: on a storage error the buffer and its numbers stay
+        let built = if keep.is_empty() {
+            None
+        } else {
+            let seg_id = self.next_seg.fetch_add(1, Ordering::SeqCst);
+            let (seg, order) = self.build_segment(shard_id, seg_id, keep.iter().map(|i| &w.pending[*i]).collect())?;
+            Some((seg_id, seg, order))
+        };
+        let pending = std::mem::take(&mut w.pending);
         w.base = 0;
         w.pending_bytes = 0;
         w.sync_pending();
-        // live versions from the buffer (last write per _id)
-        let mut keep: Vec<PendingDoc> = Vec::with_capacity(pending.len());
-        for (i, p) in pending.into_iter().enumerate() {
-            if matches!(w.ids.get(p.id.as_str()), Some(IdEntry { loc: Some(Loc::Pending(j)), .. }) if *j as usize == base as usize + i)
-            {
-                keep.push(p);
-            }
-        }
-        if keep.is_empty() {
+        let Some((seg_id, seg, order)) = built else {
             return Ok(());
-        }
-        let seg_id = self.next_seg.fetch_add(1, Ordering::SeqCst);
-        let (seg, order) = self.build_segment(shard_id, seg_id, keep.iter().collect())?;
+        };
         for (row, pi) in order.iter().enumerate() {
-            let p = &keep[*pi];
+            let p = &pending[keep[*pi]];
             w.ids.insert(
                 p.id.clone().into_boxed_str(),
                 IdEntry {
@@ -3044,6 +3113,15 @@ impl Index {
             .map_err(|_| EsError::new(500, "exception", "shard lock"))?;
         w.inflight.retain(|(s, _, _)| *s != start);
         PENDING_TOTAL.fetch_sub(bytes, Ordering::Relaxed);
+        if built.is_err() && start + pending.len() as u32 == w.base {
+            // the segment could not be written: the batch goes back in front of the buffer with its numbers
+            let mut back: Vec<PendingDoc> = pending.iter().cloned().collect();
+            back.append(&mut w.pending);
+            w.pending = back;
+            w.base = start;
+            w.pending_bytes += bytes;
+            w.sync_pending();
+        }
         let out = built.map(|b| {
             if let Some((seg_id, seg, order)) = b {
                 for (row, k) in order.iter().enumerate() {
@@ -3091,11 +3169,12 @@ impl Index {
             return Ok(());
         }
         self.flush_locked(&mut w, shard.id)?;
-        w.published_seq = w.next_seq.saturating_sub(1);
-        let deletes = std::mem::take(&mut w.pending_deletes);
+        let published = w.next_seq.saturating_sub(1);
+        // (the buffered state is cleared only once the manifest is written: a storage error keeps it)
+        let deletes = w.pending_deletes.clone();
         let cur = shard.snapshot();
         let mut segs = cur.segs.clone();
-        segs.extend(std::mem::take(&mut w.flushed));
+        segs.extend(w.flushed.iter().cloned());
         // deletes in published segments
         let mut by_seg: HashMap<u64, Vec<u32>> = HashMap::new();
         for (s, r) in deletes {
@@ -3109,9 +3188,12 @@ impl Index {
             }
         }
         segs.retain(|s| s.live_count() > 0);
-        w.dirty = false;
         // manifest — before swapping the snapshot: deleting old files (segment Drop) does not get ahead of it
-        self.write_local_manifest(shard.id, &segs, w.published_seq)?;
+        self.write_local_manifest(shard.id, &segs, published)?;
+        w.published_seq = published;
+        w.pending_deletes.clear();
+        w.flushed.clear();
+        w.dirty = false;
         let snap = Arc::new(ShardSnapshot::new(segs, cur.version + 1));
         *shard
             .snap
@@ -3821,18 +3903,26 @@ impl Index {
             if !only(shard.id) {
                 continue;
             }
-            let mut w = shard
-                .write
-                .lock()
-                .map_err(|_| EsError::new(500, "exception", "shard lock"))?;
-            let cur = shard.snapshot();
-            let need = cur.segs.len() > max.max(1) || cur.segs.iter().any(|s| s.deletes.is_some()) && max == 1;
-            if !need || cur.segs.is_empty() {
-                continue;
+            // the merge runs without the shard lock (writes and realtime GETs go on); the lock is taken only to
+            // publish it. A background merge that replaced a source meanwhile makes the commit fail: start over.
+            loop {
+                let cur = shard.snapshot();
+                let need = cur.segs.len() > max.max(1) || cur.segs.iter().any(|s| s.deletes.is_some()) && max == 1;
+                if !need || cur.segs.is_empty() {
+                    break;
+                }
+                let sources: Vec<SegState> = cur.segs.to_vec();
+                drop(cur);
+                let seg_id = self.next_seg.fetch_add(1, Ordering::SeqCst);
+                let merged = self.merge_segments(shard.id, seg_id, &sources)?;
+                let mut w = shard
+                    .write
+                    .lock()
+                    .map_err(|_| EsError::new(500, "exception", "shard lock"))?;
+                if self.commit_merge(shard, &mut w, &sources, merged, seg_id)? {
+                    break;
+                }
             }
-            let seg_id = self.next_seg.fetch_add(1, Ordering::SeqCst);
-            let merged = self.merge_segments(shard.id, seg_id, &cur.segs)?;
-            self.commit_merge(shard, &mut w, &cur.segs, merged, seg_id)?;
         }
         Ok(())
     }
@@ -4229,7 +4319,7 @@ impl Catalog {
                 .collect();
             let target = match (w.first(), m.len()) {
                 (Some(x), _) => (*x).clone(),
-                (None, 1) => m.keys().next().cloned().unwrap_or_default(),
+                (None, 1) if m.values().all(|a| a.is_write.is_none()) => m.keys().next().cloned().unwrap_or_default(),
                 _ => {
                     return Err(EsError::illegal(format!(
                         "no write index is defined for alias [{name}]. The write index may be explicitly disabled using is_write_index=false or the alias points to multiple indices without one being designated as a write index"
@@ -4344,7 +4434,11 @@ impl StructCache {
             return Ok(v);
         }
         self.misses.fetch_add(1, Ordering::Relaxed);
-        let (v, w) = f()?;
+        let built = f();
+        if built.is_err() {
+            self.building.lock().unwrap_or_else(|p| p.into_inner()).remove(&k);
+        }
+        let (v, w) = built?;
         let v = Arc::new(v);
         {
             let mut g = self.map.lock().unwrap_or_else(|p| p.into_inner());
@@ -4724,6 +4818,9 @@ impl Index {
                 let mut doc = self.parse_doc(&v)?;
                 doc.routing = routing;
                 let mut w = sh.lock_settled()?;
+                if w.ids.get(id.as_str()).is_some_and(|e| e.seq_no >= *seq_no) {
+                    return Ok(()); // a stale (retried or reordered) operation: the newer one stays, as in ES
+                }
                 if let Some(IdEntry {
                     loc: Some(Loc::Seg(s, r)),
                     ..
@@ -4760,6 +4857,9 @@ impl Index {
             }
             ReplicaOp::Delete { id, seq_no, version } => {
                 let mut w = sh.lock_settled()?;
+                if w.ids.get(id.as_str()).is_some_and(|e| e.seq_no >= *seq_no) {
+                    return Ok(()); // a stale (retried or reordered) operation: the newer one stays, as in ES
+                }
                 if let Some(IdEntry {
                     loc: Some(Loc::Seg(s, r)),
                     ..
@@ -4823,7 +4923,8 @@ impl Index {
             let raw = self.storage.read_at(&path, 0, size as usize)?;
             let m: J = serde_json::from_slice(&raw)
                 .map_err(|e| EsError::new(500, "corrupt_index_exception", e.to_string()))?;
-            let files: Vec<SegFile> = serde_json::from_value(m["segs"].clone()).unwrap_or_default();
+            let files: Vec<SegFile> = serde_json::from_value(m["segs"].clone())
+                .map_err(|e| EsError::new(500, "corrupt_index_exception", format!("{path}: {e}")))?;
             let mut segs = Vec::new();
             for f in files {
                 let del = match &f.deletes {
@@ -5126,4 +5227,28 @@ fn histogram_check(def: &FieldDef, values: &[&J]) -> EsResult<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod audit_value_tests {
+    use super::*;
+
+    #[test]
+    fn unsigned_long_range() {
+        assert_eq!(unsigned_long("5").unwrap(), 5);
+        assert_eq!(unsigned_long("5.9").unwrap(), 5);
+        assert!(unsigned_long("-5").is_err());
+        assert!(unsigned_long("18446744073709551615").is_err());
+        assert!(unsigned_long("18446744073709551616").is_err());
+        assert!(unsigned_long("abc").is_err());
+    }
+
+    #[test]
+    fn date_fields_in_range() {
+        assert!(parse_date_str("2024-02-29T23:59:59Z").is_some());
+        assert_eq!(parse_date_str("2024-13-45T99:99"), None);
+        assert_eq!(parse_date_str("2023-02-29"), None);
+        assert_eq!(parse_date_str("2024-01-01\u{e9}"), None);
+        assert_eq!(parse_date_as(&serde_json::json!(i64::MAX / 10), "epoch_second"), None);
+    }
 }

@@ -174,10 +174,12 @@ enum T {
     Op(String),
 }
 
-fn lex(s: &str) -> EsResult<Vec<T>> {
+/// The tokens of a script, and for each token whether it is an integer literal (`2`, `3L`, not `2.0`).
+fn lex(s: &str) -> EsResult<(Vec<T>, Vec<bool>)> {
     let c: Vec<char> = s.chars().collect();
     let mut i = 0;
     let mut out = Vec::new();
+    let mut ints = Vec::new();
     while i < c.len() {
         let ch = c[i];
         if ch.is_whitespace() {
@@ -194,10 +196,14 @@ fn lex(s: &str) -> EsResult<Vec<T>> {
                 i += 1;
             }
             let txt: String = c[st..i].iter().collect();
+            let mut int = !txt.contains(['.', 'e', 'E']);
             // type suffixes (1L, 2.0d, 3f)
             if i < c.len() && matches!(c[i], 'L' | 'l' | 'd' | 'D' | 'f' | 'F') {
+                int &= matches!(c[i], 'L' | 'l');
                 i += 1;
             }
+            ints.resize(out.len(), false);
+            ints.push(int);
             out.push(T::Num(txt.parse().map_err(|_| {
                 EsError::new(400, "script_exception", format!("compile error: bad number [{txt}]"))
             })?));
@@ -207,6 +213,9 @@ fn lex(s: &str) -> EsResult<Vec<T>> {
             let st = i;
             while i < c.len() && c[i] != q {
                 i += 1;
+            }
+            if i >= c.len() {
+                return Err(EsError::new(400, "script_exception", "compile error: unterminated string literal"));
             }
             out.push(T::Str(c[st..i].iter().collect()));
             i += 1;
@@ -233,11 +242,14 @@ fn lex(s: &str) -> EsResult<Vec<T>> {
             }
         }
     }
-    Ok(out)
+    ints.resize(out.len(), false);
+    Ok((out, ints))
 }
 
 struct Parser {
     t: Vec<T>,
+    /// which tokens are integer literals
+    ints: Vec<bool>,
     i: usize,
     /// current recursion depth of the parser (parentheses, unary operators, casts, ternaries, call arguments)
     depth: usize,
@@ -324,8 +336,25 @@ impl Parser {
         }
         Ok((c, hc))
     }
+    /// Whether the expression just parsed from token `start` has an integer type: an integer literal (maybe
+    /// negated), an `(int)` / `(long)` cast, or integer arithmetic (both wrapped in `__trunc`).
+    fn int_typed(&self, e: &E, start: usize) -> bool {
+        // the `expression` language computes in doubles only
+        if self.expression {
+            return false;
+        }
+        let literal = |k: usize| self.ints.get(k) == Some(&true);
+        match e {
+            E::Num(_) => self.i == start + 1 && literal(start),
+            E::Un('-', x) if matches!(**x, E::Num(_)) => self.i == start + 2 && literal(start + 1),
+            E::Call(f, _) => f == "__trunc",
+            _ => false,
+        }
+    }
     fn bin(&mut self, min: u8) -> EsResult<Parsed> {
+        let start = self.i;
         let (mut lhs, mut h) = self.unary()?;
+        let mut lhs_int = self.int_typed(&lhs, start);
         while let Some(T::Op(o)) = self.t.get(self.i) {
             let Some(op) = Op::parse(o) else { break };
             let p = op.prec();
@@ -334,8 +363,21 @@ impl Parser {
                 break;
             }
             self.i += 1;
+            let rstart = self.i;
             let (rhs, hr) = self.bin(p)?;
+            let rhs_int = self.int_typed(&rhs, rstart);
             (lhs, h) = node(E::Bin(op, Box::new(lhs), Box::new(rhs)), 1 + h.max(hr))?;
+            // integer arithmetic stays integer, and integer division truncates toward zero, as in Java
+            lhs_int = lhs_int && rhs_int && matches!(op, Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem);
+            // (sums, differences and products of integers are already whole: only division truncates)
+            if lhs_int && matches!(op, Op::Div | Op::Rem) {
+                (lhs, h) = node(E::Call("__trunc".to_string(), vec![lhs]), h + 1)?;
+            }
+        }
+        // mark a whole integer expression once, so that a later division by it (`(a + b) / 2`) truncates
+        // (one extra frame per parenthesised group, not counted toward the height limit)
+        if lhs_int && matches!(lhs, E::Bin(..)) {
+            lhs = E::Call("__trunc".to_string(), vec![lhs]);
         }
         Ok((lhs, h))
     }
@@ -438,8 +480,11 @@ impl Parser {
             // type cast: (double) x, (int) x
             if let (Some(T::Id(t)), Some(T::Op(c))) = (self.t.get(self.i), self.t.get(self.i + 1)) {
                 if c == ")" && matches!(t.as_str(), "double" | "float" | "int" | "long" | "def" | "List") {
+                    let int = matches!(t.as_str(), "int" | "long");
                     self.i += 2;
-                    return self.unary();
+                    let (x, h) = self.unary()?;
+                    // a cast to an integer type truncates toward zero
+                    return if int { node(E::Call("__trunc".to_string(), vec![x]), h + 1) } else { Ok((x, h)) };
                 }
             }
             let e = self.expr()?;
@@ -641,12 +686,13 @@ pub fn compile_lang(src: &str, expression: bool) -> EsResult<Program> {
             src.len()
         )));
     }
-    let mut t = lex(src)?;
+    let (mut t, ints) = lex(src)?;
     while matches!(t.last(), Some(T::Op(o)) if o == ";") {
         t.pop();
     }
     let mut p = Parser {
         t,
+        ints,
         i: 0,
         depth: 0,
         expression,
@@ -996,6 +1042,7 @@ enum Math {
     Round,
     Floor,
     Ceil,
+    Trunc,
 }
 
 fn fast_node(e: &E, p: &HashMap<String, Val>, cols: &dyn Fn(&str) -> Option<FastCol>, depth: usize) -> Option<F> {
@@ -1033,6 +1080,7 @@ fn fast_node(e: &E, p: &HashMap<String, Val>, cols: &dyn Fn(&str) -> Option<Fast
                 "round" => Math::Round,
                 "floor" => Math::Floor,
                 "ceil" => Math::Ceil,
+                "__trunc" => Math::Trunc,
                 _ => return None,
             };
             let a = args
@@ -1143,6 +1191,7 @@ fn vec_ev(f: &F, rows: &[u32], score: &[f64], ok: &mut [bool]) -> Vec<f64> {
                     Math::Round => (*v + 0.5).floor(),
                     Math::Floor => v.floor(),
                     Math::Ceil => v.ceil(),
+                    Math::Trunc => v.trunc(),
                 };
             }
             x
@@ -1201,6 +1250,7 @@ fn fast_ev(f: &F, r: usize, score: f64) -> Option<f64> {
                 Math::Round => (a[0] + 0.5).floor(),
                 Math::Floor => a[0].floor(),
                 Math::Ceil => a[0].ceil(),
+                Math::Trunc => a[0].trunc(),
             }
         }
     })
@@ -1293,6 +1343,7 @@ fn ev(e: &E, p: &HashMap<String, Val>, doc: &dyn DocView) -> EsResult<Val> {
                 "round" => (g(0) + 0.5).floor(),
                 "floor" => g(0).floor(),
                 "ceil" => g(0).ceil(),
+                "__trunc" => g(0).trunc(),
                 other => return Err(unsupported(&format!("Math.{other}"))),
             })
         }
@@ -1302,6 +1353,19 @@ fn ev(e: &E, p: &HashMap<String, Val>, doc: &dyn DocView) -> EsResult<Val> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn integer_semantics() {
+        let (p, none) = (HashMap::new(), NoDoc);
+        let ev = |src: &str| compile(src).unwrap().eval(&p, &none).unwrap();
+        assert_eq!(ev("7 / 2"), Val::Num(3.0));
+        assert_eq!(ev("-7 / 2"), Val::Num(-3.0));
+        assert_eq!(ev("7.0 / 2"), Val::Num(3.5));
+        assert_eq!(ev("(int) 2.7"), Val::Num(2.0));
+        assert_eq!(ev("(1 + 2 * 3) / 2 + 0.5"), Val::Num(3.5));
+        assert_eq!(compile_lang("7 / 2", true).unwrap().eval(&p, &none).unwrap(), Val::Num(3.5));
+        assert!(compile("doc['f").is_err());
+    }
+
     #[test]
     fn painless_subset() {
         let mut p = HashMap::new();

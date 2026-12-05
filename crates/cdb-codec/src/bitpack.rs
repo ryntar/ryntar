@@ -28,6 +28,7 @@ pub fn pack(values: &[u64], width: u32, out: &mut Vec<u8>) {
     let buf = &mut out[start..];
     let mut bit = 0usize;
     for &v in values {
+        debug_assert!(width >= 64 || v >> width == 0, "value wider than pack width");
         let o = bit >> 3;
         let s = (bit & 7) as u32;
         let cur = u64::from_le_bytes([

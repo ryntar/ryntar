@@ -165,7 +165,11 @@ impl AutoDef {
     pub fn missing_value(&self, ty: Option<&FType>) -> EsResult<Option<i64>> {
         Ok(match (&self.missing, ty) {
             (None, _) => None,
-            (Some(J::Number(n)), _) => Some(n.as_i64().unwrap_or_else(|| n.as_f64().unwrap_or(0.0) as i64)),
+            (Some(J::Number(n)), _) => Some(match (n.as_i64(), n.as_f64()) {
+                (Some(i), _) => i,
+                (None, Some(f)) if f.is_finite() && f.abs() < 9.2e18 => f as i64,
+                _ => return Err(EsError::illegal(format!("[missing] value [{n}] is out of range"))),
+            }),
             (Some(other), ty) => {
                 let format = match ty {
                     Some(FType::Date { format }) => Some(format.as_str()),

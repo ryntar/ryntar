@@ -156,6 +156,9 @@ pub fn required_role(method: &str, parts: &[&str]) -> Role {
         "_termvectors",
         "_terms_enum",
         "_search_shards",
+        "_query",
+        "_sql",
+        "_eql",
     ];
     const WRITE: &[&str] = &[
         "_bulk",
@@ -171,11 +174,25 @@ pub fn required_role(method: &str, parts: &[&str]) -> Role {
     if matches!(method, "GET" | "HEAD") {
         return Role::Read;
     }
-    // POST bodies for reads; DELETE closes a scroll or a point in time
-    if parts.iter().any(|p| READ_POST.contains(p)) {
+    // The endpoint is the first `_`-prefixed segment (index names cannot start with `_`; `_all` is an
+    // index expression). Later segments are user-chosen ids and names, so they never decide the role.
+    let Some(endpoint) = parts.iter().copied().find(|p| p.starts_with('_') && *p != "_all") else {
+        return Role::Admin;
+    };
+    if method == "DELETE" {
+        // DELETE closes a scroll or a point in time; deleting a document is a write
+        return match endpoint {
+            "_search" if parts.len() <= 3 && parts[0] == "_search" && parts.get(1) == Some(&"scroll") => Role::Read,
+            "_pit" if parts.len() == 1 => Role::Read,
+            "_doc" => Role::Write,
+            _ => Role::Admin,
+        };
+    }
+    // POST bodies for reads
+    if READ_POST.contains(&endpoint) {
         return Role::Read;
     }
-    if parts.iter().any(|p| WRITE.contains(p)) {
+    if WRITE.contains(&endpoint) {
         return Role::Write;
     }
     Role::Admin
@@ -278,6 +295,16 @@ mod tests {
         assert_eq!(required_role("PUT", &["_snapshot", "r"]), Role::Admin);
         assert_eq!(required_role("POST", &["_aliases"]), Role::Admin);
         assert_eq!(required_role("POST", &["i", "_some_future_api"]), Role::Admin);
+        assert_eq!(required_role("DELETE", &["_search", "scroll", "abc"]), Role::Read);
+        assert_eq!(required_role("POST", &["_query"]), Role::Read);
+        // user-chosen ids and names never pick the role
+        assert_eq!(required_role("PUT", &["i", "_doc", "_search"]), Role::Write);
+        assert_eq!(required_role("DELETE", &["i", "_doc", "_count"]), Role::Write);
+        assert_eq!(required_role("PUT", &["_ingest", "pipeline", "_search"]), Role::Admin);
+        assert_eq!(required_role("PUT", &["_scripts", "_count"]), Role::Admin);
+        assert_eq!(required_role("DELETE", &["_index_template", "_search"]), Role::Admin);
+        assert_eq!(required_role("PUT", &["i", "_alias", "_search"]), Role::Admin);
+        assert_eq!(required_role("DELETE", &["i", "_search"]), Role::Admin);
     }
 
     #[test]

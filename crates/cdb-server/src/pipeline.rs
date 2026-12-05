@@ -228,6 +228,8 @@ fn moving_function(src: &str, params: Option<&J>) -> EsResult<MovFn> {
     let (name, args) = call
         .split_once('(')
         .and_then(|(n, rest)| rest.strip_suffix(')').map(|a| (n, a)))
+        // the closing parenthesis must end this call: `max(values)+min(values)` is not one call
+        .filter(|(_, a)| a.chars().try_fold(0i32, |d, c| Some(d + (c == '(') as i32 - (c == ')') as i32).filter(|d| *d >= 0)) == Some(0))
         .ok_or_else(|| EsError::parsing("[moving_fn] malformed script"))?;
     Ok(match name {
         "max" => MovFn::Max,

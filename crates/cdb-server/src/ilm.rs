@@ -107,6 +107,23 @@ fn validation(msg: String) -> EsError {
     )
 }
 
+/// ES parses `min_age` as a TimeValue when the policy is put.
+fn check_min_age(v: &J) -> EsResult<()> {
+    let text = match v {
+        J::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    let t = text.trim();
+    if t == "0" || t == "-1" || crate::util::parse_duration(t).is_some() {
+        return Ok(());
+    }
+    Err(EsError::new(
+        400,
+        "illegal_argument_exception",
+        format!("failed to parse setting [min_age] with value [{text}] as a time value: unit is missing or unrecognized"),
+    ))
+}
+
 /// Checks a policy and fills the defaults Elasticsearch prints.
 fn normalize(body: &J, raw: &[u8]) -> EsResult<J> {
     let unknown =
@@ -131,10 +148,9 @@ fn normalize(body: &J, raw: &[u8]) -> EsResult<J> {
                 for (name, phase) in v.as_object().into_iter().flatten() {
                     let po = phase.as_object().cloned().unwrap_or_default();
                     let mut ph = Map::new();
-                    ph.insert(
-                        "min_age".into(),
-                        po.get("min_age").cloned().unwrap_or_else(|| json!("0ms")),
-                    );
+                    let min_age = po.get("min_age").cloned().unwrap_or_else(|| json!("0ms"));
+                    check_min_age(&min_age)?;
+                    ph.insert("min_age".into(), min_age);
                     let Some(actions) = po.get("actions").and_then(|a| a.as_object()) else {
                         // (reported where the phase object ends)
                         let at = end_of(raw, name);
@@ -343,4 +359,16 @@ pub fn delete(srv: &Server, name: &str) -> EsResult<J> {
         return Err(not_found(name));
     }
     Ok(json!({"acknowledged": true}))
+}
+
+#[cfg(test)]
+mod min_age_tests {
+    use super::*;
+    #[test]
+    fn rejects_bad_min_age() {
+        assert!(check_min_age(&json!("30d")).is_ok());
+        assert!(check_min_age(&json!("0")).is_ok());
+        assert!(check_min_age(&json!("30 days")).is_err());
+        assert!(check_min_age(&json!(30)).is_err());
+    }
 }

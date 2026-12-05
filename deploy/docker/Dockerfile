@@ -15,7 +15,7 @@ COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target,id=ryntar-target-${TARGETARCH} \
     T=$([ "$TARGETARCH" = "amd64" ] && echo x86_64-unknown-linux-gnu || echo aarch64-unknown-linux-gnu) && \
-    cargo build --release -p cdb-server --target $T && \
+    cargo build --locked --release -p cdb-server --target $T && \
     cp target/$T/release/ryntar-server /ryntar-server
 
 FROM gcr.io/distroless/cc-debian12:nonroot

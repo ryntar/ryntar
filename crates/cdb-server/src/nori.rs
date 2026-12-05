@@ -82,7 +82,11 @@ impl UserDict {
                     i + 1
                 ));
             }
-            let lens: Vec<usize> = words.map(|w| w.encode_utf16().count()).collect();
+            let segs: Vec<&str> = words.collect();
+            if !segs.is_empty() && segs.concat() != word {
+                return Err(format!("Illegal user dictionary entry {line} - the segmentation ({}) does not match the surface form ({word})", segs.join(" ")));
+            }
+            let lens: Vec<usize> = segs.iter().map(|w| w.encode_utf16().count()).collect();
             entries.push((word.encode_utf16().collect(), lens));
         }
         Ok(UserDict { entries })
@@ -656,6 +660,12 @@ pub fn tokenize(text: &str, o: &Options, out: &mut Vec<Token>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_dict_segments_must_spell_the_word() {
+        assert!(UserDict::parse(&["abc x y z w".to_string()]).is_err());
+        assert!(UserDict::parse(&["abc ab c".to_string()]).is_ok());
+    }
 
     fn terms(s: &str, mode: Decompound, analyzer: bool) -> Vec<String> {
         let mut out = Vec::new();

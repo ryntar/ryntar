@@ -308,7 +308,11 @@ struct Parser<'a> {
     src: &'a str,
     toks: Vec<Lx>,
     i: usize,
+    /// expression nesting depth, bounded like ES's MAX_EXPRESSION_DEPTH
+    depth: usize,
 }
+
+const MAX_EXPRESSION_DEPTH: usize = 400;
 
 fn tok_text(src: &str, l: &Lx) -> String {
     match l.t {
@@ -603,7 +607,24 @@ impl<'a> Parser<'a> {
         }
         Ok(l)
     }
+    fn enter(&mut self) -> EsResult<()> {
+        self.depth += 1;
+        if self.depth > MAX_EXPRESSION_DEPTH {
+            return Err(parsing(
+                self.src,
+                self.peek().at,
+                format!("ESQL statement exceeded the maximum expression depth allowed ({MAX_EXPRESSION_DEPTH})"),
+            ));
+        }
+        Ok(())
+    }
     fn not(&mut self) -> EsResult<Node> {
+        self.enter()?;
+        let r = self.not_inner();
+        self.depth -= 1;
+        r
+    }
+    fn not_inner(&mut self) -> EsResult<Node> {
         let at = self.peek().at;
         if self.eat_kw("not") {
             let e = self.not()?;
@@ -677,6 +698,12 @@ impl<'a> Parser<'a> {
         Ok(l)
     }
     fn unary(&mut self) -> EsResult<Node> {
+        self.enter()?;
+        let r = self.unary_inner();
+        self.depth -= 1;
+        r
+    }
+    fn unary_inner(&mut self) -> EsResult<Node> {
         let at = self.peek().at;
         if self.eat_sym("-") {
             let e = self.unary()?;
@@ -1686,7 +1713,7 @@ fn eval(e: &E, row: &[V], w: &mut Warnings) -> V {
             _ => V::Null,
         },
         E::Neg(x) => match eval(x, row, w) {
-            V::I(i) => V::I(-i),
+            V::I(i) => i.checked_neg().map_or(V::Null, V::I),
             V::D(d) => V::D(-d),
             _ => V::Null,
         },
@@ -3185,6 +3212,7 @@ pub fn handle(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http:
         src: query,
         toks: lex(query)?,
         i: 0,
+        depth: 0,
     }
     .query()?;
     let p = plan(srv, query, cmds, o.get("filter").cloned())?;
@@ -3342,12 +3370,22 @@ mod tests {
     }
 
     #[test]
+    fn deep_nesting_is_a_parse_error() {
+        let q = format!("ROW x = {}1{}", "(".repeat(5000), ")".repeat(5000));
+        let e = Parser { src: &q, toks: lex(&q).unwrap(), i: 0, depth: 0 }.query().unwrap_err();
+        assert_eq!(e.status, 400);
+        let q = format!("ROW x = {}1", "- ".repeat(5000));
+        assert!(Parser { src: &q, toks: lex(&q).unwrap(), i: 0, depth: 0 }.query().is_err());
+    }
+
+    #[test]
     fn parse_errors() {
         let q = "FROM osmgeopoints | FOO x";
         let e = Parser {
             src: q,
             toks: lex(q).unwrap(),
             i: 0,
+            depth: 0,
         }
         .query()
         .unwrap_err();

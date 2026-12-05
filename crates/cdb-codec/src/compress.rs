@@ -13,7 +13,7 @@ pub fn wrap(codec: Compression, raw: &[u8], out: &mut Vec<u8>) {
         Compression::Zstd => zstd::bulk::compress(raw, 3).ok(),
     };
     match compressed {
-        Some(c) if c.len() + 5 < raw.len() - raw.len() / 20 => {
+        Some(c) if raw.len() <= MAX_RAW && c.len() + 5 < raw.len() - raw.len() / 20 => {
             out.push(codec as u8);
             out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
             out.extend_from_slice(&c);

@@ -18,6 +18,21 @@ use crate::index::Index;
 
 const MAX_QUERIES: usize = 10_000;
 
+/// Bound on the documents of one `percolate` query: each is indexed into the temporary index.
+const MAX_DOCUMENTS: usize = 10_000;
+
+/// Deletes the temporary index when percolation ends, also when it unwinds from a panic.
+struct TempIndex<'a> {
+    srv: &'a Server,
+    name: String,
+}
+
+impl Drop for TempIndex<'_> {
+    fn drop(&mut self) {
+        let _ = self.srv.delete_index(&self.name);
+    }
+}
+
 /// The name prefix of the temporary indices documents are percolated in.
 pub const TEMP_PREFIX: &str = ".percolate-";
 
@@ -188,13 +203,21 @@ pub fn rewrite(srv: &Server, target: &str, body: &J, slots: &mut Slots) -> EsRes
     let boost = o.get("boost").and_then(|b| b.as_f64()).unwrap_or(1.0);
     let docs: Vec<J> = match (o.get("document"), o.get("documents"), o.get("id")) {
         (Some(d), None, None) => vec![d.clone()],
-        (None, Some(J::Array(a)), None) => a.clone(),
+        (None, Some(J::Array(a)), None) => {
+            if a.len() > MAX_DOCUMENTS {
+                return Err(EsError::illegal(format!(
+                    "[percolate] query accepts at most [{MAX_DOCUMENTS}] documents but got [{}]",
+                    a.len()
+                )));
+            }
+            a.clone()
+        }
         (None, None, Some(id)) => {
             let index = o.get("index").and_then(|i| i.as_str()).unwrap_or(target);
             let id = id.as_str().map(String::from).unwrap_or_else(|| id.to_string());
             let (status, v) = srv.call(
                 "GET",
-                &format!("/{index}/_doc/{}", crate::util::url_encode(&id)),
+                &format!("/{}/_doc/{}", crate::util::url_encode(index), crate::util::url_encode(&id)),
                 vec![],
                 &J::Null,
             );
@@ -246,6 +269,7 @@ pub fn rewrite(srv: &Server, target: &str, body: &J, slots: &mut Slots) -> EsRes
         create["settings"]["index"]["analysis"] = analysis;
     }
     srv.create_index_inner(&temp, &create)?;
+    let guard = TempIndex { srv, name: temp.clone() };
     let result = (|| -> EsResult<J> {
         for (slot, d) in docs.iter().enumerate() {
             let (status, v) = srv.call("PUT", &format!("/{temp}/_doc/{slot}"), vec![], d);
@@ -299,7 +323,7 @@ pub fn rewrite(srv: &Server, target: &str, body: &J, slots: &mut Slots) -> EsRes
             .collect();
         Ok(json!({"bool": {"should": should, "minimum_should_match": 1}}))
     })();
-    let _ = srv.delete_index(&temp);
+    drop(guard);
     let mut q = result?;
     if let Some(n) = o.get("_name") {
         q = json!({"bool": {"must": [q], "_name": n}});

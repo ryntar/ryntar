@@ -229,6 +229,93 @@ pub struct Mapping {
     /// `nested` objects by path (empty for most mappings)
     #[serde(default)]
     pub nested: BTreeMap<String, NestedDef>,
+    /// root `date_detection` (ES default: true)
+    #[serde(default)]
+    pub date_detection: Option<bool>,
+    /// root `numeric_detection` (ES default: false)
+    #[serde(default)]
+    pub numeric_detection: Option<bool>,
+    /// root `dynamic_date_formats`
+    #[serde(default)]
+    pub dynamic_date_formats: Option<Vec<String>>,
+}
+
+/// ES's default `dynamic_date_formats`.
+const DEFAULT_DATE_FORMATS: [&str; 2] = ["strict_date_optional_time", "yyyy/MM/dd HH:mm:ss Z||yyyy/MM/dd Z"];
+
+/// A dynamic template condition that is a pattern or a list of patterns (ES 8+).
+fn template_patterns(v: Option<&J>) -> Option<Vec<String>> {
+    match v? {
+        J::String(s) => Some(vec![s.clone()]),
+        J::Array(a) => Some(a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()),
+        _ => Some(Vec::new()),
+    }
+}
+
+/// Checks a dynamic template the way ES does when the mapping is put.
+fn check_dynamic_template(name: &str, t: &J) -> EsResult<()> {
+    let bad = |msg: String| EsError::new(400, "mapper_parsing_exception", msg);
+    let o = t
+        .as_object()
+        .ok_or_else(|| bad(format!("Dynamic template [{name}] must be an object")))?;
+    for (k, v) in o {
+        match k.as_str() {
+            "match" | "unmatch" | "path_match" | "path_unmatch" | "match_mapping_type" | "unmatch_mapping_type" => {
+                let ok = v.is_string() || v.as_array().is_some_and(|a| a.iter().all(J::is_string));
+                if !ok {
+                    return Err(bad(format!(
+                        "Illegal dynamic template parameter: [{k}]: must be a string or a list of strings"
+                    )));
+                }
+            }
+            "match_pattern" => match v.as_str() {
+                Some("simple") => {}
+                Some("regex") => {
+                    for key in ["match", "unmatch"] {
+                        for p in template_patterns(o.get(key)).unwrap_or_default() {
+                            regex::Regex::new(&p).map_err(|e| {
+                                bad(format!("Pattern [{p}] of type [regex] is invalid. Cannot create dynamic template [{name}]: {e}"))
+                            })?;
+                        }
+                    }
+                }
+                _ => return Err(bad(format!("No matching pattern type found for [{v}]"))),
+            },
+            "mapping" => {}
+            "runtime" => {
+                return Err(EsError::illegal(format!(
+                    "dynamic template [{name}]: [runtime] dynamic templates are not supported by this server"
+                )))
+            }
+            _ => return Err(bad(format!("Illegal dynamic template parameter: [{k}]"))),
+        }
+    }
+    if !o.contains_key("mapping") {
+        return Err(bad(format!(
+            "template [{name}] must have either mapping or runtime set"
+        )));
+    }
+    Ok(())
+}
+
+/// Whether a dynamic template matches a new field.
+fn template_matches(t: &J, name: &str, path: &str, mtype: &str) -> bool {
+    let regex = t.get("match_pattern").and_then(|x| x.as_str()) == Some("regex");
+    let name_like = |p: &str| {
+        if regex {
+            regex::Regex::new(p).is_ok_and(|r| r.is_match(name))
+        } else {
+            crate::util::wildcard(p, name)
+        }
+    };
+    let any = |key: &str, f: &dyn Fn(&str) -> bool| template_patterns(t.get(key)).map(|ps| ps.iter().any(|p| f(p)));
+    let type_ok = |p: &str| p == "*" || p == mtype;
+    any("match_mapping_type", &type_ok).unwrap_or(true)
+        && !any("unmatch_mapping_type", &type_ok).unwrap_or(false)
+        && any("match", &name_like).unwrap_or(true)
+        && !any("unmatch", &name_like).unwrap_or(false)
+        && any("path_match", &|p: &str| crate::util::wildcard(p, path)).unwrap_or(true)
+        && !any("path_unmatch", &|p: &str| crate::util::wildcard(p, path)).unwrap_or(false)
 }
 
 /// A `nested` object: every element of its array is matched on its own.
@@ -1055,13 +1142,58 @@ impl Mapping {
             };
         }
         if let Some(t) = m.get("dynamic_templates").and_then(|t| t.as_array()) {
+            // ES merges by name: a template with a known name replaces it in place, new names are appended
+            let mut list = self.dynamic_templates.clone();
             for e in t {
                 if let Some(o) = e.as_object() {
                     for (k, v) in o {
-                        self.dynamic_templates.push((k.clone(), v.clone()));
+                        check_dynamic_template(k, v)?;
+                        match list.iter_mut().find(|(n, _)| n == k) {
+                            Some(slot) => slot.1 = v.clone(),
+                            None => list.push((k.clone(), v.clone())),
+                        }
                     }
                 }
             }
+            self.dynamic_templates = list;
+        }
+        for (key, slot) in [
+            ("date_detection", &mut self.date_detection),
+            ("numeric_detection", &mut self.numeric_detection),
+        ] {
+            if let Some(v) = m.get(key) {
+                *slot = match v {
+                    J::Bool(b) => Some(*b),
+                    J::String(s) if s == "true" || s == "false" => Some(s == "true"),
+                    _ => {
+                        return Err(EsError::new(
+                            400,
+                            "mapper_parsing_exception",
+                            format!("Failed to parse value [{v}] as only [true] or [false] are allowed."),
+                        ))
+                    }
+                };
+            }
+        }
+        if let Some(v) = m.get("dynamic_date_formats") {
+            let list: Vec<String> = match v {
+                J::String(s) => vec![s.clone()],
+                J::Array(a) => a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect(),
+                _ => Vec::new(),
+            };
+            if list.is_empty() {
+                return Err(EsError::new(
+                    400,
+                    "mapper_parsing_exception",
+                    format!("Invalid format: [{v}]: expected string or array of strings"),
+                ));
+            }
+            for f in &list {
+                for p in f.split("||") {
+                    crate::datemath::check_format(p.trim()).map_err(|e| EsError::new(400, "mapper_parsing_exception", e))?;
+                }
+            }
+            self.dynamic_date_formats = Some(list);
         }
         if let Some(meta) = m.get("_meta") {
             self.meta = Some(meta.clone()).filter(|x| !x.is_null());
@@ -1098,7 +1230,27 @@ impl Mapping {
             }
             Dynamic::True => {}
         }
+        let formats: Vec<String> = match &self.dynamic_date_formats {
+            Some(f) => f.clone(),
+            None => DEFAULT_DATE_FORMATS.iter().map(|f| f.to_string()).collect(),
+        };
+        let mut date_format: Option<String> = None;
         let mtype = match v {
+            J::String(s) if self.date_detection != Some(false) => {
+                match crate::datemath::detect_date_format(&formats, s) {
+                    Some(f) => {
+                        date_format = Some(f.to_string());
+                        "date"
+                    }
+                    None if self.numeric_detection == Some(true) && s.trim().parse::<i64>().is_ok() => "long",
+                    None if self.numeric_detection == Some(true) && s.trim().parse::<f64>().is_ok_and(f64::is_finite) => "double",
+                    None => "string",
+                }
+            }
+            J::String(s) if self.numeric_detection == Some(true) && s.trim().parse::<i64>().is_ok() => "long",
+            J::String(s) if self.numeric_detection == Some(true) && s.trim().parse::<f64>().is_ok_and(f64::is_finite) => {
+                "double"
+            }
             J::String(_) => "string",
             J::Bool(_) => "boolean",
             J::Number(n) if n.is_f64() => "double",
@@ -1108,23 +1260,7 @@ impl Mapping {
         };
         let name = path.rsplit('.').next().unwrap_or(path);
         for (_, t) in self.dynamic_templates.clone() {
-            let ok_type = t
-                .get("match_mapping_type")
-                .and_then(|x| x.as_str())
-                .is_none_or(|x| x == "*" || x == mtype);
-            let ok_name = t
-                .get("match")
-                .and_then(|x| x.as_str())
-                .is_none_or(|p| crate::util::wildcard(p, name));
-            let ok_path = t
-                .get("path_match")
-                .and_then(|x| x.as_str())
-                .is_none_or(|p| crate::util::wildcard(p, path));
-            let ok_un = t
-                .get("unmatch")
-                .and_then(|x| x.as_str())
-                .is_none_or(|p| !crate::util::wildcard(p, name));
-            if ok_type && ok_name && ok_path && ok_un {
+            if template_matches(&t, name, path, mtype) {
                 if let Some(m) = t.get("mapping") {
                     let mut m = m.clone();
                     if let Some(o) = m.as_object_mut() {
@@ -1156,6 +1292,14 @@ impl Mapping {
                     path,
                     json!({"type": "text", "fields": {"keyword": {"type": "keyword", "ignore_above": 256}}}),
                 )?;
+            }
+            "date" => {
+                // (the first default format is the date field's own default)
+                let def = match date_format.as_deref() {
+                    Some(f) if f != DEFAULT_DATE_FORMATS[0] => json!({"type": "date", "format": f}),
+                    _ => json!({"type": "date"}),
+                };
+                self.merge_flat(path, def)?
             }
             "boolean" => self.merge_flat(path, json!({"type": "boolean"}))?,
             "double" => self.merge_flat(path, json!({"type": "float"}))?,
@@ -1299,6 +1443,15 @@ impl Mapping {
                     "false".into()
                 }),
             );
+        }
+        if let Some(b) = self.date_detection {
+            m.insert("date_detection".into(), J::Bool(b));
+        }
+        if let Some(b) = self.numeric_detection {
+            m.insert("numeric_detection".into(), J::Bool(b));
+        }
+        if let Some(f) = &self.dynamic_date_formats {
+            m.insert("dynamic_date_formats".into(), json!(f));
         }
         if !self.dynamic_templates.is_empty() {
             m.insert(
@@ -1560,4 +1713,28 @@ impl Settings {
 /// The `index.lifecycle.*` settings (see `ilmrun`).
 fn lifecycle_check(flat: &BTreeMap<String, J>) -> EsResult<()> {
     crate::ilmrun::check_settings(flat)
+}
+
+#[cfg(test)]
+mod dynamic_tests {
+    use super::*;
+
+    #[test]
+    fn date_detection_and_template_merge() {
+        let mut m = Mapping::from_json(&json!({
+            "dynamic_templates": [{"a": {"match": ["x*", "y*"], "mapping": {"type": "keyword"}}}]
+        }))
+        .unwrap();
+        m.dynamic_field("d", &json!("2015-01-01")).unwrap();
+        assert!(matches!(m.get("d").unwrap().ty, FType::Date { .. }));
+        m.dynamic_field("s", &json!("hello")).unwrap();
+        assert!(!matches!(m.get("s").unwrap().ty, FType::Keyword { .. } | FType::Date { .. }));
+        m.dynamic_field("y1", &json!("hello")).unwrap();
+        m.update(&json!({"dynamic_templates": [{"a": {"match": "z*", "mapping": {"type": "keyword"}}}]}))
+            .unwrap();
+        assert_eq!(m.dynamic_templates.len(), 1);
+        assert!(m
+            .update(&json!({"dynamic_templates": [{"b": {"match_pattern": "bogus", "mapping": {}}}]}))
+            .is_err());
+    }
 }

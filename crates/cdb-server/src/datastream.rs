@@ -345,7 +345,7 @@ fn next_name(old: &str) -> EsResult<String> {
         return Err(bad());
     }
     let n: u64 = n.parse().map_err(|_| bad())?;
-    Ok(format!("{prefix}-{:06}", n + 1))
+    Ok(format!("{prefix}-{:06}", n.checked_add(1).ok_or_else(bad)?))
 }
 
 /// `POST <alias>/_rollover[/<new_index>]`: a new index takes over the alias (as its write index when the

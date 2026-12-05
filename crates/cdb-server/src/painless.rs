@@ -17,6 +17,12 @@ use std::rc::Rc;
 /// Statements a script may execute (the loop counter of Painless, applied to the whole script).
 const MAX_STEPS: u64 = 1_000_000;
 const MAX_DEPTH: usize = 200;
+/// Limits on the values a script builds: nesting of lists and maps, length of a string or collection,
+/// and the size of a value as JSON (so a script cannot exhaust memory by doubling a string or list).
+const MAX_VALUE_DEPTH: usize = 1_000;
+const MAX_STRING_LEN: usize = 10 * 1024 * 1024;
+const MAX_COLLECTION_LEN: usize = 1_000_000;
+const MAX_VALUE_BYTES: usize = 100 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub enum V {
@@ -46,21 +52,69 @@ impl V {
         }
     }
 
+    /// The value as JSON; a value [`V::checked_json`] refuses (self-referencing, too deep or too large) is
+    /// null here. Scripts refuse such values before they leave [`Program::run`].
     pub fn to_json(&self) -> J {
-        match self {
+        self.checked_json().unwrap_or(J::Null)
+    }
+
+    /// The value as JSON, or an error for a list or map that contains itself, nests too deeply or is too large.
+    pub fn checked_json(&self) -> EsResult<J> {
+        let mut budget = MAX_VALUE_BYTES;
+        self.json_in(&mut Vec::new(), &mut budget)
+    }
+
+    fn json_in(&self, path: &mut Vec<*const ()>, budget: &mut usize) -> EsResult<J> {
+        let mut spend = |n: usize| -> EsResult<()> {
+            *budget = budget
+                .checked_sub(n)
+                .ok_or_else(|| err(format!("value is larger than the limit of [{MAX_VALUE_BYTES}] bytes")))?;
+            Ok(())
+        };
+        let enter = |ptr: *const (), path: &mut Vec<*const ()>| -> EsResult<()> {
+            if path.contains(&ptr) {
+                return Err(err("Iterable object is self-referencing itself"));
+            }
+            if path.len() >= MAX_VALUE_DEPTH {
+                return Err(err(format!("value is nested deeper than [{MAX_VALUE_DEPTH}] levels")));
+            }
+            path.push(ptr);
+            Ok(())
+        };
+        Ok(match self {
             V::Null => J::Null,
             V::Bool(b) => J::Bool(*b),
             V::Int(i) => J::from(*i),
             V::Num(x) => serde_json::Number::from_f64(*x).map(J::Number).unwrap_or(J::Null),
-            V::Str(s) => J::String(s.to_string()),
-            V::List(l) => J::Array(l.borrow().iter().map(V::to_json).collect()),
-            V::Map(m) => J::Object(
-                m.borrow()
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.to_json()))
-                    .collect::<Map<_, _>>(),
-            ),
-        }
+            V::Str(s) => {
+                spend(s.len() + 2)?;
+                J::String(s.to_string())
+            }
+            V::List(l) => {
+                enter(Rc::as_ptr(l) as *const (), path)?;
+                let l = l.borrow();
+                spend(l.len() + 2)?;
+                let mut out = Vec::with_capacity(l.len());
+                for x in l.iter() {
+                    out.push(x.json_in(path, budget)?);
+                }
+                path.pop();
+                J::Array(out)
+            }
+            V::Map(m) => {
+                enter(Rc::as_ptr(m) as *const (), path)?;
+                let m = m.borrow();
+                let mut out = Map::new();
+                for (k, v) in m.iter() {
+                    *budget = budget
+                        .checked_sub(k.len() + 4)
+                        .ok_or_else(|| err(format!("value is larger than the limit of [{MAX_VALUE_BYTES}] bytes")))?;
+                    out.insert(k.clone(), v.json_in(path, budget)?);
+                }
+                path.pop();
+                J::Object(out)
+            }
+        })
     }
 
     pub fn list(items: Vec<V>) -> V {
@@ -568,8 +622,12 @@ impl Parser {
 
     fn binary(&mut self, min: u8) -> EsResult<Expr> {
         let mut lhs = self.unary()?;
+        // every operator applied in this loop makes the (left-deep) tree one level taller
+        let mut chain = 0;
         loop {
             if self.is_id("instanceof") {
+                self.deeper()?;
+                chain += 1;
                 self.i += 1;
                 let ty = self.ident()?;
                 lhs = Expr::InstanceOf(Box::new(lhs), ty);
@@ -588,6 +646,8 @@ impl Parser {
             if prec <= min {
                 break;
             }
+            self.deeper()?;
+            chain += 1;
             self.i += 1;
             let rhs = self.binary(prec)?;
             lhs = match op {
@@ -598,6 +658,7 @@ impl Parser {
                 op => Expr::Bin(op, Box::new(lhs), Box::new(rhs)),
             };
         }
+        self.depth -= chain;
         Ok(lhs)
     }
 
@@ -635,7 +696,13 @@ impl Parser {
             }
         }
         let mut e = self.primary()?;
+        // each postfix (`.f`, `[i]`, `()`, `++`) nests the expression one level deeper
+        let mut chain = 0;
         loop {
+            if [".", "?.", "[", "++", "--"].iter().any(|op| self.is(op)) {
+                self.deeper()?;
+                chain += 1;
+            }
             if self.is(".") || self.is("?.") {
                 let safe = self.is("?.");
                 self.i += 1;
@@ -658,6 +725,7 @@ impl Parser {
                 break;
             }
         }
+        self.depth -= chain;
         Ok(e)
     }
 
@@ -833,23 +901,44 @@ fn as_index(v: &V, len: usize) -> EsResult<usize> {
 }
 
 fn equal(a: &V, b: &V) -> bool {
+    // a bounded walk: self-referencing or huge structures compare unequal instead of recursing forever
+    let mut budget = MAX_COLLECTION_LEN;
+    equal_in(a, b, 0, &mut budget)
+}
+
+fn equal_in(a: &V, b: &V, depth: usize, budget: &mut usize) -> bool {
+    if depth > MAX_VALUE_DEPTH || *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
     match (a, b) {
         (V::Null, V::Null) => true,
         (V::Bool(x), V::Bool(y)) => x == y,
         (V::Str(x), V::Str(y)) => x == y,
+        (V::List(x), V::List(y)) if Rc::ptr_eq(x, y) => true,
+        (V::Map(x), V::Map(y)) if Rc::ptr_eq(x, y) => true,
         (V::List(x), V::List(y)) => {
             let (x, y) = (x.borrow(), y.borrow());
-            x.len() == y.len() && x.iter().zip(y.iter()).all(|(p, q)| equal(p, q))
+            x.len() == y.len() && x.iter().zip(y.iter()).all(|(p, q)| equal_in(p, q, depth + 1, budget))
         }
         (V::Map(x), V::Map(y)) => {
             let (x, y) = (x.borrow(), y.borrow());
-            x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| equal(v, w)))
+            x.len() == y.len()
+                && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| equal_in(v, w, depth + 1, budget)))
         }
         _ => match (as_f64(a), as_f64(b)) {
             (Some(x), Some(y)) => x == y,
             _ => false,
         },
     }
+}
+
+/// Refuses a string longer than [`MAX_STRING_LEN`] bytes.
+fn check_len(len: usize) -> EsResult<()> {
+    if len > MAX_STRING_LEN {
+        return Err(err(format!("string is larger than the limit of [{MAX_STRING_LEN}] bytes")));
+    }
+    Ok(())
 }
 
 fn compare(a: &V, b: &V) -> EsResult<std::cmp::Ordering> {
@@ -868,7 +957,9 @@ fn compare(a: &V, b: &V) -> EsResult<std::cmp::Ordering> {
 
 fn arithmetic(op: &str, a: &V, b: &V) -> EsResult<V> {
     if op == "+" && (matches!(a, V::Str(_)) || matches!(b, V::Str(_))) {
-        return Ok(V::str(a.text() + &b.text()));
+        let (x, y) = (a.text(), b.text());
+        check_len(x.len() + y.len())?;
+        return Ok(V::str(x + &y));
     }
     match (a, b) {
         (V::Int(x), V::Int(y)) => Ok(match op {
@@ -1309,12 +1400,18 @@ impl Run {
                     V::Null
                 }
                 "add" => {
+                    if l.borrow().len() >= MAX_COLLECTION_LEN {
+                        return Err(err(format!("list is larger than the limit of [{MAX_COLLECTION_LEN}] elements")));
+                    }
                     l.borrow_mut().push(arg(0)?.clone());
                     V::Bool(true)
                 }
                 "addAll" => match arg(0)? {
                     V::List(other) => {
                         let items = other.borrow().clone();
+                        if l.borrow().len() + items.len() > MAX_COLLECTION_LEN {
+                            return Err(err(format!("list is larger than the limit of [{MAX_COLLECTION_LEN}] elements")));
+                        }
                         l.borrow_mut().extend(items);
                         V::Bool(true)
                     }
@@ -1337,8 +1434,14 @@ impl Run {
                         }
                     }
                 },
-                "contains" => V::Bool(l.borrow().iter().any(|x| equal(x, &a[0]))),
-                "indexOf" => V::Int(l.borrow().iter().position(|x| equal(x, &a[0])).map_or(-1, |i| i as i64)),
+                "contains" => {
+                    let x0 = arg(0)?;
+                    V::Bool(l.borrow().iter().any(|x| equal(x, x0)))
+                }
+                "indexOf" => {
+                    let x0 = arg(0)?;
+                    V::Int(l.borrow().iter().position(|x| equal(x, x0)).map_or(-1, |i| i as i64))
+                }
                 "size" | "length" => V::Int(l.borrow().len() as i64),
                 "isEmpty" => V::Bool(l.borrow().is_empty()),
                 "getValue" => l.borrow().first().cloned().unwrap_or(V::Null),
@@ -1369,13 +1472,12 @@ impl Run {
                     *l.borrow_mut() = items;
                     V::Null
                 }
-                "join" => V::str(
-                    l.borrow()
-                        .iter()
-                        .map(V::text)
-                        .collect::<Vec<_>>()
-                        .join(&a.first().map(V::text).unwrap_or_default()),
-                ),
+                "join" => {
+                    let parts = l.borrow().iter().map(V::text).collect::<Vec<_>>();
+                    let sep = a.first().map(V::text).unwrap_or_default();
+                    check_len(parts.iter().map(String::len).sum::<usize>() + sep.len() * parts.len())?;
+                    V::str(parts.join(&sep))
+                }
                 "toString" => V::str(target.to_json().to_string()),
                 _ => return Err(unknown()),
             },
@@ -1400,7 +1502,10 @@ impl Run {
                 },
                 "remove" => m.borrow_mut().shift_remove(arg(0)?.text().as_str()).unwrap_or(V::Null),
                 "containsKey" => V::Bool(m.borrow().contains_key(arg(0)?.text().as_str())),
-                "containsValue" => V::Bool(m.borrow().values().any(|x| equal(x, &a[0]))),
+                "containsValue" => {
+                    let x0 = arg(0)?;
+                    V::Bool(m.borrow().values().any(|x| equal(x, x0)))
+                }
                 "keySet" => V::list(m.borrow().keys().map(V::str).collect()),
                 "values" => V::list(m.borrow().values().cloned().collect()),
                 "entrySet" => V::list(
@@ -1480,10 +1585,21 @@ impl Run {
                     }
                     "charAt" => {
                         let c = chars();
+                        if matches!(arg(0)?, V::Int(i) if *i < 0) {
+                            return Err(err(format!("index {} out of bounds for length {}", arg(0)?.text(), c.len())));
+                        }
                         V::str(c[as_index(arg(0)?, c.len())?].to_string())
                     }
-                    "replace" => V::str(s.replace(text(0)?.as_str(), text(1)?.as_str())),
-                    "concat" => V::str(s.to_string() + &text(0)?),
+                    "replace" => {
+                        let r = s.replace(text(0)?.as_str(), text(1)?.as_str());
+                        check_len(r.len())?;
+                        V::str(r)
+                    }
+                    "concat" => {
+                        let t = text(0)?;
+                        check_len(s.len() + t.len())?;
+                        V::str(s.to_string() + &t)
+                    }
                     "split" | "splitOnToken" => V::list(s.split(text(0)?.as_str()).map(V::str).collect()),
                     "toString" => target.clone(),
                     "hashCode" => V::Int(s.chars().fold(0i32, |h, c| h.wrapping_mul(31).wrapping_add(c as i32)) as i64),
@@ -1556,16 +1672,15 @@ fn static_call(class: &str, name: &str, a: &[V]) -> EsResult<V> {
         },
         ("Boolean", "parseBoolean") => V::Bool(a.first().is_some_and(|v| v.text().eq_ignore_ascii_case("true"))),
         ("String", "valueOf") => V::str(a.first().map(V::text).unwrap_or_default()),
-        ("String", "join") => match a.get(1) {
-            Some(V::List(l)) => V::str(l.borrow().iter().map(V::text).collect::<Vec<_>>().join(&a[0].text())),
-            _ => V::str(
-                a[1.min(a.len())..]
-                    .iter()
-                    .map(V::text)
-                    .collect::<Vec<_>>()
-                    .join(&a[0].text()),
-            ),
-        },
+        ("String", "join") => {
+            let sep = a.first().map(V::text).unwrap_or_default();
+            let parts = match a.get(1) {
+                Some(V::List(l)) => l.borrow().iter().map(V::text).collect::<Vec<_>>(),
+                _ => a[1.min(a.len())..].iter().map(V::text).collect::<Vec<_>>(),
+            };
+            check_len(parts.iter().map(String::len).sum::<usize>() + sep.len() * parts.len())?;
+            V::str(parts.join(&sep))
+        }
         ("Objects", "equals") => V::Bool(a.len() == 2 && equal(&a[0], &a[1])),
         ("Objects", "isNull") => V::Bool(matches!(a.first(), Some(V::Null) | None)),
         ("Objects", "nonNull") => V::Bool(!matches!(a.first(), Some(V::Null) | None)),
@@ -1596,9 +1711,18 @@ impl Program {
                 break;
             }
             match run.stmt(s)? {
-                Flow::Return(v) => return Ok(v),
+                Flow::Return(v) => {
+                    last = v;
+                    break;
+                }
                 Flow::Break | Flow::Continue => return Err(err("break or continue outside of a loop")),
                 Flow::Next => {}
+            }
+        }
+        // what the caller reads back must be serializable: no self-references, bounded depth and size
+        for v in run.scopes[0].values().chain(std::iter::once(&last)) {
+            if matches!(v, V::List(_) | V::Map(_)) {
+                v.checked_json()?;
             }
         }
         Ok(last)
@@ -1679,6 +1803,25 @@ mod tests {
         p.run(vec![("ctx", c.clone()), ("params", V::from_json(&params))])
             .unwrap_or_else(|e| panic!("{src}: {}", e.reason));
         c.to_json()
+    }
+
+    #[test]
+    fn audit_limits() {
+        // long left-deep chains are refused at compile time
+        let chain = format!("1{}", "+1".repeat(5000));
+        assert!(compile(&chain).is_err());
+        let fields = format!("x{}", ".a".repeat(5000));
+        assert!(compile(&fields).is_err());
+        // a list that contains itself is refused, not recursed into forever
+        let ctx = V::from_json(&json!({}));
+        let p = compile("def l = new ArrayList(); l.add(l); ctx.l = l; return l == l").unwrap();
+        assert!(p.run(vec![("ctx", ctx)]).is_err());
+        // doubling a string fails instead of exhausting memory
+        let p = compile("String s = 'x'; for (int i = 0; i < 40; i++) { s = s + s; } return s.length()").unwrap();
+        assert!(p.run(vec![]).is_err());
+        let p = compile("def l = [1]; for (int i = 0; i < 40; i++) { l.addAll(l); } return l.size()").unwrap();
+        assert!(p.run(vec![]).is_err());
+        assert!(compile("def l = [1]; return l.contains()").unwrap().run(vec![]).is_err());
     }
 
     fn value(src: &str) -> J {

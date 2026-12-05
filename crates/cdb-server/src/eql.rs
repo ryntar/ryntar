@@ -367,7 +367,11 @@ struct Parser<'a> {
     pos: usize,
     srv: &'a Server,
     fields: std::collections::BTreeSet<String>,
+    /// nesting depth of conditions and function calls
+    depth: usize,
 }
+
+const MAX_EXPRESSION_DEPTH: usize = 200;
 
 impl Parser<'_> {
     fn peek(&self) -> &Tok {
@@ -423,7 +427,23 @@ impl Parser<'_> {
             Cond::And(parts)
         })
     }
+    fn enter(&mut self) -> EsResult<()> {
+        self.depth += 1;
+        if self.depth > MAX_EXPRESSION_DEPTH {
+            let (l, c) = self.at();
+            return Err(EsError::parsing(format!(
+                "line {l}:{c}: EQL statement exceeded the maximum expression depth allowed ({MAX_EXPRESSION_DEPTH})"
+            )));
+        }
+        Ok(())
+    }
     fn not(&mut self) -> EsResult<Cond> {
+        self.enter()?;
+        let r = self.not_inner();
+        self.depth -= 1;
+        r
+    }
+    fn not_inner(&mut self) -> EsResult<Cond> {
         if self.word("not") {
             self.bump();
             let q = self.not()?;
@@ -433,6 +453,12 @@ impl Parser<'_> {
     }
     /// An operand of a function: a literal, a field or another call.
     fn operand(&mut self) -> EsResult<Ex> {
+        self.enter()?;
+        let r = self.operand_inner();
+        self.depth -= 1;
+        r
+    }
+    fn operand_inner(&mut self) -> EsResult<Ex> {
         let at = self.at();
         match self.peek().clone() {
             Tok::Word(w) if !matches!(w.as_str(), "true" | "false" | "null") => {
@@ -668,6 +694,7 @@ pub fn search(srv: &Server, target: &str, body: &J) -> EsResult<J> {
         pos: 0,
         srv,
         fields,
+        depth: 0,
     };
     if p.word("sample") || p.word("join") {
         return Err(EsError::unsupported("EQL samples and joins"));
@@ -680,7 +707,7 @@ pub fn search(srv: &Server, target: &str, body: &J) -> EsResult<J> {
         Tok::Word(w) => w,
         Tok::Str(s) => s,
         _ => {
-            p.pos -= 1;
+            p.pos = p.pos.saturating_sub(1);
             return Err(p.fail("mismatched input"));
         }
     };
@@ -890,7 +917,7 @@ fn sequence(
             _ => return Err(p.fail("mismatched input")),
         };
         p.bump();
-        maxspan = Some(n * ms);
+        maxspan = Some(n.checked_mul(ms).ok_or_else(|| EsError::parsing(format!("maxspan [{n}] is out of range")))?);
     }
     type Stage = ((J, Cond), Vec<(String, bool)>);
     let mut stages: Vec<Stage> = Vec::new();
@@ -1051,7 +1078,7 @@ fn sequence(
                 continue;
             };
             if let Some(span) = maxspan {
-                if t - order[seq[0]].1 .0 > span {
+                if t.saturating_sub(order[seq[0]].1 .0) > span {
                     continue;
                 }
             }

@@ -20,6 +20,8 @@ pub struct ServerConf {
 
 struct Pit {
     targets: Vec<Target>,
+    /// the alias filters of the opening expression, applied to every search through this PIT
+    alias_filter: Option<J>,
     expires: Instant,
 }
 
@@ -394,6 +396,8 @@ impl Server {
     }
 
     fn route(&self, req: &Request) -> EsResult<Response> {
+        // dynamic cluster settings may have changed on another node (cluster state) or by a request
+        crate::admin::sync_cluster_settings(self);
         // date math index names (`<logs-{now/d}>`) in the first segment
         let first = req.path.trim_start_matches('/').split('/').next().unwrap_or_default();
         if first.contains('<') && !first.starts_with('_') {
@@ -1083,7 +1087,18 @@ impl Server {
                     }
                     aliases.retain(|_, m| !m.is_empty());
                 }
-                "remove_index" => removed_indices.extend(targets),
+                "remove_index" => {
+                    // same guards as DELETE /<index>: destructive wildcards and delete blocks
+                    for e in &idx_exprs {
+                        util::check_destructive(e)?;
+                    }
+                    for t in &targets {
+                        if let Some(i) = cat.indices.get(t) {
+                            i.check_delete_block()?;
+                        }
+                    }
+                    removed_indices.extend(targets)
+                }
                 other => return Err(EsError::parsing(format!("[aliases] unknown action [{other}]"))),
             }
         }
@@ -1972,6 +1987,7 @@ impl Server {
             let idx = crate::dmname::resolve(&idx)?;
             let id = m
                 .get("_id")
+                .filter(|x| !x.is_null())
                 .map(|x| x.as_str().map(String::from).unwrap_or_else(|| x.to_string()));
             let src = match action.as_str() {
                 "index" | "create" | "update" => Some(lines.next().ok_or_else(|| EsError::illegal("The bulk request must be terminated by a newline [\\n]"))?),
@@ -2441,7 +2457,7 @@ impl Server {
                     let val = match v.as_str() {
                         "true" | "" => J::Bool(true),
                         "false" => J::Bool(false),
-                        n => json!(n.parse::<u64>().unwrap_or(10_000)),
+                        n => json!(n.parse::<u64>().map_err(|_| EsError::illegal(format!("Failed to parse int parameter [track_total_hits] with value [{n}]")))?),
                     };
                     if body.is_null() {
                         body = json!({});
@@ -2530,6 +2546,18 @@ impl Server {
         }
         if let Some(i) = idx {
             self.cat().apply_alias_filters(i, &mut body);
+        } else if let Some(pid) = body.get("pit").and_then(|p| p.get("id")).and_then(|x| x.as_str()) {
+            let filter = self
+                .pits
+                .lock()
+                .ok()
+                .and_then(|m| m.get(pid).and_then(|p| p.alias_filter.clone()));
+            if let Some(f) = filter {
+                let query = body.get("query").cloned().unwrap_or_else(|| json!({"match_all": {}}));
+                if let Some(o) = body.as_object_mut() {
+                    o.insert("query".into(), json!({"bool": {"must": [query], "filter": [f]}}));
+                }
+            }
         }
         let pit = body.get("pit").cloned();
         if let Some(o) = body.as_object_mut() {
@@ -2795,6 +2823,11 @@ impl Server {
         })?;
         let keep_alive = parse_keep_alive(ka)?;
         let targets = self.targets(idx, req)?;
+        let alias_filter = {
+            let mut probe = json!({});
+            self.cat().apply_alias_filters(idx, &mut probe);
+            probe.pointer("/query/bool/filter/0").cloned()
+        };
         let id = util::new_id();
         let pit_id = scroll_id_encode(&id);
         let n = targets.len();
@@ -2810,6 +2843,7 @@ impl Server {
             pit_id.clone(),
             Pit {
                 targets,
+                alias_filter,
                 expires: Instant::now() + keep_alive,
             },
         );
@@ -3449,6 +3483,18 @@ mod server_tests {
         );
         call(&s, "POST", "/a/_refresh", "");
         assert_eq!(call(&s, "POST", "/a/_count", "").1["count"], json!(50));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pit_keeps_alias_filter() {
+        let (s, dir) = server();
+        call(&s, "PUT", "/pa/_doc/1?refresh=true", r#"{"k":"x"}"#);
+        call(&s, "PUT", "/pa/_doc/2?refresh=true", r#"{"k":"y"}"#);
+        call(&s, "PUT", "/pa/_alias/fa", r#"{"filter":{"term":{"k":"x"}}}"#);
+        let pit = call(&s, "POST", "/fa/_pit?keep_alive=1m", "").1["id"].clone();
+        let body = json!({"size": 0, "track_total_hits": true, "pit": {"id": pit}}).to_string();
+        assert_eq!(call(&s, "POST", "/_search", &body).1["hits"]["total"]["value"], json!(1));
         let _ = std::fs::remove_dir_all(dir);
     }
 

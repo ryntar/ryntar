@@ -27,8 +27,16 @@ pub mod limits {
     pub const MAX_NESTED_DEPTH: usize = 30;
     /// `index.max_terms_count`: values of one `terms` query (also applied to `ids`).
     pub const MAX_TERMS_COUNT: usize = 65_536;
-    /// `search.max_buckets`: aggregation buckets in one response.
+    /// `search.max_buckets` default: aggregation buckets in one response.
     pub const MAX_BUCKETS: usize = 65_536;
+    /// `search.max_buckets` in effect (a dynamic cluster setting, see `admin::sync_cluster_settings`).
+    static MAX_BUCKETS_NOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(MAX_BUCKETS);
+    pub fn max_buckets() -> usize {
+        MAX_BUCKETS_NOW.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    pub fn set_max_buckets(n: usize) {
+        MAX_BUCKETS_NOW.store(n, std::sync::atomic::Ordering::Relaxed);
+    }
     /// Buckets one histogram may hold on a shard while collecting. ES bounds this with the request
     /// circuit breaker; buckets below `min_doc_count` are dropped only at the final reduce, so the
     /// shard-side cap is deliberately above `MAX_BUCKETS`.
@@ -1023,7 +1031,11 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 only(name, m, &["value", "boost", "case_insensitive", "rewrite", "_name"])?;
             }
             let value = match p {
-                J::Object(m) => m.get("value").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                J::Object(m) => match m.get("value") {
+                    Some(J::String(s)) => s.clone(),
+                    Some(x @ (J::Number(_) | J::Bool(_))) => x.to_string(),
+                    _ => return Err(EsError::illegal("value cannot be null")),
+                },
                 J::String(s) => s.clone(),
                 _ => return Err(EsError::parsing("[prefix] malformed")),
             };
@@ -1901,6 +1913,15 @@ fn core_value(f: &FieldDef, v: &J) -> EsResult<Option<Value>> {
             }
         },
         t if t.is_integer() => {
+            // exact integers first: through f64 values past 2^53 would round to another number
+            let exact = match v {
+                J::Number(n) => n.as_i64(),
+                J::String(s) => s.trim().parse::<i64>().ok(),
+                _ => None,
+            };
+            if let Some(i) = exact {
+                return Ok(Some(Value::I64(i)));
+            }
             let x = num_value(v).ok_or_else(|| {
                 EsError::new(
                     400,
@@ -2225,6 +2246,12 @@ impl<'a> ShardCtx<'a> {
                                         crate::datemath::resolve(v, up, opts)
                                             .map_err(|e| EsError::new(400, "parse_exception", e))?,
                                     )))
+                                }
+                                // exact integer bounds of integer fields: through f64 they would round
+                                t if t.is_integer()
+                                    && matches!(v, J::Number(n) if n.as_i64().is_some()) =>
+                                {
+                                    Ok(v.as_i64().map(Value::I64))
                                 }
                                 t if t.is_numeric() => Ok(Some(Value::F64(num_value(v).ok_or_else(|| {
                                     EsError::new(
@@ -3139,6 +3166,8 @@ impl<'a> ShardCtx<'a> {
         }
         let n_should = should.len() as i64;
         let min_should = match msm {
+            // without required clauses one optional clause must match whatever the minimum says (Lucene)
+            Some(v) if !required => parse_msm(v, n_should)?.max(1.min(n_should)),
             Some(v) => parse_msm(v, n_should)?,
             None if !required => 1.min(n_should),
             None => 0,

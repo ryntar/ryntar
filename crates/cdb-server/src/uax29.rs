@@ -243,12 +243,11 @@ impl Scanner<'_> {
         let mut first = Vec::new();
         self.emoji_element(i, &mut first);
         let mut frontier = first.clone();
-        let mut seen: Vec<usize> = Vec::new();
+        let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
         while let Some(end) = frontier.pop() {
-            if seen.contains(&end) {
+            if !seen.insert(end) {
                 continue;
             }
-            seen.push(end);
             reach(end);
             if let Some((class, next)) = self.at(end) {
                 if class & WORD_BREAK == ZWJ {
@@ -348,7 +347,18 @@ pub fn tokenize(text: &str, max_len: usize, out: &mut Vec<Token>) {
         if tiny && next - i == 4 {
             break;
         }
-        let Some(mut end) = scanner.token(i, class) else {
+        // the scan looks at most a little past `max_len` characters ahead (4 bytes hold at least one character):
+        // a longer token is cut to the buffer below anyway, and an unbounded scan of a long run of letters, redone
+        // after every cut, would cost its length squared
+        let mut lim = text.len().min(i.saturating_add(max_len.saturating_add(16).saturating_mul(4)));
+        while !text.is_char_boundary(lim) {
+            lim -= 1;
+        }
+        let bounded = Scanner {
+            text: &text[..lim],
+            bytes: &text.as_bytes()[..lim],
+        };
+        let Some(mut end) = bounded.token(i, class) else {
             i = next;
             continue;
         };
@@ -393,6 +403,13 @@ pub fn tokenize(text: &str, max_len: usize, out: &mut Vec<Token>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_run_is_cut_by_max_len() {
+        let mut out = Vec::new();
+        tokenize(&"a".repeat(1000), 255, &mut out);
+        assert_eq!(out.iter().map(|t| t.term.len()).collect::<Vec<_>>(), vec![255, 255, 255, 235]);
+    }
 
     fn terms(s: &str) -> Vec<String> {
         let mut out = Vec::new();

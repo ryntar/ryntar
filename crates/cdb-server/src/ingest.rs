@@ -319,6 +319,25 @@ fn java_replacement(java: &str) -> String {
     out
 }
 
+/// Compiles a processor regex once and reuses it across documents (bounded cache).
+fn cached_regex(pattern: &str) -> Result<std::sync::Arc<regex::Regex>, regex::Error> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<String, Arc<regex::Regex>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(re) = cache.lock().ok().and_then(|c| c.get(pattern).cloned()) {
+        return Ok(re);
+    }
+    let re = Arc::new(regex::Regex::new(pattern)?);
+    if let Ok(mut c) = cache.lock() {
+        if c.len() >= 1024 {
+            c.clear();
+        }
+        c.insert(pattern.to_string(), re.clone());
+    }
+    Ok(re)
+}
+
 fn convert(v: &J, to: &str, field: &str) -> EsResult<J> {
     let fail = || failed(format!("unable to convert [{}] to {to}", text(v)));
     let s = text(v);
@@ -617,7 +636,10 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             let mut i = 0;
             while i < b.len() {
                 match b[i] {
-                    b'%' if i + 3 <= b.len() => match u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                    b'%' if i + 3 <= b.len() => match std::str::from_utf8(&b[i + 1..i + 3])
+                        .map_err(|_| ())
+                        .and_then(|h| u8::from_str_radix(h, 16).map_err(|_| ()))
+                    {
                         Ok(v) => {
                             out.push(v);
                             i += 2;
@@ -661,10 +683,14 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                 "p" | "pb" => 1024.0f64.powi(5),
                 other => return Err(failed(format!("failed to parse [{s}]: unknown unit [{other}]"))),
             };
-            Ok(J::from((n * mult) as i64))
+            let bytes = n * mult;
+            if !bytes.is_finite() || bytes < 0.0 || bytes >= i64::MAX as f64 {
+                return Err(failed(format!("failed to parse setting [{s}] with value [{s}] as a size in bytes")));
+            }
+            Ok(J::from(bytes as i64))
         })?,
         "gsub" => {
-            let re = regex::Regex::new(need_str(kind, cfg, "pattern")?)
+            let re = cached_regex(need_str(kind, cfg, "pattern")?)
                 .map_err(|e| bad(format!("[pattern] Invalid regex pattern. {e}")))?;
             let replacement = java_replacement(need_str(kind, cfg, "replacement")?);
             map_string(doc, cfg, kind, |s| {
@@ -672,7 +698,7 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             })?
         }
         "split" => {
-            let re = regex::Regex::new(need_str(kind, cfg, "separator")?)
+            let re = cached_regex(need_str(kind, cfg, "separator")?)
                 .map_err(|e| bad(format!("[separator] Invalid regex pattern. {e}")))?;
             let keep_trailing = flag(cfg, "preserve_trailing", false);
             map_string(doc, cfg, kind, |s| {
@@ -878,8 +904,8 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
         "kv" => {
             let field = need_str(kind, cfg, "field")?;
             let (field_split, value_split) = (need_str(kind, cfg, "field_split")?, need_str(kind, cfg, "value_split")?);
-            let fs = regex::Regex::new(field_split).map_err(|e| bad(format!("[field_split] {e}")))?;
-            let vs = regex::Regex::new(value_split).map_err(|e| bad(format!("[value_split] {e}")))?;
+            let fs = cached_regex(field_split).map_err(|e| bad(format!("[field_split] {e}")))?;
+            let vs = cached_regex(value_split).map_err(|e| bad(format!("[value_split] {e}")))?;
             let Some(v) = read(doc, field, ignore_missing)? else {
                 return Ok(Step::Next);
             };
@@ -990,7 +1016,7 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             })?;
             a.sort_by(|x, y| match (x.as_f64(), y.as_f64()) {
                 (Some(p), Some(q)) => p.partial_cmp(&q).unwrap_or(std::cmp::Ordering::Equal),
-                _ => text(x).cmp(&text(y)),
+                _ => (x.as_f64().is_some(), text(x)).cmp(&(y.as_f64().is_some(), text(y))),
             });
             if desc {
                 a.reverse();
@@ -1217,7 +1243,9 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                 None if ignore => return Ok(Step::Next),
                 None => return Err(failed("unable to construct flow from document")),
                 Some(bytes) => {
-                    let seed = cfg.get("seed").and_then(|x| x.as_i64()).unwrap_or(0) as u16;
+                    let seed = cfg.get("seed")
+                        .and_then(|x| x.as_i64().or_else(|| x.as_str().and_then(|t| t.parse().ok())))
+                        .unwrap_or(0) as u16;
                     let mut data = seed.to_be_bytes().to_vec();
                     data.extend_from_slice(&bytes);
                     use base64::Engine as _;
@@ -2258,6 +2286,14 @@ pub fn apply(
                 queue = pipelines_for(srv, None, &target).into();
             }
             _ => {}
+        }
+    }
+    // the write path does not take routing or version from a pipeline: refuse rather than drop them silently
+    for k in ["_routing", "_version", "_version_type"] {
+        if doc.get(k).is_some_and(|v| !v.is_null()) {
+            return Err(EsError::illegal(format!(
+                "setting [{k}] from an ingest pipeline is not supported"
+            )));
         }
     }
     let index = doc["_index"]

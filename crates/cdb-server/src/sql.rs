@@ -209,7 +209,12 @@ struct Parser<'a> {
     toks: Vec<Token>,
     pos: usize,
     text: &'a str,
+    /// expression nesting depth, bounded like ES SQL's parser
+    depth: usize,
 }
+
+const MAX_EXPRESSION_DEPTH: usize = 200;
+
 
 const RESERVED: [&str; 26] = [
     "SELECT", "FROM", "WHERE", "GROUP", "BY", "HAVING", "ORDER", "LIMIT", "AND", "OR", "NOT", "IS", "NULL", "LIKE",
@@ -465,7 +470,23 @@ impl Parser<'_> {
         }
         Ok(l)
     }
+    /// Counts one level of nesting for the duration of `f`.
+    fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> EsResult<T>) -> EsResult<T> {
+        self.depth += 1;
+        if self.depth > MAX_EXPRESSION_DEPTH {
+            self.depth -= 1;
+            return Err(EsError::parsing(format!(
+                "SQL statement is too large, causing stack overflow when generating the parsing tree: [{MAX_EXPRESSION_DEPTH}]"
+            )));
+        }
+        let r = f(self);
+        self.depth -= 1;
+        r
+    }
     fn not(&mut self) -> EsResult<Expr> {
+        self.nested(Self::not_inner)
+    }
+    fn not_inner(&mut self) -> EsResult<Expr> {
         if self.eat_kw("NOT") {
             return Ok(Expr::Not(Box::new(self.not()?)));
         }
@@ -490,6 +511,9 @@ impl Parser<'_> {
         Ok(l)
     }
     fn unary(&mut self) -> EsResult<Expr> {
+        self.nested(Self::unary_inner)
+    }
+    fn unary_inner(&mut self) -> EsResult<Expr> {
         if self.peek().tok == Tok::Sym("-") {
             self.next();
             return Ok(match self.unary()? {
@@ -565,6 +589,9 @@ impl Parser<'_> {
         Ok(l)
     }
     fn primary(&mut self) -> EsResult<Expr> {
+        self.nested(Self::primary_inner)
+    }
+    fn primary_inner(&mut self) -> EsResult<Expr> {
         let t = self.next();
         match t.tok.clone() {
             Tok::Num(n) => Ok(Expr::Num(
@@ -1138,6 +1165,7 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
         toks: lex(text)?,
         pos: 0,
         text,
+        depth: 0,
     };
     let sel = p.select()?;
     let schema = Schema::load(srv, &sel.from, sel.from_at)?;
@@ -1440,6 +1468,28 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
                 .unwrap_or_default();
             let done = page.len() < 1000;
             buckets.extend(page);
+            // without HAVING or ORDER BY the result is the first buckets in key order: past the limit or
+            // the fetch size (which is refused below) the rest is not needed
+            if sel.having.is_none() && sel.order.is_empty() {
+                let cap = match sel.limit {
+                    Some(l) if l <= fetch => l,
+                    _ => fetch + 1,
+                };
+                if buckets.len() >= cap {
+                    break;
+                }
+            }
+            let max = crate::query::limits::max_buckets();
+            if buckets.len() > max {
+                return Err(EsError::new(
+                    400,
+                    "too_many_buckets_exception",
+                    format!(
+                        "Trying to create too many buckets. Must be less than or equal to: [{max}] but was [{}]. This limit can be set by changing the [search.max_buckets] cluster level setting.",
+                        buckets.len()
+                    ),
+                ));
+            }
             match res["aggregations"]["g"].get("after_key") {
                 Some(k) if !done => after = Some(k.clone()),
                 _ => break,
@@ -1999,8 +2049,8 @@ fn eval_scalar(e: &Expr, get: &dyn Fn(&Expr) -> J, types: &dyn Fn(&Expr) -> &'st
                     '+' => x.wrapping_add(y),
                     '-' => x.wrapping_sub(y),
                     '*' => x.wrapping_mul(y),
-                    '/' => x / y,
-                    _ => x % y,
+                    '/' => x.wrapping_div(y),
+                    _ => x.wrapping_rem(y),
                 };
                 // (int arithmetic wraps at 32 bits)
                 json!(if t == "integer" { r as i32 as i64 } else { r })
@@ -2107,6 +2157,21 @@ impl TruncIf for f64 {
     }
 }
 
+/// Largest string REPEAT/SPACE may build, as Elasticsearch bounds them.
+const MAX_REPEAT_BYTES: usize = 1024 * 1024;
+
+/// The repetition count of REPEAT/SPACE for a unit of `unit` bytes, refusing results over
+/// [`MAX_REPEAT_BYTES`].
+fn repeat_count(unit: usize, k: f64) -> EsResult<usize> {
+    let k = if k.is_nan() { 0.0 } else { k.max(0.0) };
+    if unit > 0 && k * unit as f64 > MAX_REPEAT_BYTES as f64 {
+        return Err(EsError::illegal(format!(
+            "Creating strings with more than [{MAX_REPEAT_BYTES}] bytes is not supported"
+        )));
+    }
+    Ok(k as usize)
+}
+
 fn scalar_call(f: &str, a: &[J], t: &str, t0: &str) -> EsResult<J> {
     let arg = |i: usize| a.get(i).cloned().unwrap_or(J::Null);
     let n = |i: usize| a.get(i).and_then(num);
@@ -2189,7 +2254,7 @@ fn scalar_call(f: &str, a: &[J], t: &str, t0: &str) -> EsResult<J> {
                 if d == 0 {
                     return Err(EsError::new(500, "arithmetic_exception", "/ by zero"));
                 }
-                json!(x.as_i64().unwrap_or(0) % d)
+                json!(x.as_i64().unwrap_or(0).wrapping_rem(d))
             }
         },
         "UCASE" => s(0).map_or(J::Null, |x| json!(x.to_uppercase())),
@@ -2237,9 +2302,15 @@ fn scalar_call(f: &str, a: &[J], t: &str, t0: &str) -> EsResult<J> {
         "CHAR" => n(0).map_or(J::Null, |k| {
             char::from_u32(k as u32).map_or(J::Null, |c| json!(c.to_string()))
         }),
-        "SPACE" => n(0).map_or(J::Null, |k| json!(" ".repeat(k.max(0.0) as usize))),
+        "SPACE" => match n(0) {
+            Some(k) => json!(" ".repeat(repeat_count(1, k)?)),
+            None => J::Null,
+        },
         "REPEAT" => match (s(0), n(1)) {
-            (Some(x), Some(k)) => json!(x.repeat(k.max(0.0) as usize)),
+            (Some(x), Some(k)) => {
+                let k = repeat_count(x.len(), k)?;
+                json!(x.repeat(k))
+            }
             _ => J::Null,
         },
         "INSERT" => match (s(0), n(1), n(2), s(3)) {
@@ -2531,6 +2602,19 @@ const ES_FUNCTIONS: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::similarity;
+
+    #[test]
+    fn deep_nesting_and_huge_repeat_are_errors() {
+        use super::{lex, repeat_count, Parser};
+        let q = format!("SELECT {}1{} FROM t", "(".repeat(100_000), ")".repeat(100_000));
+        let mut p = Parser { toks: lex(&q).unwrap(), pos: 0, text: &q, depth: 0 };
+        assert!(p.select().is_err());
+        let q = format!("SELECT {}1 FROM t", "NOT ".repeat(100_000));
+        let mut p = Parser { toks: lex(&q).unwrap(), pos: 0, text: &q, depth: 0 };
+        assert!(p.select().is_err());
+        assert!(repeat_count(8, 1e11).is_err());
+        assert_eq!(repeat_count(1, 3.0).unwrap(), 3);
+    }
 
     #[test]
     fn suggestions() {

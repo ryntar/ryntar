@@ -86,7 +86,9 @@ impl DecayMode {
                 let mut v = ds.to_vec();
                 v.sort_by(|a, b| a.total_cmp(b));
                 let n = v.len();
-                if n % 2 == 1 {
+                if n == 0 {
+                    f64::INFINITY
+                } else if n % 2 == 1 {
                     v[n / 2]
                 } else {
                     (v[n / 2 - 1] + v[n / 2]) / 2.0
@@ -395,6 +397,14 @@ impl Curve {
         Curve { shape, k }
     }
 
+    /// A curve for a user's `scale`: it must be a finite number above 0, or every score would be NaN.
+    fn checked(shape: Shape, scale: f64, decay: f64) -> EsResult<Curve> {
+        if !(scale.is_finite() && scale > 0.0) {
+            return Err(EsError::illegal(format!("[scale] must be greater than 0, got [{scale}]")));
+        }
+        Ok(Curve::new(shape, scale, decay))
+    }
+
     fn at(&self, distance: f64) -> f64 {
         match self.shape {
             Shape::Gauss => (self.k * distance * distance).exp(),
@@ -402,6 +412,14 @@ impl Curve {
             Shape::Linear => ((self.k - distance) / self.k).max(0.0),
         }
     }
+}
+
+/// A decay `offset` must be a finite number of at least 0.
+fn offset_ok(offset: f64) -> EsResult<f64> {
+    if !(offset.is_finite() && offset >= 0.0) {
+        return Err(EsError::illegal(format!("[offset] must be greater than or equal to 0, got [{offset}]")));
+    }
+    Ok(offset)
 }
 
 fn duration_ms(v: &J, what: &str) -> EsResult<f64> {
@@ -484,8 +502,8 @@ fn bind<'a>(f: &'a Func, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Bound<'a
                     Bound::DecayGeo {
                         pts: crate::index::GeoPts::open(&st.seg, fd.col)?,
                         origin,
-                        offset: offset.as_ref().map(|o| meters(o, "offset")).transpose()?.unwrap_or(0.0),
-                        curve: Curve::new(*shape, meters(scale, "scale")?, *decay),
+                        offset: offset_ok(offset.as_ref().map(|o| meters(o, "offset")).transpose()?.unwrap_or(0.0))?,
+                        curve: Curve::checked(*shape, meters(scale, "scale")?, *decay)?,
                         mode: *mode,
                     }
                 }
@@ -502,12 +520,14 @@ fn bind<'a>(f: &'a Func, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Bound<'a
                         multi: st.seg.multi.get(&fd.col).cloned(),
                         mode: *mode,
                         origin,
-                        offset: offset
-                            .as_ref()
-                            .map(|o| duration_ms(o, "offset"))
-                            .transpose()?
-                            .unwrap_or(0.0),
-                        curve: Curve::new(*shape, duration_ms(scale, "scale")?, *decay),
+                        offset: offset_ok(
+                            offset
+                                .as_ref()
+                                .map(|o| duration_ms(o, "offset"))
+                                .transpose()?
+                                .unwrap_or(0.0),
+                        )?,
+                        curve: Curve::checked(*shape, duration_ms(scale, "scale")?, *decay)?,
                     }
                 }
                 t if t.is_numeric() => {
@@ -519,8 +539,8 @@ fn bind<'a>(f: &'a Func, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Bound<'a
                         multi: st.seg.multi.get(&fd.col).cloned(),
                         mode: *mode,
                         origin: number(origin, "origin")?,
-                        offset: offset.as_ref().map(|o| number(o, "offset")).transpose()?.unwrap_or(0.0),
-                        curve: Curve::new(*shape, number(scale, "scale")?, *decay),
+                        offset: offset_ok(offset.as_ref().map(|o| number(o, "offset")).transpose()?.unwrap_or(0.0))?,
+                        curve: Curve::checked(*shape, number(scale, "scale")?, *decay)?,
                     }
                 }
                 t => {
@@ -869,7 +889,9 @@ pub fn eval_distance_feature(
             let opts = crate::datemath::DateOpts::new(None, None).map_err(EsError::illegal)?;
             let o = crate::datemath::resolve(origin, false, &opts).map_err(|e| EsError::new(400, "parse_exception", e))?
                 as f64;
-            let p = duration_ms(pivot, "pivot")?;
+            let p = Some(duration_ms(pivot, "pivot")?)
+                .filter(|p| p.is_finite() && *p > 0.0)
+                .ok_or_else(|| EsError::illegal("[pivot] must be greater than 0"))?;
             let dv = st.seg.dv(fd.col)?;
             for row in 0..rows {
                 if let (true, Some(v)) = (st.live(row), dv.f64(row as usize)) {
@@ -880,7 +902,9 @@ pub fn eval_distance_feature(
         FType::GeoPoint => {
             let o = crate::geo::parse_point(origin)
                 .ok_or_else(|| EsError::illegal("failed to parse [origin] of [distance_feature] as a geo point"))?;
-            let p = meters(pivot, "pivot")?;
+            let p = Some(meters(pivot, "pivot")?)
+                .filter(|p| p.is_finite() && *p > 0.0)
+                .ok_or_else(|| EsError::illegal("[pivot] must be greater than 0"))?;
             let pts = crate::index::GeoPts::open(&st.seg, fd.col)?;
             for row in 0..rows {
                 if !st.live(row) {
@@ -1057,6 +1081,15 @@ mod tests {
             assert!(c.at(5.0) > c.at(10.0) && c.at(10.0) > c.at(15.0));
         }
         assert_eq!(Curve::new(Shape::Linear, 10.0, 0.5).at(25.0), 0.0);
+    }
+
+    #[test]
+    fn decay_scale_and_offset_validated() {
+        assert!(Curve::checked(Shape::Gauss, 0.0, 0.5).is_err());
+        assert!(Curve::checked(Shape::Linear, f64::NAN, 0.5).is_err());
+        assert!(Curve::checked(Shape::Exp, 2.0, 0.5).is_ok());
+        assert!(offset_ok(-1.0).is_err());
+        assert_eq!(DecayMode::Median.pick(&[]), f64::INFINITY);
     }
 
     #[test]

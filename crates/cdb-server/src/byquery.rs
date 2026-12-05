@@ -215,10 +215,15 @@ fn failure(item: &J, status: u64) -> J {
     })
 }
 
-/// The `if_seq_no` condition of a bulk action for a hit of the snapshot.
+/// The `if_seq_no` condition of a bulk action for a hit of the snapshot, with the hit's custom routing:
+/// without it a routed document is looked up on the shard of its id.
 fn condition(hit: &J) -> String {
+    let routing = match hit.get("_routing") {
+        Some(r @ J::String(_)) => format!(",\"routing\":{r}"),
+        _ => String::new(),
+    };
     format!(
-        "\"if_seq_no\":{},\"if_primary_term\":{}",
+        "\"if_seq_no\":{},\"if_primary_term\":{}{routing}",
         hit["_seq_no"].as_u64().unwrap_or(0),
         hit["_primary_term"].as_u64().unwrap_or(crate::index::PRIMARY_TERM)
     )

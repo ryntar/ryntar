@@ -49,6 +49,25 @@ impl Digest {
         }
     }
 
+    /// Adds `v` `count` times in O(1) amortised work: small counts are kept exactly, a large count becomes
+    /// one weighted centroid (a histogram field's bucket can carry billions).
+    pub fn add_weighted(&mut self, v: f64, count: u64) {
+        if v.is_nan() || count == 0 {
+            return;
+        }
+        let room = self.exact_limit().saturating_sub(self.vals.len()) as u64;
+        if self.centroids.is_empty() && count <= room {
+            for _ in 0..count {
+                self.add(v);
+            }
+            return;
+        }
+        self.min = self.min.min(v);
+        self.max = self.max.max(v);
+        self.centroids.push((v, count as f64));
+        self.compress();
+    }
+
     pub fn merge(&mut self, other: Digest) {
         self.min = self.min.min(other.min);
         self.max = self.max.max(other.max);

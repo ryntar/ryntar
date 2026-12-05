@@ -463,7 +463,7 @@ pub fn segment_agg(
                             // the data itself is neither read nor decompressed
                             if single && full && !distinct {
                                 let s = state!(0);
-                                s.count += (n as u32 - bm.null_count) as u64;
+                                s.count += (n as u32).saturating_sub(bm.null_count) as u64;
                                 if is_int {
                                     s.isum += ((bm.sum[1] as u128) << 64 | bm.sum[0] as u128) as i128;
                                 } else if (bm.null_count as usize) < n {
@@ -550,6 +550,9 @@ pub fn segment_agg(
                                 // strings once per code after the pass (not per row)
                                 stage::timed(Stage::Decode, || blk.decode_u32(&mut codes32))?;
                                 let card = m.kw.map_or(0, |k| k.dict_count) as usize;
+                                if card > 0 && codes32.iter().any(|c| *c as usize >= card) {
+                                    return Err(Error::corrupt("dictionary code out of range in keyword column"));
+                                }
                                 let seen = kw_seen[ai].get_or_insert_with(|| Bitmap::new(card, false));
                                 match (&valid, full) {
                                     (None, true) => codes32.iter().for_each(|c| seen.set(*c as usize)),

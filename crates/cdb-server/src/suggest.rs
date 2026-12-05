@@ -137,8 +137,14 @@ fn completion(srv: &Server, index: &str, text: &str, c: &J, source: Option<&J>) 
         "POST",
         &format!("/{index}/_search"),
         vec![],
-        &json!({"query": {"prefix": {field: prefix}}, "size": 10000, "track_total_hits": false}),
+        &json!({"query": {"prefix": {field: prefix}}, "size": 10000, "track_total_hits": 10001}),
     )?;
+    // options are ranked by weight over the hits read here: past 10000 matches the best ones could be missed
+    if found["hits"]["total"]["value"].as_u64().unwrap_or(0) > 10000 {
+        return Err(EsError::unsupported(format!(
+            "completion suggestions on [{field}] for a prefix that matches more than 10000 documents"
+        )));
+    }
     // the source shown, filtered as the request asks
     let shown = match source {
         None => None,
@@ -149,14 +155,14 @@ fn completion(srv: &Server, index: &str, text: &str, c: &J, source: Option<&J>) 
             &json!({"query": {"prefix": {field: prefix}}, "size": 10000, "track_total_hits": false, "_source": f}),
         )?),
     };
-    let shown_of = |id: &J, index: &J| -> Option<J> {
-        let s = shown.as_ref()?;
-        s["hits"]["hits"]
-            .as_array()?
-            .iter()
-            .find(|h| &h["_id"] == id && &h["_index"] == index)
-            .and_then(|h| h.get("_source").cloned())
-    };
+    let shown_by: std::collections::HashMap<(String, String), &J> = shown
+        .as_ref()
+        .and_then(|s| s["hits"]["hits"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|h| Some(((h["_index"].to_string(), h["_id"].to_string()), h.get("_source")?)))
+        .collect();
+    let shown_of = |id: &J, index: &J| -> Option<J> { shown_by.get(&(index.to_string(), id.to_string())).map(|x| (*x).clone()) };
     // one option per document: its best input
     let mut options: Vec<(i64, String, J)> = Vec::new();
     for h in found["hits"]["hits"].as_array().into_iter().flatten() {
@@ -286,8 +292,9 @@ fn term(text: &str, t: &J, targets: &[crate::search::Target]) -> EsResult<Vec<J>
         "frequency" => true,
         other => return Err(EsError::illegal(format!("Illegal suggest sort {other}"))),
     };
-    // the dictionary of the field over every shard: term → live documents
-    let mut dict: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    // the term dictionaries of the field's segments: read per token (prefix and length filtered), the whole
+    // dictionary is not materialized
+    let mut segs: Vec<(&crate::index::SegState, std::sync::Arc<crate::text::TextField>)> = Vec::new();
     let mut num_docs = 0u64;
     let mut analyzer = None;
     for tg in targets {
@@ -312,46 +319,65 @@ fn term(text: &str, t: &J, targets: &[crate::search::Target]) -> EsResult<Vec<J>
             analyzer = Some(tg.index.analyzers.get(&name)?);
         }
         for st in &tg.snap.segs {
-            num_docs += (0..st.seg.rows).filter(|r| st.live(*r)).count() as u64;
-            let tf = st.seg.text_field(f, &tg.index.analyzers)?;
-            for (i, term) in tf.terms.iter().enumerate() {
-                let n = tf.posting(i).docs.iter().filter(|d| st.live(**d)).count() as u64;
-                if n > 0 {
-                    *dict.entry(term.clone()).or_default() += n;
-                }
-            }
+            num_docs += st.live_count();
+            segs.push((st, st.seg.text_field(f, &tg.index.analyzers)?));
         }
     }
+    // live documents of a term over all segments
+    let live_freq = |i: usize, st: &crate::index::SegState, tf: &crate::text::TextField| -> EsResult<u64> {
+        Ok(tf.try_posting(i)?.docs.iter().filter(|d| st.live(**d)).count() as u64)
+    };
     let threshold = |x: f64| if x < 1.0 { x * num_docs as f64 } else { x };
     let Some(analyzer) = analyzer else { return Ok(vec![]) };
     let utf16 = |b: usize| text[..b].encode_utf16().count();
     let mut entries = Vec::new();
     for tok in analyzer.analyze(text) {
         let word: Vec<char> = tok.term.chars().collect();
-        let own = dict.get(&tok.term).copied().unwrap_or(0);
+        let mut own = 0u64;
+        for (st, tf) in &segs {
+            if let Ok(i) = tf.terms.binary_search_by(|x| x.as_bytes().cmp(tok.term.as_bytes())) {
+                own += live_freq(i, st, tf)?;
+            }
+        }
         let mut options: Vec<(f32, u64, String)> = Vec::new();
         let skip = word.len() < min_word
+            || word.len() < prefix_len
             || (mode == "missing" && own > 0)
             || (mode != "missing" && own as f64 > threshold(max_tf));
         if !skip {
-            for (cand, &freq) in &dict {
-                if cand == &tok.term || (freq as f64) < threshold(min_df) || (mode == "popular" && freq <= own) {
+            // candidates within `max_edits` sharing the first `prefix_length` characters: term → live documents
+            let prefix: String = word[..prefix_len].iter().collect();
+            let mut cands: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+            for (st, tf) in &segs {
+                for (i, cand) in tf.prefix(&prefix) {
+                    if cand == tok.term {
+                        continue;
+                    }
+                    let c: Vec<char> = cand.chars().collect();
+                    if c.len().abs_diff(word.len()) > max_edits || c.len() < prefix_len {
+                        continue;
+                    }
+                    if !cands.contains_key(cand) {
+                        let ed = edits(&word, &c);
+                        if ed == 0 || ed > max_edits {
+                            continue;
+                        }
+                    }
+                    let n = live_freq(i, st, tf)?;
+                    if n > 0 {
+                        *cands.entry(cand.to_string()).or_default() += n;
+                    }
+                }
+            }
+            for (cand, freq) in cands {
+                if (freq as f64) < threshold(min_df) || (mode == "popular" && freq <= own) {
                     continue;
                 }
                 let c: Vec<char> = cand.chars().collect();
-                if c.len().abs_diff(word.len()) > max_edits
-                    || c.len() < prefix_len
-                    || c[..prefix_len.min(c.len())] != word[..prefix_len.min(word.len())]
-                {
-                    continue;
-                }
                 let ed = edits(&word, &c);
-                if ed == 0 || ed > max_edits {
-                    continue;
-                }
                 let score = 1.0 - ed as f32 / c.len().min(word.len()) as f32;
                 if score >= accuracy {
-                    options.push((score, freq, cand.clone()));
+                    options.push((score, freq, cand));
                 }
             }
         }

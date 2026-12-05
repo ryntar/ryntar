@@ -377,7 +377,7 @@ fn parse_sort_item(v: &J) -> EsResult<SortSpec> {
         let default_desc = matches!(field, SortField::Score);
         let (mut desc, mut missing_first, mut missing_value, mut mode) = (default_desc, false, None, None);
         match opts {
-            Some(J::String(o)) => desc = o.eq_ignore_ascii_case("desc"),
+            Some(J::String(o)) => desc = parse_order(&Map::from_iter([("order".to_string(), J::String(o.clone()))]), default_desc)?,
             Some(J::Object(m)) => {
                 desc = parse_order(m, default_desc)?;
                 match m.get("missing") {
@@ -748,7 +748,11 @@ impl SearchReq {
         let track_total = match o.get("track_total_hits") {
             Some(J::Bool(true)) => Some(u64::MAX),
             Some(J::Bool(false)) => None,
-            Some(J::Number(n)) => Some(n.as_u64().unwrap_or(10_000)),
+            Some(J::Number(n)) => match n.as_i64() {
+                Some(-1) => None,
+                Some(x) if x >= 0 => Some(x as u64),
+                _ => return Err(EsError::illegal("[track_total_hits] parameter must be positive or equals to -1")),
+            },
             _ => Some(10_000),
         };
         let highlight = match o.get("highlight") {
@@ -2744,9 +2748,10 @@ impl ReqCache {
             return;
         }
         self.tick += 1;
-        self.bytes += v.len() + k.len();
+        let kl = k.len();
+        self.bytes += v.len() + kl;
         if let Some(old) = self.map.insert(k, (Arc::new(v), self.tick)) {
-            self.bytes -= old.0.len();
+            self.bytes -= old.0.len() + kl;
         }
         while self.bytes > self.cap {
             let Some(victim) = self.map.iter().min_by_key(|e| e.1 .1).map(|e| e.0.clone()) else {
@@ -3584,6 +3589,24 @@ fn highlight_field(
         let base = content.len();
         content.push_str(v);
         value_bounds.push((base, content.len()));
+        // index.highlight.max_analyzed_offset (ES default 1,000,000): longer values are rejected unless the
+        // request's max_analyzed_offset asks to analyze only a prefix
+        const MAX_ANALYZED_OFFSET: usize = 1_000_000;
+        let v: &str = match opts.get("max_analyzed_offset").and_then(|x| x.as_u64()) {
+            Some(m) => match v.char_indices().nth(m.min(MAX_ANALYZED_OFFSET as u64) as usize) {
+                Some((cut, _)) => &v[..cut],
+                None => v,
+            },
+            None if v.len() > MAX_ANALYZED_OFFSET && v.chars().count() > MAX_ANALYZED_OFFSET => {
+                return Err(EsError::illegal(format!(
+                    "The length [{}] of field [{}] in doc[{row}]/index[{}] exceeds the [index.highlight.max_analyzed_offset] limit [{MAX_ANALYZED_OFFSET}]. To avoid this error, set the query parameter [max_analyzed_offset] to a value less than index setting [{MAX_ANALYZED_OFFSET}] and this will tolerate long field values by truncating them.",
+                    v.chars().count(),
+                    f.path,
+                    ctx.index.name
+                )));
+            }
+            None => v,
+        };
         let toks = crate::text::shingle_for(f.shingle, an.analyze(v));
         for q in &terms {
             if let Some((first, rest)) = q.split_once(query::PHRASE_SEP) {
@@ -3595,7 +3618,10 @@ fn highlight_field(
                     let mut last = t;
                     let mut ok = true;
                     for (k, w) in words.iter().enumerate().skip(1) {
-                        match toks[i..].iter().find(|x| x.pos == t.pos + k as u32 && x.term == *w) {
+                        match toks[i..]
+                            .iter()
+                            .take_while(|x| x.pos <= t.pos + k as u32)
+                            .find(|x| x.pos == t.pos + k as u32 && x.term == *w) {
                             Some(x) => last = x,
                             None => {
                                 ok = false;
