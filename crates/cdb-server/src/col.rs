@@ -10,7 +10,7 @@
 use crate::error::{EsError, EsResult};
 use crate::index::Seg;
 use cdb_codec::block::EncodedBlock;
-use cdb_format::segment::{BlockMeta, ColumnMeta};
+use cdb_format::segment::{BlockMeta, ColumnMeta, DictEntry};
 use cdb_format::{ColType, SegmentReader};
 use std::sync::Arc;
 
@@ -128,26 +128,10 @@ impl Col {
     }
 }
 
-/// Validity words of a block: all ones (masked to the block's rows) when it has no nulls.
+/// Validity words of a block (bits past the block's rows zero; all ones without nulls), no allocation
+/// beyond growing `valid`.
 fn fill_valid(blk: &EncodedBlock, valid: &mut Vec<u64>) {
-    let n = blk.rows();
-    valid.clear();
-    if blk.all_null() {
-        valid.resize(n.div_ceil(64), 0);
-        return;
-    }
-    match blk.validity() {
-        None => {
-            valid.resize(n.div_ceil(64), !0);
-            let tail = n % 64;
-            if tail != 0 {
-                if let Some(last) = valid.last_mut() {
-                    *last = (1u64 << tail) - 1;
-                }
-            }
-        }
-        Some(bm) => valid.extend_from_slice(bm.words()),
-    }
+    blk.validity_into(valid);
 }
 
 /// Point reads of one column. Holds the current block: reads in ascending row order look a block up once
@@ -249,17 +233,21 @@ impl KwDict<'_> {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
-    /// Bytes of the value with this code.
+    /// Bytes of the value with this code (a copy; `entry` and `with` borrow instead).
     pub fn get(&self, code: u32) -> EsResult<Vec<u8>> {
         Ok(self.col.reader.dict_get(&self.col.meta, code)?)
     }
+    /// The value with this code, borrowed from the cached dictionary chunk (no copy, no allocation).
+    pub fn entry(&self, code: u32) -> EsResult<DictEntry> {
+        Ok(self.col.reader.dict_entry(&self.col.meta, code)?)
+    }
+    /// `f` applied to the bytes of the value with this code, without copying them.
+    pub fn with<R>(&self, code: u32, f: impl FnOnce(&[u8]) -> R) -> EsResult<R> {
+        Ok(self.col.reader.dict_with(&self.col.meta, code, f)?)
+    }
     /// The value as a string (invalid UTF-8 replaced, as `Dv::K` does).
     pub fn get_str(&self, code: u32) -> EsResult<String> {
-        let b = self.get(code)?;
-        Ok(match String::from_utf8(b) {
-            Ok(s) => s,
-            Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
-        })
+        self.with(code, |b| String::from_utf8_lossy(b).into_owned())
     }
     /// Number of values `< key` (`inclusive = false`) or `<= key` (`true`).
     pub fn rank(&self, key: &[u8], inclusive: bool) -> EsResult<u32> {
@@ -528,9 +516,13 @@ mod tests {
         assert_eq!(d.len() as usize, dict.len(), "{what}");
         for (c, s) in dict.iter().enumerate() {
             assert_eq!(d.get(c as u32).unwrap(), s.as_bytes(), "{what} code {c}");
+            assert_eq!(d.entry(c as u32).unwrap().bytes(), s.as_bytes(), "{what} entry {c}");
+            assert!(d.with(c as u32, |b| b == s.as_bytes()).unwrap(), "{what} with {c}");
+            assert_eq!(d.get_str(c as u32).unwrap(), &**s, "{what} get_str {c}");
             assert_eq!(d.lookup(s.as_bytes()).unwrap(), Some(c as u32), "{what} lookup {s}");
         }
         assert!(d.get(dict.len() as u32).is_err());
+        assert!(d.entry(dict.len() as u32).is_err() && d.with(dict.len() as u32, |_| ()).is_err());
         let mut probes: Vec<Vec<u8>> = vec![b"".to_vec(), b"\0".to_vec(), b"\xff\xff".to_vec(), b"w".to_vec()];
         for s in dict.iter() {
             probes.push(s.as_bytes().to_vec());
