@@ -1,0 +1,345 @@
+//! `bool` (plan task 3.3): required clauses (filter + must), prohibited (must_not), optional (should with
+//! `minimum_should_match`).
+//!
+//! Required clauses are ordered by `est.rows`; the smallest (the lead) is materialized (inside the caller's
+//! window or set). Each following clause either tests the rows found so far one by one through its verifier,
+//! when `acc.len() * 8 < est` (fewer rows to test than its matches), or gives its matches inside the rows found
+//! so far (`bitmap(Within::Set(&acc))`). Prohibited clauses are verified or subtracted the same way. Optional
+//! clauses are a pure filter here (scores are stage 6): the rows of `acc` matched by at least
+//! `minimum_should_match` of them. Deleted rows are not subtracted (see the clause contract in `clause.rs`;
+//! `exec::live_matches` subtracts them last).
+//!
+//! Matching semantics are those of `ShardCtx::eval_bool`, including its rules for `minimum_should_match`: with
+//! no required clause at least one optional clause must match; a minimum above the number of optional clauses
+//! matches nothing. One legacy quirk is not reproduced natively: a `range` filter over a floating point field may
+//! be evaluated by the legacy code with all four bounds compared (`gt` and `gte` both applied) and malformed
+//! bounds ignored, depending on how many rows the other filters left; a `bool` holding such a filter (two lower
+//! or two upper bounds, or a bound that is not a number) is compiled as a whole to the legacy clause.
+
+use super::clause::{compile, universe, Clause, Est, Verifier, Within};
+use super::leaf_basic::MatchNone;
+use crate::error::EsResult;
+use crate::index::SegState;
+use crate::query::{num_value, parse_msm, ShardCtx, Q};
+use roaring::RoaringBitmap;
+use serde_json::Value as J;
+
+/// Whether `q` is a `range` filter over a floating point field that the legacy `bool` may evaluate by its
+/// shortcut with a result different from the general path.
+fn float_range_quirk(ctx: &ShardCtx, q: &Q) -> bool {
+    let Q::Range {
+        field,
+        gt,
+        gte,
+        lt,
+        lte,
+        ..
+    } = q
+    else {
+        return false;
+    };
+    if !ctx.mapping.get(field).is_some_and(|f| f.ty.is_float()) {
+        return false;
+    }
+    let bad = |v: &Option<J>| v.as_ref().is_some_and(|v| num_value(v).is_none());
+    (gt.is_some() && gte.is_some()) || (lt.is_some() && lte.is_some()) || [gt, gte, lt, lte].into_iter().any(bad)
+}
+
+fn is_float_range(ctx: &ShardCtx, q: &Q) -> bool {
+    matches!(q, Q::Range { field, .. } if ctx.mapping.get(field).is_some_and(|f| f.ty.is_float()))
+}
+
+/// Compiles a `bool` (`Ok(None)`: it must be evaluated by the legacy code, see the module documentation).
+/// Clauses are compiled in the order the legacy code evaluates them, so that the first error is the same.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_bool(
+    ctx: &ShardCtx,
+    st: &SegState,
+    must: &[Q],
+    filter: &[Q],
+    should: &[Q],
+    must_not: &[Q],
+    msm: Option<&J>,
+    boost: f32,
+    need: bool,
+) -> EsResult<Option<Box<dyn Clause>>> {
+    if filter.iter().any(|q| float_range_quirk(ctx, q)) {
+        return Ok(None);
+    }
+    let rows = st.seg.rows;
+    let mut req: Vec<Box<dyn Clause>> = Vec::with_capacity(must.len() + filter.len());
+    for q in filter.iter().filter(|q| !is_float_range(ctx, q)) {
+        req.push(compile(ctx, q, st, false)?);
+    }
+    for q in filter.iter().filter(|q| is_float_range(ctx, q)) {
+        req.push(compile(ctx, q, st, false)?);
+    }
+    let mut must_scores: Vec<Option<f32>> = Vec::with_capacity(must.len());
+    for q in must {
+        let c = compile(ctx, q, st, true)?;
+        must_scores.push(c.const_score());
+        req.push(c);
+    }
+    let mut opt: Vec<Box<dyn Clause>> = Vec::with_capacity(should.len());
+    for q in should {
+        opt.push(compile(ctx, q, st, true)?);
+    }
+    let required = !must.is_empty() || !filter.is_empty();
+    let n_should = should.len() as i64;
+    let min_should = match msm {
+        // without required clauses one optional clause must match whatever the minimum says (Lucene)
+        Some(v) if !required => parse_msm(v, n_should)?.max(1.min(n_should)),
+        Some(v) => parse_msm(v, n_should)?,
+        None if !required => 1.min(n_should),
+        None => 0,
+    };
+    let mut not: Vec<Box<dyn Clause>> = Vec::with_capacity(must_not.len());
+    for q in must_not {
+        not.push(compile(ctx, q, st, false)?);
+    }
+    // scores: the sum of the must clauses' scores (in f64, in request order) times the boost, when it is the
+    // same for every match: no optional clause adds to it
+    let score = if !need {
+        Some(0.0)
+    } else if should.is_empty() {
+        let mut sum = 0f64;
+        let mut all = true;
+        for s in &must_scores {
+            match s {
+                Some(v) => sum += *v as f64,
+                None => all = false,
+            }
+        }
+        all.then_some((sum as f32) * boost)
+    } else {
+        None
+    };
+    if min_should > n_should || (min_should > 0 && should.is_empty()) {
+        return Ok(Some(Box::new(MatchNone::new(score))));
+    }
+    let msm = min_should.max(0) as usize;
+    if msm == 0 {
+        opt.clear();
+    }
+    // the lead first; ties keep the request order
+    req.sort_by_key(|c| c.est().rows);
+    let est = {
+        let e = if let Some(lead) = req.first() {
+            Est {
+                rows: lead.est().rows,
+                exact: req.len() == 1 && msm == 0 && lead.est().exact,
+            }
+        } else if msm > 0 {
+            let n: u64 = opt.iter().map(|c| c.est().rows).sum();
+            Est {
+                rows: n,
+                exact: opt.len() == 1 && opt[0].est().exact,
+            }
+        } else {
+            Est::exact(rows as u64)
+        };
+        Est {
+            rows: e.rows.min(rows as u64),
+            exact: e.exact && not.is_empty(),
+        }
+    };
+    Ok(Some(Box::new(BoolClause {
+        rows,
+        req,
+        opt,
+        not,
+        msm,
+        est,
+        score,
+    })))
+}
+
+pub(crate) struct BoolClause {
+    rows: u32,
+    /// required clauses, smallest estimate first
+    req: Vec<Box<dyn Clause>>,
+    /// optional clauses (empty when they do not restrict the matches)
+    opt: Vec<Box<dyn Clause>>,
+    not: Vec<Box<dyn Clause>>,
+    /// rows must match at least this many optional clauses (0: no condition)
+    msm: usize,
+    est: Est,
+    score: Option<f32>,
+}
+
+/// Keeps the rows of `acc` the verifier accepts.
+fn filter_rows(acc: &RoaringBitmap, v: &mut dyn Verifier, keep: bool) -> EsResult<RoaringBitmap> {
+    let mut out = RoaringBitmap::new();
+    for r in acc {
+        if v.matches(r)? == keep {
+            out.push(r);
+        }
+    }
+    Ok(out)
+}
+
+impl BoolClause {
+    /// `acc ∩ c`.
+    fn and(&self, c: &dyn Clause, acc: RoaringBitmap) -> EsResult<RoaringBitmap> {
+        if acc.len().saturating_mul(8) < c.est().rows {
+            if let Some(mut v) = c.verifier() {
+                return filter_rows(&acc, &mut *v, true);
+            }
+        }
+        c.bitmap(Some(&Within::Set(&acc)))
+    }
+
+    /// `acc − c`.
+    fn minus(&self, c: &dyn Clause, mut acc: RoaringBitmap) -> EsResult<RoaringBitmap> {
+        if acc.len().saturating_mul(8) < c.est().rows {
+            if let Some(mut v) = c.verifier() {
+                return filter_rows(&acc, &mut *v, false);
+            }
+        }
+        let m = c.bitmap(Some(&Within::Set(&acc)))?;
+        acc -= m;
+        Ok(acc)
+    }
+
+    /// Rows of `base` (the caller's window or set, or all rows) matched by at least `msm` optional clauses.
+    fn optional(&self, base: Option<&Within>) -> EsResult<RoaringBitmap> {
+        // few candidates: count per row through the verifiers
+        if let Some(Within::Set(s)) = base {
+            let est: u64 = self.opt.iter().map(|c| c.est().rows).sum();
+            if s.len().saturating_mul(8) < est {
+                let vs: Option<Vec<Box<dyn Verifier + '_>>> = self.opt.iter().map(|c| c.verifier()).collect();
+                if let Some(mut vs) = vs {
+                    let mut out = RoaringBitmap::new();
+                    for r in s.iter().take_while(|&r| r < self.rows) {
+                        let mut n = 0;
+                        for v in vs.iter_mut() {
+                            if v.matches(r)? {
+                                n += 1;
+                                if n >= self.msm {
+                                    break;
+                                }
+                            }
+                        }
+                        if n >= self.msm {
+                            out.push(r);
+                        }
+                    }
+                    return Ok(out);
+                }
+            }
+        }
+        if self.msm == 1 {
+            let mut out = RoaringBitmap::new();
+            for c in &self.opt {
+                out |= c.bitmap(base)?;
+            }
+            return Ok(out);
+        }
+        // level k: rows matched by at least k + 1 of the clauses so far
+        let mut lv: Vec<RoaringBitmap> = vec![RoaringBitmap::new(); self.msm];
+        for c in &self.opt {
+            let b = c.bitmap(base)?;
+            for k in (1..self.msm).rev() {
+                let up = &lv[k - 1] & &b;
+                lv[k] |= up;
+            }
+            lv[0] |= b;
+        }
+        Ok(lv.pop().unwrap_or_default())
+    }
+}
+
+struct BoolVerifier<'a> {
+    req: Vec<Box<dyn Verifier + 'a>>,
+    opt: Vec<Box<dyn Verifier + 'a>>,
+    not: Vec<Box<dyn Verifier + 'a>>,
+    msm: usize,
+    rows: u32,
+}
+
+impl Verifier for BoolVerifier<'_> {
+    fn matches(&mut self, row: u32) -> EsResult<bool> {
+        if row >= self.rows {
+            return Ok(false);
+        }
+        for v in &mut self.req {
+            if !v.matches(row)? {
+                return Ok(false);
+            }
+        }
+        if self.msm > 0 {
+            let mut n = 0;
+            for v in &mut self.opt {
+                if v.matches(row)? {
+                    n += 1;
+                    if n >= self.msm {
+                        break;
+                    }
+                }
+            }
+            if n < self.msm {
+                return Ok(false);
+            }
+        }
+        for v in &mut self.not {
+            if v.matches(row)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+impl Clause for BoolClause {
+    fn est(&self) -> Est {
+        self.est
+    }
+
+    fn bitmap(&self, within: Option<&Within>) -> EsResult<RoaringBitmap> {
+        let mut acc = if let Some((lead, rest)) = self.req.split_first() {
+            let mut acc = lead.bitmap(within)?;
+            for c in rest {
+                if acc.is_empty() {
+                    break;
+                }
+                acc = self.and(&**c, acc)?;
+            }
+            if self.msm > 0 && !acc.is_empty() {
+                acc = self.optional(Some(&Within::Set(&acc)))?;
+            }
+            acc
+        } else if self.msm > 0 {
+            self.optional(within)?
+        } else {
+            universe(self.rows, within)
+        };
+        for c in &self.not {
+            if acc.is_empty() {
+                break;
+            }
+            acc = self.minus(&**c, acc)?;
+        }
+        Ok(acc)
+    }
+
+    fn verifier(&self) -> Option<Box<dyn Verifier + '_>> {
+        fn all(cs: &[Box<dyn Clause>]) -> Option<Vec<Box<dyn Verifier + '_>>> {
+            cs.iter().map(|c| c.verifier()).collect()
+        }
+        Some(Box::new(BoolVerifier {
+            req: all(&self.req)?,
+            opt: all(&self.opt)?,
+            not: all(&self.not)?,
+            msm: self.msm,
+            rows: self.rows,
+        }))
+    }
+
+    fn const_score(&self) -> Option<f32> {
+        self.score
+    }
+
+    fn name(&self) -> &'static str {
+        "bool"
+    }
+}

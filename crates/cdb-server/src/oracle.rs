@@ -81,6 +81,17 @@ pub(crate) enum Kind {
     Bool,
     Ip,
     Text,
+    // the kinds below appear only in extended schemas (`Gen::new_ext`)
+    Float,
+    HalfFloat,
+    Short,
+    Byte,
+    Version,
+    /// `scaled_float` with a scaling factor of 100
+    Scaled,
+    ULong,
+    /// keyword with the `lowercase` normalizer
+    KwNorm,
 }
 
 impl Kind {
@@ -94,6 +105,23 @@ impl Kind {
             Kind::Bool => "boolean",
             Kind::Ip => "ip",
             Kind::Text => "text",
+            Kind::Float => "float",
+            Kind::HalfFloat => "half_float",
+            Kind::Short => "short",
+            Kind::Byte => "byte",
+            Kind::Version => "version",
+            Kind::Scaled => "scaled_float",
+            Kind::ULong => "unsigned_long",
+            Kind::KwNorm => "keyword",
+        }
+    }
+
+    /// The mapping of a field of this kind.
+    fn mapping(self) -> J {
+        match self {
+            Kind::Scaled => json!({"type": self.es_type(), "scaling_factor": 100}),
+            Kind::KwNorm => json!({"type": self.es_type(), "normalizer": "lowercase"}),
+            _ => json!({"type": self.es_type()}),
         }
     }
 
@@ -134,6 +162,8 @@ pub(crate) struct Schema {
     shards: u64,
     fields: Vec<Field>,
     nested: Option<Nested>,
+    /// `index.sort.field` and `index.sort.order` (extended schemas only)
+    sort: Option<(String, &'static str)>,
 }
 
 impl Schema {
@@ -141,18 +171,23 @@ impl Schema {
     pub(crate) fn create_body(&self) -> J {
         let mut props = Map::new();
         for f in &self.fields {
-            props.insert(f.name.clone(), json!({"type": f.kind.es_type()}));
+            props.insert(f.name.clone(), f.kind.mapping());
         }
         if let Some(n) = &self.nested {
             let mut inner = Map::new();
             for f in &n.fields {
                 let short = f.name.strip_prefix(&format!("{}.", n.path)).unwrap_or(&f.name);
-                inner.insert(short.into(), json!({"type": f.kind.es_type()}));
+                inner.insert(short.into(), f.kind.mapping());
             }
             props.insert(n.path.clone(), json!({"type": "nested", "properties": inner}));
         }
+        let mut settings = json!({"number_of_shards": self.shards, "number_of_replicas": 0});
+        if let Some((field, order)) = &self.sort {
+            settings["index.sort.field"] = json!(field);
+            settings["index.sort.order"] = json!(order);
+        }
         json!({
-            "settings": {"number_of_shards": self.shards, "number_of_replicas": 0},
+            "settings": settings,
             "mappings": {"properties": props},
         })
     }
@@ -213,6 +248,9 @@ pub(crate) struct Gen {
     next_id: u64,
     /// A sample of indexed texts, for phrases that exist.
     texts: Vec<String>,
+    /// Extended generation (`new_ext`): more field types, index sorts, and leaf queries with edge cases of
+    /// value conversion. Off, the generated streams are exactly those of earlier versions.
+    ext: bool,
 }
 
 impl Gen {
@@ -223,10 +261,19 @@ impl Gen {
                 shards: 1,
                 fields: vec![],
                 nested: None,
+                sort: None,
             },
             next_id: 0,
             texts: vec![],
+            ext: false,
         }
+    }
+
+    /// A generator of extended schemas and queries (see `ext`).
+    pub(crate) fn new_ext(seed: u64) -> Self {
+        let mut g = Gen::new(seed);
+        g.ext = true;
+        g
     }
 
     /// A random mapping: 2–4 keywords (one multi-valued, one low-cardinality), 2–3 longs/integers (one
@@ -266,10 +313,28 @@ impl Gen {
                 Field::new("items.at", Kind::Date, false, DATE_HOURS),
             ],
         });
+        let shards = r.range(1, 3) as u64;
+        let mut sort = None;
+        if self.ext {
+            f.push(Field::new("f_float", Kind::Float, false, 100));
+            f.push(Field::new("f_half", Kind::HalfFloat, r.chance(0.5), 50));
+            f.push(Field::new("n_short", Kind::Short, false, 300));
+            f.push(Field::new("n_byte", Kind::Byte, true, 100));
+            f.push(Field::new("ver", Kind::Version, r.chance(0.3), 0));
+            f.push(Field::new("scaled", Kind::Scaled, false, 500));
+            f.push(Field::new("ulong", Kind::ULong, false, 1000));
+            f.push(Field::new("kw_norm", Kind::KwNorm, r.chance(0.3), 30));
+            f.push(Field::new("d_multi", Kind::Double, true, 40));
+            if r.chance(0.4) {
+                let field = *r.pick(&["n_int", "price", "kw_low", "ts"]);
+                sort = Some((field.to_string(), *r.pick(&["asc", "desc"])));
+            }
+        }
         self.s = Schema {
-            shards: r.range(1, 3) as u64,
+            shards,
             fields: f,
             nested,
+            sort,
         };
         self.s.clone()
     }
@@ -285,7 +350,39 @@ impl Gen {
             }
             Kind::Double => {
                 let c = f.card as i64;
+                if self.ext && r.chance(0.05) {
+                    return json!(*r.pick(&[0.0, -0.0]));
+                }
                 json!(r.range(-c, c * 3) as f64 / 4.0)
+            }
+            Kind::Float => {
+                let c = f.card as i64;
+                if r.chance(0.03) {
+                    return json!(-0.0);
+                }
+                json!(r.range(-c, c * 3) as f64 / 8.0)
+            }
+            Kind::HalfFloat => {
+                let c = f.card as i64;
+                json!(r.range(-c, c) as f64 / 4.0)
+            }
+            Kind::Short => {
+                let c = f.card as i64;
+                json!(r.range(-c, c))
+            }
+            Kind::Byte => json!(r.range(-100, 100)),
+            Kind::Version => {
+                let v = format!("{}.{}.{}", r.below(3), r.below(4), r.skewed(12));
+                json!(if r.chance(0.1) { format!("{v}-beta") } else { v })
+            }
+            Kind::Scaled => {
+                let c = f.card as i64;
+                json!(r.range(-c, c * 3) as f64 / 100.0)
+            }
+            Kind::ULong => json!(r.below(f.card) * 1_000_003),
+            Kind::KwNorm => {
+                let k = r.skewed(f.card);
+                json!(format!("{}{k}", if r.chance(0.5) { "K" } else { "k" }))
             }
             Kind::Date => {
                 let mut ms = BASE_MS + r.below(f.card) as i64 * HOUR_MS;
@@ -475,10 +572,45 @@ impl Gen {
 
     /// A leaf query over the top-level fields or (`nested`) the fields of the nested object.
     fn gen_leaf(&mut self, nested: bool) -> J {
-        const COLUMNAR: &[Kind] =
-            &[Kind::Keyword, Kind::Long, Kind::Integer, Kind::Double, Kind::Date, Kind::Bool, Kind::Ip];
-        const ALL: &[Kind] =
-            &[Kind::Keyword, Kind::Long, Kind::Integer, Kind::Double, Kind::Date, Kind::Bool, Kind::Ip, Kind::Text];
+        // (the kinds after `Ip`/`Text` exist only in extended schemas: the picks of other schemas are unchanged)
+        const COLUMNAR: &[Kind] = &[
+            Kind::Keyword,
+            Kind::Long,
+            Kind::Integer,
+            Kind::Double,
+            Kind::Date,
+            Kind::Bool,
+            Kind::Ip,
+            Kind::Float,
+            Kind::HalfFloat,
+            Kind::Short,
+            Kind::Byte,
+            Kind::Version,
+            Kind::Scaled,
+            Kind::ULong,
+            Kind::KwNorm,
+        ];
+        const ALL: &[Kind] = &[
+            Kind::Keyword,
+            Kind::Long,
+            Kind::Integer,
+            Kind::Double,
+            Kind::Date,
+            Kind::Bool,
+            Kind::Ip,
+            Kind::Text,
+            Kind::Float,
+            Kind::HalfFloat,
+            Kind::Short,
+            Kind::Byte,
+            Kind::Version,
+            Kind::Scaled,
+            Kind::ULong,
+            Kind::KwNorm,
+        ];
+        if self.ext && self.r.chance(0.45) {
+            return self.gen_leaf_ext(nested);
+        }
         loop {
             match self.r.below(13) {
                 0 => {
@@ -502,7 +634,22 @@ impl Gen {
                     return json!({"terms": {f.name: vs}});
                 }
                 4 | 5 => {
-                    let kinds = [Kind::Keyword, Kind::Long, Kind::Integer, Kind::Double, Kind::Date, Kind::Ip];
+                    let kinds = [
+                        Kind::Keyword,
+                        Kind::Long,
+                        Kind::Integer,
+                        Kind::Double,
+                        Kind::Date,
+                        Kind::Ip,
+                        Kind::Float,
+                        Kind::HalfFloat,
+                        Kind::Short,
+                        Kind::Byte,
+                        Kind::Version,
+                        Kind::Scaled,
+                        Kind::ULong,
+                        Kind::KwNorm,
+                    ];
                     let Some(f) = self.field_of(nested, &kinds) else { continue };
                     let b = self.range_bounds(&f);
                     return json!({"range": {f.name: b}});
@@ -553,6 +700,193 @@ impl Gen {
                     return json!({"term": {f.name: v}});
                 }
                 _ => continue,
+            }
+        }
+    }
+
+    /// Leaves of extended generation: edge cases of value conversion and of the query shapes the executor
+    /// compiles natively (many terms, CIDR blocks, date math and formats, fractional bounds of integer fields,
+    /// both lower bounds, numbers as strings, `_id`, unmapped fields, zeros of doubles, a few malformed values).
+    fn gen_leaf_ext(&mut self, nested: bool) -> J {
+        const COLS: &[Kind] = &[
+            Kind::Keyword,
+            Kind::Long,
+            Kind::Integer,
+            Kind::Double,
+            Kind::Date,
+            Kind::Bool,
+            Kind::Ip,
+            Kind::Float,
+            Kind::HalfFloat,
+            Kind::Short,
+            Kind::Byte,
+            Kind::Version,
+            Kind::Scaled,
+            Kind::ULong,
+            Kind::KwNorm,
+        ];
+        loop {
+            match self.r.below(16) {
+                0 | 1 => {
+                    // many values
+                    let Some(f) = self.field_of(nested, COLS) else { continue };
+                    let n = *self.r.pick(&[5, 20, 70, 150]);
+                    let vs: Vec<J> = (0..n).map(|_| self.value(&f)).collect();
+                    return json!({"terms": {f.name: vs}});
+                }
+                2 | 3 => {
+                    // a value in another form than the field's own
+                    let Some(f) = self.field_of(nested, COLS) else { continue };
+                    let v = self.value(&f);
+                    let v = match (f.kind, &v) {
+                        (Kind::Long | Kind::Integer | Kind::Short | Kind::Byte | Kind::ULong, J::Number(n)) => {
+                            match self.r.below(3) {
+                                0 => json!(n.to_string()),
+                                1 => json!(n.as_f64().unwrap_or(0.0) + 0.5),
+                                _ => json!(format!("{}.0", n)),
+                            }
+                        }
+                        (Kind::Double | Kind::Float | Kind::HalfFloat | Kind::Scaled, J::Number(n)) => {
+                            match self.r.below(3) {
+                                0 => json!(n.to_string()),
+                                1 => json!(*self.r.pick(&[0.0, -0.0])),
+                                _ => json!(n.as_f64().unwrap_or(0.0) + 0.001),
+                            }
+                        }
+                        (Kind::Bool, J::Bool(b)) => json!(if self.r.chance(0.5) { b.to_string() } else { "false".into() }),
+                        (Kind::Ip, J::String(s)) => {
+                            let p = s.rsplit_once('.').map(|x| x.0).unwrap_or("10.0.0");
+                            json!(format!("{p}.0/{}", *self.r.pick(&[24, 26, 28, 30, 16])))
+                        }
+                        (Kind::Date, J::String(s)) => json!(if self.r.chance(0.5) { s[..10].to_string() } else { s.clone() }),
+                        (Kind::KwNorm, J::String(s)) => json!(s.to_uppercase()),
+                        (Kind::Keyword, _) if self.r.chance(0.3) => json!(self.r.below(5)),
+                        _ => v,
+                    };
+                    return json!({"term": {f.name: v}});
+                }
+                4 | 5 => {
+                    // ranges with conversions: fractional bounds, strings, both lower or upper bounds, from/to
+                    let Some(f) = self.field_of(nested, COLS) else { continue };
+                    let b = self.range_bounds(&f);
+                    let mut o = b.as_object().cloned().unwrap_or_default();
+                    match self.r.below(5) {
+                        0 => {
+                            for (_, v) in o.iter_mut() {
+                                if let J::Number(n) = v {
+                                    *v = json!(n.as_f64().unwrap_or(0.0) + 0.5);
+                                }
+                            }
+                        }
+                        1 => {
+                            for (_, v) in o.iter_mut() {
+                                if let J::Number(n) = v {
+                                    *v = json!(n.to_string());
+                                }
+                            }
+                        }
+                        2 => {
+                            let lo = self.value(&f);
+                            o.insert("gt".into(), lo.clone());
+                            o.insert("gte".into(), lo);
+                        }
+                        3 => {
+                            let mut p = Map::new();
+                            if let Some(v) = o.get("gte").or(o.get("gt")) {
+                                p.insert("from".into(), v.clone());
+                                p.insert("include_lower".into(), json!(self.r.chance(0.5)));
+                            }
+                            if let Some(v) = o.get("lte").or(o.get("lt")) {
+                                p.insert("to".into(), v.clone());
+                                p.insert("include_upper".into(), json!(self.r.chance(0.5)));
+                            }
+                            o = p;
+                        }
+                        _ => {}
+                    }
+                    return json!({"range": {f.name: o}});
+                }
+                6 => {
+                    // dates: math, rounding, formats, time zones
+                    let Some(f) = self.field_of(nested, &[Kind::Date]) else { continue };
+                    let day = format!("202{}-0{}-1{}", self.r.below(3), 1 + self.r.below(9), self.r.below(9));
+                    let mut o = Map::new();
+                    match self.r.below(4) {
+                        0 => {
+                            o.insert("gte".into(), json!(format!("{day}||-1M/d")));
+                            o.insert("lt".into(), json!(format!("{day}||+3M/M")));
+                        }
+                        1 => {
+                            o.insert("gt".into(), json!(day.replace('-', "/")));
+                            o.insert("format".into(), json!("yyyy/MM/dd"));
+                            o.insert("time_zone".into(), json!(*self.r.pick(&["+05:00", "-08:00", "Europe/Paris"])));
+                        }
+                        2 => {
+                            o.insert("lte".into(), json!(format!("{day}||/y")));
+                        }
+                        _ => {
+                            o.insert("gte".into(), json!(BASE_MS + self.r.below(DATE_HOURS) as i64 * HOUR_MS));
+                            o.insert("lte".into(), json!("now"));
+                        }
+                    }
+                    return json!({"range": {f.name: o}});
+                }
+                7 => {
+                    let Some(f) = self.field_of(nested, &[Kind::Bool]) else { continue };
+                    let (a, b) = (self.r.chance(0.5), self.r.chance(0.5));
+                    return json!({"range": {f.name: {"gte": a, "lte": b}}});
+                }
+                8 => {
+                    let field = *self.r.pick(&["missing_field", "n_*", "kw*", "items", "*", "ver"]);
+                    return json!({"exists": {"field": field}});
+                }
+                9 => {
+                    let v = self.r.below(5);
+                    return json!({"term": {"missing_field": v}});
+                }
+                10 if !nested => {
+                    let ids: Vec<String> = (0..self.r.range(1, 4))
+                        .map(|_| format!("d{}", self.r.below(self.next_id + 5)))
+                        .collect();
+                    return match self.r.below(3) {
+                        0 => json!({"terms": {"_id": ids}}),
+                        1 => json!({"term": {"_id": ids[0]}}),
+                        _ => json!({"exists": {"field": "_id"}}),
+                    };
+                }
+                11 => return json!({"match_none": {}}),
+                12 => {
+                    // a value the field cannot hold (rare: it fails the whole query)
+                    if !self.r.chance(0.15) {
+                        continue;
+                    }
+                    let Some(f) = self.field_of(nested, &[Kind::Long, Kind::Double, Kind::Date, Kind::Float]) else {
+                        continue;
+                    };
+                    return if self.r.chance(0.5) {
+                        json!({"term": {f.name: "not a number"}})
+                    } else {
+                        json!({"range": {f.name: {"gte": "xyz"}}})
+                    };
+                }
+                13 => {
+                    let Some(f) = self.field_of(nested, COLS) else { continue };
+                    let v = self.value(&f);
+                    let q = self.with_boost(Map::from_iter([("value".to_string(), v)]));
+                    return json!({"term": {f.name: q}});
+                }
+                14 => {
+                    // a nested bool of leaves with a named clause
+                    let a = self.gen_leaf(nested);
+                    return json!({"bool": {"filter": [a], "_name": "n"}});
+                }
+                _ => {
+                    let Some(f) = self.field_of(nested, &[Kind::Long, Kind::Integer, Kind::Short]) else { continue };
+                    // integer bounds at the extremes of the type
+                    let v = *self.r.pick(&[i64::MAX, i64::MIN, 1 << 53, -(1 << 53) - 1]);
+                    let op = *self.r.pick(&["gt", "gte", "lt", "lte"]);
+                    return json!({"range": {f.name: {op: v}}});
+                }
             }
         }
     }
@@ -901,7 +1235,11 @@ pub(crate) enum Step {
 pub(crate) const INDEX: &str = "oracle";
 
 pub(crate) fn server() -> Server {
-    let storage: Arc<dyn cdb_format::storage::Storage> = Arc::new(cdb_format::storage::MemStorage::new());
+    server_on(Arc::new(cdb_format::storage::MemStorage::new()))
+}
+
+/// A server over the given storage.
+pub(crate) fn server_on(storage: Arc<dyn cdb_format::storage::Storage>) -> Server {
     let budget = cdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
     let cache = cdb_format::BlockCache::new(64 << 20, budget.clone());
     let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().expect("pool"));

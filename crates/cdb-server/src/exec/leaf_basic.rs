@@ -1,0 +1,221 @@
+//! Leaves without column access: `match_all`, `match_none`, `ids`, the `constant_score` wrapper, and the
+//! [`LegacyClause`] that serves any other query from one evaluation by the legacy evaluator.
+
+use super::clause::{restrict, universe, Clause, Est, KeyRange, Verifier, Within};
+use crate::error::EsResult;
+use crate::index::SegState;
+use crate::query::{ShardCtx, Q};
+use roaring::RoaringBitmap;
+
+/// Every row of the segment.
+pub(crate) struct MatchAll {
+    rows: u32,
+    score: Option<f32>,
+}
+
+impl MatchAll {
+    pub(crate) fn new(rows: u32, score: Option<f32>) -> MatchAll {
+        MatchAll { rows, score }
+    }
+}
+
+struct Always;
+impl Verifier for Always {
+    fn matches(&mut self, _row: u32) -> EsResult<bool> {
+        Ok(true)
+    }
+}
+
+impl Clause for MatchAll {
+    fn est(&self) -> Est {
+        Est::exact(self.rows as u64)
+    }
+    fn bitmap(&self, within: Option<&Within>) -> EsResult<RoaringBitmap> {
+        Ok(universe(self.rows, within))
+    }
+    fn verifier(&self) -> Option<Box<dyn Verifier + '_>> {
+        Some(Box::new(Always))
+    }
+    fn const_score(&self) -> Option<f32> {
+        self.score
+    }
+    fn name(&self) -> &'static str {
+        "match_all"
+    }
+}
+
+/// No row.
+pub(crate) struct MatchNone {
+    score: Option<f32>,
+}
+
+impl MatchNone {
+    pub(crate) fn new(score: Option<f32>) -> MatchNone {
+        MatchNone { score }
+    }
+}
+
+pub(crate) struct Never;
+impl Verifier for Never {
+    fn matches(&mut self, _row: u32) -> EsResult<bool> {
+        Ok(false)
+    }
+}
+
+impl Clause for MatchNone {
+    fn est(&self) -> Est {
+        Est::exact(0)
+    }
+    fn bitmap(&self, _within: Option<&Within>) -> EsResult<RoaringBitmap> {
+        Ok(RoaringBitmap::new())
+    }
+    fn verifier(&self) -> Option<Box<dyn Verifier + '_>> {
+        Some(Box::new(Never))
+    }
+    fn const_score(&self) -> Option<f32> {
+        self.score
+    }
+    fn name(&self) -> &'static str {
+        "match_none"
+    }
+}
+
+/// A fixed set of rows (computed at compile time: `ids` through the id table, and the legacy clause).
+struct SetVerifier<'a>(&'a RoaringBitmap);
+impl Verifier for SetVerifier<'_> {
+    fn matches(&mut self, row: u32) -> EsResult<bool> {
+        Ok(self.0.contains(row))
+    }
+}
+
+fn set_bitmap(set: &RoaringBitmap, within: Option<&Within>) -> RoaringBitmap {
+    match within {
+        Some(Within::Set(s)) => set & *s,
+        _ => {
+            let mut b = set.clone();
+            restrict(&mut b, within);
+            b
+        }
+    }
+}
+
+/// `ids` and `term`/`terms`/`match` on `_id`: the rows of the ids in the segment's id table. A deleted row whose
+/// id is looked up is in the set (deletes are the caller's), exactly as the legacy lookup finds it.
+pub(crate) struct IdsLeaf {
+    rows: RoaringBitmap,
+    score: Option<f32>,
+}
+
+impl IdsLeaf {
+    pub(crate) fn new(st: &SegState, ids: impl Iterator<Item = String>, score: Option<f32>) -> IdsLeaf {
+        let mut rows = RoaringBitmap::new();
+        for id in ids {
+            if let Some(r) = st.seg.idt.row_of(id.as_str()) {
+                rows.insert(r);
+            }
+        }
+        IdsLeaf { rows, score }
+    }
+}
+
+impl Clause for IdsLeaf {
+    fn est(&self) -> Est {
+        Est::exact(self.rows.len())
+    }
+    fn bitmap(&self, within: Option<&Within>) -> EsResult<RoaringBitmap> {
+        Ok(set_bitmap(&self.rows, within))
+    }
+    fn verifier(&self) -> Option<Box<dyn Verifier + '_>> {
+        Some(Box::new(SetVerifier(&self.rows)))
+    }
+    fn const_score(&self) -> Option<f32> {
+        self.score
+    }
+    fn name(&self) -> &'static str {
+        "ids"
+    }
+}
+
+/// `constant_score`: the filter's rows, the boost as the score.
+pub(crate) struct ConstScore {
+    inner: Box<dyn Clause>,
+    score: Option<f32>,
+}
+
+impl ConstScore {
+    pub(crate) fn new(inner: Box<dyn Clause>, score: Option<f32>) -> ConstScore {
+        ConstScore { inner, score }
+    }
+}
+
+impl Clause for ConstScore {
+    fn est(&self) -> Est {
+        self.inner.est()
+    }
+    fn bitmap(&self, within: Option<&Within>) -> EsResult<RoaringBitmap> {
+        self.inner.bitmap(within)
+    }
+    fn verifier(&self) -> Option<Box<dyn Verifier + '_>> {
+        self.inner.verifier()
+    }
+    fn const_score(&self) -> Option<f32> {
+        self.score
+    }
+    fn as_key_range(&self) -> Option<KeyRange> {
+        self.inner.as_key_range()
+    }
+    fn name(&self) -> &'static str {
+        "constant_score"
+    }
+}
+
+/// Any query without a native clause: evaluated once by the legacy evaluator (`ShardCtx::eval`), its live
+/// matches served from the materialized bitmap. Its constant score is the legacy score when every match has
+/// the same one (bit for bit), else `None` (the per-row scores are not kept).
+pub(crate) struct LegacyClause {
+    docs: RoaringBitmap,
+    score: Option<f32>,
+}
+
+impl LegacyClause {
+    pub(crate) fn new(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<LegacyClause> {
+        let r = ctx.eval(q, st, scored)?;
+        let score = if !(scored && ctx.scores) {
+            Some(0.0)
+        } else {
+            match &r.scores {
+                None => None,
+                Some(s) => {
+                    let mut it = r.docs.iter();
+                    match it.next() {
+                        None => Some(0.0),
+                        Some(first) => {
+                            let v = s.get(first as usize).copied().unwrap_or(0.0);
+                            it.all(|d| s.get(d as usize).is_some_and(|x| x.to_bits() == v.to_bits()))
+                                .then_some(v)
+                        }
+                    }
+                }
+            }
+        };
+        Ok(LegacyClause { docs: r.docs, score })
+    }
+}
+
+impl Clause for LegacyClause {
+    fn est(&self) -> Est {
+        Est::exact(self.docs.len())
+    }
+    fn bitmap(&self, within: Option<&Within>) -> EsResult<RoaringBitmap> {
+        Ok(set_bitmap(&self.docs, within))
+    }
+    fn verifier(&self) -> Option<Box<dyn Verifier + '_>> {
+        Some(Box::new(SetVerifier(&self.docs)))
+    }
+    fn const_score(&self) -> Option<f32> {
+        self.score
+    }
+    fn name(&self) -> &'static str {
+        "legacy"
+    }
+}

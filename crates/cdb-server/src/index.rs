@@ -997,6 +997,25 @@ impl Seg {
     }
 }
 
+/// Rows per column block of the segments written to `storage` (tests may lower it for their own storage, to
+/// exercise multi-block code paths on small data: `TEST_BLOCK_ROWS`).
+fn block_rows(storage: &Arc<dyn Storage>) -> u32 {
+    #[cfg(test)]
+    {
+        let key = Arc::as_ptr(storage) as *const () as usize;
+        let list = TEST_BLOCK_ROWS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, n)) = list.iter().find(|(k, _)| *k == key) {
+            return *n;
+        }
+    }
+    let _ = storage;
+    8192
+}
+
+/// Test override of the rows per column block: (address of the storage, rows).
+#[cfg(test)]
+pub(crate) static TEST_BLOCK_ROWS: std::sync::Mutex<Vec<(usize, u32)>> = std::sync::Mutex::new(Vec::new());
+
 #[derive(Clone)]
 pub struct SegState {
     pub seg: Arc<Seg>,
@@ -3267,7 +3286,7 @@ impl Index {
             &*self.storage,
             &file("seg"),
             WriteOpts {
-                block_rows: 8192,
+                block_rows: block_rows(&self.storage),
                 compression: Compression::Lz4,
             },
         )?;
@@ -3553,7 +3572,7 @@ impl Index {
         let n = docs.len();
         let file = |ext: &str| seg_file(base, child.as_ref(), ext);
         let opts = WriteOpts {
-            block_rows: 8192,
+            block_rows: block_rows(&self.storage),
             compression: Compression::Lz4,
         };
         let mut w = SegmentWriter::create(&*self.storage, &file("seg"), opts)?;

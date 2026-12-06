@@ -1874,7 +1874,7 @@ pub(crate) struct Expansion {
 }
 
 /// The number ES expects in a field: f64 for numeric fields.
-fn num_value(v: &J) -> Option<f64> {
+pub(crate) fn num_value(v: &J) -> Option<f64> {
     match v {
         J::Number(n) => n.as_f64(),
         J::String(s) => s.trim().parse().ok(),
@@ -1995,6 +1995,121 @@ fn ip_terms_pred(f: &FieldDef, values: &[J]) -> EsResult<Pred> {
     Ok(Pred::Or(any))
 }
 
+/// The core predicate of a `term` query over a field that is neither text nor a range field (`None`: the value
+/// cannot match anything of the field). Shared by the legacy evaluator and the executor (`exec`).
+pub(crate) fn term_pred(f: &FieldDef, value: &J) -> EsResult<Option<Pred>> {
+    match f.ty {
+        FType::Ip => ip_term_pred(f, value).map(Some),
+        _ => Ok(core_value(f, value)?.map(|v| Pred::Eq(f.col, v))),
+    }
+}
+
+/// The core predicate of a `terms` query (see [`term_pred`]).
+pub(crate) fn terms_pred(f: &FieldDef, values: &[J]) -> EsResult<Option<Pred>> {
+    if matches!(f.ty, FType::Ip) {
+        return ip_terms_pred(f, values).map(Some);
+    }
+    let mut vs = Vec::new();
+    for v in values {
+        if let Some(x) = core_value(f, v)? {
+            vs.push(x);
+        }
+    }
+    Ok(Some(Pred::In(f.col, vs)))
+}
+
+/// The core predicate of a `range` query over a field that is not a range field (see [`term_pred`]): bounds
+/// converted per field type (date math, formats, time zones, rounding; integer bounds by ES rules).
+pub(crate) fn range_pred(
+    f: &FieldDef,
+    gt: &Option<J>,
+    gte: &Option<J>,
+    lt: &Option<J>,
+    lte: &Option<J>,
+    date: &crate::datemath::DateOpts,
+) -> EsResult<Option<Pred>> {
+    // `up` — the bound rounds up (gt, lte): date math and incomplete dates
+    let conv = |x: &Option<J>, up: bool| -> EsResult<Option<Value>> {
+        match x {
+            None => Ok(None),
+            Some(v) => match &f.ty {
+                FType::Keyword { .. } => {
+                    Ok(Some(Value::Str(f.normalize(&value_text(v)).into_owned().into_bytes())))
+                }
+                FType::Ip => ip_bound(f, v),
+                FType::Version => {
+                    Ok(Some(Value::Str(crate::version::key(&value_text(v)).into_bytes())))
+                }
+                FType::Date { format } => {
+                    // without a `format` of its own the query reads dates as the field does
+                    let own;
+                    let opts: &crate::datemath::DateOpts = if date.format.is_none()
+                        && format != "strict_date_optional_time||epoch_millis"
+                    {
+                        own = crate::datemath::DateOpts {
+                            format: Some(format.clone()),
+                            zone: date.zone.clone(),
+                            now: date.now,
+                        };
+                        &own
+                    } else {
+                        date
+                    };
+                    Ok(Some(Value::I64(
+                        crate::datemath::resolve(v, up, opts)
+                            .map_err(|e| EsError::new(400, "parse_exception", e))?,
+                    )))
+                }
+                // exact integer bounds of integer fields: through f64 they would round
+                t if t.is_integer()
+                    && matches!(v, J::Number(n) if n.as_i64().is_some()) =>
+                {
+                    Ok(v.as_i64().map(Value::I64))
+                }
+                t if t.is_numeric() => Ok(Some(Value::F64(num_value(v).ok_or_else(|| {
+                    EsError::new(
+                        400,
+                        "number_format_exception",
+                        format!("For input string: \"{}\"", value_text(v)),
+                    )
+                })?))),
+                _ => Ok(None),
+            },
+        }
+    };
+    let lo = match (conv(gte, false)?, conv(gt, true)?) {
+        (Some(a), _) => Some((a, true)),
+        (None, Some(b)) => Some((b, false)),
+        _ => None,
+    };
+    let hi = match (conv(lte, true)?, conv(lt, false)?) {
+        (Some(a), _) => Some((a, true)),
+        (None, Some(b)) => Some((b, false)),
+        _ => None,
+    };
+    // for integer fields the bounds are converted to integers by ES rules (ceil/floor)
+    let fix = |b: Option<(Value, bool)>, is_lo: bool| -> Option<(Value, bool)> {
+        match (b, f.ty.is_integer()) {
+            (Some((Value::F64(x), inc)), true) => {
+                let v = if is_lo {
+                    if inc {
+                        x.ceil()
+                    } else {
+                        x.floor() + 1.0
+                    }
+                } else if inc {
+                    x.floor()
+                } else {
+                    x.ceil() - 1.0
+                };
+                Some((Value::I64(v.clamp(-9.2e18, 9.2e18) as i64), true))
+            }
+            (b, _) => b,
+        }
+    };
+    Ok(Some(Pred::range(f.col, fix(lo, true), fix(hi, false))))
+}
+
 fn all_rows(st: &SegState) -> RoaringBitmap {
     let mut b = RoaringBitmap::new();
     b.insert_range(0..st.seg.rows);
@@ -2062,7 +2177,7 @@ impl<'a> ShardCtx<'a> {
 
     /// The same for a field: one that nested objects copy to an enclosing level has its values at several.
     #[inline]
-    fn stat_segments_of(&self, f: &FieldDef) -> std::borrow::Cow<'_, [SegState]> {
+    pub(crate) fn stat_segments_of(&self, f: &FieldDef) -> std::borrow::Cow<'_, [SegState]> {
         if f.also.is_empty() {
             std::borrow::Cow::Borrowed(self.stat_segments())
         } else {
@@ -2143,10 +2258,7 @@ impl<'a> ShardCtx<'a> {
                     FType::DenseVector(_) => return Err(crate::vectors::no_query(f, "term")),
                     _ => {}
                 }
-                let docs = self.pred(st, f, |f| match f.ty {
-                    FType::Ip => ip_term_pred(f, value).map(Some),
-                    _ => Ok(core_value(f, value)?.map(|v| Pred::Eq(f.col, v))),
-                })?;
+                let docs = self.pred(st, f, |f| term_pred(f, value))?;
                 if need && matches!(f.ty, FType::Keyword { .. } | FType::Version) {
                     // term over keyword in query context: BM25 without norms (freq = 1, length = 1)
                     // (a version is looked up by its key)
@@ -2176,18 +2288,7 @@ impl<'a> ShardCtx<'a> {
                     FType::DenseVector(_) => return Err(crate::vectors::no_query(f, "term")),
                     _ => {}
                 }
-                let docs = self.pred(st, f, |f| {
-                    if matches!(f.ty, FType::Ip) {
-                        return ip_terms_pred(f, values).map(Some);
-                    }
-                    let mut vs = Vec::new();
-                    for v in values {
-                        if let Some(x) = core_value(f, v)? {
-                            vs.push(x);
-                        }
-                    }
-                    Ok(Some(Pred::In(f.col, vs)))
-                })?;
+                let docs = self.pred(st, f, |f| terms_pred(f, values))?;
                 filt(docs, *boost)
             }
             Q::Range {
@@ -2214,88 +2315,7 @@ impl<'a> ShardCtx<'a> {
                     FType::DenseVector(_) => return Err(crate::vectors::no_query(f, "range")),
                     _ => {}
                 }
-                let docs = self.pred(st, f, |f| {
-                    // `up` — the bound rounds up (gt, lte): date math and incomplete dates
-                    let conv = |x: &Option<J>, up: bool| -> EsResult<Option<Value>> {
-                        match x {
-                            None => Ok(None),
-                            Some(v) => match &f.ty {
-                                FType::Keyword { .. } => {
-                                    Ok(Some(Value::Str(f.normalize(&value_text(v)).into_owned().into_bytes())))
-                                }
-                                FType::Ip => ip_bound(f, v),
-                                FType::Version => {
-                                    Ok(Some(Value::Str(crate::version::key(&value_text(v)).into_bytes())))
-                                }
-                                FType::Date { format } => {
-                                    // without a `format` of its own the query reads dates as the field does
-                                    let own;
-                                    let opts: &crate::datemath::DateOpts = if date.format.is_none()
-                                        && format != "strict_date_optional_time||epoch_millis"
-                                    {
-                                        own = crate::datemath::DateOpts {
-                                            format: Some(format.clone()),
-                                            zone: date.zone.clone(),
-                                            now: date.now,
-                                        };
-                                        &own
-                                    } else {
-                                        date
-                                    };
-                                    Ok(Some(Value::I64(
-                                        crate::datemath::resolve(v, up, opts)
-                                            .map_err(|e| EsError::new(400, "parse_exception", e))?,
-                                    )))
-                                }
-                                // exact integer bounds of integer fields: through f64 they would round
-                                t if t.is_integer()
-                                    && matches!(v, J::Number(n) if n.as_i64().is_some()) =>
-                                {
-                                    Ok(v.as_i64().map(Value::I64))
-                                }
-                                t if t.is_numeric() => Ok(Some(Value::F64(num_value(v).ok_or_else(|| {
-                                    EsError::new(
-                                        400,
-                                        "number_format_exception",
-                                        format!("For input string: \"{}\"", value_text(v)),
-                                    )
-                                })?))),
-                                _ => Ok(None),
-                            },
-                        }
-                    };
-                    let lo = match (conv(gte, false)?, conv(gt, true)?) {
-                        (Some(a), _) => Some((a, true)),
-                        (None, Some(b)) => Some((b, false)),
-                        _ => None,
-                    };
-                    let hi = match (conv(lte, true)?, conv(lt, false)?) {
-                        (Some(a), _) => Some((a, true)),
-                        (None, Some(b)) => Some((b, false)),
-                        _ => None,
-                    };
-                    // for integer fields the bounds are converted to integers by ES rules (ceil/floor)
-                    let fix = |b: Option<(Value, bool)>, is_lo: bool| -> Option<(Value, bool)> {
-                        match (b, f.ty.is_integer()) {
-                            (Some((Value::F64(x), inc)), true) => {
-                                let v = if is_lo {
-                                    if inc {
-                                        x.ceil()
-                                    } else {
-                                        x.floor() + 1.0
-                                    }
-                                } else if inc {
-                                    x.floor()
-                                } else {
-                                    x.ceil() - 1.0
-                                };
-                                Some((Value::I64(v.clamp(-9.2e18, 9.2e18) as i64), true))
-                            }
-                            (b, _) => b,
-                        }
-                    };
-                    Ok(Some(Pred::range(f.col, fix(lo, true), fix(hi, false))))
-                })?;
+                let docs = self.pred(st, f, |f| range_pred(f, gt, gte, lt, lte, date))?;
                 filt(docs, *boost)
             }
             Q::Exists { field, boost } => {
@@ -3226,6 +3246,18 @@ impl<'a> ShardCtx<'a> {
     }
 
     fn keyword_term_score(&self, field: &str, value: &J, boost: f32) -> EsResult<f32> {
+        self.keyword_term_score_with(field, value, boost, &|f, v| self.local_keyword_term_stats(f, v))
+    }
+
+    /// [`ShardCtx::keyword_term_score`] with the shard-local statistics computed by `local` (which must give
+    /// exactly what `local_keyword_term_stats` gives; the executor reads them from value indexes).
+    pub(crate) fn keyword_term_score_with(
+        &self,
+        field: &str,
+        value: &J,
+        boost: f32,
+        local: &dyn Fn(&FieldDef, &str) -> EsResult<(u64, u64, u64)>,
+    ) -> EsResult<f32> {
         let Some(f) = self.field(field) else { return Ok(0.0) };
         let v = value_text(value);
         let key = (f.col, Box::<str>::from(v.as_str()));
@@ -3233,7 +3265,7 @@ impl<'a> ShardCtx<'a> {
         let (df, dc, values) = match cached {
             Some(s) => s,
             None => {
-                let s = self.keyword_term_stats(f, &v)?;
+                let s = self.keyword_term_stats(f, &v, local)?;
                 if let Ok(mut m) = self.kw_stats.lock() {
                     m.insert(key, s);
                 }
@@ -3246,11 +3278,16 @@ impl<'a> ShardCtx<'a> {
         Ok(sim.score(1.0, 1))
     }
 
-    fn keyword_term_stats(&self, f: &FieldDef, v: &str) -> EsResult<(u64, u64, u64)> {
+    fn keyword_term_stats(
+        &self,
+        f: &FieldDef,
+        v: &str,
+        local: &dyn Fn(&FieldDef, &str) -> EsResult<(u64, u64, u64)>,
+    ) -> EsResult<(u64, u64, u64)> {
         if let Some(x) = self.dfs_stats.as_ref().and_then(|d| d.keywords.get(&f.path)?.get(v)) {
             return Ok(*x);
         }
-        let x = self.local_keyword_term_stats(f, v)?;
+        let x = local(f, v)?;
         if let Some(c) = &self.dfs_collect {
             if let Ok(mut c) = c.lock() {
                 c.keywords.entry(f.path.clone()).or_default().insert(v.to_string(), x);
@@ -3259,7 +3296,7 @@ impl<'a> ShardCtx<'a> {
         Ok(x)
     }
 
-    fn local_keyword_term_stats(&self, f: &FieldDef, v: &str) -> EsResult<(u64, u64, u64)> {
+    pub(crate) fn local_keyword_term_stats(&self, f: &FieldDef, v: &str) -> EsResult<(u64, u64, u64)> {
         use crate::index::Dv;
         let (mut df, mut dc, mut more) = (0u64, 0u64, 0u64);
         for st in self.stat_segments_of(f).iter() {
@@ -3820,7 +3857,7 @@ impl<'a> ShardCtx<'a> {
 
     /// Documents of the shard that hold a keyword value.
     pub(crate) fn keyword_doc_freq(&self, f: &FieldDef, value: &str) -> EsResult<u64> {
-        Ok(self.keyword_term_stats(f, value)?.0)
+        Ok(self.keyword_term_stats(f, value, &|f, v| self.local_keyword_term_stats(f, v))?.0)
     }
     /// Builds what a shard builds before it reads any row: the expansion of `query_string` queries, whose
     /// errors (a value a field cannot hold) fail a shard even when it has no documents, as in Elasticsearch.
@@ -4274,7 +4311,7 @@ impl<'a> ShardCtx<'a> {
             let (mut df, mut doc_count) = (0u64, 0u64);
             if need {
                 for (t, _) in &terms {
-                    let (d, dc, _) = self.keyword_term_stats(f, t)?;
+                    let (d, dc, _) = self.keyword_term_stats(f, t, &|f, v| self.local_keyword_term_stats(f, v))?;
                     df = df.max(d);
                     doc_count = dc;
                 }
@@ -4556,7 +4593,7 @@ impl<'a> ShardCtx<'a> {
     }
 }
 
-fn value_text(v: &J) -> String {
+pub(crate) fn value_text(v: &J) -> String {
     json_text(v)
 }
 
