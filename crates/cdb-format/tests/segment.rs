@@ -169,6 +169,19 @@ fn verify(seg: &SegmentReader, c: &Cols) -> Result<()> {
         .count();
     assert!(fp < 100, "bloom: {fp} false positives out of 2000");
     assert!(seg.dict_get(&mu, n as u32).is_err());
+    // borrowed access: the same bytes as the copy, for every code of both dictionaries
+    for col in [&mu, &mk] {
+        let count = col.kw.unwrap().dict_count;
+        for code in 0..count {
+            let want = seg.dict_get(col, code)?;
+            let e = seg.dict_entry(col, code)?;
+            assert_eq!(e.bytes(), &want[..]);
+            assert_eq!(&*e.clone(), &want[..]);
+            assert!(seg.dict_with(col, code, |b| b == &want[..])?);
+        }
+        assert!(seg.dict_entry(col, count).is_err());
+        assert!(seg.dict_with(col, count, |_| ()).is_err());
+    }
     // many keys at once, sorted, with absent ones among them: the same codes as one lookup per key
     for (col, step) in [(&mu, 1usize), (&mu, 3), (&mu, 997), (&mk, 1), (&mk, 2)] {
         let mut keys: Vec<Vec<u8>> = vec![b"".to_vec(), b"zzz-missing".to_vec(), vec![0xff; 4]];

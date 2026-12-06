@@ -89,24 +89,7 @@ macro_rules! encode_block {
                 ..Default::default()
             };
             stats.sum = $sum(values, validity);
-            let vals: std::borrow::Cow<'_, [$t]> = match p {
-                P_ALL => std::borrow::Cow::Borrowed(values),
-                P_NONE => std::borrow::Cow::Owned(vec![]),
-                P_SPARSE | P_COMPACT => std::borrow::Cow::Owned(pos.iter().map(|i| values[*i as usize]).collect()),
-                _ => {
-                    // dense vector: nulls are replaced with the previous set value
-                    let b = validity.unwrap_or_else(|| unreachable_bitmap());
-                    let mut last = b.iter_ones().next().map(|i| values[i]).unwrap_or($zero);
-                    let mut v = Vec::with_capacity(rows);
-                    for (i, x) in values.iter().enumerate() {
-                        if b.get(i) {
-                            last = *x;
-                        }
-                        v.push(last);
-                    }
-                    std::borrow::Cow::Owned(v)
-                }
-            };
+            let vals = block_values(values, validity, p, &pos, $zero);
             if p != P_NONE {
                 $stats(&vals, &mut stats);
                 $enc(&vals, comp, &mut raw);
@@ -115,6 +98,35 @@ macro_rules! encode_block {
             stats
         }
     };
+}
+
+/// The value vector stored for presence `p`: all values (ALL), none (NONE), only the set ones (SPARSE,
+/// COMPACT), or a dense vector whose null slots hold the previous set value (BITMAP).
+fn block_values<'a, T: Copy>(
+    values: &'a [T],
+    validity: Option<&Bitmap>,
+    p: u8,
+    pos: &[u32],
+    zero: T,
+) -> std::borrow::Cow<'a, [T]> {
+    use std::borrow::Cow;
+    match p {
+        P_ALL => Cow::Borrowed(values),
+        P_NONE => Cow::Owned(vec![]),
+        P_SPARSE | P_COMPACT => Cow::Owned(pos.iter().map(|i| values[*i as usize]).collect()),
+        _ => {
+            let b = validity.unwrap_or_else(|| unreachable_bitmap());
+            let mut last = b.iter_ones().next().map(|i| values[i]).unwrap_or(zero);
+            let mut v = Vec::with_capacity(values.len());
+            for (i, x) in values.iter().enumerate() {
+                if b.get(i) {
+                    last = *x;
+                }
+                v.push(last);
+            }
+            Cow::Owned(v)
+        }
+    }
 }
 
 fn unreachable_bitmap() -> &'static Bitmap {
@@ -177,35 +189,49 @@ encode_block!(
     sum_f64
 );
 
-thread_local! {
-    /// Buffer of dense values when unpacking a compact block (reused between blocks).
-    static COMPACT_F64: std::cell::RefCell<Vec<f64>> = const { std::cell::RefCell::new(Vec::new()) };
+/// Spread the set values over the rows in place: `out` holds the values of the rows `pos` (ascending,
+/// below `rows`) in order; afterwards it holds `rows` values, the null slots zero. Works back to front:
+/// value `k` moves to row `pos[k] >= k`, and every row written before it is above `pos[k]`, so nothing is
+/// overwritten before it is read.
+fn scatter_sparse<T: Copy + Default>(pos: &[u32], rows: usize, out: &mut Vec<T>) {
+    debug_assert_eq!(out.len(), pos.len());
+    out.resize(rows, T::default());
+    for (k, &p) in pos.iter().enumerate().rev() {
+        let v = out[k];
+        // slot `k` is not a row written so far (those are above `pos[k] >= k`); if it is a row of a value
+        // still to come, that write sets it later
+        out[k] = T::default();
+        out[p as usize] = v; // below `rows` (checked in parse)
+    }
 }
 
-/// Spread the consecutive set values over the rows according to the map (null slots get zero).
-fn expand<T: Copy + Default>(bm: &Bitmap, vals: &[T], out: &mut Vec<T>) {
-    out.clear();
-    out.resize(bm.len(), T::default());
-    let mut k = 0usize;
-    for (wi, &word) in bm.words().iter().enumerate() {
+/// Like [`scatter_sparse`], with the rows given by the set bits of `bm` (`out` holds `bm.count_ones()` values).
+fn scatter_bitmap<T: Copy + Default>(bm: &Bitmap, out: &mut Vec<T>) {
+    let rows = bm.len();
+    // values not yet placed: those of the rows before the current word
+    let mut k = out.len();
+    debug_assert_eq!(k, bm.count_ones());
+    out.resize(rows, T::default());
+    let mut tmp = [T::default(); 64];
+    for (wi, &w) in bm.words().iter().enumerate().rev() {
         let base = wi * 64;
-        if word == !0 {
-            // a word without gaps — copy as a chunk
-            if let (Some(dst), Some(src)) = (out.get_mut(base..base + 64), vals.get(k..k + 64)) {
-                dst.copy_from_slice(src);
+        let end = (base + 64).min(rows);
+        let c = w.count_ones() as usize;
+        // the word's values are `out[k - c..k]`, with `k - c <= base` (the rows before the word): they may
+        // overlap the word's own slots, so they go through `tmp` unless the word is full
+        if c == 64 {
+            out.copy_within(k - 64..k, base);
+        } else {
+            tmp[..c].copy_from_slice(&out[k - c..k]);
+            let dst = &mut out[base..end];
+            dst.fill(T::default());
+            let mut w = w;
+            for v in &tmp[..c] {
+                dst[w.trailing_zeros() as usize] = *v;
+                w &= w - 1;
             }
-            k += 64;
-            continue;
         }
-        let mut w = word;
-        while w != 0 {
-            let i = w.trailing_zeros() as usize;
-            w &= w - 1;
-            if let (Some(o), Some(v)) = (out.get_mut(base + i), vals.get(k)) {
-                *o = *v;
-            }
-            k += 1;
-        }
+        k -= c;
     }
 }
 
@@ -231,6 +257,13 @@ enum Fast {
         width: u32,
         off: usize,
     },
+    /// RLE: `ends[k]` is the exclusive end of run `k` (value index), `values[k]` its value. Both come from
+    /// parsing the vector anyway; the auto scheme picks RLE only for `runs * 4 <= n`, so at most 3 bytes per
+    /// value and usually far less.
+    RleI {
+        ends: Vec<u32>,
+        values: Vec<i64>,
+    },
     Alp {
         pow: f64,
         inner: Box<Fast>,
@@ -238,8 +271,27 @@ enum Fast {
         exc_bits: Vec<u64>,
     },
     RawF(usize),
+    /// Byte-stream-split: 8 streams of `nvals` bytes from this offset of `raw`.
+    BssF(usize),
     BitsI(Box<Fast>),
+    /// Delta, XOR: sequential encodings without checkpoints; the block is unpacked once on the first read.
     Slow,
+}
+
+impl Fast {
+    /// Extra heap of the access structure and whether reads go through the unpacked vector.
+    fn heap(&self) -> (usize, bool) {
+        match self {
+            Fast::RleI { ends, values } => (ends.capacity() * 4 + values.capacity() * 8, false),
+            Fast::Alp { inner, exc_pos, .. } => {
+                let (h, slow) = inner.heap();
+                (h + exc_pos.capacity() * 12, slow)
+            }
+            Fast::BitsI(inner) => inner.heap(),
+            Fast::Slow => (0, true),
+            _ => (0, false),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -262,15 +314,27 @@ pub struct EncodedBlock {
     decoded: OnceLock<Decoded>,
 }
 
-fn fast_int(v: &IntView<'_>, raw: &[u8]) -> Fast {
+fn fast_int(v: IntView<'_>, raw: &[u8]) -> Fast {
     match v {
-        IntView::Const(c) => Fast::ConstI(*c),
+        IntView::Const(c) => Fast::ConstI(c),
         IntView::For { min, width, data } => Fast::ForI {
-            min: *min,
-            width: *width,
+            min,
+            width,
             off: data.as_ptr() as usize - raw.as_ptr() as usize,
         },
-        _ => Fast::Slow,
+        IntView::Rle { values, lengths } => {
+            // lengths are positive and sum to the value count (checked in parse), which is below 2^24
+            let mut acc = 0u32;
+            let ends = lengths
+                .iter()
+                .map(|l| {
+                    acc += *l as u32;
+                    acc
+                })
+                .collect();
+            Fast::RleI { ends, values }
+        }
+        IntView::Delta { .. } => Fast::Slow,
     }
 }
 
@@ -329,7 +393,7 @@ impl EncodedBlock {
             Fast::Slow
         } else {
             match kind {
-                Kind::I64 => fast_int(&IntView::parse(r.rest(), nvals)?.0, &raw),
+                Kind::I64 => fast_int(IntView::parse(r.rest(), nvals)?.0, &raw),
                 Kind::F64 => match F64View::parse(r.rest(), nvals)?.0 {
                     F64View::Alp {
                         pow,
@@ -338,13 +402,14 @@ impl EncodedBlock {
                         exc_bits,
                     } => Fast::Alp {
                         pow,
-                        inner: Box::new(fast_int(&ints, &raw)),
+                        inner: Box::new(fast_int(ints, &raw)),
                         exc_pos,
                         exc_bits,
                     },
                     F64View::Raw(d) => Fast::RawF(d.as_ptr() as usize - raw.as_ptr() as usize),
-                    F64View::Bits(v) => Fast::BitsI(Box::new(fast_int(&v, &raw))),
-                    _ => Fast::Slow,
+                    F64View::Bss(d) => Fast::BssF(d.as_ptr() as usize - raw.as_ptr() as usize),
+                    F64View::Bits(v) => Fast::BitsI(Box::new(fast_int(v, &raw))),
+                    F64View::Xor(_) => Fast::Slow,
                 },
             }
         };
@@ -376,13 +441,12 @@ impl EncodedBlock {
             Presence::Compact { bm, ranks } => bm.heap_bytes() + ranks.capacity() * 4,
             _ => 0,
         };
-        let (exceptions, slow) = match &self.fast {
-            Fast::Alp { inner, exc_pos, .. } => (exc_pos.capacity() * 12, matches!(**inner, Fast::Slow)),
-            Fast::BitsI(inner) => (0, matches!(**inner, Fast::Slow)),
-            Fast::Slow => (0, !matches!(self.presence, Presence::None)),
-            _ => (0, false),
+        let (access, slow) = if matches!(self.presence, Presence::None) {
+            (0, false)
+        } else {
+            self.fast.heap()
         };
-        self.raw.capacity() + 160 + presence + exceptions + if slow { self.nvals * 8 } else { 0 }
+        self.raw.capacity() + 160 + presence + access + if slow { self.nvals * 8 } else { 0 }
     }
     pub fn all_null(&self) -> bool {
         matches!(self.presence, Presence::None)
@@ -408,6 +472,32 @@ impl EncodedBlock {
                     b.set(*p as usize);
                 }
                 Some(b)
+            }
+        }
+    }
+
+    /// Validity words of the block into `out` (cleared; `rows.div_ceil(64)` words, bit `i` of word `i / 64`
+    /// set when row `i` has a value, bits past the row count zero): all ones without nulls, all zero when
+    /// every row is null. Allocates nothing beyond growing `out`.
+    pub fn validity_into(&self, out: &mut Vec<u64>) {
+        let words = self.rows.div_ceil(64);
+        out.clear();
+        match &self.presence {
+            Presence::All => {
+                out.resize(words, !0);
+                let tail = self.rows % 64;
+                if let (Some(last), true) = (out.last_mut(), tail != 0) {
+                    *last = (1u64 << tail) - 1;
+                }
+            }
+            Presence::None => out.resize(words, 0),
+            // `Bitmap` keeps exactly `rows.div_ceil(64)` words with the tail masked
+            Presence::Bitmap(b) | Presence::Compact { bm: b, .. } => out.extend_from_slice(b.words()),
+            Presence::Sparse(pos) => {
+                out.resize(words, 0);
+                for &p in pos {
+                    out[p as usize >> 6] |= 1u64 << (p & 63); // below `rows` (checked in parse)
+                }
             }
         }
     }
@@ -453,6 +543,7 @@ impl EncodedBlock {
         Ok(self.decoded.get_or_init(|| d))
     }
 
+    /// Value `idx` (an index into the value vector, below `nvals`) of an integer access structure.
     #[inline]
     fn fast_i(&self, f: &Fast, idx: usize) -> Option<i64> {
         match f {
@@ -460,8 +551,21 @@ impl EncodedBlock {
             Fast::ForI { min, width, off } => {
                 Some((bitpack::get(&self.raw[*off..], *width, idx) as i64).wrapping_add(*min))
             }
+            Fast::RleI { ends, values } => values.get(ends.partition_point(|e| *e as usize <= idx)).copied(),
             _ => None,
         }
+    }
+
+    /// Value `idx` of a byte-stream-split vector at `off`: one byte from each of the 8 streams.
+    #[inline]
+    fn bss_get(&self, off: usize, idx: usize) -> Option<f64> {
+        let n = self.nvals;
+        let s = self.raw.get(off..off + n * 8)?; // length checked in parse
+        let mut t = [0u8; 8];
+        for (k, x) in t.iter_mut().enumerate() {
+            *x = *s.get(k * n + idx)?;
+        }
+        Some(f64::from_bits(u64::from_le_bytes(t)))
     }
 
     /// Whether the row's value is set.
@@ -504,7 +608,9 @@ impl EncodedBlock {
         true
     }
 
-    /// Value of a row without unpacking the block (if the encoding allows; otherwise the block is unpacked once).
+    /// Value of a row without unpacking the block: O(1) for CONST, FOR, RAW, BSS (8 byte loads) and ALP/INTBITS
+    /// over them, O(log runs) for RLE, plus O(log exceptions) for ALP with exceptions and O(log values) for a
+    /// sparse block. Delta and XOR have no checkpoints: their block is unpacked once, on the first read.
     pub fn get_i64(&self, row: usize) -> Result<Option<i64>> {
         let Some(idx) = self.value_index(row) else {
             return Ok(None);
@@ -521,6 +627,7 @@ impl EncodedBlock {
         }
     }
 
+    /// Like [`Self::get_i64`]; integer blocks are converted to f64.
     pub fn get_f64(&self, row: usize) -> Result<Option<f64>> {
         let Some(idx) = self.value_index(row) else {
             return Ok(None);
@@ -544,8 +651,9 @@ impl EncodedBlock {
                 .raw
                 .get(off + idx * 8..off + idx * 8 + 8)
                 .map(|s| f64::from_bits(u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))),
+            Fast::BssF(off) => self.bss_get(*off, idx),
             Fast::BitsI(inner) => self.fast_i(inner, idx).map(|x| f64::from_bits(x as u64)),
-            f @ (Fast::ConstI(_) | Fast::ForI { .. }) => self.fast_i(f, idx).map(|x| x as f64),
+            f @ (Fast::ConstI(_) | Fast::ForI { .. } | Fast::RleI { .. }) => self.fast_i(f, idx).map(|x| x as f64),
             Fast::Slow => None,
         };
         if let Some(v) = fast {
@@ -557,95 +665,62 @@ impl EncodedBlock {
         }
     }
 
-    /// Unpack into a dense vector of `rows` values (a null slot holds an arbitrary value).
+    /// Spread the `nvals` decoded values in `out` over the block's rows (null slots zero), in place.
+    fn scatter<T: Copy + Default>(&self, out: &mut Vec<T>) {
+        match &self.presence {
+            Presence::Sparse(pos) => scatter_sparse(pos, self.rows, out),
+            Presence::Compact { bm, .. } => scatter_bitmap(bm, out),
+            Presence::None => {
+                out.clear();
+                out.resize(self.rows, T::default());
+            }
+            Presence::All | Presence::Bitmap(_) => {}
+        }
+    }
+
+    /// Unpack into a dense vector of `rows` values (a null slot holds an arbitrary value; zero for sparse,
+    /// compact and all-null blocks). Allocates nothing beyond growing `out`.
     pub fn decode_i64(&self, out: &mut Vec<i64>) -> Result<()> {
         if self.kind != Kind::I64 {
             return Err(Error::InvalidArgument("decode_i64 on a double block".into()));
         }
-        match &self.presence {
-            Presence::None => {
-                out.clear();
-                out.resize(self.rows, 0);
-            }
-            Presence::Sparse(pos) => {
-                let mut vals = Vec::new();
-                int::decode(self.vals(), self.nvals, &mut vals)?;
-                out.clear();
-                out.resize(self.rows, 0);
-                for (p, v) in pos.iter().zip(vals) {
-                    out[*p as usize] = v;
-                }
-            }
-            Presence::Compact { bm, .. } => {
-                let mut vals = Vec::new();
-                int::decode(self.vals(), self.nvals, &mut vals)?;
-                expand(bm, &vals, out);
-            }
-            _ => {
-                int::decode(self.vals(), self.nvals, out)?;
-            }
+        if !matches!(self.presence, Presence::None) {
+            int::decode(self.vals(), self.nvals, out)?;
         }
+        self.scatter(out);
         Ok(())
     }
 
     /// Unpack the whole block as `u32` (dictionary codes) — half the memory and bus bandwidth
     /// of `i64`. Values outside the u32 range are truncated: the caller uses this only for codes.
+    /// Allocates nothing beyond growing `out`.
     pub fn decode_u32(&self, out: &mut Vec<u32>) -> Result<()> {
         if self.kind != Kind::I64 {
             return Err(Error::InvalidArgument("decode_u32 on a double block".into()));
         }
-        if matches!(self.presence, Presence::All | Presence::Bitmap(_)) {
-            return IntView::parse(self.vals(), self.nvals)?
+        if !matches!(self.presence, Presence::None) {
+            IntView::parse(self.vals(), self.nvals)?
                 .0
-                .decode_map(self.nvals, out, |v| v as u32);
+                .decode_map(self.nvals, out, |v| v as u32)?;
         }
-        let mut tmp = Vec::new();
-        self.decode_i64(&mut tmp)?;
-        out.clear();
-        out.extend(tmp.iter().map(|v| *v as u32));
+        self.scatter(out);
         Ok(())
     }
 
-    /// Unpack as double (integer blocks are converted to f64).
+    /// Unpack as double (integer blocks are converted to f64). Allocates nothing beyond growing `out`
+    /// (INTBITS reuses a per-thread scratch vector).
     pub fn decode_f64(&self, out: &mut Vec<f64>) -> Result<()> {
-        if self.kind == Kind::I64 {
-            if matches!(self.presence, Presence::All | Presence::Bitmap(_)) {
-                return IntView::parse(self.vals(), self.nvals)?
+        if !matches!(self.presence, Presence::None) {
+            match self.kind {
+                Kind::I64 => IntView::parse(self.vals(), self.nvals)?
                     .0
-                    .decode_map(self.nvals, out, |v| v as f64);
-            }
-            let mut tmp = Vec::new();
-            self.decode_i64(&mut tmp)?;
-            out.clear();
-            out.extend(tmp.iter().map(|v| *v as f64));
-            return Ok(());
-        }
-        match &self.presence {
-            Presence::None => {
-                out.clear();
-                out.resize(self.rows, 0.0);
-            }
-            Presence::Sparse(pos) => {
-                let mut vals = Vec::new();
-                double::decode(self.vals(), self.nvals, &mut vals)?;
-                out.clear();
-                out.resize(self.rows, 0.0);
-                for (p, v) in pos.iter().zip(vals) {
-                    out[*p as usize] = v;
+                    .decode_map(self.nvals, out, |v| v as f64)?,
+                Kind::F64 => {
+                    double::decode(self.vals(), self.nvals, out)?;
                 }
             }
-            Presence::Compact { bm, .. } => {
-                COMPACT_F64.with(|c| -> Result<()> {
-                    let mut vals = c.try_borrow_mut().map_err(|_| Error::corrupt("scratch busy"))?;
-                    double::decode(self.vals(), self.nvals, &mut vals)?;
-                    expand(bm, &vals, out);
-                    Ok(())
-                })?;
-            }
-            _ => {
-                double::decode(self.vals(), self.nvals, out)?;
-            }
         }
+        self.scatter(out);
         Ok(())
     }
 }
@@ -803,6 +878,505 @@ mod tests {
             if let Ok(b) = EncodedBlock::parse(Kind::F64, values.len(), &stored) {
                 let _ = b.decode_f64(&mut Vec::new());
                 for r in 0..values.len() { let _ = b.get_f64(r); }
+            }
+        }
+    }
+}
+
+/// Point access, validity words and in-place decodes on every codec × presence kind, against full decodes
+/// and against the previous (allocating) decode implementations.
+#[cfg(test)]
+mod access_tests {
+    use super::*;
+    use crate::int::IntScheme;
+    use std::collections::BTreeSet;
+    use std::time::Instant;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    impl Fast {
+        fn name(&self) -> String {
+            match self {
+                Fast::ConstI(_) => "const".into(),
+                Fast::ForI { .. } => "for".into(),
+                Fast::RleI { .. } => "rle".into(),
+                Fast::Alp { inner, exc_pos, .. } => {
+                    format!("alp({}{})", inner.name(), if exc_pos.is_empty() { "" } else { "+exc" })
+                }
+                Fast::RawF(_) => "raw".into(),
+                Fast::BssF(_) => "bss".into(),
+                Fast::BitsI(inner) => format!("bits({})", inner.name()),
+                Fast::Slow => "slow".into(),
+            }
+        }
+    }
+
+    impl EncodedBlock {
+        fn presence_name(&self) -> &'static str {
+            match self.presence {
+                Presence::All => "all",
+                Presence::None => "none",
+                Presence::Bitmap(_) => "bitmap",
+                Presence::Sparse(_) => "sparse",
+                Presence::Compact { .. } => "compact",
+            }
+        }
+        /// The previous behaviour: every point read through the vector unpacked once.
+        fn force_slow(&mut self) {
+            self.fast = Fast::Slow;
+        }
+    }
+
+    /// The previous `expand` (allocating path of the old compact decode).
+    fn expand<T: Copy + Default>(bm: &Bitmap, vals: &[T], out: &mut Vec<T>) {
+        out.clear();
+        out.resize(bm.len(), T::default());
+        for (k, i) in bm.iter_ones().enumerate() {
+            out[i] = vals[k];
+        }
+    }
+
+    /// The previous `decode_i64`.
+    fn old_decode_i64(b: &EncodedBlock, out: &mut Vec<i64>) {
+        match &b.presence {
+            Presence::None => {
+                out.clear();
+                out.resize(b.rows, 0);
+            }
+            Presence::Sparse(pos) => {
+                let mut vals = Vec::new();
+                int::decode(b.vals(), b.nvals, &mut vals).unwrap();
+                out.clear();
+                out.resize(b.rows, 0);
+                for (p, v) in pos.iter().zip(vals) {
+                    out[*p as usize] = v;
+                }
+            }
+            Presence::Compact { bm, .. } => {
+                let mut vals = Vec::new();
+                int::decode(b.vals(), b.nvals, &mut vals).unwrap();
+                expand(bm, &vals, out);
+            }
+            _ => {
+                int::decode(b.vals(), b.nvals, out).unwrap();
+            }
+        }
+    }
+
+    /// The previous `decode_f64` (integer blocks through `old_decode_i64`).
+    fn old_decode_f64(b: &EncodedBlock, out: &mut Vec<f64>) {
+        if b.kind == Kind::I64 {
+            let mut tmp = Vec::new();
+            old_decode_i64(b, &mut tmp);
+            out.clear();
+            out.extend(tmp.iter().map(|v| *v as f64));
+            return;
+        }
+        match &b.presence {
+            Presence::None => {
+                out.clear();
+                out.resize(b.rows, 0.0);
+            }
+            Presence::Sparse(pos) => {
+                let mut vals = Vec::new();
+                double::decode(b.vals(), b.nvals, &mut vals).unwrap();
+                out.clear();
+                out.resize(b.rows, 0.0);
+                for (p, v) in pos.iter().zip(vals) {
+                    out[*p as usize] = v;
+                }
+            }
+            Presence::Compact { bm, .. } => {
+                let mut vals = Vec::new();
+                double::decode(b.vals(), b.nvals, &mut vals).unwrap();
+                expand(bm, &vals, out);
+            }
+            _ => {
+                double::decode(b.vals(), b.nvals, out).unwrap();
+            }
+        }
+    }
+
+    /// A block like `encode_block_*`, with the value codec forced. `Compression::None` keeps the bytes as is.
+    fn build(values: &[i64], fvalues: Option<&[f64]>, valid: &[bool], int_s: IntScheme, f_s: F64Scheme) -> Vec<u8> {
+        let rows = valid.len();
+        let bm = Bitmap::from_fn(rows, |i| valid[i]);
+        let validity = (!bm.all()).then_some(&bm);
+        let mut raw = Vec::new();
+        let (p, pos) = presence_header(rows, validity, &mut raw);
+        if p != P_NONE {
+            match fvalues {
+                None => int::encode_with(&block_values(values, validity, p, &pos, 0), int_s, &mut raw),
+                Some(f) => double::encode(&block_values(f, validity, p, &pos, 0.0), f_s, Compression::None, &mut raw),
+            }
+        }
+        let mut out = Vec::new();
+        compress::wrap(Compression::None, &raw, &mut out);
+        out
+    }
+
+    fn words_of(v: Option<Bitmap>, rows: usize) -> Vec<u64> {
+        v.unwrap_or_else(|| Bitmap::new(rows, true)).words().to_vec()
+    }
+
+    /// Everything about one block; returns "presence/codec".
+    fn check(stored: &[u8], kind: Kind, valid: &[bool], what: &str) -> String {
+        let rows = valid.len();
+        let blk = EncodedBlock::parse(kind, rows, stored).unwrap();
+        // point reads first, on a block nobody has decoded
+        let mut pts_i = Vec::with_capacity(rows);
+        let mut pts_f = Vec::with_capacity(rows);
+        for (r, ok) in valid.iter().enumerate() {
+            assert_eq!(blk.is_valid(r), *ok, "{what} valid {r}");
+            if kind == Kind::I64 {
+                pts_i.push(blk.get_i64(r).unwrap());
+            }
+            pts_f.push(blk.get_f64(r).unwrap());
+        }
+        let slow = blk.fast.heap().1 && !blk.all_null();
+        assert_eq!(blk.decoded.get().is_some(), slow && valid.iter().any(|v| *v), "{what}: unpacked only if slow");
+        // validity words
+        let mut w = vec![7u64; 3];
+        blk.validity_into(&mut w);
+        assert_eq!(w, words_of(blk.validity(), rows), "{what} validity_into");
+        assert_eq!(w.len(), rows.div_ceil(64));
+        // decodes against the previous implementations and against point reads
+        let (mut a, mut b) = (vec![1.0f64; 5], Vec::new());
+        blk.decode_f64(&mut a).unwrap();
+        old_decode_f64(&blk, &mut b);
+        assert_eq!(a.len(), rows);
+        assert_eq!(
+            a.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            b.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            "{what} decode_f64"
+        );
+        for r in 0..rows {
+            assert_eq!(pts_f[r].map(f64::to_bits), valid[r].then_some(a[r].to_bits()), "{what} get_f64 {r}");
+        }
+        if kind == Kind::I64 {
+            let (mut a, mut b, mut c) = (vec![9i64; 3], Vec::new(), vec![5u32; 7]);
+            blk.decode_i64(&mut a).unwrap();
+            old_decode_i64(&blk, &mut b);
+            assert_eq!(a, b, "{what} decode_i64");
+            blk.decode_u32(&mut c).unwrap();
+            assert_eq!(c, b.iter().map(|v| *v as u32).collect::<Vec<_>>(), "{what} decode_u32");
+            for r in 0..rows {
+                assert_eq!(pts_i[r], valid[r].then_some(a[r]), "{what} get_i64 {r}");
+            }
+        } else {
+            assert!(blk.decode_i64(&mut Vec::new()).is_err() && blk.decode_u32(&mut Vec::new()).is_err());
+        }
+        assert!(blk.get_f64(rows).unwrap().is_none() && !blk.is_valid(rows));
+        format!("{}/{}", blk.presence_name(), blk.fast.name())
+    }
+
+    /// Presence patterns: none missing, ~5% nulls (bitmap), ~2% set (sparse), ~50% nulls (compact),
+    /// all null, and runs of nulls (whole empty and whole full words).
+    fn presences(rows: usize, rng: &mut Rng) -> Vec<Vec<bool>> {
+        vec![
+            vec![true; rows],
+            (0..rows).map(|_| rng.below(100) >= 5).collect(),
+            (0..rows).map(|_| rng.below(100) < 2).collect(),
+            (0..rows).map(|_| rng.below(2) == 0).collect(),
+            vec![false; rows],
+            (0..rows).map(|i| (i / 150) % 3 != 0).collect(),
+        ]
+    }
+
+    fn int_data(rows: usize, rng: &mut Rng) -> Vec<Vec<i64>> {
+        let mut out = vec![
+            // full range with extremes
+            (0..rows)
+                .map(|i| match i % 7 {
+                    0 => i64::MIN,
+                    1 => i64::MAX,
+                    2 => 0,
+                    3 => -1,
+                    _ => rng.next() as i64,
+                })
+                .collect(),
+            (0..rows).map(|_| rng.below(1000) as i64 - 500).collect(),
+            // sorted (delta)
+            (0..rows).map(|i| 1_600_000_000_000 + i as i64 * 1000 + rng.below(10) as i64).collect(),
+            vec![42; rows],
+        ];
+        // runs (RLE), including extremes as run values
+        let mut runs = Vec::with_capacity(rows);
+        while runs.len() < rows {
+            let v = match rng.below(5) {
+                0 => i64::MIN,
+                1 => i64::MAX,
+                _ => rng.below(1 << 40) as i64 - (1 << 39),
+            };
+            let len = 1 + rng.below(80) as usize;
+            runs.extend(std::iter::repeat_n(v, len.min(rows - runs.len())));
+        }
+        out.push(runs);
+        out
+    }
+
+    fn f64_data(rows: usize, rng: &mut Rng) -> Vec<Vec<f64>> {
+        let specials = [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -0.0,
+            f64::MIN_POSITIVE / 4.0,
+            f64::MAX,
+            f64::MIN,
+        ];
+        let mut runs = Vec::with_capacity(rows);
+        while runs.len() < rows {
+            let v = (rng.below(2_000_000) as f64 - 1e6) / 100.0;
+            let len = 1 + rng.below(80) as usize;
+            runs.extend(std::iter::repeat_n(v, len.min(rows - runs.len())));
+        }
+        let mut bits_runs = Vec::with_capacity(rows);
+        while bits_runs.len() < rows {
+            let v = f64::from_bits(rng.next());
+            let len = 1 + rng.below(80) as usize;
+            bits_runs.extend(std::iter::repeat_n(v, len.min(rows - bits_runs.len())));
+        }
+        vec![
+            // decimals (ALP over FOR) with a few exceptions
+            (0..rows)
+                .map(|i| {
+                    if i % 97 == 5 {
+                        specials[i % specials.len()]
+                    } else {
+                        (rng.below(2_000_000) as f64 - 1e6) / 100.0
+                    }
+                })
+                .collect(),
+            // sorted decimals (ALP over delta)
+            (0..rows).map(|i| i as f64 * 0.25 + 1000.0).collect(),
+            runs,
+            bits_runs,
+            vec![1.5; rows],
+            // arbitrary bits with extremes
+            (0..rows)
+                .map(|i| if i % 5 == 0 { specials[i % specials.len()] } else { f64::from_bits(rng.next()) })
+                .collect(),
+        ]
+    }
+
+    #[test]
+    fn point_access_validity_and_decodes_on_every_codec_and_presence() {
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        let mut seen = BTreeSet::new();
+        for rows in [8192usize, 1000, 65, 64, 1] {
+            for valid in presences(rows, &mut rng) {
+                for (d, vals) in int_data(rows, &mut rng).iter().enumerate() {
+                    for s in [IntScheme::Auto, IntScheme::For, IntScheme::Delta, IntScheme::Rle] {
+                        let stored = build(vals, None, &valid, s, F64Scheme::Auto);
+                        let what = format!("i64 rows {rows} data {d} {s:?}");
+                        seen.insert(check(&stored, Kind::I64, &valid, &what));
+                    }
+                }
+                for (d, vals) in f64_data(rows, &mut rng).iter().enumerate() {
+                    for s in [
+                        F64Scheme::Auto,
+                        F64Scheme::Alp,
+                        F64Scheme::Bss,
+                        F64Scheme::Xor,
+                        F64Scheme::Raw,
+                        F64Scheme::IntBits,
+                    ] {
+                        let stored = build(&[], Some(vals), &valid, IntScheme::Auto, s);
+                        let what = format!("f64 rows {rows} data {d} {s:?}");
+                        seen.insert(check(&stored, Kind::F64, &valid, &what));
+                    }
+                }
+            }
+        }
+        let want = [
+            "all/const",
+            "all/for",
+            "all/rle",
+            "all/slow",
+            "bitmap/rle",
+            "sparse/for",
+            "compact/rle",
+            "compact/slow",
+            "none/slow",
+            "all/alp(for+exc)",
+            "compact/alp(for)",
+            "bitmap/alp(rle)",
+            "all/alp(rle)",
+            "all/alp(slow)",
+            "all/alp(const)",
+            "all/bss",
+            "all/raw",
+            "all/bits(rle)",
+            "all/bits(for)",
+            "all/bits(const)",
+            "sparse/bss",
+            "compact/alp(rle)",
+            "bitmap/bits(rle)",
+        ];
+        for w in want {
+            assert!(seen.contains(w), "not covered: {w}; covered: {seen:?}");
+        }
+    }
+
+    /// Scatter in place against the straightforward version, on edge layouts.
+    #[test]
+    fn scatter_in_place_edges() {
+        let mut rng = Rng(77);
+        for rows in [1usize, 63, 64, 65, 128, 129, 1000] {
+            for density in [0u64, 1, 50, 99, 100] {
+                let set: Vec<bool> = (0..rows).map(|_| rng.below(100) < density).collect();
+                if !set.iter().any(|v| *v) {
+                    continue;
+                }
+                let pos: Vec<u32> = (0..rows as u32).filter(|i| set[*i as usize]).collect();
+                let vals: Vec<i64> = pos.iter().map(|p| *p as i64 * 10 + 1).collect();
+                let want: Vec<i64> = (0..rows).map(|i| if set[i] { i as i64 * 10 + 1 } else { 0 }).collect();
+                let mut a = vals.clone();
+                scatter_sparse(&pos, rows, &mut a);
+                assert_eq!(a, want, "sparse rows {rows} density {density}");
+                let mut b = vals.clone();
+                scatter_bitmap(&Bitmap::from_fn(rows, |i| set[i]), &mut b);
+                assert_eq!(b, want, "bitmap rows {rows} density {density}");
+            }
+        }
+    }
+
+    fn time_reads(blk: &EncodedBlock, idx: &[u32], kind: Kind) -> f64 {
+        let t = Instant::now();
+        let mut acc = 0u64;
+        for &i in idx {
+            acc = acc.wrapping_add(match kind {
+                Kind::I64 => blk.get_i64(i as usize).unwrap().unwrap_or(0) as u64,
+                Kind::F64 => blk.get_f64(i as usize).unwrap().unwrap_or(0.0).to_bits(),
+            });
+        }
+        std::hint::black_box(acc);
+        t.elapsed().as_nanos() as f64 / idx.len() as f64
+    }
+
+    /// ns per point read per codec: steady state (block already touched) and first read of a fresh block,
+    /// new access structures vs the previous unpack-once path, plus decode times of sparse/compact blocks.
+    /// `cargo test --release -p cdb-codec point_read_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn point_read_bench() {
+        const N: usize = 8192;
+        let mut rng = Rng(12345);
+        let all = vec![true; N];
+        let idx: Vec<u32> = (0..2_000_000).map(|_| rng.below(N as u64) as u32).collect();
+        let ints = int_data(N, &mut rng);
+        let fls = f64_data(N, &mut rng);
+        let cases: Vec<(&str, Kind, Vec<u8>)> = vec![
+            ("i64 const", Kind::I64, build(&ints[3], None, &all, IntScheme::Auto, F64Scheme::Auto)),
+            ("i64 for", Kind::I64, build(&ints[1], None, &all, IntScheme::For, F64Scheme::Auto)),
+            ("i64 delta", Kind::I64, build(&ints[2], None, &all, IntScheme::Delta, F64Scheme::Auto)),
+            ("i64 rle", Kind::I64, build(&ints[4], None, &all, IntScheme::Rle, F64Scheme::Auto)),
+            ("f64 alp(for)", Kind::F64, build(&[], Some(&fls[0]), &all, IntScheme::Auto, F64Scheme::Alp)),
+            ("f64 alp(delta)", Kind::F64, build(&[], Some(&fls[1]), &all, IntScheme::Auto, F64Scheme::Alp)),
+            ("f64 alp(rle)", Kind::F64, build(&[], Some(&fls[2]), &all, IntScheme::Auto, F64Scheme::Alp)),
+            ("f64 bits(rle)", Kind::F64, build(&[], Some(&fls[3]), &all, IntScheme::Auto, F64Scheme::IntBits)),
+            ("f64 bss", Kind::F64, build(&[], Some(&fls[5]), &all, IntScheme::Auto, F64Scheme::Bss)),
+            ("f64 xor", Kind::F64, build(&[], Some(&fls[5]), &all, IntScheme::Auto, F64Scheme::Xor)),
+            ("f64 raw", Kind::F64, build(&[], Some(&fls[5]), &all, IntScheme::Auto, F64Scheme::Raw)),
+        ];
+        println!(
+            "{:<16} {:>10} {:>10} {:>12} {:>12} {:>10} {:>10}",
+            "codec", "warm new", "warm old", "1st new", "1st old", "heap new", "heap old"
+        );
+        for (name, kind, stored) in &cases {
+            let new = EncodedBlock::parse(*kind, N, stored).unwrap();
+            let mut old = EncodedBlock::parse(*kind, N, stored).unwrap();
+            old.force_slow();
+            let _ = (time_reads(&new, &idx[..1000], *kind), time_reads(&old, &idx[..1000], *kind));
+            let (wn, wo) = (time_reads(&new, &idx, *kind), time_reads(&old, &idx, *kind));
+            // first read of a fresh block (parsing excluded)
+            let first = |slow: bool| {
+                let mut blks: Vec<EncodedBlock> = (0..200)
+                    .map(|_| EncodedBlock::parse(*kind, N, stored).unwrap())
+                    .collect();
+                if slow {
+                    blks.iter_mut().for_each(|b| b.force_slow());
+                }
+                let t = Instant::now();
+                for (k, b) in blks.iter().enumerate() {
+                    std::hint::black_box(b.get_f64(idx[k] as usize).unwrap());
+                }
+                t.elapsed().as_nanos() as f64 / blks.len() as f64
+            };
+            let (fnew, fold) = (first(false), first(true));
+            println!(
+                "{:<16} {:>8.1}ns {:>8.1}ns {:>10.0}ns {:>10.0}ns {:>9}B {:>9}B  [{}]",
+                name,
+                wn,
+                wo,
+                fnew,
+                fold,
+                new.heap_bytes(),
+                old.heap_bytes(),
+                new.fast.name()
+            );
+        }
+        // decodes of blocks with nulls: in place vs the previous allocating versions
+        println!("\n{:<28} {:>10} {:>10}", "decode (8192 rows)", "new", "old");
+        for (pname, valid) in [
+            ("sparse", (0..N).map(|_| rng.below(100) < 2).collect::<Vec<_>>()),
+            ("compact", (0..N).map(|_| rng.below(2) == 0).collect()),
+        ] {
+            let si = build(&ints[1], None, &valid, IntScheme::For, F64Scheme::Auto);
+            let sf = build(&[], Some(&fls[0]), &valid, IntScheme::Auto, F64Scheme::Alp);
+            let bi = EncodedBlock::parse(Kind::I64, N, &si).unwrap();
+            let bf = EncodedBlock::parse(Kind::F64, N, &sf).unwrap();
+            let (mut oi, mut of, mut ou) = (Vec::new(), Vec::new(), Vec::new());
+            let reps = 2000;
+            let time = |f: &mut dyn FnMut()| {
+                f();
+                let t = Instant::now();
+                for _ in 0..reps {
+                    f();
+                }
+                t.elapsed().as_nanos() as f64 / reps as f64
+            };
+            let rows: [(&str, f64, f64); 4] = [
+                (
+                    "decode_i64",
+                    time(&mut || bi.decode_i64(&mut oi).unwrap()),
+                    time(&mut || old_decode_i64(&bi, &mut oi)),
+                ),
+                (
+                    "decode_u32",
+                    time(&mut || bi.decode_u32(&mut ou).unwrap()),
+                    time(&mut || {
+                        let mut t = Vec::new();
+                        old_decode_i64(&bi, &mut t);
+                        ou.clear();
+                        ou.extend(t.iter().map(|v| *v as u32));
+                    }),
+                ),
+                (
+                    "decode_f64 (int block)",
+                    time(&mut || bi.decode_f64(&mut of).unwrap()),
+                    time(&mut || old_decode_f64(&bi, &mut of)),
+                ),
+                (
+                    "decode_f64 (alp block)",
+                    time(&mut || bf.decode_f64(&mut of).unwrap()),
+                    time(&mut || old_decode_f64(&bf, &mut of)),
+                ),
+            ];
+            for (n, a, b) in rows {
+                println!("{:<28} {:>8.0}ns {:>8.0}ns", format!("{pname} {n}"), a, b);
             }
         }
     }

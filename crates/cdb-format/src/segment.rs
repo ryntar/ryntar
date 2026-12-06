@@ -525,6 +525,34 @@ const K_BLOOM: u8 = 4;
 const K_POSTINGS: u8 = 5;
 const K_DICT_HASH: u8 = 6;
 
+/// A dictionary value borrowed from its cached dictionary chunk (see [`SegmentReader::dict_entry`]).
+#[derive(Clone, Debug)]
+pub struct DictEntry {
+    chunk: Arc<StrVec>,
+    i: usize,
+}
+
+impl DictEntry {
+    #[inline]
+    pub fn bytes(&self) -> &[u8] {
+        self.chunk.get(self.i)
+    }
+}
+
+impl std::ops::Deref for DictEntry {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.bytes()
+    }
+}
+
+impl AsRef<[u8]> for DictEntry {
+    fn as_ref(&self) -> &[u8] {
+        self.bytes()
+    }
+}
+
 pub struct SegmentReader {
     storage: Arc<dyn Storage>,
     path: String,
@@ -920,14 +948,28 @@ impl SegmentReader {
         Ok(out)
     }
 
-    /// String by dictionary code.
+    /// String by dictionary code (a copy; [`Self::dict_entry`] and [`Self::dict_with`] borrow instead).
     pub fn dict_get(&self, meta: &ColumnMeta, code: u32) -> Result<Vec<u8>> {
+        Ok(self.dict_entry(meta, code)?.to_vec())
+    }
+
+    /// The dictionary value with this code, borrowed from the cached chunk that holds it: no copy of the
+    /// bytes and no allocation (the entry keeps the chunk alive, also after the cache evicts it).
+    pub fn dict_entry(&self, meta: &ColumnMeta, code: u32) -> Result<DictEntry> {
         if code >= Self::kw(meta)?.dict_count {
             return Err(Error::corrupt(format!("dictionary code {code} out of range")));
         }
         let idx = self.dict_index(meta)?;
-        let ch = self.dict_chunk(meta, &idx, code as usize / DICT_CHUNK)?;
-        Ok(ch.get(code as usize % DICT_CHUNK).to_vec())
+        let chunk = self.dict_chunk(meta, &idx, code as usize / DICT_CHUNK)?;
+        Ok(DictEntry {
+            chunk,
+            i: code as usize % DICT_CHUNK,
+        })
+    }
+
+    /// `f` applied to the bytes of the dictionary value with this code, without copying them.
+    pub fn dict_with<R>(&self, meta: &ColumnMeta, code: u32, f: impl FnOnce(&[u8]) -> R) -> Result<R> {
+        Ok(f(&self.dict_entry(meta, code)?))
     }
 
     /// Number of dictionary values strictly less than `key` (`inclusive = false`) or ≤ `key` (`true`).
