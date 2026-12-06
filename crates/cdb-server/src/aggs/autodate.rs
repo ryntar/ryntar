@@ -187,6 +187,76 @@ impl AutoDef {
     }
 }
 
+/// [`AutoSt::collect`] for documents of one value each, outside a bucket of several and without
+/// sub-aggregations, fed in document order (the block collector, `block.rs`). A document whose rounded key is
+/// the one the previous document was counted under goes to a pending count instead of through the map: that
+/// is all `collect` does for it (its key is not new, so only the key's count grows, and the rounding only
+/// changes when a new key arrives). The pending count is settled before every document that takes the full
+/// path and at the end, so the state is the one document-by-document collection gives.
+pub struct AutoRun<'a> {
+    st: &'a mut AutoSt,
+    def: &'a AutoDef,
+    key: Option<i64>,
+    pending: u64,
+}
+
+impl<'a> AutoRun<'a> {
+    /// Starts the state (as `collect` does for any document, with a value or without).
+    pub fn new(st: &'a mut AutoSt, def: &'a AutoDef) -> Self {
+        st.start(def);
+        AutoRun {
+            st,
+            def,
+            key: None,
+            pending: 0,
+        }
+    }
+
+    /// One document with the value `v`.
+    #[inline]
+    pub fn one(&mut self, v: i64) {
+        let k = self.st.key_now(self.def, v);
+        if self.key == Some(k) {
+            self.pending += 1;
+            return;
+        }
+        self.settle();
+        self.st.collect(self.def, &[v], None, None);
+        self.key = Some(self.st.key_now(self.def, v));
+    }
+
+    /// `n` documents whose values lie in `[lo, hi]`, when the wall clock is monotone over that range (no zone
+    /// or a fixed offset). `false` (nothing done) when the two ends do not round to one key now; otherwise
+    /// all of them have the key of `lo`: as the first of them takes its step (which may coarsen the
+    /// rounding), the others stay together, every unit of the ladder lying inside one of the next.
+    pub fn many(&mut self, lo: i64, hi: i64, n: u64) -> EsResult<bool> {
+        if n == 0 {
+            return Ok(true);
+        }
+        if self.st.key_now(self.def, lo) != self.st.key_now(self.def, hi) {
+            return Ok(false);
+        }
+        self.one(lo);
+        if self.st.key_now(self.def, lo) != self.st.key_now(self.def, hi) {
+            return Err(EsError::new(500, "exception", "auto_date_histogram: a unit split by a coarser one"));
+        }
+        self.pending += n - 1;
+        Ok(true)
+    }
+
+    fn settle(&mut self) {
+        if let Some(k) = self.key {
+            self.st.add_existing(k, std::mem::take(&mut self.pending));
+        }
+    }
+}
+
+impl Drop for AutoRun<'_> {
+    fn drop(&mut self) {
+        self.settle();
+    }
+}
+
 /// The start of the unit of rounding `idx` a wall-clock time lies in.
 fn round(idx: usize, local: i64) -> i64 {
     match idx {
@@ -359,6 +429,19 @@ impl AutoSt {
                     }
                 }
             }
+        }
+    }
+
+    /// The rounded key a value would be counted under now (at the current rounding).
+    pub fn key_now(&self, def: &AutoDef, v: i64) -> i64 {
+        round(if self.started { self.idx } else { def.first }, def.local(v))
+    }
+
+    /// Adds `n` documents of one value each whose rounded key at the current rounding is `key`, a key that
+    /// is already counted (see [`AutoRun`]).
+    fn add_existing(&mut self, key: i64, n: u64) {
+        if n > 0 {
+            *self.counts.entry(key).or_default() += n;
         }
     }
 

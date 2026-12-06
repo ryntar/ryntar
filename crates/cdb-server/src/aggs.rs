@@ -12,6 +12,13 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 mod autodate;
+mod block;
+
+/// What block-mode collection did in this test process (see `block::cov`).
+#[cfg(test)]
+pub(crate) fn block_cov_report() -> String {
+    block::cov::report()
+}
 mod ext;
 mod geoagg;
 mod sig;
@@ -2816,6 +2823,35 @@ struct Prep<'a> {
     /// what a `Kind::X` reads in this segment
     x: Option<Box<ext::XPrep>>,
     subs: Vec<Prep<'a>>,
+    /// the aggregation is collected in block mode in this segment (`block`): nothing to do here
+    idle: bool,
+}
+
+impl Prep<'_> {
+    /// The preparation of an aggregation collected elsewhere ([`block`]): it collects nothing.
+    fn idle() -> Self {
+        Prep {
+            nest: None,
+            dv: None,
+            field: None,
+            docs: Vec::new(),
+            root: false,
+            slots: Vec::new(),
+            seen: Vec::new(),
+            const_key: None,
+            multi: None,
+            comp: Vec::new(),
+            shapes: None,
+            skip: true,
+            special: Special::No,
+            mcomp: Vec::new(),
+            top: None,
+            range: None,
+            x: None,
+            subs: Vec::new(),
+            idle: true,
+        }
+    }
 }
 
 /// Why a prepared node is collected off the common path.
@@ -3388,6 +3424,7 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
         seen: Vec::new(),
         const_key,
         subs: d.subs.iter().map(|s| prep(s, ctx, st)).collect::<EsResult<_>>()?,
+        idle: false,
     })
 }
 
@@ -3416,6 +3453,7 @@ fn hist_prep<'a>(hidden: FieldDef, st: &SegState) -> EsResult<Prep<'a>> {
         seen: Vec::new(),
         const_key: None,
         subs: Vec::new(),
+        idle: false,
     })
 }
 
@@ -3455,6 +3493,7 @@ fn prep_nested<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Pr
         seen: Vec::new(),
         const_key: None,
         subs,
+        idle: false,
     })
 }
 
@@ -4791,15 +4830,32 @@ fn collect_primary(
                     _ => crate::search::SK::Score(score),
                 });
             }
+            // Once the list was cut to its `from + size` best (it then holds fewer rows than were seen), those
+            // stay sorted at its head and later rows are appended: a row whose keys are not smaller than the
+            // last of them sorts after at least `from + size` rows in every later sort (stable, by keys
+            // alone), so it can never be a hit, and on the clause executor its source is not read (plan task
+            // 5.4).
+            let n = from + size;
+            if ctx.new_exec
+                && n > 0
+                && list.len() as u64 + 1 != *seen
+                && list.len() >= n
+                && crate::search::cmp_keys(sort, &keys, &list[n - 1].0) != std::cmp::Ordering::Less
+            {
+                return Ok(());
+            }
+            let cut = |list: &mut Vec<TopRow>| {
+                if list.len() > n * 4 + 64 {
+                    list.sort_by(|a, b| crate::search::cmp_keys(sort, &a.0, &b.0));
+                    list.truncate(n);
+                }
+            };
             let raw = st.seg.source(row)?;
             if st.seg.child.is_some() {
                 // a nested object: identified by its document and position, its source is the object
                 let (id, nested, src) = crate::nested::top_hit(ctx, st, row, &raw, source)?;
                 list.push((keys, src, score, ctx.index.name.clone(), id, nested));
-                if list.len() > (from + size) * 4 + 64 {
-                    list.sort_by(|a, b| crate::search::cmp_keys(sort, &a.0, &b.0));
-                    list.truncate(from + size);
-                }
+                cut(list);
                 return Ok(());
             }
             let vectors = if ctx.index.has_vectors.load(std::sync::atomic::Ordering::Relaxed) {
@@ -4822,10 +4878,7 @@ fn collect_primary(
                 st.seg.idt.id(r as u32).to_string(),
                 J::Null,
             ));
-            if list.len() > (from + size) * 4 + 64 {
-                list.sort_by(|a, b| crate::search::cmp_keys(sort, &a.0, &b.0));
-                list.truncate(from + size);
-            }
+            cut(list);
         }
         // everything else is uncommon and lives in `collect_rare`
         (_, s) => return collect_rare(d, p, s, row, score, ctx, st),
@@ -4860,27 +4913,61 @@ impl ShardAggs {
         Ok(a)
     }
 
+    /// Some root aggregation could take its counts from a value index when the query of a segment is a key
+    /// range (the `kr` of [`ShardAggs::collect`]).
+    pub fn wants_key_range(&self) -> bool {
+        self.defs.iter().any(|d| matches!(d.kind, Kind::Histogram { .. }) && d.subs.is_empty())
+    }
+
+    /// Collects the rows `docs` of a segment. `kr`: the query of this segment is exactly the rows with a key
+    /// of a column in a range (`exec::Clause::as_key_range`), when the caller knows it.
     pub fn collect(
         &mut self,
         ctx: &ShardCtx<'_>,
         st: &SegState,
         docs: &RoaringBitmap,
         scores: Option<&[f32]>,
+        kr: Option<crate::exec::KeyRange>,
     ) -> EsResult<()> {
         if self.deferred {
             ext::enter_segment(ctx, st);
         }
-        let mut preps: Vec<Prep> = self.defs.iter().map(|d| prep(d, ctx, st)).collect::<EsResult<_>>()?;
+        // block mode (`block`) for the root aggregations it covers in this segment, on the clause executor
+        // (`RYNTAR_LEGACY_EXEC=1` keeps every aggregation on the row-by-row collectors below). Plans are made
+        // first and the legacy preparations of the others next, so that an error reaches the response as the
+        // row-by-row path gives it; terms with `min_doc_count: 0` read the dictionaries of every segment
+        // through the preparations and keep the whole request there.
+        let mut plans: Vec<Option<block::Planned>> = Vec::with_capacity(self.defs.len());
+        for d in &self.defs {
+            plans.push(match ctx.new_exec && !self.wants_zero && !matches!(d.kind, Kind::Global) {
+                true => block::plan_root(d, ctx, st)?,
+                false => None,
+            });
+        }
+        let mut preps: Vec<Prep> = self
+            .defs
+            .iter()
+            .zip(&plans)
+            .map(|(d, b)| if b.is_some() { Ok(Prep::idle()) } else { prep(d, ctx, st) })
+            .collect::<EsResult<_>>()?;
         for p in preps.iter_mut() {
             p.root = true;
         }
         if self.wants_zero {
             gather_zero(&self.defs, &preps, "", &mut self.zero);
         }
+        for (i, b) in plans.into_iter().enumerate() {
+            if let Some(b) = b {
+                block::run_root(b, &self.defs[i], &mut self.states[i], ctx, st, docs, kr)?;
+            }
+        }
         // columnar collectors for frequent root shapes (terms over keyword with metrics, metrics, cardinality):
         // one dense loop over rows per aggregation, without matching on variants for every row
         let mut generic: Vec<usize> = Vec::new();
         for (i, d) in self.defs.iter().enumerate() {
+            if preps[i].idle {
+                continue;
+            }
             if matches!(d.kind, Kind::Global) {
                 // every live row of the segment, not only those the query matched
                 let mut all = RoaringBitmap::new();

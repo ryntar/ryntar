@@ -81,6 +81,20 @@ impl Zone {
         }
     }
 
+    /// The first instant after `utc` (milliseconds) at which the offset changes: `None` for a fixed offset or
+    /// when the zone has no later transition. Between `utc` and that instant `offset_at` is constant.
+    pub fn next_transition(&self, utc: i64) -> Option<i64> {
+        match self {
+            Zone::Fixed(_) => None,
+            Zone::Named(_, tz) => {
+                let ts = jiff::Timestamp::from_millisecond(utc).ok()?;
+                tz.following(ts)
+                    .map(|t| t.timestamp().as_millisecond())
+                    .find(|&t| t > utc)
+            }
+        }
+    }
+
     /// The wall-clock time of an instant.
     #[inline]
     pub fn to_local(&self, utc: i64) -> i64 {

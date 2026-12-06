@@ -2304,7 +2304,14 @@ pub fn run_shard(
             }
         }
         if let Some(a) = agg.as_mut() {
-            a.collect(&ctx, st, &docs, res.scores.as_deref())?;
+            // a query that is one key range lets a histogram count on the value index (compiling a range
+            // clause reads no rows)
+            let live = st.seg.rows as u64 - st.deletes.as_ref().map_or(0, |d| d.len());
+            let kr = match on_clauses && docs.len() < live && a.wants_key_range() {
+                true => compile_seg(st).and_then(Result::ok).and_then(|c| c.as_key_range()),
+                false => None,
+            };
+            a.collect(&ctx, st, &docs, res.scores.as_deref(), kr)?;
         }
         if let Some(pf) = &req.post_filter {
             docs = exec::filter_within(&ctx, pf, st, &docs)?;

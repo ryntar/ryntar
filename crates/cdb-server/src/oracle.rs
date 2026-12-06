@@ -255,6 +255,11 @@ pub(crate) struct Gen {
     /// Extended generation (`new_ext`): more field types, index sorts, and leaf queries with edge cases of
     /// value conversion. Off, the generated streams are exactly those of earlier versions.
     ext: bool,
+    /// Aggregation-focused generation (`new_aggs`, extended too): most requests carry aggregations of the
+    /// shapes block-mode collection covers (plan stage 5) and of some it leaves to the legacy collector,
+    /// over a schema with a time-ordered date (`seq`), a time-ordered number (`seq_n`) and integers large
+    /// enough for sums to leave the exact doubles across segments (`n_e13`). Off, the streams are unchanged.
+    aggs: bool,
 }
 
 impl Gen {
@@ -270,7 +275,15 @@ impl Gen {
             next_id: 0,
             texts: vec![],
             ext: false,
+            aggs: false,
         }
+    }
+
+    /// An aggregation-focused generator (see `aggs`).
+    pub(crate) fn new_aggs(seed: u64) -> Self {
+        let mut g = Gen::new_ext(seed);
+        g.aggs = true;
+        g
     }
 
     /// A generator of extended schemas and queries (see `ext`).
@@ -334,6 +347,14 @@ impl Gen {
                 let field = *r.pick(&["n_int", "price", "kw_low", "ts"]);
                 sort = Some((field.to_string(), *r.pick(&["asc", "desc"])));
             }
+        }
+        if self.aggs {
+            // filled in document order by `gen_docs`
+            f.push(Field::new("seq", Kind::Date, false, 0));
+            f.push(Field::new("seq_n", Kind::Long, false, 0));
+            let mut e13 = Field::new("n_e13", Kind::Long, false, 100);
+            e13.scale = 100_000_000_003;
+            f.push(e13);
         }
         self.s = Schema {
             shards,
@@ -428,6 +449,9 @@ impl Gen {
     fn gen_doc(&mut self) -> J {
         let mut d = Map::new();
         for f in self.s.fields.clone() {
+            if matches!(f.name.as_str(), "seq" | "seq_n") && self.aggs {
+                continue;
+            }
             if let Some(v) = self.doc_value(&f) {
                 if f.kind == Kind::Text && self.texts.len() < 200 {
                     if let Some(t) = v.as_str() {
@@ -488,7 +512,13 @@ impl Gen {
                     made += 1;
                     id
                 };
-                let doc = self.gen_doc();
+                let mut doc = self.gen_doc();
+                if self.aggs && !self.r.chance(0.05) {
+                    // time-ordered: about 7 minutes apart, so that blocks fall into few buckets
+                    let at = made as i64 * 7 * 60_000 + self.r.below(400_000) as i64;
+                    doc["seq"] = json!(iso(BASE_MS + 40 * 86_400_000 + at));
+                    doc["seq_n"] = json!(made as i64 * 3 + self.r.below(3) as i64);
+                }
                 body.push_str(&format!("{{\"index\":{{\"_id\":\"d{id}\"}}}}\n{doc}\n"));
             }
             steps.push(Step::Bulk(body));
@@ -1300,6 +1330,257 @@ impl Gen {
         json!({"value_count": {"field": "_id"}})
     }
 
+    /// A date histogram (`date_histogram` or `auto_date_histogram`) over a date field: fixed and calendar
+    /// intervals, offsets, time zones with and without daylight saving time (one with half-hour shifts).
+    /// A histogram without sub-aggregations under no query or a range on its own field: the shapes whose
+    /// counts block mode takes from the value index (plan task 5.2).
+    fn gen_range_histo(&mut self) -> (Option<J>, J) {
+        let day = 86_400_000i64;
+        let (field, date) = *self.r.pick(&[("seq", true), ("seq", true), ("ts", true), ("seq_n", false), ("n_int", false)]);
+        let mut h = Map::new();
+        h.insert("field".into(), json!(field));
+        let range = if date {
+            let (from, span) = if field == "seq" { (BASE_MS + 39 * day, 18) } else { (BASE_MS, 3 * 365) };
+            let a = from + self.r.below(span) as i64 * day + self.r.below(24) as i64 * 3_600_000;
+            let z = a + self.r.range(1, span as i64 / 2 + 2) * day;
+            // `ts` spans years: no hourly buckets there
+            let hourly = field == "seq";
+            if self.r.chance(0.5) {
+                let units: &[&str] = if hourly { &["hour", "day", "week"] } else { &["day", "week", "month"] };
+                h.insert("calendar_interval".into(), json!(*self.r.pick(units)));
+            } else {
+                let units: &[&str] = if hourly { &["1h", "90m", "1d"] } else { &["1d", "3d", "30d"] };
+                h.insert("fixed_interval".into(), json!(*self.r.pick(units)));
+                if self.r.chance(0.3) {
+                    h.insert("offset".into(), json!("+1h"));
+                }
+            }
+            if self.r.chance(0.3) {
+                h.insert("time_zone".into(), json!(*self.r.pick(&["+05:30", "America/New_York", "Australia/Lord_Howe"])));
+            }
+            let bound = if self.r.chance(0.5) { "lt" } else { "lte" };
+            json!({"range": {field: {"gte": iso(a), bound: iso(z)}}})
+        } else {
+            let top = if field == "seq_n" { 9000 } else { 500 };
+            let a = self.r.range(-130, top);
+            let z = a + self.r.range(0, top / 2);
+            h.insert("interval".into(), json!(*self.r.pick(&[1.0, 7.0, 50.0, 2.5])));
+            if self.r.chance(0.2) {
+                h.insert("offset".into(), json!(3));
+            }
+            json!({"range": {field: {"gt": a, "lte": z}}})
+        };
+        if self.r.chance(0.2) {
+            h.insert("min_doc_count".into(), json!(*self.r.pick(&[0, 2])));
+        }
+        let kind = if date { "date_histogram" } else { "histogram" };
+        let q = match self.r.below(4) {
+            0 => None,
+            1 => Some(json!({"match_all": {}})),
+            2 => Some(json!({"constant_score": {"filter": range}})),
+            _ => Some(range),
+        };
+        (q, json!({"h": {kind: h}}))
+    }
+
+    fn date_histo(&mut self, f: &Field) -> J {
+        let mut h = Map::new();
+        h.insert("field".into(), json!(f.name));
+        // `seq` spans days, the other dates years
+        let narrow = f.name == "seq";
+        if self.r.chance(0.15) {
+            h.insert("buckets".into(), json!(self.r.range(1, 40)));
+            if self.r.chance(0.3) {
+                h.insert("minimum_interval".into(), json!(*self.r.pick(&["minute", "hour", "day", "month"])));
+            }
+            if self.r.chance(0.4) {
+                let z = *self.r.pick(&["+05:30", "-08:00", "Europe/Berlin", "America/New_York", "Australia/Lord_Howe"]);
+                h.insert("time_zone".into(), json!(z));
+            }
+            if self.r.chance(0.2) {
+                h.insert("missing".into(), json!("2021-06-01T00:00:00Z"));
+            }
+            return json!({"auto_date_histogram": h});
+        }
+        let fixed: &[&str] = if narrow { &["1h", "90m", "6h", "1d", "7d"] } else { &["7d", "30d", "90d", "720h", "1d"] };
+        let calendar: &[&str] = if narrow {
+            &["hour", "day", "week", "month", "1h", "1d"]
+        } else {
+            &["day", "week", "month", "quarter", "year", "1M"]
+        };
+        if self.r.chance(0.4) {
+            h.insert("fixed_interval".into(), json!(*self.r.pick(fixed)));
+            if self.r.chance(0.3) {
+                h.insert("offset".into(), json!(*self.r.pick(&["+1h", "-30m", "+6h"])));
+            }
+        } else {
+            h.insert("calendar_interval".into(), json!(*self.r.pick(calendar)));
+        }
+        if self.r.chance(0.4) {
+            let z = *self.r.pick(&["+05:30", "-08:00", "Europe/Berlin", "America/New_York", "Australia/Lord_Howe", "UTC"]);
+            h.insert("time_zone".into(), json!(z));
+        }
+        if self.r.chance(0.2) {
+            h.insert("min_doc_count".into(), json!(self.r.range(0, 3)));
+        }
+        json!({"date_histogram": h})
+    }
+
+    /// A leaf of the block-mode shapes: the metrics (some with `missing`), cardinality, value_count.
+    fn block_metric(&mut self, nested: bool) -> Option<J> {
+        let nums = [Kind::Long, Kind::Integer, Kind::Double, Kind::Date, Kind::Float, Kind::Short, Kind::Scaled];
+        let any = [Kind::Keyword, Kind::Long, Kind::Integer, Kind::Double, Kind::Date, Kind::Bool, Kind::Ip];
+        let typ = *self.r.pick(&["stats", "min", "max", "sum", "sum", "avg", "value_count", "cardinality"]);
+        let f = if matches!(typ, "value_count" | "cardinality") {
+            self.field_of(nested, &any)?
+        } else {
+            self.field_of(nested, &nums)?
+        };
+        let mut m = Map::new();
+        m.insert("field".into(), json!(f.name));
+        if typ != "cardinality" && self.r.chance(0.15) {
+            m.insert("missing".into(), json!(*self.r.pick(&[0.0, 7.0, -2.5, 1e6])));
+        }
+        Some(json!({typ: m}))
+    }
+
+    /// A bucket aggregation of the block-mode shapes, with `depth` more levels below it at most.
+    fn block_bucket(&mut self, nested: bool, depth: u32) -> J {
+        for _ in 0..20 {
+            let mut agg = match self.r.below(9) {
+                0..=2 => {
+                    let Some(f) = self.field_of(nested, &[Kind::Date]) else { continue };
+                    self.date_histo(&f)
+                }
+                3 | 4 => {
+                    let kinds =
+                        [Kind::Keyword, Kind::Long, Kind::Integer, Kind::Double, Kind::Bool, Kind::Date, Kind::Short];
+                    let Some(f) = self.field_of(nested, &kinds) else { continue };
+                    let mut t = Map::new();
+                    t.insert("field".into(), json!(f.name));
+                    t.insert("size".into(), json!(self.r.range(1, 30)));
+                    if self.r.chance(0.3) {
+                        let o = match self.r.below(3) {
+                            0 => json!({"_key": *self.r.pick(&["asc", "desc"])}),
+                            1 => json!({"_count": "asc"}),
+                            _ => json!([{"_count": "desc"}, {"_key": "asc"}]),
+                        };
+                        t.insert("order".into(), o);
+                    }
+                    if self.r.chance(0.15) {
+                        let m = match f.kind {
+                            Kind::Keyword => json!(*self.r.pick(&["k1", "zz"])),
+                            Kind::Double => json!(2.5),
+                            _ => json!(7),
+                        };
+                        t.insert("missing".into(), m);
+                    }
+                    if self.r.chance(0.1) {
+                        t.insert("shard_size".into(), json!(self.r.range(1, 10)));
+                    }
+                    json!({"terms": t})
+                }
+                5 => {
+                    let Some(f) = self.field_of(nested, &[Kind::Long, Kind::Integer, Kind::Double, Kind::Float])
+                    else {
+                        continue;
+                    };
+                    let interval = match f.name.as_str() {
+                        "n_big" => json!(250_000_000_000i64),
+                        "n_e13" => json!(2_000_000_000_000i64),
+                        "seq_n" => json!(*self.r.pick(&[10, 100, 1000])),
+                        "price" | "f_float" => json!(*self.r.pick(&[1.0, 10.0, 25.5, 0.5])),
+                        _ => json!(*self.r.pick(&[5, 10, 50, 100])),
+                    };
+                    let mut h = Map::new();
+                    h.insert("field".into(), json!(f.name));
+                    h.insert("interval".into(), interval);
+                    if self.r.chance(0.2) {
+                        h.insert("offset".into(), json!(*self.r.pick(&[1.0, 2.5, -3.0])));
+                    }
+                    json!({"histogram": h})
+                }
+                6 => {
+                    let kinds = [Kind::Long, Kind::Integer, Kind::Double, Kind::Date];
+                    let Some(f) = self.field_of(nested, &kinds) else { continue };
+                    let b = self.range_bounds(&f);
+                    let lo = b.get("gte").or(b.get("gt")).cloned();
+                    let hi = b.get("lte").or(b.get("lt")).cloned();
+                    let mut ranges = vec![json!({})];
+                    if let Some(lo) = &lo {
+                        ranges.push(json!({"to": lo}));
+                        ranges.push(json!({"from": lo}));
+                    }
+                    if let (Some(lo), Some(hi)) = (&lo, &hi) {
+                        ranges.push(json!({"from": lo, "to": hi}));
+                    }
+                    let typ = if f.kind == Kind::Date { "date_range" } else { "range" };
+                    json!({typ: {"field": f.name, "ranges": ranges}})
+                }
+                7 => json!({"filter": self.gen_q(1, nested)}),
+                _ => {
+                    let n = self.r.range(1, 3);
+                    let mut fs = Map::new();
+                    for i in 0..n {
+                        fs.insert(format!("f{i}"), self.gen_q(1, nested));
+                    }
+                    json!({"filters": {"filters": fs}})
+                }
+            };
+            let auto = agg.get("auto_date_histogram").is_some();
+            if !auto && self.r.chance(0.7) {
+                let n = self.r.range(1, 3);
+                let mut subs = Map::new();
+                for i in 0..n {
+                    let sub = if depth > 0 && self.r.chance(0.35) {
+                        self.block_bucket(nested, depth - 1)
+                    } else {
+                        match self.block_metric(nested) {
+                            Some(m) => m,
+                            None => continue,
+                        }
+                    };
+                    subs.insert(format!("s{i}"), sub);
+                }
+                if !subs.is_empty() {
+                    agg["aggs"] = J::Object(subs);
+                }
+            }
+            return agg;
+        }
+        json!({"value_count": {"field": "_id"}})
+    }
+
+    /// 1–3 named top-level aggregations of the block-mode shapes: buckets up to three levels deep, metrics
+    /// alone, and a `nested` aggregation over the objects with such a tree inside.
+    pub(crate) fn gen_block_aggs(&mut self) -> J {
+        let n = self.r.range(1, 3);
+        let mut a = Map::new();
+        for i in 0..n {
+            let agg = match self.r.below(8) {
+                0 => match self.block_metric(false) {
+                    Some(m) => m,
+                    None => self.block_bucket(false, 2),
+                },
+                1 if self.s.nested.is_some() => {
+                    let path = self.s.nested.as_ref().map(|n| n.path.clone()).unwrap_or_default();
+                    let inner = self.block_bucket(true, 1);
+                    let mut subs = Map::new();
+                    subs.insert("n0".into(), inner);
+                    if self.r.chance(0.3) {
+                        if let Some(m) = self.block_metric(true) {
+                            subs.insert("n1".into(), m);
+                        }
+                    }
+                    json!({"nested": {"path": path}, "aggs": subs})
+                }
+                _ => self.block_bucket(false, 2),
+            };
+            a.insert(format!("a{i}"), agg);
+        }
+        J::Object(a)
+    }
+
     /// 1–3 named top-level aggregations.
     pub(crate) fn gen_aggs(&mut self) -> J {
         let n = self.r.range(1, 3);
@@ -1379,9 +1660,21 @@ impl Gen {
         if sorted {
             b.insert("sort".into(), J::Array(sort));
         }
-        let aggs = self.r.chance(0.4);
-        if aggs {
-            b.insert("aggs".into(), self.gen_aggs());
+        let aggs = self.r.chance(if self.aggs { 0.9 } else { 0.4 });
+        if aggs && self.aggs && self.r.chance(0.15) {
+            let (q, a) = self.gen_range_histo();
+            match q {
+                Some(q) => b.insert("query".into(), q),
+                None => b.remove("query"),
+            };
+            b.insert("aggs".into(), a);
+        } else if aggs {
+            let a = if self.aggs && self.r.chance(0.8) {
+                self.gen_block_aggs()
+            } else {
+                self.gen_aggs()
+            };
+            b.insert("aggs".into(), a);
         }
         match self.r.below(10) {
             0 => {}
@@ -1777,7 +2070,17 @@ pub(crate) fn run_seed(seed: u64, requests: u64, max_docs: u64, stats: &mut Stat
 /// executor: an alias with a filter, `_count`, scrolls, and at the end `_delete_by_query`/`_update_by_query` run
 /// on two identical servers (one per executor) and compared, then searched both ways.
 pub(crate) fn run_seed_with(seed: u64, requests: u64, max_docs: u64, ext: bool, stats: &mut Stats) {
-    let mut g = if ext { Gen::new_ext(seed) } else { Gen::new(seed) };
+    let g = if ext { Gen::new_ext(seed) } else { Gen::new(seed) };
+    run_gen(g, seed, requests, max_docs, stats)
+}
+
+/// [`run_seed_with`] extended and aggregation-focused ([`Gen::new_aggs`]).
+pub(crate) fn run_seed_aggs(seed: u64, requests: u64, max_docs: u64, stats: &mut Stats) {
+    run_gen(Gen::new_aggs(seed), seed, requests, max_docs, stats)
+}
+
+fn run_gen(mut g: Gen, seed: u64, requests: u64, max_docs: u64, stats: &mut Stats) {
+    let ext = g.ext;
     let schema = g.gen_mapping();
     let steps = g.gen_docs(max_docs);
     let storage: Arc<dyn cdb_format::storage::Storage> = Arc::new(cdb_format::storage::MemStorage::new());
@@ -2030,6 +2333,7 @@ mod tests {
         let report = stats.report();
         eprintln!("{report}");
         eprintln!("{}", crate::exec::topk::cov::report());
+        eprintln!("{}", crate::aggs::block_cov_report());
         assert!(stats.ok * 100 >= stats.requests * 95, "too many failing requests\n{report}");
         assert!(stats.nonempty_hits * 100 >= stats.want_hits * 50, "too few hits\n{report}");
         assert!(stats.nonzero_total * 100 >= stats.ok * 40, "too many zero totals\n{report}");
@@ -2047,6 +2351,10 @@ mod tests {
         }
         for seed in 7..=14 {
             run_seed_with(seed, 700, 1500, true, &mut stats);
+        }
+        // aggregations (block-mode collection against the legacy collector)
+        for seed in 15..=19 {
+            run_seed_aggs(seed, 400, 3000, &mut stats);
         }
         assert!(stats.requests + stats.invalid >= 10_000, "{}", stats.report());
         check_health(&stats);
@@ -2074,8 +2382,13 @@ mod tests {
         let mut stats = Stats::default();
         for (i, &seed) in seeds.iter().enumerate() {
             let n = total / seeds.len() as u64 + u64::from((i as u64) < total % seeds.len() as u64);
-            // every other seed extended (more types, aliases, `_count`, scrolls, by-query)
-            run_seed_with(seed, n, 3000, i % 2 == 1, &mut stats);
+            // every other seed extended (more types, aliases, `_count`, scrolls, by-query), every fourth
+            // aggregation-focused
+            if i % 4 == 3 {
+                run_seed_aggs(seed, n, 3000, &mut stats);
+            } else {
+                run_seed_with(seed, n, 3000, i % 2 == 1, &mut stats);
+            }
         }
         check_health(&stats);
     }
