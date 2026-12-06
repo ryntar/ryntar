@@ -28,12 +28,26 @@
 //!
 //! Compile the query once per segment and request; the clause owns what it reads (segment, columns, value
 //! index), borrows nothing from the context, and is `Send + Sync`.
+//!
+//! # Execution (tasks 3.4–3.7)
+//!
+//! `search::run_shard` runs on the clauses unless `ctx.new_exec` is off (`RYNTAR_LEGACY_EXEC=1`, the legacy path
+//! intact) or the request is scored and its query has per-row scores ([`const_shape`] false: until stage 6 those
+//! take matches and scores from `ctx.eval`, once). Hits in row order (`_doc`, or one constant score) without
+//! aggregations run window by window with early stop ([`window`]); totals stop at `track_total_hits`
+//! ([`count`]); otherwise the segments' matches are computed up front, in parallel when the first segment shows
+//! the work is worth it (`search::seg_map`), then ranked as before. `post_filter`, `filter`/`filters`
+//! aggregations and kNN filters go through [`filter_docs`]/[`filter_within`]; alias filters, `_count` and the
+//! by-query APIs reach the executor through the search request. The executor choice of a test thread
+//! ([`with_legacy`]) travels to the pool threads of the request through [`Mode`].
 
-// Nothing calls the executor in production code yet (stage 3.7 does).
+// Parts of the clause interface serve later stages (scorers, key ranges) and tests.
 #![allow(dead_code)]
 
 mod clause;
 mod conj;
+pub mod count;
+pub mod window;
 mod leaf_basic;
 mod leaf_col;
 mod leaf_exists;
@@ -43,11 +57,31 @@ mod bench;
 mod difftest;
 
 #[allow(unused_imports)]
-pub use clause::{compile, Clause, Est, KeyRange, Scorer, Verifier, Within};
+pub use clause::{compile, const_shape, Clause, Est, KeyRange, Scorer, Verifier, Within};
 
 use crate::error::EsResult;
 use crate::index::SegState;
+use crate::query::{ShardCtx, Q};
 use roaring::RoaringBitmap;
+
+/// The rows of a segment a filter (`post_filter`, a `filter`/`filters` aggregation, a kNN filter) matches, in
+/// filter context. On the clause executor: the live matches; on the legacy one (`ctx.new_exec` false): what
+/// `ctx.eval` gives, deleted rows possibly included (callers intersect with live rows).
+pub fn filter_docs(ctx: &ShardCtx, q: &Q, st: &SegState) -> EsResult<RoaringBitmap> {
+    if !ctx.new_exec {
+        return Ok(ctx.eval(q, st, false)?.docs);
+    }
+    let c = compile(ctx, q, st, false)?;
+    live_matches(&*c, st, None)
+}
+
+/// [`filter_docs`] restricted to `rows` (which must hold live rows only).
+pub fn filter_within(ctx: &ShardCtx, q: &Q, st: &SegState, rows: &RoaringBitmap) -> EsResult<RoaringBitmap> {
+    if !ctx.new_exec {
+        return Ok(ctx.eval(q, st, false)?.docs & rows);
+    }
+    compile(ctx, q, st, false)?.bitmap(Some(&Within::Set(rows)))
+}
 
 /// The live matches of a clause (inside `within`): its rows with the segment's deletes subtracted last
 /// (by lookup for a small result, by bitmap difference otherwise).
@@ -105,21 +139,51 @@ pub fn legacy_enabled() -> bool {
     })
 }
 
+/// The executor choice of the current thread, carried to the threads that work for the same request (shard and
+/// segment tasks on the search pool): only tests choose per thread ([`with_legacy`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Mode {
+    #[cfg(test)]
+    legacy: Option<bool>,
+}
+
+impl Mode {
+    /// The choice of this thread.
+    pub fn current() -> Mode {
+        Mode {
+            #[cfg(test)]
+            legacy: OVERRIDE.with(|o| o.get()),
+        }
+    }
+
+    /// Runs `f` with this choice.
+    pub fn run<R>(self, f: impl FnOnce() -> R) -> R {
+        #[cfg(test)]
+        let _restore = Restore(OVERRIDE.with(|o| o.replace(self.legacy)));
+        f()
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     static OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Puts the previous override back when dropped (also on panic).
+#[cfg(test)]
+struct Restore(Option<bool>);
+
+#[cfg(test)]
+impl Drop for Restore {
+    fn drop(&mut self) {
+        OVERRIDE.with(|o| o.set(self.0));
+    }
 }
 
 /// Runs `f` with [`legacy_enabled`] forced to `legacy` on this thread (the previous override is restored after,
 /// also on panic). Lets one test process run the same request through both executors without touching the env.
 #[cfg(test)]
 pub fn with_legacy<R>(legacy: bool, f: impl FnOnce() -> R) -> R {
-    struct Restore(Option<bool>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            OVERRIDE.with(|o| o.set(self.0));
-        }
-    }
     let _restore = Restore(OVERRIDE.with(|o| o.replace(Some(legacy))));
     f()
 }

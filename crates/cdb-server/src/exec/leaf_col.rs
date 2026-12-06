@@ -25,7 +25,7 @@
 //!   plus the `.mv` rows of the window;
 //! - verifier: point read of the column (`ColCursor`) and, for a multi-valued column, the row's further values.
 
-use super::clause::{restrict, BitSink, Clause, Est, KeyRange, Verifier, Within};
+use super::clause::{BitSink, Clause, Est, KeyRange, Verifier, Within};
 use crate::col::{Col, ColCursor};
 use crate::error::{EsError, EsResult};
 use crate::index::{Seg, SegState};
@@ -135,8 +135,11 @@ fn points(col: &Col, vs: &[Value]) -> EsResult<Option<Ivs>> {
             let mut keys: Vec<&[u8]> = vs.iter().filter_map(|v| v.as_bytes()).collect();
             let dict = col.dict();
             if keys.len() > 64 {
-                keys.sort_unstable();
-                keys.dedup();
+                // (a long list comes sorted from the request's cache: `exec::clause::terms_pred_cached`)
+                if !keys.windows(2).all(|w| w[0] < w[1]) {
+                    keys.sort_unstable();
+                    keys.dedup();
+                }
                 out.extend(dict.lookup_sorted(&keys)?.into_iter().map(|c| (c as i64, c as i64)));
             } else {
                 for k in keys {
@@ -307,8 +310,8 @@ pub(crate) struct ColLeaf {
     vix: Option<Arc<ValueIndex>>,
     mv: Option<Arc<MultiCol>>,
     ivs: Ivs,
-    /// the core predicate (plan A and the scan without a value index)
-    pred: Pred,
+    /// the core predicate (plan A and the scan without a value index); shared by the segments of a request
+    pred: Arc<Pred>,
     plan_a: bool,
     est: Est,
     score: Option<f32>,
@@ -322,7 +325,7 @@ impl ColLeaf {
     /// `Ok(None)`: the predicate is not translated (the caller falls back to the legacy evaluator).
     pub(crate) fn new(
         st: &SegState,
-        pred: Option<Pred>,
+        pred: Option<Arc<Pred>>,
         score: Option<f32>,
         name: &'static str,
     ) -> EsResult<Option<ColLeaf>> {
@@ -331,7 +334,7 @@ impl ColLeaf {
         let Some(pred) = pred else {
             return Ok(Some(ColLeaf::empty(seg, score, name)));
         };
-        let c = match &pred {
+        let c = match &*pred {
             Pred::Eq(c, _) | Pred::In(c, _) | Pred::Range { col: c, .. } => *c,
             Pred::Or(ps) => match ps.first() {
                 Some(Pred::Eq(c, _) | Pred::In(c, _) | Pred::Range { col: c, .. }) => *c,
@@ -366,7 +369,7 @@ impl ColLeaf {
                 };
                 // plan A: a range over a column that is single-valued here, when the blocks that only partly
                 // overlap it (the ones the scan decodes) hold fewer rows than the index has entries in it
-                let plan_a = matches!(pred, Pred::Range { .. })
+                let plan_a = matches!(*pred, Pred::Range { .. })
                     && mv.is_none()
                     && ivs.len() == 1
                     && partial_rows(&col, ivs[0]) < n;
@@ -417,7 +420,7 @@ impl ColLeaf {
             vix: None,
             mv: None,
             ivs: vec![],
-            pred: Pred::All,
+            pred: Arc::new(Pred::All),
             plan_a: false,
             est: Est::exact(0),
             score,
@@ -436,9 +439,7 @@ impl ColLeaf {
         }
         if let (Some(vx), false) = (&self.vix, self.plan_a) {
             let mut out = RoaringBitmap::new();
-            for &(a, b) in &self.ivs {
-                vx.rows(Some(a), Some(b), &mut out)?;
-            }
+            vx.rows_many(&self.ivs, &mut out)?;
             return Ok(out);
         }
         // the core block scan of the column (the legacy evaluator's own scan), then the further values
@@ -630,9 +631,21 @@ impl Clause for ColLeaf {
             None => self.all(),
             Some(Within::Rows(w)) => {
                 // a rare value: its rows once, sliced per window
-                if self.full.get().is_some() || (self.vix.is_some() && !self.plan_a && self.est.rows * 64 < self.rows as u64) {
-                    let mut b = self.cached()?.clone();
-                    restrict(&mut b, within);
+                // (also a long set of keys: a column scan would search the set for every row)
+                let index_plan = self.vix.is_some() && !self.plan_a;
+                if self.full.get().is_some()
+                    || (index_plan && (self.est.rows * 64 < self.rows as u64 || self.ivs.len() > 16))
+                {
+                    let mut b = RoaringBitmap::new();
+                    b.insert_range(w.clone());
+                    b &= self.cached()?;
+                    return Ok(b);
+                }
+                // one heavy key: its run inside the window, container-wise
+                if let Some(run) = self.run() {
+                    let mut b = RoaringBitmap::new();
+                    b.insert_range(w.start.min(self.rows)..w.end.min(self.rows));
+                    run.and_into(&mut b).map_err(|e| EsError::new(500, "exception", e))?;
                     return Ok(b);
                 }
                 self.window(w.clone())

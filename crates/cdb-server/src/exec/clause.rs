@@ -26,8 +26,10 @@ use super::leaf_col::{kw_term_score, ColLeaf};
 use super::leaf_exists::ExistsLeaf;
 use crate::error::EsResult;
 use crate::index::SegState;
-use crate::mapping::FType;
-use crate::query::{range_pred, term_pred, terms_pred, value_text, ShardCtx, Q};
+use crate::mapping::{FType, FieldDef};
+use cdb_engine::scan::Pred;
+use std::sync::Arc;
+use crate::query::{range_pred, term_pred, terms_pred, value_text, Fuzz, ShardCtx, Q};
 use crate::vix::VxKind;
 use roaring::RoaringBitmap;
 use serde_json::Value as J;
@@ -93,6 +95,11 @@ pub trait Clause: Send + Sync {
     fn as_key_range(&self) -> Option<KeyRange> {
         None
     }
+    /// The per-row scores a legacy evaluation computed for this clause, when it has no constant score (the
+    /// caller that still needs dense scores takes them instead of evaluating the query a second time).
+    fn take_scores(self: Box<Self>) -> Option<Vec<f32>> {
+        None
+    }
     /// Short name of the physical clause (profiles, tests).
     fn name(&self) -> &'static str;
 }
@@ -143,7 +150,11 @@ pub(crate) fn score_of(need: bool, v: f32) -> Option<f32> {
 pub fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<Box<dyn Clause>> {
     let need = scored && ctx.scores;
     let rows = st.seg.rows;
-    let legacy = || -> EsResult<Box<dyn Clause>> { Ok(Box::new(LegacyClause::new(ctx, q, st, scored)?)) };
+    let legacy = || -> EsResult<Box<dyn Clause>> { Ok(Box::new(LegacyClause::new(ctx, q, st, scored, None)?)) };
+    // a native leaf that cannot read its column: the legacy evaluation, with the score the leaf would give
+    let fallback = |score: Option<f32>| -> EsResult<Box<dyn Clause>> {
+        Ok(Box::new(LegacyClause::new(ctx, q, st, scored, score)?))
+    };
     // inside a nested query the segments are tables of nested objects with their own rules
     if ctx.scope.is_some() {
         return legacy();
@@ -211,9 +222,9 @@ pub fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<B
             } else {
                 *boost
             };
-            match ColLeaf::new(st, pred, score_of(need, score), "term")? {
+            match ColLeaf::new(st, pred.map(Arc::new), score_of(need, score), "term")? {
                 Some(c) => Box::new(c),
-                None => return legacy(),
+                None => return fallback(score_of(need, score)),
             }
         }
         Q::Terms { field, values, boost } => {
@@ -223,9 +234,9 @@ pub fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<B
             if matches!(f.ty, FType::Range(_) | FType::DenseVector(_)) {
                 return legacy();
             }
-            match ColLeaf::new(st, terms_pred(f, values)?, score_of(need, *boost), "terms")? {
+            match ColLeaf::new(st, terms_pred_cached(ctx, f, values)?, score_of(need, *boost), "terms")? {
                 Some(c) => Box::new(c),
-                None => return legacy(),
+                None => return fallback(score_of(need, *boost)),
             }
         }
         Q::Range {
@@ -244,9 +255,10 @@ pub fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<B
             if matches!(f.ty, FType::Range(_) | FType::DenseVector(_)) {
                 return legacy();
             }
-            match ColLeaf::new(st, range_pred(f, gt, gte, lt, lte, date)?, score_of(need, *boost), "range")? {
+            let pred = range_pred(f, gt, gte, lt, lte, date)?.map(Arc::new);
+            match ColLeaf::new(st, pred, score_of(need, *boost), "range")? {
                 Some(c) => Box::new(c),
-                None => return legacy(),
+                None => return fallback(score_of(need, *boost)),
             }
         }
         Q::Exists { field, boost } => {
@@ -279,8 +291,106 @@ pub fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<B
             Some(c) => c,
             None => return legacy(),
         },
+        // `match` over a keyword, numeric, date or boolean field is a `term` query of the text (`eval_match`)
+        Q::Match {
+            field,
+            query,
+            fuzz,
+            boost,
+            ..
+        } if matches!(fuzz, Fuzz::None | Fuzz::Fixed(0))
+            && ctx.mapping.get(field).is_some_and(|f| {
+                !f.ty.is_text()
+                    && (f.ty.is_keyword_column()
+                        || f.ty.is_numeric()
+                        || matches!(f.ty, FType::Date { .. } | FType::Boolean))
+            }) =>
+        {
+            let term = Q::Term {
+                field: field.clone(),
+                value: J::String(query.clone()),
+                boost: *boost,
+            };
+            return compile(ctx, &term, st, scored);
+        }
         _ => return legacy(),
     })
+}
+
+/// The core predicate of a `terms` list: converted once per request and shard for a long list (the same
+/// `values` reach `compile` once per segment), keyword values sorted and distinct so that the dictionary
+/// lookups of every segment walk them in order without sorting them again. The list is recognized by its
+/// address, length and column, checked against a copy of its first, middle and last values.
+fn terms_pred_cached(ctx: &ShardCtx, f: &FieldDef, values: &[J]) -> EsResult<Option<Arc<Pred>>> {
+    if values.len() <= 64 {
+        return Ok(terms_pred(f, values)?.map(Arc::new));
+    }
+    let key = (values.as_ptr() as usize, values.len(), f.col);
+    let probe = J::Array(vec![
+        values[0].clone(),
+        values[values.len() / 2].clone(),
+        values[values.len() - 1].clone(),
+    ]);
+    if let Some((p, pred)) = ctx.term_lists.lock().ok().and_then(|m| m.get(&key).cloned()) {
+        if p == probe {
+            return Ok(pred);
+        }
+    }
+    let pred = terms_pred(f, values)?.map(|p| match p {
+        Pred::In(c, mut vs) if vs.iter().all(|v| v.as_bytes().is_some()) => {
+            vs.sort_unstable_by(|a, b| a.as_bytes().cmp(&b.as_bytes()));
+            vs.dedup_by(|a, b| a.as_bytes() == b.as_bytes());
+            Arc::new(Pred::In(c, vs))
+        }
+        p => Arc::new(p),
+    });
+    if let Ok(mut m) = ctx.term_lists.lock() {
+        m.insert(key, (probe, pred.clone()));
+    }
+    Ok(pred)
+}
+
+/// Whether `q`, compiled in query context, has a constant score on every segment (`compile` gives a clause with
+/// `const_score`): what decides that a scored request may take its scores from the clauses instead of the
+/// legacy evaluator. Conservative: `false` sends the request to the legacy scores.
+pub fn const_shape(ctx: &ShardCtx, q: &Q) -> bool {
+    if ctx.scope.is_some() {
+        return false;
+    }
+    // a field the native leaves read (or no field at all: nothing matches)
+    let native = |field: &str| {
+        field != "_ignored"
+            && ctx.mapping.get(field).is_none_or(|f| {
+                f.declared.as_deref() != Some("histogram")
+                    && !(f.ty.is_text() || matches!(f.ty, FType::Range(_) | FType::DenseVector(_)))
+            })
+    };
+    match q {
+        Q::Named { query, .. } => const_shape(ctx, query),
+        Q::MatchAll(_) | Q::MatchNone | Q::IndexName { .. } | Q::ConstantScore { .. } | Q::Ids(_) => true,
+        Q::Term { field, .. } | Q::Terms { field, .. } => field == "_id" || native(field),
+        Q::Range { field, .. } => field != "_id" && native(field),
+        Q::Exists { field, .. } => {
+            field == "_id"
+                || (field != "_ignored"
+                    && !ctx
+                        .mapping
+                        .matching(field)
+                        .into_iter()
+                        .chain(ctx.mapping.matching(&format!("{field}.*")))
+                        .any(|f| f.ty.is_text() || f.declared.as_deref() == Some("histogram")))
+        }
+        Q::Match { field, fuzz, .. } => {
+            field == "_id"
+                || (matches!(fuzz, Fuzz::None | Fuzz::Fixed(0))
+                    && native(field)
+                    && ctx.mapping.get(field).is_some_and(|f| {
+                        f.ty.is_keyword_column() || f.ty.is_numeric() || matches!(f.ty, FType::Date { .. } | FType::Boolean)
+                    }))
+        }
+        Q::Bool { must, should, .. } => should.is_empty() && must.iter().all(|q| const_shape(ctx, q)),
+        _ => false,
+    }
 }
 
 /// Builds a bitmap from 64-row words given in ascending row order, one 8 KB container image at a time (the way

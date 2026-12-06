@@ -2,6 +2,7 @@
 //! pagination (from/size, search_after), `_source` fetching, highlighting, total counting, aggregations.
 use crate::aggs;
 use crate::error::{EsError, EsResult};
+use crate::exec;
 use crate::index::{Dv, Index, SegState, ShardSnapshot};
 use crate::mapping::{FType, FieldDef};
 use crate::query::{self, ShardCtx, Q};
@@ -1758,6 +1759,49 @@ fn apply_rescore(ctx: &ShardCtx<'_>, t: &Target, req: &SearchReq, cands: &mut [C
     Ok(())
 }
 
+/// Estimated work of the remaining segments above which they run in parallel (see [`seg_map`]).
+const PAR_MIN: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// The time the segments `rest` would take on one thread, from one segment of `rows` rows that took `took`: the
+/// smaller of the per-row and the per-segment extrapolations (a query whose cost is mostly per segment, such as
+/// shard statistics looked up again by every segment, is not taken for one that grows with the rows).
+fn par_estimate(took: std::time::Duration, rows: u64, rest: &[SegState]) -> std::time::Duration {
+    let t = took.as_nanos() as f64;
+    let rest_rows: u64 = rest.iter().map(|s| s.seg.rows as u64).sum();
+    let by_rows = t / rows.max(1) as f64 * rest_rows as f64;
+    let by_segs = t * rest.len() as f64;
+    std::time::Duration::from_nanos(by_rows.min(by_segs) as u64)
+}
+
+/// `f` over the segments of a shard in parallel when that pays (plan task 3.6); `None` for the segments left to
+/// the caller (who then runs them in order, one at a time: their results are not all held at once). Two
+/// segments run first on this thread: the smallest (it pays the request's one-time work: shard statistics,
+/// expansions) and then the largest, timed (its time per row is the least distorted by fixed costs). The others
+/// run as tasks of the current pool when that time per row, times their rows, is above [`PAR_MIN`]; for a cheap
+/// query (a term over postings, a phrase) tasks would cost more than they save.
+fn seg_map<T: Send>(segs: &[SegState], f: impl Fn(usize, &SegState) -> T + Sync) -> Vec<Option<T>> {
+    let mut out: Vec<Option<T>> = (0..segs.len()).map(|_| None).collect();
+    let rows = |i: usize| segs[i].seg.rows as u64;
+    let small = (0..segs.len()).min_by_key(|&i| rows(i));
+    let large = (0..segs.len()).filter(|&i| Some(i) != small).max_by_key(|&i| rows(i));
+    let mut took = std::time::Duration::ZERO;
+    for i in [small, large].into_iter().flatten() {
+        let t0 = Instant::now();
+        out[i] = Some(f(i, &segs[i]));
+        took = t0.elapsed();
+    }
+    let rest: Vec<usize> = (0..segs.len()).filter(|&i| out[i].is_none()).collect();
+    let rest_segs: Vec<SegState> = rest.iter().map(|&i| segs[i].clone()).collect();
+    if rest.len() > 1 && large.is_some_and(|l| par_estimate(took, rows(l), &rest_segs) > PAR_MIN) {
+        use rayon::prelude::*;
+        let done: Vec<(usize, T)> = rest.par_iter().map(|&i| (i, f(i, &segs[i]))).collect();
+        for (i, r) in done {
+            out[i] = Some(r);
+        }
+    }
+    out
+}
+
 /// Execute the query on a single shard.
 pub fn run_shard(
     t: &Target,
@@ -1904,8 +1948,36 @@ pub fn run_shard(
     };
     // the score of every matching row, when it is the same for all and the sort is by score alone (a
     // `min_score` cuts all rows or none, so it changes nothing here)
+    // the clause executor (`exec`) gives the matches, and the scores when they are one constant (a scored query
+    // with per-row scores keeps its matches and scores from the legacy evaluator until stage 6)
+    let segs = &t.snap.segs;
+    let on_clauses = ctx.new_exec && !segs.is_empty() && (!need_scores || exec::const_shape(&ctx, &req.query));
+    // the query compiled per segment: all segments at once (in parallel) when the whole shard is read, else
+    // the first one here and the others as the loop reaches them
+    let compile_seg = |st: &SegState| Some(exec::compile(&ctx, &req.query, st, true));
+    let mut clauses: Vec<Option<EsResult<Box<dyn exec::Clause>>>> = match (on_clauses, plain) {
+        (false, _) => Vec::new(),
+        (true, true) => {
+            let mut v: Vec<_> = seg_map(segs, |_, st| compile_seg(st)).into_iter().map(Option::flatten).collect();
+            // (the first segment's clause gives the constant score below)
+            if v[0].is_none() {
+                v[0] = compile_seg(&segs[0]);
+            }
+            v
+        }
+        (true, false) => {
+            let mut v: Vec<_> = (0..segs.len()).map(|_| None).collect();
+            v[0] = compile_seg(&segs[0]);
+            v
+        }
+    };
     let uniform_v = if need_scores && k > 0 {
-        ctx.uniform_score(&req.query)?
+        let legacy_u = ctx.uniform_score(&req.query)?;
+        // a constant score of the compiled query holds on every segment of the shard
+        legacy_u.or_else(|| match clauses.first() {
+            Some(Some(Ok(c))) => c.const_score().filter(|v| !v.is_nan()),
+            _ => None,
+        })
     } else {
         None
     };
@@ -1931,7 +2003,146 @@ pub fn run_shard(
         }
         _ => None,
     };
-    for (si, st) in t.snap.segs.iter().enumerate() {
+    // row-window execution (exec::window): hits in row order (`_doc`, or one score for all) and no aggregation:
+    // per segment the first rows after the start, and the count up to `track_total_hits`; segments in order,
+    // a later one only read while hits or the count are still wanted
+    let cursor_ok = match &req.cursor {
+        None => true,
+        Some(c) => match &c.keys[..] {
+            [SK::Score(_)] => uniform,
+            [SK::I(_)] => doc_order,
+            _ => false,
+        },
+    };
+    let windowed = on_clauses
+        && plain
+        && agg.is_none()
+        && req.rescore.is_empty()
+        && req.collapse.is_none()
+        && after.is_none()
+        && ((k == 0 && !need_scores) || (k > 0 && (doc_order || uniform) && cursor_ok));
+    if windowed {
+        use exec::window::{Count, Matches};
+        // the score of every hit (a `_doc` order has none)
+        let v = uniform_v.filter(|_| uniform);
+        let mut seen_any = false;
+        for (si, st) in segs.iter().enumerate() {
+            let c = match clauses[si].take() {
+                Some(c) => c?,
+                None => exec::compile(&ctx, &req.query, st, true)?,
+            };
+            let pf = match &req.post_filter {
+                Some(q) => Some(exec::compile(&ctx, q, st, false)?),
+                None => None,
+            };
+            let count = match req.track_total {
+                None => Count::Skip,
+                Some(u64::MAX) => Count::Exact,
+                Some(l) if total <= l => Count::Upto(l - total),
+                Some(_) => Count::Skip,
+            };
+            let need = k.saturating_sub(cands.len());
+            let srcs = if k > 0 { Some(key_sources(specs, &ctx, st)?) } else { None };
+            if need > 0 || count != Count::Skip || (v.is_some() && !seen_any) {
+                let mut cs: Vec<&dyn exec::Clause> = vec![&*c];
+                if let Some(p) = &pf {
+                    cs.push(&**p);
+                }
+                let m = Matches::new(cs, st)?;
+                let from_row = match req.cursor.as_ref().map(|c| (c, &c.keys[..])) {
+                    None => 0,
+                    // by `_doc`: the docs after the cursor's, and its own doc number in the shards after its
+                    Some((c, [SK::I(d)])) => {
+                        let first = d + (shard_idx <= c.shard_idx) as i64;
+                        (first - doc_base).clamp(0, u32::MAX as i64) as u32
+                    }
+                    // one score for all: everything, nothing, or (equal scores) the position of the cursor
+                    Some((c, [x @ SK::Score(_)])) => {
+                        let mine = SK::Score(v.unwrap_or(f32::NAN));
+                        match cmp_keys(specs, std::slice::from_ref(&mine), std::slice::from_ref(x)) {
+                            Ordering::Greater => 0,
+                            Ordering::Less => u32::MAX,
+                            Ordering::Equal => match c.shard_idx.cmp(&shard_idx) {
+                                Ordering::Less => 0,
+                                Ordering::Greater => u32::MAX,
+                                Ordering::Equal => (c.doc + 1 - doc_base).clamp(0, u32::MAX as i64) as u32,
+                            },
+                        }
+                    }
+                    Some(_) => 0,
+                };
+                let sc = m.scan(from_row, need, count)?;
+                total += sc.counted;
+                if let Some(v) = v {
+                    if !seen_any && (sc.any || m.any()?) {
+                        max_score = max_score.max(v);
+                        seen_any = true;
+                    }
+                }
+                if let Some(srcs) = &srcs {
+                    let sd = |row: u32| ((shard_idx as i64) << 32) | (doc_base + row as i64);
+                    for row in sc.rows {
+                        let score = v.unwrap_or(f32::NAN);
+                        let doc = doc_base + row as i64;
+                        cands.push(Cand {
+                            keys: make_keys(srcs, row, score, doc, sd(row)),
+                            shard_idx,
+                            seg: si,
+                            row,
+                            score,
+                            doc,
+                        });
+                    }
+                }
+            }
+            if let Some(srcs) = &srcs {
+                key_errors(srcs)?;
+            }
+            doc_base += st.seg.rows as i64;
+        }
+    }
+    // the matches (and scores) of every segment, in parallel when the whole shard is read
+    let scored = uni_score.is_none();
+    let match_seg = |c: Option<EsResult<Box<dyn exec::Clause>>>, st: &SegState| -> EsResult<query::Res> {
+        let Some(c) = c else {
+            let mut res = ctx.eval(&req.query, st, scored)?;
+            if let Some(d) = &st.deletes {
+                res.docs -= &**d;
+            }
+            return Ok(res);
+        };
+        let c = c?;
+        let docs = exec::live_matches(&*c, st, None)?;
+        let scores = if scored && ctx.scores {
+            match c.const_score() {
+                Some(v) => Some(query::const_scores(&docs, st.seg.rows, v)),
+                None => match c.take_scores() {
+                    Some(s) => Some(s),
+                    None => ctx.eval(&req.query, st, true)?.scores,
+                },
+            }
+        } else {
+            None
+        };
+        Ok(query::Res { docs, scores })
+    };
+    let mut pre: Vec<Option<EsResult<query::Res>>> = if !windowed && on_clauses && plain && segs.len() > 1 {
+        let cs: Vec<std::sync::Mutex<Option<EsResult<Box<dyn exec::Clause>>>>> =
+            std::mem::take(&mut clauses).into_iter().map(std::sync::Mutex::new).collect();
+        let pre = seg_map(segs, |i, st| {
+            let c = cs[i].lock().ok().and_then(|mut c| c.take());
+            match_seg(c, st)
+        });
+        // the clauses of the segments left for the loop
+        clauses = cs.into_iter().map(|c| c.into_inner().ok().flatten()).collect();
+        pre
+    } else {
+        Vec::new()
+    };
+    // (see the loop: the legacy-scored path decides on tasks as it goes)
+    let mut adapt = !windowed && ctx.new_exec && !on_clauses && plain && segs.len() > 2;
+    let mut seen_rows = 0u64;
+    for (si, st) in segs.iter().enumerate().filter(|_| !windowed) {
         if !plain {
             if terminated {
                 break;
@@ -1942,11 +2153,36 @@ pub fn run_shard(
                 break;
             }
         }
-        let mut res = ctx.eval(&req.query, st, uni_score.is_none())?;
+        let mut res = match pre.get_mut(si).and_then(Option::take) {
+            Some(r) => r?,
+            None => {
+                let c = match (on_clauses, clauses.get_mut(si).and_then(Option::take)) {
+                    (false, _) => None,
+                    (true, Some(c)) => Some(c),
+                    (true, None) => compile_seg(st),
+                };
+                let t0 = Instant::now();
+                let r = match_seg(c, st);
+                // legacy scores (one dense array per segment): segments in order, one at a time, until one
+                // after the first (which pays the one-time work) shows that the rest are worth tasks
+                if adapt && si > 0 && st.seg.rows as u64 >= seen_rows {
+                    seen_rows = st.seg.rows as u64;
+                    let rest = &segs[si + 1..];
+                    if rest.len() > 1 && par_estimate(t0.elapsed(), seen_rows, rest) > PAR_MIN {
+                        use rayon::prelude::*;
+                        adapt = false;
+                        pre = (0..segs.len()).map(|_| None).collect();
+                        let done: Vec<(usize, EsResult<query::Res>)> =
+                            (si + 1..segs.len()).into_par_iter().map(|i| (i, match_seg(None, &segs[i]))).collect();
+                        for (i, r) in done {
+                            pre[i] = Some(r);
+                        }
+                    }
+                }
+                r?
+            }
+        };
         let mut docs = std::mem::take(&mut res.docs);
-        if let Some(d) = &st.deletes {
-            docs -= &**d;
-        }
         if !plain {
             if boost != 1.0 {
                 if let Some(s) = res.scores.as_mut() {
@@ -1972,7 +2208,7 @@ pub fn run_shard(
             a.collect(&ctx, st, &docs, res.scores.as_deref())?;
         }
         if let Some(pf) = &req.post_filter {
-            docs &= ctx.eval(pf, st, false)?.docs;
+            docs = exec::filter_within(&ctx, pf, st, &docs)?;
         }
         total += docs.len();
         if let (Some(col), true) = (&req.collapse, k > 0) {
@@ -2886,7 +3122,9 @@ pub fn search_with(
         (0..n).map(|_| std::sync::Mutex::new(None)).collect();
     let trace = crate::obs::current();
     // query stage per shard: index/shard metric and a trace span
-    let timed = |i: usize, specs: &[SortSpec], after: Option<&Vec<SK>>| -> EsResult<ShardResult> {
+    // the executor choice travels with the shard tasks
+    let mode = crate::exec::Mode::current();
+    let timed_shard = |i: usize, specs: &[SortSpec], after: Option<&Vec<SK>>| -> EsResult<ShardResult> {
         let t0 = Instant::now();
         // the trace is visible in the pool thread (the remote executor passes traceparent to the shard's node)
         let prev = crate::obs::current();
@@ -2910,8 +3148,13 @@ pub fn search_with(
         }
         r
     };
+    let timed = |i: usize, specs: &[SortSpec], after: Option<&Vec<SK>>| -> EsResult<ShardResult> {
+        mode.run(|| timed_shard(i, specs, after))
+    };
     if n == 1 {
-        *slots[0].lock().unwrap_or_else(|p| p.into_inner()) = Some(timed(0, &specs, after.as_ref()));
+        // on the pool as well: the shard runs its segments as pool tasks
+        let r = pool.install(|| timed(0, &specs, after.as_ref()));
+        *slots[0].lock().unwrap_or_else(|p| p.into_inner()) = Some(r);
     } else {
         pool.scope_fifo(|sc| {
             for (i, slot) in slots.iter().enumerate() {

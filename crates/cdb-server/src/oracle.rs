@@ -2,8 +2,10 @@
 //! request run through the legacy executor and through the new one (`exec::with_legacy`), the two responses
 //! compared as whole JSON documents (only `took` is ignored).
 //!
-//! Until the new executor exists both sides run the legacy code, so the oracle checks itself: that the generated
-//! requests are valid (mostly HTTP 200), that they find documents, and that the comparator reports differences.
+//! The run also checks itself: that the generated requests are valid (mostly HTTP 200), that they find documents,
+//! and that the comparator reports differences. Extended seeds (`run_seed_with(.., ext: true, ..)`) add more field
+//! types, `_doc` orders, deep `from`, `terminate_after`, an alias with a filter, `_count`, scrolls, and
+//! `_delete_by_query`/`_update_by_query` on two identical servers.
 //!
 //! Layout of the generator (extended by later stages: geo, vectors, ES|QL): [`Gen::gen_mapping`],
 //! [`Gen::gen_docs`], [`Gen::gen_query`], [`Gen::gen_sort`], [`Gen::gen_aggs`], [`Gen::gen_request`].
@@ -1193,6 +1195,24 @@ impl Gen {
         if self.r.chance(0.1) {
             b.insert("post_filter".into(), self.gen_q(1, false));
         }
+        if self.ext {
+            // the shapes the row-window executor takes: `_doc` order, deep `from`, no hits at all
+            match self.r.below(10) {
+                0 => {
+                    b.insert("sort".into(), json!(["_doc"]));
+                }
+                1 => {
+                    b.insert("from".into(), json!(self.r.range(0, 3000)));
+                }
+                2 => {
+                    b.insert("terminate_after".into(), json!(self.r.range(1, 500)));
+                }
+                3 => {
+                    b.insert("query".into(), json!({"match_all": {}}));
+                }
+                _ => {}
+            }
+        }
         // about 2% invalid requests
         let invalid = self.r.chance(0.02);
         if invalid {
@@ -1289,11 +1309,44 @@ pub(crate) fn load(s: &Server, schema: &Schema, steps: &[Step]) {
 
 /// Runs one search request with the legacy executor and with the new one.
 pub(crate) fn run_both(s: &Server, body: &J) -> ((u16, J), (u16, J)) {
+    run_both_at(s, &format!("/{INDEX}/_search"), body)
+}
+
+/// Runs one request (any read-only endpoint) with the legacy executor and with the new one.
+pub(crate) fn run_both_at(s: &Server, path: &str, body: &J) -> ((u16, J), (u16, J)) {
     let bytes = body.to_string().into_bytes();
-    let path = format!("/{INDEX}/_search");
-    let legacy = exec::with_legacy(true, || http(s, "POST", &path, &bytes));
-    let new = exec::with_legacy(false, || http(s, "POST", &path, &bytes));
+    let legacy = exec::with_legacy(true, || http(s, "POST", path, &bytes));
+    let new = exec::with_legacy(false, || http(s, "POST", path, &bytes));
     (legacy, new)
+}
+
+/// A scroll run on one executor: the first page and up to `pages - 1` more, scroll ids left out (they differ
+/// from run to run).
+fn scroll_pages(s: &Server, legacy: bool, path: &str, body: &J, pages: usize) -> Vec<(u16, J)> {
+    exec::with_legacy(legacy, || {
+        let mut out = Vec::new();
+        let mut r = http(s, "POST", &format!("{path}?scroll=1m"), body.to_string().as_bytes());
+        for _ in 0..pages {
+            let id = r.1.get("_scroll_id").and_then(|x| x.as_str()).map(String::from);
+            if let Some(o) = r.1.as_object_mut() {
+                o.shift_remove("_scroll_id");
+            }
+            let done = r.0 != 200 || r.1["hits"]["hits"].as_array().is_none_or(|h| h.is_empty());
+            out.push(r);
+            let Some(id) = id.filter(|_| !done) else { break };
+            r = http(s, "POST", "/_search/scroll", json!({"scroll": "1m", "scroll_id": id}).to_string().as_bytes());
+            if out.len() == pages {
+                let _ = http(s, "DELETE", "/_search/scroll", json!({"scroll_id": id}).to_string().as_bytes());
+            }
+        }
+        out
+    })
+}
+
+/// A by-query request (`_delete_by_query`, `_update_by_query`) run on one executor against one of two
+/// identical servers; the response without `took`.
+fn by_query(s: &Server, legacy: bool, path: &str, body: &J) -> (u16, J) {
+    exec::with_legacy(legacy, || http(s, "POST", path, body.to_string().as_bytes()))
 }
 
 /// The first difference between two JSON values as `path: left != right`; numbers are compared by their exact
@@ -1369,6 +1422,10 @@ pub(crate) struct Stats {
     pub(crate) nonzero_total: u64,
     pub(crate) with_aggs: u64,
     pub(crate) follow_ups: u64,
+    /// `_count` requests, scrolls and by-query requests (extended seeds)
+    pub(crate) counts: u64,
+    pub(crate) scrolls: u64,
+    pub(crate) by_query: u64,
     pub(crate) invalid: u64,
     /// Deliberately invalid requests that were answered with 200 (bodies).
     pub(crate) lenient: Vec<String>,
@@ -1435,6 +1492,10 @@ impl Stats {
             self.invalid,
             self.lenient.len()
         );
+        s.push_str(&format!(
+            "  extended: {} _count, {} scrolls, {} by-query requests\n",
+            self.counts, self.scrolls, self.by_query
+        ));
         for b in self.lenient.iter().take(5) {
             s.push_str(&format!("  invalid request answered 200: {b}\n"));
         }
@@ -1448,11 +1509,25 @@ impl Stats {
 /// Generates a schema and documents from `seed`, loads them, runs `requests` random requests both ways and
 /// panics on the first difference (with the seed, the mapping, the request and the difference).
 pub(crate) fn run_seed(seed: u64, requests: u64, max_docs: u64, stats: &mut Stats) {
-    let mut g = Gen::new(seed);
+    run_seed_with(seed, requests, max_docs, false, stats)
+}
+
+/// [`run_seed`]; `ext`: extended schemas and requests ([`Gen::new_ext`]) plus the other read paths of the
+/// executor: an alias with a filter, `_count`, scrolls, and at the end `_delete_by_query`/`_update_by_query` run
+/// on two identical servers (one per executor) and compared, then searched both ways.
+pub(crate) fn run_seed_with(seed: u64, requests: u64, max_docs: u64, ext: bool, stats: &mut Stats) {
+    let mut g = if ext { Gen::new_ext(seed) } else { Gen::new(seed) };
     let schema = g.gen_mapping();
     let steps = g.gen_docs(max_docs);
     let s = server();
     load(&s, &schema, &steps);
+    // an alias whose filter every search through it applies
+    let alias_filter = ext.then(|| g.gen_q(1, false));
+    if let Some(f) = &alias_filter {
+        let body = json!({"actions": [{"add": {"index": INDEX, "alias": "fa", "filter": f}}]});
+        let (st, r) = http(&s, "POST", "/_aliases", body.to_string().as_bytes());
+        assert_eq!(st, 200, "alias: {r}");
+    }
     let (_, c) = http(&s, "GET", &format!("/{INDEX}/_count"), b"");
     let (_, seg) = http(&s, "GET", &format!("/_cat/segments/{INDEX}?format=json"), b"");
     eprintln!(
@@ -1470,11 +1545,45 @@ pub(crate) fn run_seed(seed: u64, requests: u64, max_docs: u64, stats: &mut Stat
     };
     for _ in 0..requests {
         let req = g.gen_request();
-        let (a, b) = run_both(&s, &req.body);
+        let target = if alias_filter.is_some() && g.r.chance(0.3) { "fa" } else { INDEX };
+        let (a, b) = run_both_at(&s, &format!("/{target}/_search"), &req.body);
         if let Err(d) = assert_same(&a, &b) {
-            panic!("{}", fail(&req.body, d));
+            panic!("{}", fail(&req.body, format!("{target}: {d}")));
         }
         stats.record(&req.body, req.invalid, &a);
+        if ext && g.r.chance(0.15) {
+            // `_count` of the same query
+            let body = match req.body.get("query") {
+                Some(q) => json!({"query": q}),
+                None => json!({}),
+            };
+            let (a, b) = run_both_at(&s, &format!("/{target}/_count"), &body);
+            if let Err(d) = assert_same(&a, &b) {
+                panic!("{}", fail(&body, format!("{target}/_count: {d}")));
+            }
+            stats.counts += 1;
+        }
+        if ext && !req.invalid && g.r.chance(0.05) {
+            // a scroll over the same query, by `_doc` or by score
+            let mut body = json!({"size": g.r.range(1, 300)});
+            if let Some(q) = req.body.get("query") {
+                body["query"] = q.clone();
+            }
+            if g.r.chance(0.5) {
+                body["sort"] = json!(["_doc"]);
+            }
+            let path = format!("/{target}/_search");
+            let pages = g.r.range(2, 6) as usize;
+            let a = scroll_pages(&s, true, &path, &body, pages);
+            let b = scroll_pages(&s, false, &path, &body, pages);
+            assert_eq!(a.len(), b.len(), "{}", fail(&body, "scroll page counts differ".into()));
+            for (i, (a, b)) in a.iter().zip(&b).enumerate() {
+                if let Err(d) = assert_same(a, b) {
+                    panic!("{}", fail(&body, format!("scroll page {i}: {d}")));
+                }
+            }
+            stats.scrolls += 1;
+        }
         if !req.follow || a.0 != 200 {
             continue;
         }
@@ -1489,6 +1598,56 @@ pub(crate) fn run_seed(seed: u64, requests: u64, max_docs: u64, stats: &mut Stat
         }
         stats.follow_ups += 1;
         stats.record(&body, false, &a);
+    }
+    if ext {
+        by_query_round(&mut g, &schema, &steps, &fail, stats);
+    }
+}
+
+/// `_delete_by_query` and `_update_by_query` on two servers loaded alike, one per executor: the responses must
+/// be equal, and so must the indexes after them (searched both ways on each server).
+fn by_query_round(g: &mut Gen, schema: &Schema, steps: &[Step], fail: &dyn Fn(&J, String) -> String, stats: &mut Stats) {
+    let (a, b) = (server(), server());
+    load(&a, schema, steps);
+    load(&b, schema, steps);
+    let strip = |mut r: (u16, J)| {
+        if let Some(o) = r.1.as_object_mut() {
+            o.shift_remove("took");
+        }
+        r
+    };
+    for round in 0..2 {
+        let q = g.gen_q(1, false);
+        let (path, body) = if round == 0 {
+            (format!("/{INDEX}/_delete_by_query?refresh=true"), json!({"query": q}))
+        } else {
+            (
+                format!("/{INDEX}/_update_by_query?refresh=true"),
+                json!({"query": q, "script": {"source": "ctx._source.n_int = 7", "lang": "painless"}}),
+            )
+        };
+        let ra = strip(by_query(&a, true, &path, &body));
+        let rb = strip(by_query(&b, false, &path, &body));
+        if let Err(d) = assert_same(&ra, &rb) {
+            panic!("{}", fail(&body, format!("{path}: {d}")));
+        }
+        stats.by_query += 1;
+        for check in [
+            json!({"size": 200, "sort": ["_doc"], "track_total_hits": true}),
+            json!({"size": 0, "aggs": {"n": {"terms": {"field": "n_int", "size": 5}}}}),
+        ] {
+            for s in [&a, &b] {
+                let (x, y) = run_both(s, &check);
+                if let Err(d) = assert_same(&x, &y) {
+                    panic!("{}", fail(&check, format!("after {path}: {d}")));
+                }
+            }
+            let x = by_query(&a, true, &format!("/{INDEX}/_search"), &check);
+            let y = by_query(&b, false, &format!("/{INDEX}/_search"), &check);
+            if let Err(d) = assert_same(&x, &y) {
+                panic!("{}", fail(&check, format!("servers after {path}: {d}")));
+            }
+        }
     }
 }
 
@@ -1511,9 +1670,14 @@ mod tests {
     fn oracle_smoke() {
         let t = std::time::Instant::now();
         let mut stats = Stats::default();
-        for seed in [1, 2, 3, 4] {
-            run_seed(seed, 50, 1500, &mut stats);
+        // 10 400 generated requests (plus search_after pages, `_count`s, scrolls and by-query rounds)
+        for seed in 1..=6 {
+            run_seed(seed, 800, 1500, &mut stats);
         }
+        for seed in 7..=14 {
+            run_seed_with(seed, 700, 1500, true, &mut stats);
+        }
+        assert!(stats.requests + stats.invalid >= 10_000, "{}", stats.report());
         check_health(&stats);
         eprintln!("oracle_smoke: {:.1} s", t.elapsed().as_secs_f64());
     }
@@ -1539,7 +1703,8 @@ mod tests {
         let mut stats = Stats::default();
         for (i, &seed) in seeds.iter().enumerate() {
             let n = total / seeds.len() as u64 + u64::from((i as u64) < total % seeds.len() as u64);
-            run_seed(seed, n, 3000, &mut stats);
+            // every other seed extended (more types, aliases, `_count`, scrolls, by-query)
+            run_seed_with(seed, n, 3000, i % 2 == 1, &mut stats);
         }
         check_health(&stats);
     }

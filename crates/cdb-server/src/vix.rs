@@ -1080,6 +1080,60 @@ impl ValueIndex {
         Ok(())
     }
 
+    /// [`ValueIndex::rows`] of many disjoint key intervals at once (a long `terms` list): the rows gathered
+    /// into one accumulator and added to `out` once, instead of one union with `out` per interval.
+    pub fn rows_many(&self, ivs: &[(i64, i64)], out: &mut RoaringBitmap) -> EsResult<()> {
+        if ivs.len() <= 4 || self.l.nb == 0 {
+            for &(a, b) in ivs {
+                self.rows(Some(a), Some(b), out)?;
+            }
+            return Ok(());
+        }
+        let ix = self.ix();
+        let dense_len = (self.l.row_max as u64 / 64 + 1) * 8;
+        let mut acc = if self.l.row_max < 1 << 31 && dense_len <= ivs.len() as u64 * DENSE_BYTES_PER_ENTRY {
+            Acc::Dense(vec![0u8; dense_len as usize])
+        } else {
+            Acc::Sparse(Vec::new())
+        };
+        for &(lo, hi) in ivs {
+            if lo > hi {
+                continue;
+            }
+            let (s, e) = (ix.pos_lt(lo), ix.pos_le(hi));
+            if ix.global(s) >= ix.global(e) {
+                continue;
+            }
+            let last = if e.j == 0 { e.b } else { e.b + 1 };
+            for b in s.b..last {
+                if ix.is_run(b) {
+                    match &mut acc {
+                        Acc::Dense(d) => ix.run(b).or_dense(d),
+                        Acc::Sparse(_) => ix.run(b).or_into(out).map_err(|e| corrupt(&self.path, e))?,
+                    }
+                    continue;
+                }
+                let j0 = if b == s.b { s.j } else { 0 };
+                let j1 = if b == e.b { e.j } else { ix.n(b) };
+                let lf = ix.leaf(b);
+                match &mut acc {
+                    Acc::Dense(d) => lf.for_rows(j0, j1, |r| set_bit(d, r)),
+                    Acc::Sparse(v) => {
+                        if v.len() + (j1 - j0) > SPARSE_CHUNK {
+                            flush_sorted(v, out);
+                        }
+                        lf.for_rows(j0, j1, |r| v.push(r));
+                    }
+                }
+            }
+        }
+        match acc {
+            Acc::Dense(d) => or_dense(&d, out),
+            Acc::Sparse(mut v) => flush_sorted(&mut v, out),
+        }
+        Ok(())
+    }
+
     /// The run of `key`, when the key is heavy (has at least `HEAVY` entries).
     pub fn run(&self, key: i64) -> Option<RunView<'_>> {
         let ix = self.ix();
@@ -1924,8 +1978,29 @@ mod tests {
         assert_eq!(vx.min(), m.first().map(|e| e.0));
         assert_eq!(vx.max(), m.last().map(|e| e.0));
 
-        // per-key counts and runs
+        // many disjoint intervals at once (`rows_many`) against the model
         let all = model_groups(m, false, None, usize::MAX);
+        for _ in 0..4 {
+            let n = 1 + r.below(40) as usize;
+            let mut ks: Vec<i64> = (0..2 * n)
+                .map(|_| match all.get(r.below(all.len().max(1) as u64) as usize) {
+                    Some((k, _)) if r.below(4) > 0 => *k,
+                    _ => r.next() as i64 >> r.below(60),
+                })
+                .collect();
+            ks.sort_unstable();
+            ks.dedup();
+            let ivs: Vec<(i64, i64)> = ks.chunks_exact(2).map(|c| (c[0], c[1])).collect();
+            let mut got = RoaringBitmap::new();
+            vx.rows_many(&ivs, &mut got).unwrap();
+            let mut want = RoaringBitmap::new();
+            for &(a, b) in &ivs {
+                want |= model_rows(m, Some(a), Some(b));
+            }
+            assert_eq!(got, want, "rows_many {ivs:?}");
+        }
+
+        // per-key counts and runs
         let keys: Vec<(i64, u64)> = vx.keys().collect();
         assert_eq!(keys, all.iter().map(|(k, v)| (*k, v.len() as u64)).collect::<Vec<_>>());
         for (k, v) in &all {

@@ -1735,7 +1735,7 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
         if let Some(col) = st.seg.vector_col(f.col)? {
             let mut allowed: Option<RoaringBitmap> = None;
             for fq in &q.filter {
-                let docs = ctx.eval(fq, st, false)?.docs;
+                let docs = crate::exec::filter_docs(ctx, fq, st)?;
                 allowed = Some(match allowed {
                     Some(a) => a & docs,
                     None => docs,

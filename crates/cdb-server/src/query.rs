@@ -1859,6 +1859,12 @@ pub struct ShardCtx<'a> {
     pub(crate) kids: std::sync::Mutex<Vec<(String, Arc<ShardCtx<'a>>)>>,
     /// runtime fields of the request read by aggregations and sorting
     pub runtime: Vec<Arc<crate::runtime::RuntimeField>>,
+    /// queries and filters run on the clause executor (`exec`), not on `eval`: fixed when the context is made
+    /// (`exec::legacy_enabled`)
+    pub new_exec: bool,
+    /// core predicates of long `terms` lists, converted (and sorted) once per request instead of once per
+    /// segment (see `exec::clause::terms_pred_cached`)
+    pub(crate) term_lists: std::sync::Mutex<HashMap<(usize, usize, u32), (J, Option<Arc<Pred>>)>>,
 }
 
 /// A term expanded over the dictionaries of all segments of the shard.
@@ -2119,7 +2125,7 @@ fn all_rows(st: &SegState) -> RoaringBitmap {
     b
 }
 
-fn const_scores(docs: &RoaringBitmap, rows: u32, v: f32) -> Vec<f32> {
+pub(crate) fn const_scores(docs: &RoaringBitmap, rows: u32, v: f32) -> Vec<f32> {
     // (every row matches: a query over all rows, as `match_all` is, needs no walk over the rows)
     if docs.len() == rows as u64 {
         return vec![v; rows as usize];
@@ -2148,6 +2154,8 @@ impl<'a> ShardCtx<'a> {
             scope: None,
             kids: std::sync::Mutex::new(Vec::new()),
             runtime: Vec::new(),
+            new_exec: !crate::exec::legacy_enabled(),
+            term_lists: std::sync::Mutex::new(HashMap::new()),
         }
     }
 

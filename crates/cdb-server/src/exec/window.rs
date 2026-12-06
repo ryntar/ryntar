@@ -1,0 +1,182 @@
+//! Row-window execution (plan task 3.4).
+//!
+//! A request whose hits come in row order (`_doc` order, or one score shared by every match) and that has no
+//! aggregation needs, per segment, only the first rows at or after a start row and a count that may stop at a
+//! limit. [`Matches`] gives the live matches of a conjunction of clauses (the query and the `post_filter`)
+//! window by window, in row order: each window of [`WINDOW`] rows (one Roaring container) asks every clause for
+//! its matches inside the window only (the lead inside the window, the others inside the lead's rows), so a scan
+//! that stops early has read only the columns of the windows it visited. A lead clause with fewer than
+//! `rows / 64` matches is materialized once and sliced instead.
+
+use super::clause::{Clause, Within};
+use super::{exact_live_count, live_matches};
+use crate::error::EsResult;
+use crate::index::SegState;
+use roaring::RoaringBitmap;
+
+/// Rows per window: one Roaring container.
+pub const WINDOW: u32 = 1 << 16;
+
+/// What a scan counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Count {
+    /// nothing (`track_total_hits: false`, or the limit is already passed)
+    Skip,
+    /// until the count exceeds this many (then the scan stops counting)
+    Upto(u64),
+    /// all live matches
+    Exact,
+}
+
+/// Result of [`Matches::scan`].
+#[derive(Debug, Default)]
+pub struct Scan {
+    /// the first live matches at or after the start row, in row order
+    pub rows: Vec<u32>,
+    /// live matches counted (all of them, or more than the `Upto` limit when `over`)
+    pub counted: u64,
+    /// the count stopped above its limit
+    pub over: bool,
+    /// a live match was seen (anywhere in the segment)
+    pub any: bool,
+}
+
+/// The live matches of a conjunction of clauses over one segment (see the module documentation).
+pub struct Matches<'a> {
+    /// ascending by estimate: the first one leads
+    cs: Vec<&'a dyn Clause>,
+    st: &'a SegState,
+    /// all live matches, when the lead is small enough to be materialized
+    all: Option<RoaringBitmap>,
+}
+
+impl<'a> Matches<'a> {
+    /// `cs`: at least one clause.
+    pub fn new(mut cs: Vec<&'a dyn Clause>, st: &'a SegState) -> EsResult<Matches<'a>> {
+        cs.sort_by_key(|c| c.est().rows);
+        let mut m = Matches { cs, st, all: None };
+        let rows = st.seg.rows as u64;
+        if m.cs.first().is_none_or(|c| c.est().rows < rows / 64) {
+            m.all = Some(m.compute(None)?);
+        }
+        Ok(m)
+    }
+
+    fn compute(&self, within: Option<&Within>) -> EsResult<RoaringBitmap> {
+        let Some((lead, rest)) = self.cs.split_first() else {
+            return Ok(RoaringBitmap::new());
+        };
+        let mut b = live_matches(*lead, self.st, within)?;
+        for c in rest {
+            if b.is_empty() {
+                break;
+            }
+            b = c.bitmap(Some(&Within::Set(&b)))?;
+        }
+        Ok(b)
+    }
+
+    /// Live matches in the rows `w`.
+    pub fn window(&self, w: std::ops::Range<u32>) -> EsResult<RoaringBitmap> {
+        match &self.all {
+            Some(a) => {
+                let mut b = RoaringBitmap::new();
+                b.insert_range(w);
+                b &= a;
+                Ok(b)
+            }
+            None => self.compute(Some(&Within::Rows(w))),
+        }
+    }
+
+    /// All live matches.
+    pub fn all(&self) -> EsResult<RoaringBitmap> {
+        match &self.all {
+            Some(a) => Ok(a.clone()),
+            None => self.compute(None),
+        }
+    }
+
+    /// The exact number of live matches when it costs no bitmap: one clause with an exact estimate (minus the
+    /// deleted rows it matches), or the materialized matches.
+    pub fn free_count(&self) -> EsResult<Option<u64>> {
+        if let Some(a) = &self.all {
+            return Ok(Some(a.len()));
+        }
+        match self.cs[..] {
+            [c] => exact_live_count(c, self.st),
+            _ => Ok(None),
+        }
+    }
+
+    /// Whether the segment has a live match.
+    pub fn any(&self) -> EsResult<bool> {
+        if let Some(n) = self.free_count()? {
+            return Ok(n > 0);
+        }
+        let rows = self.st.seg.rows;
+        let mut a = 0;
+        while a < rows {
+            let b = a.saturating_add(WINDOW).min(rows);
+            if !self.window(a..b)?.is_empty() {
+                return Ok(true);
+            }
+            a = b;
+        }
+        Ok(false)
+    }
+
+    /// The first `need` live matches at or after `from_row` and the count `count` asks for, visiting windows
+    /// in row order and stopping as soon as both are known.
+    pub fn scan(&self, from_row: u32, need: usize, count: Count) -> EsResult<Scan> {
+        let rows = self.st.seg.rows;
+        let mut out = Scan::default();
+        let mut counting = count;
+        if counting != Count::Skip {
+            if let Some(n) = self.free_count()? {
+                out.counted = n;
+                out.any = n > 0;
+                if let Count::Upto(l) = counting {
+                    out.over = n > l;
+                }
+                counting = Count::Skip;
+            }
+        }
+        if counting == Count::Exact && need == 0 {
+            let n = self.all()?.len();
+            out.counted = n;
+            out.any = n > 0;
+            return Ok(out);
+        }
+        // without a count to take, the windows before the start row are not read
+        let mut a = if counting == Count::Skip {
+            from_row - from_row % WINDOW
+        } else {
+            0
+        };
+        while a < rows {
+            let b = a.saturating_add(WINDOW).min(rows);
+            let want = out.rows.len() < need && b > from_row;
+            if counting == Count::Skip && !want {
+                break;
+            }
+            let w = self.window(a..b)?;
+            out.any |= !w.is_empty();
+            if counting != Count::Skip {
+                out.counted += w.len();
+                if let Count::Upto(l) = counting {
+                    if out.counted > l {
+                        out.over = true;
+                        counting = Count::Skip;
+                    }
+                }
+            }
+            if want {
+                let left = need - out.rows.len();
+                out.rows.extend(w.range(from_row.max(a)..).take(left));
+            }
+            a = b;
+        }
+        Ok(out)
+    }
+}

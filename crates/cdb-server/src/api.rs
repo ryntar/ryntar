@@ -2639,7 +2639,9 @@ impl Server {
         let cache_key = cache_on.then(|| {
             let mut params: Vec<&(String, String)> = req.query.iter().filter(|(k, _)| k != "request_cache").collect();
             params.sort();
-            format!("{}?{:?}", body, params)
+            // (the executor is part of the key: tests run one request through both and compare)
+            let exec = if crate::exec::legacy_enabled() { "#legacy" } else { "" };
+            format!("{}?{:?}{exec}", body, params)
         });
         // a request relative to `now` gives a different answer every millisecond: its text is not a cache key
         let cache_key =

@@ -3178,17 +3178,17 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
         None => None,
     };
     let docs = match &d.kind {
-        Kind::Filter(q) => vec![ctx.eval(q, st, false)?.docs],
+        Kind::Filter(q) => vec![crate::exec::filter_docs(ctx, q, st)?],
         Kind::Nums { filters, .. } if !filters.is_empty() => filters
             .iter()
             .map(|q| match q {
-                Some(q) => Ok(ctx.eval(q, st, false)?.docs),
+                Some(q) => crate::exec::filter_docs(ctx, q, st),
                 None => Ok(RoaringBitmap::new()),
             })
             .collect::<EsResult<_>>()?,
         Kind::Filters { named, .. } => named
             .iter()
-            .map(|(_, q)| Ok(ctx.eval(q, st, false)?.docs))
+            .map(|(_, q)| crate::exec::filter_docs(ctx, q, st))
             .collect::<EsResult<_>>()?,
         Kind::TopHits { sort, .. } => {
             for s in sort {

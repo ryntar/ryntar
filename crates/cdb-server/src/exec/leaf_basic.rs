@@ -1,7 +1,7 @@
 //! Leaves without column access: `match_all`, `match_none`, `ids`, the `constant_score` wrapper, and the
 //! [`LegacyClause`] that serves any other query from one evaluation by the legacy evaluator.
 
-use super::clause::{restrict, universe, Clause, Est, KeyRange, Verifier, Within};
+use super::clause::{universe, Clause, Est, KeyRange, Verifier, Within};
 use crate::error::EsResult;
 use crate::index::SegState;
 use crate::query::{ShardCtx, Q};
@@ -91,11 +91,14 @@ impl Verifier for SetVerifier<'_> {
 fn set_bitmap(set: &RoaringBitmap, within: Option<&Within>) -> RoaringBitmap {
     match within {
         Some(Within::Set(s)) => set & *s,
-        _ => {
-            let mut b = set.clone();
-            restrict(&mut b, within);
+        // a window costs its own containers, not a copy of the whole set
+        Some(Within::Rows(w)) => {
+            let mut b = RoaringBitmap::new();
+            b.insert_range(w.clone());
+            b &= set;
             b
         }
+        None => set.clone(),
     }
 }
 
@@ -169,36 +172,48 @@ impl Clause for ConstScore {
     }
 }
 
-/// Any query without a native clause: evaluated once by the legacy evaluator (`ShardCtx::eval`), its live
-/// matches served from the materialized bitmap. Its constant score is the legacy score when every match has
-/// the same one (bit for bit), else `None` (the per-row scores are not kept).
+/// Any query without a native clause: evaluated once by the legacy evaluator (`ShardCtx::eval`), its matches
+/// served from the materialized bitmap. Its constant score is known from the query alone (a native leaf that fell
+/// back passes it; otherwise `ShardCtx::uniform_score`), never observed from the scores of one segment: a constant
+/// score holds for every segment of the shard. Without one, the per-row scores of the evaluation are kept for
+/// [`Clause::take_scores`].
 pub(crate) struct LegacyClause {
     docs: RoaringBitmap,
     score: Option<f32>,
+    scores: Option<Vec<f32>>,
 }
 
 impl LegacyClause {
-    pub(crate) fn new(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<LegacyClause> {
-        let r = ctx.eval(q, st, scored)?;
-        let score = if !(scored && ctx.scores) {
-            Some(0.0)
-        } else {
-            match &r.scores {
-                None => None,
-                Some(s) => {
-                    let mut it = r.docs.iter();
-                    match it.next() {
-                        None => Some(0.0),
-                        Some(first) => {
-                            let v = s.get(first as usize).copied().unwrap_or(0.0);
-                            it.all(|d| s.get(d as usize).is_some_and(|x| x.to_bits() == v.to_bits()))
-                                .then_some(v)
-                        }
-                    }
-                }
+    /// `known`: the score of every match when the caller knows it (`None`: from `uniform_score`, else per row).
+    pub(crate) fn new(
+        ctx: &ShardCtx,
+        q: &Q,
+        st: &SegState,
+        scored: bool,
+        known: Option<f32>,
+    ) -> EsResult<LegacyClause> {
+        // (a known score needs no scores from the evaluation)
+        let r = ctx.eval(q, st, scored && known.is_none())?;
+        if !(scored && ctx.scores) {
+            return Ok(LegacyClause {
+                docs: r.docs,
+                score: Some(0.0),
+                scores: None,
+            });
+        }
+        let score = match known {
+            Some(v) => Some(v),
+            None if matches!(q, Q::MatchAll(_) | Q::ConstantScore { .. } | Q::Term { .. }) => {
+                ctx.uniform_score(q).ok().flatten()
             }
+            None => None,
         };
-        Ok(LegacyClause { docs: r.docs, score })
+        let scores = if score.is_none() { r.scores } else { None };
+        Ok(LegacyClause {
+            docs: r.docs,
+            score,
+            scores,
+        })
     }
 }
 
@@ -214,6 +229,9 @@ impl Clause for LegacyClause {
     }
     fn const_score(&self) -> Option<f32> {
         self.score
+    }
+    fn take_scores(self: Box<Self>) -> Option<Vec<f32>> {
+        self.scores
     }
     fn name(&self) -> &'static str {
         "legacy"
