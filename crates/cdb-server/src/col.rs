@@ -124,6 +124,13 @@ impl Col {
         Ok(())
     }
 
+    /// The validity words of block `b` (as the decode functions give them), without decoding its values.
+    pub fn validity(&self, b: usize, valid: &mut Vec<u64>) -> EsResult<()> {
+        let blk = self.block(b)?;
+        fill_valid(&blk, valid);
+        Ok(())
+    }
+
     /// Dictionary of a keyword column (empty for other columns: every call but `len` is an error there).
     pub fn dict(&self) -> KwDict<'_> {
         KwDict { col: self }

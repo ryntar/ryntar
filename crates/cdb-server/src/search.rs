@@ -144,7 +144,7 @@ impl Cursor {
     }
 
     /// Whether a hit comes strictly after the cursor. The order is the one hits are merged in (`cand_cmp`).
-    fn admits(&self, specs: &[SortSpec], keys: &[SK], shard_idx: usize, doc: i64) -> bool {
+    pub(crate) fn admits(&self, specs: &[SortSpec], keys: &[SK], shard_idx: usize, doc: i64) -> bool {
         match cmp_keys(specs, keys, &self.keys) {
             Ordering::Greater => true,
             Ordering::Less => false,
@@ -962,7 +962,7 @@ pub(crate) fn missing_num(s: &SortSpec, is_long: bool) -> EsResult<SK> {
 }
 
 /// Source of a sort key on a segment.
-enum KeySrc {
+pub(crate) enum KeySrc {
     Score,
     Doc,
     ShardDoc,
@@ -1015,7 +1015,7 @@ pub fn sort_key_json(k: &SK) -> J {
 }
 
 /// The runtime error a script sort hit on this segment, if any.
-fn key_errors(srcs: &[KeySrc]) -> EsResult<()> {
+pub(crate) fn key_errors(srcs: &[KeySrc]) -> EsResult<()> {
     for s in srcs {
         if let KeySrc::Script(_, _, err) = s {
             if let Some(e) = err.lock().ok().and_then(|mut e| e.take()) {
@@ -1284,10 +1284,68 @@ impl<'a> Rank<'a> {
     }
 }
 
-fn key_sources(specs: &[SortSpec], ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Vec<KeySrc>> {
+pub(crate) fn key_sources(specs: &[SortSpec], ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Vec<KeySrc>> {
     let mut out = Vec::new();
     for s in specs {
-        out.push(match &s.field {
+        out.push(match key_plan(s, ctx, st)? {
+            KeyPlan::Src(k) => k,
+            KeyPlan::Col(c) => c.src(st)?,
+        });
+    }
+    Ok(out)
+}
+
+/// What a sort key reads on a segment: a doc-valued column ([`ColPlan`], which the clause executor's top-k reads
+/// itself, `exec::sortkey`), or another source.
+pub(crate) enum KeyPlan {
+    Src(KeySrc),
+    Col(ColPlan),
+}
+
+/// The kind of key a doc-valued column gives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ColKind {
+    /// integers, dates, booleans (`SK::I`)
+    I,
+    /// floating-point types (`SK::F`)
+    F,
+    /// keyword, ip, version (`SK::S`)
+    S,
+}
+
+/// A sort by the value of a column: the column's own value of the row (the smallest of a multi-valued row), or,
+/// with `largest` (the further values of the segment's multi-valued rows), the largest one; `missing` is the key
+/// of a row without a value. `KeySrc::{I,F,S}` and `KeySrc::{IMax,FMax,SMax}` read the same.
+pub(crate) struct ColPlan {
+    pub col: u32,
+    pub kind: ColKind,
+    pub largest: Option<Arc<crate::index::MultiCol>>,
+    pub missing: SK,
+}
+
+/// The legacy key source of a column sort (it decodes the whole column).
+pub(crate) fn col_plan_src(plan: ColPlan, st: &SegState) -> EsResult<KeySrc> {
+    plan.src(st)
+}
+
+impl ColPlan {
+    /// The legacy key source (it decodes the whole column).
+    fn src(self, st: &SegState) -> EsResult<KeySrc> {
+        let dv = st.seg.dv(self.col)?;
+        Ok(match (self.kind, self.largest, self.missing) {
+            (ColKind::S, Some(mv), SK::S(m)) => KeySrc::SMax(dv, mv, m),
+            (ColKind::S, None, SK::S(m)) => KeySrc::S(dv, m),
+            (ColKind::F, Some(mv), m) => KeySrc::FMax(dv, mv, m),
+            (ColKind::F, None, m) => KeySrc::F(dv, m),
+            (_, Some(mv), m) => KeySrc::IMax(dv, mv, m),
+            (_, None, m) => KeySrc::I(dv, m),
+        })
+    }
+}
+
+/// The source of the key of sort `s` on a segment (errors: the sort is not possible on the field).
+pub(crate) fn key_plan(s: &SortSpec, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<KeyPlan> {
+    Ok(KeyPlan::Src(match &s.field {
             SortField::Score => KeySrc::Score,
             SortField::Doc => KeySrc::Doc,
             SortField::ShardDoc => KeySrc::ShardDoc,
@@ -1377,7 +1435,6 @@ fn key_sources(specs: &[SortSpec], ctx: &ShardCtx<'_>, st: &SegState) -> EsResul
                 Some(f) if matches!(f.ty, FType::Range(_)) => return Err(crate::ranges::no_sort(name)),
                 Some(f) if matches!(f.ty, FType::DenseVector(_)) => return Err(crate::vectors::no_sort(name)),
                 Some(f) => {
-                    let dv = st.seg.dv(f.col)?;
                     let multi = st.seg.multi.get(&f.col);
                     if let (Some(mode @ (SortMode::Sum | SortMode::Avg | SortMode::Median)), true) =
                         (s.mode, f.ty.is_keyword_column())
@@ -1392,8 +1449,8 @@ fn key_sources(specs: &[SortSpec], ctx: &ShardCtx<'_>, st: &SegState) -> EsResul
                         (s.mode, multi)
                     {
                         let int = !f.ty.is_float();
-                        out.push(KeySrc::Agg(dv, mv.clone(), mode, int, missing_num(s, int)?));
-                        continue;
+                        let dv = st.seg.dv(f.col)?;
+                        return Ok(KeyPlan::Src(KeySrc::Agg(dv, mv.clone(), mode, int, missing_num(s, int)?)));
                     }
                     // the column holds the smallest value; the largest one needs the further values
                     let largest = match s.mode {
@@ -1405,7 +1462,7 @@ fn key_sources(specs: &[SortSpec], ctx: &ShardCtx<'_>, st: &SegState) -> EsResul
                     if let Some(t @ ("rank_feature" | "rank_features" | "histogram")) = f.declared.as_deref() {
                         return Err(rank_feature_no_values(t));
                     }
-                    match (&f.ty, mv) {
+                    let plan = match (&f.ty, mv) {
                         (FType::Ip | FType::Version, _) if s.missing_value.is_some() => {
                             return Err(EsError::illegal(format!(
                                 "not supported by this server: a custom [missing] value of a sort on field \
@@ -1419,25 +1476,21 @@ fn key_sources(specs: &[SortSpec], ctx: &ShardCtx<'_>, st: &SegState) -> EsResul
                             }
                             let m = s.missing_value.as_ref().map(|v| Arc::from(v.as_str().map(String::from).unwrap_or_else(|| v.to_string())));
                             // the segment dictionary already stores Arc<str>: the key is a pointer clone, no per-request copies
-                            match mv {
-                                Some(mv) => KeySrc::SMax(dv, mv, m),
-                                None => KeySrc::S(dv, m),
-                            }
+                            ColPlan { col: f.col, kind: ColKind::S, largest: mv, missing: SK::S(m) }
                         }
-                        (t, Some(mv)) if t.is_float() => KeySrc::FMax(dv, mv, missing_num(s, false)?),
-                        (t, None) if t.is_float() => KeySrc::F(dv, missing_num(s, false)?),
-                        (_, Some(mv)) => KeySrc::IMax(dv, mv, missing_num(s, true)?),
-                        (_, None) => KeySrc::I(dv, missing_num(s, true)?),
-                    }
+                        (t, mv) if t.is_float() => {
+                            ColPlan { col: f.col, kind: ColKind::F, largest: mv, missing: missing_num(s, false)? }
+                        }
+                        (_, mv) => ColPlan { col: f.col, kind: ColKind::I, largest: mv, missing: missing_num(s, true)? },
+                    };
+                    return Ok(KeyPlan::Col(plan));
                 }
             },
-        });
-    }
-    Ok(out)
+    }))
 }
 
 #[inline]
-fn make_key(k: &KeySrc, row: u32, score: f32, doc: i64, shard_doc: i64) -> SK {
+pub(crate) fn make_key(k: &KeySrc, row: u32, score: f32, doc: i64, shard_doc: i64) -> SK {
     match k {
         KeySrc::Score => SK::Score(score),
         KeySrc::Doc => SK::I(doc),
@@ -1561,7 +1614,7 @@ fn make_key_rare(k: &KeySrc, row: u32, score: f32) -> SK {
     }
 }
 
-fn make_keys(srcs: &[KeySrc], row: u32, score: f32, doc: i64, shard_doc: i64) -> Vec<SK> {
+pub(crate) fn make_keys(srcs: &[KeySrc], row: u32, score: f32, doc: i64, shard_doc: i64) -> Vec<SK> {
     srcs.iter().map(|k| make_key(k, row, score, doc, shard_doc)).collect()
 }
 
@@ -1602,6 +1655,28 @@ pub fn after_keys(specs: &[SortSpec], vals: &[J]) -> EsResult<Vec<SK>> {
 /// mapping (`after_keys`), so a number may arrive for a keyword sort, a string (a numeral or a formatted date)
 /// for a numeric or date sort, an integer for a double field. Done once per segment, not per row.
 fn after_for_segment(specs: &[SortSpec], after: &[SK], srcs: &[KeySrc]) -> EsResult<Vec<SK>> {
+    let likes: Vec<(SK, Option<SK>)> = srcs.iter().map(src_like).collect();
+    after_with(specs, after, &likes)
+}
+
+/// The kind of key a source produces, and its "missing" key (what a `null` in `search_after` stands for).
+pub(crate) fn src_like(src: &KeySrc) -> (SK, Option<SK>) {
+    match src {
+        KeySrc::Score => (SK::Score(0.0), None),
+        KeySrc::Doc | KeySrc::ShardDoc => (SK::I(0), None),
+        KeySrc::F(_, m) | KeySrc::FMax(_, _, m) => (SK::F(0.0), Some(m.clone())),
+        KeySrc::I(_, m) | KeySrc::IMax(_, _, m) => (SK::I(0), Some(m.clone())),
+        KeySrc::S(_, m) | KeySrc::SMax(_, _, m) => (SK::S(None), Some(SK::S(m.clone()))),
+        KeySrc::Agg(_, _, _, int, m) => (if *int { SK::I(0) } else { SK::F(0.0) }, Some(m.clone())),
+        KeySrc::Geo(..) => (SK::F(0.0), Some(SK::F(f64::INFINITY))),
+        KeySrc::Script(_, sc, _) => (if sc.string { SK::S(None) } else { SK::F(0.0) }, None),
+        KeySrc::Missing(m) => (m.clone(), Some(m.clone())),
+        KeySrc::Nested(_, like, m) => (like.clone(), Some(m.clone())),
+    }
+}
+
+/// `search_after` keys brought to the key kinds `likes` gives per sort (see [`after_for_segment`]).
+pub(crate) fn after_with(specs: &[SortSpec], after: &[SK], likes: &[(SK, Option<SK>)]) -> EsResult<Vec<SK>> {
     let bad = |i: usize| {
         let field = match &specs[i].field {
             SortField::Field(f) => f.as_str(),
@@ -1625,23 +1700,11 @@ fn after_for_segment(specs: &[SortSpec], after: &[SK], srcs: &[KeySrc]) -> EsRes
     };
     after
         .iter()
-        .zip(srcs)
+        .zip(likes)
         .enumerate()
-        .map(|(i, (a, src))| {
-            // the kind of key this source produces, and its "missing" key (what null stands for)
-            let (like, missing) = match src {
-                KeySrc::Score => (SK::Score(0.0), None),
-                KeySrc::Doc | KeySrc::ShardDoc => (SK::I(0), None),
-                KeySrc::F(_, m) | KeySrc::FMax(_, _, m) => (SK::F(0.0), Some(m.clone())),
-                KeySrc::I(_, m) | KeySrc::IMax(_, _, m) => (SK::I(0), Some(m.clone())),
-                KeySrc::S(_, m) | KeySrc::SMax(_, _, m) => (SK::S(None), Some(SK::S(m.clone()))),
-                KeySrc::Agg(_, _, _, int, m) => (if *int { SK::I(0) } else { SK::F(0.0) }, Some(m.clone())),
-                KeySrc::Geo(..) => (SK::F(0.0), Some(SK::F(f64::INFINITY))),
-                KeySrc::Script(_, sc, _) => (if sc.string { SK::S(None) } else { SK::F(0.0) }, None),
-                KeySrc::Missing(m) => (m.clone(), Some(m.clone())),
-                KeySrc::Nested(_, like, m) => (like.clone(), Some(m.clone())),
-            };
-            Ok(match (a, &like) {
+        .map(|(i, (a, (like, missing)))| {
+            let missing = missing.clone();
+            Ok(match (a, like) {
                 (SK::S(None), _) => missing.unwrap_or(SK::S(None)),
                 (SK::I(x), SK::F(_)) => SK::F(*x as f64),
                 (SK::F(x), SK::I(_)) => SK::I(*x as i64),
@@ -1927,11 +1990,11 @@ pub fn run_shard(
         }
     }
     let mut doc_base = 0i64;
-    let mut worst: Option<Vec<SK>> = None;
     // segment rows are already ordered by index.sort: if the query sorts by the first field of the index
-    // sort in the same direction, the best k segment rows are the first k matching ones
+    // sort alone, in the same direction, the best k segment rows are the first k matching ones (with further
+    // sort keys, rows equal on the first are not in the order of the others)
     let presorted = match (
-        specs.first(),
+        specs.first().filter(|_| specs.len() == 1),
         t.index.settings.read().ok().and_then(|s| s.sort.first().cloned()),
     ) {
         (
@@ -1951,6 +2014,30 @@ pub fn run_shard(
     // the clause executor (`exec`) gives the matches, and the scores when they are one constant (a scored query
     // with per-row scores keeps its matches and scores from the legacy evaluator until stage 6)
     let segs = &t.snap.segs;
+    // sorted by a column first, nothing but hits (exec::topk): segments best first, each by an index-order walk
+    // or filter-first, with the bound shared across segments and shards; only the segments that can hold hits
+    // (or that the total still needs) compile the query
+    if ctx.new_exec
+        && !segs.is_empty()
+        && plain
+        && agg.is_none()
+        && k > 0
+        && !need_scores
+        && req.collapse.is_none()
+        && req.rescore.is_empty()
+        && matches!(specs.first().map(|s| &s.field), Some(SortField::Field(_)))
+    {
+        if let Some(r) = exec::topk::sorted_shard(&ctx, segs, shard_idx, req, specs, k, after)? {
+            return Ok(ShardResult {
+                total: r.total,
+                cands: r.cands,
+                aggs: None,
+                max_score,
+                terminated: false,
+                timed_out: false,
+            });
+        }
+    }
     let on_clauses = ctx.new_exec && !segs.is_empty() && (!need_scores || exec::const_shape(&ctx, &req.query));
     // the query compiled per segment: all segments at once (in parallel) when the whole shard is read, else
     // the first one here and the others as the loop reaches them
@@ -2142,6 +2229,18 @@ pub fn run_shard(
     // (see the loop: the legacy-scored path decides on tasks as it goes)
     let mut adapt = !windowed && ctx.new_exec && !on_clauses && plain && segs.len() > 2;
     let mut seen_rows = 0u64;
+    let mut lr = LegacyRank {
+        req,
+        specs,
+        k,
+        after,
+        shard_idx,
+        presorted,
+        uniform,
+        doc_order,
+        uni_score,
+        worst: None,
+    };
     for (si, st) in segs.iter().enumerate().filter(|_| !windowed) {
         if !plain {
             if terminated {
@@ -2257,279 +2356,29 @@ pub fn run_shard(
             continue;
         }
         if k > 0 {
-            let srcs = key_sources(specs, &ctx, st)?;
-            let after_seg = after.map(|a| after_for_segment(specs, a, &srcs)).transpose()?;
-            let mut taken = 0usize;
-            // segment order follows the column (the smallest value); a descending sort over a multi-valued
-            // column orders by the largest one, so the shortcut does not hold for such a segment
-            let presorted = presorted
-                && !srcs
-                    .first()
-                    .is_some_and(|s| matches!(s, KeySrc::FMax(..) | KeySrc::IMax(..) | KeySrc::SMax(..)));
-            // every row has the same score and the sort is by score: the first k rows win (equal keys go by doc
-            // order), and once k rows are held no later row can displace one
-            // a scroll goes on after the last hit it returned: with equal keys that is a position, the shard and
-            // the doc (see `Cursor::admits`)
-            let score_of = |row: u32| uni_score.or_else(|| res.scores.as_ref().map(|s| s[row as usize]));
-            let first_score = docs.min().and_then(score_of);
-            let from_row: Option<u32> = match &req.cursor {
-                None => Some(0),
-                Some(c) => match (&c.keys[..], first_score) {
-                    ([SK::Score(x)], Some(s)) if uniform && *x == s => Some(match c.shard_idx.cmp(&shard_idx) {
-                        Ordering::Less => 0,
-                        Ordering::Greater => u32::MAX,
-                        Ordering::Equal => (c.doc + 1 - doc_base).clamp(0, u32::MAX as i64) as u32,
-                    }),
-                    // by `_doc`: the docs after the cursor's, and its own doc number in the shards after its
-                    ([SK::I(d)], _) if doc_order => {
-                        let first = d + (shard_idx <= c.shard_idx) as i64;
-                        Some((first - doc_base).clamp(0, u32::MAX as i64) as u32)
-                    }
-                    _ => None,
-                },
-            };
-            if let (true, None, Some(from_row)) = (uniform || doc_order, after, from_row) {
-                if cands.len() < k {
-                    let sd = |row: u32| ((shard_idx as i64) << 32) | (doc_base + row as i64);
-                    for row in docs.range(from_row..).take(k - cands.len()) {
-                        let score = score_of(row).unwrap_or(f32::NAN);
-                        let doc = doc_base + row as i64;
-                        cands.push(Cand {
-                            keys: make_keys(&srcs, row, score, doc, sd(row)),
-                            shard_idx,
-                            seg: si,
-                            row,
-                            score,
-                            doc,
-                        });
-                    }
-                }
-                if let Some(s) = first_score {
-                    max_score = max_score.max(s);
-                }
-                key_errors(&srcs)?;
-                doc_base += st.seg.rows as i64;
-                continue;
-            }
-            // one key read from a column: every row is ranked by a number, ties go by row
-            let ranked = match (req.cursor.is_none() && !presorted, &srcs[..], specs) {
-                (true, [src], [spec]) => Rank::of(src, spec, res.scores.as_deref()),
-                _ => None,
-            };
-            // `search_after`: only the rows ranked after its value (an equal one is not after it)
-            let floor = match (&ranked, &after_seg) {
-                (Some(r), Some(a)) => r.floor(&a[0], &specs[0]),
-                (Some(_), None) => Some(None),
-                (None, _) => None,
-            };
-            let mut done = false;
-            if let (Some(rank), Some(floor)) = (ranked, floor) {
-                let mut sel: Vec<(u64, u32)> = Vec::new();
-                let mut thr = u64::MAX;
-                let (mut seg_max, mut nan) = (f32::NEG_INFINITY, false);
-                let scores = res.scores.as_deref();
-                // without scores to collect, the blocks are read best first and the rest skipped once they can
-                // hold no row better than the k-th held one (ranks, then rows: equal ranks go by row)
-                let blocks = match (scores, &srcs[0]) {
-                    (None, KeySrc::I(dv, _) | KeySrc::F(dv, _) | KeySrc::S(dv, _)) => blocks_of(dv),
-                    _ => None,
-                }
-                .filter(|b| b.len() == st.seg.rows.div_ceil(BLK) as usize);
-                if let Some(blocks) = blocks {
-                    let mut order: Vec<(u64, u32)> = Vec::with_capacity(blocks.len());
-                    for (i, b) in blocks.iter().enumerate() {
-                        let (best, worst) = rank.block_range(b);
-                        if floor.is_some_and(|f| worst <= f) {
-                            continue;
-                        }
-                        // (no row at or before `search_after` counts)
-                        let best = floor.map_or(best, |f| best.max(f.saturating_add(1)));
-                        order.push((best, i as u32 * BLK));
-                    }
-                    order.sort_unstable();
-                    let full = docs.len() == st.seg.rows as u64;
-                    let mut cut: Option<(u64, u32)> = None;
-                    for (best, start) in order {
-                        if cut.is_some_and(|c| (best, start) > c) {
-                            break;
-                        }
-                        let end = (start + BLK).min(st.seg.rows);
-                        let mut take = |row: u32| {
-                            let r = rank.of_row(row);
-                            if floor.is_some_and(|f| r <= f) || cut.is_some_and(|c| (r, row) > c) {
-                                return;
-                            }
-                            sel.push((r, row));
-                        };
-                        if full {
-                            (start..end).for_each(&mut take);
-                        } else {
-                            docs.range(start..end).for_each(&mut take);
-                        }
-                        if sel.len() >= k && (cut.is_none() || sel.len() >= 2 * k + 64) {
-                            sel.select_nth_unstable(k - 1);
-                            sel.truncate(k);
-                            cut = sel.iter().max().copied();
-                        }
-                    }
-                } else {
-                    for_rows(&docs, st.seg.rows, |row| {
-                        if let Some(s) = scores {
-                            let v = s[row as usize];
-                            seg_max = seg_max.max(v);
-                            nan |= v.is_nan();
-                        }
-                        let r = rank.of_row(row);
-                        if floor.is_some_and(|f| r <= f) {
-                            return;
-                        }
-                        // (a row ranked as the worst held one comes later, and loses)
-                        if r >= thr && sel.len() >= k {
-                            return;
-                        }
-                        sel.push((r, row));
-                        if sel.len() > 4 * k + 1024 {
-                            sel.select_nth_unstable(k - 1);
-                            sel.truncate(k);
-                            thr = sel.iter().map(|x| x.0).max().unwrap_or(u64::MAX);
-                        }
-                    });
-                }
-                if sel.len() > k {
-                    sel.select_nth_unstable(k - 1);
-                    sel.truncate(k);
-                }
-                // a NaN score is equal to every score: such a segment goes the way of the keys
-                done = !(nan && matches!(rank, Rank::Score(..)));
-                if done {
-                    max_score = max_score.max(seg_max);
-                }
-                let sd = |row: u32| ((shard_idx as i64) << 32) | (doc_base + row as i64);
-                for (_, row) in sel.into_iter().filter(|_| done) {
-                    let score = res.scores.as_ref().map_or(f32::NAN, |s| s[row as usize]);
-                    let doc = doc_base + row as i64;
-                    cands.push(Cand {
-                        keys: make_keys(&srcs, row, score, doc, sd(row)),
-                        shard_idx,
-                        seg: si,
-                        row,
-                        score,
-                        doc,
-                    });
-                }
-                if cands.len() > 4 * k + 1024 {
-                    trim(&mut cands, specs, k);
-                }
-            }
-            if done {
-                doc_base += st.seg.rows as i64;
-                continue;
-            }
-            if after.is_none() && req.cursor.is_none() && !presorted {
-                // top-k selection by rows: compare directly by columns (key by key, without a key vector
-                // per row); keys are created only for the k selected segment rows
-                let sd = |row: u32| ((shard_idx as i64) << 32) | (doc_base + row as i64);
-                let cmp_rows = |a: &(u32, f32), b: &(u32, f32)| -> Ordering {
-                    for i in 0..specs.len() {
-                        let ka = make_key(&srcs[i], a.0, a.1, doc_base + a.0 as i64, sd(a.0));
-                        let kb = make_key(&srcs[i], b.0, b.1, doc_base + b.0 as i64, sd(b.0));
-                        let o = cmp_keys(&specs[i..i + 1], std::slice::from_ref(&ka), std::slice::from_ref(&kb));
-                        if o != Ordering::Equal {
-                            return o;
-                        }
-                    }
-                    a.0.cmp(&b.0)
-                };
-                let mut sel: Vec<(u32, f32)> = Vec::new();
-                let mut thr: Option<(u32, f32)> = None;
-                for row in &docs {
-                    let score = res.scores.as_ref().map_or(f32::NAN, |s| s[row as usize]);
-                    if score > max_score {
-                        max_score = score;
-                    }
-                    if let Some(t) = &thr {
-                        if cmp_rows(&(row, score), t) != Ordering::Less {
-                            continue;
-                        }
-                    }
-                    sel.push((row, score));
-                    if sel.len() > 4 * k + 1024 {
-                        sel.select_nth_unstable_by(k - 1, cmp_rows);
-                        sel.truncate(k);
-                        thr = Some(sel[k - 1]);
-                    }
-                }
-                if sel.len() > k {
-                    sel.select_nth_unstable_by(k - 1, cmp_rows);
-                    sel.truncate(k);
-                }
-                for (row, score) in sel {
-                    let doc = doc_base + row as i64;
-                    cands.push(Cand {
-                        keys: make_keys(&srcs, row, score, doc, sd(row)),
-                        shard_idx,
-                        seg: si,
-                        row,
-                        score,
-                        doc,
-                    });
-                }
-                if cands.len() > 4 * k + 1024 {
-                    trim(&mut cands, specs, k);
-                }
-                key_errors(&srcs)?;
-                doc_base += st.seg.rows as i64;
-                continue;
-            }
-            for row in &docs {
-                if presorted && taken >= k {
-                    break;
-                }
-                let score = res.scores.as_ref().map_or(f32::NAN, |s| s[row as usize]);
-                if score > max_score {
-                    max_score = score;
-                }
-                let doc = doc_base + row as i64;
-                // cheap rejection: the first key is strictly worse than the worst of the best k — the row is not needed, keys are not built
-                if let (Some(w), None) = (&worst, after) {
-                    let k0 = make_key(&srcs[0], row, score, doc, ((shard_idx as i64) << 32) | doc);
-                    if cmp_keys(&specs[..1], std::slice::from_ref(&k0), &w[..1]) == Ordering::Greater {
-                        continue;
-                    }
-                }
-                let keys = make_keys(&srcs, row, score, doc, ((shard_idx as i64) << 32) | doc);
-                if let Some(a) = &after_seg {
-                    if cmp_keys(specs, &keys, a) != Ordering::Greater {
-                        continue;
-                    }
-                }
-                if let Some(c) = &req.cursor {
-                    if !c.admits(specs, &keys, shard_idx, doc) {
-                        continue;
-                    }
-                }
-                // shard rows go in increasing doc order: with equal keys a new row is worse than the worst of the best k
-                if let Some(w) = &worst {
-                    if cmp_keys(specs, &keys, w) != Ordering::Less {
-                        continue;
-                    }
-                }
-                cands.push(Cand {
-                    keys,
+            let native = ctx.new_exec
+                && exec::topk::rank_segment(
+                    &ctx,
+                    st,
+                    si,
+                    doc_base,
                     shard_idx,
-                    seg: si,
-                    row,
-                    score,
-                    doc,
-                });
-                taken += 1;
-                // keep only the best k
-                if cands.len() > 4 * k + 1024 {
-                    trim(&mut cands, specs, k);
-                    worst = cands.last().map(|c| c.keys.clone());
+                    req,
+                    specs,
+                    k,
+                    after,
+                    &docs,
+                    res.scores.as_deref(),
+                    &mut cands,
+                    &mut max_score,
+                )?;
+            if !native {
+                #[cfg(test)]
+                if ctx.new_exec {
+                    exec::topk::cov::bump(&exec::topk::cov::LOOP_LEGACY);
                 }
+                legacy_rank(&mut lr, &ctx, st, si, doc_base, &docs, res.scores.as_deref(), &mut cands, &mut max_score)?;
             }
-            key_errors(&srcs)?;
         } else if need_scores {
             if let Some(s) = &res.scores {
                 for row in &docs {
@@ -2560,13 +2409,318 @@ pub fn run_shard(
     })
 }
 
-fn cand_cmp(specs: &[SortSpec], a: &Cand, b: &Cand) -> Ordering {
+/// State of the legacy ranking of a shard's segments (paths B–E: rows in order, one key ranked by a number with
+/// block bounds, selection by row comparison, and the general path with `search_after`, scroll cursors and index
+/// sorts), kept across the segments of the shard.
+struct LegacyRank<'a> {
+    req: &'a SearchReq,
+    specs: &'a [SortSpec],
+    k: usize,
+    after: Option<&'a Vec<SK>>,
+    shard_idx: usize,
+    presorted: bool,
+    uniform: bool,
+    doc_order: bool,
+    uni_score: Option<f32>,
+    /// the keys of the k-th best candidate after the last trim (path E)
+    worst: Option<Vec<SK>>,
+}
+
+/// The legacy ranking of one segment's matches `docs` (with their dense `scores`, if any): candidates go to
+/// `cands`, the best score to `max_score`. The legacy executor ranks every segment so; the clause executor
+/// falls back to it for the sorts `exec::topk` does not rank natively.
+#[allow(clippy::too_many_arguments)]
+fn legacy_rank(
+    lr: &mut LegacyRank<'_>,
+    ctx: &ShardCtx<'_>,
+    st: &SegState,
+    si: usize,
+    doc_base: i64,
+    docs: &RoaringBitmap,
+    scores: Option<&[f32]>,
+    cands: &mut Vec<Cand>,
+    max_score: &mut f32,
+) -> EsResult<()> {
+    let (req, specs, k, after, shard_idx) = (lr.req, lr.specs, lr.k, lr.after, lr.shard_idx);
+    let srcs = key_sources(specs, ctx, st)?;
+    let after_seg = after.map(|a| after_for_segment(specs, a, &srcs)).transpose()?;
+    let mut taken = 0usize;
+    // segment order follows the column (the smallest value); a descending sort over a multi-valued
+    // column orders by the largest one, so the shortcut does not hold for such a segment
+    let presorted = lr.presorted
+        && !srcs
+            .first()
+            .is_some_and(|s| matches!(s, KeySrc::FMax(..) | KeySrc::IMax(..) | KeySrc::SMax(..)));
+    // every row has the same score and the sort is by score: the first k rows win (equal keys go by doc
+    // order), and once k rows are held no later row can displace one
+    // a scroll goes on after the last hit it returned: with equal keys that is a position, the shard and
+    // the doc (see `Cursor::admits`)
+    let score_of = |row: u32| lr.uni_score.or_else(|| scores.map(|s| s[row as usize]));
+    let first_score = docs.min().and_then(score_of);
+    let from_row: Option<u32> = match &req.cursor {
+        None => Some(0),
+        Some(c) => match (&c.keys[..], first_score) {
+            ([SK::Score(x)], Some(s)) if lr.uniform && *x == s => Some(match c.shard_idx.cmp(&shard_idx) {
+                Ordering::Less => 0,
+                Ordering::Greater => u32::MAX,
+                Ordering::Equal => (c.doc + 1 - doc_base).clamp(0, u32::MAX as i64) as u32,
+            }),
+            // by `_doc`: the docs after the cursor's, and its own doc number in the shards after its
+            ([SK::I(d)], _) if lr.doc_order => {
+                let first = d + (shard_idx <= c.shard_idx) as i64;
+                Some((first - doc_base).clamp(0, u32::MAX as i64) as u32)
+            }
+            _ => None,
+        },
+    };
+    if let (true, None, Some(from_row)) = (lr.uniform || lr.doc_order, after, from_row) {
+        if cands.len() < k {
+            let sd = |row: u32| ((shard_idx as i64) << 32) | (doc_base + row as i64);
+            for row in docs.range(from_row..).take(k - cands.len()) {
+                let score = score_of(row).unwrap_or(f32::NAN);
+                let doc = doc_base + row as i64;
+                cands.push(Cand {
+                    keys: make_keys(&srcs, row, score, doc, sd(row)),
+                    shard_idx,
+                    seg: si,
+                    row,
+                    score,
+                    doc,
+                });
+            }
+        }
+        if let Some(s) = first_score {
+            *max_score = max_score.max(s);
+        }
+        key_errors(&srcs)?;
+        return Ok(());
+    }
+    // one key read from a column: every row is ranked by a number, ties go by row
+    let ranked = match (req.cursor.is_none() && !presorted, &srcs[..], specs) {
+        (true, [src], [spec]) => Rank::of(src, spec, scores),
+        _ => None,
+    };
+    // `search_after`: only the rows ranked after its value (an equal one is not after it)
+    let floor = match (&ranked, &after_seg) {
+        (Some(r), Some(a)) => r.floor(&a[0], &specs[0]),
+        (Some(_), None) => Some(None),
+        (None, _) => None,
+    };
+    let mut done = false;
+    if let (Some(rank), Some(floor)) = (ranked, floor) {
+        let mut sel: Vec<(u64, u32)> = Vec::new();
+        let mut thr = u64::MAX;
+        let (mut seg_max, mut nan) = (f32::NEG_INFINITY, false);
+        // without scores to collect, the blocks are read best first and the rest skipped once they can
+        // hold no row better than the k-th held one (ranks, then rows: equal ranks go by row)
+        let blocks = match (scores, &srcs[0]) {
+            (None, KeySrc::I(dv, _) | KeySrc::F(dv, _) | KeySrc::S(dv, _)) => blocks_of(dv),
+            _ => None,
+        }
+        .filter(|b| b.len() == st.seg.rows.div_ceil(BLK) as usize);
+        if let Some(blocks) = blocks {
+            let mut order: Vec<(u64, u32)> = Vec::with_capacity(blocks.len());
+            for (i, b) in blocks.iter().enumerate() {
+                let (best, worst) = rank.block_range(b);
+                if floor.is_some_and(|f| worst <= f) {
+                    continue;
+                }
+                // (no row at or before `search_after` counts)
+                let best = floor.map_or(best, |f| best.max(f.saturating_add(1)));
+                order.push((best, i as u32 * BLK));
+            }
+            order.sort_unstable();
+            let full = docs.len() == st.seg.rows as u64;
+            let mut cut: Option<(u64, u32)> = None;
+            for (best, start) in order {
+                if cut.is_some_and(|c| (best, start) > c) {
+                    break;
+                }
+                let end = (start + BLK).min(st.seg.rows);
+                let mut take = |row: u32| {
+                    let r = rank.of_row(row);
+                    if floor.is_some_and(|f| r <= f) || cut.is_some_and(|c| (r, row) > c) {
+                        return;
+                    }
+                    sel.push((r, row));
+                };
+                if full {
+                    (start..end).for_each(&mut take);
+                } else {
+                    docs.range(start..end).for_each(&mut take);
+                }
+                if sel.len() >= k && (cut.is_none() || sel.len() >= 2 * k + 64) {
+                    sel.select_nth_unstable(k - 1);
+                    sel.truncate(k);
+                    cut = sel.iter().max().copied();
+                }
+            }
+        } else {
+            for_rows(docs, st.seg.rows, |row| {
+                if let Some(s) = scores {
+                    let v = s[row as usize];
+                    seg_max = seg_max.max(v);
+                    nan |= v.is_nan();
+                }
+                let r = rank.of_row(row);
+                if floor.is_some_and(|f| r <= f) {
+                    return;
+                }
+                // (a row ranked as the worst held one comes later, and loses)
+                if r >= thr && sel.len() >= k {
+                    return;
+                }
+                sel.push((r, row));
+                if sel.len() > 4 * k + 1024 {
+                    sel.select_nth_unstable(k - 1);
+                    sel.truncate(k);
+                    thr = sel.iter().map(|x| x.0).max().unwrap_or(u64::MAX);
+                }
+            });
+        }
+        if sel.len() > k {
+            sel.select_nth_unstable(k - 1);
+            sel.truncate(k);
+        }
+        // a NaN score is equal to every score: such a segment goes the way of the keys
+        done = !(nan && matches!(rank, Rank::Score(..)));
+        if done {
+            *max_score = max_score.max(seg_max);
+        }
+        let sd = |row: u32| ((shard_idx as i64) << 32) | (doc_base + row as i64);
+        for (_, row) in sel.into_iter().filter(|_| done) {
+            let score = scores.map_or(f32::NAN, |s| s[row as usize]);
+            let doc = doc_base + row as i64;
+            cands.push(Cand {
+                keys: make_keys(&srcs, row, score, doc, sd(row)),
+                shard_idx,
+                seg: si,
+                row,
+                score,
+                doc,
+            });
+        }
+        if cands.len() > 4 * k + 1024 {
+            trim(cands, specs, k);
+        }
+    }
+    if done {
+        return Ok(());
+    }
+    if after.is_none() && req.cursor.is_none() && !presorted {
+        // top-k selection by rows: compare directly by columns (key by key, without a key vector
+        // per row); keys are created only for the k selected segment rows
+        let sd = |row: u32| ((shard_idx as i64) << 32) | (doc_base + row as i64);
+        let cmp_rows = |a: &(u32, f32), b: &(u32, f32)| -> Ordering {
+            for i in 0..specs.len() {
+                let ka = make_key(&srcs[i], a.0, a.1, doc_base + a.0 as i64, sd(a.0));
+                let kb = make_key(&srcs[i], b.0, b.1, doc_base + b.0 as i64, sd(b.0));
+                let o = cmp_keys(&specs[i..i + 1], std::slice::from_ref(&ka), std::slice::from_ref(&kb));
+                if o != Ordering::Equal {
+                    return o;
+                }
+            }
+            a.0.cmp(&b.0)
+        };
+        let mut sel: Vec<(u32, f32)> = Vec::new();
+        let mut thr: Option<(u32, f32)> = None;
+        for row in docs {
+            let score = scores.map_or(f32::NAN, |s| s[row as usize]);
+            if score > *max_score {
+                *max_score = score;
+            }
+            if let Some(t) = &thr {
+                if cmp_rows(&(row, score), t) != Ordering::Less {
+                    continue;
+                }
+            }
+            sel.push((row, score));
+            if sel.len() > 4 * k + 1024 {
+                sel.select_nth_unstable_by(k - 1, cmp_rows);
+                sel.truncate(k);
+                thr = Some(sel[k - 1]);
+            }
+        }
+        if sel.len() > k {
+            sel.select_nth_unstable_by(k - 1, cmp_rows);
+            sel.truncate(k);
+        }
+        for (row, score) in sel {
+            let doc = doc_base + row as i64;
+            cands.push(Cand {
+                keys: make_keys(&srcs, row, score, doc, sd(row)),
+                shard_idx,
+                seg: si,
+                row,
+                score,
+                doc,
+            });
+        }
+        if cands.len() > 4 * k + 1024 {
+            trim(cands, specs, k);
+        }
+        key_errors(&srcs)?;
+        return Ok(());
+    }
+    for row in docs {
+        if presorted && taken >= k {
+            break;
+        }
+        let score = scores.map_or(f32::NAN, |s| s[row as usize]);
+        if score > *max_score {
+            *max_score = score;
+        }
+        let doc = doc_base + row as i64;
+        // cheap rejection: the first key is strictly worse than the worst of the best k — the row is not needed, keys are not built
+        if let (Some(w), None) = (&lr.worst, after) {
+            let k0 = make_key(&srcs[0], row, score, doc, ((shard_idx as i64) << 32) | doc);
+            if cmp_keys(&specs[..1], std::slice::from_ref(&k0), &w[..1]) == Ordering::Greater {
+                continue;
+            }
+        }
+        let keys = make_keys(&srcs, row, score, doc, ((shard_idx as i64) << 32) | doc);
+        if let Some(a) = &after_seg {
+            if cmp_keys(specs, &keys, a) != Ordering::Greater {
+                continue;
+            }
+        }
+        if let Some(c) = &req.cursor {
+            if !c.admits(specs, &keys, shard_idx, doc) {
+                continue;
+            }
+        }
+        // shard rows go in increasing doc order: with equal keys a new row is worse than the worst of the best k
+        if let Some(w) = &lr.worst {
+            if cmp_keys(specs, &keys, w) != Ordering::Less {
+                continue;
+            }
+        }
+        cands.push(Cand {
+            keys,
+            shard_idx,
+            seg: si,
+            row,
+            score,
+            doc,
+        });
+        taken += 1;
+        // keep only the best k
+        if cands.len() > 4 * k + 1024 {
+            trim(cands, specs, k);
+            lr.worst = cands.last().map(|c| c.keys.clone());
+        }
+    }
+    key_errors(&srcs)?;
+    Ok(())
+}
+
+pub(crate) fn cand_cmp(specs: &[SortSpec], a: &Cand, b: &Cand) -> Ordering {
     cmp_keys(specs, &a.keys, &b.keys)
         .then(a.shard_idx.cmp(&b.shard_idx))
         .then(a.doc.cmp(&b.doc))
 }
 
-fn trim(c: &mut Vec<Cand>, specs: &[SortSpec], k: usize) {
+pub(crate) fn trim(c: &mut Vec<Cand>, specs: &[SortSpec], k: usize) {
     if c.len() > k {
         if k > 0 {
             c.select_nth_unstable_by(k - 1, |a, b| cand_cmp(specs, a, b));
@@ -3148,8 +3302,11 @@ pub fn search_with(
         }
         r
     };
+    // the bound the shards of a sorted request share (exec::topk)
+    let new_exec = mode.run(|| !crate::exec::legacy_enabled());
+    let bound = (new_exec && n > 1).then(|| Arc::new(crate::exec::topk::SharedBound::default()));
     let timed = |i: usize, specs: &[SortSpec], after: Option<&Vec<SK>>| -> EsResult<ShardResult> {
-        mode.run(|| timed_shard(i, specs, after))
+        mode.run(|| crate::exec::topk::with_bound(bound.clone(), || timed_shard(i, specs, after)))
     };
     if n == 1 {
         // on the pool as well: the shard runs its segments as pool tasks
@@ -3174,7 +3331,7 @@ pub fn search_with(
         })
         .collect();
     let mut total = 0u64;
-    let mut all: Vec<Cand> = Vec::new();
+    let mut lists: Vec<Vec<Cand>> = Vec::new();
     let mut shard_aggs = Vec::new();
     let mut max_score = f32::NEG_INFINITY;
     let mut failures: Vec<J> = Vec::new();
@@ -3199,12 +3356,19 @@ pub fn search_with(
         terminated |= r.terminated;
         timed_out |= r.timed_out;
         max_score = max_score.max(r.max_score);
-        all.extend(r.cands);
+        lists.push(r.cands);
         if let Some(a) = r.aggs {
             shard_aggs.push(a);
         }
     }
-    all.sort_by(|a, b| cand_cmp(&specs, a, b));
+    let mut all: Vec<Cand> = if new_exec && req.collapse.is_none() {
+        // the lists are sorted: a k-way merge of the page (exec::reduce)
+        crate::exec::reduce::merge(lists, &specs, req.from.saturating_add(req.size))
+    } else {
+        let mut all: Vec<Cand> = lists.into_iter().flatten().collect();
+        all.sort_by(|a, b| cand_cmp(&specs, a, b));
+        all
+    };
     if req.collapse.is_some() {
         // every shard sent its best candidate per group: the first one in the merged order wins
         let mut seen = std::collections::HashSet::new();

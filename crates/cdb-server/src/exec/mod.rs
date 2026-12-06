@@ -40,6 +40,16 @@
 //! aggregations and kNN filters go through [`filter_docs`]/[`filter_within`]; alias filters, `_count` and the
 //! by-query APIs reach the executor through the search request. The executor choice of a test thread
 //! ([`with_legacy`]) travels to the pool threads of the request through [`Mode`].
+//!
+//! # Sorted top-k (tasks 4.1–4.5)
+//!
+//! Field sorts rank per segment in [`topk`] instead of `search::legacy_rank`: the first key becomes a `u64`
+//! rank ([`sortkey`]) whose order is the legacy key order, a segment is ranked either by walking its value
+//! index in key order (when it has one and `k·n < m²`, `m` the matches, `n` the rows) or filter-first over
+//! column blocks ordered by their best rank, a bound shared by the segments and shards of the request skips
+//! segments and blocks that cannot reach the page, and [`reduce`] merges the sorted shard lists. Keys the
+//! rank does not cover (geo distance, scripts, nested, sum/avg/median modes, `_score` with `search_after`,
+//! collapse, ...) keep the legacy ranking; see the module docs of [`topk`].
 
 // Parts of the clause interface serve later stages (scorers, key ranges) and tests.
 #![allow(dead_code)]
@@ -48,6 +58,9 @@ mod clause;
 mod conj;
 pub mod count;
 pub mod window;
+pub(crate) mod sortkey;
+pub mod topk;
+pub(crate) mod reduce;
 mod leaf_basic;
 mod leaf_col;
 mod leaf_exists;

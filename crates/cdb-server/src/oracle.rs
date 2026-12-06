@@ -94,6 +94,7 @@ pub(crate) enum Kind {
     ULong,
     /// keyword with the `lowercase` normalizer
     KwNorm,
+    Geo,
 }
 
 impl Kind {
@@ -115,6 +116,7 @@ impl Kind {
             Kind::Scaled => "scaled_float",
             Kind::ULong => "unsigned_long",
             Kind::KwNorm => "keyword",
+            Kind::Geo => "geo_point",
         }
     }
 
@@ -327,6 +329,7 @@ impl Gen {
             f.push(Field::new("ulong", Kind::ULong, false, 1000));
             f.push(Field::new("kw_norm", Kind::KwNorm, r.chance(0.3), 30));
             f.push(Field::new("d_multi", Kind::Double, true, 40));
+            f.push(Field::new("loc", Kind::Geo, false, 0));
             if r.chance(0.4) {
                 let field = *r.pick(&["n_int", "price", "kw_low", "ts"]);
                 sort = Some((field.to_string(), *r.pick(&["asc", "desc"])));
@@ -394,6 +397,7 @@ impl Gen {
                 json!(iso(ms))
             }
             Kind::Bool => json!(r.chance(0.6)),
+            Kind::Geo => json!({"lat": r.range(-80, 80) as f64 / 2.0, "lon": r.range(-170, 170) as f64 / 2.0}),
             Kind::Ip => {
                 let v = r.skewed(f.card);
                 json!(format!("10.0.{}.{}", v / 64, v % 64))
@@ -956,6 +960,9 @@ impl Gen {
 
     /// 0–3 sort keys over `_score`, `_doc` and columnar fields, in the shapes ES accepts.
     pub(crate) fn gen_sort(&mut self) -> Vec<J> {
+        if self.ext {
+            return self.gen_sort_ext();
+        }
         let n = *self.r.pick(&[0, 1, 1, 2, 2, 3]);
         let mut keys: Vec<J> = vec![];
         let mut used: Vec<String> = vec![];
@@ -1001,6 +1008,161 @@ impl Gen {
                     }
                 }
             };
+            keys.push(key);
+        }
+        keys
+    }
+
+    /// Sorts of extended requests: every doc-valued type, `missing` (`_first`, `_last`, a custom value), every
+    /// `mode`, `unmapped_type`, `format`/`numeric_type` on dates, distance, script and nested sorts,
+    /// `_shard_doc`, and keys that tie (low-cardinality fields first).
+    fn gen_sort_ext(&mut self) -> Vec<J> {
+        let n = *self.r.pick(&[0, 1, 1, 1, 2, 2, 3]);
+        let mut keys: Vec<J> = vec![];
+        let mut used: Vec<String> = vec![];
+        let sortable = [
+            Kind::Keyword,
+            Kind::Long,
+            Kind::Integer,
+            Kind::Double,
+            Kind::Date,
+            Kind::Bool,
+            Kind::Ip,
+            Kind::Float,
+            Kind::HalfFloat,
+            Kind::Short,
+            Kind::Byte,
+            Kind::Version,
+            Kind::Scaled,
+            Kind::ULong,
+            Kind::KwNorm,
+        ];
+        for _ in 0..n {
+            let order = if self.r.chance(0.5) { "asc" } else { "desc" };
+            let roll = self.r.below(40);
+            let key = match roll {
+                0..=2 => json!({"_score": order}),
+                3..=4 => json!({"_doc": order}),
+                5 => json!({"_shard_doc": order}),
+                6..=7 => {
+                    // distance from one or two points
+                    let pts = if self.r.chance(0.5) {
+                        json!([{"lat": 10.0, "lon": 20.0}])
+                    } else {
+                        json!([[20.0, 10.0], [-40.0, 50.5]])
+                    };
+                    let mut g = Map::new();
+                    g.insert("loc".into(), pts);
+                    g.insert("order".into(), json!(order));
+                    if self.r.chance(0.5) {
+                        g.insert("unit".into(), json!(*self.r.pick(&["km", "m", "mi"])));
+                    }
+                    if self.r.chance(0.3) {
+                        g.insert("mode".into(), json!(*self.r.pick(&["min", "max", "avg", "median"])));
+                    }
+                    json!({"_geo_distance": g})
+                }
+                8..=9 => {
+                    let src = *self.r.pick(&[
+                        "doc['n_int'].size() == 0 ? -1 : doc['n_int'].value % 7",
+                        "doc['price'].size() == 0 ? 0.5 : doc['price'].value * 2",
+                    ]);
+                    if self.r.chance(0.3) {
+                        json!({"_script": {"type": "string", "order": order,
+                            "script": {"source": "doc['kw_low'].size() == 0 ? '' : doc['kw_low'].value"}}})
+                    } else {
+                        json!({"_script": {"type": "number", "order": order, "script": {"source": src}}})
+                    }
+                }
+                10 if self.s.nested.is_some() => {
+                    let f = *self.r.pick(&["items.qty", "items.sku", "items.at"]);
+                    let mut o = Map::new();
+                    o.insert("order".into(), json!(order));
+                    let mut nested = json!({"path": "items"});
+                    if self.r.chance(0.4) {
+                        nested["filter"] = json!({"range": {"items.qty": {"gte": 3}}});
+                    }
+                    o.insert("nested".into(), nested);
+                    if self.r.chance(0.3) {
+                        o.insert("mode".into(), json!(*self.r.pick(&["min", "max"])));
+                    }
+                    json!({f: o})
+                }
+                11 => {
+                    // a field no document has
+                    let mut o = Map::new();
+                    o.insert("order".into(), json!(order));
+                    o.insert("unmapped_type".into(), json!(*self.r.pick(&["long", "keyword", "date"])));
+                    if self.r.chance(0.3) {
+                        o.insert("missing".into(), json!(*self.r.pick(&["_first", "_last"])));
+                    }
+                    json!({"no_such_field": o})
+                }
+                _ => {
+                    // low-cardinality fields more often: many ties for the next keys
+                    let f = if self.r.chance(0.3) {
+                        let low: Vec<Field> =
+                            self.s.fields.iter().filter(|f| matches!(f.name.as_str(), "kw_low" | "flag" | "n_byte")).cloned().collect();
+                        if low.is_empty() {
+                            None
+                        } else {
+                            Some(self.r.pick(&low).clone())
+                        }
+                    } else {
+                        self.field_of(false, &sortable)
+                    };
+                    let Some(f) = f else { continue };
+                    let name = f.name.clone();
+                    match self.r.below(5) {
+                        0 => json!(name),
+                        1 => json!({name: order}),
+                        _ => {
+                            let mut o = Map::new();
+                            o.insert("order".into(), json!(order));
+                            match self.r.below(5) {
+                                0 | 1 => {
+                                    o.insert("missing".into(), json!(*self.r.pick(&["_first", "_last"])));
+                                }
+                                2 => {
+                                    // a custom missing value of the field's kind (sometimes of another kind)
+                                    let v = match f.kind {
+                                        Kind::Keyword | Kind::KwNorm => json!(format!("k{}", self.r.below(8))),
+                                        Kind::Ip | Kind::Version => json!("1.2.3"),
+                                        Kind::Bool => json!(self.r.chance(0.5)),
+                                        Kind::Date => json!(*self.r.pick(&[BASE_MS, BASE_MS + 500 * HOUR_MS])),
+                                        Kind::Double | Kind::Float | Kind::HalfFloat | Kind::Scaled => {
+                                            json!(*self.r.pick(&[0.0, -0.0, 12.25, -3.5]))
+                                        }
+                                        _ => json!(*self.r.pick(&[0, 7, -5, 100])),
+                                    };
+                                    o.insert("missing".into(), v);
+                                }
+                                _ => {}
+                            }
+                            if f.multi && self.r.chance(0.7) {
+                                o.insert(
+                                    "mode".into(),
+                                    json!(*self.r.pick(&["min", "max", "min", "max", "sum", "avg", "median"])),
+                                );
+                            }
+                            if f.kind == Kind::Date && self.r.chance(0.3) {
+                                if self.r.chance(0.5) {
+                                    o.insert("format".into(), json!("strict_date_optional_time"));
+                                } else {
+                                    o.insert("numeric_type".into(), json!(*self.r.pick(&["date", "date_nanos", "long"])));
+                                }
+                            }
+                            json!({name: o})
+                        }
+                    }
+                }
+            };
+            let name = key.as_object().and_then(|o| o.keys().next().cloned()).or_else(|| key.as_str().map(String::from));
+            let name = name.unwrap_or_default();
+            if used.contains(&name) {
+                continue;
+            }
+            used.push(name);
             keys.push(key);
         }
         keys
@@ -1211,6 +1373,12 @@ impl Gen {
                     b.insert("query".into(), json!({"match_all": {}}));
                 }
                 _ => {}
+            }
+            if self.r.chance(0.08) {
+                b.insert("track_scores".into(), json!(true));
+            }
+            if sorted && self.r.chance(0.04) {
+                b.insert("collapse".into(), json!({"field": "kw_low"}));
             }
         }
         // about 2% invalid requests
@@ -1425,6 +1593,8 @@ pub(crate) struct Stats {
     /// `_count` requests, scrolls and by-query requests (extended seeds)
     pub(crate) counts: u64,
     pub(crate) scrolls: u64,
+    /// pages over a point in time
+    pub(crate) pits: u64,
     pub(crate) by_query: u64,
     pub(crate) invalid: u64,
     /// Deliberately invalid requests that were answered with 200 (bodies).
@@ -1493,8 +1663,8 @@ impl Stats {
             self.lenient.len()
         );
         s.push_str(&format!(
-            "  extended: {} _count, {} scrolls, {} by-query requests\n",
-            self.counts, self.scrolls, self.by_query
+            "  extended: {} _count, {} scrolls, {} point-in-time pages, {} by-query requests\n",
+            self.counts, self.scrolls, self.pits, self.by_query
         ));
         for b in self.lenient.iter().take(5) {
             s.push_str(&format!("  invalid request answered 200: {b}\n"));
@@ -1519,8 +1689,20 @@ pub(crate) fn run_seed_with(seed: u64, requests: u64, max_docs: u64, ext: bool, 
     let mut g = if ext { Gen::new_ext(seed) } else { Gen::new(seed) };
     let schema = g.gen_mapping();
     let steps = g.gen_docs(max_docs);
-    let s = server();
+    let storage: Arc<dyn cdb_format::storage::Storage> = Arc::new(cdb_format::storage::MemStorage::new());
+    let s = server_on(storage.clone());
+    // extended seeds: small column blocks (block statistics, several blocks per segment) on some, and some
+    // segments without their value indexes (the fallbacks)
+    let block = if ext { [0u32, 0, 16, 64, 256][(seed % 5) as usize] } else { 0 };
+    let key = Arc::as_ptr(&storage) as *const () as usize;
+    if block > 0 {
+        crate::index::TEST_BLOCK_ROWS.lock().expect("lock").push((key, block));
+    }
     load(&s, &schema, &steps);
+    if block > 0 {
+        crate::index::TEST_BLOCK_ROWS.lock().expect("lock").retain(|(k, _)| *k != key);
+    }
+    let stripped = if ext && seed % 3 == 1 { strip_vix(&s, seed) } else { 0 };
     // an alias whose filter every search through it applies
     let alias_filter = ext.then(|| g.gen_q(1, false));
     if let Some(f) = &alias_filter {
@@ -1531,10 +1713,11 @@ pub(crate) fn run_seed_with(seed: u64, requests: u64, max_docs: u64, ext: bool, 
     let (_, c) = http(&s, "GET", &format!("/{INDEX}/_count"), b"");
     let (_, seg) = http(&s, "GET", &format!("/_cat/segments/{INDEX}?format=json"), b"");
     eprintln!(
-        "oracle seed {seed}: {} shards, {} live docs, {} segments, nested: {}",
+        "oracle seed {seed}: {} shards, {} live docs, {} segments ({stripped} without value indexes), block rows {}, nested: {}",
         schema.shards,
         c["count"],
         seg.as_array().map_or(0, |a| a.len()),
+        if block > 0 { block } else { 8192 },
         schema.nested.is_some()
     );
     let fail = |body: &J, d: String| {
@@ -1569,8 +1752,16 @@ pub(crate) fn run_seed_with(seed: u64, requests: u64, max_docs: u64, ext: bool, 
             if let Some(q) = req.body.get("query") {
                 body["query"] = q.clone();
             }
-            if g.r.chance(0.5) {
-                body["sort"] = json!(["_doc"]);
+            match g.r.below(4) {
+                0 | 1 => body["sort"] = json!(["_doc"]),
+                // by fields (ties go by shard and doc, as the scroll's cursor continues them)
+                2 => {
+                    let sort = g.gen_sort();
+                    if !sort.is_empty() {
+                        body["sort"] = J::Array(sort);
+                    }
+                }
+                _ => {}
             }
             let path = format!("/{target}/_search");
             let pages = g.r.range(2, 6) as usize;
@@ -1584,12 +1775,27 @@ pub(crate) fn run_seed_with(seed: u64, requests: u64, max_docs: u64, ext: bool, 
             }
             stats.scrolls += 1;
         }
+        if ext && !req.invalid && g.r.chance(0.03) {
+            pit_round(&s, &mut g, &req.body, &fail, stats);
+        }
         if !req.follow || a.0 != 200 {
             continue;
         }
         // the next page of the same request, after the last hit of this one
         let Some(last) = a.1["hits"]["hits"].as_array().and_then(|h| h.last()) else { continue };
-        let Some(after) = last.get("sort").cloned() else { continue };
+        let Some(mut after) = last.get("sort").cloned() else { continue };
+        if ext && g.r.chance(0.3) {
+            // values of other JSON types than the hits print: numbers as strings, strings of digits as numbers
+            if let Some(a) = after.as_array_mut() {
+                for v in a.iter_mut() {
+                    *v = match v.clone() {
+                        J::Number(n) if g.r.chance(0.6) => J::String(n.to_string()),
+                        J::String(t) if g.r.chance(0.5) => t.parse::<i64>().map(|x| json!(x)).unwrap_or(J::String(t)),
+                        x => x,
+                    };
+                }
+            }
+        }
         let mut body = req.body.clone();
         body["search_after"] = after;
         let (a, b) = run_both(&s, &body);
@@ -1602,6 +1808,70 @@ pub(crate) fn run_seed_with(seed: u64, requests: u64, max_docs: u64, ext: bool, 
     if ext {
         by_query_round(&mut g, &schema, &steps, &fail, stats);
     }
+}
+
+/// Deletes the value indexes of every other segment of the index (by `seed`): those segments run on the
+/// fallbacks. The number of segments stripped.
+fn strip_vix(s: &Server, seed: u64) -> u64 {
+    let Ok(Some(index)) = s.cat().write_index(INDEX) else { return 0 };
+    let mut n = 0;
+    let mut i = seed;
+    for sh in &index.shards {
+        for st in sh.snapshot().segs.iter() {
+            i += 1;
+            if i.is_multiple_of(2) {
+                continue;
+            }
+            let seg = &st.seg;
+            let cols: Vec<u32> = seg.reader.column_ids().collect();
+            for c in cols {
+                let p = crate::vixpart::path_of(seg, c);
+                if seg.storage().exists(&p).unwrap_or(false) {
+                    let _ = seg.storage().delete(&p);
+                }
+            }
+            if let Ok(mut c) = seg.vix_cache.lock() {
+                c.clear();
+            }
+            n += 1;
+        }
+    }
+    n
+}
+
+/// A point in time over the index: a page sorted by the request's sort with `_shard_doc` last, then the pages
+/// after it by `search_after`, both executors on the same point in time.
+fn pit_round(s: &Server, g: &mut Gen, req: &J, fail: &dyn Fn(&J, String) -> String, stats: &mut Stats) {
+    let (st, r) = http(s, "POST", &format!("/{INDEX}/_pit?keep_alive=1m"), b"");
+    let Some(id) = r["id"].as_str().map(String::from).filter(|_| st == 200) else { return };
+    let mut body = json!({"size": g.r.range(1, 40), "pit": {"id": id}});
+    if let Some(q) = req.get("query") {
+        body["query"] = q.clone();
+    }
+    let mut sort = req.get("sort").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+    sort.retain(|k| k.get("_shard_doc").is_none() && k.as_str() != Some("_shard_doc"));
+    sort.push(json!({"_shard_doc": "asc"}));
+    body["sort"] = J::Array(sort);
+    for _ in 0..3 {
+        let (a, b) = run_both_at(s, "/_search", &body);
+        let strip = |mut r: (u16, J)| {
+            if let Some(o) = r.1.as_object_mut() {
+                o.shift_remove("pit_id");
+            }
+            r
+        };
+        let (a, b) = (strip(a), strip(b));
+        if let Err(d) = assert_same(&a, &b) {
+            panic!("{}", fail(&body, format!("pit: {d}")));
+        }
+        stats.pits += 1;
+        let Some(after) = a.1["hits"]["hits"].as_array().and_then(|h| h.last()).and_then(|h| h.get("sort")).cloned()
+        else {
+            break;
+        };
+        body["search_after"] = after;
+    }
+    let _ = http(s, "DELETE", "/_pit", json!({"id": id}).to_string().as_bytes());
 }
 
 /// `_delete_by_query` and `_update_by_query` on two servers loaded alike, one per executor: the responses must
@@ -1659,6 +1929,7 @@ mod tests {
     fn check_health(stats: &Stats) {
         let report = stats.report();
         eprintln!("{report}");
+        eprintln!("{}", crate::exec::topk::cov::report());
         assert!(stats.ok * 100 >= stats.requests * 95, "too many failing requests\n{report}");
         assert!(stats.nonempty_hits * 100 >= stats.want_hits * 50, "too few hits\n{report}");
         assert!(stats.nonzero_total * 100 >= stats.ok * 40, "too many zero totals\n{report}");
