@@ -1,0 +1,1134 @@
+//! Text index file format v3 (plan task 6.1): `{base}.tx{col}c`, magic `RTXD0003`, read through a file mapping.
+//!
+//! Layout (sections in file order, located by the fixed trailer at the end):
+//! - magic `RTXD0003`;
+//! - norms: one byte per row (Lucene `SmallFloat` length norm, 0 = no indexed token);
+//! - `present`: the rows that have a value of the field (Roaring portable format);
+//! - postings, per term in dictionary order:
+//!   - `df < 128`: one vint block, per document `vint(delta << 1 | (freq == 1))` then `vint(freq)` when not 1
+//!     (`delta` = doc − previous doc − 1, the first doc as is);
+//!   - `df >= 128`: a skip table, per block of 128 documents [`SKIP_BYTES`] bytes: last doc `u32`, offset of the
+//!     block after the table `u32`, offset of the block's positions in the term's positions `u64`, maximum
+//!     frequency `u32`, minimum norm `u8`, 3 bytes padding; then the blocks: doc delta width `u8`, frequency
+//!     width `u8`, the doc deltas bit-packed (`delta` as above, against the last doc of the previous block), the
+//!     frequencies − 1 bit-packed (width 0: every frequency is 1);
+//! - positions, per term, per document in doc order: the first position, then the deltas, as vints (the gap
+//!   between the values of an array is `POSITION_GAP` = 100, as before);
+//! - dictionary: blocks of [`DICT_BLOCK`] terms, front-coded: per term `vint(shared prefix)`, `vint(suffix
+//!   length)`, suffix, `vint(df)`, `vint(ttf − df)`, `vint(postings offset)`, `vint(positions offset)` (offsets
+//!   relative to their section; absolute for the first term of a block, deltas from the previous term after);
+//! - block index: the offset of every dictionary block in the dictionary section (`u64`, one more at the end);
+//! - trailer ([`TRAILER`] bytes): rows, flags, term count, doc_count, sum_ttf, section offsets, block count,
+//!   end magic.
+//!
+//! Bit-packed values are read 8 bytes at a time: every block is followed by at least 8 bytes of the file (the
+//! trailer is longer than that), which the reader checks once per block.
+
+use crate::error::{EsError, EsResult};
+use cdb_format::storage::{Mapped, Storage, StorageWrite};
+use roaring::RoaringBitmap;
+use std::sync::Arc;
+
+pub const MAGIC: &[u8; 8] = b"RTXD0003";
+const END: &[u8; 8] = b"RTXD3END";
+/// Documents per postings block.
+pub const BLOCK: usize = 128;
+/// Terms per dictionary block.
+pub const DICT_BLOCK: usize = 32;
+const SKIP_BYTES: usize = 24;
+const TRAILER: usize = 8 + 11 * 8 + 8;
+/// No (more) document.
+pub const NO_MORE: u32 = u32::MAX;
+
+fn corrupt(path: &str, what: &str) -> EsError {
+    EsError::new(500, "corrupt_index_exception", format!("{path}: text index: {what}"))
+}
+
+// ------------------------------------------------------------------------------------------ primitives
+
+#[inline]
+pub fn put_vint(out: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        out.push((v as u8) | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+/// Reads a vint at `*i` (advanced past it); `None` past the end of `b` or on an overlong encoding.
+#[inline]
+pub fn get_vint(b: &[u8], i: &mut usize) -> Option<u64> {
+    let mut v = 0u64;
+    let mut shift = 0u32;
+    loop {
+        let x = *b.get(*i)?;
+        *i += 1;
+        v |= ((x & 0x7f) as u64) << shift;
+        if x < 0x80 {
+            return Some(v);
+        }
+        shift += 7;
+        if shift > 63 {
+            return None;
+        }
+    }
+}
+
+#[inline]
+fn width(max: u32) -> u32 {
+    32 - max.leading_zeros()
+}
+
+#[inline]
+fn packed_len(n: usize, w: u32) -> usize {
+    (n * w as usize).div_ceil(8)
+}
+
+/// Appends `vals` packed at `w` bits each (least significant bits first).
+fn pack32(out: &mut Vec<u8>, vals: &[u32], w: u32) {
+    if w == 0 {
+        return;
+    }
+    let start = out.len();
+    out.resize(start + packed_len(vals.len(), w) + 8, 0);
+    let buf = &mut out[start..];
+    let mut bit = 0usize;
+    for &v in vals {
+        let o = bit >> 3;
+        let s = bit & 7;
+        let cur = u64::from_le_bytes(buf[o..o + 8].try_into().unwrap_or([0; 8]));
+        let x = cur | ((v as u64) << s);
+        buf[o..o + 8].copy_from_slice(&x.to_le_bytes());
+        bit += w as usize;
+    }
+    out.truncate(start + packed_len(vals.len(), w));
+}
+
+/// Unpacks `out.len()` values of `w` bits from `b[at..]`; the caller made sure that 8 bytes past the packed
+/// data are inside `b`.
+#[inline]
+fn unpack32(b: &[u8], at: usize, w: u32, out: &mut [u32]) {
+    if w == 0 {
+        out.iter_mut().for_each(|x| *x = 0);
+        return;
+    }
+    let mask = if w == 32 { u32::MAX as u64 } else { (1u64 << w) - 1 };
+    let mut bit = at * 8;
+    for x in out.iter_mut() {
+        let o = bit >> 3;
+        let word = u64::from_le_bytes(b[o..o + 8].try_into().unwrap_or([0; 8]));
+        *x = ((word >> (bit & 7)) & mask) as u32;
+        bit += w as usize;
+    }
+}
+
+#[inline]
+fn rd_u32(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(b[at..at + 4].try_into().unwrap_or([0; 4]))
+}
+
+#[inline]
+fn rd_u64(b: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(b[at..at + 8].try_into().unwrap_or([0; 8]))
+}
+
+/// Encodes the sorted positions of one document (first absolute, then deltas) as vints.
+pub fn encode_positions(pos: &[u32], out: &mut Vec<u8>) {
+    let mut prev = 0u32;
+    for (i, &p) in pos.iter().enumerate() {
+        put_vint(out, if i == 0 { p } else { p - prev } as u64);
+        prev = p;
+    }
+}
+
+// ------------------------------------------------------------------------------------------ writer
+
+/// The postings of the term being written.
+#[derive(Default)]
+struct TermState {
+    df: u32,
+    ttf: u64,
+    /// documents and frequencies of the block being filled
+    docs: Vec<u32>,
+    freqs: Vec<u32>,
+    /// last doc of the blocks written so far
+    prev: Option<u32>,
+    blocks: Vec<u8>,
+    skips: Vec<u8>,
+    /// positions offset (relative to the term's) of the block being filled
+    block_pos: u64,
+    /// positions bytes of the term written so far
+    pos_len: u64,
+}
+
+/// Streaming writer of a v3 text index: terms in byte order, each term's documents ascending.
+pub struct TextWriter<'a> {
+    storage: &'a dyn Storage,
+    path: String,
+    tmp: String,
+    pos_tmp: String,
+    dict_tmp: String,
+    main: Option<Box<dyn StorageWrite>>,
+    pos: Option<Box<dyn StorageWrite>>,
+    dict: Option<Box<dyn StorageWrite>>,
+    main_buf: Vec<u8>,
+    pos_buf: Vec<u8>,
+    dict_buf: Vec<u8>,
+    /// bytes written to the main file, the positions and the dictionary temporary files (buffers included)
+    main_len: u64,
+    pos_len: u64,
+    dict_len: u64,
+    norms: &'a [u8],
+    rows: u32,
+    approximate: bool,
+    norms_off: u64,
+    present_off: u64,
+    present_len: u64,
+    post_off: u64,
+    block_offs: Vec<u64>,
+    n_terms: u64,
+    in_block: usize,
+    last_term: Vec<u8>,
+    prev_post: u64,
+    prev_pos: u64,
+    term: Vec<u8>,
+    cur: TermState,
+    sum_ttf: u64,
+    scratch: Vec<u32>,
+    vbuf: Vec<u8>,
+}
+
+static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl<'a> TextWriter<'a> {
+    /// Starts the index file `path` of a segment of `norms.len()` rows (temporary files next to it until
+    /// [`TextWriter::finish`]).
+    pub fn create(
+        storage: &'a dyn Storage,
+        path: &str,
+        norms: &'a [u8],
+        present: &RoaringBitmap,
+        approximate: bool,
+    ) -> EsResult<TextWriter<'a>> {
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = format!("{path}.{seq}.tmp");
+        let pos_tmp = format!("{path}.{seq}.p.tmp");
+        let dict_tmp = format!("{path}.{seq}.t.tmp");
+        let mut w = TextWriter {
+            storage,
+            path: path.to_string(),
+            main: Some(storage.create(&tmp)?),
+            pos: Some(storage.create(&pos_tmp)?),
+            dict: Some(storage.create(&dict_tmp)?),
+            tmp,
+            pos_tmp,
+            dict_tmp,
+            main_buf: Vec::with_capacity(1 << 20),
+            pos_buf: Vec::with_capacity(1 << 20),
+            dict_buf: Vec::with_capacity(1 << 16),
+            main_len: 0,
+            pos_len: 0,
+            dict_len: 0,
+            norms,
+            rows: norms.len() as u32,
+            approximate,
+            norms_off: 0,
+            present_off: 0,
+            present_len: 0,
+            post_off: 0,
+            block_offs: Vec::new(),
+            n_terms: 0,
+            in_block: 0,
+            last_term: Vec::new(),
+            prev_post: 0,
+            prev_pos: 0,
+            term: Vec::new(),
+            cur: TermState::default(),
+            sum_ttf: 0,
+            scratch: Vec::with_capacity(BLOCK),
+            vbuf: Vec::new(),
+        };
+        w.main_put(MAGIC)?;
+        w.norms_off = w.main_len;
+        w.main_put(norms)?;
+        let mut pb = Vec::new();
+        present
+            .serialize_into(&mut pb)
+            .map_err(|e| EsError::new(500, "exception", e.to_string()))?;
+        w.present_off = w.main_len;
+        w.present_len = pb.len() as u64;
+        w.main_put(&pb)?;
+        w.post_off = w.main_len;
+        Ok(w)
+    }
+
+    fn main_put(&mut self, b: &[u8]) -> EsResult<()> {
+        self.main_buf.extend_from_slice(b);
+        self.main_len += b.len() as u64;
+        if self.main_buf.len() >= 1 << 20 {
+            if let Some(w) = self.main.as_mut() {
+                w.write_all(&self.main_buf)?;
+            }
+            self.main_buf.clear();
+        }
+        Ok(())
+    }
+
+    fn pos_flush(&mut self, force: bool) -> EsResult<()> {
+        if force || self.pos_buf.len() >= 1 << 20 {
+            if let Some(w) = self.pos.as_mut() {
+                w.write_all(&self.pos_buf)?;
+            }
+            self.pos_buf.clear();
+        }
+        Ok(())
+    }
+
+    /// Starts the next term (greater than the previous one).
+    pub fn start_term(&mut self, term: &[u8]) {
+        self.term.clear();
+        self.term.extend_from_slice(term);
+        let c = &mut self.cur;
+        c.df = 0;
+        c.ttf = 0;
+        c.docs.clear();
+        c.freqs.clear();
+        c.prev = None;
+        c.blocks.clear();
+        c.skips.clear();
+        c.block_pos = 0;
+        c.pos_len = 0;
+    }
+
+    /// Adds a document of the current term (ascending) with its frequency and its positions as
+    /// [`encode_positions`] writes them.
+    pub fn add_doc(&mut self, doc: u32, freq: u32, positions: &[u8]) -> EsResult<()> {
+        if self.cur.docs.is_empty() {
+            self.cur.block_pos = self.cur.pos_len;
+        }
+        self.cur.docs.push(doc);
+        self.cur.freqs.push(freq);
+        self.cur.df += 1;
+        self.cur.ttf += freq as u64;
+        self.pos_buf.extend_from_slice(positions);
+        self.cur.pos_len += positions.len() as u64;
+        self.pos_len += positions.len() as u64;
+        self.pos_flush(false)?;
+        if self.cur.docs.len() == BLOCK {
+            self.end_block();
+        }
+        Ok(())
+    }
+
+    /// Encodes the block being filled (at least one document) into the term's blocks.
+    fn end_block(&mut self) {
+        let c = &mut self.cur;
+        let n = c.docs.len();
+        let s = &mut self.scratch;
+        s.clear();
+        let mut prev = c.prev;
+        for &d in &c.docs {
+            s.push(match prev {
+                None => d,
+                Some(p) => d - p - 1,
+            });
+            prev = Some(d);
+        }
+        let dw = width(s.iter().copied().max().unwrap_or(0));
+        let max_f = c.freqs.iter().copied().max().unwrap_or(1);
+        let fw = width(max_f - 1);
+        let min_norm = c.docs.iter().map(|&d| self.norms.get(d as usize).copied().unwrap_or(0)).min().unwrap_or(0);
+        let last = c.docs[n - 1];
+        c.skips.extend_from_slice(&last.to_le_bytes());
+        c.skips.extend_from_slice(&(c.blocks.len() as u32).to_le_bytes());
+        c.skips.extend_from_slice(&c.block_pos.to_le_bytes());
+        c.skips.extend_from_slice(&max_f.to_le_bytes());
+        c.skips.extend_from_slice(&[min_norm, 0, 0, 0]);
+        c.blocks.push(dw as u8);
+        c.blocks.push(fw as u8);
+        pack32(&mut c.blocks, s, dw);
+        s.clear();
+        s.extend(c.freqs.iter().map(|f| f - 1));
+        pack32(&mut c.blocks, s, fw);
+        c.prev = Some(last);
+        c.docs.clear();
+        c.freqs.clear();
+    }
+
+    /// Ends the current term: its postings go to the file and it gets its dictionary entry. A term without
+    /// documents is left out.
+    pub fn finish_term(&mut self) -> EsResult<()> {
+        if self.cur.df == 0 {
+            return Ok(());
+        }
+        let post = self.main_len - self.post_off;
+        let pos = self.pos_len - self.cur.pos_len;
+        if (self.cur.df as usize) < BLOCK {
+            let mut b = std::mem::take(&mut self.vbuf);
+            b.clear();
+            let mut prev: Option<u32> = None;
+            for (&d, &f) in self.cur.docs.iter().zip(&self.cur.freqs) {
+                let delta = match prev {
+                    None => d,
+                    Some(p) => d - p - 1,
+                } as u64;
+                put_vint(&mut b, (delta << 1) | (f == 1) as u64);
+                if f != 1 {
+                    put_vint(&mut b, f as u64);
+                }
+                prev = Some(d);
+            }
+            self.main_put(&b)?;
+            self.vbuf = b;
+        } else {
+            if !self.cur.docs.is_empty() {
+                self.end_block();
+            }
+            let skips = std::mem::take(&mut self.cur.skips);
+            let blocks = std::mem::take(&mut self.cur.blocks);
+            self.main_put(&skips)?;
+            self.main_put(&blocks)?;
+            self.cur.skips = skips;
+            self.cur.blocks = blocks;
+        }
+        // dictionary entry
+        let first = self.in_block == 0;
+        if first {
+            self.block_offs.push(self.dict_len);
+            self.prev_post = 0;
+            self.prev_pos = 0;
+        }
+        let shared = if first {
+            0
+        } else {
+            self.last_term.iter().zip(&self.term).take_while(|(a, b)| a == b).count()
+        };
+        let d = &mut self.dict_buf;
+        let at = d.len();
+        put_vint(d, shared as u64);
+        put_vint(d, (self.term.len() - shared) as u64);
+        d.extend_from_slice(&self.term[shared..]);
+        put_vint(d, self.cur.df as u64);
+        put_vint(d, self.cur.ttf - self.cur.df as u64);
+        put_vint(d, post - self.prev_post);
+        put_vint(d, pos - self.prev_pos);
+        self.dict_len += (d.len() - at) as u64;
+        if d.len() >= 1 << 20 {
+            if let Some(w) = self.dict.as_mut() {
+                w.write_all(d)?;
+            }
+            d.clear();
+        }
+        self.prev_post = post;
+        self.prev_pos = pos;
+        std::mem::swap(&mut self.last_term, &mut self.term);
+        self.in_block = (self.in_block + 1) % DICT_BLOCK;
+        self.n_terms += 1;
+        self.sum_ttf += self.cur.ttf;
+        self.cur.df = 0;
+        Ok(())
+    }
+
+    /// The sum of the frequencies of the terms written so far.
+    pub fn sum_ttf(&self) -> u64 {
+        self.sum_ttf
+    }
+
+    /// Writes the remaining sections and the trailer and renames the file into place.
+    pub fn finish(mut self, doc_count: u64, sum_ttf: u64) -> EsResult<()> {
+        let r = self.finish_inner(doc_count, sum_ttf);
+        let _ = self.storage.delete(&self.pos_tmp);
+        let _ = self.storage.delete(&self.dict_tmp);
+        if r.is_err() {
+            let _ = self.storage.delete(&self.tmp);
+        }
+        r
+    }
+
+    fn finish_inner(&mut self, doc_count: u64, sum_ttf: u64) -> EsResult<()> {
+        self.pos_flush(true)?;
+        if let Some(w) = self.dict.as_mut() {
+            w.write_all(&self.dict_buf)?;
+        }
+        self.dict_buf.clear();
+        if let Some(w) = self.pos.take() {
+            w.finish()?;
+        }
+        if let Some(w) = self.dict.take() {
+            w.finish()?;
+        }
+        let pos_off = self.main_len;
+        for (src, len) in [(self.pos_tmp.clone(), self.pos_len), (self.dict_tmp.clone(), self.dict_len)] {
+            let mut off = 0u64;
+            while off < len {
+                let n = (len - off).min(8 << 20) as usize;
+                let b = self.storage.read_at(&src, off, n)?;
+                self.main_put(&b)?;
+                off += n as u64;
+            }
+        }
+        let dict_off = pos_off + self.pos_len;
+        let index_off = self.main_len;
+        let n_blocks = self.block_offs.len() as u64;
+        let mut tail = Vec::with_capacity((self.block_offs.len() + 1) * 8 + TRAILER);
+        for o in &self.block_offs {
+            tail.extend_from_slice(&o.to_le_bytes());
+        }
+        tail.extend_from_slice(&self.dict_len.to_le_bytes());
+        tail.extend_from_slice(&self.rows.to_le_bytes());
+        tail.extend_from_slice(&(self.approximate as u32).to_le_bytes());
+        for v in [
+            self.n_terms,
+            doc_count,
+            sum_ttf,
+            self.norms_off,
+            self.present_off,
+            self.present_len,
+            self.post_off,
+            pos_off,
+            dict_off,
+            index_off,
+            n_blocks,
+        ] {
+            tail.extend_from_slice(&v.to_le_bytes());
+        }
+        tail.extend_from_slice(END);
+        self.main_put(&tail)?;
+        let mut w = self.main.take().ok_or_else(|| corrupt(&self.path, "writer closed"))?;
+        w.write_all(&self.main_buf)?;
+        self.main_buf.clear();
+        w.finish()?;
+        self.storage.rename_unsynced(&self.tmp, &self.path)?;
+        Ok(())
+    }
+}
+
+// ------------------------------------------------------------------------------------------ reader
+
+/// A term's dictionary entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TermInfo {
+    /// number of the term in dictionary order
+    pub ord: u32,
+    pub df: u32,
+    pub ttf: u64,
+    /// file offsets of the term's postings and positions
+    pub post: u64,
+    pub pos: u64,
+}
+
+/// An open v3 index file.
+pub struct TextFile {
+    map: Arc<dyn Mapped>,
+    path: String,
+    pub rows: u32,
+    pub approximate: bool,
+    pub n_terms: u64,
+    pub doc_count: u64,
+    pub sum_ttf: u64,
+    norms_off: usize,
+    present_off: usize,
+    present_len: usize,
+    post_off: u64,
+    pos_off: u64,
+    dict_off: usize,
+    index_off: usize,
+    n_blocks: usize,
+}
+
+impl TextFile {
+    /// Opens the file; `Ok(None)` when it is not a v3 index (an older format: the caller rebuilds it).
+    pub fn open(storage: &dyn Storage, path: &str) -> EsResult<Option<TextFile>> {
+        let map = storage.map(path)?;
+        let b = map.bytes();
+        if b.len() < 8 || &b[..8] != MAGIC {
+            return Ok(None);
+        }
+        let bad = |w: &str| corrupt(path, w);
+        if b.len() < 8 + TRAILER || &b[b.len() - 8..] != END {
+            return Err(bad("trailer"));
+        }
+        let t = b.len() - TRAILER;
+        let rows = rd_u32(b, t);
+        let flags = rd_u32(b, t + 4);
+        let v = |i: usize| rd_u64(b, t + 8 + i * 8);
+        let (n_terms, doc_count, sum_ttf) = (v(0), v(1), v(2));
+        let (norms_off, present_off, present_len, post_off, pos_off, dict_off, index_off, n_blocks) =
+            (v(3), v(4), v(5), v(6), v(7), v(8), v(9), v(10));
+        let len = b.len() as u64;
+        let ok = norms_off + rows as u64 <= present_off
+            && present_off + present_len <= post_off
+            && post_off <= pos_off
+            && pos_off <= dict_off
+            && dict_off <= index_off
+            && index_off + (n_blocks + 1) * 8 <= t as u64
+            && t as u64 <= len
+            && n_blocks.saturating_mul(DICT_BLOCK as u64) >= n_terms
+            && n_terms > n_blocks.saturating_sub(1) * DICT_BLOCK as u64;
+        if !ok && !(n_terms == 0 && n_blocks == 0) {
+            return Err(bad("section offsets"));
+        }
+        let f = TextFile {
+            path: path.to_string(),
+            rows,
+            approximate: flags & 1 != 0,
+            n_terms,
+            doc_count,
+            sum_ttf,
+            norms_off: norms_off as usize,
+            present_off: present_off as usize,
+            present_len: present_len as usize,
+            post_off,
+            pos_off,
+            dict_off: dict_off as usize,
+            index_off: index_off as usize,
+            n_blocks: n_blocks as usize,
+            map,
+        };
+        if f.n_blocks > 0 && f.block_at(f.n_blocks) as u64 > index_off {
+            return Err(bad("dictionary size"));
+        }
+        Ok(Some(f))
+    }
+
+    #[inline]
+    pub fn bytes(&self) -> &[u8] {
+        self.map.bytes()
+    }
+
+    /// The mapping and the byte range of the norms in it.
+    pub fn norms_view(&self) -> (Arc<dyn Mapped>, usize, usize) {
+        (self.map.clone(), self.norms_off, self.rows as usize)
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub fn norms(&self) -> &[u8] {
+        &self.bytes()[self.norms_off..self.norms_off + self.rows as usize]
+    }
+
+    pub fn present(&self) -> EsResult<RoaringBitmap> {
+        let b = &self.bytes()[self.present_off..self.present_off + self.present_len];
+        RoaringBitmap::deserialize_from(b).map_err(|e| corrupt(&self.path, &e.to_string()))
+    }
+
+    /// File offset of dictionary block `i` (`i == n_blocks`: the end of the dictionary).
+    fn block_at(&self, i: usize) -> usize {
+        self.dict_off + rd_u64(self.bytes(), self.index_off + i * 8) as usize
+    }
+
+    /// The first term of dictionary block `i`.
+    fn first_term(&self, i: usize) -> EsResult<&[u8]> {
+        let b = self.bytes();
+        let mut at = self.block_at(i);
+        let bad = || corrupt(&self.path, "dictionary block");
+        let _shared = get_vint(b, &mut at).ok_or_else(bad)?;
+        let l = get_vint(b, &mut at).ok_or_else(bad)? as usize;
+        b.get(at..at + l).ok_or_else(bad)
+    }
+
+    /// The dictionary block whose range holds `t` (the last block whose first term is <= `t`).
+    fn block_of(&self, t: &[u8]) -> EsResult<usize> {
+        let (mut lo, mut hi) = (0usize, self.n_blocks);
+        // first block with first term > t
+        while lo < hi {
+            let m = (lo + hi) / 2;
+            if self.first_term(m)? <= t {
+                lo = m + 1;
+            } else {
+                hi = m;
+            }
+        }
+        Ok(lo.saturating_sub(1))
+    }
+
+    /// Terms from the start of dictionary block `i`.
+    fn iter_block(&self, i: usize) -> TermIter<'_> {
+        TermIter {
+            f: self,
+            block: i,
+            at: if i < self.n_blocks { self.block_at(i) } else { 0 },
+            end: if i < self.n_blocks { self.block_at(i + 1) } else { 0 },
+            in_block: 0,
+            term: Vec::new(),
+            info: TermInfo {
+                ord: (i * DICT_BLOCK) as u32,
+                df: 0,
+                ttf: 0,
+                post: 0,
+                pos: 0,
+            },
+            pending: false,
+        }
+    }
+
+    /// The entry of a term.
+    pub fn find(&self, t: &[u8]) -> EsResult<Option<TermInfo>> {
+        if self.n_blocks == 0 {
+            return Ok(None);
+        }
+        let mut it = self.iter_block(self.block_of(t)?);
+        while it.next()? {
+            match it.term().cmp(t) {
+                std::cmp::Ordering::Less => {}
+                std::cmp::Ordering::Equal => return Ok(Some(it.info)),
+                std::cmp::Ordering::Greater => return Ok(None),
+            }
+            if it.in_block == 0 {
+                break;
+            }
+        }
+        Ok(None)
+    }
+
+    /// The entry and the term of term number `ord`.
+    pub fn by_ord(&self, ord: u32) -> EsResult<(TermInfo, Vec<u8>)> {
+        if ord as u64 >= self.n_terms {
+            return Err(corrupt(&self.path, &format!("no term {ord}")));
+        }
+        let mut it = self.iter_block(ord as usize / DICT_BLOCK);
+        while it.next()? {
+            if it.info.ord == ord {
+                return Ok((it.info, it.term));
+            }
+        }
+        Err(corrupt(&self.path, &format!("no term {ord}")))
+    }
+
+    /// Terms from the first one `>= start`, in dictionary order.
+    pub fn terms_from(&self, start: &[u8]) -> EsResult<TermIter<'_>> {
+        if self.n_blocks == 0 {
+            return Ok(self.iter_block(0));
+        }
+        let mut it = self.iter_block(self.block_of(start)?);
+        it.skip_below(start)?;
+        Ok(it)
+    }
+
+    /// All terms in dictionary order.
+    pub fn all_terms(&self) -> TermIter<'_> {
+        self.iter_block(0)
+    }
+
+    /// A cursor over the postings of a term.
+    pub fn postings(&self, ti: &TermInfo) -> EsResult<PostingsCursor<'_>> {
+        PostingsCursor::new(self, ti)
+    }
+
+}
+
+/// Dictionary terms in order (from [`TextFile::terms_from`] / [`TextFile::all_terms`]).
+pub struct TermIter<'a> {
+    f: &'a TextFile,
+    block: usize,
+    at: usize,
+    end: usize,
+    in_block: usize,
+    term: Vec<u8>,
+    info: TermInfo,
+    /// the current term was read by `skip_below` and is returned by the next `next`
+    pending: bool,
+}
+
+impl<'a> TermIter<'a> {
+    /// Moves to the next term; `false` at the end of the dictionary.
+    pub fn next(&mut self) -> EsResult<bool> {
+        if self.pending {
+            self.pending = false;
+            return Ok(true);
+        }
+        self.read()
+    }
+
+    fn read(&mut self) -> EsResult<bool> {
+        let f = self.f;
+        if self.block >= f.n_blocks {
+            return Ok(false);
+        }
+        if self.at >= self.end {
+            self.block += 1;
+            if self.block >= f.n_blocks {
+                return Ok(false);
+            }
+            self.at = f.block_at(self.block);
+            self.end = f.block_at(self.block + 1);
+            self.in_block = 0;
+        }
+        let b = f.bytes();
+        let bad = || corrupt(&f.path, "dictionary entry");
+        let mut at = self.at;
+        let shared = get_vint(b, &mut at).ok_or_else(bad)? as usize;
+        let l = get_vint(b, &mut at).ok_or_else(bad)? as usize;
+        if shared > self.term.len() || (self.in_block == 0 && shared != 0) {
+            return Err(bad());
+        }
+        self.term.truncate(shared);
+        self.term.extend_from_slice(b.get(at..at + l).ok_or_else(bad)?);
+        at += l;
+        let df = get_vint(b, &mut at).ok_or_else(bad)?;
+        let ttf = get_vint(b, &mut at).ok_or_else(bad)? + df;
+        let dp = get_vint(b, &mut at).ok_or_else(bad)?;
+        let dq = get_vint(b, &mut at).ok_or_else(bad)?;
+        let (post, pos) = if self.in_block == 0 {
+            (f.post_off + dp, f.pos_off + dq)
+        } else {
+            (self.info.post + dp, self.info.pos + dq)
+        };
+        if df == 0 || df > u32::MAX as u64 || post >= f.pos_off || pos > f.dict_off as u64 || at > self.end {
+            return Err(bad());
+        }
+        self.info = TermInfo {
+            ord: (self.block * DICT_BLOCK + self.in_block) as u32,
+            df: df as u32,
+            ttf,
+            post,
+            pos,
+        };
+        self.at = at;
+        self.in_block = (self.in_block + 1) % DICT_BLOCK;
+        Ok(true)
+    }
+
+    /// Reads up to the first term `>= start` and holds it for the next `next`.
+    fn skip_below(&mut self, start: &[u8]) -> EsResult<()> {
+        while self.read()? {
+            if self.term.as_slice() >= start {
+                self.pending = true;
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    /// The current term's bytes.
+    pub fn term(&self) -> &[u8] {
+        &self.term
+    }
+
+    pub fn info(&self) -> TermInfo {
+        self.info
+    }
+}
+
+/// A forward cursor over the postings of one term: positioned on the term's first document when created,
+/// [`NO_MORE`] after the last. A corrupt block ends the cursor and is reported by [`PostingsCursor::status`].
+pub struct PostingsCursor<'a> {
+    b: &'a [u8],
+    f: &'a TextFile,
+    df: u32,
+    blocked: bool,
+    skip_at: usize,
+    blocks_at: usize,
+    nb: usize,
+    pos_base: usize,
+    blk: usize,
+    docs: [u32; BLOCK],
+    freqs: [u32; BLOCK],
+    n: usize,
+    i: usize,
+    doc: u32,
+    /// positions: `pos_at` is the start of the positions of document `pos_i` of the block
+    pos_at: usize,
+    pos_i: usize,
+    /// start of the positions of the last document whose positions were read (`pos_i - 1`)
+    last_pos_at: usize,
+    /// bounds of a term without skip table (one block)
+    one_max_freq: u32,
+    one_min_norm: u8,
+    bad: bool,
+}
+
+impl<'a> PostingsCursor<'a> {
+    fn new(f: &'a TextFile, ti: &TermInfo) -> EsResult<PostingsCursor<'a>> {
+        let b = f.bytes();
+        let mut c = PostingsCursor {
+            b,
+            f,
+            df: ti.df,
+            blocked: ti.df as usize >= BLOCK,
+            skip_at: ti.post as usize,
+            blocks_at: 0,
+            nb: (ti.df as usize).div_ceil(BLOCK),
+            pos_base: ti.pos as usize,
+            blk: 0,
+            docs: [0; BLOCK],
+            freqs: [0; BLOCK],
+            n: 0,
+            i: 0,
+            doc: NO_MORE,
+            pos_at: ti.pos as usize,
+            pos_i: 0,
+            last_pos_at: ti.pos as usize,
+            one_max_freq: 0,
+            one_min_norm: 0,
+            bad: false,
+        };
+        if c.blocked {
+            c.blocks_at = c.skip_at + c.nb * SKIP_BYTES;
+            if c.blocks_at > f.pos_off as usize {
+                return Err(corrupt(&f.path, "skip table"));
+            }
+            c.load_block(0);
+        } else {
+            let mut at = ti.post as usize;
+            let mut prev: Option<u32> = None;
+            let n = ti.df as usize;
+            let norms = f.norms();
+            let mut mn = u8::MAX;
+            for j in 0..n {
+                let Some(v) = get_vint(b, &mut at) else {
+                    return Err(corrupt(&f.path, "postings"));
+                };
+                let fr = if v & 1 == 1 {
+                    1
+                } else {
+                    get_vint(b, &mut at).ok_or_else(|| corrupt(&f.path, "postings"))? as u32
+                };
+                let delta = (v >> 1) as u32;
+                let d = match prev {
+                    None => delta,
+                    Some(p) => p.wrapping_add(1).wrapping_add(delta),
+                };
+                if prev.is_some_and(|p| d <= p) || d >= f.rows {
+                    return Err(corrupt(&f.path, "postings order"));
+                }
+                c.docs[j] = d;
+                c.freqs[j] = fr;
+                c.one_max_freq = c.one_max_freq.max(fr);
+                mn = mn.min(norms[d as usize]);
+                prev = Some(d);
+            }
+            c.one_min_norm = if n == 0 { 0 } else { mn };
+            c.n = n;
+            c.doc = if n == 0 { NO_MORE } else { c.docs[0] };
+        }
+        Ok(c)
+    }
+
+    /// Decodes block `k` (of a term with a skip table) and moves to its first document.
+    fn load_block(&mut self, k: usize) {
+        let b = self.b;
+        let e = self.skip_at + k * SKIP_BYTES;
+        let doc_off = rd_u32(b, e + 4) as usize;
+        let pos_off = rd_u64(b, e + 8) as usize;
+        let n = if k + 1 == self.nb { self.df as usize - k * BLOCK } else { BLOCK };
+        let base = if k == 0 { 0 } else { rd_u32(b, e - SKIP_BYTES).wrapping_add(1) };
+        let at = self.blocks_at + doc_off;
+        let ok = at + 2 <= b.len() && {
+            let (dw, fw) = (b[at] as u32, b[at + 1] as u32);
+            dw <= 32 && fw <= 32 && at + 2 + packed_len(n, dw) + packed_len(n, fw) + 8 <= b.len()
+        };
+        if !ok {
+            self.fail();
+            return;
+        }
+        let (dw, fw) = (b[at] as u32, b[at + 1] as u32);
+        unpack32(b, at + 2, dw, &mut self.docs[..n]);
+        unpack32(b, at + 2 + packed_len(n, dw), fw, &mut self.freqs[..n]);
+        let mut d = base.wrapping_add(self.docs[0]);
+        self.docs[0] = d;
+        for j in 1..n {
+            d = d.wrapping_add(1).wrapping_add(self.docs[j]);
+            self.docs[j] = d;
+        }
+        for x in &mut self.freqs[..n] {
+            *x += 1;
+        }
+        if d != rd_u32(b, e) || d >= self.f.rows {
+            self.fail();
+            return;
+        }
+        self.blk = k;
+        self.n = n;
+        self.i = 0;
+        self.doc = self.docs[0];
+        self.pos_at = self.pos_base + pos_off;
+        self.last_pos_at = self.pos_at;
+        self.pos_i = 0;
+    }
+
+    fn fail(&mut self) {
+        self.bad = true;
+        self.doc = NO_MORE;
+        self.n = 0;
+        self.i = 0;
+        self.blk = self.nb;
+    }
+
+    /// An error when the cursor stopped on a corrupt block.
+    pub fn status(&self) -> EsResult<()> {
+        if self.bad {
+            return Err(corrupt(&self.f.path, "postings block"));
+        }
+        Ok(())
+    }
+
+    /// Documents of the term.
+    pub fn df(&self) -> u32 {
+        self.df
+    }
+
+    #[inline]
+    pub fn doc(&self) -> u32 {
+        self.doc
+    }
+
+    #[inline]
+    pub fn freq(&self) -> u32 {
+        self.freqs[self.i]
+    }
+
+    /// The next document ([`NO_MORE`] after the last).
+    #[inline]
+    pub fn next(&mut self) -> u32 {
+        if self.doc == NO_MORE {
+            return NO_MORE;
+        }
+        self.i += 1;
+        if self.i < self.n {
+            self.doc = self.docs[self.i];
+        } else if self.blocked && self.blk + 1 < self.nb {
+            self.load_block(self.blk + 1);
+        } else {
+            self.doc = NO_MORE;
+        }
+        self.doc
+    }
+
+    /// The first document `>= target` (the current one when it is).
+    #[inline]
+    pub fn advance(&mut self, target: u32) -> u32 {
+        if self.doc >= target {
+            return self.doc;
+        }
+        if self.docs[self.n - 1] < target {
+            if !self.blocked || self.blk + 1 >= self.nb {
+                self.doc = NO_MORE;
+                return NO_MORE;
+            }
+            // the first later block whose last doc is >= target
+            let b = self.b;
+            let last = |k: usize| rd_u32(b, self.skip_at + k * SKIP_BYTES);
+            let (mut lo, mut hi) = (self.blk + 1, self.nb);
+            // gallop from the next block, then binary search
+            let mut step = 1;
+            while lo + step < hi && last(lo + step - 1) < target {
+                lo += step;
+                step *= 2;
+            }
+            hi = hi.min(lo + step);
+            while lo < hi {
+                let m = (lo + hi) / 2;
+                if last(m) < target {
+                    lo = m + 1;
+                } else {
+                    hi = m;
+                }
+            }
+            if lo >= self.nb {
+                self.doc = NO_MORE;
+                return NO_MORE;
+            }
+            self.load_block(lo);
+            if self.doc == NO_MORE {
+                return NO_MORE;
+            }
+        }
+        let docs = &self.docs[self.i..self.n];
+        let j = if docs.len() > 16 {
+            docs.partition_point(|&d| d < target)
+        } else {
+            docs.iter().position(|&d| d >= target).unwrap_or(docs.len())
+        };
+        self.i += j;
+        self.doc = self.docs[self.i];
+        self.doc
+    }
+
+    /// Positions of the current document (ascending) into `out` (cleared first).
+    pub fn positions(&mut self, out: &mut Vec<u32>) -> EsResult<()> {
+        out.clear();
+        if self.doc == NO_MORE {
+            return Ok(());
+        }
+        let b = self.b;
+        let bad = || corrupt(&self.f.path, "positions");
+        if self.pos_i == self.i + 1 {
+            // (read again)
+            self.pos_at = self.last_pos_at;
+            self.pos_i = self.i;
+        }
+        while self.pos_i < self.i {
+            for _ in 0..self.freqs[self.pos_i] {
+                get_vint(b, &mut self.pos_at).ok_or_else(bad)?;
+            }
+            self.pos_i += 1;
+        }
+        self.last_pos_at = self.pos_at;
+        let mut p = 0u32;
+        for k in 0..self.freqs[self.i] {
+            let v = get_vint(b, &mut self.pos_at).ok_or_else(bad)? as u32;
+            p = if k == 0 { v } else { p.wrapping_add(v) };
+            out.push(p);
+        }
+        self.pos_i += 1;
+        Ok(())
+    }
+
+    /// The encoded positions of the current document (as [`encode_positions`] wrote them).
+    pub fn raw_positions(&mut self) -> EsResult<&'a [u8]> {
+        if self.doc == NO_MORE {
+            return Ok(&[]);
+        }
+        let b = self.b;
+        let bad = || corrupt(&self.f.path, "positions");
+        if self.pos_i == self.i + 1 {
+            self.pos_at = self.last_pos_at;
+            self.pos_i = self.i;
+        }
+        while self.pos_i < self.i {
+            for _ in 0..self.freqs[self.pos_i] {
+                get_vint(b, &mut self.pos_at).ok_or_else(bad)?;
+            }
+            self.pos_i += 1;
+        }
+        let start = self.pos_at;
+        for _ in 0..self.freqs[self.i] {
+            get_vint(b, &mut self.pos_at).ok_or_else(bad)?;
+        }
+        self.last_pos_at = start;
+        self.pos_i += 1;
+        Ok(&b[start..self.pos_at])
+    }
+
+    /// Number of postings blocks (1 for a term without skip table).
+    pub fn blocks(&self) -> usize {
+        self.nb
+    }
+
+    /// The block the cursor is in.
+    pub fn block(&self) -> usize {
+        self.blk
+    }
+
+    /// (last doc, maximum frequency, minimum norm) of block `k`.
+    #[inline]
+    pub fn block_info(&self, k: usize) -> (u32, u32, u8) {
+        if !self.blocked {
+            return (self.docs[self.n.max(1) - 1], self.one_max_freq, self.one_min_norm);
+        }
+        let e = self.skip_at + k * SKIP_BYTES;
+        (rd_u32(self.b, e), rd_u32(self.b, e + 16), self.b[e + 20])
+    }
+
+    /// Adds the current and all later documents to `out` (the cursor ends exhausted).
+    pub fn add_all(&mut self, out: &mut Vec<u32>) {
+        while self.doc != NO_MORE {
+            out.extend_from_slice(&self.docs[self.i..self.n]);
+            self.i = self.n - 1;
+            self.next();
+        }
+    }
+}

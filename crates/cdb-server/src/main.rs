@@ -81,6 +81,7 @@ mod suggest;
 mod tasks;
 mod templates;
 mod text;
+mod textfmt;
 mod thai;
 mod tz;
 mod uax29;

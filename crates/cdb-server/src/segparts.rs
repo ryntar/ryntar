@@ -21,7 +21,7 @@
 //! - [`VectorsPart`]: the vector file `{base}.vec` (`vectors.rs`).
 //! - [`MultiPart`]: the multi-valued column files `{base}.{tag}mv{col}` (`multival.rs`).
 //! - [`VixPart`](crate::vixpart::VixPart): the value indexes `{base}.{tag}vx{col}` (`vix.rs`, `vixpart.rs`).
-//! - [`TextPart`]: the text indexes `{base}.{tag}tx{col}c` (`text.rs`), built on first use and after merges.
+//! - [`TextPart`]: the text indexes `{base}.{tag}tx{col}c` (`text.rs`, `textfmt.rs`), built at flush and merged.
 //!
 //! `_source` (`.src`) and the columns (`.seg`) stay in `index.rs`: the multi-value structures are computed while
 //! the columns are written (they share the keyword dictionaries), and the parts receive them ready-made.
@@ -583,10 +583,13 @@ impl SegPart for MultiPart {
     }
 }
 
-/// Text indexes: `{base}.{tag}tx{col}c` per `text` field (`text.rs`). Not written at flush: a text index is
-/// built from `_source` on the first query that needs it (`Seg::text_field`), and for a merged segment right
-/// after the merge ([`Rebuild::Merged`], ADR-0031). The build writes temporary files next to the index
-/// (`….tx{col}c.*.tmp`); dropping the segment removes those too.
+/// Text indexes: `{base}.{tag}tx{col}c` per `text` field (`text.rs`, format v3 in `textfmt.rs`). Written at
+/// flush from the batch's documents (plan 6.2) and at a merge from the sources' indexes (6.3: postings mapped
+/// through the row map). What neither wrote (a merge with an index sort, a source whose index is missing or of
+/// the older format v2) is built from `_source`: for a merged segment right after the merge
+/// ([`Rebuild::Merged`], ADR-0031), otherwise on the first query that needs it (`Seg::text_field`; a v2 file
+/// is rebuilt in place then). The build writes temporary files next to the index (`….tx{col}c.*.tmp`);
+/// dropping the segment removes those too.
 pub struct TextPart;
 
 impl SegPart for TextPart {
@@ -618,12 +621,14 @@ impl SegPart for TextPart {
         out
     }
 
-    fn build(&self, _cx: &BuildCx<'_>) -> EsResult<PartOut> {
+    fn build(&self, cx: &BuildCx<'_>) -> EsResult<PartOut> {
+        crate::text::build_at_flush(cx)?;
         Ok(PartOut::default())
     }
 
-    fn merge(&self, _cx: &MergeCx<'_>) -> EsResult<PartOut> {
-        // derived from `_source` of the merged segment by `rebuild` (`Rebuild::Merged`)
+    fn merge(&self, cx: &MergeCx<'_>) -> EsResult<PartOut> {
+        // (fields left out are derived from `_source` of the merged segment by `rebuild`)
+        crate::text::merge_indexes(cx)?;
         Ok(PartOut::default())
     }
 

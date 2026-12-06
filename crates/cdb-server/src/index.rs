@@ -969,7 +969,7 @@ impl Seg {
         })
     }
 
-    fn text_path(&self, col: u32) -> String {
+    pub(crate) fn text_path(&self, col: u32) -> String {
         seg_file(&self.base, self.child.as_deref(), &format!("tx{col}c"))
     }
 
@@ -4291,6 +4291,29 @@ impl Catalog {
 }
 
 /// Values by dotted path; keys in the source can be either nested objects or "a.b".
+/// The values a text field takes from a document whose `_source` is `v` (in the table of nested objects
+/// `child`): what `Seg::text_values` reads for its own path and for every field that copies into it, as the
+/// index build from `_source` (`Seg::build_text`) takes them.
+pub(crate) fn text_values_in(child: Option<&ChildOf>, f: &FieldDef, v: &J) -> Option<Vec<String>> {
+    let get = |path: &str| -> Option<Vec<String>> {
+        let path = match child {
+            None => path,
+            Some(c) => path.strip_prefix(c.path.as_str()).and_then(|p| p.strip_prefix('.'))?,
+        };
+        let mut out = Vec::new();
+        let parts: Vec<&str> = path.split('.').collect();
+        collect_path(v, &parts, &mut out);
+        (!out.is_empty()).then_some(out)
+    };
+    let mut values = get(&f.source_path);
+    for source in &f.copy_from {
+        if let Some(more) = get(source) {
+            values.get_or_insert_with(Vec::new).extend(more);
+        }
+    }
+    values
+}
+
 fn collect_path(v: &J, parts: &[&str], out: &mut Vec<String>) {
     if parts.is_empty() {
         match v {
