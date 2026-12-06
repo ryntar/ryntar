@@ -8,7 +8,7 @@ use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 pub trait StorageWrite: Send {
     fn write_all(&mut self, buf: &[u8]) -> Result<()>;
@@ -21,6 +21,25 @@ pub trait ReadAt: Send + Sync {
     fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>>;
 }
 
+/// Read-only view of a whole immutable file: either a real file mapping (`LocalFs`) or an owned buffer.
+/// The bytes stay valid while the `Arc` is alive, even after the path is renamed or deleted.
+pub trait Mapped: Send + Sync {
+    fn bytes(&self) -> &[u8];
+}
+impl Mapped for Vec<u8> {
+    fn bytes(&self) -> &[u8] {
+        self
+    }
+}
+
+/// Access pattern hint for a file mapping (`madvise`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Advice {
+    #[default]
+    Random,
+    Sequential,
+}
+
 pub trait Storage: Send + Sync + 'static {
     /// Open an immutable file for repeated reads. `None` — the storage provides no separate handle,
     /// the reader will call `read_at(path, ..)`.
@@ -31,6 +50,11 @@ pub trait Storage: Send + Sync + 'static {
     fn read_all(&self, path: &str) -> Result<Vec<u8>> {
         let n = self.size(path)?;
         self.read_at(path, 0, n as usize)
+    }
+    /// Map a whole immutable file for zero-copy reads. The default reads the file into an owned buffer
+    /// (through `read_all`, so wrappers such as `FaultyStorage` still inject their faults).
+    fn map(&self, path: &str) -> Result<Arc<dyn Mapped>> {
+        Ok(Arc::new(self.read_all(path)?))
     }
     fn size(&self, path: &str) -> Result<u64>;
     fn exists(&self, path: &str) -> Result<bool>;
@@ -73,6 +97,51 @@ struct Mapping {
 // access from different threads is read-only.
 unsafe impl Send for Mapping {}
 unsafe impl Sync for Mapping {}
+impl Mapping {
+    /// Map `len` bytes of `file` read-only (`flags`: MAP_SHARED or MAP_PRIVATE); a zero-length file gets an empty
+    /// mapping without `mmap`.
+    fn new(file: &File, len: usize, flags: libc::c_int, what: &Path) -> Result<Mapping> {
+        if len == 0 {
+            return Ok(Mapping {
+                ptr: std::ptr::null_mut(),
+                len: 0,
+            });
+        }
+        use std::os::fd::AsRawFd;
+        // SAFETY: fd is valid for the duration of the call; we map len bytes of an existing file read-only.
+        // Segment files are immutable after publication, so the content under the mapping does not change.
+        let ptr = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, flags, file.as_raw_fd(), 0) };
+        if ptr == libc::MAP_FAILED {
+            return Err(Error::io(
+                format!("mmap {}", what.display()),
+                std::io::Error::last_os_error(),
+            ));
+        }
+        Ok(Mapping { ptr, len })
+    }
+    fn advise(&self, advice: Advice) {
+        if self.len == 0 {
+            return;
+        }
+        let a = match advice {
+            Advice::Random => libc::MADV_RANDOM,
+            Advice::Sequential => libc::MADV_SEQUENTIAL,
+        };
+        // SAFETY: ptr/len describe a live mapping owned by self; madvise is only a hint and does not
+        // change its contents or validity. A failure is ignored.
+        unsafe { libc::madvise(self.ptr, self.len, a) };
+    }
+}
+impl Mapped for Mapping {
+    fn bytes(&self) -> &[u8] {
+        if self.len == 0 {
+            return &[];
+        }
+        // SAFETY: ptr/len come from a successful PROT_READ mmap that stays mapped until self is dropped;
+        // the returned slice borrows self, and the underlying file is never modified in place.
+        unsafe { std::slice::from_raw_parts(self.ptr as *const u8, self.len) }
+    }
+}
 impl Drop for Mapping {
     fn drop(&mut self) {
         if self.len > 0 {
@@ -92,6 +161,15 @@ pub struct LocalFs {
     mmap: bool,
     durable: bool,
     handles: RwLock<HashMap<String, Arc<Handle>>>,
+    /// Mappings handed out by `map`, shared per path while any `Arc` is alive.
+    maps: Mutex<MapCache>,
+}
+
+#[derive(Default)]
+struct MapCache {
+    live: HashMap<String, Weak<Mapping>>,
+    /// Size at which dead entries are pruned next.
+    prune_at: usize,
 }
 
 impl LocalFs {
@@ -107,6 +185,7 @@ impl LocalFs {
             mmap,
             durable,
             handles: RwLock::new(HashMap::new()),
+            maps: Mutex::new(MapCache::default()),
         })
     }
     pub fn root(&self) -> &Path {
@@ -122,6 +201,49 @@ impl LocalFs {
         if let Ok(mut h) = self.handles.write() {
             h.remove(path);
         }
+        if let Ok(mut m) = self.maps.lock() {
+            m.live.remove(path);
+        }
+    }
+
+    /// `Storage::map` with an access pattern hint. The hint is applied when the mapping is created; a mapping
+    /// already shared for this path is returned as is.
+    pub fn map_with(&self, path: &str, advice: Advice) -> Result<Arc<dyn Mapped>> {
+        Ok(self.mapping(path, advice)?)
+    }
+
+    fn mapping(&self, path: &str, advice: Advice) -> Result<Arc<Mapping>> {
+        let lock = || {
+            self.maps
+                .lock()
+                .map_err(|_| Error::Unavailable("map cache lock poisoned".into()))
+        };
+        if let Some(m) = lock()?.live.get(path).and_then(Weak::upgrade) {
+            return Ok(m);
+        }
+        // created outside the lock: mmap of a large file is slow
+        let full = self.full(path)?;
+        let file = File::open(&full).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                Error::NotFound(format!("file {path}"))
+            } else {
+                Error::io(format!("open {}", full.display()), e)
+            }
+        })?;
+        let len = io_ctx!(file.metadata(), "stat {}", full.display())?.len();
+        let len = usize::try_from(len).map_err(|_| Error::corrupt(format!("{path}: too large to map ({len})")))?;
+        let m = Arc::new(Mapping::new(&file, len, libc::MAP_SHARED, &full)?);
+        m.advise(advice);
+        let mut c = lock()?;
+        if let Some(other) = c.live.get(path).and_then(Weak::upgrade) {
+            return Ok(other); // a concurrent caller won; ours is unmapped on drop
+        }
+        c.live.insert(path.to_string(), Arc::downgrade(&m));
+        if c.live.len() >= c.prune_at {
+            c.live.retain(|_, w| w.strong_count() > 0);
+            c.prune_at = (c.live.len() * 2).max(64);
+        }
+        Ok(m)
     }
     fn handle(&self, path: &str) -> Result<Arc<Handle>> {
         if let Some(h) = self.handles.read().ok().and_then(|m| m.get(path).cloned()) {
@@ -145,33 +267,7 @@ impl LocalFs {
         })?;
         let h = if self.mmap {
             let len = io_ctx!(file.metadata(), "stat {}", full.display())?.len() as usize;
-            if len == 0 {
-                Handle::Map(Mapping {
-                    ptr: std::ptr::null_mut(),
-                    len: 0,
-                })
-            } else {
-                use std::os::fd::AsRawFd;
-                // SAFETY: fd is valid for the duration of the call; we map len bytes of an existing file read-only.
-                // Segment files are immutable after publication, so the content under the mapping does not change.
-                let ptr = unsafe {
-                    libc::mmap(
-                        std::ptr::null_mut(),
-                        len,
-                        libc::PROT_READ,
-                        libc::MAP_PRIVATE,
-                        file.as_raw_fd(),
-                        0,
-                    )
-                };
-                if ptr == libc::MAP_FAILED {
-                    return Err(Error::io(
-                        format!("mmap {}", full.display()),
-                        std::io::Error::last_os_error(),
-                    ));
-                }
-                Handle::Map(Mapping { ptr, len })
-            }
+            Handle::Map(Mapping::new(&file, len, libc::MAP_PRIVATE, &full)?)
         } else {
             Handle::File(file)
         };
@@ -222,15 +318,10 @@ impl LocalFile {
             }
             Handle::Map(m) => {
                 let end = (offset as usize).checked_add(len).filter(|e| *e <= m.len);
-                let Some(_) = end else {
+                let Some(end) = end else {
                     return Err(Error::corrupt(format!("{path}: read past end ({offset}+{len})")));
                 };
-                if len > 0 {
-                    // SAFETY: [offset, offset+len) is checked to lie within the mapping of length m.len;
-                    // the mapping is alive as long as the Arc<Handle> is alive.
-                    let src = unsafe { std::slice::from_raw_parts((m.ptr as *const u8).add(offset as usize), len) };
-                    buf.copy_from_slice(src);
-                }
+                buf.copy_from_slice(&m.bytes()[offset as usize..end]);
             }
         }
         METRICS.bytes_read_total.add(len as u64);
@@ -279,6 +370,10 @@ impl Storage for LocalFs {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(Error::NotFound(format!("file {path}"))),
             Err(e) => Err(Error::io(format!("read {}", full.display()), e)),
         }
+    }
+    /// A real read-only mapping (independent of the `mmap` read mode), `MADV_RANDOM`; see `map_with`.
+    fn map(&self, path: &str) -> Result<Arc<dyn Mapped>> {
+        self.map_with(path, Advice::Random)
     }
     fn size(&self, path: &str) -> Result<u64> {
         let full = self.full(path)?;
@@ -729,6 +824,87 @@ mod tests {
             assert_eq!(fs.read_all("empty").unwrap(), b"");
             std::fs::remove_dir_all(&d).unwrap();
         }
+    }
+
+    #[test]
+    fn map_equals_read_all() {
+        let data: Vec<u8> = (0..100_000u32).map(|i| (i * 31 % 251) as u8).collect();
+        let mem = MemStorage::new();
+        mem.put("f", &data).unwrap();
+        assert_eq!(mem.map("f").unwrap().bytes(), &data[..]);
+        assert!(matches!(mem.map("nope"), Err(Error::NotFound(_))));
+        for mmap in [false, true] {
+            let d = tmp(if mmap { "map-mmap" } else { "map-pread" });
+            let fs = LocalFs::with_options(&d, mmap, false).unwrap();
+            fs.put("a/f", &data).unwrap();
+            assert_eq!(fs.map("a/f").unwrap().bytes(), &fs.read_all("a/f").unwrap()[..]);
+            let seq = fs.map_with("a/f", Advice::Sequential).unwrap();
+            assert_eq!(seq.bytes(), &data[..]);
+            assert!(matches!(fs.map("a/nope"), Err(Error::NotFound(_))));
+            assert!(fs.map("../etc/passwd").is_err());
+            fs.put("empty", b"").unwrap();
+            assert_eq!(fs.map("empty").unwrap().bytes(), b"");
+            assert_eq!(mem.map("f").unwrap().bytes().len(), data.len());
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+        mem.put("empty", b"").unwrap();
+        assert_eq!(mem.map("empty").unwrap().bytes(), b"");
+    }
+
+    #[test]
+    fn map_survives_rename_and_delete() {
+        let d = tmp("map-survive");
+        let fs = LocalFs::with_options(&d, false, false).unwrap();
+        fs.put_atomic("seg", b"immutable bytes").unwrap();
+        let m = fs.map("seg").unwrap();
+        fs.rename("seg", "seg2").unwrap();
+        assert_eq!(m.bytes(), b"immutable bytes");
+        // the old path is gone; the new path maps the same content
+        assert!(fs.map("seg").is_err());
+        assert_eq!(fs.map("seg2").unwrap().bytes(), b"immutable bytes");
+        fs.delete("seg2").unwrap();
+        assert_eq!(m.bytes(), b"immutable bytes");
+        // a new file at a path whose mapping was forgotten is mapped afresh
+        fs.put("seg2", b"other").unwrap();
+        assert_eq!(fs.map("seg2").unwrap().bytes(), b"other");
+        assert_eq!(m.bytes(), b"immutable bytes");
+        drop(m);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn map_is_shared_per_path() {
+        let d = tmp("map-shared");
+        let fs = LocalFs::with_options(&d, false, false).unwrap();
+        fs.put("x", b"0123456789").unwrap();
+        let a = fs.map("x").unwrap();
+        let b = fs.map_with("x", Advice::Sequential).unwrap();
+        assert!(
+            std::ptr::eq(a.bytes().as_ptr(), b.bytes().as_ptr()),
+            "one mapping per path"
+        );
+        assert!(Arc::ptr_eq(
+            &fs.mapping("x", Advice::Random).unwrap(),
+            &fs.mapping("x", Advice::Random).unwrap()
+        ));
+        drop((a, b));
+        // all Arcs dropped: the cache entry is dead and a new mapping is created
+        assert!(fs.maps.lock().unwrap().live.get("x").unwrap().upgrade().is_none());
+        assert_eq!(fs.map("x").unwrap().bytes(), b"0123456789");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn faulty_storage_map_injects_faults() {
+        let mem = Arc::new(MemStorage::new());
+        mem.put("f", b"0123456789").unwrap();
+        let f = FaultyStorage::new(mem, 1 << 20);
+        assert_eq!(f.map("f").unwrap().bytes(), b"0123456789");
+        f.corrupt_every(1);
+        assert_ne!(f.map("f").unwrap().bytes(), b"0123456789");
+        f.corrupt_every(0);
+        f.fail_reads_after(0);
+        assert!(matches!(f.map("f"), Err(Error::Io { .. })));
     }
 
     #[test]

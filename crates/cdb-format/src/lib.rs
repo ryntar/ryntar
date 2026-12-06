@@ -4,8 +4,9 @@ pub mod manifest;
 pub mod segment;
 pub mod storage;
 pub mod strvec;
+pub mod view;
 
 pub use cache::BlockCache;
 pub use segment::{ColType, KeywordOpts, SegmentReader, SegmentWriter, WriteOpts};
-pub use storage::{FaultyStorage, LocalFs, MemStorage, Storage, StorageWrite};
+pub use storage::{Advice, FaultyStorage, LocalFs, Mapped, MemStorage, Storage, StorageWrite};
 pub use strvec::StrVec;
