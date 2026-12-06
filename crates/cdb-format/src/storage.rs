@@ -62,6 +62,12 @@ pub trait Storage: Send + Sync + 'static {
     fn create(&self, path: &str) -> Result<Box<dyn StorageWrite>>;
     /// Atomically rename with replacement.
     fn rename(&self, from: &str, to: &str) -> Result<()>;
+    /// Like [`Storage::rename`], without making the new directory entry durable by itself: for files that only
+    /// become reachable through a later durable rename in the same directory (the files of a segment, published
+    /// by the shard manifest), which syncs the directory for all of them at once.
+    fn rename_unsynced(&self, from: &str, to: &str) -> Result<()> {
+        self.rename(from, to)
+    }
     fn delete(&self, path: &str) -> Result<()>;
     /// All files under a directory prefix (recursively), paths relative to the storage root.
     fn list(&self, dir: &str) -> Result<Vec<String>>;
@@ -415,6 +421,16 @@ impl Storage for LocalFs {
                 }
             }
         }
+        Ok(())
+    }
+    fn rename_unsynced(&self, from: &str, to: &str) -> Result<()> {
+        let (f, t) = (self.full(from)?, self.full(to)?);
+        if let Some(p) = t.parent() {
+            io_ctx!(std::fs::create_dir_all(p), "mkdir {}", p.display())?;
+        }
+        self.forget(from);
+        self.forget(to);
+        io_ctx!(std::fs::rename(&f, &t), "rename {} -> {}", f.display(), t.display())?;
         Ok(())
     }
     fn delete(&self, path: &str) -> Result<()> {

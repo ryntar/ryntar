@@ -475,7 +475,9 @@ impl VxWriter {
         if let Some(o) = s.out.take() {
             o.finish()?;
         }
-        self.storage.rename(&self.tmp, &self.path)?;
+        // (the file is fsynced by `finish`; its directory entry becomes durable with the next synced rename in
+        // the directory: for a segment's file, the shard manifest that publishes the segment)
+        self.storage.rename_unsynced(&self.tmp, &self.path)?;
         Ok(())
     }
 }

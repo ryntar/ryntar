@@ -3090,10 +3090,19 @@ impl Index {
     }
 
     fn refresh_shard(&self, shard: &Shard) -> EsResult<()> {
-        let mut w = shard.lock_settled()?;
+        let w = shard.lock_settled()?;
         if !w.dirty {
             return Ok(());
         }
+        // the buffer is built into a segment without the shard lock (bulk requests go on meanwhile); what arrives
+        // during the build is written under the lock below, so everything acknowledged before the refresh is in
+        // the published segments
+        if !w.pending.is_empty() && w.base < u32::MAX / 2 {
+            self.flush_unlocked(shard, w)?;
+        } else {
+            drop(w);
+        }
+        let mut w = shard.lock_settled()?;
         self.flush_locked(&mut w, shard.id)?;
         let published = w.next_seq.saturating_sub(1);
         // (the buffered state is cleared only once the manifest is written: a storage error keeps it)

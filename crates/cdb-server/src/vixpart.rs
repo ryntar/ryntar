@@ -13,10 +13,12 @@
 //! the column writer stored them; dictionary codes are not handed out by the column writer (it assigns the
 //! rank of each value among the distinct values of the column plus the further values of multi-valued rows),
 //! so they are read back from the column just written and from the multi-value structure of the batch, which
-//! holds codes of the same dictionary. The pairs of one column at a time go through a sorter that keeps at
-//! most 64 MB in memory and spills sorted runs to temporary files beyond that.
+//! holds codes of the same dictionary. The columns are built in parallel on the global thread pool, each
+//! through a sorter that keeps at most 32 MB in memory and spills sorted runs to temporary files beyond that.
+//! Files are fsynced and renamed into place without a directory sync of their own: the shard manifest that
+//! publishes the segment syncs the directory.
 //!
-//! Merge: a k-way merge of the sources' indexes by key, with rows renumbered through the merge's `RowMap`
+//! Merge: per column (columns in parallel), a k-way merge of the sources' indexes by key, with rows renumbered through the merge's `RowMap`
 //! (dropped rows left out). Dictionary codes are translated per source by a remap computed here: the column
 //! merge (`Index::merge_rows`) rebuilds the merged dictionary from strings and keeps no remap, so each source's
 //! sorted dictionary is walked against the merged segment's sorted dictionary (one pass each, `u32` per source
@@ -51,9 +53,9 @@ use std::sync::{Arc, Mutex};
 /// The value indexes a segment has opened, by column (`None`: the segment has no index of that column).
 pub type VixCache = Mutex<HashMap<u32, Option<Arc<ValueIndex>>>>;
 
-/// Entries the sorter keeps in memory before it spills a sorted run (16 bytes each, twice for the radix sort:
-/// 64 MB).
-static SPILL_ENTRIES: AtomicUsize = AtomicUsize::new((32 << 20) / 16);
+/// Entries a sorter keeps in memory before it spills a sorted run (16 bytes each, twice for the radix sort:
+/// 32 MB; columns are built in parallel, one sorter per column in flight).
+static SPILL_ENTRIES: AtomicUsize = AtomicUsize::new((16 << 20) / 16);
 
 /// Rows of one key gathered in a vector before they move to a bitmap (non-monotone merges).
 const GROUP_VEC: usize = 1 << 16;
@@ -843,10 +845,12 @@ impl SegPart for VixPart {
         }
         #[cfg(test)]
         let _t = Timed::new();
-        // one column at a time: the sorter holds one column's pairs (at most 64 MB, spilled beyond)
-        for (col, kind) in columns(cx.defs, cx.reader) {
-            self.build_col(cx, col, kind)?;
-        }
+        // the columns in parallel on the global pool (the flush holds the shard lock: bulk requests wait for
+        // it); each sorter holds at most `SPILL_ENTRIES` pairs and spills beyond
+        use rayon::prelude::*;
+        columns(cx.defs, cx.reader)
+            .par_iter()
+            .try_for_each(|&(col, kind)| self.build_col(cx, col, kind))?;
         Ok(PartOut::default())
     }
 
@@ -856,9 +860,12 @@ impl SegPart for VixPart {
         }
         #[cfg(test)]
         let _t = Timed::new();
-        for (col, kind) in columns(cx.defs, cx.reader) {
-            merge_col(cx, col, kind)?;
-        }
+        // the columns in parallel; the row map is built once, before
+        use rayon::prelude::*;
+        cx.row_map();
+        columns(cx.defs, cx.reader)
+            .par_iter()
+            .try_for_each(|&(col, kind)| merge_col(cx, col, kind))?;
         Ok(PartOut::default())
     }
 
