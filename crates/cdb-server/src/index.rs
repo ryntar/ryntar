@@ -5470,3 +5470,76 @@ mod audit_value_tests {
         assert_eq!(parse_date_as(&serde_json::json!(i64::MAX / 10), "epoch_second"), None);
     }
 }
+
+#[cfg(test)]
+mod layout_size_tests {
+    use super::*;
+
+    /// Sizes of the id file, the `_id` column and `_source` of existing segments in the old layout against the
+    /// layout written now, without changing them (the new files go to memory). `RYNTAR_SIZE_BASES`: absolute
+    /// segment paths without extension, comma-separated. `cargo test -p cdb-server layout_sizes -- --ignored
+    /// --nocapture`
+    #[test]
+    #[ignore]
+    fn layout_sizes() {
+        let Ok(list) = std::env::var("RYNTAR_SIZE_BASES") else { return };
+        let mem: Arc<dyn Storage> = Arc::new(cdb_format::storage::MemStorage::new());
+        let mut tot = [0u64; 7];
+        for full in list.split(',').filter(|s| !s.is_empty()) {
+            let (dir, name) = full.rsplit_once('/').expect("path");
+            let st: Arc<dyn Storage> = Arc::new(cdb_format::storage::LocalFs::new(dir).expect("dir"));
+            let f = |ext: &str| format!("{name}.{ext}");
+            let raw = st.read_all(&f("meta")).expect("meta");
+            let (m, ..) = decode_meta_r(&raw, name).expect("meta");
+            let rows = m.rows;
+            // ids
+            let idt = crate::idtable::IdTable::open(st.clone(), &f("ids")).expect("ids");
+            let (ids, vers) = (idt.all_ids().expect("ids"), idt.all_vers().expect("vers"));
+            crate::idtable::write(&*mem, "x.ids", &ids, &vers).expect("write");
+            let (old_ids, new_ids) = (st.size(&f("ids")).expect("size"), mem.size("x.ids").expect("size"));
+            // the `_id` column: written first, it ends where the first block of another column starts
+            let cache = BlockCache::unbounded(64 << 20);
+            let reader = SegmentReader::open(st.clone(), &f("seg"), cache.clone()).expect("seg");
+            let next = reader
+                .column_ids()
+                .filter(|&c| c != 0)
+                .filter_map(|c| reader.column(c).ok().flatten())
+                .filter_map(|c| c.blocks.iter().map(|b| b.off).min())
+                .min()
+                .unwrap_or(0);
+            let col0 = reader.column(0).ok().flatten().map_or(0, |c| next.saturating_sub(c.blocks[0].off));
+            // `_source`: every document packed again
+            let src = SrcFile::open(&*st, &f("src"), m.src_blocks, rows).expect("src");
+            let mut w = SrcWriter::create(&*mem, "x.src", false).expect("create");
+            let mut raw_bytes = 0u64;
+            for b in 0..src.blocks() {
+                let data = compress::unwrap(src.stored(b).expect("block")).expect("lz4");
+                let mut r = cdb_codec::Rd::new(&data);
+                let cnt = r.u32().expect("count") as usize;
+                let offs: Vec<u32> = (0..=cnt).map(|_| r.u32().expect("offset")).collect();
+                let docs = r.rest();
+                for i in 0..cnt {
+                    let d = &docs[offs[i] as usize..offs[i + 1] as usize];
+                    raw_bytes += d.len() as u64;
+                    w.push(d).expect("push");
+                }
+            }
+            w.finish().expect("finish");
+            let (old_src, new_src) = (st.size(&f("src")).expect("size"), mem.size("x.src").expect("size"));
+            let seg = st.size(&f("seg")).expect("size");
+            eprintln!(
+                "{name}: {rows} rows; ids {old_ids} -> {new_ids} ({:.1} -> {:.1} B/row); _id column {col0} ({:.1} B/row) \
+                 of .seg {seg}; source raw {raw_bytes}, {old_src} -> {new_src} ({:.3} -> {:.3} of raw)",
+                old_ids as f64 / rows as f64,
+                new_ids as f64 / rows as f64,
+                col0 as f64 / rows as f64,
+                old_src as f64 / raw_bytes as f64,
+                new_src as f64 / raw_bytes as f64,
+            );
+            for (t, v) in tot.iter_mut().zip([rows as u64, old_ids, new_ids, col0, seg, old_src, new_src]) {
+                *t += v;
+            }
+        }
+        eprintln!("total rows, ids old/new, _id column, .seg, src old/new: {tot:?}");
+    }
+}
