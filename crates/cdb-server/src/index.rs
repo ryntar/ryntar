@@ -469,6 +469,264 @@ pub struct SrcBlock {
     data: Vec<u8>,
 }
 
+/// Tests: uuids of indexes whose segments are written in the layout from before id file version 2 (an `_id`
+/// column, id file version 1, the `_source` block directory in the meta file, LZ4 blocks of 32 documents), to
+/// test that such segments still open, answer and merge.
+#[cfg(test)]
+pub(crate) static LEGACY_LAYOUT: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Whether the segment at `base` is written in the old layout (tests only).
+pub(crate) fn legacy_layout(base: &str) -> bool {
+    #[cfg(test)]
+    {
+        let l = LEGACY_LAYOUT.lock().unwrap_or_else(|p| p.into_inner());
+        l.iter().any(|u| base.starts_with(u.as_str()))
+    }
+    #[cfg(not(test))]
+    {
+        let _ = base;
+        false
+    }
+}
+
+/// Documents per `_source` block at most.
+const SRC_BLOCK_DOCS: usize = 128;
+/// A `_source` block is closed once its documents reach this many bytes.
+const SRC_BLOCK_BYTES: usize = 64 * 1024;
+/// Compression of the `_source` blocks written now (blocks of older segments keep theirs: the codec is in each
+/// block's header).
+const SRC_CODEC: Compression = Compression::Zstd;
+/// Last 8 bytes of a `.src` file whose block directory is in its tail.
+const SRC_MAGIC: &[u8; 8] = b"RSRC0002";
+
+/// Where the `_source` blocks of a segment are.
+enum SrcDir {
+    /// segments written before the directory moved into the file: (offset, length, first row) per block, from
+    /// the meta file
+    Meta(Vec<(u64, u32, u32)>),
+    /// the tail of the `.src` file: `offsets (blocks + 1) × u64 | first rows blocks × u32 | blocks u64 | magic`
+    Tail { nb: usize, offs_at: usize, firsts_at: usize },
+}
+
+/// The `.src` file of a segment, mapped, with its block directory. A block, decompressed, is `count u32 |
+/// offsets (count + 1) × u32 | documents`.
+pub struct SrcFile {
+    map: Arc<dyn cdb_format::storage::Mapped>,
+    dir: SrcDir,
+    rows: u32,
+}
+
+impl SrcFile {
+    /// Opens `.src` with the directory of the meta file (`meta`, empty for files that carry their own).
+    fn open(storage: &dyn Storage, path: &str, meta: Vec<(u64, u32, u32)>, rows: u32) -> EsResult<SrcFile> {
+        let map = storage.map(path)?;
+        let b = map.bytes();
+        let bad = || EsError::new(500, "exception", format!("{path}: corrupt source block directory"));
+        let dir = if meta.is_empty() && b.len() >= 16 && &b[b.len() - 8..] == SRC_MAGIC {
+            let nb = u64::from_le_bytes(b[b.len() - 16..b.len() - 8].try_into().unwrap_or_default()) as usize;
+            let tail = nb
+                .checked_mul(12)
+                .and_then(|x| x.checked_add(8 + 16))
+                .filter(|&t| t <= b.len())
+                .ok_or_else(bad)?;
+            let offs_at = b.len() - tail;
+            SrcDir::Tail {
+                nb,
+                offs_at,
+                firsts_at: offs_at + (nb + 1) * 8,
+            }
+        } else {
+            SrcDir::Meta(meta)
+        };
+        let f = SrcFile { map, dir, rows };
+        if let SrcDir::Tail { nb, offs_at, .. } = f.dir {
+            let end = f.off(nb);
+            if end as usize > offs_at || (0..nb).any(|i| f.off(i) > f.off(i + 1)) {
+                return Err(bad());
+            }
+        }
+        Ok(f)
+    }
+
+    fn off(&self, i: usize) -> u64 {
+        let SrcDir::Tail { offs_at, .. } = self.dir else { return 0 };
+        let at = offs_at + i * 8;
+        self.map
+            .bytes()
+            .get(at..at + 8)
+            .map_or(0, |x| u64::from_le_bytes(x.try_into().unwrap_or_default()))
+    }
+
+    fn first(&self, i: usize) -> u32 {
+        match &self.dir {
+            SrcDir::Meta(v) => v.get(i).map_or(0, |b| b.2),
+            SrcDir::Tail { firsts_at, .. } => {
+                let at = firsts_at + i * 4;
+                self.map
+                    .bytes()
+                    .get(at..at + 4)
+                    .map_or(0, |x| u32::from_le_bytes(x.try_into().unwrap_or_default()))
+            }
+        }
+    }
+
+    /// Number of blocks.
+    pub fn blocks(&self) -> usize {
+        match &self.dir {
+            SrcDir::Meta(v) => v.len(),
+            SrcDir::Tail { nb, .. } => *nb,
+        }
+    }
+
+    /// The rows of block `i`.
+    pub fn block_rows(&self, i: usize) -> std::ops::Range<u32> {
+        let end = if i + 1 < self.blocks() { self.first(i + 1) } else { self.rows };
+        self.first(i)..end
+    }
+
+    /// The block that holds `row`.
+    pub fn block_of(&self, row: u32) -> usize {
+        let (mut lo, mut hi) = (0, self.blocks());
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if self.first(mid) <= row {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo.saturating_sub(1)
+    }
+
+    /// Block `i` as stored (compressed).
+    fn stored(&self, i: usize) -> Option<&[u8]> {
+        let (off, len) = match &self.dir {
+            SrcDir::Meta(v) => v.get(i).map(|b| (b.0 as usize, b.1 as usize))?,
+            SrcDir::Tail { nb, .. } => {
+                if i >= *nb {
+                    return None;
+                }
+                (self.off(i) as usize, (self.off(i + 1) - self.off(i)) as usize)
+            }
+        };
+        self.map.bytes().get(off..off + len)
+    }
+
+    /// Whether the blocks were written with the current layout (a merge copies those as they are).
+    fn current(&self) -> bool {
+        matches!(self.dir, SrcDir::Tail { .. })
+    }
+}
+
+/// Writes the `.src` file of a segment: documents in row order, packed into blocks, or whole blocks of
+/// another segment copied as they are.
+struct SrcWriter {
+    w: Box<dyn cdb_format::storage::StorageWrite>,
+    /// the old layout (tests): blocks of 32 documents / 32 KB in LZ4, the directory goes to the meta file
+    legacy: bool,
+    pos: u64,
+    offs: Vec<u64>,
+    firsts: Vec<u32>,
+    rows: u32,
+    first: u32,
+    lens: Vec<u32>,
+    docs: Vec<u8>,
+}
+
+impl SrcWriter {
+    fn create(storage: &dyn Storage, path: &str, legacy: bool) -> EsResult<SrcWriter> {
+        Ok(SrcWriter {
+            w: storage.create(path)?,
+            legacy,
+            pos: 0,
+            offs: Vec::new(),
+            firsts: Vec::new(),
+            rows: 0,
+            first: 0,
+            lens: Vec::with_capacity(SRC_BLOCK_DOCS),
+            docs: Vec::with_capacity(SRC_BLOCK_BYTES * 2),
+        })
+    }
+
+    fn push(&mut self, doc: &[u8]) -> EsResult<()> {
+        if self.lens.is_empty() {
+            self.first = self.rows;
+        }
+        self.docs.extend_from_slice(doc);
+        self.lens.push(doc.len() as u32);
+        self.rows += 1;
+        let (docs, bytes) = if self.legacy { (32, 32 * 1024) } else { (SRC_BLOCK_DOCS, SRC_BLOCK_BYTES) };
+        if self.lens.len() >= docs || self.docs.len() >= bytes {
+            self.close()?;
+        }
+        Ok(())
+    }
+
+    fn put(&mut self, stored: &[u8], first: u32) -> EsResult<()> {
+        self.w.write_all(stored)?;
+        self.offs.push(self.pos);
+        self.firsts.push(first);
+        self.pos += stored.len() as u64;
+        Ok(())
+    }
+
+    /// Writes the open block.
+    fn close(&mut self) -> EsResult<()> {
+        if self.lens.is_empty() {
+            return Ok(());
+        }
+        let mut raw = Vec::with_capacity(self.docs.len() + self.lens.len() * 4 + 8);
+        raw.extend_from_slice(&(self.lens.len() as u32).to_le_bytes());
+        let mut off = 0u32;
+        raw.extend_from_slice(&off.to_le_bytes());
+        for l in &self.lens {
+            off += l;
+            raw.extend_from_slice(&off.to_le_bytes());
+        }
+        raw.extend_from_slice(&self.docs);
+        let mut stored = Vec::with_capacity(raw.len() / 3);
+        compress::wrap(if self.legacy { Compression::Lz4 } else { SRC_CODEC }, &raw, &mut stored);
+        self.put(&stored, self.first)?;
+        self.lens.clear();
+        self.docs.clear();
+        Ok(())
+    }
+
+    /// Appends a whole stored block of `count` documents.
+    fn copy(&mut self, stored: &[u8], count: u32) -> EsResult<()> {
+        self.close()?;
+        self.put(stored, self.rows)?;
+        self.rows += count;
+        Ok(())
+    }
+
+    /// Writes the directory into the tail of the file (the old layout: returns it for the meta file).
+    fn finish(mut self) -> EsResult<Vec<(u64, u32, u32)>> {
+        self.close()?;
+        if self.legacy {
+            let ends = self.offs.iter().skip(1).chain(std::iter::once(&self.pos));
+            let dir = (self.offs.iter().zip(ends).zip(&self.firsts))
+                .map(|((&a, &b), &f)| (a, (b - a) as u32, f))
+                .collect();
+            self.w.finish()?;
+            return Ok(dir);
+        }
+        let nb = self.firsts.len();
+        let mut tail = Vec::with_capacity((nb + 1) * 8 + nb * 4 + 16);
+        for o in self.offs.iter().chain(std::iter::once(&self.pos)) {
+            tail.extend_from_slice(&o.to_le_bytes());
+        }
+        for f in &self.firsts {
+            tail.extend_from_slice(&f.to_le_bytes());
+        }
+        tail.extend_from_slice(&(nb as u64).to_le_bytes());
+        tail.extend_from_slice(SRC_MAGIC);
+        self.w.write_all(&tail)?;
+        self.w.finish()?;
+        Ok(Vec::new())
+    }
+}
+
 /// Decoded doc values column (lazily, on demand).
 pub enum Dv {
     F {
@@ -557,8 +815,8 @@ pub struct Seg {
     pub reader: Arc<SegmentReader>,
     /// `_id` and (version, seq_no) per row, on disk (`{base}.ids`)
     pub idt: crate::idtable::IdTable,
-    /// (offset, length, first row) of `_source` blocks in the `src_path` file
-    src_blocks: Vec<(u64, u32, u32)>,
+    /// `_source` blocks (`src_path`)
+    pub src: SrcFile,
     src_path: String,
     pub ignored: HashMap<u32, Vec<String>>,
     /// `_routing` of the rows written with one
@@ -885,8 +1143,8 @@ impl Seg {
     /// decodes (or looks up in the cache) each block once, and copies nothing. `memo` must be used with this
     /// segment only.
     pub fn source_in<'m>(&self, row: u32, memo: &'m mut Option<(usize, Arc<SrcBlock>)>) -> EsResult<&'m [u8]> {
-        let bi = self.src_blocks.partition_point(|b| b.2 <= row).saturating_sub(1);
-        let first = self.src_blocks.get(bi).map_or(0, |b| b.2);
+        let bi = self.src.block_of(row);
+        let first = self.src.block_rows(bi).start;
         if !matches!(memo, Some((b, _)) if *b == bi) {
             *memo = Some((bi, self.src_block(bi)?));
         }
@@ -899,12 +1157,8 @@ impl Seg {
         Ok(blk.data.get(s..e).unwrap_or(&[]))
     }
 
-    /// A decoded `_source` block (from the cache, or read and decoded into it).
+    /// A decoded `_source` block (from the cache, or decoded into it).
     fn src_block(&self, bi: usize) -> EsResult<Arc<SrcBlock>> {
-        let (off, len, _) = *self
-            .src_blocks
-            .get(bi)
-            .ok_or_else(|| EsError::new(500, "exception", "source block missing"))?;
         let key = CacheKey {
             file: self.reader.file_id() ^ 0x5352_4300,
             kind: 9,
@@ -914,15 +1168,19 @@ impl Seg {
         let blk = match self.cache.get_as::<SrcBlock>(&key) {
             Some(b) => b,
             None => {
-                let stored = self.storage.read_at(&self.src_path, off, len as usize)?;
-                let raw = compress::unwrap(&stored)?.into_owned();
-                let mut r = cdb_codec::Rd::new(&raw);
+                let stored = self
+                    .src
+                    .stored(bi)
+                    .ok_or_else(|| EsError::new(500, "exception", "source block missing"))?;
+                // (the offsets are moved past the header: the decoded block is kept whole, without a copy)
+                let data = compress::unwrap(stored)?.into_owned();
+                let mut r = cdb_codec::Rd::new(&data);
                 let cnt = r.u32()? as usize;
+                let hdr = (4 + (cnt + 1) * 4) as u32;
                 let mut offs = Vec::with_capacity(cnt + 1);
                 for _ in 0..=cnt {
-                    offs.push(r.u32()?);
+                    offs.push(r.u32()?.saturating_add(hdr));
                 }
-                let data = r.rest().to_vec();
                 let w = data.len() + offs.len() * 4 + 64;
                 let b = Arc::new(SrcBlock { offs, data });
                 self.cache.insert(key, b.clone(), w);
@@ -3308,37 +3566,19 @@ impl Index {
                 compression: Compression::Lz4,
             },
         )?;
-        // the ids and versions of the source segments, read once (nested tables have none)
-        let (src_ids, src_vers) = if child.is_some() {
-            (Vec::new(), Vec::new())
-        } else {
-            let mut a = Vec::with_capacity(segs.len());
-            let mut b = Vec::with_capacity(segs.len());
-            for st in segs {
-                a.push(st.seg.idt.all_ids()?);
-                b.push(st.seg.idt.all_vers()?);
+        // (`_id` is not a column: the id table holds it; segments written before keep an unread column 0)
+        if legacy_layout(base) && child.is_none() {
+            let mut curs: Vec<_> = segs.iter().map(|st| st.seg.idt.cursor()).collect();
+            let mut ids = StrVec::with_capacity(n, n * 16);
+            for &(si, r) in rows {
+                ids.push(curs[si as usize].get(r));
             }
-            (a, b)
-        };
-        let mut ids = StrVec::with_capacity(n, n * 16);
-        for &(si, r) in rows {
-            ids.push(
-                src_ids
-                    .get(si as usize)
-                    .and_then(|v| v.get(r as usize))
-                    .map_or(&b""[..], |id| id.as_bytes()),
-            );
-        }
-        w.write_keyword(
-            0,
-            &ids,
-            None,
-            KeywordOpts {
+            let opts = KeywordOpts {
                 inverted: Some(false),
                 bloom: false,
-            },
-        )?;
-        drop(ids);
+            };
+            w.write_keyword(0, &ids, None, opts)?;
+        }
         let mut multi = MultiCols::new();
         let mut shapes = HashMap::new();
         for d in mapping
@@ -3463,41 +3703,37 @@ impl Index {
             }
         }
         w.finish()?;
-        // _source: blocks of 32 documents / 32 KB, as when building
+        // _source: a block of a source whose rows all come over, in order and together, is copied as it is;
+        // the other documents are packed into new blocks
         let src_path = file("src");
-        let mut sw = self.storage.create(&src_path)?;
-        let mut src_blocks = Vec::new();
-        let mut pos = 0u64;
+        let legacy = legacy_layout(base);
+        let mut sw = SrcWriter::create(&*self.storage, &src_path, legacy)?;
+        let mut memo: Vec<Option<(usize, Arc<SrcBlock>)>> = vec![None; segs.len()];
         let mut i = 0usize;
         while i < n {
-            let first = i;
-            let mut raw_docs: Vec<Arc<[u8]>> = Vec::new();
-            let mut bytes = 0;
-            while i < n && raw_docs.len() < 32 && (bytes < 32 * 1024 || raw_docs.is_empty()) {
-                let (si, r) = rows[i];
-                let s = segs[si as usize].seg.source(r)?;
-                bytes += s.len();
-                raw_docs.push(s);
-                i += 1;
+            let (si, r) = rows[i];
+            let seg = &segs[si as usize].seg;
+            if seg.src.current() && !legacy {
+                let b = seg.src.block_of(r);
+                let br = seg.src.block_rows(b);
+                let c = br.len();
+                if br.start == r
+                    && c > 0
+                    && i + c <= n
+                    && rows[i..i + c].iter().zip(br.clone()).all(|(&(s2, r2), want)| s2 == si && r2 == want)
+                {
+                    if let Some(stored) = seg.src.stored(b) {
+                        sw.copy(stored, c as u32)?;
+                        i += c;
+                        continue;
+                    }
+                }
             }
-            let mut raw = Vec::with_capacity(bytes + raw_docs.len() * 4 + 8);
-            raw.extend_from_slice(&(raw_docs.len() as u32).to_le_bytes());
-            let mut off = 0u32;
-            raw.extend_from_slice(&off.to_le_bytes());
-            for d in &raw_docs {
-                off += d.len() as u32;
-                raw.extend_from_slice(&off.to_le_bytes());
-            }
-            for d in &raw_docs {
-                raw.extend_from_slice(d);
-            }
-            let mut stored = Vec::new();
-            compress::wrap(Compression::Lz4, &raw, &mut stored);
-            sw.write_all(&stored)?;
-            src_blocks.push((pos, stored.len() as u32, first as u32));
-            pos += stored.len() as u64;
+            sw.push(seg.source_in(r, &mut memo[si as usize])?)?;
+            i += 1;
         }
-        sw.finish()?;
+        let src_blocks = sw.finish()?;
+        drop(memo);
         let mut ignored = HashMap::new();
         let mut routing = HashMap::new();
         for (row, &(si, r)) in rows.iter().enumerate() {
@@ -3519,12 +3755,10 @@ impl Index {
             &defs,
             segs,
             rows,
-            &src_ids,
-            &src_vers,
             &multi,
             &reader,
         ))?;
-        drop((src_ids, src_vers, multi));
+        drop(multi);
         let idt = out.idt.unwrap_or_else(crate::idtable::IdTable::empty);
         let vectors = out.vectors.unwrap_or_default();
         let multi = out.multi.unwrap_or_default();
@@ -3547,7 +3781,7 @@ impl Index {
             rows: n as u32,
             reader,
             idt,
-            src_blocks,
+            src: SrcFile::open(&*self.storage, &src_path, src_blocks, n as u32)?,
             src_path,
             ignored,
             routing,
@@ -3594,20 +3828,18 @@ impl Index {
             compression: Compression::Lz4,
         };
         let mut w = SegmentWriter::create(&*self.storage, &file("seg"), opts)?;
-        // _id
-        let mut ids = StrVec::with_capacity(n, n * 16);
-        for &i in order {
-            ids.push(docs[i].id.as_bytes());
-        }
-        w.write_keyword(
-            0,
-            &ids,
-            None,
-            KeywordOpts {
+        // (`_id` is not a column: the id table holds it)
+        if legacy_layout(base) {
+            let mut ids = StrVec::with_capacity(n, n * 16);
+            for &i in order {
+                ids.push(docs[i].id.as_bytes());
+            }
+            let opts = KeywordOpts {
                 inverted: Some(false),
                 bloom: false,
-            },
-        )?;
+            };
+            w.write_keyword(0, &ids, None, opts)?;
+        }
         // columns by mapping fields
         let defs = column_defs(&self.mapping());
         let mut col_rows: HashMap<u32, Vec<Option<&Val>>> = HashMap::new();
@@ -3752,38 +3984,11 @@ impl Index {
         w.finish()?;
         // _source in blocks
         let src_path = file("src");
-        let mut sw = self.storage.create(&src_path)?;
-        let mut src_blocks = Vec::new();
-        let mut pos = 0u64;
-        let mut row = 0usize;
-        while row < n {
-            let mut raw_docs = Vec::new();
-            let mut bytes = 0;
-            let first = row;
-            while row < n && (raw_docs.len() < 32 && (bytes < 32 * 1024 || raw_docs.is_empty())) {
-                let s = &docs[order[row]].source;
-                bytes += s.len();
-                raw_docs.push(s.clone());
-                row += 1;
-            }
-            let mut raw = Vec::with_capacity(bytes + raw_docs.len() * 4 + 8);
-            raw.extend_from_slice(&(raw_docs.len() as u32).to_le_bytes());
-            let mut off = 0u32;
-            raw.extend_from_slice(&off.to_le_bytes());
-            for d in &raw_docs {
-                off += d.len() as u32;
-                raw.extend_from_slice(&off.to_le_bytes());
-            }
-            for d in &raw_docs {
-                raw.extend_from_slice(d);
-            }
-            let mut stored = Vec::new();
-            compress::wrap(Compression::Lz4, &raw, &mut stored);
-            sw.write_all(&stored)?;
-            src_blocks.push((pos, stored.len() as u32, first as u32));
-            pos += stored.len() as u64;
+        let mut sw = SrcWriter::create(&*self.storage, &src_path, legacy_layout(base))?;
+        for &i in order {
+            sw.push(&docs[i].source)?;
         }
-        sw.finish()?;
+        let src_blocks = sw.finish()?;
         let mut ignored = HashMap::new();
         let mut routing = HashMap::new();
         for (row, &i) in order.iter().enumerate() {
@@ -3836,7 +4041,7 @@ impl Index {
             rows: n as u32,
             reader,
             idt,
-            src_blocks,
+            src: SrcFile::open(&*self.storage, &src_path, src_blocks, n as u32)?,
             src_path,
             ignored,
             routing,
@@ -4475,6 +4680,8 @@ pub struct SegMeta {
     pub ids: Vec<Box<str>>,
     /// (version, seq_no) per row
     pub vers: Vec<(u64, u64)>,
+    /// (offset, length, first row) of the `_source` blocks; empty in segments whose `.src` file carries its
+    /// block directory in its tail
     pub src_blocks: Vec<(u64, u32, u32)>,
     pub ignored: HashMap<u32, Vec<String>>,
     pub shapes: HashMap<String, Arc<Vec<Option<Arc<Vec<Rings>>>>>>,
@@ -4537,7 +4744,7 @@ impl Index {
             rows: m.rows,
             reader,
             idt,
-            src_blocks: m.src_blocks,
+            src: SrcFile::open(&*self.storage, &file("src"), m.src_blocks, m.rows)?,
             src_path: file("src"),
             ignored: m.ignored,
             routing,
