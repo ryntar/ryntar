@@ -14,6 +14,7 @@ mod auth;
 mod brstem;
 mod byquery;
 mod cluster;
+mod col;
 mod datastream;
 mod datemath;
 mod decfmt;
