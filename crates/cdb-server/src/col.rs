@@ -30,15 +30,21 @@ fn err(msg: String) -> EsError {
 impl Col {
     /// The column `col` of the segment; `None` — the segment has no such column (every row is null).
     pub fn open(seg: &Seg, col: u32) -> EsResult<Option<Col>> {
-        let Some(meta) = seg.reader.column(col)? else {
+        Self::from_reader(&seg.reader, col, seg.rows)
+    }
+
+    /// The column `col` of the segment file `reader` of `rows` rows (a segment being written, before its
+    /// `Seg` exists).
+    pub fn from_reader(reader: &Arc<SegmentReader>, col: u32, rows: u32) -> EsResult<Option<Col>> {
+        let Some(meta) = reader.column(col)? else {
             return Ok(None);
         };
         Ok(Some(Col {
-            reader: seg.reader.clone(),
+            reader: reader.clone(),
             ty: meta.ty,
             meta,
-            rows: seg.rows,
-            block_rows: seg.reader.block_rows(),
+            rows,
+            block_rows: reader.block_rows(),
         }))
     }
 
@@ -248,6 +254,17 @@ impl KwDict<'_> {
     /// The value as a string (invalid UTF-8 replaced, as `Dv::K` does).
     pub fn get_str(&self, code: u32) -> EsResult<String> {
         self.with(code, |b| String::from_utf8_lossy(b).into_owned())
+    }
+    /// Number of chunks the dictionary is stored in (values in code order, see [`KwDict::chunk`]).
+    pub fn chunks(&self) -> EsResult<usize> {
+        if self.is_empty() {
+            return Ok(0);
+        }
+        Ok(self.col.reader.dict_chunks(&self.col.meta)?)
+    }
+    /// The values of chunk `c`, in code order (one cache lookup for the chunk: whole-dictionary walks use it).
+    pub fn chunk(&self, c: usize) -> EsResult<Arc<cdb_format::StrVec>> {
+        Ok(self.col.reader.dict_chunk_at(&self.col.meta, c)?)
     }
     /// Number of values `< key` (`inclusive = false`) or `<= key` (`true`).
     pub fn rank(&self, key: &[u8], inclusive: bool) -> EsResult<u32> {

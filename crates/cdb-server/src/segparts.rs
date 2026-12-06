@@ -20,6 +20,7 @@
 //! - [`IdsPart`]: the id table `{base}.ids` (`idtable.rs`); documents only, nested tables have none.
 //! - [`VectorsPart`]: the vector file `{base}.vec` (`vectors.rs`).
 //! - [`MultiPart`]: the multi-valued column files `{base}.{tag}mv{col}` (`multival.rs`).
+//! - [`VixPart`](crate::vixpart::VixPart): the value indexes `{base}.{tag}vx{col}` (`vix.rs`, `vixpart.rs`).
 //! - [`TextPart`]: the text indexes `{base}.{tag}tx{col}c` (`text.rs`), built on first use and after merges.
 //!
 //! `_source` (`.src`) and the columns (`.seg`) stay in `index.rs`: the multi-value structures are computed while
@@ -35,6 +36,7 @@ use crate::index::{ChildOf, Index, MultiCols, PendingDoc, Seg, SegState, Val};
 use crate::mapping::{FType, FieldDef};
 use crate::vectors::VecDir;
 use cdb_format::storage::Storage;
+use cdb_format::SegmentReader;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, OnceLock};
 
@@ -161,6 +163,8 @@ pub struct BuildCx<'a> {
     pub extra: &'a HashMap<u32, Vec<(u32, &'a Val)>>,
     /// the multi-value structures computed while the columns were written (in memory, not yet in files)
     pub multi: &'a MultiCols,
+    /// the column file of the new segment, written and open
+    pub reader: &'a Arc<SegmentReader>,
 }
 
 /// A merged segment being written (`Index::merge_rows`). Columns and `_source` are written; the meta file is
@@ -180,6 +184,8 @@ pub struct MergeCx<'a> {
     pub src_vers: &'a [Vec<(u64, u64)>],
     /// the multi-value structures of the merged segment, computed while the columns were written
     pub multi: &'a MultiCols,
+    /// the column file of the merged segment, written and open
+    pub reader: &'a Arc<SegmentReader>,
     row_map: OnceLock<RowMap>,
 }
 
@@ -196,6 +202,7 @@ impl<'a> MergeCx<'a> {
         src_ids: &'a [Vec<Box<str>>],
         src_vers: &'a [Vec<(u64, u64)>],
         multi: &'a MultiCols,
+        reader: &'a Arc<SegmentReader>,
     ) -> MergeCx<'a> {
         MergeCx {
             index,
@@ -208,6 +215,7 @@ impl<'a> MergeCx<'a> {
             src_ids,
             src_vers,
             multi,
+            reader,
             row_map: OnceLock::new(),
         }
     }
@@ -321,6 +329,7 @@ static BUILTIN: LazyLock<Vec<Arc<dyn SegPart>>> = LazyLock::new(|| {
         Arc::new(IdsPart) as Arc<dyn SegPart>,
         Arc::new(VectorsPart),
         Arc::new(MultiPart),
+        Arc::new(crate::vixpart::VixPart),
         Arc::new(TextPart),
     ]
 });
@@ -772,6 +781,9 @@ mod tests {
                 }
                 assert!(set.iter().any(|x| x.starts_with("mv")), "{label}: {set:?}");
                 assert!(set.iter().any(|x| x.starts_with("n0mv")), "{label}: {set:?}");
+                // value indexes of the keyword and long columns, of the document and of the nested table
+                assert!(set.iter().filter(|x| x.starts_with("vx")).count() >= 2, "{label}: {set:?}");
+                assert!(set.iter().any(|x| x.starts_with("n0vx")), "{label}: {set:?}");
                 bases.push(seg.base.clone());
             }
             bases

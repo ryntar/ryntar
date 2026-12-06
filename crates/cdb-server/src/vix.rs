@@ -198,18 +198,22 @@ fn pack(out: &mut Vec<u8>, w: u32, vals: impl Iterator<Item = u64>) {
     if w == 0 {
         return;
     }
+    // whole 64-bit words while values come, then the bytes of the last partial word
     let (mut acc, mut n) = (0u128, 0u32);
+    let m = mask(w);
     for v in vals {
-        acc |= ((v & mask(w)) as u128) << n;
+        acc |= ((v & m) as u128) << n;
         n += w;
-        while n >= 8 {
-            out.push(acc as u8);
-            acc >>= 8;
-            n -= 8;
+        if n >= 64 {
+            out.extend_from_slice(&(acc as u64).to_le_bytes());
+            acc >>= 64;
+            n -= 64;
         }
     }
-    if n > 0 {
+    while n > 0 {
         out.push(acc as u8);
+        acc >>= 8;
+        n = n.saturating_sub(8);
     }
 }
 
@@ -298,7 +302,8 @@ impl Sink {
 
 /// Streaming writer of a value index. Input must be sorted by (key, row); equal pairs are stored once. Memory:
 /// one leaf, the current key's rows (a bitmap once the key is heavy), the directory (40 bytes per 512 entries)
-/// and a bitmap of the rows seen (for the `rows` total and the `multi` flag).
+/// and a bitset of the rows seen (for the `rows` total and the `multi` flag; one bit per row up to the largest
+/// row, grown on demand: a random insert into it costs far less than into a compressed bitmap).
 pub struct VxWriter {
     storage: Arc<dyn Storage>,
     path: String,
@@ -306,14 +311,14 @@ pub struct VxWriter {
     kind: VxKind,
     sink: Sink,
     last: Option<(i64, u32)>,
-    /// rows of the current key while it has fewer than `HEAVY` entries
-    group: Vec<u32>,
+    /// start in `lk`/`lr` of the current key's entries while it has fewer than `HEAVY` entries
+    gs: usize,
     /// rows of the current key once it is heavy
     heavy: Option<RoaringBitmap>,
-    /// entries of finished light keys not yet in a leaf
+    /// entries not yet in a leaf: of finished light keys, then (from `gs`) of the current key while it is light
     lk: Vec<i64>,
     lr: Vec<u32>,
-    seen: RoaringBitmap,
+    seen: Vec<u64>,
     multi: bool,
     dup: bool,
     row_max: u32,
@@ -343,11 +348,11 @@ impl VxWriter {
             kind,
             sink,
             last: None,
-            group: Vec::new(),
+            gs: 0,
             heavy: None,
             lk: Vec::with_capacity(2 * LEAF),
             lr: Vec::with_capacity(2 * LEAF),
-            seen: RoaringBitmap::new(),
+            seen: Vec::new(),
             multi: false,
             dup: false,
             row_max: 0,
@@ -377,18 +382,30 @@ impl VxWriter {
             }
         }
         self.last = Some((key, row));
-        if !self.seen.insert(row) {
+        let (w, b) = ((row >> 6) as usize, 1u64 << (row & 63));
+        if w >= self.seen.len() {
+            self.seen.resize((w + 1).max(self.seen.len() * 2), 0);
+        }
+        if self.seen[w] & b != 0 {
             self.multi = true;
         }
+        self.seen[w] |= b;
         self.row_max = self.row_max.max(row);
         match self.heavy.as_mut() {
             Some(h) => {
                 h.push(row);
             }
             None => {
-                self.group.push(row);
-                if self.group.len() as u64 >= HEAVY {
-                    self.heavy = RoaringBitmap::from_sorted_iter(self.group.drain(..)).ok();
+                self.lk.push(key);
+                self.lr.push(row);
+                if (self.lk.len() - self.gs) as u64 >= HEAVY {
+                    // the key becomes a run: its rows leave the pending entries, the entries before it are
+                    // written as leaves (a run key appears in no other block)
+                    self.heavy = RoaringBitmap::from_sorted_iter(self.lr[self.gs..].iter().copied()).ok();
+                    self.lk.truncate(self.gs);
+                    self.lr.truncate(self.gs);
+                    self.flush_leaves(true)?;
+                    self.gs = 0;
                 }
             }
         }
@@ -397,15 +414,12 @@ impl VxWriter {
 
     fn end_group(&mut self, key: i64) -> EsResult<()> {
         if let Some(h) = self.heavy.take() {
-            self.flush_leaves(true)?;
-            return self.sink.run(key, &h);
+            self.sink.run(key, &h)?;
+        } else {
+            self.flush_leaves(false)?;
         }
-        for &r in &self.group {
-            self.lk.push(key);
-            self.lr.push(r);
-        }
-        self.group.clear();
-        self.flush_leaves(false)
+        self.gs = self.lk.len();
+        Ok(())
     }
 
     /// Writes the pending light entries as full leaves (`all`: the remainder too, as a shorter leaf).
@@ -450,7 +464,8 @@ impl VxWriter {
         t[8] = self.kind as u8;
         t[9] = (if self.multi { F_MULTI } else { 0 }) | (if self.dup { 0 } else { F_UNIQUE });
         t[16..24].copy_from_slice(&entries.to_le_bytes());
-        t[24..32].copy_from_slice(&self.seen.len().to_le_bytes());
+        let rows: u64 = self.seen.iter().map(|w| w.count_ones() as u64).sum();
+        t[24..32].copy_from_slice(&rows.to_le_bytes());
         t[32..40].copy_from_slice(&nb.to_le_bytes());
         t[40..48].copy_from_slice(&dir_off.to_le_bytes());
         t[48..52].copy_from_slice(&self.row_max.to_le_bytes());

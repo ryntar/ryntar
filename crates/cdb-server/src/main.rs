@@ -90,6 +90,7 @@ mod util_fmt;
 mod vectors;
 mod version;
 mod vix;
+mod vixpart;
 
 use cdb_common::config::{parse_cli, Config};
 use cdb_common::log::{Level, Module};

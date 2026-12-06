@@ -1566,8 +1566,8 @@ mod tests {
         assert_eq!(
             root.file_suffixes(),
             [
-                "seg", "src", "meta", "ids", "mv4", "n0seg", "n0src", "n0meta", "n1seg", "n1src", "n1meta", "n2seg",
-                "n2src", "n2meta"
+                "seg", "src", "meta", "ids", "mv4", "vx1", "vx4", "n0seg", "n0src", "n0meta", "n0vx2", "n1seg",
+                "n1src", "n1meta", "n1vx3", "n2seg", "n2src", "n2meta", "n2vx4"
             ]
         );
         // the source of an object is the object

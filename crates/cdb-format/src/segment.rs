@@ -948,6 +948,26 @@ impl SegmentReader {
         Ok(out)
     }
 
+    /// Number of chunks the dictionary is stored in; chunk `c` holds codes from `c * dict_chunk_len()` on.
+    pub fn dict_chunks(&self, meta: &ColumnMeta) -> Result<usize> {
+        Ok(self.dict_index(meta)?.chunks.len())
+    }
+
+    /// Codes per dictionary chunk (the last chunk may hold fewer).
+    pub fn dict_chunk_len() -> usize {
+        DICT_CHUNK
+    }
+
+    /// The values of dictionary chunk `c` in code order (from the cache): walks over a whole dictionary take one
+    /// cache lookup per chunk instead of one per value.
+    pub fn dict_chunk_at(&self, meta: &ColumnMeta, c: usize) -> Result<Arc<StrVec>> {
+        let idx = self.dict_index(meta)?;
+        if c >= idx.chunks.len() {
+            return Err(Error::corrupt(format!("dictionary chunk {c} out of range")));
+        }
+        self.dict_chunk(meta, &idx, c)
+    }
+
     /// String by dictionary code (a copy; [`Self::dict_entry`] and [`Self::dict_with`] borrow instead).
     pub fn dict_get(&self, meta: &ColumnMeta, code: u32) -> Result<Vec<u8>> {
         Ok(self.dict_entry(meta, code)?.to_vec())

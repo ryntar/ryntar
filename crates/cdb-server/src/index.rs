@@ -333,7 +333,7 @@ fn open_multi(storage: &dyn Storage, file: &dyn Fn(&str) -> String, list: MetaMu
 
 /// The fields of a mapping that hold columns, in mapping order: no text fields and no aliases, a range field as
 /// the two columns of its bounds.
-fn column_defs(mapping: &Mapping) -> Vec<FieldDef> {
+pub(crate) fn column_defs(mapping: &Mapping) -> Vec<FieldDef> {
     let mut defs: Vec<FieldDef> = Vec::new();
     for f in mapping
         .fields
@@ -575,6 +575,8 @@ pub struct Seg {
     pub nested: Vec<NestedTable>,
     /// set when the segment is itself such a table: its rows are nested objects, not documents
     pub child: Option<Box<ChildOf>>,
+    /// the value indexes opened so far (`Seg::vix`)
+    pub(crate) vix_cache: crate::vixpart::VixCache,
     storage: Arc<dyn Storage>,
     cache: Arc<BlockCache>,
 }
@@ -824,6 +826,15 @@ impl Seg {
     /// The storage the segment's files are in.
     pub(crate) fn storage(&self) -> &Arc<dyn Storage> {
         &self.storage
+    }
+
+    /// The value index of a column (`vix.rs`), opened once and cached in the segment. `None`: the segment has
+    /// no index of the column — the column is not covered (`vixpart::covered`), no row of the segment has a
+    /// value in it, or the segment was written before value indexes (it gets them when merged); readers fall
+    /// back to the column then.
+    #[allow(dead_code)]
+    pub fn vix(&self, col: u32) -> EsResult<Option<Arc<crate::vix::ValueIndex>>> {
+        crate::vixpart::open_vix(self, col)
     }
 
     /// Suffixes of the `.mv` files of the segment (with the tag of a table of nested objects), by column.
@@ -3453,6 +3464,7 @@ impl Index {
         }
         // the files of the segment parts (ids, vectors, multi-values, ...), before the meta file
         let defs = column_defs(&mapping);
+        let reader = SegmentReader::open(self.storage.clone(), &file("seg"), self.cache.clone())?;
         let out = crate::segparts::merge_all(&crate::segparts::MergeCx::new(
             self,
             &self.storage,
@@ -3464,6 +3476,7 @@ impl Index {
             &src_ids,
             &src_vers,
             &multi,
+            &reader,
         ))?;
         drop((src_ids, src_vers, multi));
         let idt = out.idt.unwrap_or_else(crate::idtable::IdTable::empty);
@@ -3481,7 +3494,6 @@ impl Index {
         let mut mw = self.storage.create(&file("meta"))?;
         mw.write_all(&mb)?;
         mw.finish()?;
-        let reader = SegmentReader::open(self.storage.clone(), &file("seg"), self.cache.clone())?;
         seg_opened(base, child.as_ref());
         Ok(Seg {
             id: seg_id,
@@ -3498,6 +3510,7 @@ impl Index {
             vectors,
             nested,
             child: child.map(Box::new),
+            vix_cache: Default::default(),
             storage: self.storage.clone(),
             cache: self.cache.clone(),
         })
@@ -3752,6 +3765,7 @@ impl Index {
             cols: &col_rows,
             extra: &extra_rows,
             multi: &multi,
+            reader: &reader,
         })?;
         drop(multi);
         let idt = out.idt.unwrap_or_else(crate::idtable::IdTable::empty);
@@ -3785,6 +3799,7 @@ impl Index {
             vectors,
             nested,
             child: child.map(Box::new),
+            vix_cache: Default::default(),
             storage: self.storage.clone(),
             cache: self.cache.clone(),
         };
@@ -4485,6 +4500,7 @@ impl Index {
             vectors,
             nested,
             child: child.map(Box::new),
+            vix_cache: Default::default(),
             storage: self.storage.clone(),
             cache: self.cache.clone(),
         };

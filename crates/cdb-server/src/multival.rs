@@ -377,6 +377,18 @@ impl MultiCol {
         }
     }
 
+    /// Number of multi-valued rows (the length of [`MultiCol::iter`]).
+    pub fn multi_rows(&self) -> usize {
+        self.n
+    }
+
+    /// The `i`-th multi-valued row and the range of its further values (`i < multi_rows()`).
+    #[inline]
+    pub fn entry(&self, i: usize) -> (u32, Range<usize>) {
+        let b = self.buf.bytes();
+        (self.row_at(b, i), self.off(b, i)..self.off(b, i + 1))
+    }
+
     /// (row, range of its further values) for every multi-valued row, in row order.
     pub fn iter(&self) -> impl Iterator<Item = (u32, Range<usize>)> + '_ {
         let b = self.buf.bytes();
