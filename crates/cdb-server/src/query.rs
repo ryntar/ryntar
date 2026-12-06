@@ -3272,10 +3272,10 @@ impl<'a> ShardCtx<'a> {
                 .map(|c| c as u32);
             // documents holding the term among their further values count too
             if let Some(m) = st.seg.multi.get(&f.col) {
-                if let crate::index::MvVals::K(mv) = &m.vals {
+                if let crate::index::MvVals::K(mv) = m.vals() {
                     more += mv.len() as u64;
                     if let Some(code) = code {
-                        df += m.iter().filter(|(_, r)| mv[r.clone()].contains(&code)).count() as u64;
+                        df += m.iter().filter(|(_, r)| mv.slice(r.clone()).any(|c| c == code)).count() as u64;
                     }
                 }
             }
@@ -4067,9 +4067,9 @@ impl<'a> ShardCtx<'a> {
             }
         }
         if let Some(m) = st.seg.multi.get(&f.col) {
-            if let MvVals::K(mv) = &m.vals {
+            if let MvVals::K(mv) = m.vals() {
                 for (r, range) in m.iter() {
-                    if mv[range].iter().any(|c| hit(*c)) {
+                    if mv.slice(range).any(&hit) {
                         docs.insert(r);
                     }
                 }
@@ -4316,11 +4316,8 @@ impl<'a> ShardCtx<'a> {
             let multi = st.seg.multi.get(&f.col);
             for d in &docs {
                 let mut v = dv.code(d as usize).map_or(0.0, score);
-                if let Some(crate::index::MvVals::K(mv)) = multi.map(|m| &m.vals) {
-                    v += mv[multi.map_or(0..0, |m| m.range(d))]
-                        .iter()
-                        .map(|c| score(*c))
-                        .sum::<f32>();
+                if let Some(crate::index::MvVals::K(mv)) = multi.map(|m| m.vals()) {
+                    v += mv.slice(multi.map_or(0..0, |m| m.range(d))).map(&score).sum::<f32>();
                 }
                 s[d as usize] = v;
             }

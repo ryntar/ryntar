@@ -105,7 +105,7 @@ impl RuntimeField {
         st: &crate::index::SegState,
         mapping: &Mapping,
     ) -> EsResult<(Arc<crate::index::Dv>, Arc<crate::index::MultiCol>)> {
-        use crate::index::{Dv, MultiCol, MvVals};
+        use crate::index::{Dv, MultiCol, MvData};
         let compiled = self.compile()?;
         let rows = st.seg.rows as usize;
         let mut per: Vec<Vec<J>> = vec![Vec::new(); rows];
@@ -118,11 +118,8 @@ impl RuntimeField {
         }
         let has: Vec<bool> = per.iter().map(|v| !v.is_empty()).collect();
         let valid = Some(cdb_codec::Bitmap::from_fn(rows, |i| has[i]));
-        let mut m = MultiCol {
-            rows: Vec::new(),
-            offs: Vec::new(),
-            vals: MvVals::I(Vec::new()),
-        };
+        let (mut mrows, mut offs): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
+        let data;
         let dv = match self.typ.as_str() {
             "keyword" => {
                 let mut dict: Vec<Arc<str>> = per.iter().flatten().filter_map(|v| v.as_str()).map(Arc::from).collect();
@@ -138,13 +135,13 @@ impl RuntimeField {
                     if let Some((first, rest)) = cs.split_first() {
                         codes[row] = *first;
                         if !rest.is_empty() {
-                            m.rows.push(row as u32);
-                            m.offs.push(vals.len() as u32);
+                            mrows.push(row as u32);
+                            offs.push(vals.len() as u32);
                             vals.extend_from_slice(rest);
                         }
                     }
                 }
-                m.vals = MvVals::K(vals);
+                data = MvData::K(vals);
                 Dv::K {
                     codes,
                     valid,
@@ -160,13 +157,13 @@ impl RuntimeField {
                     if let Some((first, rest)) = xs.split_first() {
                         out[row] = *first;
                         if !rest.is_empty() {
-                            m.rows.push(row as u32);
-                            m.offs.push(vals.len() as u32);
+                            mrows.push(row as u32);
+                            offs.push(vals.len() as u32);
                             vals.extend_from_slice(rest);
                         }
                     }
                 }
-                m.vals = MvVals::I(vals);
+                data = MvData::I(vals);
                 Dv::I { vals: out, valid }
             }
             "double" => {
@@ -178,13 +175,13 @@ impl RuntimeField {
                     if let Some((first, rest)) = xs.split_first() {
                         out[row] = *first;
                         if !rest.is_empty() {
-                            m.rows.push(row as u32);
-                            m.offs.push(vals.len() as u32);
+                            mrows.push(row as u32);
+                            offs.push(vals.len() as u32);
                             vals.extend_from_slice(rest);
                         }
                     }
                 }
-                m.vals = MvVals::F(vals);
+                data = MvData::F(vals);
                 Dv::F { vals: out, valid }
             }
             t => {
@@ -194,13 +191,8 @@ impl RuntimeField {
                 )))
             }
         };
-        let n = match &m.vals {
-            MvVals::I(v) => v.len(),
-            MvVals::F(v) => v.len(),
-            MvVals::K(v) => v.len(),
-        };
-        m.offs.push(n as u32);
-        Ok((Arc::new(dv), Arc::new(m)))
+        offs.push(data.len() as u32);
+        Ok((Arc::new(dv), Arc::new(MultiCol::from_parts(&mrows, &offs, &data))))
     }
 
     fn convert(&self, v: &J) -> EsResult<J> {

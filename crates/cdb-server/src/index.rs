@@ -12,7 +12,7 @@ use crate::util;
 use crate::vectors::{VecCol, VecDir};
 use cdb_codec::compress::{self, Compression};
 use cdb_codec::Bitmap;
-use cdb_engine::scan::{Pred, SegmentView};
+use cdb_engine::scan::SegmentView;
 use cdb_format::cache::CacheKey;
 use cdb_format::segment::{KeywordOpts, SegmentWriter, WriteOpts};
 use cdb_format::storage::Storage;
@@ -130,203 +130,7 @@ impl Val {
     }
 }
 
-/// Values of a multi-valued column beyond the first. The column itself stays single-valued — it holds the
-/// smallest value of every row — so everything that reads one value per row (and every column without arrays)
-/// works exactly as before, with no per-row branch. Rows that have more values are listed here; code that must
-/// see all values of a field checks once per segment whether the column has this structure.
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
-pub struct MultiCol {
-    /// rows that have further values, ascending
-    pub rows: Vec<u32>,
-    /// `vals[offs[i]..offs[i + 1]]` are the further values of `rows[i]`, ascending, none smaller than the row's
-    /// value in the column
-    pub offs: Vec<u32>,
-    pub vals: MvVals,
-}
-
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
-pub enum MvVals {
-    I(Vec<i64>),
-    F(Vec<f64>),
-    /// codes in the dictionary of the column (the dictionary holds these values too)
-    K(Vec<u32>),
-}
-
-impl MultiCol {
-    /// The further values of `row` as an index range into `vals` (empty for a single-valued row).
-    #[inline]
-    pub fn range(&self, row: u32) -> std::ops::Range<usize> {
-        match self.rows.binary_search(&row) {
-            Ok(i) => self.offs[i] as usize..self.offs[i + 1] as usize,
-            Err(_) => 0..0,
-        }
-    }
-
-    /// (row, range of its further values) for every multi-valued row, in row order.
-    pub fn iter(&self) -> impl Iterator<Item = (u32, std::ops::Range<usize>)> + '_ {
-        self.rows
-            .iter()
-            .enumerate()
-            .map(|(i, r)| (*r, self.offs[i] as usize..self.offs[i + 1] as usize))
-    }
-}
-
-impl MultiCol {
-    /// Rows one of whose further values satisfies `test` (given the index of the value in `vals`).
-    fn rows_where(&self, test: impl Fn(usize) -> bool) -> RoaringBitmap {
-        let mut out = RoaringBitmap::new();
-        for (row, range) in self.iter() {
-            if range.into_iter().any(&test) {
-                out.push(row);
-            }
-        }
-        out
-    }
-
-    /// Rows one of whose further values satisfies a column predicate (`Eq`, `In`, `Range`; anything else
-    /// matches nothing here — it does not depend on which value of the row is looked at). `dict` is the
-    /// dictionary of a keyword column: predicates on strings are translated to codes once, the scan compares
-    /// integers.
-    pub fn matching(&self, p: &Pred, dict: &[Arc<str>]) -> RoaringBitmap {
-        use cdb_engine::schema::Value;
-        let num = |v: &Value| match v {
-            Value::I64(x) => Some(*x as f64),
-            Value::F64(x) => Some(*x),
-            _ => None,
-        };
-        match &self.vals {
-            MvVals::K(codes) => {
-                let code_of = |v: &Value| match v {
-                    Value::Str(s) => dict
-                        .binary_search_by(|d| d.as_bytes().cmp(s.as_slice()))
-                        .ok()
-                        .map(|c| c as u32),
-                    _ => None,
-                };
-                match p {
-                    Pred::Eq(_, v) => match code_of(v) {
-                        Some(c) => self.rows_where(|i| codes[i] == c),
-                        None => RoaringBitmap::new(),
-                    },
-                    Pred::In(_, vs) => {
-                        let mut want: Vec<u32> = vs.iter().filter_map(code_of).collect();
-                        want.sort_unstable();
-                        self.rows_where(|i| want.binary_search(&codes[i]).is_ok())
-                    }
-                    Pred::Range { lo, hi, .. } => {
-                        // the dictionary is sorted: a range of strings is a range of codes
-                        let bound = |b: &cdb_engine::scan::Bound, lower: bool| match &b.value {
-                            Value::Str(s) => Some(dict.partition_point(|d| {
-                                let o = d.as_bytes().cmp(s.as_slice());
-                                if lower == b.inclusive {
-                                    o.is_lt()
-                                } else {
-                                    o.is_le()
-                                }
-                            }) as u32),
-                            _ => None,
-                        };
-                        let from = lo.as_ref().map_or(Some(0), |b| bound(b, true));
-                        let to = hi.as_ref().map_or(Some(dict.len() as u32), |b| bound(b, false));
-                        match (from, to) {
-                            (Some(a), Some(b)) => self.rows_where(|i| codes[i] >= a && codes[i] < b),
-                            _ => RoaringBitmap::new(),
-                        }
-                    }
-                    Pred::Or(any) => any
-                        .iter()
-                        .fold(RoaringBitmap::new(), |acc, p| acc | self.matching(p, dict)),
-                    _ => RoaringBitmap::new(),
-                }
-            }
-            MvVals::I(vals) => match p {
-                Pred::Eq(_, Value::I64(v)) => self.rows_where(|i| vals[i] == *v),
-                Pred::Eq(_, v) => match num(v) {
-                    Some(v) => self.rows_where(|i| vals[i] as f64 == v),
-                    None => RoaringBitmap::new(),
-                },
-                Pred::In(_, vs) => {
-                    let ints: Vec<i64> = vs
-                        .iter()
-                        .filter_map(|v| match v {
-                            Value::I64(x) => Some(*x),
-                            Value::F64(x) if x.fract() == 0.0 => Some(*x as i64),
-                            _ => None,
-                        })
-                        .collect();
-                    self.rows_where(|i| ints.contains(&vals[i]))
-                }
-                Pred::Range { lo, hi, .. } => {
-                    // integer bounds are compared exactly; fractional ones as numbers
-                    let ok = |x: i64, b: &cdb_engine::scan::Bound, lower: bool| match &b.value {
-                        Value::I64(v) => match (lower, b.inclusive) {
-                            (true, true) => x >= *v,
-                            (true, false) => x > *v,
-                            (false, true) => x <= *v,
-                            (false, false) => x < *v,
-                        },
-                        v => num(v).is_some_and(|v| match (lower, b.inclusive) {
-                            (true, true) => x as f64 >= v,
-                            (true, false) => x as f64 > v,
-                            (false, true) => x as f64 <= v,
-                            (false, false) => (x as f64) < v,
-                        }),
-                    };
-                    self.rows_where(|i| {
-                        lo.as_ref().is_none_or(|b| ok(vals[i], b, true))
-                            && hi.as_ref().is_none_or(|b| ok(vals[i], b, false))
-                    })
-                }
-                _ => RoaringBitmap::new(),
-            },
-            MvVals::F(vals) => match p {
-                Pred::Eq(_, v) => match num(v) {
-                    Some(v) => self.rows_where(|i| vals[i] == v),
-                    None => RoaringBitmap::new(),
-                },
-                Pred::In(_, vs) => {
-                    let want: Vec<f64> = vs.iter().filter_map(num).collect();
-                    self.rows_where(|i| want.contains(&vals[i]))
-                }
-                Pred::Range { lo, hi, .. } => {
-                    let ok = |x: f64, b: &cdb_engine::scan::Bound, lower: bool| {
-                        num(&b.value).is_some_and(|v| match (lower, b.inclusive) {
-                            (true, true) => x >= v,
-                            (true, false) => x > v,
-                            (false, true) => x <= v,
-                            (false, false) => x < v,
-                        })
-                    };
-                    self.rows_where(|i| {
-                        lo.as_ref().is_none_or(|b| ok(vals[i], b, true))
-                            && hi.as_ref().is_none_or(|b| ok(vals[i], b, false))
-                    })
-                }
-                _ => RoaringBitmap::new(),
-            },
-        }
-    }
-
-    /// From (row, value) pairs ordered by row, values of a row ascending.
-    fn build<T: Copy>(pairs: &[(u32, T)], wrap: impl FnOnce(Vec<T>) -> MvVals) -> MultiCol {
-        let mut rows = Vec::new();
-        let mut offs = Vec::new();
-        let mut vals = Vec::with_capacity(pairs.len());
-        for (row, v) in pairs {
-            if rows.last() != Some(row) {
-                rows.push(*row);
-                offs.push(vals.len() as u32);
-            }
-            vals.push(*v);
-        }
-        offs.push(vals.len() as u32);
-        MultiCol {
-            rows,
-            offs,
-            vals: wrap(vals),
-        }
-    }
-}
+pub use crate::multival::{LegacyMultiCol, MultiCol, MvData, MvKind, MvVals};
 
 /// Dictionary of a keyword column as the segment writer builds it: the distinct values, in byte order.
 fn sorted_dict<'a>(values: impl Iterator<Item = &'a [u8]>) -> Vec<&'a [u8]> {
@@ -372,9 +176,9 @@ impl GeoPts {
         let Some((lat, lon)) = self.first(row) else { return };
         f(lat, lon);
         if let Some((a, b)) = &self.more {
-            if let (MvVals::F(la), MvVals::F(lo)) = (&a.vals, &b.vals) {
+            if let (MvVals::F(la), MvVals::F(lo)) = (a.vals(), b.vals()) {
                 for i in a.range(row) {
-                    f(la[i], lo[i]);
+                    f(la.get(i), lo.get(i));
                 }
             }
         }
@@ -403,15 +207,34 @@ impl GeoPts {
 /// objects — the multi-value structures, then — only when it has vectors or nested objects — the directory of
 /// its vector file, then — only when it has nested objects — the directory of their tables. Files written
 /// before these existed simply end earlier.
+///
+/// The multi-value section lists the multi-valued columns; since the `.mv` files exist each entry is only a
+/// marker ([`LegacyMultiCol::marker`]) and the data is in `{base}.mv{col}`. Older segments have the data itself
+/// there.
 #[cfg(test)]
-fn encode_meta(meta: &SegMeta, multi: &MultiCols, vectors: &[VecDir], nested: &[NestedTable]) -> EsResult<Vec<u8>> {
+fn encode_meta(
+    meta: &SegMeta,
+    multi: &[(u32, LegacyMultiCol)],
+    vectors: &[VecDir],
+    nested: &[NestedTable],
+) -> EsResult<Vec<u8>> {
     encode_meta_r(meta, multi, vectors, nested, &HashMap::new())
+}
+
+/// The meta-file entries of the multi-value structures of a segment kept in `.mv` files: markers, by column.
+fn multi_markers(multi: &MultiCols) -> Vec<(u32, LegacyMultiCol)> {
+    let mut cols: Vec<(u32, LegacyMultiCol)> = multi
+        .iter()
+        .map(|(c, m)| (*c, LegacyMultiCol::marker(m.kind())))
+        .collect();
+    cols.sort_by_key(|c| c.0);
+    cols
 }
 
 /// The meta file with `_routing` values: a last section, after all the optional ones (written empty).
 fn encode_meta_r(
     meta: &SegMeta,
-    multi: &MultiCols,
+    multi: &[(u32, LegacyMultiCol)],
     vectors: &[VecDir],
     nested: &[NestedTable],
     routing: &HashMap<u32, Arc<str>>,
@@ -419,9 +242,7 @@ fn encode_meta_r(
     let e = |e: bincode::Error| EsError::new(500, "exception", e.to_string());
     let mut out = bincode::serialize(meta).map_err(e)?;
     if !routing.is_empty() {
-        let mut cols: Vec<(u32, &MultiCol)> = multi.iter().map(|(c, m)| (*c, &**m)).collect();
-        cols.sort_by_key(|c| c.0);
-        out.extend(bincode::serialize(&cols).map_err(e)?);
+        out.extend(bincode::serialize(multi).map_err(e)?);
         out.extend(bincode::serialize(vectors).map_err(e)?);
         let dirs: Vec<&NestedDir> = nested.iter().map(|t| &t.dir).collect();
         out.extend(bincode::serialize(&dirs).map_err(e)?);
@@ -431,9 +252,7 @@ fn encode_meta_r(
         return Ok(out);
     }
     if !multi.is_empty() || !vectors.is_empty() || !nested.is_empty() {
-        let mut cols: Vec<(u32, &MultiCol)> = multi.iter().map(|(c, m)| (*c, &**m)).collect();
-        cols.sort_by_key(|c| c.0);
-        out.extend(bincode::serialize(&cols).map_err(e)?);
+        out.extend(bincode::serialize(multi).map_err(e)?);
     }
     if !vectors.is_empty() || !nested.is_empty() {
         out.extend(bincode::serialize(vectors).map_err(e)?);
@@ -446,28 +265,30 @@ fn encode_meta_r(
 }
 
 #[cfg(test)]
-fn decode_meta(raw: &[u8], base: &str) -> EsResult<(SegMeta, MultiCols, Vec<VecDir>, Vec<NestedDir>)> {
+fn decode_meta(raw: &[u8], base: &str) -> EsResult<(SegMeta, MetaMulti, Vec<VecDir>, Vec<NestedDir>)> {
     decode_meta_r(raw, base).map(|(a, b, c, d, _)| (a, b, c, d))
 }
 
-type Decoded = (SegMeta, MultiCols, Vec<VecDir>, Vec<NestedDir>, HashMap<u32, Arc<str>>);
+/// The multi-value section of a meta file: per column a marker or (old segments) the data.
+type MetaMulti = Vec<(u32, LegacyMultiCol)>;
+
+type Decoded = (SegMeta, MetaMulti, Vec<VecDir>, Vec<NestedDir>, HashMap<u32, Arc<str>>);
 
 fn decode_meta_r(raw: &[u8], base: &str) -> EsResult<Decoded> {
     let bad = |e: bincode::Error| EsError::new(500, "corrupt_index_exception", format!("segment meta [{base}]: {e}"));
     let mut cur = std::io::Cursor::new(raw);
     let meta: SegMeta = bincode::deserialize_from(&mut cur).map_err(bad)?;
-    let mut multi = MultiCols::new();
+    let mut multi = MetaMulti::new();
     if (cur.position() as usize) < raw.len() {
-        let cols: Vec<(u32, MultiCol)> = bincode::deserialize_from(&mut cur).map_err(bad)?;
-        for (c, m) in cols {
-            if m.offs.len() != m.rows.len() + 1 {
+        multi = bincode::deserialize_from(&mut cur).map_err(bad)?;
+        for (c, m) in &multi {
+            if !m.is_marker() && m.offs.len() != m.rows.len() + 1 {
                 return Err(EsError::new(
                     500,
                     "corrupt_index_exception",
                     format!("segment meta [{base}]: multi-value offsets of column {c}"),
                 ));
             }
-            multi.insert(c, Arc::new(m));
         }
     }
     let mut vectors = Vec::new();
@@ -484,6 +305,41 @@ fn decode_meta_r(raw: &[u8], base: &str) -> EsResult<Decoded> {
         routing = rs.into_iter().map(|(r, v)| (r, Arc::from(v))).collect();
     }
     Ok((meta, multi, vectors, nested, routing))
+}
+
+/// The multi-value structures of a segment from its meta-file section: a marker opens the column's `.mv` file
+/// (`file` gives the path of a segment file by suffix), old data is converted into an owned buffer.
+fn open_multi(storage: &dyn Storage, file: &dyn Fn(&str) -> String, list: MetaMulti) -> EsResult<MultiCols> {
+    let mut out = MultiCols::new();
+    for (c, m) in list {
+        let path = file(&format!("mv{c}"));
+        let col = if m.is_marker() {
+            let col = MultiCol::open(storage, &path)?;
+            if col.kind() != m.vals.kind() {
+                return Err(EsError::new(
+                    500,
+                    "corrupt_index_exception",
+                    format!("multi-value file [{path}]: value type differs from the segment meta"),
+                ));
+            }
+            col
+        } else {
+            MultiCol::from_legacy(&m, &path)?
+        };
+        out.insert(c, Arc::new(col));
+    }
+    Ok(out)
+}
+
+/// Writes the multi-value structures built for a new segment to their `.mv` files and opens them there (so
+/// nothing of them stays on the heap).
+fn write_multi(storage: &dyn Storage, file: &dyn Fn(&str) -> String, multi: MultiCols) -> EsResult<MultiCols> {
+    let mut out = MultiCols::with_capacity(multi.len());
+    for (c, m) in multi {
+        let opened = m.write(storage, &file(&format!("mv{c}")))?;
+        out.insert(c, Arc::new(opened));
+    }
+    Ok(out)
 }
 
 /// An `unsigned_long` value (number or numeric string, a decimal part is truncated as ES does). Values are stored
@@ -793,6 +649,13 @@ impl Drop for Seg {
         if self.idt.is_file() {
             let _ = self.storage.delete(&seg_file(&self.base, self.child.as_deref(), "ids"));
         }
+        for (c, m) in &self.multi {
+            if m.in_file() {
+                let _ = self
+                    .storage
+                    .delete(&seg_file(&self.base, self.child.as_deref(), &format!("mv{c}")));
+            }
+        }
         let _ = self.storage.delete(&self.src_path);
         let _ = self.storage.delete(self.reader.path());
         self.cache.purge_file(self.reader.file_id());
@@ -936,10 +799,20 @@ impl Seg {
         if !self.vectors.is_empty() {
             out.push("vec".into());
         }
+        out.extend(self.multi_suffixes(""));
         for t in &self.nested {
             out.extend(["seg", "src", "meta"].iter().map(|s| format!("{}{s}", t.dir.tag)));
+            out.extend(t.seg.multi_suffixes(&t.dir.tag));
         }
         out
+    }
+
+    /// Suffixes of the `.mv` files of the segment (`tag`: the prefix of a table of nested objects), by column.
+    /// Segments written before these files keep the data in their meta file and have none.
+    fn multi_suffixes(&self, tag: &str) -> Vec<String> {
+        let mut cols: Vec<u32> = self.multi.iter().filter(|(_, m)| m.in_file()).map(|(c, _)| *c).collect();
+        cols.sort_unstable();
+        cols.into_iter().map(|c| format!("{tag}mv{c}")).collect()
     }
 
     /// The vectors of a `dense_vector` column (`None` — no row of the segment has one), decoded once and
@@ -3432,9 +3305,9 @@ impl Index {
                             let (Some(m), Dv::K { dict, .. }) = (mvs[si as usize], &*dvs[si as usize]) else {
                                 continue;
                             };
-                            if let MvVals::K(codes) = &m.vals {
-                                for c in &codes[m.range(r)] {
-                                    if let Some(s) = dict.get(*c as usize) {
+                            if let MvVals::K(codes) = m.vals() {
+                                for c in codes.slice(m.range(r)) {
+                                    if let Some(s) = dict.get(c as usize) {
                                         ex.push((row as u32, s.as_bytes()));
                                     }
                                 }
@@ -3453,7 +3326,7 @@ impl Index {
                                 .iter()
                                 .map(|(r, v)| (*r, dict.binary_search(v).unwrap_or(0) as u32))
                                 .collect();
-                            multi.insert(col, Arc::new(MultiCol::build(&pairs, MvVals::K)));
+                            multi.insert(col, Arc::new(MultiCol::build(&pairs, MvData::K)));
                         }
                     }
                     t if t.is_float() || matches!(t, FType::GeoPoint | FType::GeoShape) => {
@@ -3465,13 +3338,14 @@ impl Index {
                         if has_mv {
                             let mut pairs: Vec<(u32, f64)> = Vec::new();
                             for (row, &(si, r)) in rows.iter().enumerate() {
-                                if let Some(MultiCol { vals: MvVals::F(v), .. }) = mvs[si as usize].map(|m| &**m) {
-                                    let m = mvs[si as usize].expect("checked");
-                                    pairs.extend(v[m.range(r)].iter().map(|x| (row as u32, *x)));
+                                if let Some(m) = mvs[si as usize] {
+                                    if let MvVals::F(v) = m.vals() {
+                                        pairs.extend(v.slice(m.range(r)).map(|x| (row as u32, x)));
+                                    }
                                 }
                             }
                             if !pairs.is_empty() {
-                                multi.insert(col, Arc::new(MultiCol::build(&pairs, MvVals::F)));
+                                multi.insert(col, Arc::new(MultiCol::build(&pairs, MvData::F)));
                             }
                         }
                     }
@@ -3484,13 +3358,14 @@ impl Index {
                         if has_mv {
                             let mut pairs: Vec<(u32, i64)> = Vec::new();
                             for (row, &(si, r)) in rows.iter().enumerate() {
-                                if let Some(MultiCol { vals: MvVals::I(v), .. }) = mvs[si as usize].map(|m| &**m) {
-                                    let m = mvs[si as usize].expect("checked");
-                                    pairs.extend(v[m.range(r)].iter().map(|x| (row as u32, *x)));
+                                if let Some(m) = mvs[si as usize] {
+                                    if let MvVals::I(v) = m.vals() {
+                                        pairs.extend(v.slice(m.range(r)).map(|x| (row as u32, x)));
+                                    }
                                 }
                             }
                             if !pairs.is_empty() {
-                                multi.insert(col, Arc::new(MultiCol::build(&pairs, MvVals::I)));
+                                multi.insert(col, Arc::new(MultiCol::build(&pairs, MvData::I)));
                             }
                         }
                     }
@@ -3593,7 +3468,8 @@ impl Index {
             ignored: ignored.clone(),
             shapes: shapes.clone(),
         };
-        let mb = encode_meta_r(&meta, &multi, &vectors, &nested, &routing)?;
+        let multi = write_multi(&*self.storage, &file, multi)?;
+        let mb = encode_meta_r(&meta, &multi_markers(&multi), &vectors, &nested, &routing)?;
         let mut mw = self.storage.create(&file("meta"))?;
         mw.write_all(&mb)?;
         mw.finish()?;
@@ -3736,7 +3612,7 @@ impl Index {
                         .iter()
                         .map(|(r, v)| (*r, dict.binary_search(v).unwrap_or(0) as u32))
                         .collect();
-                    multi.insert(d.col, Arc::new(MultiCol::build(&pairs, MvVals::K)));
+                    multi.insert(d.col, Arc::new(MultiCol::build(&pairs, MvData::K)));
                 }
                 FType::GeoPoint => {
                     let lat: Vec<f64> = vals
@@ -3762,8 +3638,8 @@ impl Index {
                             .collect();
                         let lats: Vec<(u32, f64)> = pts.iter().map(|p| (p.0, p.1)).collect();
                         let lons: Vec<(u32, f64)> = pts.iter().map(|p| (p.0, p.2)).collect();
-                        multi.insert(d.col, Arc::new(MultiCol::build(&lats, MvVals::F)));
-                        multi.insert(d.col + 1, Arc::new(MultiCol::build(&lons, MvVals::F)));
+                        multi.insert(d.col, Arc::new(MultiCol::build(&lats, MvData::F)));
+                        multi.insert(d.col + 1, Arc::new(MultiCol::build(&lons, MvData::F)));
                     }
                 }
                 FType::GeoShape => {
@@ -3802,7 +3678,7 @@ impl Index {
                             .iter()
                             .filter_map(|(r, v)| if let Val::F(f) = v { Some((*r, *f)) } else { None })
                             .collect();
-                        multi.insert(d.col, Arc::new(MultiCol::build(&pairs, MvVals::F)));
+                        multi.insert(d.col, Arc::new(MultiCol::build(&pairs, MvData::F)));
                     }
                 }
                 _ => {
@@ -3816,7 +3692,7 @@ impl Index {
                             .iter()
                             .filter_map(|(r, v)| if let Val::I(f) = v { Some((*r, *f)) } else { None })
                             .collect();
-                        multi.insert(d.col, Arc::new(MultiCol::build(&pairs, MvVals::I)));
+                        multi.insert(d.col, Arc::new(MultiCol::build(&pairs, MvData::I)));
                     }
                 }
             }
@@ -3893,7 +3769,8 @@ impl Index {
             ignored: ignored.clone(),
             shapes: shapes.clone(),
         };
-        let mb = encode_meta_r(&meta, &multi, &vectors, &nested, &routing)?;
+        let multi = write_multi(&*self.storage, &file, multi)?;
+        let mb = encode_meta_r(&meta, &multi_markers(&multi), &vectors, &nested, &routing)?;
         let mut mw = self.storage.create(&file("meta"))?;
         mw.write_all(&mb)?;
         mw.finish()?;
@@ -4585,6 +4462,7 @@ impl Index {
             .storage
             .read_at(&file("meta"), 0, self.storage.size(&file("meta"))? as usize)?;
         let (m, multi, vectors, dirs, routing) = decode_meta_r(&raw, base)?;
+        let multi = open_multi(&*self.storage, &file, multi)?;
         if !vectors.is_empty() {
             self.has_vectors.store(true, Ordering::Relaxed);
         }
@@ -5020,39 +4898,92 @@ mod multi_tests {
         }
     }
 
+    fn mem() -> Arc<dyn Storage> {
+        Arc::new(cdb_format::storage::MemStorage::new())
+    }
+
+    fn file(ext: &str) -> String {
+        format!("seg.{ext}")
+    }
+
     #[test]
     fn meta_without_multi_values_is_the_old_format() {
         // a segment without arrays is written byte for byte as before multi-valued fields existed
         let old = bincode::serialize(&meta()).unwrap();
-        assert_eq!(encode_meta(&meta(), &MultiCols::new(), &[], &[]).unwrap(), old);
+        assert_eq!(encode_meta(&meta(), &[], &[], &[]).unwrap(), old);
         let (m, multi, vectors, _) = decode_meta(&old, "seg").unwrap();
         assert!(vectors.is_empty());
         assert_eq!((m.rows, m.ids.len(), multi.len()), (3, 3, 0));
     }
 
     #[test]
-    fn multi_values_round_trip_and_are_validated() {
-        let col = MultiCol::build(&[(0u32, 5i64), (0, 9), (2, 7)], MvVals::I);
-        assert_eq!((col.rows.clone(), col.offs.clone()), (vec![0, 2], vec![0, 2, 3]));
+    fn old_multi_values_in_meta_are_converted_and_validated() {
+        // the meta file of a segment written before the `.mv` files: the data itself, as the old structure
+        let old = LegacyMultiCol {
+            rows: vec![0, 2],
+            offs: vec![0, 2, 3],
+            vals: MvData::I(vec![5, 9, 7]),
+        };
+        let raw = encode_meta(&meta(), &[(4, old.clone())], &[], &[]).unwrap();
+        let (_, back, _, _) = decode_meta(&raw, "seg").unwrap();
+        assert_eq!(back, vec![(4, old.clone())]);
+        let st = mem();
+        let multi = open_multi(&*st, &file, back).unwrap();
+        let col = &multi[&4];
+        assert!(!col.in_file());
         assert_eq!(
             (col.range(0), col.range(1), col.range(2), col.range(9)),
             (0..2, 0..0, 2..3, 0..0)
         );
-        let mut multi = MultiCols::new();
-        multi.insert(4, Arc::new(col.clone()));
-        let raw = encode_meta(&meta(), &multi, &[], &[]).unwrap();
-        let (_, back, _, _) = decode_meta(&raw, "seg").unwrap();
-        assert_eq!(*back[&4], col);
+        assert_eq!(col.to_legacy(), old);
+        assert_eq!(**col, MultiCol::build(&[(0u32, 5i64), (0, 9), (2, 7)], MvData::I));
+        // no file is written for it: the data stays in the meta file
+        assert!(st.list("").unwrap().is_empty());
         // a truncated tail is an error, never a silently single-valued segment
         assert!(decode_meta(&raw[..raw.len() - 3], "seg").is_err());
-        let broken = MultiCol {
+        let broken = LegacyMultiCol {
             rows: vec![0, 2],
             offs: vec![0, 2],
-            vals: MvVals::I(vec![5, 9, 7]),
+            vals: MvData::I(vec![5, 9, 7]),
         };
-        let mut bad = MultiCols::new();
-        bad.insert(4, Arc::new(broken));
-        assert!(decode_meta(&encode_meta(&meta(), &bad, &[], &[]).unwrap(), "seg").is_err());
+        assert!(decode_meta(&encode_meta(&meta(), &[(4, broken)], &[], &[]).unwrap(), "seg").is_err());
+        // offsets that do not cover the values
+        let short = LegacyMultiCol {
+            rows: vec![0, 2],
+            offs: vec![0, 2, 2],
+            vals: MvData::I(vec![5, 9, 7]),
+        };
+        let (_, back, _, _) = decode_meta(&encode_meta(&meta(), &[(4, short)], &[], &[]).unwrap(), "seg").unwrap();
+        assert!(open_multi(&*st, &file, back).is_err());
+    }
+
+    #[test]
+    fn markers_open_the_mv_files() {
+        let st = mem();
+        let mut multi = MultiCols::new();
+        multi.insert(4, Arc::new(MultiCol::build(&[(0u32, 5i64), (0, 9), (2, 7)], MvData::I)));
+        multi.insert(1, Arc::new(MultiCol::build(&[(1u32, 2u32)], MvData::K)));
+        let multi = write_multi(&*st, &file, multi).unwrap();
+        assert!(multi.values().all(|m| m.in_file()));
+        let mut files = st.list("").unwrap();
+        files.sort();
+        assert_eq!(files, vec!["seg.mv1", "seg.mv4"]);
+        let markers = multi_markers(&multi);
+        assert_eq!(markers.iter().map(|m| m.0).collect::<Vec<_>>(), vec![1, 4]);
+        assert!(markers.iter().all(|m| m.1.is_marker()));
+        let raw = encode_meta(&meta(), &markers, &[], &[]).unwrap();
+        let (_, back, _, _) = decode_meta(&raw, "seg").unwrap();
+        let opened = open_multi(&*st, &file, back.clone()).unwrap();
+        assert_eq!(opened.len(), 2);
+        for (c, m) in &opened {
+            assert!(m.in_file());
+            assert_eq!(**m, *multi[c]);
+        }
+        // a missing file and a file of another value type are errors
+        st.delete("seg.mv1").unwrap();
+        assert!(open_multi(&*st, &file, back.clone()).is_err());
+        st.put("seg.mv1", multi[&4].bytes()).unwrap();
+        assert!(open_multi(&*st, &file, back).is_err());
     }
 
     #[test]
@@ -5082,7 +5013,7 @@ mod multi_tests {
         // written as the meta file writes it: the (empty) lists of multi-values and vectors keep their place
         let e = |e: bincode::Error| e.to_string();
         let mut raw = bincode::serialize(&meta()).map_err(e).unwrap();
-        raw.extend(bincode::serialize(&Vec::<(u32, MultiCol)>::new()).unwrap());
+        raw.extend(bincode::serialize(&Vec::<(u32, LegacyMultiCol)>::new()).unwrap());
         raw.extend(bincode::serialize(&Vec::<VecDir>::new()).unwrap());
         raw.extend(bincode::serialize(&dirs).unwrap());
         let (m, multi, vectors, nested) = decode_meta(&raw, "seg").unwrap();
@@ -5091,7 +5022,7 @@ mod multi_tests {
         assert!(decode_meta(&raw[..raw.len() - 1], "seg").is_err());
         // a segment without nested objects is written as before they existed
         assert_eq!(
-            encode_meta(&seg_meta, &MultiCols::new(), &[], &[]).unwrap(),
+            encode_meta(&seg_meta, &[], &[], &[]).unwrap(),
             bincode::serialize(&seg_meta).unwrap()
         );
     }
@@ -5109,47 +5040,51 @@ mod multi_tests {
             len: 40,
         };
         // without multi-valued rows the directory still has its place after an (empty) list of them
-        let raw = encode_meta(&meta(), &MultiCols::new(), std::slice::from_ref(&dir), &[]).unwrap();
+        let raw = encode_meta(&meta(), &[], std::slice::from_ref(&dir), &[]).unwrap();
         let (m, multi, vectors, _) = decode_meta(&raw, "seg").unwrap();
         assert_eq!(
             (m.rows, multi.len(), vectors.as_slice()),
             (3, 0, std::slice::from_ref(&dir))
         );
-        let mut multi = MultiCols::new();
-        multi.insert(4, Arc::new(MultiCol::build(&[(0u32, 5i64)], MvVals::I)));
-        let raw = encode_meta(&meta(), &multi, std::slice::from_ref(&dir), &[]).unwrap();
+        let marker = (4, LegacyMultiCol::marker(MvKind::I));
+        let raw = encode_meta(&meta(), &[marker], std::slice::from_ref(&dir), &[]).unwrap();
         let (_, back, vectors, _) = decode_meta(&raw, "seg").unwrap();
         assert_eq!((back.len(), vectors), (1, vec![dir]));
         assert!(decode_meta(&raw[..raw.len() - 2], "seg").is_err());
     }
+}
 
-    #[test]
-    fn predicates_over_further_values() {
-        use cdb_engine::schema::Value;
-        let ints = MultiCol::build(&[(1u32, 5i64), (1, 9), (4, 7)], MvVals::I);
-        let rows = |p: Pred| ints.matching(&p, &[]).iter().collect::<Vec<u32>>();
-        assert_eq!(rows(Pred::Eq(0, Value::I64(9))), vec![1]);
-        assert_eq!(rows(Pred::In(0, vec![Value::I64(7), Value::I64(5)])), vec![1, 4]);
-        assert_eq!(
-            rows(Pred::range(0, Some((Value::I64(6), true)), Some((Value::I64(7), true)))),
-            vec![4]
-        );
-        assert_eq!(rows(Pred::range(0, Some((Value::I64(7), false)), None)), vec![1]);
-        assert_eq!(rows(Pred::range(0, None, Some((Value::F64(5.5), false)))), vec![1]);
-        let dict: Vec<Arc<str>> = ["apple", "bar", "baz", "cat"].iter().map(|s| Arc::from(*s)).collect();
-        let words = MultiCol::build(&[(0u32, 1u32), (0, 3), (2, 2)], MvVals::K);
-        let rows = |p: Pred| words.matching(&p, &dict).iter().collect::<Vec<u32>>();
-        let s = |x: &str| Value::Str(x.as_bytes().to_vec());
-        assert_eq!(rows(Pred::Eq(0, s("cat"))), vec![0]);
-        assert_eq!(rows(Pred::Eq(0, s("dog"))), Vec::<u32>::new());
-        assert_eq!(rows(Pred::In(0, vec![s("baz"), s("zzz")])), vec![2]);
-        assert_eq!(
-            rows(Pred::range(0, Some((s("bar"), false)), Some((s("baz"), true)))),
-            vec![2]
-        );
-        assert_eq!(rows(Pred::range(0, Some((s("b"), true)), None)), vec![0, 2]);
-        assert_eq!(rows(Pred::range(0, None, Some((s("bar"), false)))), Vec::<u32>::new());
+/// Rewrites the meta file of a segment (and of its nested tables) in the form segments had before the `.mv`
+/// files existed — the multi-value data inline — and deletes its `.mv` files. Test helper for the backward
+/// compatibility of old segments.
+#[cfg(test)]
+pub(crate) fn make_meta_legacy(seg: &Seg) -> EsResult<()> {
+    let file = |ext: &str| seg_file(&seg.base, seg.child.as_deref(), ext);
+    let raw = seg.storage.read_all(&file("meta"))?;
+    let (meta, list, vectors, dirs, routing) = decode_meta_r(&raw, &seg.base)?;
+    let mut legacy = Vec::new();
+    for (c, m) in list {
+        let path = file(&format!("mv{c}"));
+        if m.is_marker() {
+            legacy.push((c, seg.multi[&c].to_legacy()));
+            seg.storage.delete(&path)?;
+        } else {
+            legacy.push((c, m));
+        }
     }
+    let e = |e: bincode::Error| EsError::new(500, "exception", e.to_string());
+    let mut out = bincode::serialize(&meta).map_err(e)?;
+    out.extend(bincode::serialize(&legacy).map_err(e)?);
+    out.extend(bincode::serialize(&vectors).map_err(e)?);
+    out.extend(bincode::serialize(&dirs).map_err(e)?);
+    let mut rs: Vec<(u32, &str)> = routing.iter().map(|(r, v)| (*r, &**v)).collect();
+    rs.sort_unstable();
+    out.extend(bincode::serialize(&rs).map_err(e)?);
+    seg.storage.put(&file("meta"), &out)?;
+    for t in &seg.nested {
+        make_meta_legacy(&t.seg)?;
+    }
+    Ok(())
 }
 
 /// A `rank_feature` value: one per document, a positive normal float (Lucene's `FeatureField`).

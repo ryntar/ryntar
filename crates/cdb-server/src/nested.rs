@@ -1115,8 +1115,8 @@ pub(crate) fn sort_keys(
                 (SK::S(_), Dv::K { dict, codes, .. }) => {
                     // codes follow the order of the values
                     let first = codes[row];
-                    let last = match multi.map(|m| &m.vals) {
-                        Some(MvVals::K(v)) if !more.is_empty() => v[more.end - 1],
+                    let last = match multi.map(|m| m.vals()) {
+                        Some(MvVals::K(v)) if !more.is_empty() => v.get(more.end - 1),
                         _ => first,
                     };
                     let (a, b) = (&dict[first as usize], &dict[last as usize]);
@@ -1129,27 +1129,33 @@ pub(crate) fn sort_keys(
                 }
                 (SK::I(_), _) => {
                     let first = dv.i64(row).unwrap_or(0);
-                    let rest: &[i64] = match multi.map(|m| &m.vals) {
-                        Some(MvVals::I(v)) => &v[more],
-                        _ => &[],
+                    let (last, rest_sum, rest_len) = match multi.map(|m| m.vals()) {
+                        Some(MvVals::I(v)) => (
+                            more.clone().last().map(|i| v.get(i)),
+                            v.slice(more.clone()).fold(0i64, |a, x| a.wrapping_add(x)),
+                            more.len(),
+                        ),
+                        _ => (None, 0, 0),
                     };
                     ilo = ilo.min(first);
-                    ihi = ihi.max(rest.last().copied().unwrap_or(first));
-                    isum = isum
-                        .wrapping_add(first)
-                        .wrapping_add(rest.iter().fold(0i64, |a, x| a.wrapping_add(*x)));
-                    values += 1 + rest.len();
+                    ihi = ihi.max(last.unwrap_or(first));
+                    isum = isum.wrapping_add(first).wrapping_add(rest_sum);
+                    values += 1 + rest_len;
                 }
                 _ => {
                     let first = dv.f64(row).unwrap_or(0.0);
-                    let rest: &[f64] = match multi.map(|m| &m.vals) {
-                        Some(MvVals::F(v)) => &v[more],
-                        _ => &[],
+                    let (last, rest_sum, rest_len) = match multi.map(|m| m.vals()) {
+                        Some(MvVals::F(v)) => (
+                            more.clone().last().map(|i| v.get(i)),
+                            v.slice(more.clone()).sum::<f64>(),
+                            more.len(),
+                        ),
+                        _ => (None, std::iter::empty::<f64>().sum::<f64>(), 0),
                     };
                     lo = lo.min(first);
-                    hi = hi.max(rest.last().copied().unwrap_or(first));
-                    sum += first + rest.iter().sum::<f64>();
-                    values += 1 + rest.len();
+                    hi = hi.max(last.unwrap_or(first));
+                    sum += first + rest_sum;
+                    values += 1 + rest_len;
                 }
             }
         }
@@ -1575,8 +1581,8 @@ mod tests {
         assert_eq!(
             root.file_suffixes(),
             [
-                "seg", "src", "meta", "ids", "n0seg", "n0src", "n0meta", "n1seg", "n1src", "n1meta", "n2seg", "n2src",
-                "n2meta"
+                "seg", "src", "meta", "ids", "mv4", "n0seg", "n0src", "n0meta", "n1seg", "n1src", "n1meta", "n2seg",
+                "n2src", "n2meta"
             ]
         );
         // the source of an object is the object

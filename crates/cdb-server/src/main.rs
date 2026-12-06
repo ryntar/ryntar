@@ -37,6 +37,7 @@ mod idtable;
 mod ilm;
 mod ilmrun;
 mod index;
+mod multival;
 mod ingest;
 mod ip;
 mod join;

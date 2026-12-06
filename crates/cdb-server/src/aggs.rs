@@ -772,18 +772,18 @@ impl CompSource {
     /// The key a further value of a multi-valued row contributes (`i` — its index in the values of `m`).
     fn key_extra(&self, dv: &Dv, m: &crate::index::MultiCol, i: usize) -> Option<TKey> {
         use crate::index::MvVals;
-        let v = match (&self.kind, &m.vals) {
+        let v = match (&self.kind, m.vals()) {
             (CompKind::Terms, MvVals::K(c)) => {
                 return match dv {
-                    Dv::K { dict, .. } => dict.get(c[i] as usize).map(|s| TKey::S(s.clone())),
+                    Dv::K { dict, .. } => dict.get(c.get(i) as usize).map(|s| TKey::S(s.clone())),
                     _ => None,
                 }
             }
-            (CompKind::Terms, MvVals::I(v)) => return Some(TKey::I(v[i])),
-            (CompKind::Terms, MvVals::F(v)) => return Some(TKey::F(v[i].to_bits())),
+            (CompKind::Terms, MvVals::I(v)) => return Some(TKey::I(v.get(i))),
+            (CompKind::Terms, MvVals::F(v)) => return Some(TKey::F(v.get(i).to_bits())),
             (_, MvVals::K(_)) => return None,
-            (_, MvVals::I(v)) => v[i] as f64,
-            (_, MvVals::F(v)) => v[i],
+            (_, MvVals::I(v)) => v.get(i) as f64,
+            (_, MvVals::F(v)) => v.get(i),
         };
         Some(match &self.kind {
             CompKind::Histogram { interval } => TKey::F(((v / interval).floor() * interval).to_bits()),
@@ -1657,8 +1657,8 @@ fn ip_row_keys<'a>(p: &'a Prep, row: u32, missing: &'a Option<J>) -> (Option<&'a
     };
     let mut rest = Vec::new();
     if let (Some(m), Some(Dv::K { dict, .. })) = (&p.multi, dv) {
-        if let crate::index::MvVals::K(codes) = &m.vals {
-            rest.extend(m.range(row).filter_map(|i| dict.get(codes[i] as usize).map(|s| &**s)));
+        if let crate::index::MvVals::K(codes) = m.vals() {
+            rest.extend(m.range(row).filter_map(|i| dict.get(codes.get(i) as usize).map(|s| &**s)));
         }
     }
     (Some(first), rest)
@@ -2853,9 +2853,9 @@ fn hist_pairs(p: &Prep, row: u32) -> Vec<(f64, u64)> {
         out.extend(parse(codes[r]));
     }
     if let Some(m) = &p.multi {
-        if let crate::index::MvVals::K(cs) = &m.vals {
+        if let crate::index::MvVals::K(cs) = m.vals() {
             for i in m.range(row) {
-                out.extend(parse(cs[i]));
+                out.extend(parse(cs.get(i)));
             }
         }
     }
@@ -2938,19 +2938,14 @@ fn ignored_column(st: &SegState) -> (Arc<Dv>, Arc<crate::index::MultiCol>) {
         }
     }
     extra.sort_by_key(|e| e.0);
-    let mut m = crate::index::MultiCol {
-        rows: Vec::new(),
-        offs: Vec::new(),
-        vals: crate::index::MvVals::K(Vec::new()),
-    };
-    let mut vals = Vec::new();
+    let (mut mrows, mut offs, mut vals) = (Vec::new(), Vec::new(), Vec::new());
     for (row, cs) in extra {
-        m.rows.push(row);
-        m.offs.push(vals.len() as u32);
+        mrows.push(row);
+        offs.push(vals.len() as u32);
         vals.extend(cs);
     }
-    m.offs.push(vals.len() as u32);
-    m.vals = crate::index::MvVals::K(vals);
+    offs.push(vals.len() as u32);
+    let m = crate::index::MultiCol::from_parts(&mrows, &offs, &crate::index::MvData::K(vals));
     let dv = Dv::K {
         codes,
         valid: Some(cdb_codec::Bitmap::from_fn(rows, |i| has[i])),
@@ -2984,11 +2979,7 @@ fn id_column(st: &SegState) -> (Arc<Dv>, Arc<crate::index::MultiCol>) {
 
 /// The structure a single-valued column is given to send its rows through [`collect_multi`].
 fn no_multi() -> Arc<crate::index::MultiCol> {
-    Arc::new(crate::index::MultiCol {
-        rows: Vec::new(),
-        offs: vec![0],
-        vals: crate::index::MvVals::I(Vec::new()),
-    })
+    Arc::new(crate::index::MultiCol::empty(crate::index::MvKind::I))
 }
 
 /// The field of an aggregation on a range field, in one segment.
@@ -3063,8 +3054,8 @@ fn gather_zero(defs: &[AggDef], preps: &[Prep], path: &str, out: &mut HashMap<St
                 }
                 _ => {}
             }
-            match p.multi.as_deref().map(|m| &m.vals) {
-                Some(MvVals::I(v)) => set.extend(v.iter().map(|x| TKey::I(*x))),
+            match p.multi.as_deref().map(|m| m.vals()) {
+                Some(MvVals::I(v)) => set.extend(v.iter().map(TKey::I)),
                 Some(MvVals::F(v)) => set.extend(v.iter().map(|x| TKey::F(x.to_bits()))),
                 _ => {}
             }
@@ -3705,9 +3696,9 @@ fn collect_rare(
                 op.add(acc, a, b);
             }
             if let [Some(ma), Some(mb)] = p.mcomp.as_slice() {
-                if let (crate::index::MvVals::F(la), crate::index::MvVals::F(lo)) = (&ma.vals, &mb.vals) {
+                if let (crate::index::MvVals::F(la), crate::index::MvVals::F(lo)) = (ma.vals(), mb.vals()) {
                     for i in ma.range(row) {
-                        op.add(acc, la[i], lo[i]);
+                        op.add(acc, la.get(i), lo.get(i));
                     }
                 }
             }
@@ -3873,10 +3864,10 @@ fn collect_special(
             if let Some(m) = p.multi.clone() {
                 use crate::index::MvVals;
                 for i in m.range(row) {
-                    let k = match (&m.vals, p.dv.as_deref()) {
-                        (MvVals::I(v), _) => Some(TKey::I(v[i])),
-                        (MvVals::F(v), _) => Some(TKey::F(v[i].to_bits())),
-                        (MvVals::K(c), Some(Dv::K { dict, .. })) => dict.get(c[i] as usize).map(|s| TKey::S(s.clone())),
+                    let k = match (m.vals(), p.dv.as_deref()) {
+                        (MvVals::I(v), _) => Some(TKey::I(v.get(i))),
+                        (MvVals::F(v), _) => Some(TKey::F(v.get(i).to_bits())),
+                        (MvVals::K(c), Some(Dv::K { dict, .. })) => dict.get(c.get(i) as usize).map(|s| TKey::S(s.clone())),
                         _ => None,
                     };
                     set.extend(k);
@@ -3901,9 +3892,9 @@ fn collect_special(
             let mut values = vec![first];
             if let Some(m) = p.multi.as_deref() {
                 use crate::index::MvVals;
-                match &m.vals {
-                    MvVals::I(v) => values.extend(v[m.range(row)].iter().map(|x| *x as f64)),
-                    MvVals::F(v) => values.extend_from_slice(&v[m.range(row)]),
+                match m.vals() {
+                    MvVals::I(v) => values.extend(v.slice(m.range(row)).map(|x| x as f64)),
+                    MvVals::F(v) => values.extend(v.slice(m.range(row))),
                     MvVals::K(_) => {}
                 }
             }
@@ -4394,15 +4385,15 @@ fn collect_extra(
 ) -> EsResult<()> {
     use crate::index::MvVals;
     let r = row as usize;
-    let num = |i: usize| match &m.vals {
-        MvVals::I(v) => Some(v[i] as f64),
-        MvVals::F(v) => Some(v[i]),
+    let num = |i: usize| match m.vals() {
+        MvVals::I(v) => Some(v.get(i) as f64),
+        MvVals::F(v) => Some(v.get(i)),
         MvVals::K(_) => None,
     };
-    let key = |i: usize, dv: Option<&Dv>| match (&m.vals, dv) {
-        (MvVals::I(v), _) => Some(TKey::I(v[i])),
-        (MvVals::F(v), _) => Some(TKey::F(v[i].to_bits())),
-        (MvVals::K(c), Some(Dv::K { dict, .. })) => dict.get(c[i] as usize).map(|s| TKey::S(s.clone())),
+    let key = |i: usize, dv: Option<&Dv>| match (m.vals(), dv) {
+        (MvVals::I(v), _) => Some(TKey::I(v.get(i))),
+        (MvVals::F(v), _) => Some(TKey::F(v.get(i).to_bits())),
+        (MvVals::K(c), Some(Dv::K { dict, .. })) => dict.get(c.get(i) as usize).map(|s| TKey::S(s.clone())),
         _ => None,
     };
     match (&d.kind, s) {
@@ -4418,12 +4409,12 @@ fn collect_extra(
         (Kind::ExtStats { .. }, St::Ext(m)) => range.filter_map(num).for_each(|v| m.add(v)),
         (Kind::Percentiles { .. }, St::Pct(dg)) => range.filter_map(num).for_each(|v| dg.add(v)),
         (Kind::Cardinality { .. }, St::Card(set)) => {
-            if let (true, MvVals::K(codes), Some(Dv::K { dict, .. })) = (p.root, &m.vals, p.dv.as_deref()) {
+            if let (true, MvVals::K(codes), Some(Dv::K { dict, .. })) = (p.root, m.vals(), p.dv.as_deref()) {
                 if p.seen.is_empty() {
                     p.seen = vec![0u64; dict.len().div_ceil(64)];
                 }
-                for c in &codes[range] {
-                    p.seen[*c as usize >> 6] |= 1u64 << (c & 63);
+                for c in codes.slice(range) {
+                    p.seen[c as usize >> 6] |= 1u64 << (c & 63);
                 }
             } else {
                 for i in range {

@@ -947,10 +947,10 @@ pub(super) fn row_terms(dv: &Dv, multi: Option<&crate::index::MultiCol>, row: u3
     .collect();
     if let Some(m) = multi {
         for i in m.range(row) {
-            let k = match (&m.vals, dv) {
-                (MvVals::K(c), Dv::K { dict, .. }) => dict.get(c[i] as usize).map(|s| TKey::S(s.clone())),
-                (MvVals::I(v), _) => Some(TKey::I(v[i])),
-                (MvVals::F(v), _) => Some(TKey::F(v[i].to_bits())),
+            let k = match (m.vals(), dv) {
+                (MvVals::K(c), Dv::K { dict, .. }) => dict.get(c.get(i) as usize).map(|s| TKey::S(s.clone())),
+                (MvVals::I(v), _) => Some(TKey::I(v.get(i))),
+                (MvVals::F(v), _) => Some(TKey::F(v.get(i).to_bits())),
                 _ => None,
             };
             if let Some(k) = k {
@@ -1104,9 +1104,9 @@ pub(super) fn collect(
             let r = row as usize;
             let mut values: Vec<i64> = dv.i64(r).or_else(|| dv.f64(r).map(|f| f as i64)).into_iter().collect();
             if let (false, Some(m)) = (values.is_empty(), xp.multi.as_deref()) {
-                match &m.vals {
-                    MvVals::I(v) => values.extend_from_slice(&v[m.range(row)]),
-                    MvVals::F(v) => values.extend(v[m.range(row)].iter().map(|f| *f as i64)),
+                match m.vals() {
+                    MvVals::I(v) => values.extend(v.slice(m.range(row))),
+                    MvVals::F(v) => values.extend(v.slice(m.range(row)).map(|f| f as i64)),
                     MvVals::K(_) => {}
                 }
             }
@@ -1273,11 +1273,11 @@ fn metric_values(xp: &XPrep, row: u32) -> Vec<TmVal> {
                         None => TmVal::I(first),
                         Some((m, range)) => {
                             let n = range.len() as f64 + 1.0;
-                            let total: i64 = match &m.vals {
+                            let total: i64 = match m.vals() {
                                 MvVals::I(v) => {
-                                    first.wrapping_add(v[range].iter().fold(0i64, |a, b| a.wrapping_add(*b)))
+                                    first.wrapping_add(v.slice(range).fold(0i64, |a, b| a.wrapping_add(b)))
                                 }
-                                MvVals::F(v) => first + v[range].iter().sum::<f64>() as i64,
+                                MvVals::F(v) => first + v.slice(range).sum::<f64>() as i64,
                                 MvVals::K(_) => first,
                             };
                             // (Java's Math.round)
@@ -1292,9 +1292,9 @@ fn metric_values(xp: &XPrep, row: u32) -> Vec<TmVal> {
                         Some((m, range)) => {
                             let n = range.len() as f64 + 1.0;
                             let mut total = first;
-                            match &m.vals {
-                                MvVals::F(v) => v[range].iter().for_each(|x| total += x),
-                                MvVals::I(v) => v[range].iter().for_each(|x| total += *x as f64),
+                            match m.vals() {
+                                MvVals::F(v) => v.slice(range).for_each(|x| total += x),
+                                MvVals::I(v) => v.slice(range).for_each(|x| total += x as f64),
                                 MvVals::K(_) => {}
                             }
                             TmVal::F(total / n)

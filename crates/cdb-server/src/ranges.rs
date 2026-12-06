@@ -711,9 +711,9 @@ impl RangeCols {
     }
 
     fn further(m: &MultiCol, dv: &Dv, i: usize) -> Option<Pt> {
-        match (&m.vals, dv) {
-            (MvVals::I(v), _) => Some(Pt::N(v[i])),
-            (MvVals::K(codes), Dv::K { dict, .. }) => Self::address(dict.get(codes[i] as usize)?),
+        match (m.vals(), dv) {
+            (MvVals::I(v), _) => Some(Pt::N(v.get(i))),
+            (MvVals::K(codes), Dv::K { dict, .. }) => Self::address(dict.get(codes.get(i) as usize)?),
             _ => None,
         }
     }

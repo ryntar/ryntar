@@ -1445,17 +1445,17 @@ fn make_key(k: &KeySrc, row: u32, score: f32, doc: i64, shard_doc: i64) -> SK {
         KeySrc::I(dv, m) => dv.i64(row as usize).map(SK::I).unwrap_or_else(|| m.clone()),
         KeySrc::S(dv, m) => SK::S(dv.str_arc(row as usize).or_else(|| m.clone())),
         // further values are ascending: the last one is the largest
-        KeySrc::FMax(dv, mv, m) => match (&mv.vals, mv.range(row).last()) {
-            (crate::index::MvVals::F(v), Some(i)) => SK::F(v[i]),
-            (crate::index::MvVals::I(v), Some(i)) => SK::F(v[i] as f64),
+        KeySrc::FMax(dv, mv, m) => match (mv.vals(), mv.range(row).last()) {
+            (crate::index::MvVals::F(v), Some(i)) => SK::F(v.get(i)),
+            (crate::index::MvVals::I(v), Some(i)) => SK::F(v.get(i) as f64),
             _ => dv.f64(row as usize).map(SK::F).unwrap_or_else(|| m.clone()),
         },
-        KeySrc::IMax(dv, mv, m) => match (&mv.vals, mv.range(row).last()) {
-            (crate::index::MvVals::I(v), Some(i)) => SK::I(v[i]),
+        KeySrc::IMax(dv, mv, m) => match (mv.vals(), mv.range(row).last()) {
+            (crate::index::MvVals::I(v), Some(i)) => SK::I(v.get(i)),
             _ => dv.i64(row as usize).map(SK::I).unwrap_or_else(|| m.clone()),
         },
-        KeySrc::SMax(dv, mv, m) => match (&mv.vals, &**dv, mv.range(row).last()) {
-            (crate::index::MvVals::K(c), Dv::K { dict, .. }, Some(i)) => SK::S(dict.get(c[i] as usize).cloned()),
+        KeySrc::SMax(dv, mv, m) => match (mv.vals(), &**dv, mv.range(row).last()) {
+            (crate::index::MvVals::K(c), Dv::K { dict, .. }, Some(i)) => SK::S(dict.get(c.get(i) as usize).cloned()),
             _ => SK::S(dv.str_arc(row as usize).or_else(|| m.clone())),
         },
         KeySrc::Missing(m) => m.clone(),
@@ -1475,9 +1475,9 @@ fn make_key_rare(k: &KeySrc, row: u32, score: f32) -> SK {
                 return m.clone();
             };
             let r = mv.range(row);
-            let at = |i: usize| match &mv.vals {
-                crate::index::MvVals::F(v) => v[r.start + i],
-                crate::index::MvVals::I(v) => v[r.start + i] as f64,
+            let at = |i: usize| match mv.vals() {
+                crate::index::MvVals::F(v) => v.get(r.start + i),
+                crate::index::MvVals::I(v) => v.get(r.start + i) as f64,
                 crate::index::MvVals::K(_) => f64::NAN,
             };
             // all values of the row, ascending: the column value, then the further ones

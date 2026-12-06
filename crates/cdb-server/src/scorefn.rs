@@ -621,9 +621,9 @@ impl Bound<'_> {
                     match (more, multi.as_deref()) {
                         (Some(r), Some(m)) => {
                             let mut ds = vec![dist(v)];
-                            match &m.vals {
-                                crate::index::MvVals::I(x) => ds.extend(x[r].iter().map(|&y| dist(y as f64))),
-                                crate::index::MvVals::F(x) => ds.extend(x[r].iter().map(|&y| dist(y))),
+                            match m.vals() {
+                                crate::index::MvVals::I(x) => ds.extend(x.slice(r).map(|y| dist(y as f64))),
+                                crate::index::MvVals::F(x) => ds.extend(x.slice(r).map(dist)),
                                 crate::index::MvVals::K(_) => {}
                             }
                             curve.at(mode.pick(&ds))
