@@ -260,6 +260,10 @@ pub(crate) struct Gen {
     /// over a schema with a time-ordered date (`seq`), a time-ordered number (`seq_n`) and integers large
     /// enough for sums to leave the exact doubles across segments (`n_e13`). Off, the streams are unchanged.
     aggs: bool,
+    /// Full-text-focused generation (`new_text`, extended too): scored requests ranked by `_score` over
+    /// `term`/`match`/`match_phrase`/`multi_match` and `bool` mixes of them with filters (plan stage 6: the
+    /// sparse scorers against the legacy dense scores, compared exactly).
+    text: bool,
 }
 
 impl Gen {
@@ -276,7 +280,15 @@ impl Gen {
             texts: vec![],
             ext: false,
             aggs: false,
+            text: false,
         }
+    }
+
+    /// A full-text-focused generator (see `text`).
+    pub(crate) fn new_text(seed: u64) -> Self {
+        let mut g = Gen::new_ext(seed);
+        g.text = true;
+        g
     }
 
     /// An aggregation-focused generator (see `aggs`).
@@ -1649,7 +1661,162 @@ impl Gen {
         }
     }
 
+    /// A text leaf in query context.
+    fn gen_text_leaf(&mut self) -> J {
+        let Some(f) = self.field_of(false, &[Kind::Text]) else { return json!({"match_all": {}}) };
+        let name = f.name.clone();
+        let boost = self.boost();
+        let mut q = match self.r.below(12) {
+            0 | 1 => json!({"term": {name.clone(): {"value": self.words(1)}}}),
+            2..=4 => {
+                let n = self.r.range(1, 5) as u64;
+                let mut o = json!({"query": self.words(n)});
+                match self.r.below(4) {
+                    0 => o["operator"] = json!(*self.r.pick(&["and", "or"])),
+                    1 => o["minimum_should_match"] = json!(*self.r.pick(&["1", "2", "3", "-1", "50%", "75%", "100%"])),
+                    _ => {}
+                }
+                json!({"match": {name.clone(): o}})
+            }
+            5..=7 => {
+                let p = self.phrase();
+                let slop = *self.r.pick(&[0, 0, 0, 1, 2, 3]);
+                json!({"match_phrase": {name.clone(): {"query": p, "slop": slop}}})
+            }
+            8 => {
+                // the legacy path: fuzziness, synonyms of other shapes, multi_match
+                json!({"match": {name.clone(): {"query": self.words(2), "fuzziness": "AUTO"}}})
+            }
+            9 => {
+                let ty = *self.r.pick(&["best_fields", "most_fields", "phrase"]);
+                let fields: Vec<String> = self.fields(false).into_iter().filter(|f| f.kind == Kind::Text).map(|f| f.name).collect();
+                json!({"multi_match": {"query": self.words(2), "fields": fields, "type": ty}})
+            }
+            10 => json!({"match": {name.clone(): self.words(1)}}),
+            _ => {
+                // words that are not in the index, mixed with ones that are
+                json!({"match": {name.clone(): format!("{} zzzunknown", self.words(1))}})
+            }
+        };
+        if let Some(b) = boost {
+            if let Some(o) = q.as_object_mut().and_then(|o| o.values_mut().next()).and_then(|v| v.as_object_mut()) {
+                if let Some(inner) = o.values_mut().next().and_then(|v| v.as_object_mut()) {
+                    inner.insert("boost".into(), b);
+                } else if o.contains_key("query") {
+                    o.insert("boost".into(), b);
+                }
+            }
+        }
+        q
+    }
+
+    /// A scored full-text query: a text leaf, or a `bool` of them with constant-score clauses and filters.
+    fn gen_text_query(&mut self, depth: u32) -> J {
+        if depth == 0 || self.r.chance(0.35) {
+            return self.gen_text_leaf();
+        }
+        let mut b = Map::new();
+        let mut scoring = 0;
+        for (occur, max) in [("must", 2u64), ("should", 3), ("filter", 2), ("must_not", 1)] {
+            let n = self.r.below(max + 1);
+            if n == 0 {
+                continue;
+            }
+            let qs: Vec<J> = (0..n)
+                .map(|_| match occur {
+                    "must" | "should" => {
+                        scoring += 1;
+                        if self.r.chance(0.2) {
+                            // a constant-score clause among the scored ones
+                            self.gen_q(0, false)
+                        } else {
+                            self.gen_text_query(depth - 1)
+                        }
+                    }
+                    _ => self.gen_q(1, false),
+                })
+                .collect();
+            b.insert(occur.into(), J::Array(qs));
+        }
+        if scoring == 0 {
+            b.insert("must".into(), json!([self.gen_text_leaf()]));
+        }
+        let should = b.get("should").and_then(|s| s.as_array()).map_or(0, |a| a.len());
+        if should > 0 && self.r.chance(0.35) {
+            let msm = match self.r.below(3) {
+                0 => json!(self.r.range(1, should as i64)),
+                1 => json!(format!("{}%", self.r.pick(&[25, 50, 75, 100]))),
+                _ => json!(-1),
+            };
+            b.insert("minimum_should_match".into(), msm);
+        }
+        let b = self.with_boost(b);
+        json!({"bool": b})
+    }
+
+    /// A text-focused request: mostly ranked by `_score` alone, with the totals, pages and options that decide
+    /// how much the scorers may skip.
+    fn gen_text_request(&mut self) -> GenReq {
+        let mut b = Map::new();
+        let depth = self.r.below(3) as u32;
+        b.insert("query".into(), self.gen_text_query(depth));
+        match self.r.below(10) {
+            0 => {
+                b.insert("sort".into(), json!(["_score"]));
+            }
+            1 => {
+                b.insert("sort".into(), json!([{"_score": "desc"}, "_doc"]));
+            }
+            2 => {
+                let sort = self.gen_sort();
+                if !sort.is_empty() {
+                    b.insert("sort".into(), J::Array(sort));
+                }
+            }
+            _ => {}
+        }
+        b.insert("size".into(), json!(*self.r.pick(&[1, 3, 10, 10, 10, 25, 100])));
+        if self.r.chance(0.2) {
+            b.insert("from".into(), json!(self.r.range(0, 40)));
+        }
+        match self.r.below(6) {
+            0 => {
+                b.insert("track_total_hits".into(), json!(true));
+            }
+            1 => {
+                b.insert("track_total_hits".into(), json!(false));
+            }
+            2 | 3 => {
+                b.insert("track_total_hits".into(), json!(*self.r.pick(&[1, 5, 10, 50, 100, 500])));
+            }
+            _ => {}
+        }
+        match self.r.below(20) {
+            0 => {
+                b.insert("post_filter".into(), self.gen_q(1, false));
+            }
+            1 => {
+                b.insert("min_score".into(), json!(*self.r.pick(&[0.5, 1.0, 2.0])));
+            }
+            2 => {
+                b.insert("aggs".into(), json!({"k": {"terms": {"field": "kw_low"}}}));
+            }
+            3 => {
+                b.insert("track_scores".into(), json!(true));
+            }
+            _ => {}
+        }
+        GenReq {
+            body: J::Object(b),
+            follow: false,
+            invalid: false,
+        }
+    }
+
     pub(crate) fn gen_request(&mut self) -> GenReq {
+        if self.text && self.r.chance(0.8) {
+            return self.gen_text_request();
+        }
         let mut b = Map::new();
         if self.r.chance(0.85) {
             let depth = self.r.below(4) as u32;
@@ -2074,6 +2241,11 @@ pub(crate) fn run_seed_with(seed: u64, requests: u64, max_docs: u64, ext: bool, 
     run_gen(g, seed, requests, max_docs, stats)
 }
 
+/// [`run_seed_with`] extended and full-text-focused ([`Gen::new_text`]).
+pub(crate) fn run_seed_text(seed: u64, requests: u64, max_docs: u64, stats: &mut Stats) {
+    run_gen(Gen::new_text(seed), seed, requests, max_docs, stats)
+}
+
 /// [`run_seed_with`] extended and aggregation-focused ([`Gen::new_aggs`]).
 pub(crate) fn run_seed_aggs(seed: u64, requests: u64, max_docs: u64, stats: &mut Stats) {
     run_gen(Gen::new_aggs(seed), seed, requests, max_docs, stats)
@@ -2356,6 +2528,10 @@ mod tests {
         for seed in 15..=19 {
             run_seed_aggs(seed, 400, 3000, &mut stats);
         }
+        // full text: sparse scorers and pruning against the legacy dense scores
+        for seed in 20..=24 {
+            run_seed_text(seed, 400, 4000, &mut stats);
+        }
         assert!(stats.requests + stats.invalid >= 10_000, "{}", stats.report());
         check_health(&stats);
         eprintln!("oracle_smoke: {:.1} s", t.elapsed().as_secs_f64());
@@ -2383,9 +2559,11 @@ mod tests {
         for (i, &seed) in seeds.iter().enumerate() {
             let n = total / seeds.len() as u64 + u64::from((i as u64) < total % seeds.len() as u64);
             // every other seed extended (more types, aliases, `_count`, scrolls, by-query), every fourth
-            // aggregation-focused
+            // aggregation-focused, every fourth (the third of four) full-text-focused
             if i % 4 == 3 {
                 run_seed_aggs(seed, n, 3000, &mut stats);
+            } else if i % 4 == 2 {
+                run_seed_text(seed, n, 5000, &mut stats);
             } else {
                 run_seed_with(seed, n, 3000, i % 2 == 1, &mut stats);
             }

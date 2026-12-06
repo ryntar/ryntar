@@ -1908,8 +1908,10 @@ pub fn run_shard(
     let (mut seen, mut terminated, mut timed_out) = (0u64, false, false);
     // collapse: the best candidate of every group seen so far
     let mut groups: std::collections::HashMap<GroupKey, Cand> = std::collections::HashMap::new();
-    // top-N by a single term with postings block pruning by the score upper bound (no dense vectors)
-    if agg.is_none()
+    // `_score` first and alone over full-text queries the scorers cover (exec::wand): top-k from sparse
+    // scores with pruning, no dense score vectors
+    if ctx.new_exec
+        && agg.is_none()
         && plain
         && req.post_filter.is_none()
         && after.is_none()
@@ -1919,71 +1921,15 @@ pub fn run_shard(
         && specs.len() == 1
         && matches!(specs[0].field, SortField::Score)
         && specs[0].desc
+        && !t.snap.segs.is_empty()
     {
-        if let Some((f, term, boost)) = ctx.single_term(&req.query)? {
-            let sim = ctx.term_sim(f, &term, boost)?;
-            let mut heap: std::collections::BinaryHeap<(std::cmp::Reverse<u32>, i64, usize, u32)> =
-                std::collections::BinaryHeap::new(); // (score↑ worst first, doc↓)
-            let mut doc_base = 0i64;
-            for (si, st) in t.snap.segs.iter().enumerate() {
-                let tf = st.seg.text_field(f, &t.index.analyzers)?;
-                if let Some(p) = tf.term(&term) {
-                    let no_del = st.deletes.is_none();
-                    for (b, chunk) in p.docs.chunks(crate::text::BLOCK).enumerate() {
-                        let thr = if heap.len() >= k {
-                            heap.peek().map(|x| f32::from_bits(x.0 .0))
-                        } else {
-                            None
-                        };
-                        if let (Some(th), Some(&(mf, mn)), true) = (thr, p.bmax.get(b), no_del) {
-                            // later documents with an equal score lose: skip a block whose bound is <= the threshold
-                            if sim.score(mf as f32, mn) <= th {
-                                total += chunk.len() as u64;
-                                continue;
-                            }
-                        }
-                        for (j, &d) in chunk.iter().enumerate() {
-                            if !st.live(d) {
-                                continue;
-                            }
-                            total += 1;
-                            let s = sim.score(p.freqs[b * crate::text::BLOCK + j] as f32, tf.norms[d as usize]);
-                            if s > max_score {
-                                max_score = s;
-                            }
-                            let doc = doc_base + d as i64;
-                            // the BM25 score is non-negative: f32 bit order matches value order
-                            let key = (std::cmp::Reverse(s.to_bits()), doc, si, d);
-                            if heap.len() < k {
-                                heap.push(key);
-                            } else if let Some(w) = heap.peek() {
-                                if s > f32::from_bits(w.0 .0) {
-                                    heap.pop();
-                                    heap.push(key);
-                                }
-                            }
-                        }
-                    }
-                }
-                doc_base += st.seg.rows as i64;
-            }
-            let mut cands: Vec<Cand> = heap
-                .into_iter()
-                .map(|(s, doc, si, row)| Cand {
-                    keys: vec![SK::Score(f32::from_bits(s.0))],
-                    shard_idx,
-                    seg: si,
-                    row,
-                    score: f32::from_bits(s.0),
-                    doc,
-                })
-                .collect();
-            trim(&mut cands, specs, k);
+        if let Some(mut r) = exec::wand::scored_topk(&ctx, &t.snap.segs, shard_idx, req, k)? {
+            trim(&mut r.cands, specs, k);
             return Ok(ShardResult {
-                total,
-                cands,
+                total: r.total,
+                cands: r.cands,
                 aggs: None,
-                max_score,
+                max_score: r.max_score,
                 terminated: false,
                 timed_out: false,
             });

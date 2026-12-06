@@ -26,7 +26,7 @@ use serde_json::Value as J;
 
 /// Whether `q` is a `range` filter over a floating point field that the legacy `bool` may evaluate by its
 /// shortcut with a result different from the general path.
-fn float_range_quirk(ctx: &ShardCtx, q: &Q) -> bool {
+pub(crate) fn float_range_quirk(ctx: &ShardCtx, q: &Q) -> bool {
     let Q::Range {
         field,
         gt,
