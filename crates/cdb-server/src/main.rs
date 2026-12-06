@@ -69,6 +69,7 @@ mod runtime;
 mod scorefn;
 mod script;
 mod search;
+mod segparts;
 mod sloppy;
 mod smartcn;
 mod snapshot;

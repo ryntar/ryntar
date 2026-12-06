@@ -230,21 +230,6 @@ pub(crate) fn merge_tables(
     Ok(out)
 }
 
-/// Builds the text indices of the tables of a merged segment ahead of the first query.
-pub(crate) fn prebuild_text(index: &Index, seg: &Seg) -> EsResult<()> {
-    for t in &seg.nested {
-        let fields: Vec<crate::mapping::FieldDef> = index
-            .mapping()
-            .fields
-            .values()
-            .filter(|f| f.ty.is_text() && f.in_scope(Some(&t.dir.path)))
-            .cloned()
-            .collect();
-        t.seg.prebuild_text(&fields, &index.analyzers)?;
-    }
-    Ok(())
-}
-
 /// For every row of table `ti` of a segment: the row of the object (or document) it is in at `scope` —
 /// `None` for the document, otherwise an enclosing nested path.
 pub(crate) fn join_rows<'s>(seg: &'s Seg, ti: usize, scope: Option<&str>) -> EsResult<Cow<'s, [u32]>> {

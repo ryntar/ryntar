@@ -331,13 +331,34 @@ fn open_multi(storage: &dyn Storage, file: &dyn Fn(&str) -> String, list: MetaMu
     Ok(out)
 }
 
+/// The fields of a mapping that hold columns, in mapping order: no text fields and no aliases, a range field as
+/// the two columns of its bounds.
+fn column_defs(mapping: &Mapping) -> Vec<FieldDef> {
+    let mut defs: Vec<FieldDef> = Vec::new();
+    for f in mapping
+        .fields
+        .values()
+        .filter(|f| !f.ty.is_text() && f.alias_of.is_none())
+    {
+        match &f.ty {
+            FType::Range(kind) => crate::ranges::push_column_defs(f, kind, &mut defs),
+            _ => defs.push(f.clone()),
+        }
+    }
+    defs
+}
+
 /// Writes the multi-value structures built for a new segment to their `.mv` files and opens them there (so
 /// nothing of them stays on the heap).
-fn write_multi(storage: &dyn Storage, file: &dyn Fn(&str) -> String, multi: MultiCols) -> EsResult<MultiCols> {
+pub(crate) fn write_multi(
+    storage: &dyn Storage,
+    file: &dyn Fn(&str) -> String,
+    multi: &MultiCols,
+) -> EsResult<MultiCols> {
     let mut out = MultiCols::with_capacity(multi.len());
     for (c, m) in multi {
         let opened = m.write(storage, &file(&format!("mv{c}")))?;
-        out.insert(c, Arc::new(opened));
+        out.insert(*c, Arc::new(opened));
     }
     Ok(out)
 }
@@ -627,35 +648,11 @@ impl Drop for Seg {
                 return;
             }
         }
-        if let Some((dir, name)) = self.base.rsplit_once('/') {
-            if let Ok(list) = self.storage.list(dir) {
-                let texts = seg_file(name, self.child.as_deref(), "tx");
-                for f in list.iter().filter(|x| x.starts_with(&texts) || x.contains(&texts)) {
-                    let p = if f.contains('/') {
-                        f.clone()
-                    } else {
-                        format!("{dir}/{f}")
-                    };
-                    let _ = self.storage.delete(&p);
-                }
-            }
-        }
         let _ = self
             .storage
             .delete(&seg_file(&self.base, self.child.as_deref(), "meta"));
-        if !self.vectors.is_empty() {
-            let _ = self.storage.delete(&format!("{}.vec", self.base));
-        }
-        if self.idt.is_file() {
-            let _ = self.storage.delete(&seg_file(&self.base, self.child.as_deref(), "ids"));
-        }
-        for (c, m) in &self.multi {
-            if m.in_file() {
-                let _ = self
-                    .storage
-                    .delete(&seg_file(&self.base, self.child.as_deref(), &format!("mv{c}")));
-            }
-        }
+        // the files of the segment parts (ids, vectors, multi-values, text indexes, ...)
+        crate::segparts::remove_all(self);
         let _ = self.storage.delete(&self.src_path);
         let _ = self.storage.delete(self.reader.path());
         self.cache.purge_file(self.reader.file_id());
@@ -790,29 +787,51 @@ impl Seg {
         Ok(out)
     }
 
-    /// Suffixes of the files the segment consists of (what a copy of the segment has to carry).
+    /// Suffixes of the files the segment consists of (what a copy of the segment has to carry): the core
+    /// files, the files of the segment parts (`segparts`), then the same for each table of nested objects.
+    /// A file is listed once even when two tables name it.
     pub fn file_suffixes(&self) -> Vec<String> {
-        let mut out: Vec<String> = ["seg", "src", "meta"].iter().map(|s| s.to_string()).collect();
-        if self.idt.is_file() {
-            out.push("ids".into());
-        }
-        if !self.vectors.is_empty() {
-            out.push("vec".into());
-        }
-        out.extend(self.multi_suffixes(""));
+        let mut out = self.own_suffixes();
         for t in &self.nested {
-            out.extend(["seg", "src", "meta"].iter().map(|s| format!("{}{s}", t.dir.tag)));
-            out.extend(t.seg.multi_suffixes(&t.dir.tag));
+            for s in t.seg.own_suffixes() {
+                if !out.contains(&s) {
+                    out.push(s);
+                }
+            }
         }
         out
     }
 
-    /// Suffixes of the `.mv` files of the segment (`tag`: the prefix of a table of nested objects), by column.
+    /// The core files and the part files of this segment or table, without its tables.
+    fn own_suffixes(&self) -> Vec<String> {
+        let mut out: Vec<String> = ["seg", "src", "meta"].iter().map(|s| self.suffix(s)).collect();
+        for s in crate::segparts::suffixes(self) {
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+        out
+    }
+
+    /// Suffix (relative to `base`) of a file of this segment: for a table of nested objects with its tag.
+    pub(crate) fn suffix(&self, ext: &str) -> String {
+        match &self.child {
+            None => ext.to_string(),
+            Some(c) => format!("{}{ext}", c.tag),
+        }
+    }
+
+    /// The storage the segment's files are in.
+    pub(crate) fn storage(&self) -> &Arc<dyn Storage> {
+        &self.storage
+    }
+
+    /// Suffixes of the `.mv` files of the segment (with the tag of a table of nested objects), by column.
     /// Segments written before these files keep the data in their meta file and have none.
-    fn multi_suffixes(&self, tag: &str) -> Vec<String> {
+    pub(crate) fn multi_suffixes(&self) -> Vec<String> {
         let mut cols: Vec<u32> = self.multi.iter().filter(|(_, m)| m.in_file()).map(|(c, _)| *c).collect();
         cols.sort_unstable();
-        cols.into_iter().map(|c| format!("{tag}mv{c}")).collect()
+        cols.into_iter().map(|c| self.suffix(&format!("mv{c}"))).collect()
     }
 
     /// The vectors of a `dense_vector` column (`None` — no row of the segment has one), decoded once and
@@ -3265,7 +3284,6 @@ impl Index {
         drop(ids);
         let mut multi = MultiCols::new();
         let mut shapes = HashMap::new();
-        let mut vec_cols: Vec<u32> = Vec::new();
         for d in mapping
             .fields
             .values()
@@ -3371,10 +3389,6 @@ impl Index {
                     }
                 }
             }
-            if matches!(d.ty, FType::DenseVector(_)) {
-                // (the column copied above marks the rows that have a vector)
-                vec_cols.push(d.col);
-            }
             if matches!(d.ty, FType::GeoShape) {
                 let rings: Vec<Option<Arc<Vec<Rings>>>> = rows
                     .iter()
@@ -3392,11 +3406,6 @@ impl Index {
             }
         }
         w.finish()?;
-        let vectors = if vec_cols.is_empty() {
-            Vec::new()
-        } else {
-            crate::vectors::write_merged(&*self.storage, base, segs, rows, &vec_cols)?
-        };
         // _source: blocks of 32 documents / 32 KB, as when building
         let src_path = file("src");
         let mut sw = self.storage.create(&src_path)?;
@@ -3442,24 +3451,24 @@ impl Index {
                 routing.insert(row as u32, v.clone());
             }
         }
-        // (nested objects have neither an `_id` nor a version of their own)
-        let idt = match &child {
-            Some(_) => crate::idtable::IdTable::empty(),
-            None => {
-                let ids_vec: Vec<Box<str>> = rows
-                    .iter()
-                    .map(|&(si, r)| src_ids[si as usize].get(r as usize).cloned().unwrap_or_default())
-                    .collect();
-                drop(src_ids);
-                let vers: Vec<(u64, u64)> = rows
-                    .iter()
-                    .map(|&(si, r)| src_vers[si as usize].get(r as usize).copied().unwrap_or((1, 0)))
-                    .collect();
-                drop(src_vers);
-                crate::idtable::write(&*self.storage, &file("ids"), &ids_vec, &vers)?;
-                crate::idtable::IdTable::open(self.storage.clone(), &file("ids"))?
-            }
-        };
+        // the files of the segment parts (ids, vectors, multi-values, ...), before the meta file
+        let defs = column_defs(&mapping);
+        let out = crate::segparts::merge_all(&crate::segparts::MergeCx::new(
+            self,
+            &self.storage,
+            base,
+            child.as_ref(),
+            &defs,
+            segs,
+            rows,
+            &src_ids,
+            &src_vers,
+            &multi,
+        ))?;
+        drop((src_ids, src_vers, multi));
+        let idt = out.idt.unwrap_or_else(crate::idtable::IdTable::empty);
+        let vectors = out.vectors.unwrap_or_default();
+        let multi = out.multi.unwrap_or_default();
         let meta = SegMeta {
             rows: n as u32,
             ids: Vec::new(),
@@ -3468,7 +3477,6 @@ impl Index {
             ignored: ignored.clone(),
             shapes: shapes.clone(),
         };
-        let multi = write_multi(&*self.storage, &file, multi)?;
         let mb = encode_meta_r(&meta, &multi_markers(&multi), &vectors, &nested, &routing)?;
         let mut mw = self.storage.create(&file("meta"))?;
         mw.write_all(&mb)?;
@@ -3542,20 +3550,7 @@ impl Index {
             },
         )?;
         // columns by mapping fields
-        let mapping = self.mapping();
-        let mut defs: Vec<FieldDef> = Vec::new();
-        for f in mapping
-            .fields
-            .values()
-            .filter(|f| !f.ty.is_text() && f.alias_of.is_none())
-        {
-            match &f.ty {
-                // a range field is written as the two columns of its bounds
-                FType::Range(kind) => crate::ranges::push_column_defs(f, kind, &mut defs),
-                _ => defs.push(f.clone()),
-            }
-        }
-        drop(mapping);
+        let defs = column_defs(&self.mapping());
         let mut col_rows: HashMap<u32, Vec<Option<&Val>>> = HashMap::new();
         for (row, &i) in order.iter().enumerate() {
             for (c, v) in &docs[i].doc.vals {
@@ -3571,7 +3566,6 @@ impl Index {
         }
         let mut multi = MultiCols::new();
         let mut shapes = HashMap::new();
-        let mut vec_fields: Vec<(&FieldDef, &Vec<Option<&Val>>)> = Vec::new();
         for d in &defs {
             let Some(vals) = col_rows.get(&d.col) else { continue };
             let valid = Bitmap::from_fn(n, |i| vals[i].is_some());
@@ -3665,7 +3659,6 @@ impl Index {
                 FType::DenseVector(_) => {
                     // the column marks the rows that have a vector; the vectors go to the vector file
                     w.write_i64(d.col, &vec![1i64; n], vref)?;
-                    vec_fields.push((d, vals));
                 }
                 t if t.is_float() => {
                     let x: Vec<f64> = vals
@@ -3698,11 +3691,6 @@ impl Index {
             }
         }
         w.finish()?;
-        let vectors = if vec_fields.is_empty() {
-            Vec::new()
-        } else {
-            crate::vectors::write_built(&*self.storage, base, n, &vec_fields)?
-        };
         // _source in blocks
         let src_path = file("src");
         let mut sw = self.storage.create(&src_path)?;
@@ -3751,16 +3739,24 @@ impl Index {
             }
         }
         let reader = SegmentReader::open(self.storage.clone(), &file("seg"), self.cache.clone())?;
-        // (nested objects have neither an `_id` nor a version of their own)
-        let idt = match &child {
-            Some(_) => crate::idtable::IdTable::empty(),
-            None => {
-                let ids_vec: Vec<Box<str>> = order.iter().map(|&i| docs[i].id.clone().into_boxed_str()).collect();
-                let vers: Vec<(u64, u64)> = order.iter().map(|&i| (docs[i].version, docs[i].seq_no)).collect();
-                crate::idtable::write(&*self.storage, &file("ids"), &ids_vec, &vers)?;
-                crate::idtable::IdTable::open(self.storage.clone(), &file("ids"))?
-            }
-        };
+        // the files of the segment parts (ids, vectors, multi-values, ...), before the meta file
+        let out = crate::segparts::build_all(&crate::segparts::BuildCx {
+            index: self,
+            storage: &self.storage,
+            base,
+            child: child.as_ref(),
+            defs: &defs,
+            rows: n as u32,
+            docs,
+            order,
+            cols: &col_rows,
+            extra: &extra_rows,
+            multi: &multi,
+        })?;
+        drop(multi);
+        let idt = out.idt.unwrap_or_else(crate::idtable::IdTable::empty);
+        let vectors = out.vectors.unwrap_or_default();
+        let multi = out.multi.unwrap_or_default();
         let meta = SegMeta {
             rows: n as u32,
             ids: Vec::new(),
@@ -3769,7 +3765,6 @@ impl Index {
             ignored: ignored.clone(),
             shapes: shapes.clone(),
         };
-        let multi = write_multi(&*self.storage, &file, multi)?;
         let mb = encode_meta_r(&meta, &multi_markers(&multi), &vectors, &nested, &routing)?;
         let mut mw = self.storage.create(&file("meta"))?;
         mw.write_all(&mb)?;
@@ -3849,20 +3844,10 @@ impl Index {
     fn merge_segments(&self, shard: u32, seg_id: u64, sources: &[SegState]) -> EsResult<Option<Seg>> {
         // streaming merge by columns: memory — one column, not the whole shard (ADR-0029)
         let merged = self.merge_streaming(shard, seg_id, sources)?;
-        // text indices of the merged segment are built immediately (ADR-0031): the first query does not pay for the build
+        // derived structures of the merged segment (text indexes) are built immediately (ADR-0031): the first
+        // query does not pay for the build
         if let Some(seg) = merged.as_ref() {
-            let fields: Vec<FieldDef> = self
-                .mapping()
-                .fields
-                .values()
-                .filter(|f| f.ty.is_text() && f.in_scope(None))
-                .cloned()
-                .collect();
-            if !seg.nested.is_empty() {
-                crate::nested::prebuild_text(self, seg)?;
-            }
-            // one field at a time: each build is parallel inside and holds a bounded amount of postings
-            seg.prebuild_text(&fields, &self.analyzers)?;
+            crate::segparts::rebuild_all(self, seg, crate::segparts::Rebuild::Merged)?;
         }
         Ok(merged)
     }
@@ -4503,6 +4488,7 @@ impl Index {
             storage: self.storage.clone(),
             cache: self.cache.clone(),
         };
+        crate::segparts::rebuild_one(self, &seg, crate::segparts::Rebuild::Opened)?;
         Ok(seg)
     }
 
@@ -4963,7 +4949,7 @@ mod multi_tests {
         let mut multi = MultiCols::new();
         multi.insert(4, Arc::new(MultiCol::build(&[(0u32, 5i64), (0, 9), (2, 7)], MvData::I)));
         multi.insert(1, Arc::new(MultiCol::build(&[(1u32, 2u32)], MvData::K)));
-        let multi = write_multi(&*st, &file, multi).unwrap();
+        let multi = write_multi(&*st, &file, &multi).unwrap();
         assert!(multi.values().all(|m| m.in_file()));
         let mut files = st.list("").unwrap();
         files.sort();
