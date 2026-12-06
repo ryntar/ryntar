@@ -335,7 +335,18 @@ fn clauses_equal_legacy() {
     assert!(cov.nonempty * 3 >= cov.checks, "too few matches: {}", cov.report());
     assert!(cov.consts * 10 >= cov.checks, "too few scores compared: {}", cov.report());
     assert!(cov.stripped > 0 && cov.multi_block > 0 && cov.key_ranges > 0, "{}", cov.report());
-    for name in ["term", "terms", "range", "exists", "ids", "bool", "constant_score", "match_all", "legacy"] {
+    for name in [
+        "term",
+        "terms",
+        "range",
+        "exists",
+        "ids",
+        "bool",
+        "constant_score",
+        "match_all",
+        "text_term",
+        "legacy",
+    ] {
         assert!(cov.names.get(name).is_some_and(|n| *n > 0), "no {name}: {}", cov.report());
     }
 }

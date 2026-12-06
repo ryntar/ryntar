@@ -571,6 +571,95 @@ fn status_text(s: u16) -> &'static str {
     }
 }
 
+/// The pool that compresses the parts of large responses (the search pool; unset: scoped threads).
+pub static GZIP_POOL: std::sync::OnceLock<std::sync::Arc<rayon::ThreadPool>> = std::sync::OnceLock::new();
+
+/// Bodies from this size on are compressed in parallel parts ([`gzip_parallel`]).
+const GZIP_PAR_MIN: usize = 192 << 10;
+/// Uncompressed bytes per part of a parallel compression.
+const GZIP_PART: usize = 64 << 10;
+
+/// A gzip member of `body` compressed in parts on scoped threads (a large page of hits, task 4.6): each part is
+/// a raw deflate stream ended by a sync flush (byte-aligned, not final) except the last, so that their
+/// concatenation is one deflate stream; the CRC of the parts is combined. The decompressed bytes are `body`.
+/// `None`: a part failed (the caller compresses the usual way).
+fn gzip_parallel(body: &[u8]) -> Option<Vec<u8>> {
+    gzip_parts(body, GZIP_POOL.get().map(|p| &**p))
+}
+
+/// [`gzip_parallel`] on `pool`, or on scoped threads.
+fn gzip_parts(body: &[u8], pool: Option<&rayon::ThreadPool>) -> Option<Vec<u8>> {
+    use flate2::{Compress, Compression, Crc, FlushCompress, Status};
+    fn part(data: &[u8], last: bool) -> Option<(Vec<u8>, Crc)> {
+        let mut crc = Crc::new();
+        crc.update(data);
+        let mut c = Compress::new(Compression::fast(), false);
+        let mut out = Vec::with_capacity(data.len() / 3 + 1024);
+        let flush = if last { FlushCompress::Finish } else { FlushCompress::Sync };
+        loop {
+            if out.len() == out.capacity() {
+                out.reserve(out.capacity().max(4096));
+            }
+            let at = c.total_in() as usize;
+            let before = (c.total_in(), c.total_out());
+            let st = c.compress_vec(&data[at..], &mut out, flush).ok()?;
+            let all_in = c.total_in() as usize == data.len();
+            match st {
+                Status::StreamEnd => break,
+                // a sync flush is complete when the output did not fill up
+                _ if !last && all_in && out.len() < out.capacity() => break,
+                Status::BufError if (c.total_in(), c.total_out()) == before && out.len() < out.capacity() => {
+                    return None
+                }
+                _ => {}
+            }
+        }
+        Some((out, crc))
+    }
+    let mut parts: Vec<&[u8]> = body.chunks(GZIP_PART).collect();
+    if parts.is_empty() {
+        parts.push(body);
+    }
+    let n = parts.len();
+    if let Some(pool) = pool {
+        use rayon::prelude::*;
+        let done: Option<Vec<(Vec<u8>, Crc)>> =
+            pool.install(|| parts.par_iter().enumerate().map(|(i, p)| part(p, i + 1 == n)).collect());
+        return Some(gzip_member(done?, body.len()));
+    }
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8).min(parts.len());
+    let per = parts.len().div_ceil(threads);
+    let done: Vec<Option<Vec<(Vec<u8>, Crc)>>> = std::thread::scope(|sc| {
+        let hs: Vec<_> = parts
+            .chunks(per)
+            .enumerate()
+            .map(|(g, group)| {
+                sc.spawn(move || group.iter().enumerate().map(|(i, p)| part(p, g * per + i + 1 == n)).collect())
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().ok().flatten()).collect()
+    });
+    let mut all = Vec::with_capacity(n);
+    for group in done {
+        all.extend(group?);
+    }
+    Some(gzip_member(all, body.len()))
+}
+
+/// A gzip member of compressed parts (see [`gzip_parallel`]) of a body of `len` bytes.
+fn gzip_member(parts: Vec<(Vec<u8>, flate2::Crc)>, len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(parts.iter().map(|p| p.0.len()).sum::<usize>() + 18);
+    out.extend_from_slice(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff]);
+    let mut crc = flate2::Crc::new();
+    for (bytes, c) in &parts {
+        out.extend_from_slice(bytes);
+        crc.combine(c);
+    }
+    out.extend_from_slice(&crc.sum().to_le_bytes());
+    out.extend_from_slice(&(len as u32).to_le_bytes());
+    out
+}
+
 fn write_response(
     w: &mut TcpStream,
     req_method: &str,
@@ -582,11 +671,19 @@ fn write_response(
     let mut body = std::mem::take(&mut resp.body);
     let mut gz = false;
     if accept_gzip && body.len() > 256 {
-        let mut e = flate2::write::GzEncoder::new(Vec::with_capacity(body.len() / 4), flate2::Compression::fast());
-        if e.write_all(&body).is_ok() {
-            if let Ok(c) = e.finish() {
+        if body.len() >= GZIP_PAR_MIN {
+            if let Some(c) = gzip_parallel(&body) {
                 body = c;
                 gz = true;
+            }
+        }
+        if !gz {
+            let mut e = flate2::write::GzEncoder::new(Vec::with_capacity(body.len() / 4), flate2::Compression::fast());
+            if e.write_all(&body).is_ok() {
+                if let Ok(c) = e.finish() {
+                    body = c;
+                    gz = true;
+                }
             }
         }
     }
@@ -991,5 +1088,26 @@ mod tests {
         })
         .join();
         assert_eq!(conns.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[cfg(test)]
+mod gzip_tests {
+    use super::gzip_parts;
+    use std::io::Read;
+
+    #[test]
+    fn parallel_gzip_decompresses_to_the_body() {
+        for len in [0usize, 1, 1000, 64 << 10, (64 << 10) + 1, 200_000, 1_000_003] {
+            let body: Vec<u8> = (0..len).map(|i| (i * 7 % 251) as u8 ^ (i / 997) as u8).collect();
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().expect("pool");
+            for p in [None, Some(&pool)] {
+                let gz = gzip_parts(&body, p).expect("compressed");
+                let mut d = flate2::read::GzDecoder::new(&gz[..]);
+                let mut back = Vec::new();
+                d.read_to_end(&mut back).expect("valid gzip");
+                assert_eq!(back, body, "len {len}, pool {}", p.is_some());
+            }
+        }
     }
 }

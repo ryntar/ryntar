@@ -8,9 +8,10 @@
 //! [`compile`] turns a parsed query (`Q`) into a [`Clause`] for one segment (`SegState`). Every query compiles:
 //! `match_all`, `match_none`, `term`/`terms`/`range` over keyword, ip, version, numeric, date and boolean
 //! fields, `exists`, `ids` (and `_id` term/terms/match/exists), `constant_score`, `bool` and `_name` wrappers
-//! are native; everything else is a `LegacyClause` that runs `ctx.eval` once and serves its result. The contract
-//! of a clause (one row set `M` behind `bitmap`, `verifier`, `est`, `as_key_range`; deleted rows unspecified in
-//! `M`) is in `clause.rs`.
+//! are native, and so are a `term` on a text field and a `match` on one whose text analyzes to a single term
+//! when nothing is scored (`leaf_text`: the postings, never a dense bitmap unless asked); everything else is a
+//! `LegacyClause` that runs `ctx.eval` once and serves its result. The contract of a clause (one row set `M`
+//! behind `bitmap`, `verifier`, `est`, `as_key_range`; deleted rows unspecified in `M`) is in `clause.rs`.
 //!
 //! How a caller (window execution, totals, segments in parallel, switch-over: tasks 3.4–3.7) gets:
 //! - **the full match bitmap of a segment, deletes subtracted**: `live_matches(&*clause, st, None)`;
@@ -64,6 +65,7 @@ pub(crate) mod reduce;
 mod leaf_basic;
 mod leaf_col;
 mod leaf_exists;
+mod leaf_text;
 #[cfg(test)]
 mod bench;
 #[cfg(test)]

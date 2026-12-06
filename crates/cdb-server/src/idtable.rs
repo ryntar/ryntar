@@ -109,6 +109,13 @@ fn u64_at(b: &[u8], i: usize) -> u64 {
     u64::from_le_bytes(b[i..i + 8].try_into().unwrap_or_default())
 }
 
+/// Rows strictly ascending, inside the table, over a span at most a few times their number (one read of the
+/// span costs less than a read per row).
+fn dense_run(rows: &[u32], n: usize) -> bool {
+    let (lo, hi) = (rows[0] as usize, rows[rows.len() - 1] as usize);
+    hi < n && lo <= hi && hi - lo < rows.len() * 8 + 64 && rows.windows(2).all(|w| w[0] < w[1])
+}
+
 #[allow(clippy::len_without_is_empty)]
 impl IdTable {
     pub fn mem(ids: Vec<Box<str>>, vers: Vec<(u64, u64)>) -> IdTable {
@@ -170,6 +177,55 @@ impl IdTable {
                     Box::default()
                 })
             }
+        }
+    }
+
+    /// The `_id`s of rows (as [`IdTable::id`] gives them, in the order of `rows`). Rows that ascend over a
+    /// short span (a page of a `_doc` scroll, rows of one segment) are read with two reads in all instead of
+    /// two per row.
+    pub fn ids(&self, rows: &[u32]) -> Vec<Box<str>> {
+        let IdTable::File(f) = self else {
+            return rows.iter().map(|&r| self.id(r)).collect();
+        };
+        let (Some(&lo), Some(&hi)) = (rows.first(), rows.last()) else { return Vec::new() };
+        if rows.len() < 4 || !dense_run(rows, f.rows) {
+            return rows.iter().map(|&r| self.id(r)).collect();
+        }
+        let r = (|| -> EsResult<Vec<Box<str>>> {
+            let span = (hi - lo) as usize + 1;
+            let o = f.read(f.offs_at() + lo as u64 * 8, (span + 1) * 8)?;
+            let off = |r: u32| u64_at(&o, (r - lo) as usize * 8);
+            let base = off(lo);
+            let s = f.read(f.bytes_at() + base, off(hi + 1).saturating_sub(base) as usize)?;
+            Ok(rows
+                .iter()
+                .map(|&r| {
+                    let (a, b) = ((off(r) - base) as usize, (off(r + 1) - base) as usize);
+                    String::from_utf8_lossy(s.get(a..b).unwrap_or_default()).into()
+                })
+                .collect())
+        })();
+        r.unwrap_or_else(|_| rows.iter().map(|&r| self.id(r)).collect())
+    }
+
+    /// (version, seq_no) of rows, read like [`IdTable::ids`].
+    pub fn vers(&self, rows: &[u32]) -> Vec<(u64, u64)> {
+        let IdTable::File(f) = self else {
+            return rows.iter().map(|&r| self.ver(r)).collect();
+        };
+        let (Some(&lo), Some(&hi)) = (rows.first(), rows.last()) else { return Vec::new() };
+        if rows.len() < 4 || !dense_run(rows, f.rows) {
+            return rows.iter().map(|&r| self.ver(r)).collect();
+        }
+        match f.read(f.vers_at() + lo as u64 * 16, (hi - lo) as usize * 16 + 16) {
+            Ok(b) => rows
+                .iter()
+                .map(|&r| {
+                    let i = (r - lo) as usize * 16;
+                    (u64_at(&b, i), u64_at(&b, i + 8))
+                })
+                .collect(),
+            Err(_) => rows.iter().map(|&r| self.ver(r)).collect(),
         }
     }
 
@@ -271,6 +327,22 @@ mod tests {
             assert_eq!(t.row_of(&format!("doc-{i}")), Some(i));
         }
         assert_eq!(t.row_of("nope"), None);
+        // batched reads equal the per-row ones: runs, gaps, descending and repeated rows, rows past the end
+        let sets: Vec<Vec<u32>> = vec![
+            (0..1000).collect(),
+            (100..300).step_by(3).collect(),
+            vec![5, 6, 7, 900],
+            (0..10).rev().collect(),
+            vec![1, 1, 2, 3, 4],
+            vec![990, 995, 999, 1000, 1001],
+            vec![],
+        ];
+        for rows in sets {
+            let want: Vec<Box<str>> = rows.iter().map(|&r| t.id(r)).collect();
+            assert_eq!(t.ids(&rows), want, "{rows:?}");
+            let want: Vec<(u64, u64)> = rows.iter().map(|&r| t.ver(r)).collect();
+            assert_eq!(t.vers(&rows), want, "{rows:?}");
+        }
         assert_eq!(t.all_ids().unwrap(), ids);
         assert_eq!(t.all_vers().unwrap(), vers);
         write(&*st, "e.ids", &[], &[]).unwrap();

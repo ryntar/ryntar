@@ -877,8 +877,31 @@ impl Seg {
 
     /// `_source` of a row (raw JSON bytes).
     pub fn source(&self, row: u32) -> EsResult<Arc<[u8]>> {
+        let mut memo = None;
+        Ok(Arc::from(self.source_in(row, &mut memo)?))
+    }
+
+    /// `_source` of a row borrowed from its decoded block, which `memo` keeps for the next rows: a page of hits
+    /// decodes (or looks up in the cache) each block once, and copies nothing. `memo` must be used with this
+    /// segment only.
+    pub fn source_in<'m>(&self, row: u32, memo: &'m mut Option<(usize, Arc<SrcBlock>)>) -> EsResult<&'m [u8]> {
         let bi = self.src_blocks.partition_point(|b| b.2 <= row).saturating_sub(1);
-        let (off, len, first) = *self
+        let first = self.src_blocks.get(bi).map_or(0, |b| b.2);
+        if !matches!(memo, Some((b, _)) if *b == bi) {
+            *memo = Some((bi, self.src_block(bi)?));
+        }
+        let Some((_, blk)) = memo.as_ref() else { return Ok(&[]) };
+        let i = (row - first) as usize;
+        let (s, e) = (
+            *blk.offs.get(i).unwrap_or(&0) as usize,
+            *blk.offs.get(i + 1).unwrap_or(&0) as usize,
+        );
+        Ok(blk.data.get(s..e).unwrap_or(&[]))
+    }
+
+    /// A decoded `_source` block (from the cache, or read and decoded into it).
+    fn src_block(&self, bi: usize) -> EsResult<Arc<SrcBlock>> {
+        let (off, len, _) = *self
             .src_blocks
             .get(bi)
             .ok_or_else(|| EsError::new(500, "exception", "source block missing"))?;
@@ -906,12 +929,7 @@ impl Seg {
                 b
             }
         };
-        let i = (row - first) as usize;
-        let (s, e) = (
-            *blk.offs.get(i).unwrap_or(&0) as usize,
-            *blk.offs.get(i + 1).unwrap_or(&0) as usize,
-        );
-        Ok(Arc::from(blk.data.get(s..e).unwrap_or(&[])))
+        Ok(blk)
     }
 
     /// String values of field `path` of row `row` from `_source` (None — no such field).

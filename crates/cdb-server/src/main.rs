@@ -411,6 +411,8 @@ fn main() {
         // results cache: 2% of the memory limit, at least 16 MB
         c.cap = (cfg.memory_limit / 50).max(16 << 20);
     }
+    // large responses are compressed in parallel parts on the search pool
+    let _ = http::GZIP_POOL.set(pool.clone());
     let server = Arc::new(api::Server::new(conf, storage, cache, pool, budget));
     if masters.is_empty() {
         let t0 = Instant::now();

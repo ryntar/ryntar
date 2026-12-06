@@ -809,6 +809,47 @@ impl TextField {
         }
     }
 
+    /// The number of a term and its document frequency, if the dictionary has it. The frequency comes from
+    /// the postings when they are loaded, else from the length prefix of their encoding (8 bytes read, nothing
+    /// decoded).
+    pub fn find_df(&self, t: &str) -> EsResult<Option<(usize, u64)>> {
+        let cached = |i: usize| {
+            self.postings
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&(i as u32))
+                .map(|p| p.docs.len() as u64)
+        };
+        match &self.dict {
+            #[cfg(test)]
+            Dict::Mem(_) => match self.find(t)? {
+                Some(i) => Ok(Some((i, cached(i).unwrap_or(0)))),
+                None => Ok(None),
+            },
+            Dict::File(f) => {
+                if f.n == 0 {
+                    return Ok(None);
+                }
+                let b = f.block_of(t);
+                let block = f.block(b)?;
+                let Ok(j) = block.binary_search_by(|x| x.0.as_bytes().cmp(t.as_bytes())) else {
+                    return Ok(None);
+                };
+                let i = b * DICT_BLOCK + j;
+                if let Some(df) = cached(i) {
+                    return Ok(Some((i, df)));
+                }
+                // (`Postings` is encoded by bincode with its `docs` first: a u64 length, little-endian)
+                let (_, o, n) = &block[j];
+                let raw = if *n >= 8 { f.storage.read_at(&f.path, f.post_at + o, 8)? } else { Vec::new() };
+                let df = raw.get(..8).and_then(|b| b.try_into().ok()).map(u64::from_le_bytes).ok_or_else(|| {
+                    crate::error::EsError::new(500, "corrupt_index_exception", format!("{}: postings of term {i}", f.path))
+                })?;
+                Ok(Some((i, df)))
+            }
+        }
+    }
+
     /// All terms in dictionary order, for queries that look at the whole dictionary (fuzzy, wildcard, regexp,
     /// statistics). Read from disk on first use and kept in the cache next to the index, under its own key, so
     /// the cache can drop it alone.

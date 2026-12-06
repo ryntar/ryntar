@@ -24,12 +24,13 @@ use super::conj;
 use super::leaf_basic::{ConstScore, IdsLeaf, LegacyClause, MatchAll, MatchNone};
 use super::leaf_col::{kw_term_score, ColLeaf};
 use super::leaf_exists::ExistsLeaf;
+use super::leaf_text::TextTermLeaf;
 use crate::error::EsResult;
 use crate::index::SegState;
 use crate::mapping::{FType, FieldDef};
 use cdb_engine::scan::Pred;
 use std::sync::Arc;
-use crate::query::{range_pred, term_pred, terms_pred, value_text, Fuzz, ShardCtx, Q};
+use crate::query::{parse_msm, range_pred, term_pred, terms_pred, value_text, Fuzz, ShardCtx, Q};
 use crate::vix::VxKind;
 use roaring::RoaringBitmap;
 use serde_json::Value as J;
@@ -205,6 +206,11 @@ pub fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<B
             let Some(f) = ctx.mapping.get(field) else {
                 return Ok(Box::new(MatchNone::new(score_of(need, *boost))));
             };
+            if f.ty.is_text() && !need {
+                // (a term query is not analyzed)
+                let tf = st.seg.text_field(f, &ctx.index.analyzers)?;
+                return Ok(Box::new(TextTermLeaf::new(tf, &value_text(value), rows)?));
+            }
             if f.ty.is_text() || matches!(f.ty, FType::Range(_) | FType::DenseVector(_)) {
                 return legacy();
             }
@@ -312,6 +318,38 @@ pub fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<B
                 boost: *boost,
             };
             return compile(ctx, &term, st, scored);
+        }
+        // `match` over a text field whose text analyzes to one term, nothing scored: the term's postings
+        // (`eval_match` → `text_graph` with one part, which `minimum_should_match` and the operator leave as is)
+        Q::Match {
+            field,
+            query,
+            and,
+            fuzz,
+            msm,
+            analyzer,
+            ..
+        } if !need
+            && matches!(fuzz, Fuzz::None | Fuzz::Fixed(0))
+            && ctx.mapping.get(field).is_some_and(|f| f.ty.is_text()) =>
+        {
+            let Some(f) = ctx.mapping.get(field) else { return legacy() };
+            let an = ctx.search_analyzer(f, analyzer.as_deref())?;
+            let graph = ctx.query_graph(&an, query);
+            if graph.is_empty() {
+                return Ok(Box::new(MatchNone::new(Some(0.0))));
+            }
+            let [alts] = graph.as_slice() else { return legacy() };
+            let [alt] = alts.as_slice() else { return legacy() };
+            let [term] = alt.as_slice() else { return legacy() };
+            let tf = st.seg.text_field(f, &ctx.index.analyzers)?;
+            if !*and {
+                // (an invalid value fails as in the legacy evaluation)
+                if let Some(m) = msm {
+                    parse_msm(m, 1)?;
+                }
+            }
+            Box::new(TextTermLeaf::new(tf, term, rows)?)
         }
         _ => return legacy(),
     })

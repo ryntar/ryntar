@@ -1311,6 +1311,63 @@ impl Gen {
     }
 
     /// A whole search request.
+    /// What the fetch phase reads (task 4.6): `docvalue_fields`, `fields`, `_source` filtering, `stored_fields`,
+    /// versions, and large pages (fetched in parallel parts).
+    fn fetch_options(&mut self, b: &mut Map<String, J>) {
+        let names: Vec<(String, bool)> = self
+            .fields(false)
+            .iter()
+            .filter(|f| f.kind != Kind::Text)
+            .map(|f| (f.name.clone(), f.kind == Kind::Date))
+            .collect();
+        let all: Vec<String> = self.fields(false).iter().map(|f| f.name.clone()).collect();
+        if !names.is_empty() && self.r.chance(0.4) {
+            let n = self.r.range(1, 3);
+            let dv: Vec<J> = (0..n)
+                .map(|_| {
+                    let (f, date) = self.r.pick(&names).clone();
+                    if date && self.r.chance(0.3) {
+                        json!({"field": f, "format": "yyyy-MM-dd"})
+                    } else {
+                        json!(f)
+                    }
+                })
+                .collect();
+            b.insert("docvalue_fields".into(), J::Array(dv));
+        }
+        if !all.is_empty() && self.r.chance(0.4) {
+            let f = if self.r.chance(0.3) { json!("*") } else { json!(self.r.pick(&all).clone()) };
+            b.insert("fields".into(), json!([f]));
+        }
+        match self.r.below(6) {
+            0 => {
+                b.insert("_source".into(), json!(false));
+            }
+            1 if !all.is_empty() => {
+                let f = self.r.pick(&all).clone();
+                b.insert("_source".into(), json!([f]));
+            }
+            2 if !all.is_empty() => {
+                let f = self.r.pick(&all).clone();
+                b.insert("_source".into(), json!({"excludes": [f]}));
+            }
+            3 => {
+                b.insert("stored_fields".into(), json!(*self.r.pick(&["_none_", "_id"])));
+            }
+            _ => {}
+        }
+        if self.r.chance(0.3) {
+            b.insert("version".into(), json!(true));
+        }
+        if self.r.chance(0.3) {
+            b.insert("seq_no_primary_term".into(), json!(true));
+        }
+        if self.r.chance(0.5) {
+            b.insert("size".into(), json!(self.r.range(64, 1000)));
+            b.remove("from");
+        }
+    }
+
     pub(crate) fn gen_request(&mut self) -> GenReq {
         let mut b = Map::new();
         if self.r.chance(0.85) {
@@ -1356,6 +1413,40 @@ impl Gen {
         }
         if self.r.chance(0.1) {
             b.insert("post_filter".into(), self.gen_q(1, false));
+        }
+        if self.ext && self.r.chance(0.08) {
+            // one text term unscored (the native text leaf): a `term`, or a `match` analyzed to one term (with
+            // an operator or a `minimum_should_match` that one term leaves without effect), alone or as a filter,
+            // mostly with a sort (geonames `desc_sort_population_*`, `sort_country_code_*`)
+            if let Some(f) = self.field_of(false, &[Kind::Text]) {
+                let w = self.words(1);
+                let leaf = match self.r.below(5) {
+                    0 => json!({"term": {f.name.clone(): w}}),
+                    1 => json!({"match": {f.name.clone(): {"query": w, "operator": "and"}}}),
+                    2 => {
+                        let m = *self.r.pick(&["1", "2", "-1", "100%", "75%", "x"]);
+                        json!({"match": {f.name.clone(): {"query": w, "minimum_should_match": m}}})
+                    }
+                    // capitalized and with punctuation: still one term after analysis
+                    3 => json!({"match": {f.name.clone(): format!("{}{}!", w[..1].to_uppercase(), &w[1..])}}),
+                    _ => json!({"match": {f.name.clone(): w}}),
+                };
+                let q = match self.r.below(3) {
+                    0 => leaf,
+                    1 => json!({"bool": {"filter": [leaf, self.gen_q(1, false)]}}),
+                    _ => json!({"bool": {"must": [leaf], "must_not": [self.gen_q(0, false)]}}),
+                };
+                b.insert("query".into(), q);
+                if !b.contains_key("sort") && self.r.chance(0.7) {
+                    let sort = self.gen_sort();
+                    if !sort.is_empty() {
+                        b.insert("sort".into(), J::Array(sort));
+                    }
+                }
+            }
+        }
+        if self.ext && self.r.chance(0.15) {
+            self.fetch_options(&mut b);
         }
         if self.ext {
             // the shapes the row-window executor takes: `_doc` order, deep `from`, no hits at all
@@ -1751,6 +1842,15 @@ pub(crate) fn run_seed_with(seed: u64, requests: u64, max_docs: u64, ext: bool, 
             let mut body = json!({"size": g.r.range(1, 300)});
             if let Some(q) = req.body.get("query") {
                 body["query"] = q.clone();
+            }
+            // the fetch options of the request, and some pages large enough for a parallel fetch
+            for k in ["docvalue_fields", "fields", "_source", "stored_fields", "version", "seq_no_primary_term"] {
+                if let Some(v) = req.body.get(k) {
+                    body[k] = v.clone();
+                }
+            }
+            if g.r.chance(0.3) {
+                body["size"] = json!(g.r.range(64, 600));
             }
             match g.r.below(4) {
                 0 | 1 => body["sort"] = json!(["_doc"]),

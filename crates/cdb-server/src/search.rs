@@ -3391,7 +3391,13 @@ pub fn search_with(
         }
     }
     let t_fetch = Instant::now();
-    let mut hits = exec.fetch(&page, req, &specs)?;
+    // a large page on the pool, where it is fetched in parallel parts (a small one stays on this thread: the
+    // hand-over to the pool costs more than its fetch)
+    let mut hits = if page.len() >= PAR_FETCH {
+        pool.install(|| mode.run(|| exec.fetch(&page, req, &specs)))?
+    } else {
+        exec.fetch(&page, req, &specs)?
+    };
     if let Some(col) = req.collapse.as_ref().filter(|c| !c.inner_hits.is_empty()) {
         for (hit, cand) in hits.iter_mut().zip(&page) {
             let mut inner = Map::new();
@@ -3609,8 +3615,15 @@ pub(crate) struct FetchTarget<'a> {
     pub snap: &'a ShardSnapshot,
 }
 
+/// Pages of at least this many hits are fetched in parallel parts (task 4.6).
+const PAR_FETCH: usize = 64;
+
 /// The fetch phase proper. `nest` — the hits are nested objects (the `inner_hits` of a nested query): they
 /// are identified by their document and position, and their `_source` is the object.
+///
+/// A page of [`PAR_FETCH`] hits or more is cut into consecutive parts fetched in parallel on the current pool
+/// (the hits keep their order), unless it has named queries (their rows are evaluated once per segment and
+/// page) or `inner_hits` (one cache per page).
 pub(crate) fn fetch_in(
     targets: &[FetchTarget<'_>],
     page: &[Cand],
@@ -3619,7 +3632,116 @@ pub(crate) fn fetch_in(
     nest: Option<&crate::nested::HitLevel<'_, '_>>,
     inner_cache: &crate::nested::InnerCache,
 ) -> EsResult<Vec<J>> {
+    // (the legacy executor keeps the fetch as it was: one hit at a time, a read per `_id`, a copy per
+    // `_source`; the oracle compares the two)
+    let legacy = crate::exec::legacy_enabled();
+    let no_named = req.query.named().is_empty() && req.post_filter.as_ref().is_none_or(|q| q.named().is_empty());
+    // `_id`s and versions of the whole page, read by segment
+    let (ids, vers) = match nest {
+        _ if legacy => (Vec::new(), Vec::new()),
+        Some(_) => (Vec::new(), Vec::new()),
+        None => id_reads(targets, page, req.stored != Stored::Nothing, req.version || req.seq_no),
+    };
+    let reads = IdReads { ids: &ids, vers: &vers };
+    if legacy || page.len() < PAR_FETCH || nest.is_some() || !no_named || !req.inner.is_empty() {
+        return fetch_part(targets, page, req, specs, nest, inner_cache, legacy, reads);
+    }
+    use rayon::prelude::*;
+    let parts = rayon::current_num_threads().max(1);
+    let size = page.len().div_ceil(parts).max(PAR_FETCH / 2);
+    let mode = crate::exec::Mode::current();
+    let done: Vec<EsResult<Vec<J>>> = page
+        .par_chunks(size)
+        .enumerate()
+        .map(|(i, part)| {
+            let reads = reads.slice(i * size, part.len());
+            mode.run(|| fetch_part(targets, part, req, specs, None, &Default::default(), false, reads))
+        })
+        .collect();
     let mut hits = Vec::with_capacity(page.len());
+    for d in done {
+        hits.extend(d?);
+    }
+    Ok(hits)
+}
+
+/// The `_id`s (`ids`) and versions (`vers`) of hits, in page order: the rows of each segment are read
+/// together, ascending, with the batched reads of the id table (a page of a `_doc` scroll interleaves the
+/// shards, so consecutive hits are not of one segment). Empty when not wanted.
+fn id_reads(
+    targets: &[FetchTarget<'_>],
+    page: &[Cand],
+    ids: bool,
+    vers: bool,
+) -> (Vec<Option<Box<str>>>, Vec<Option<(u64, u64)>>) {
+    let mut out_ids: Vec<Option<Box<str>>> = vec![None; if ids { page.len() } else { 0 }];
+    let mut out_vers: Vec<Option<(u64, u64)>> = vec![None; if vers { page.len() } else { 0 }];
+    if !ids && !vers {
+        return (out_ids, out_vers);
+    }
+    // page positions by (shard, segment, row)
+    let mut order: Vec<usize> = (0..page.len()).collect();
+    order.sort_unstable_by_key(|&i| (page[i].shard_idx, page[i].seg, page[i].row));
+    let mut rows = Vec::new();
+    let mut a = 0;
+    while a < order.len() {
+        let (sh, seg) = (page[order[a]].shard_idx, page[order[a]].seg);
+        let mut b = a;
+        rows.clear();
+        while b < order.len() && page[order[b]].shard_idx == sh && page[order[b]].seg == seg {
+            rows.push(page[order[b]].row);
+            b += 1;
+        }
+        let idt = &targets[sh].snap.segs[seg].seg.idt;
+        if ids {
+            for (k, id) in idt.ids(&rows).into_iter().enumerate() {
+                out_ids[order[a + k]] = Some(id);
+            }
+        }
+        if vers {
+            for (k, v) in idt.vers(&rows).into_iter().enumerate() {
+                out_vers[order[a + k]] = Some(v);
+            }
+        }
+        a = b;
+    }
+    (out_ids, out_vers)
+}
+
+/// The `_id`s and versions read for hits ([`id_reads`]; empty: read per hit).
+#[derive(Clone, Copy)]
+struct IdReads<'a> {
+    ids: &'a [Option<Box<str>>],
+    vers: &'a [Option<(u64, u64)>],
+}
+
+impl<'a> IdReads<'a> {
+    /// Those of the hits `at..at + n`.
+    fn slice(self, at: usize, n: usize) -> IdReads<'a> {
+        let part = |len: usize| at.min(len)..(at + n).min(len);
+        IdReads {
+            ids: &self.ids[part(self.ids.len())],
+            vers: &self.vers[part(self.vers.len())],
+        }
+    }
+}
+
+/// [`fetch_in`] for consecutive hits of a page, in order.
+#[allow(clippy::too_many_arguments)]
+fn fetch_part(
+    targets: &[FetchTarget<'_>],
+    page: &[Cand],
+    req: &SearchReq,
+    specs: &[SortSpec],
+    nest: Option<&crate::nested::HitLevel<'_, '_>>,
+    inner_cache: &crate::nested::InnerCache,
+    legacy: bool,
+    reads: IdReads<'_>,
+) -> EsResult<Vec<J>> {
+    let mut hits = Vec::with_capacity(page.len());
+    let IdReads { ids, vers } = reads;
+    // the decoded `_source` block last used, and the segment it belongs to
+    let mut src_memo: ((usize, usize), Option<(usize, Arc<crate::index::SrcBlock>)>) = ((usize::MAX, 0), None);
     // (sorted `inner_hits` report no score)
     let scored = !req.explicit_sort
         || (nest.is_none() && (req.track_scores || specs.iter().any(|s| matches!(s.field, SortField::Score))));
@@ -3642,7 +3764,7 @@ pub(crate) fn fetch_in(
     // by a field can)
     let field_sorts = req.explicit_sort && specs.iter().any(|s| matches!(s.field, SortField::Field(_)));
     let mut ip_sorts: Vec<Option<u128>> = vec![None; if field_sorts { targets.len() } else { 0 }];
-    for c in page {
+    for (hi, c) in page.iter().enumerate() {
         let t = &targets[c.shard_idx];
         let st = &t.snap.segs[c.seg];
         let mut h = Map::new();
@@ -3654,7 +3776,11 @@ pub(crate) fn fetch_in(
         if let Some(level) = nest {
             level.identity(st, c.row, &mut h)?;
         } else if req.stored != Stored::Nothing {
-            h.insert("_id".into(), J::String(st.seg.idt.id(c.row).to_string()));
+            let id = match ids.get(hi) {
+                Some(Some(id)) => id.to_string(),
+                _ => st.seg.idt.id(c.row).to_string(),
+            };
+            h.insert("_id".into(), J::String(id));
         }
         let routing = if nest.is_none() {
             st.seg.routing.get(&c.row).cloned()
@@ -3664,7 +3790,10 @@ pub(crate) fn fetch_in(
         if req.version || req.seq_no {
             let (version, seq) = match nest {
                 Some(level) => level.version(st, c.row),
-                None => st.seg.idt.ver(c.row),
+                None => match vers.get(hi) {
+                    Some(Some(v)) => *v,
+                    _ => st.seg.idt.ver(c.row),
+                },
             };
             if req.version {
                 h.insert("_version".into(), json!(version));
@@ -3684,7 +3813,10 @@ pub(crate) fn fetch_in(
         // parsed `_source`, when something other than the verbatim copy needs it
         let mut parsed: Option<J> = None;
         if source_wanted || req.highlight.is_some() || extras {
-            let raw = st.seg.source(c.row)?;
+            if legacy || src_memo.0 != (c.shard_idx, c.seg) {
+                src_memo = ((c.shard_idx, c.seg), None);
+            }
+            let raw = st.seg.source_in(c.row, &mut src_memo.1)?;
             // (a nested object is put back at its path: field names and source patterns are full paths)
             let parse = |raw: &[u8]| -> EsResult<J> {
                 let v: J = serde_json::from_slice(raw).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
@@ -3694,12 +3826,12 @@ pub(crate) fn fetch_in(
                 })
             };
             if extras {
-                parsed = Some(parse(&raw)?);
+                parsed = Some(parse(raw)?);
             }
             // an index with vector fields returns `_source` without them, or with them read back
             let vectors =
                 if source_wanted && nest.is_none() && t.index.has_vectors.load(std::sync::atomic::Ordering::Relaxed) {
-                    crate::vectors::hit_source(t.index, &raw, &req.source, req.exclude_vectors)?
+                    crate::vectors::hit_source(t.index, raw, &req.source, req.exclude_vectors)?
                 } else {
                     None
                 };
@@ -3712,7 +3844,7 @@ pub(crate) fn fetch_in(
                         let mut t = String::with_capacity(raw.len() + crate::util::raw_mark().len());
                         t.push_str(crate::util::raw_mark());
                         t.push_str(
-                            std::str::from_utf8(&raw)
+                            std::str::from_utf8(raw)
                                 .map_err(|e| EsError::new(500, "exception", e.to_string()))?
                                 .trim(),
                         );
@@ -3722,7 +3854,7 @@ pub(crate) fn fetch_in(
                     f => {
                         let src = match &parsed {
                             Some(p) => p.clone(),
-                            None => parse(&raw)?,
+                            None => parse(raw)?,
                         };
                         match (filter_source(&src, f), nest) {
                             (x, Some(level)) => {
