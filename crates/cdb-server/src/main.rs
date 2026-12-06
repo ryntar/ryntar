@@ -24,6 +24,7 @@ mod docpos;
 mod eql;
 mod error;
 mod esql;
+mod exec;
 mod geo;
 mod greekstem;
 mod grok;
@@ -50,6 +51,8 @@ mod nested;
 mod nori;
 mod objstore;
 mod obs;
+#[cfg(test)]
+mod oracle;
 mod painless;
 mod percolate;
 mod phrase;

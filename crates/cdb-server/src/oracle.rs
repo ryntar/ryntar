@@ -1,0 +1,1290 @@
+//! Differential oracle for the search path (plan task 0.4): random mappings, documents and search requests, each
+//! request run through the legacy executor and through the new one (`exec::with_legacy`), the two responses
+//! compared as whole JSON documents (only `took` is ignored).
+//!
+//! Until the new executor exists both sides run the legacy code, so the oracle checks itself: that the generated
+//! requests are valid (mostly HTTP 200), that they find documents, and that the comparator reports differences.
+//!
+//! Layout of the generator (extended by later stages: geo, vectors, ES|QL): [`Gen::gen_mapping`],
+//! [`Gen::gen_docs`], [`Gen::gen_query`], [`Gen::gen_sort`], [`Gen::gen_aggs`], [`Gen::gen_request`].
+//! Everything derives from one seed; a failure prints the seed, the mapping, the request and the first difference.
+
+use crate::api::{Server, ServerConf};
+use crate::exec;
+use crate::http::Request;
+use serde_json::{json, Map, Value as J};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+// ---------------------------------------------------------------------------------------------------------------
+// Random numbers
+
+/// xorshift64* seeded through splitmix64: small, deterministic, no dependency.
+pub(crate) struct Rng(u64);
+
+impl Rng {
+    pub(crate) fn new(seed: u64) -> Self {
+        let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        Rng((z ^ (z >> 31)) | 1)
+    }
+
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    /// Uniform in `0..n` (`0` when `n == 0`).
+    fn below(&mut self, n: u64) -> u64 {
+        if n == 0 {
+            0
+        } else {
+            self.next() % n
+        }
+    }
+
+    /// Uniform in `lo..=hi`.
+    fn range(&mut self, lo: i64, hi: i64) -> i64 {
+        lo + self.below((hi - lo + 1) as u64) as i64
+    }
+
+    fn chance(&mut self, p: f64) -> bool {
+        ((self.next() >> 11) as f64 / (1u64 << 53) as f64) < p
+    }
+
+    fn pick<'a, T>(&mut self, xs: &'a [T]) -> &'a T {
+        &xs[self.below(xs.len() as u64) as usize]
+    }
+
+    /// Skewed towards small values (a few values are frequent, most are rare).
+    fn skewed(&mut self, n: u64) -> u64 {
+        let m = self.below(n) + 1;
+        self.below(m)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Schema
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Kind {
+    Keyword,
+    Long,
+    Integer,
+    Double,
+    Date,
+    Bool,
+    Ip,
+    Text,
+}
+
+impl Kind {
+    fn es_type(self) -> &'static str {
+        match self {
+            Kind::Keyword => "keyword",
+            Kind::Long => "long",
+            Kind::Integer => "integer",
+            Kind::Double => "double",
+            Kind::Date => "date",
+            Kind::Bool => "boolean",
+            Kind::Ip => "ip",
+            Kind::Text => "text",
+        }
+    }
+
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Field {
+    /// Full path (`items.sku` inside the nested object).
+    name: String,
+    kind: Kind,
+    multi: bool,
+    /// Number of distinct values (dates: hours in the time span).
+    card: u64,
+    /// Multiplier of generated integers (wide-range longs).
+    scale: i64,
+}
+
+impl Field {
+    fn new(name: &str, kind: Kind, multi: bool, card: u64) -> Self {
+        Field {
+            name: name.into(),
+            kind,
+            multi,
+            card,
+            scale: 1,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Nested {
+    path: String,
+    fields: Vec<Field>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Schema {
+    shards: u64,
+    fields: Vec<Field>,
+    nested: Option<Nested>,
+}
+
+impl Schema {
+    /// The body of the index creation request.
+    pub(crate) fn create_body(&self) -> J {
+        let mut props = Map::new();
+        for f in &self.fields {
+            props.insert(f.name.clone(), json!({"type": f.kind.es_type()}));
+        }
+        if let Some(n) = &self.nested {
+            let mut inner = Map::new();
+            for f in &n.fields {
+                let short = f.name.strip_prefix(&format!("{}.", n.path)).unwrap_or(&f.name);
+                inner.insert(short.into(), json!({"type": f.kind.es_type()}));
+            }
+            props.insert(n.path.clone(), json!({"type": "nested", "properties": inner}));
+        }
+        json!({
+            "settings": {"number_of_shards": self.shards, "number_of_replicas": 0},
+            "mappings": {"properties": props},
+        })
+    }
+}
+
+const WORDS: &[&str] = &[
+    "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet", "kilo", "lima",
+    "mike", "november", "oscar", "papa", "quebec", "romeo", "sierra", "tango", "uniform", "victor", "whiskey",
+    "xray", "yankee", "zulu", "red", "green", "blue", "black", "white", "river", "stone", "cloud", "night", "storm",
+    "the", "of", "and", "quick",
+];
+
+/// 2020-01-01T00:00:00Z in epoch milliseconds.
+const BASE_MS: i64 = 1_577_836_800_000;
+const HOUR_MS: i64 = 3_600_000;
+/// Three years of hours.
+const DATE_HOURS: u64 = 3 * 365 * 24;
+
+/// Days since 1970-01-01 to (year, month, day) in the proleptic Gregorian calendar.
+fn civil(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
+}
+
+fn iso(ms: i64) -> String {
+    let (y, m, d) = civil(ms.div_euclid(86_400_000));
+    let rem = ms.rem_euclid(86_400_000);
+    let (h, mi, s, milli) = (rem / HOUR_MS, rem / 60_000 % 60, rem / 1000 % 60, rem % 1000);
+    if milli != 0 {
+        format!("{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{s:02}.{milli:03}Z")
+    } else {
+        format!("{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z")
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Generator
+
+/// One generated search: the body, and whether a second page is to be fetched with `search_after`.
+pub(crate) struct GenReq {
+    pub(crate) body: J,
+    pub(crate) follow: bool,
+    /// Deliberately invalid (ES answers 400): checks that errors are the same both ways.
+    pub(crate) invalid: bool,
+}
+
+pub(crate) struct Gen {
+    r: Rng,
+    s: Schema,
+    /// Ids handed out so far (`d0..dN`).
+    next_id: u64,
+    /// A sample of indexed texts, for phrases that exist.
+    texts: Vec<String>,
+}
+
+impl Gen {
+    pub(crate) fn new(seed: u64) -> Self {
+        Gen {
+            r: Rng::new(seed),
+            s: Schema {
+                shards: 1,
+                fields: vec![],
+                nested: None,
+            },
+            next_id: 0,
+            texts: vec![],
+        }
+    }
+
+    /// A random mapping: 2–4 keywords (one multi-valued, one low-cardinality), 2–3 longs/integers (one
+    /// multi-valued), a double, a date, a boolean, an ip, 1–2 texts, optionally a nested object; 1–3 shards.
+    pub(crate) fn gen_mapping(&mut self) -> Schema {
+        let r = &mut self.r;
+        let mut f = vec![
+            Field::new("kw_multi", Kind::Keyword, true, 40),
+            Field::new("kw_low", Kind::Keyword, false, 4),
+        ];
+        if r.chance(0.6) {
+            f.push(Field::new("kw_high", Kind::Keyword, false, 400));
+        }
+        if r.chance(0.4) {
+            f.push(Field::new("kw_mid", Kind::Keyword, r.chance(0.3), 20));
+        }
+        f.push(Field::new("n_multi", Kind::Long, true, 60));
+        f.push(Field::new("n_int", Kind::Integer, false, 500));
+        if r.chance(0.5) {
+            let mut big = Field::new("n_big", Kind::Long, false, 2000);
+            big.scale = 1_000_000_007;
+            f.push(big);
+        }
+        f.push(Field::new("price", Kind::Double, false, 200));
+        f.push(Field::new("ts", Kind::Date, r.chance(0.2), DATE_HOURS));
+        f.push(Field::new("flag", Kind::Bool, false, 2));
+        f.push(Field::new("addr", Kind::Ip, false, 256));
+        f.push(Field::new("body", Kind::Text, false, 0));
+        if r.chance(0.5) {
+            f.push(Field::new("title", Kind::Text, false, 0));
+        }
+        let nested = r.chance(0.6).then(|| Nested {
+            path: "items".into(),
+            fields: vec![
+                Field::new("items.sku", Kind::Keyword, false, 15),
+                Field::new("items.qty", Kind::Long, false, 20),
+                Field::new("items.at", Kind::Date, false, DATE_HOURS),
+            ],
+        });
+        self.s = Schema {
+            shards: r.range(1, 3) as u64,
+            fields: f,
+            nested,
+        };
+        self.s.clone()
+    }
+
+    /// One value of a field.
+    fn value(&mut self, f: &Field) -> J {
+        let r = &mut self.r;
+        match f.kind {
+            Kind::Keyword => json!(format!("k{}", r.skewed(f.card))),
+            Kind::Long | Kind::Integer => {
+                let c = f.card as i64;
+                json!(r.range(-c / 4, c) * f.scale)
+            }
+            Kind::Double => {
+                let c = f.card as i64;
+                json!(r.range(-c, c * 3) as f64 / 4.0)
+            }
+            Kind::Date => {
+                let mut ms = BASE_MS + r.below(f.card) as i64 * HOUR_MS;
+                if r.chance(0.2) {
+                    ms += r.below(HOUR_MS as u64) as i64;
+                }
+                json!(iso(ms))
+            }
+            Kind::Bool => json!(r.chance(0.6)),
+            Kind::Ip => {
+                let v = r.skewed(f.card);
+                json!(format!("10.0.{}.{}", v / 64, v % 64))
+            }
+            Kind::Text => {
+                let n = r.range(1, 10);
+                let words: Vec<&str> = (0..n).map(|_| WORDS[r.skewed(WORDS.len() as u64) as usize]).collect();
+                json!(words.join(" "))
+            }
+        }
+    }
+
+    /// The value of a field in a document: missing, null, a value, or an array for multi-valued fields.
+    fn doc_value(&mut self, f: &Field) -> Option<J> {
+        if self.r.chance(0.12) {
+            return None;
+        }
+        if self.r.chance(0.04) {
+            return Some(J::Null);
+        }
+        if f.multi && self.r.chance(0.6) {
+            let n = self.r.below(5);
+            return Some(J::Array((0..n).map(|_| self.value(f)).collect()));
+        }
+        Some(self.value(f))
+    }
+
+    fn gen_doc(&mut self) -> J {
+        let mut d = Map::new();
+        for f in self.s.fields.clone() {
+            if let Some(v) = self.doc_value(&f) {
+                if f.kind == Kind::Text && self.texts.len() < 200 {
+                    if let Some(t) = v.as_str() {
+                        self.texts.push(t.into());
+                    }
+                }
+                d.insert(f.name.clone(), v);
+            }
+        }
+        if let Some(n) = self.s.nested.clone() {
+            if !self.r.chance(0.2) {
+                let k = self.r.below(4);
+                let mut items = vec![];
+                for _ in 0..k {
+                    let mut o = Map::new();
+                    for f in &n.fields {
+                        if let Some(v) = self.doc_value(f) {
+                            let short = f.name.strip_prefix("items.").unwrap_or(&f.name);
+                            o.insert(short.into(), v);
+                        }
+                    }
+                    items.push(J::Object(o));
+                }
+                d.insert(n.path.clone(), J::Array(items));
+            }
+        }
+        J::Object(d)
+    }
+
+    /// The load as a list of steps: bulk bodies (NDJSON, explicit ids, some overwrites and deletes), each followed
+    /// by a refresh so that every shard gets several segments, optionally a force merge in the middle.
+    /// 200–3000 documents (`max_docs` caps it for quick runs).
+    pub(crate) fn gen_docs(&mut self, max_docs: u64) -> Vec<Step> {
+        let n = self.r.range(200, 3000).min(max_docs.max(200) as i64) as u64;
+        let bulks = self.r.range(3, 8) as u64;
+        let merge_at = self.r.chance(0.3).then(|| self.r.range(1, bulks as i64 - 1) as u64);
+        let mut live: Vec<u64> = vec![];
+        let mut steps = vec![];
+        let mut made = 0;
+        for b in 0..bulks {
+            let upto = n * (b + 1) / bulks;
+            let mut body = String::new();
+            while made < upto {
+                if !live.is_empty() && self.r.chance(0.02) {
+                    // delete an existing document
+                    let i = self.r.below(live.len() as u64) as usize;
+                    let id = live.swap_remove(i);
+                    body.push_str(&format!("{{\"delete\":{{\"_id\":\"d{id}\"}}}}\n"));
+                    continue;
+                }
+                let id = if !live.is_empty() && self.r.chance(0.03) {
+                    // overwrite an existing document
+                    live[self.r.below(live.len() as u64) as usize]
+                } else {
+                    let id = self.next_id;
+                    self.next_id += 1;
+                    live.push(id);
+                    made += 1;
+                    id
+                };
+                let doc = self.gen_doc();
+                body.push_str(&format!("{{\"index\":{{\"_id\":\"d{id}\"}}}}\n{doc}\n"));
+            }
+            steps.push(Step::Bulk(body));
+            steps.push(Step::Refresh);
+            if merge_at == Some(b) {
+                steps.push(Step::ForceMerge);
+            }
+        }
+        steps
+    }
+
+    fn fields(&self, nested: bool) -> Vec<Field> {
+        match (nested, &self.s.nested) {
+            (true, Some(n)) => n.fields.clone(),
+            _ => self.s.fields.clone(),
+        }
+    }
+
+    fn field_of(&mut self, nested: bool, kinds: &[Kind]) -> Option<Field> {
+        let fs: Vec<Field> = self.fields(nested).into_iter().filter(|f| kinds.contains(&f.kind)).collect();
+        (!fs.is_empty()).then(|| self.r.pick(&fs).clone())
+    }
+
+    fn boost(&mut self) -> Option<J> {
+        self.r.chance(0.1).then(|| json!(*self.r.pick(&[0.5, 2.0, 3.5])))
+    }
+
+    /// Query text for `match`: words from the vocabulary, skewed like the documents.
+    fn words(&mut self, n: u64) -> String {
+        let w: Vec<&str> = (0..n).map(|_| WORDS[self.r.skewed(WORDS.len() as u64) as usize]).collect();
+        w.join(" ")
+    }
+
+    /// Two or three consecutive words of an indexed text (or random words when none were sampled).
+    fn phrase(&mut self) -> String {
+        if !self.texts.is_empty() && self.r.chance(0.8) {
+            let t = self.r.pick(&self.texts).clone();
+            let w: Vec<&str> = t.split(' ').collect();
+            let len = (self.r.range(2, 3) as usize).min(w.len());
+            let at = self.r.below((w.len() - len + 1) as u64) as usize;
+            return w[at..at + len].join(" ");
+        }
+        self.words(2)
+    }
+
+    /// Range bounds over a field: one or two sides, inclusive or not.
+    fn range_bounds(&mut self, f: &Field) -> J {
+        let date_only = f.kind == Kind::Date && self.r.chance(0.3);
+        let bound = |g: &mut Gen| -> J {
+            let v = g.value(f);
+            match (date_only, v.as_str()) {
+                (true, Some(s)) => json!(s[..10]),
+                _ => v,
+            }
+        };
+        let (a, b) = (bound(self), bound(self));
+        let (lo, hi) = match (&a, &b) {
+            (J::Number(x), J::Number(y)) if x.as_f64() > y.as_f64() => (b, a),
+            (J::String(x), J::String(y)) if f.kind == Kind::Ip => {
+                let key = |s: &str| s.split('.').map(|p| p.parse::<u32>().unwrap_or(0)).fold(0u64, |k, p| k * 256 + p as u64);
+                if key(x) > key(y) {
+                    (b, a)
+                } else {
+                    (a, b)
+                }
+            }
+            (J::String(x), J::String(y)) if x > y => (b, a),
+            _ => (a, b),
+        };
+        let mut o = Map::new();
+        let sides = self.r.below(3);
+        if sides != 1 {
+            o.insert(if self.r.chance(0.5) { "gte" } else { "gt" }.into(), lo);
+        }
+        if sides != 2 {
+            o.insert(if self.r.chance(0.5) { "lte" } else { "lt" }.into(), hi);
+        }
+        J::Object(o)
+    }
+
+    fn with_boost(&mut self, mut q: Map<String, J>) -> Map<String, J> {
+        if let Some(b) = self.boost() {
+            q.insert("boost".into(), b);
+        }
+        q
+    }
+
+    /// A leaf query over the top-level fields or (`nested`) the fields of the nested object.
+    fn gen_leaf(&mut self, nested: bool) -> J {
+        const COLUMNAR: &[Kind] =
+            &[Kind::Keyword, Kind::Long, Kind::Integer, Kind::Double, Kind::Date, Kind::Bool, Kind::Ip];
+        const ALL: &[Kind] =
+            &[Kind::Keyword, Kind::Long, Kind::Integer, Kind::Double, Kind::Date, Kind::Bool, Kind::Ip, Kind::Text];
+        loop {
+            match self.r.below(13) {
+                0 => {
+                    let q = self.with_boost(Map::new());
+                    return json!({"match_all": q});
+                }
+                1 | 2 => {
+                    let Some(f) = self.field_of(nested, ALL) else { continue };
+                    let v = if f.kind == Kind::Text { json!(self.words(1)) } else { self.value(&f) };
+                    return match self.boost() {
+                        Some(b) => json!({"term": {f.name: {"value": v, "boost": b}}}),
+                        None => json!({"term": {f.name: v}}),
+                    };
+                }
+                3 => {
+                    let Some(f) = self.field_of(nested, ALL) else { continue };
+                    let n = self.r.range(1, 4);
+                    let vs: Vec<J> = (0..n)
+                        .map(|_| if f.kind == Kind::Text { json!(self.words(1)) } else { self.value(&f) })
+                        .collect();
+                    return json!({"terms": {f.name: vs}});
+                }
+                4 | 5 => {
+                    let kinds = [Kind::Keyword, Kind::Long, Kind::Integer, Kind::Double, Kind::Date, Kind::Ip];
+                    let Some(f) = self.field_of(nested, &kinds) else { continue };
+                    let b = self.range_bounds(&f);
+                    return json!({"range": {f.name: b}});
+                }
+                6 => {
+                    let Some(f) = self.field_of(nested, ALL) else { continue };
+                    return json!({"exists": {"field": f.name}});
+                }
+                7 if !nested => {
+                    let n = self.r.range(1, 6);
+                    let ids: Vec<String> =
+                        (0..n).map(|_| format!("d{}", self.r.below(self.next_id + 10))).collect();
+                    return json!({"ids": {"values": ids}});
+                }
+                8 => {
+                    let Some(f) = self.field_of(nested, &[Kind::Keyword]) else { continue };
+                    let p = format!("k{}", self.r.below(10));
+                    return json!({"prefix": {f.name: p}});
+                }
+                9 | 10 => {
+                    let Some(f) = self.field_of(nested, &[Kind::Text, Kind::Keyword]) else { continue };
+                    let text = if f.kind == Kind::Text {
+                        let n = self.r.range(1, 3) as u64;
+                        self.words(n)
+                    } else {
+                        format!("k{}", self.r.skewed(f.card))
+                    };
+                    return if self.r.chance(0.5) {
+                        json!({"match": {f.name: text}})
+                    } else {
+                        let op = *self.r.pick(&["and", "or", "AND", "OR"]);
+                        json!({"match": {f.name: {"query": text, "operator": op}}})
+                    };
+                }
+                11 => {
+                    let Some(f) = self.field_of(nested, &[Kind::Text]) else { continue };
+                    let p = self.phrase();
+                    return if self.r.chance(0.3) {
+                        json!({"match_phrase": {f.name: {"query": p, "slop": self.r.range(1, 2)}}})
+                    } else {
+                        json!({"match_phrase": {f.name: p}})
+                    };
+                }
+                12 => {
+                    // a term on a columnar field with a value that may not exist
+                    let Some(f) = self.field_of(nested, COLUMNAR) else { continue };
+                    let v = self.value(&f);
+                    return json!({"term": {f.name: v}});
+                }
+                _ => continue,
+            }
+        }
+    }
+
+    /// A query tree of the given depth: leaves, `bool`, `constant_score`, `nested`.
+    pub(crate) fn gen_query(&mut self, depth: u32) -> J {
+        self.gen_q(depth, false)
+    }
+
+    fn gen_q(&mut self, depth: u32, nested: bool) -> J {
+        if depth == 0 {
+            return self.gen_leaf(nested);
+        }
+        let roll = self.r.below(100);
+        if roll < 40 {
+            self.gen_bool(depth, nested)
+        } else if roll < 48 {
+            let filter = self.gen_q(depth - 1, nested);
+            let q = self.with_boost(Map::from_iter([("filter".to_string(), filter)]));
+            json!({"constant_score": q})
+        } else if roll < 58 && !nested && self.s.nested.is_some() {
+            let path = self.s.nested.as_ref().map(|n| n.path.clone()).unwrap_or_default();
+            let inner = self.gen_q(depth - 1, true);
+            let mode = *self.r.pick(&["avg", "max", "min", "sum", "none"]);
+            if self.r.chance(0.5) {
+                json!({"nested": {"path": path, "query": inner, "score_mode": mode}})
+            } else {
+                json!({"nested": {"path": path, "query": inner}})
+            }
+        } else {
+            self.gen_leaf(nested)
+        }
+    }
+
+    fn gen_bool(&mut self, depth: u32, nested: bool) -> J {
+        let mut b = Map::new();
+        for (occur, max) in [("must", 2), ("filter", 2), ("should", 3), ("must_not", 2)] {
+            let n = self.r.below(max + 1);
+            if n == 0 {
+                continue;
+            }
+            let qs: Vec<J> = (0..n).map(|_| self.gen_q(depth - 1, nested)).collect();
+            if n == 1 && self.r.chance(0.3) {
+                b.insert(occur.into(), qs.into_iter().next().unwrap_or_default());
+            } else {
+                b.insert(occur.into(), J::Array(qs));
+            }
+        }
+        let should = match b.get("should") {
+            Some(J::Array(a)) => a.len(),
+            Some(_) => 1,
+            None => 0,
+        };
+        if should > 0 && self.r.chance(0.4) {
+            let msm = match self.r.below(3) {
+                0 => json!(self.r.range(1, should as i64)),
+                1 => json!(format!("{}%", self.r.pick(&[25, 50, 75, 100]))),
+                _ => json!(-1),
+            };
+            b.insert("minimum_should_match".into(), msm);
+        }
+        let b = self.with_boost(b);
+        json!({"bool": b})
+    }
+
+    /// 0–3 sort keys over `_score`, `_doc` and columnar fields, in the shapes ES accepts.
+    pub(crate) fn gen_sort(&mut self) -> Vec<J> {
+        let n = *self.r.pick(&[0, 1, 1, 2, 2, 3]);
+        let mut keys: Vec<J> = vec![];
+        let mut used: Vec<String> = vec![];
+        let sortable = [Kind::Keyword, Kind::Long, Kind::Integer, Kind::Double, Kind::Date];
+        for _ in 0..n {
+            let roll = self.r.below(10);
+            let name = if roll == 0 {
+                "_score".to_string()
+            } else if roll == 1 {
+                "_doc".to_string()
+            } else {
+                match self.field_of(false, &sortable) {
+                    Some(f) => f.name,
+                    None => continue,
+                }
+            };
+            if used.contains(&name) {
+                continue;
+            }
+            used.push(name.clone());
+            let order = if self.r.chance(0.5) { "asc" } else { "desc" };
+            let key = if name.starts_with('_') {
+                match self.r.below(3) {
+                    0 => json!(name),
+                    1 => json!({name: order}),
+                    _ => json!({name: {"order": order}}),
+                }
+            } else {
+                match self.r.below(4) {
+                    0 => json!(name),
+                    1 => json!({name: order}),
+                    _ => {
+                        let mut o = Map::new();
+                        o.insert("order".into(), json!(order));
+                        if self.r.chance(0.6) {
+                            o.insert("missing".into(), json!(*self.r.pick(&["_first", "_last"])));
+                        }
+                        let multi = self.s.fields.iter().any(|f| f.name == name && f.multi);
+                        if multi && self.r.chance(0.7) {
+                            o.insert("mode".into(), json!(*self.r.pick(&["min", "max"])));
+                        }
+                        json!({name: o})
+                    }
+                }
+            };
+            keys.push(key);
+        }
+        keys
+    }
+
+    fn metric_agg(&mut self, nested: bool) -> Option<J> {
+        let num = [Kind::Long, Kind::Integer, Kind::Double, Kind::Date];
+        let any = [Kind::Keyword, Kind::Long, Kind::Integer, Kind::Double, Kind::Date, Kind::Bool, Kind::Ip];
+        let typ = *self.r.pick(&["stats", "min", "max", "sum", "avg", "value_count", "cardinality"]);
+        let kinds: &[Kind] = if matches!(typ, "value_count" | "cardinality") { &any } else { &num };
+        let f = self.field_of(nested, kinds)?;
+        Some(json!({typ: {"field": f.name}}))
+    }
+
+    /// One aggregation; bucket aggregations get one level of sub-aggregations when `sub` is set.
+    fn gen_agg(&mut self, nested: bool, sub: bool) -> J {
+        let term_kinds = [Kind::Keyword, Kind::Long, Kind::Integer, Kind::Double, Kind::Bool, Kind::Ip, Kind::Date];
+        for _ in 0..20 {
+            let mut agg = match self.r.below(10) {
+                0 | 1 => {
+                    let Some(f) = self.field_of(nested, &term_kinds) else { continue };
+                    let mut t = Map::new();
+                    t.insert("field".into(), json!(f.name));
+                    if self.r.chance(0.6) {
+                        t.insert("size".into(), json!(self.r.range(1, 20)));
+                    }
+                    match self.r.below(5) {
+                        0 => {
+                            t.insert("order".into(), json!({"_key": *self.r.pick(&["asc", "desc"])}));
+                        }
+                        1 => {
+                            t.insert("order".into(), json!({"_count": "asc"}));
+                        }
+                        _ => {}
+                    }
+                    if self.r.chance(0.1) {
+                        t.insert("min_doc_count".into(), json!(self.r.range(0, 3)));
+                    }
+                    json!({"terms": t})
+                }
+                2 => {
+                    let Some(f) = self.field_of(nested, &[Kind::Date]) else { continue };
+                    let mut h = Map::new();
+                    h.insert("field".into(), json!(f.name));
+                    if self.r.chance(0.5) {
+                        h.insert("fixed_interval".into(), json!(*self.r.pick(&["7d", "30d", "90d", "720h"])));
+                    } else {
+                        h.insert(
+                            "calendar_interval".into(),
+                            json!(*self.r.pick(&["week", "month", "quarter", "year", "1M"])),
+                        );
+                    }
+                    if self.r.chance(0.3) {
+                        h.insert("min_doc_count".into(), json!(self.r.range(0, 2)));
+                    }
+                    json!({"date_histogram": h})
+                }
+                3 => {
+                    let Some(f) = self.field_of(nested, &[Kind::Long, Kind::Integer, Kind::Double]) else { continue };
+                    let interval = match f.name.as_str() {
+                        "n_big" => json!(250_000_000_000i64),
+                        "price" => json!(*self.r.pick(&[10.0, 25.5, 50.0])),
+                        _ => json!(*self.r.pick(&[5, 10, 50, 100])),
+                    };
+                    let mut h = Map::new();
+                    h.insert("field".into(), json!(f.name));
+                    h.insert("interval".into(), interval);
+                    if self.r.chance(0.3) {
+                        h.insert("min_doc_count".into(), json!(self.r.range(0, 2)));
+                    }
+                    json!({"histogram": h})
+                }
+                4 => {
+                    let kinds = [Kind::Long, Kind::Integer, Kind::Double, Kind::Date];
+                    let Some(f) = self.field_of(nested, &kinds) else { continue };
+                    let b = self.range_bounds(&f);
+                    let (lo, hi) = (
+                        b.get("gte").or(b.get("gt")).cloned(),
+                        b.get("lte").or(b.get("lt")).cloned(),
+                    );
+                    let mut ranges = vec![];
+                    if let Some(lo) = &lo {
+                        ranges.push(json!({"to": lo}));
+                    }
+                    match (&lo, &hi) {
+                        (Some(lo), Some(hi)) => ranges.push(json!({"from": lo, "to": hi})),
+                        (None, None) => ranges.push(json!({})),
+                        _ => {}
+                    }
+                    if let Some(hi) = &hi {
+                        ranges.push(json!({"from": hi}));
+                    }
+                    // string bounds on a date field: `date_range` (a plain `range` here takes numbers only)
+                    let typ = if f.kind == Kind::Date { "date_range" } else { "range" };
+                    json!({typ: {"field": f.name, "ranges": ranges}})
+                }
+                5..=7 => match self.metric_agg(nested) {
+                    Some(m) => return m,
+                    None => continue,
+                },
+                8 => {
+                    let q = self.gen_q(1, nested);
+                    json!({"filter": q})
+                }
+                9 => {
+                    if !nested && self.s.nested.is_some() && sub {
+                        let path = self.s.nested.as_ref().map(|n| n.path.clone()).unwrap_or_default();
+                        let inner = self.gen_agg(true, true);
+                        return json!({"nested": {"path": path}, "aggs": {"n0": inner}});
+                    }
+                    let n = self.r.range(1, 3);
+                    let mut fs = Map::new();
+                    for i in 0..n {
+                        fs.insert(format!("f{i}"), self.gen_q(1, nested));
+                    }
+                    let mut o = Map::new();
+                    o.insert("filters".into(), J::Object(fs));
+                    if self.r.chance(0.3) {
+                        o.insert("other_bucket".into(), json!(true));
+                    }
+                    json!({"filters": o})
+                }
+                _ => continue,
+            };
+            if sub && self.r.chance(0.5) {
+                let n = self.r.range(1, 2);
+                let mut subs = Map::new();
+                for i in 0..n {
+                    subs.insert(format!("s{i}"), self.gen_agg(nested, false));
+                }
+                agg["aggs"] = J::Object(subs);
+            }
+            return agg;
+        }
+        json!({"value_count": {"field": "_id"}})
+    }
+
+    /// 1–3 named top-level aggregations.
+    pub(crate) fn gen_aggs(&mut self) -> J {
+        let n = self.r.range(1, 3);
+        let mut a = Map::new();
+        for i in 0..n {
+            a.insert(format!("a{i}"), self.gen_agg(false, true));
+        }
+        J::Object(a)
+    }
+
+    /// A whole search request.
+    pub(crate) fn gen_request(&mut self) -> GenReq {
+        let mut b = Map::new();
+        if self.r.chance(0.85) {
+            let depth = self.r.below(4) as u32;
+            b.insert("query".into(), self.gen_query(depth));
+        }
+        let sort = self.gen_sort();
+        let sorted = !sort.is_empty();
+        if sorted {
+            b.insert("sort".into(), J::Array(sort));
+        }
+        let aggs = self.r.chance(0.4);
+        if aggs {
+            b.insert("aggs".into(), self.gen_aggs());
+        }
+        match self.r.below(10) {
+            0 => {}
+            1 => {
+                b.insert("size".into(), json!(0));
+            }
+            _ if aggs && self.r.chance(0.5) => {
+                b.insert("size".into(), json!(0));
+            }
+            _ => {
+                b.insert("size".into(), json!(self.r.range(1, 50)));
+            }
+        }
+        let follow = sorted && self.r.chance(0.4);
+        if !follow && self.r.chance(0.25) {
+            b.insert("from".into(), json!(self.r.range(0, 30)));
+        }
+        match self.r.below(6) {
+            0 => {
+                b.insert("track_total_hits".into(), json!(true));
+            }
+            1 => {
+                b.insert("track_total_hits".into(), json!(false));
+            }
+            2 => {
+                b.insert("track_total_hits".into(), json!(*self.r.pick(&[1, 10, 100, 500, 2000])));
+            }
+            _ => {}
+        }
+        if self.r.chance(0.1) {
+            b.insert("post_filter".into(), self.gen_q(1, false));
+        }
+        // about 2% invalid requests
+        let invalid = self.r.chance(0.02);
+        if invalid {
+            let text = self.field_of(false, &[Kind::Text]).map(|f| f.name).unwrap_or_default();
+            match self.r.below(4) {
+                0 => {
+                    // with size 0 too ES builds the sort and rejects it; the server does not (see the report)
+                    b.insert("sort".into(), json!([{text.clone(): "asc"}]));
+                    b.insert("size".into(), json!(10));
+                }
+                1 => {
+                    b.insert("aggs".into(), json!({"bad": {"terms": {"field": text}}}));
+                }
+                2 => {
+                    b.insert("size".into(), json!(-1));
+                }
+                _ => {
+                    b.insert("query".into(), json!({"range": {"n_int": {"gte": "not a number"}}}));
+                }
+            }
+        }
+        GenReq {
+            body: J::Object(b),
+            follow: follow && !invalid,
+            invalid,
+        }
+    }
+}
+
+/// One step of the load.
+pub(crate) enum Step {
+    Bulk(String),
+    Refresh,
+    ForceMerge,
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Running
+
+pub(crate) const INDEX: &str = "oracle";
+
+pub(crate) fn server() -> Server {
+    let storage: Arc<dyn cdb_format::storage::Storage> = Arc::new(cdb_format::storage::MemStorage::new());
+    let budget = cdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
+    let cache = cdb_format::BlockCache::new(64 << 20, budget.clone());
+    let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().expect("pool"));
+    let conf = ServerConf {
+        version: "9.5.7".into(),
+        cluster_name: "t".into(),
+        node_name: "n".into(),
+    };
+    Server::new(conf, storage, cache, pool, budget)
+}
+
+pub(crate) fn http(s: &Server, method: &str, path_q: &str, body: &[u8]) -> (u16, J) {
+    let (path, q) = path_q.split_once('?').unwrap_or((path_q, ""));
+    let query = q
+        .split('&')
+        .filter(|x| !x.is_empty())
+        .map(|kv| match kv.split_once('=') {
+            Some((k, v)) => (k.to_string(), v.to_string()),
+            None => (kv.to_string(), String::new()),
+        })
+        .collect();
+    let req = Request {
+        method: method.into(),
+        path: path.into(),
+        query,
+        headers: vec![("content-type".into(), "application/json".into())],
+        body: body.to_vec(),
+    };
+    let r = s.handle(&req);
+    (r.status, serde_json::from_slice(&r.body).unwrap_or(J::Null))
+}
+
+/// Creates the index of the schema and runs the load.
+pub(crate) fn load(s: &Server, schema: &Schema, steps: &[Step]) {
+    let (st, r) = http(s, "PUT", &format!("/{INDEX}"), schema.create_body().to_string().as_bytes());
+    assert_eq!(st, 200, "create index: {r}");
+    for step in steps {
+        let (st, r) = match step {
+            Step::Bulk(b) => http(s, "POST", &format!("/{INDEX}/_bulk"), b.as_bytes()),
+            Step::Refresh => http(s, "POST", &format!("/{INDEX}/_refresh"), b""),
+            Step::ForceMerge => http(s, "POST", &format!("/{INDEX}/_forcemerge?max_num_segments=1"), b""),
+        };
+        assert_eq!(st, 200, "load: {r}");
+        assert_ne!(r["errors"], json!(true), "bulk errors: {r}");
+    }
+}
+
+/// Runs one search request with the legacy executor and with the new one.
+pub(crate) fn run_both(s: &Server, body: &J) -> ((u16, J), (u16, J)) {
+    let bytes = body.to_string().into_bytes();
+    let path = format!("/{INDEX}/_search");
+    let legacy = exec::with_legacy(true, || http(s, "POST", &path, &bytes));
+    let new = exec::with_legacy(false, || http(s, "POST", &path, &bytes));
+    (legacy, new)
+}
+
+/// The first difference between two JSON values as `path: left != right`; numbers are compared by their exact
+/// textual form (bit-exact for floats, `-0.0` differs from `0.0`), object keys including their order.
+pub(crate) fn first_diff(a: &J, b: &J, path: &str) -> Option<String> {
+    let here = || if path.is_empty() { "$".to_string() } else { path.to_string() };
+    let short = |v: &J| {
+        let s = v.to_string();
+        if s.chars().count() > 300 {
+            format!("{}…", s.chars().take(300).collect::<String>())
+        } else {
+            s
+        }
+    };
+    match (a, b) {
+        (J::Object(x), J::Object(y)) => {
+            for (k, v) in x {
+                let p = format!("{path}.{k}");
+                match y.get(k) {
+                    None => return Some(format!("{p}: {} != <missing>", short(v))),
+                    Some(w) => {
+                        if let Some(d) = first_diff(v, w, &p) {
+                            return Some(d);
+                        }
+                    }
+                }
+            }
+            if let Some((k, v)) = y.iter().find(|(k, _)| !x.contains_key(*k)) {
+                return Some(format!("{path}.{k}: <missing> != {}", short(v)));
+            }
+            let (kx, ky): (Vec<&String>, Vec<&String>) = (x.keys().collect(), y.keys().collect());
+            (kx != ky).then(|| format!("{}: key order {kx:?} != {ky:?}", here()))
+        }
+        (J::Array(x), J::Array(y)) => {
+            for (i, (v, w)) in x.iter().zip(y).enumerate() {
+                if let Some(d) = first_diff(v, w, &format!("{path}[{i}]")) {
+                    return Some(d);
+                }
+            }
+            (x.len() != y.len()).then(|| format!("{}: length {} != {}", here(), x.len(), y.len()))
+        }
+        (J::Number(x), J::Number(y)) => (x.to_string() != y.to_string()).then(|| format!("{}: {x} != {y}", here())),
+        _ => (a != b).then(|| format!("{}: {} != {}", here(), short(a), short(b))),
+    }
+}
+
+/// Compares two responses (status and body without `took`); `Err` holds the first difference.
+pub(crate) fn assert_same(a: &(u16, J), b: &(u16, J)) -> Result<(), String> {
+    if a.0 != b.0 {
+        return Err(format!("status {} != {}", a.0, b.0));
+    }
+    let strip = |v: &J| {
+        let mut v = v.clone();
+        if let Some(o) = v.as_object_mut() {
+            o.shift_remove("took");
+        }
+        v
+    };
+    match first_diff(&strip(&a.1), &strip(&b.1), "") {
+        Some(d) => Err(d),
+        None => Ok(()),
+    }
+}
+
+/// Counters over a run, to show that the requests really execute.
+#[derive(Default, Debug)]
+pub(crate) struct Stats {
+    pub(crate) requests: u64,
+    pub(crate) ok: u64,
+    /// Successful requests that asked for hits (size > 0, default included).
+    pub(crate) want_hits: u64,
+    pub(crate) nonempty_hits: u64,
+    pub(crate) nonzero_total: u64,
+    pub(crate) with_aggs: u64,
+    pub(crate) follow_ups: u64,
+    pub(crate) invalid: u64,
+    /// Deliberately invalid requests that were answered with 200 (bodies).
+    pub(crate) lenient: Vec<String>,
+    /// Error type and reason → count and one example request.
+    pub(crate) errors: BTreeMap<String, (u64, String)>,
+}
+
+impl Stats {
+    fn record(&mut self, body: &J, invalid: bool, resp: &(u16, J)) {
+        if invalid {
+            self.invalid += 1;
+            if resp.0 == 200 {
+                self.lenient.push(body.to_string());
+            }
+            return;
+        }
+        self.requests += 1;
+        if resp.0 != 200 {
+            // the root cause names the problem; the top level of a search error is "all shards failed"
+            let e = match &resp.1["error"]["root_cause"][0] {
+                J::Null => &resp.1["error"],
+                c => c,
+            };
+            let key = format!(
+                "{} {}: {}",
+                resp.0,
+                e["type"].as_str().unwrap_or("?"),
+                e["reason"].as_str().unwrap_or("?")
+            );
+            let ent = self.errors.entry(key).or_insert((0, body.to_string()));
+            ent.0 += 1;
+            return;
+        }
+        self.ok += 1;
+        if body.get("aggs").is_some() {
+            self.with_aggs += 1;
+        }
+        if body.get("size") != Some(&json!(0)) {
+            self.want_hits += 1;
+            if resp.1["hits"]["hits"].as_array().is_some_and(|h| !h.is_empty()) {
+                self.nonempty_hits += 1;
+            }
+        }
+        if resp.1["hits"]["total"]["value"].as_u64().is_some_and(|t| t > 0) {
+            self.nonzero_total += 1;
+        }
+    }
+
+    pub(crate) fn report(&self) -> String {
+        let pct = |a: u64, b: u64| if b == 0 { 0.0 } else { a as f64 * 100.0 / b as f64 };
+        let mut s = format!(
+            "oracle: {} requests ({} search_after pages), {} ok ({:.1}%), non-empty hits {}/{} ({:.1}%), \
+             non-zero totals {} ({:.1}%), with aggs {}; {} deliberately invalid requests ({} answered 200)\n",
+            self.requests,
+            self.follow_ups,
+            self.ok,
+            pct(self.ok, self.requests),
+            self.nonempty_hits,
+            self.want_hits,
+            pct(self.nonempty_hits, self.want_hits),
+            self.nonzero_total,
+            pct(self.nonzero_total, self.ok),
+            self.with_aggs,
+            self.invalid,
+            self.lenient.len()
+        );
+        for b in self.lenient.iter().take(5) {
+            s.push_str(&format!("  invalid request answered 200: {b}\n"));
+        }
+        for (k, (n, ex)) in &self.errors {
+            s.push_str(&format!("  {n} × {k}\n    e.g. {ex}\n"));
+        }
+        s
+    }
+}
+
+/// Generates a schema and documents from `seed`, loads them, runs `requests` random requests both ways and
+/// panics on the first difference (with the seed, the mapping, the request and the difference).
+pub(crate) fn run_seed(seed: u64, requests: u64, max_docs: u64, stats: &mut Stats) {
+    let mut g = Gen::new(seed);
+    let schema = g.gen_mapping();
+    let steps = g.gen_docs(max_docs);
+    let s = server();
+    load(&s, &schema, &steps);
+    let (_, c) = http(&s, "GET", &format!("/{INDEX}/_count"), b"");
+    let (_, seg) = http(&s, "GET", &format!("/_cat/segments/{INDEX}?format=json"), b"");
+    eprintln!(
+        "oracle seed {seed}: {} shards, {} live docs, {} segments, nested: {}",
+        schema.shards,
+        c["count"],
+        seg.as_array().map_or(0, |a| a.len()),
+        schema.nested.is_some()
+    );
+    let fail = |body: &J, d: String| {
+        format!(
+            "oracle mismatch\n  seed: {seed}\n  mapping: {}\n  request: {body}\n  first difference: {d}",
+            schema.create_body()
+        )
+    };
+    for _ in 0..requests {
+        let req = g.gen_request();
+        let (a, b) = run_both(&s, &req.body);
+        if let Err(d) = assert_same(&a, &b) {
+            panic!("{}", fail(&req.body, d));
+        }
+        stats.record(&req.body, req.invalid, &a);
+        if !req.follow || a.0 != 200 {
+            continue;
+        }
+        // the next page of the same request, after the last hit of this one
+        let Some(last) = a.1["hits"]["hits"].as_array().and_then(|h| h.last()) else { continue };
+        let Some(after) = last.get("sort").cloned() else { continue };
+        let mut body = req.body.clone();
+        body["search_after"] = after;
+        let (a, b) = run_both(&s, &body);
+        if let Err(d) = assert_same(&a, &b) {
+            panic!("{}", fail(&body, d));
+        }
+        stats.follow_ups += 1;
+        stats.record(&body, false, &a);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Checks of a run that prove the requests really execute.
+    fn check_health(stats: &Stats) {
+        let report = stats.report();
+        eprintln!("{report}");
+        assert!(stats.ok * 100 >= stats.requests * 95, "too many failing requests\n{report}");
+        assert!(stats.nonempty_hits * 100 >= stats.want_hits * 50, "too few hits\n{report}");
+        assert!(stats.nonzero_total * 100 >= stats.ok * 40, "too many zero totals\n{report}");
+        let unexpected: Vec<&String> = stats.errors.keys().filter(|k| k.starts_with('5')).collect();
+        assert!(unexpected.is_empty(), "server errors\n{report}");
+    }
+
+    #[test]
+    fn oracle_smoke() {
+        let t = std::time::Instant::now();
+        let mut stats = Stats::default();
+        for seed in [1, 2, 3, 4] {
+            run_seed(seed, 50, 1500, &mut stats);
+        }
+        check_health(&stats);
+        eprintln!("oracle_smoke: {:.1} s", t.elapsed().as_secs_f64());
+    }
+
+    /// `ORACLE_SEEDS=1,2,3` (default: 8 seeds from the clock, printed) and `ORACLE_REQUESTS=N` (default 10 000,
+    /// spread over the seeds). `cargo test -p cdb-server oracle_long -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn oracle_long() {
+        let seeds: Vec<u64> = match std::env::var("ORACLE_SEEDS") {
+            Ok(s) => s.split(',').filter_map(|x| x.trim().parse().ok()).collect(),
+            Err(_) => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0);
+                (0..8).map(|i| now.wrapping_add(i * 7919)).collect()
+            }
+        };
+        assert!(!seeds.is_empty(), "ORACLE_SEEDS has no seed");
+        let total: u64 = std::env::var("ORACLE_REQUESTS").ok().and_then(|v| v.parse().ok()).unwrap_or(10_000);
+        eprintln!("oracle_long: seeds {seeds:?}, {total} requests");
+        let mut stats = Stats::default();
+        for (i, &seed) in seeds.iter().enumerate() {
+            let n = total / seeds.len() as u64 + u64::from((i as u64) < total % seeds.len() as u64);
+            run_seed(seed, n, 3000, &mut stats);
+        }
+        check_health(&stats);
+    }
+
+    #[test]
+    fn generator_is_deterministic() {
+        let take = |seed| {
+            let mut g = Gen::new(seed);
+            let m = g.gen_mapping().create_body();
+            let docs: Vec<String> = g
+                .gen_docs(300)
+                .into_iter()
+                .filter_map(|s| match s {
+                    Step::Bulk(b) => Some(b),
+                    _ => None,
+                })
+                .collect();
+            let reqs: Vec<J> = (0..20).map(|_| g.gen_request().body).collect();
+            (m, docs, reqs)
+        };
+        assert_eq!(take(7), take(7));
+        assert_ne!(take(7).2, take(8).2);
+    }
+
+    #[test]
+    fn dates_are_formatted() {
+        assert_eq!(iso(BASE_MS), "2020-01-01T00:00:00Z");
+        assert_eq!(iso(BASE_MS + 59 * 86_400_000 + HOUR_MS + 5), "2020-02-29T01:00:00.005Z");
+        assert_eq!(iso(0), "1970-01-01T00:00:00Z");
+    }
+
+    /// The comparator reports perturbed responses: swapped hits, a changed bucket count, a score off by one ulp,
+    /// a different total relation, a missing key, a different status.
+    #[test]
+    fn comparator_bites() {
+        let s = server();
+        let mut g = Gen::new(11);
+        let schema = g.gen_mapping();
+        let steps = g.gen_docs(400);
+        load(&s, &schema, &steps);
+        let body = json!({
+            "query": {"match": {"body": "alpha bravo charlie"}},
+            "size": 10,
+            "aggs": {"t": {"terms": {"field": "kw_low"}}},
+        });
+        let (a, b) = run_both(&s, &body);
+        assert_eq!(a.0, 200, "{}", a.1);
+        assert_same(&a, &b).expect("same request, same executor");
+        let hits = a.1["hits"]["hits"].as_array().expect("hits").len();
+        assert!(hits >= 2, "{}", a.1);
+
+        let perturbed = |f: &dyn Fn(&mut J)| {
+            let mut c = a.clone();
+            f(&mut c.1);
+            assert_same(&a, &c).expect_err("perturbation not reported")
+        };
+        let d = perturbed(&|v| v["hits"]["hits"].as_array_mut().expect("hits").swap(0, 1));
+        assert!(d.starts_with("$.hits.hits[0]") || d.starts_with(".hits.hits[0]"), "{d}");
+        let d = perturbed(&|v| {
+            let c = &mut v["aggregations"]["t"]["buckets"][0]["doc_count"];
+            *c = json!(c.as_u64().expect("count") + 1);
+        });
+        assert!(d.contains("aggregations.t.buckets[0].doc_count"), "{d}");
+        let d = perturbed(&|v| {
+            let sc = &mut v["hits"]["hits"][0]["_score"];
+            let x = sc.as_f64().expect("score") as f32;
+            *sc = json!(f32::from_bits(x.to_bits() + 1));
+        });
+        assert!(d.contains("hits.hits[0]._score"), "{d}");
+        let d = perturbed(&|v| v["hits"]["total"]["relation"] = json!("gte"));
+        assert!(d.contains("relation"), "{d}");
+        let d = perturbed(&|v| {
+            v["hits"].as_object_mut().expect("hits").shift_remove("max_score");
+        });
+        assert!(d.contains("max_score"), "{d}");
+        let d = perturbed(&|v| {
+            v["hits"]["hits"].as_array_mut().expect("hits").pop();
+        });
+        assert!(d.contains("length"), "{d}");
+        assert!(assert_same(&a, &(400, a.1.clone())).is_err());
+        // `took` is ignored
+        let mut c = a.clone();
+        c.1["took"] = json!(12345);
+        assert_same(&a, &c).expect("took is ignored");
+    }
+}
