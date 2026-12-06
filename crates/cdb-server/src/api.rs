@@ -347,7 +347,7 @@ impl Server {
                 docs += snap
                     .segs
                     .iter()
-                    .map(|s| s.seg.ids.len() as u64 - s.deletes.as_ref().map_or(0, |d| d.len()))
+                    .map(|s| s.seg.idt.len() as u64 - s.deletes.as_ref().map_or(0, |d| d.len()))
                     .sum::<u64>();
                 pending += i.pending_docs(sh as u32) as u64;
             }
@@ -1439,13 +1439,17 @@ impl Server {
     }
 
     fn forcemerge(&self, expr: Option<&&str>, req: &Request) -> EsResult<Response> {
-        let max: usize = req.param("max_num_segments").and_then(|x| x.parse().ok()).unwrap_or(1);
+        // without max_num_segments ES merges only what its merge policy asks for, not down to one segment
+        let max: Option<usize> = req.param("max_num_segments").and_then(|x| x.parse().ok());
         let list = self.cat().resolve(expr.copied().unwrap_or("_all"), true)?;
         let n: usize = list.iter().map(|i| i.shard_count() as usize).sum();
         let merge = move || -> EsResult<J> {
             // one index at a time: a merge materializes the whole shard, parallelism would multiply peak memory
             for i in &list {
-                i.force_merge(max)?;
+                match max {
+                    Some(m) => i.force_merge(m)?,
+                    None => i.merge_as_needed()?,
+                }
             }
             Ok(json!({"_shards": {"total": n * 2, "successful": n, "failed": 0}}))
         };
@@ -1454,7 +1458,8 @@ impl Server {
             Some("false") => {
                 let names = expr.copied().unwrap_or("_all");
                 let description = format!(
-                    "Force-merge indices [{names}], maxSegments[{max}], onlyExpungeDeletes[false], flush[true]"
+                    "Force-merge indices [{names}], maxSegments[{}], onlyExpungeDeletes[false], flush[true]",
+                    max.map_or(-1, |m| m as i64)
                 );
                 ok(json!({"task": crate::tasks::spawn("indices:admin/forcemerge", description, merge)?}))
             }
@@ -2109,6 +2114,7 @@ impl Server {
                     doc: parsed.unwrap_or_default(),
                     create: action == "create",
                     if_seq: *cas,
+                    auto_id: id.is_none(),
                 };
                 match groups.iter_mut().find(|g| Arc::ptr_eq(&g.0, &index)) {
                     Some(g) => {
@@ -3301,6 +3307,62 @@ mod server_tests {
             node_name: "n".into(),
         };
         (Server::new(conf, storage, cache, pool, budget), dir)
+    }
+
+    /// The shard keeps no record of written-out documents: versions, conflicts and realtime GETs come from the
+    /// segments, across flushes, refreshes, merges and a restart.
+    #[test]
+    fn versions_come_from_segments() {
+        let (s, dir) = server();
+        assert_eq!(call(&s, "PUT", "/vv", r#"{"settings":{"number_of_shards":1}}"#).0, 200);
+        let ver = |s: &Server| call(s, "GET", "/vv/_doc/x", "").1["_version"].clone();
+        assert_eq!(call(&s, "PUT", "/vv/_doc/x", r#"{"n":1}"#).1["_version"], json!(1));
+        assert_eq!(call(&s, "POST", "/vv/_refresh", "").0, 200);
+        assert_eq!(call(&s, "PUT", "/vv/_doc/x", r#"{"n":2}"#).1["result"], json!("updated"));
+        assert_eq!(call(&s, "POST", "/vv/_refresh", "").0, 200);
+        assert_eq!(call(&s, "PUT", "/vv/_doc/x", r#"{"n":3}"#).1["_version"], json!(3));
+        assert_eq!(call(&s, "POST", "/vv/_forcemerge?max_num_segments=1", "").0, 200);
+        assert_eq!(ver(&s), json!(3));
+        assert_eq!(call(&s, "GET", "/vv/_doc/x", "").1["_source"]["n"], json!(3));
+        assert_eq!(call(&s, "PUT", "/vv/_create/x", r#"{"n":4}"#).0, 409);
+        // the old rows do not come back after their deletes were applied
+        assert_eq!(call(&s, "GET", "/vv/_count", "").1["count"], json!(1));
+        let seq = call(&s, "GET", "/vv/_doc/x", "").1["_seq_no"].as_u64().unwrap();
+        let stale = format!("/vv/_doc/x?if_seq_no={}&if_primary_term=1", seq + 1);
+        assert_eq!(call(&s, "PUT", &stale, r#"{"n":5}"#).0, 409);
+        assert_eq!(call(&s, "DELETE", "/vv/_doc/x", "").1["_version"], json!(4));
+        assert_eq!(call(&s, "GET", "/vv/_doc/x", "").0, 404);
+        assert_eq!(call(&s, "PUT", "/vv/_doc/x", r#"{"n":6}"#).1["_version"], json!(5));
+        // auto-generated ids are not looked up, but are found by id
+        let (_, r) = call(&s, "POST", "/vv/_doc", r#"{"n":7}"#);
+        let auto = r["_id"].as_str().unwrap().to_string();
+        assert_eq!(call(&s, "POST", "/vv/_refresh", "").0, 200);
+        assert_eq!(call(&s, "GET", &format!("/vv/_doc/{auto}"), "").1["_source"]["n"], json!(7));
+        let r = call(&s, "POST", "/vv/_search", r#"{"query":{"ids":{"values":["x"]}}}"#).1;
+        assert_eq!(r["hits"]["total"]["value"], json!(1), "{r}");
+        let r = call(&s, "POST", "/vv/_search", r#"{"query":{"term":{"_id":"x"}}}"#).1;
+        assert_eq!(r["hits"]["total"]["value"], json!(1), "{r}");
+        // the same data directory opened again: versions come from the id files of the segments (the first
+        // server stays alive: a segment that is dropped takes its files with it)
+        let mut last = String::new();
+        s.save_catalog(&mut last).unwrap();
+        let first = s;
+        let storage: Arc<dyn Storage> = Arc::new(cdb_format::storage::LocalFs::new(&dir).expect("fs"));
+        let budget = cdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
+        let cache = BlockCache::new(64 << 20, budget.clone());
+        let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().expect("pool"));
+        let conf = ServerConf {
+            version: "9.5.7".into(),
+            cluster_name: "t".into(),
+            node_name: "n".into(),
+        };
+        let s = Server::new(conf, storage, cache, pool, budget);
+        s.load_catalog().expect("load");
+        assert_eq!(ver(&s), json!(5));
+        assert_eq!(call(&s, "PUT", "/vv/_doc/x", r#"{"n":8}"#).1["_version"], json!(6));
+        assert_eq!(call(&s, "GET", &format!("/vv/_doc/{auto}"), "").1["_source"]["n"], json!(7));
+        drop(first);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

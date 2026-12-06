@@ -7,7 +7,7 @@
 use crate::analysis::Registry;
 use crate::error::{EsError, EsResult};
 use crate::mapping::{FType, FieldDef, Mapping, Settings};
-use crate::text::{TextField, TextVals};
+use crate::text::TextField;
 use crate::util;
 use crate::vectors::{VecCol, VecDir};
 use cdb_codec::compress::{self, Compression};
@@ -677,11 +677,9 @@ pub struct Seg {
     /// segment file path without extension: `{uuid}/{shard}/seg-{id}` (.seg, .src, .meta)
     pub base: String,
     pub rows: u32,
-    /// (version, seq_no) per row — for restoring the _id map on replicas
-    pub vers: Vec<(u64, u64)>,
     pub reader: Arc<SegmentReader>,
-    pub ids: Vec<Box<str>>,
-    pub id_map: HashMap<Box<str>, u32>,
+    /// `_id` and (version, seq_no) per row, on disk (`{base}.ids`)
+    pub idt: crate::idtable::IdTable,
     /// (offset, length, first row) of `_source` blocks in the `src_path` file
     src_blocks: Vec<(u64, u32, u32)>,
     src_path: String,
@@ -791,6 +789,9 @@ impl Drop for Seg {
             .delete(&seg_file(&self.base, self.child.as_deref(), "meta"));
         if !self.vectors.is_empty() {
             let _ = self.storage.delete(&format!("{}.vec", self.base));
+        }
+        if self.idt.is_file() {
+            let _ = self.storage.delete(&seg_file(&self.base, self.child.as_deref(), "ids"));
         }
         let _ = self.storage.delete(&self.src_path);
         let _ = self.storage.delete(self.reader.path());
@@ -929,6 +930,9 @@ impl Seg {
     /// Suffixes of the files the segment consists of (what a copy of the segment has to carry).
     pub fn file_suffixes(&self) -> Vec<String> {
         let mut out: Vec<String> = ["seg", "src", "meta"].iter().map(|s| s.to_string()).collect();
+        if self.idt.is_file() {
+            out.push("ids".into());
+        }
         if !self.vectors.is_empty() {
             out.push("vec".into());
         }
@@ -1032,9 +1036,10 @@ impl Seg {
             let t = match self.load_text(f.col)? {
                 Some(t) => t,
                 None => {
-                    let t = self.build_text(f, reg)?;
-                    self.save_text(f.col, &t)?;
-                    t
+                    self.build_text(f, reg)?;
+                    self.load_text(f.col)?.ok_or_else(|| {
+                        EsError::new(500, "exception", format!("text index of [{}] was not written", f.path))
+                    })?
                 }
             };
             let w = t.bytes();
@@ -1057,31 +1062,15 @@ impl Seg {
         Ok(TextField::open(self.storage.clone(), &p).ok())
     }
 
-    fn save_text(&self, col: u32, t: &TextField) -> EsResult<()> {
-        let p = self.text_path(col);
-        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-        let tmp = format!("{p}.{}.tmp", TMP_SEQ.fetch_add(1, Ordering::Relaxed));
-        let b = t.to_bytes()?;
-        let mut w = self.storage.create(&tmp)?;
-        w.write_all(&b)?;
-        w.finish()?;
-        self.storage.rename(&tmp, &p)?;
-        Ok(())
-    }
-
-    /// Build a text index from `_source` (values are read from disk, only the index stays in memory).
-    fn build_text(&self, f: &FieldDef, reg: &Registry) -> EsResult<TextField> {
+    /// Builds the text index of a field from `_source` into its file (values are read a window of rows at a
+    /// time; see [`TextField::build_to`]).
+    fn build_text(&self, f: &FieldDef, reg: &Registry) -> EsResult<()> {
+        let path = self.text_path(f.col);
         if (f.nested.is_some() || self.child.is_some()) && !f.in_scope(self.child.as_deref().map(|c| c.path.as_str())) {
             // the field belongs to another level (a nested object, or the document): no row here has it
-            return TextField::build(
-                f,
-                reg,
-                Some(&TextVals::from_rows(vec![None; self.rows as usize])),
-                self.rows,
-            );
+            return TextField::build_to(f, reg, self.rows, &|_| Ok(None), &self.storage, &path);
         }
-        let mut rows = Vec::with_capacity(self.rows as usize);
-        for r in 0..self.rows {
+        let get = |r: u32| -> EsResult<Option<Vec<String>>> {
             let mut values = self.text_values(&f.source_path, r)?;
             // values other fields copy into this one
             for source in &f.copy_from {
@@ -1089,18 +1078,16 @@ impl Seg {
                     values.get_or_insert_with(Vec::new).extend(more);
                 }
             }
-            rows.push(values);
-        }
-        let vals = TextVals::from_rows(rows);
-        TextField::build(f, reg, Some(&vals), self.rows)
+            Ok(values)
+        };
+        TextField::build_to(f, reg, self.rows, &get, &self.storage, &path)
     }
 
     /// Build and save field text indices ahead of time (without putting them into the cache).
     pub fn prebuild_text(&self, fields: &[FieldDef], reg: &Registry) -> EsResult<()> {
         for f in fields {
             if self.storage.size(&self.text_path(f.col)).is_err() {
-                let t = self.build_text(f, reg)?;
-                self.save_text(f.col, &t)?;
+                self.build_text(f, reg)?;
             }
         }
         Ok(())
@@ -1189,6 +1176,46 @@ fn over_pending_budget(w: &ShardWrite) -> bool {
             && PENDING_TOTAL.load(Ordering::Relaxed) > PENDING_BUDGET.load(Ordering::Relaxed))
 }
 
+/// The current version of a document: the buffer's record (buffered writes, deletes) or, failing that, the live row
+/// with the highest seq_no among the given segments. Rows of documents written over later and not yet marked deleted
+/// have lower seq_nos, so they never win.
+fn lookup_in<'a>(
+    ids: &HashMap<Box<str>, IdEntry>,
+    segs: impl Iterator<Item = &'a SegState>,
+    id: &str,
+) -> Option<IdEntry> {
+    if let Some(e) = ids.get(id) {
+        return Some(*e);
+    }
+    let mut best: Option<IdEntry> = None;
+    for st in segs {
+        if let Some(r) = st.seg.idt.row_of(id) {
+            if st.live(r) {
+                let (version, seq_no) = st.seg.idt.ver(r);
+                if best.is_none_or(|b| seq_no > b.seq_no) {
+                    best = Some(IdEntry {
+                        version,
+                        seq_no,
+                        loc: Some(Loc::Seg(st.seg.id, r)),
+                    });
+                }
+            }
+        }
+    }
+    best
+}
+
+impl Shard {
+    /// [`lookup_in`] over the written-out and the published segments of the shard.
+    fn lookup(&self, w: &ShardWrite, id: &str) -> Option<IdEntry> {
+        if let Some(e) = w.ids.get(id) {
+            return Some(*e);
+        }
+        let snap = self.snapshot();
+        lookup_in(&w.ids, w.flushed.iter().chain(snap.segs.iter()), id)
+    }
+}
+
 impl ShardWrite {
     fn sync_pending(&mut self) {
         if self.pending_bytes >= self.accounted {
@@ -1213,6 +1240,8 @@ pub struct NewDoc {
     pub doc: ParsedDoc,
     pub create: bool,
     pub if_seq: Option<(u64, u64)>,
+    /// the `_id` was generated for this write: no earlier version can exist, so none is looked up
+    pub auto_id: bool,
 }
 
 pub struct ShardWrite {
@@ -2756,7 +2785,7 @@ impl Index {
             .write
             .lock()
             .map_err(|_| EsError::new(500, "exception", "shard lock"))?;
-        let (w, out) = self.index_locked(w, sh, id, source, doc, create, if_seq);
+        let (w, out) = self.index_locked(w, sh, id, source, doc, create, if_seq, false);
         let out = out?;
         self.after_insert(shard, w)?;
         Ok(out)
@@ -2787,7 +2816,7 @@ impl Index {
                 }
             };
             for (i, d) in group {
-                let (w2, r) = self.index_locked(w, sh as u32, d.id, d.source, d.doc, d.create, d.if_seq);
+                let (w2, r) = self.index_locked(w, sh as u32, d.id, d.source, d.doc, d.create, d.if_seq, d.auto_id);
                 w = w2;
                 out[i] = Some(r);
                 if over_pending_budget(&w) {
@@ -2835,8 +2864,13 @@ impl Index {
         doc: ParsedDoc,
         create: bool,
         if_seq: Option<(u64, u64)>,
+        auto_id: bool,
     ) -> (std::sync::MutexGuard<'g, ShardWrite>, EsResult<OpOutcome>) {
-        let prev = w.ids.get(id.as_str()).copied();
+        let prev = if auto_id {
+            None
+        } else {
+            self.shards[sh as usize].lookup(&w, id.as_str())
+        };
         if let Err(e) = check_cas(&id, prev.as_ref(), if_seq) {
             return (w, Err(e));
         }
@@ -2915,7 +2949,7 @@ impl Index {
             .write
             .lock()
             .map_err(|_| EsError::new(500, "exception", "shard lock"))?;
-        let prev = w.ids.get(id).copied();
+        let prev = shard.lookup(&w, id);
         check_cas(id, prev.as_ref(), if_seq)?;
         let seq_no = w.next_seq;
         w.next_seq += 1;
@@ -2961,7 +2995,7 @@ impl Index {
     pub fn get_routing(&self, id: &str, routing: Option<&str>) -> Option<Arc<str>> {
         let shard = &self.shards[self.shard_of(id, routing) as usize];
         let w = shard.write.lock().ok()?;
-        match w.ids.get(id).copied()? {
+        match shard.lookup(&w, id)? {
             IdEntry {
                 loc: Some(Loc::Pending(i)),
                 ..
@@ -2990,7 +3024,7 @@ impl Index {
                 .write
                 .lock()
                 .map_err(|_| EsError::new(500, "exception", "shard lock"))?;
-            match w.ids.get(id).copied() {
+            match shard.lookup(&w, id) {
                 None | Some(IdEntry { loc: None, .. }) => return Ok(None),
                 Some(IdEntry {
                     loc: Some(Loc::Pending(i)),
@@ -3018,9 +3052,9 @@ impl Index {
         }
         let snap = shard.snapshot();
         for st in &snap.segs {
-            if let Some(&r) = st.seg.id_map.get(id) {
+            if let Some(r) = st.seg.idt.row_of(id) {
                 if st.live(r) {
-                    let (version, seq_no) = st.seg.vers.get(r as usize).copied().unwrap_or((1, 0));
+                    let (version, seq_no) = st.seg.idt.ver(r);
                     return Ok(Some((st.seg.source(r)?, seq_no, version)));
                 }
             }
@@ -3062,16 +3096,12 @@ impl Index {
         let Some((seg_id, seg, order)) = built else {
             return Ok(());
         };
-        for (row, pi) in order.iter().enumerate() {
+        // the written documents are found in the segment from now on: their buffer records go (the map holds only
+        // the buffer and deletes, not every document of the shard)
+        let _ = seg_id;
+        for pi in order.iter() {
             let p = &pending[keep[*pi]];
-            w.ids.insert(
-                p.id.clone().into_boxed_str(),
-                IdEntry {
-                    version: p.version,
-                    seq_no: p.seq_no,
-                    loc: Some(Loc::Seg(seg_id, row as u32)),
-                },
-            );
+            w.ids.remove(p.id.as_str());
         }
         w.flushed.push(SegState {
             seg: Arc::new(seg),
@@ -3129,14 +3159,7 @@ impl Index {
                     let p = &pending[i];
                     let n = start + i as u32;
                     if matches!(w.ids.get(p.id.as_str()), Some(IdEntry { loc: Some(Loc::Pending(j)), .. }) if *j == n) {
-                        w.ids.insert(
-                            p.id.clone().into_boxed_str(),
-                            IdEntry {
-                                version: p.version,
-                                seq_no: p.seq_no,
-                                loc: Some(Loc::Seg(seg_id, row as u32)),
-                            },
-                        );
+                        w.ids.remove(p.id.as_str());
                     } else {
                         // overwritten or deleted while the segment was built
                         w.pending_deletes.push((seg_id, row as u32));
@@ -3336,13 +3359,24 @@ impl Index {
                 compression: Compression::Lz4,
             },
         )?;
+        // the ids and versions of the source segments, read once (nested tables have none)
+        let (src_ids, src_vers) = if child.is_some() {
+            (Vec::new(), Vec::new())
+        } else {
+            let mut a = Vec::with_capacity(segs.len());
+            let mut b = Vec::with_capacity(segs.len());
+            for st in segs {
+                a.push(st.seg.idt.all_ids()?);
+                b.push(st.seg.idt.all_vers()?);
+            }
+            (a, b)
+        };
         let mut ids = StrVec::with_capacity(n, n * 16);
         for &(si, r) in rows {
             ids.push(
-                segs[si as usize]
-                    .seg
-                    .ids
-                    .get(r as usize)
+                src_ids
+                    .get(si as usize)
+                    .and_then(|v| v.get(r as usize))
                     .map_or(&b""[..], |id| id.as_bytes()),
             );
         }
@@ -3534,24 +3568,27 @@ impl Index {
             }
         }
         // (nested objects have neither an `_id` nor a version of their own)
-        let ids_vec: Vec<Box<str>> = match &child {
-            Some(_) => Vec::new(),
-            None => rows
-                .iter()
-                .map(|&(si, r)| segs[si as usize].seg.ids[r as usize].clone())
-                .collect(),
-        };
-        let vers: Vec<(u64, u64)> = match &child {
-            Some(_) => Vec::new(),
-            None => rows
-                .iter()
-                .map(|&(si, r)| segs[si as usize].seg.vers.get(r as usize).copied().unwrap_or((1, 0)))
-                .collect(),
+        let idt = match &child {
+            Some(_) => crate::idtable::IdTable::empty(),
+            None => {
+                let ids_vec: Vec<Box<str>> = rows
+                    .iter()
+                    .map(|&(si, r)| src_ids[si as usize].get(r as usize).cloned().unwrap_or_default())
+                    .collect();
+                drop(src_ids);
+                let vers: Vec<(u64, u64)> = rows
+                    .iter()
+                    .map(|&(si, r)| src_vers[si as usize].get(r as usize).copied().unwrap_or((1, 0)))
+                    .collect();
+                drop(src_vers);
+                crate::idtable::write(&*self.storage, &file("ids"), &ids_vec, &vers)?;
+                crate::idtable::IdTable::open(self.storage.clone(), &file("ids"))?
+            }
         };
         let meta = SegMeta {
             rows: n as u32,
-            ids: ids_vec.clone(),
-            vers: vers.clone(),
+            ids: Vec::new(),
+            vers: Vec::new(),
             src_blocks: src_blocks.clone(),
             ignored: ignored.clone(),
             shapes: shapes.clone(),
@@ -3561,16 +3598,13 @@ impl Index {
         mw.write_all(&mb)?;
         mw.finish()?;
         let reader = SegmentReader::open(self.storage.clone(), &file("seg"), self.cache.clone())?;
-        let id_map = ids_vec.iter().enumerate().map(|(r, s)| (s.clone(), r as u32)).collect();
         seg_opened(base, child.as_ref());
         Ok(Seg {
             id: seg_id,
             base: base.to_string(),
-            vers,
             rows: n as u32,
             reader,
-            ids: ids_vec,
-            id_map,
+            idt,
             src_blocks,
             src_path,
             ignored,
@@ -3842,19 +3876,19 @@ impl Index {
         }
         let reader = SegmentReader::open(self.storage.clone(), &file("seg"), self.cache.clone())?;
         // (nested objects have neither an `_id` nor a version of their own)
-        let ids_vec: Vec<Box<str>> = match &child {
-            Some(_) => Vec::new(),
-            None => order.iter().map(|&i| docs[i].id.clone().into_boxed_str()).collect(),
-        };
-        let id_map = ids_vec.iter().enumerate().map(|(r, s)| (s.clone(), r as u32)).collect();
-        let vers: Vec<(u64, u64)> = match &child {
-            Some(_) => Vec::new(),
-            None => order.iter().map(|&i| (docs[i].version, docs[i].seq_no)).collect(),
+        let idt = match &child {
+            Some(_) => crate::idtable::IdTable::empty(),
+            None => {
+                let ids_vec: Vec<Box<str>> = order.iter().map(|&i| docs[i].id.clone().into_boxed_str()).collect();
+                let vers: Vec<(u64, u64)> = order.iter().map(|&i| (docs[i].version, docs[i].seq_no)).collect();
+                crate::idtable::write(&*self.storage, &file("ids"), &ids_vec, &vers)?;
+                crate::idtable::IdTable::open(self.storage.clone(), &file("ids"))?
+            }
         };
         let meta = SegMeta {
             rows: n as u32,
-            ids: ids_vec.clone(),
-            vers: vers.clone(),
+            ids: Vec::new(),
+            vers: Vec::new(),
             src_blocks: src_blocks.clone(),
             ignored: ignored.clone(),
             shapes: shapes.clone(),
@@ -3867,11 +3901,9 @@ impl Index {
         let seg = Seg {
             id: seg_id,
             base: base.to_string(),
-            vers,
             rows: n as u32,
             reader,
-            ids: ids_vec,
-            id_map,
+            idt,
             src_blocks,
             src_path,
             ignored,
@@ -3890,6 +3922,15 @@ impl Index {
     /// Merge the segments of each shard into at most `max` (documents are rebuilt from `_source`).
     pub fn force_merge(&self, max: usize) -> EsResult<()> {
         self.force_merge_shards(max, &|_| true)
+    }
+
+    /// `_forcemerge` without `max_num_segments`: publishes the buffers, then merges what the merge policy asks for.
+    pub fn merge_as_needed(&self) -> EsResult<()> {
+        self.refresh()?;
+        for shard in &self.shards {
+            while self.merge_once(shard.id, &|| true)? {}
+        }
+        Ok(())
     }
 
     /// Merge of selected shards only (in a cluster — the primary copies of this node).
@@ -3943,16 +3984,8 @@ impl Index {
             if !seg.nested.is_empty() {
                 crate::nested::prebuild_text(self, seg)?;
             }
-            let res: Vec<EsResult<()>> = {
-                use rayon::prelude::*;
-                fields
-                    .par_iter()
-                    .map(|f| seg.prebuild_text(std::slice::from_ref(f), &self.analyzers))
-                    .collect()
-            };
-            for r in res {
-                r?;
-            }
+            // one field at a time: each build is parallel inside and holds a bounded amount of postings
+            seg.prebuild_text(&fields, &self.analyzers)?;
         }
         Ok(merged)
     }
@@ -3998,14 +4031,10 @@ impl Index {
             }
             let mut moved: HashMap<(u64, u32), u32> = HashMap::new();
             if !gone.is_empty() {
-                let row_of: HashMap<&str, u32> = seg.ids.iter().enumerate().map(|(r, id)| (&**id, r as u32)).collect();
                 for (s, row, published) in gone {
-                    let new_row = s
-                        .seg
-                        .ids
-                        .get(row as usize)
-                        .and_then(|id| row_of.get(&**id))
-                        .copied()
+                    let new_row = seg
+                        .idt
+                        .row_of(&s.seg.idt.id(row))
                         .ok_or_else(|| {
                             EsError::new(500, "exception", "merge: a deleted row is not in the merged segment")
                         })?;
@@ -4021,11 +4050,17 @@ impl Index {
                     *d = (seg_id, *new_row);
                 }
             }
-            for (row, id) in seg.ids.iter().enumerate() {
-                if let Some(e) = w.ids.get_mut(id) {
-                    if matches!(e.loc, Some(Loc::Seg(s, _)) if source_ids.contains(&s)) {
-                        e.loc = Some(Loc::Seg(seg_id, row as u32));
-                    }
+            // (the map holds no locations in segments any more, only buffered writes and deletes)
+            let moved_ids: Vec<Box<str>> = w
+                .ids
+                .iter()
+                .filter(|(_, e)| matches!(e.loc, Some(Loc::Seg(s, _)) if source_ids.contains(&s)))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for id in moved_ids {
+                let row = seg.idt.row_of(&id);
+                if let Some(e) = w.ids.get_mut(&id) {
+                    e.loc = row.map(|r| Loc::Seg(seg_id, r));
                 }
             }
         }
@@ -4539,12 +4574,12 @@ impl Index {
     }
 
     /// Open a segment from files in local storage (after download).
-    pub fn open_segment(&self, id: u64, base: &str) -> EsResult<(Seg, Vec<(u64, u64)>)> {
+    pub fn open_segment(&self, id: u64, base: &str) -> EsResult<Seg> {
         self.open_rows(id, base, None)
     }
 
     /// Opens a segment, or (`child`) a table of nested objects of one, with the tables of its own.
-    fn open_rows(&self, id: u64, base: &str, child: Option<ChildOf>) -> EsResult<(Seg, Vec<(u64, u64)>)> {
+    fn open_rows(&self, id: u64, base: &str, child: Option<ChildOf>) -> EsResult<Seg> {
         let file = |ext: &str| seg_file(base, child.as_ref(), ext);
         let raw = self
             .storage
@@ -4559,21 +4594,25 @@ impl Index {
                 path: dir.path.clone(),
                 tag: dir.tag.clone(),
             };
-            let seg = Arc::new(self.open_rows(id, base, Some(of))?.0);
+            let seg = Arc::new(self.open_rows(id, base, Some(of))?);
             nested.push(NestedTable { dir, seg });
         }
         let reader = SegmentReader::open(self.storage.clone(), &file("seg"), self.cache.clone())?;
-        let id_map = m.ids.iter().enumerate().map(|(r, s)| (s.clone(), r as u32)).collect();
-        let vers = m.vers.clone();
+        // segments written before the id file keep the ids in the meta file
+        let idt = if child.is_some() {
+            crate::idtable::IdTable::empty()
+        } else if !m.ids.is_empty() || !self.storage.exists(&file("ids"))? {
+            crate::idtable::IdTable::mem(m.ids, m.vers)
+        } else {
+            crate::idtable::IdTable::open(self.storage.clone(), &file("ids"))?
+        };
         seg_opened(base, child.as_ref());
         let seg = Seg {
             id,
             base: base.to_string(),
-            vers: m.vers,
             rows: m.rows,
             reader,
-            ids: m.ids,
-            id_map,
+            idt,
             src_blocks: m.src_blocks,
             src_path: file("src"),
             ignored: m.ignored,
@@ -4586,7 +4625,7 @@ impl Index {
             storage: self.storage.clone(),
             cache: self.cache.clone(),
         };
-        Ok((seg, vers))
+        Ok(seg)
     }
 
     /// Published segments of a shard (for upload to storage and the manifest).
@@ -4668,24 +4707,11 @@ impl Index {
         let sh = &self.shards[shard as usize];
         let mut w = sh.lock_settled()?;
         let mut states = Vec::new();
-        let mut ids: HashMap<Box<str>, IdEntry> = HashMap::new();
+        // the documents of the installed segments are found there: the map starts empty
+        let ids: HashMap<Box<str>, IdEntry> = HashMap::new();
         let mut max_id = 0u64;
         for (seg, del) in segs {
             max_id = max_id.max(seg.id);
-            for (r, id) in seg.ids.iter().enumerate() {
-                if del.as_ref().is_some_and(|d| d.contains(r as u32)) {
-                    continue;
-                }
-                let (version, seq_no) = seg.vers.get(r).copied().unwrap_or((1, 0));
-                ids.insert(
-                    id.clone(),
-                    IdEntry {
-                        version,
-                        seq_no,
-                        loc: Some(Loc::Seg(seg.id, r as u32)),
-                    },
-                );
-            }
             states.push(SegState {
                 seg,
                 deletes: del.map(Arc::new),
@@ -4711,12 +4737,12 @@ impl Index {
         let in_keep: std::collections::HashSet<String> = keep.iter().map(|p| p.id.clone()).collect();
         let mut revived: Vec<PendingDoc> = Vec::new();
         for seg in &local {
-            for (r, id) in seg.ids.iter().enumerate() {
-                let live = matches!(w.ids.get(id), Some(IdEntry { loc: Some(Loc::Seg(s, rr)), seq_no, .. }) if *s == seg.id && *rr == r as u32 && *seq_no > upto);
+            for (r, id) in seg.idt.all_ids()?.iter().enumerate() {
+                let live = matches!(sh.lookup(&w, id), Some(IdEntry { loc: Some(Loc::Seg(s, rr)), seq_no, .. }) if s == seg.id && rr == r as u32 && seq_no > upto);
                 if !live || in_keep.contains(id.as_ref()) {
                     continue;
                 }
-                let (version, seq_no) = seg.vers.get(r).copied().unwrap_or((1, 0));
+                let (version, seq_no) = seg.idt.ver(r as u32);
                 let source = seg.source(r as u32)?;
                 let v: J = serde_json::from_slice(&source).map_err(|e| EsError::document_parsing(e.to_string()))?;
                 let doc = self.parse_doc(&v)?;
@@ -4751,7 +4777,7 @@ impl Index {
             if let Some(IdEntry {
                 loc: Some(Loc::Seg(s, r)),
                 ..
-            }) = w.ids.get(&k).copied()
+            }) = lookup_in(&w.ids, states.iter(), &k)
             {
                 w.pending_deletes.push((s, r));
             }
@@ -4761,7 +4787,7 @@ impl Index {
             if let Some(IdEntry {
                 loc: Some(Loc::Seg(s, r)),
                 ..
-            }) = w.ids.get(p.id.as_str()).copied()
+            }) = lookup_in(&w.ids, states.iter(), p.id.as_str())
             {
                 w.pending_deletes.push((s, r));
             }
@@ -4818,13 +4844,14 @@ impl Index {
                 let mut doc = self.parse_doc(&v)?;
                 doc.routing = routing;
                 let mut w = sh.lock_settled()?;
-                if w.ids.get(id.as_str()).is_some_and(|e| e.seq_no >= *seq_no) {
+                let prev = sh.lookup(&w, id.as_str());
+                if prev.is_some_and(|e| e.seq_no >= *seq_no) {
                     return Ok(()); // a stale (retried or reordered) operation: the newer one stays, as in ES
                 }
                 if let Some(IdEntry {
                     loc: Some(Loc::Seg(s, r)),
                     ..
-                }) = w.ids.get(id.as_str()).copied()
+                }) = prev
                 {
                     w.pending_deletes.push((s, r));
                 }
@@ -4857,13 +4884,14 @@ impl Index {
             }
             ReplicaOp::Delete { id, seq_no, version } => {
                 let mut w = sh.lock_settled()?;
-                if w.ids.get(id.as_str()).is_some_and(|e| e.seq_no >= *seq_no) {
+                let prev = sh.lookup(&w, id.as_str());
+                if prev.is_some_and(|e| e.seq_no >= *seq_no) {
                     return Ok(()); // a stale (retried or reordered) operation: the newer one stays, as in ES
                 }
                 if let Some(IdEntry {
                     loc: Some(Loc::Seg(s, r)),
                     ..
-                }) = w.ids.get(id.as_str()).copied()
+                }) = prev
                 {
                     w.pending_deletes.push((s, r));
                 }
@@ -4934,7 +4962,7 @@ impl Index {
                     ),
                     None => None,
                 };
-                segs.push((Arc::new(self.open_segment(f.id, &f.base)?.0), del));
+                segs.push((Arc::new(self.open_segment(f.id, &f.base)?), del));
             }
             self.install_shared_segments(sh, segs, m["seq"].as_u64().unwrap_or(0))?;
         }

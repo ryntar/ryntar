@@ -1500,7 +1500,7 @@ impl Node {
             };
             let seg = match current.get(&f.id) {
                 Some(s) => s.clone(),
-                None => Arc::new(index.open_segment(f.id, &f.base)?.0),
+                None => Arc::new(index.open_segment(f.id, &f.base)?),
             };
             out.push((seg, del));
         }

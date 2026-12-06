@@ -2325,7 +2325,7 @@ impl<'a> ShardCtx<'a> {
                 }
                 let mut docs = RoaringBitmap::new();
                 for id in ids {
-                    if let Some(&r) = st.seg.id_map.get(id.as_str()) {
+                    if let Some(r) = st.seg.idt.row_of(id.as_str()) {
                         if st.live(r) {
                             docs.insert(r);
                         }
@@ -3036,7 +3036,7 @@ impl<'a> ShardCtx<'a> {
         let lookup = |ids: &mut dyn Iterator<Item = String>| {
             let mut docs = RoaringBitmap::new();
             for id in ids {
-                if let Some(&r) = st.seg.id_map.get(id.as_str()) {
+                if let Some(r) = st.seg.idt.row_of(id.as_str()) {
                     if st.live(r) {
                         docs.insert(r);
                     }
@@ -3061,7 +3061,8 @@ impl<'a> ShardCtx<'a> {
             Q::Prefix { field, value, boost } if field == ID => {
                 let docs = RoaringBitmap::from_sorted_iter(
                     st.seg
-                        .ids
+                        .idt
+                        .all_ids()?
                         .iter()
                         .enumerate()
                         .filter(|(r, id)| id.starts_with(value.as_str()) && st.live(*r as u32))
@@ -3940,8 +3941,9 @@ impl<'a> ShardCtx<'a> {
             for st in &self.snap.segs {
                 tfs.push(st.seg.text_field(f, &self.index.analyzers)?);
             }
+            let dicts = tfs.iter().map(|tf| tf.terms()).collect::<EsResult<Vec<_>>>()?;
             let terms = Self::fuzzy_terms(
-                tfs.iter().map(|tf| tf.terms.as_slice()),
+                dicts.iter().map(|d| d.as_slice()),
                 term,
                 edits,
                 prefix,
@@ -4094,7 +4096,8 @@ impl<'a> ShardCtx<'a> {
         if f.ty.is_text() {
             let tf = st.seg.text_field(f, &self.index.analyzers)?;
             let mut docs = RoaringBitmap::new();
-            for ti in m.matches(&tf.terms) {
+            let terms = tf.terms()?;
+            for ti in m.matches(&terms) {
                 for d in &tf.posting(ti).docs {
                     if st.live(*d) {
                         docs.insert(*d);
@@ -4368,7 +4371,7 @@ impl<'a> ShardCtx<'a> {
                 tfs.push(s.seg.text_field(f, &self.index.analyzers)?);
             }
             // the first `max_exp` distinct terms with the prefix, in dictionary order across the segments
-            let mut terms: Vec<&str> = Vec::new();
+            let mut terms: Vec<String> = Vec::new();
             for t in &tfs {
                 terms.extend(t.prefix(&last.term).take(max_exp).map(|(_, s)| s));
             }
@@ -4972,7 +4975,8 @@ pub fn highlight_terms(q: &Q, field: &str, ctx: &ShardCtx<'_>, out: &mut Vec<Str
             if let Some(fd) = ctx.mapping.get(field).filter(|fd| fd.ty.is_text()) {
                 for st in &ctx.snap.segs {
                     let tf = st.seg.text_field(fd, &ctx.index.analyzers)?;
-                    out.extend(matcher.matches(&tf.terms).take(1024).map(|i| tf.terms[i].clone()));
+                    let terms = tf.terms()?;
+                    out.extend(matcher.matches(&terms).take(1024).map(|i| terms[i].clone()));
                 }
             }
         }

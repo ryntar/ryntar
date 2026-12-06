@@ -3247,7 +3247,7 @@ pub(crate) fn fetch_in(
         if let Some(level) = nest {
             level.identity(st, c.row, &mut h)?;
         } else if req.stored != Stored::Nothing {
-            h.insert("_id".into(), J::String(st.seg.ids[c.row as usize].to_string()));
+            h.insert("_id".into(), J::String(st.seg.idt.id(c.row).to_string()));
         }
         let routing = if nest.is_none() {
             st.seg.routing.get(&c.row).cloned()
@@ -3257,7 +3257,7 @@ pub(crate) fn fetch_in(
         if req.version || req.seq_no {
             let (version, seq) = match nest {
                 Some(level) => level.version(st, c.row),
-                None => st.seg.vers.get(c.row as usize).copied().unwrap_or((1, 0)),
+                None => st.seg.idt.ver(c.row),
             };
             if req.version {
                 h.insert("_version".into(), json!(version));

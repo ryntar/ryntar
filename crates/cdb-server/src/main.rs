@@ -31,6 +31,7 @@ mod hitfields;
 mod hll;
 mod hll_tables;
 mod http;
+mod idtable;
 mod ilm;
 mod ilmrun;
 mod index;

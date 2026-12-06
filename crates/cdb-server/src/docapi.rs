@@ -725,8 +725,8 @@ pub fn termvectors(srv: &Server, req: &Request, index: &str, id: Option<&str>) -
                     doc_count += tf.doc_count;
                     sum_ttf += tf.sum_ttf;
                     if field_stats {
-                        for t in &tf.terms {
-                            sum_df += tf.term(t).map_or(0, |p| p.docs.len() as u64);
+                        for i in 0..tf.term_count() {
+                            sum_df += tf.try_posting(i)?.docs.len() as u64;
                         }
                     }
                     if term_stats {

@@ -2962,12 +2962,13 @@ fn ignored_column(st: &SegState) -> (Arc<Dv>, Arc<crate::index::MultiCol>) {
 /// A keyword column of the `_id`s of a segment.
 fn id_column(st: &SegState) -> (Arc<Dv>, Arc<crate::index::MultiCol>) {
     let rows = st.seg.rows as usize;
-    let mut order: Vec<u32> = (0..rows as u32).collect();
-    order.sort_by(|a, b| st.seg.ids[*a as usize].cmp(&st.seg.ids[*b as usize]));
+    let all = st.seg.idt.all_ids().unwrap_or_default();
+    let mut order: Vec<u32> = (0..rows.min(all.len()) as u32).collect();
+    order.sort_by(|a, b| all[*a as usize].cmp(&all[*b as usize]));
     let mut codes = vec![0u32; rows];
     let mut dict: Vec<Arc<str>> = Vec::with_capacity(rows);
     for r in order {
-        let id = &st.seg.ids[r as usize];
+        let id = &all[r as usize];
         if dict.last().is_none_or(|d| **d != **id) {
             dict.push(Arc::from(&**id));
         }
@@ -4043,7 +4044,7 @@ fn collect_top(
                 crate::search::filter_source(&src, source).unwrap_or(J::Null)
             }
         };
-        (st.seg.ids[row as usize].to_string(), J::Null, src)
+        (st.seg.idt.id(row).to_string(), J::Null, src)
     };
     let mut extra = Map::new();
     if let Some(m) = more {
@@ -4056,7 +4057,7 @@ fn collect_top(
             extra.insert("_id".into(), J::Null);
         }
         if m.version || m.seq_no {
-            let (version, seq) = st.seg.vers.get(row as usize).copied().unwrap_or((1, 0));
+            let (version, seq) = st.seg.idt.ver(row);
             if m.version {
                 extra.insert("_version".into(), json!(version));
             }
@@ -4827,7 +4828,7 @@ fn collect_primary(
                 src,
                 score,
                 ctx.index.name.clone(),
-                st.seg.ids[r].to_string(),
+                st.seg.idt.id(r as u32).to_string(),
                 J::Null,
             ));
             if list.len() > (from + size) * 4 + 64 {

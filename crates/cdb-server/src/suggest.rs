@@ -335,7 +335,7 @@ fn term(text: &str, t: &J, targets: &[crate::search::Target]) -> EsResult<Vec<J>
         let word: Vec<char> = tok.term.chars().collect();
         let mut own = 0u64;
         for (st, tf) in &segs {
-            if let Ok(i) = tf.terms.binary_search_by(|x| x.as_bytes().cmp(tok.term.as_bytes())) {
+            if let Some(i) = tf.find(&tok.term)? {
                 own += live_freq(i, st, tf)?;
             }
         }
@@ -357,7 +357,7 @@ fn term(text: &str, t: &J, targets: &[crate::search::Target]) -> EsResult<Vec<J>
                     if c.len().abs_diff(word.len()) > max_edits || c.len() < prefix_len {
                         continue;
                     }
-                    if !cands.contains_key(cand) {
+                    if !cands.contains_key(&cand) {
                         let ed = edits(&word, &c);
                         if ed == 0 || ed > max_edits {
                             continue;

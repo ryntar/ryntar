@@ -786,7 +786,7 @@ impl HitLevel<'_, '_> {
             return (1, 0);
         };
         let doc = t.dir.root.get(row as usize).copied().unwrap_or(0);
-        root.seg.vers.get(doc as usize).copied().unwrap_or((1, 0))
+        root.seg.idt.ver(doc)
     }
 
     /// The object put back at its path: `{"a": {"c": object}}` for the path `a.c`.
@@ -827,7 +827,7 @@ pub(crate) fn identity(ctx: &ShardCtx<'_>, st: &SegState, row: u32) -> EsResult<
         .position(|t| Arc::ptr_eq(&t.seg, &st.seg))
         .ok_or_else(lost)?;
     let mut row = row;
-    let id = root.seg.ids[tables[ti].dir.root[row as usize] as usize].to_string();
+    let id = root.seg.idt.id(tables[ti].dir.root[row as usize]).to_string();
     // from the object up to the document
     let mut nested = J::Null;
     loop {
@@ -1575,7 +1575,7 @@ mod tests {
         assert_eq!(
             root.file_suffixes(),
             [
-                "seg", "src", "meta", "n0seg", "n0src", "n0meta", "n1seg", "n1src", "n1meta", "n2seg", "n2src",
+                "seg", "src", "meta", "ids", "n0seg", "n0src", "n0meta", "n1seg", "n1src", "n1meta", "n2seg", "n2src",
                 "n2meta"
             ]
         );
@@ -1618,7 +1618,7 @@ mod tests {
         assert!(join_rows(&segs[0].0, 1, Some("a")).is_err());
 
         // opened again from its files, the segment has the same tables
-        let (again, _) = idx.open_segment(segs[0].0.id, &segs[0].0.base).expect("open");
+        let again = idx.open_segment(segs[0].0.id, &segs[0].0.base).expect("open");
         assert_eq!(tables(&again, &cols), merged);
         assert_eq!(&*again.nested[0].seg.source(0).unwrap(), br#"{"k":"a2"}"#);
         drop(again);

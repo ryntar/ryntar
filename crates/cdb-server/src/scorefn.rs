@@ -604,7 +604,7 @@ impl Bound<'_> {
                 }
             },
             Bound::Random(seed) => {
-                let h = crate::util::murmur3_x86_32(st.seg.ids[row as usize].as_bytes(), *seed) as u32;
+                let h = crate::util::murmur3_x86_32(st.seg.idt.id(row).as_bytes(), *seed) as u32;
                 h as f64 / (u32::MAX as f64 + 1.0)
             }
             Bound::DecayNum {
@@ -965,7 +965,7 @@ pub fn eval_pinned(ctx: &ShardCtx<'_>, ids: &[String], organic: &Q, st: &SegStat
     }
     let mut score = f32::MAX;
     for id in ids {
-        if let Some(&row) = st.seg.id_map.get(id.as_str()) {
+        if let Some(row) = st.seg.idt.row_of(id.as_str()) {
             if st.live(row) {
                 res.docs.insert(row);
                 if let Some(s) = res.scores.as_mut() {

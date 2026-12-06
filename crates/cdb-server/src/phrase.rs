@@ -46,7 +46,8 @@ impl Dict {
             for st in &tg.snap.segs {
                 max_doc += (0..st.seg.rows).filter(|r| st.live(*r)).count() as u64;
                 let tf = st.seg.text_field(f, &tg.index.analyzers)?;
-                for (i, term) in tf.terms.iter().enumerate() {
+                let dict = tf.terms()?;
+                for (i, term) in dict.iter().enumerate() {
                     let p = tf.try_posting(i)?;
                     let (mut df, mut ttf) = (0u64, 0u64);
                     for (d, fr) in p.docs.iter().zip(&p.freqs) {
