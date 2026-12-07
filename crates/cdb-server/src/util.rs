@@ -89,17 +89,31 @@ pub fn now_ms() -> u128 {
         .unwrap_or(0)
 }
 
-/// ES-style identifier (20 base64url characters).
+/// ES-style identifier (20 base64url characters): five bytes drawn once per process, the time in milliseconds
+/// and a counter. Identifiers generated one after another differ in their last characters only, so the id file
+/// of a segment (front-coded in row order) stores a few bytes for each; a hash of every identifier in its place
+/// cost five incompressible bytes per document.
 pub fn new_id() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
+    static NODE: std::sync::OnceLock<[u8; 5]> = std::sync::OnceLock::new();
+    let node = NODE.get_or_init(|| {
+        let ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let here = &SEQ as *const AtomicU64 as u64;
+        let h = cdb_common::hash::hash_u64(ns ^ ((std::process::id() as u64) << 32) ^ here.rotate_left(17));
+        let mut b = [0u8; 5];
+        b.copy_from_slice(&h.to_be_bytes()[..5]);
+        b
+    });
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let t = now_ms() as u64;
-    let h = cdb_common::hash::hash_u64(t ^ (seq << 20) ^ std::process::id() as u64);
     let mut bytes = Vec::with_capacity(15);
+    bytes.extend_from_slice(node);
     bytes.extend_from_slice(&t.to_be_bytes()[2..]);
     bytes.extend_from_slice(&(seq as u32).to_be_bytes());
-    bytes.extend_from_slice(&h.to_be_bytes()[..5]);
     const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::with_capacity(20);
     for c in bytes.chunks(3) {

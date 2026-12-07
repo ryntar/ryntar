@@ -1467,8 +1467,15 @@ fn inflight_cap() -> usize {
     rayon::current_num_threads().max(4)
 }
 
-/// Threads of the pool one segment build runs in.
-const BUILD_THREADS: usize = 3;
+/// Threads of the pool one segment build runs in (`RYNTAR_BUILD_THREADS`).
+fn build_threads() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| env_count("RYNTAR_BUILD_THREADS").unwrap_or(3))
+}
+
+fn env_count(name: &str) -> Option<usize> {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).filter(|n| *n > 0)
+}
 /// Idle build pools kept for the next builds.
 static BUILD_POOLS: Mutex<Vec<rayon::ThreadPool>> = Mutex::new(Vec::new());
 
@@ -1477,11 +1484,34 @@ static BUILD_POOLS: Mutex<Vec<rayon::ThreadPool>> = Mutex::new(Vec::new());
 /// under a steady bulk stream the first build of a worker stayed under the later ones until the stream paused,
 /// its batch held in memory and unpublished all that time.
 fn in_build_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    // builds at once (`RYNTAR_BUILD_SLOTS`): each holds the term maps of its text fields in memory
+    let slots = BUILD_SLOTS.get_or_init(|| {
+        let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+        // (measured on pmc, 10 cores: 4 builds at once load in 239 s with a peak footprint of 4.4 GB, 6 in
+        // 207 s with 5.2 GB, unbounded in 201 s with 8.5 GB)
+        let n = env_count("RYNTAR_BUILD_SLOTS").unwrap_or((cores * 3).div_ceil(5).max(2));
+        (Mutex::new(n), std::sync::Condvar::new())
+    });
+    {
+        let mut free = slots.0.lock().unwrap_or_else(|p| p.into_inner());
+        while *free == 0 {
+            free = slots.1.wait(free).unwrap_or_else(|p| p.into_inner());
+        }
+        *free -= 1;
+    }
+    struct Slot<'a>(&'a (Mutex<usize>, std::sync::Condvar));
+    impl Drop for Slot<'_> {
+        fn drop(&mut self) {
+            *self.0 .0.lock().unwrap_or_else(|p| p.into_inner()) += 1;
+            self.0 .1.notify_one();
+        }
+    }
+    let _slot = Slot(slots);
     let cached = BUILD_POOLS.lock().ok().and_then(|mut p| p.pop());
     let pool = match cached {
         Some(p) => p,
         None => match rayon::ThreadPoolBuilder::new()
-            .num_threads(BUILD_THREADS)
+            .num_threads(build_threads())
             .thread_name(|i| format!("build-{i}"))
             .build()
         {
@@ -1492,12 +1522,12 @@ fn in_build_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     };
     let out = pool.install(f);
     if let Ok(mut p) = BUILD_POOLS.lock() {
-        if p.len() < 2 * inflight_cap() {
-            p.push(pool);
-        }
+        p.push(pool);
     }
     out
 }
+/// Segment builds that may start now (see `in_build_pool`).
+static BUILD_SLOTS: std::sync::OnceLock<(Mutex<usize>, std::sync::Condvar)> = std::sync::OnceLock::new();
 
 /// Another batch of this shard may be written out without the lock now: batches being written out hold memory
 /// too, at most twice the indexing buffer budget of the node.
@@ -1506,6 +1536,8 @@ fn inflight_room(w: &ShardWrite) -> bool {
         && INFLIGHT_TOTAL.load(Ordering::Relaxed) < inflight_cap()
         && INFLIGHT_BYTES.load(Ordering::Relaxed) / 2 < PENDING_BUDGET.load(Ordering::Relaxed)
 }
+/// An index not searched for this long is search-idle (`Index::search_idle`): 30 s, as in Elasticsearch.
+const SEARCH_IDLE_MS: u64 = 30_000;
 /// A refresh writes a buffer of less than this under the shard lock (see `refresh_shard`).
 const REFRESH_LOCKED_BYTES: usize = 4 << 20;
 
@@ -1713,6 +1745,8 @@ pub struct Index {
     cache: Arc<BlockCache>,
     /// Time of the last refresh (for refresh_interval).
     pub last_refresh: Mutex<std::time::Instant>,
+    /// when the index was last searched (or created), in milliseconds since the epoch: see `search_idle`
+    last_search: AtomicU64,
     /// The index has, or has had, a `dense_vector` field with values: `_source` is then looked at for
     /// vectors before it is returned (see `vectors::hit_source`). Never reset.
     pub has_vectors: std::sync::atomic::AtomicBool,
@@ -2046,6 +2080,7 @@ impl Index {
             storage,
             cache,
             last_refresh: Mutex::new(std::time::Instant::now()),
+            last_search: AtomicU64::new(crate::util::now_ms() as u64),
             has_vectors: std::sync::atomic::AtomicBool::new(has_vectors),
             this: std::sync::OnceLock::new(),
         })
@@ -3585,6 +3620,49 @@ impl Index {
             }
         }
         Ok(None)
+    }
+
+    /// No search has read the index for [`SEARCH_IDLE_MS`] and its `refresh_interval` is the default: as in
+    /// Elasticsearch (`index.search.idle.after`) the scheduled refreshes then stop writing the buffers out, and
+    /// the next search refreshes first. (An index that is only written to, a bulk load, would otherwise write a
+    /// small segment per shard every second.)
+    fn search_idle(&self) -> bool {
+        let last = self.last_search.load(Ordering::Relaxed);
+        (crate::util::now_ms() as u64).saturating_sub(last) > SEARCH_IDLE_MS
+            && self.settings.read().is_ok_and(|s| s.refresh_interval.is_none())
+    }
+
+    /// A search is about to read the index: an index that was search-idle is refreshed first.
+    pub fn note_search(&self) {
+        let idle = self.search_idle();
+        self.last_search.store(crate::util::now_ms() as u64, Ordering::Relaxed);
+        if idle {
+            if let Err(e) = self.refresh() {
+                cdb_common::log!(cdb_common::log::Module::Ingest, cdb_common::log::Level::Warn, "refresh of a search-idle index failed"; index = self.name.as_str(), error = e.reason.as_str());
+            }
+        }
+    }
+
+    /// The refresh of the `refresh_interval` timer. A search-idle index only publishes the segments its shards
+    /// have written out by themselves (they can be merged, and their buffers' memory is accounted for by the
+    /// flushes); once in [`SEARCH_IDLE_MS`] it is refreshed in full all the same, for the readers that do not
+    /// announce themselves through `note_search`.
+    pub fn refresh_scheduled(&self) -> EsResult<()> {
+        if !self.search_idle()
+            || self.last_refresh.lock().is_ok_and(|t| t.elapsed().as_millis() as u64 > SEARCH_IDLE_MS)
+        {
+            return self.refresh();
+        }
+        for shard in &self.shards {
+            let mut w = shard
+                .write
+                .lock()
+                .map_err(|_| EsError::new(500, "exception", "shard lock"))?;
+            if !w.flushed.is_empty() {
+                self.publish_locked(shard, &mut w)?;
+            }
+        }
+        Ok(())
     }
 
     /// Publish buffered changes of all shards (refresh).
@@ -5384,6 +5462,33 @@ mod tests {
         index.refresh().expect("refresh");
         let total: u64 = index.shards[0].write.lock().unwrap().next_seq;
         assert_eq!(index.doc_count(), total, "every document is published once the stream stopped");
+        drop(index);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The timer's refresh of an index nobody searches publishes only what the shards wrote out themselves;
+    /// the search that comes next refreshes first.
+    #[test]
+    fn scheduled_refresh_of_a_search_idle_index() {
+        let (index, dir) = plain_index("idle");
+        put_k(&index, "a", "a1");
+        index.refresh_scheduled().expect("refresh");
+        assert_eq!(index.doc_count(), 1, "searched (created) a moment ago: a full refresh");
+        index.last_search.store(0, Ordering::Relaxed);
+        put_k(&index, "b", "b1");
+        index.refresh_scheduled().expect("refresh");
+        assert_eq!(index.doc_count(), 1, "idle: the buffer stays");
+        // a batch the shard wrote out by itself is published by the timer
+        let shard = &index.shards[0];
+        index.flush_unlocked(shard, shard.write.lock().unwrap()).expect("flush");
+        put_k(&index, "c", "c1");
+        index.refresh_scheduled().expect("refresh");
+        assert_eq!(index.doc_count(), 2);
+        index.note_search();
+        assert_eq!(index.doc_count(), 3, "the search refreshed first");
+        put_k(&index, "d", "d1");
+        index.refresh_scheduled().expect("refresh");
+        assert_eq!(index.doc_count(), 4, "searched a moment ago: a full refresh");
         drop(index);
         let _ = std::fs::remove_dir_all(&dir);
     }

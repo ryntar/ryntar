@@ -546,7 +546,7 @@ fn main() {
                         let t = last.entry(i.name.clone()).or_insert_with(Instant::now);
                         if t.elapsed() >= iv {
                             *t = Instant::now();
-                            if let Err(e) = i.refresh() {
+                            if let Err(e) = i.refresh_scheduled() {
                                 cdb_common::log!(Module::Ingest, Level::Warn, "background refresh failed"; index = i.name.as_str(), error = e.reason.as_str());
                             }
                         }
