@@ -1922,6 +1922,8 @@ pub fn run_shard(
         && matches!(specs[0].field, SortField::Score)
         && specs[0].desc
         && !t.snap.segs.is_empty()
+        // (constant-score queries: the clause executor below)
+        && !exec::const_shape(&ctx, &req.query)
     {
         if let Some(mut r) = exec::wand::scored_topk(&ctx, &t.snap.segs, shard_idx, req, k)? {
             trim(&mut r.cands, specs, k);
