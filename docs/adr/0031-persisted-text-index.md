@@ -1,5 +1,10 @@
 # ADR-0031. Text indexes are built at merge time and stored on disk
 
+**Status (2026-12-07): superseded in part by ADR-0036.** Still valid: the index is a file next to the segment and
+is deleted with it. Superseded: the bincode format and the file name (now `{segment}.tx{column}c`, magic
+`RTXD0003`, mapped); building only at `_forcemerge` or on the first query (now at every flush); rebuilding at merge
+(a merge that keeps row order copies postings). The sizes and times below describe the old format.
+
 **Before.** A segment field's full-text index was built on the first query to the field from `_source` (parsing the JSON
 of every document). On large, the first full-text query after a restart took 4.9 s; after eviction from the cache
 the build was repeated.

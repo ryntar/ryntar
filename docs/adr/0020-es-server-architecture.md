@@ -1,5 +1,12 @@
 # ADR-0020. ES-compatible server: a custom index layer on top of the core format
 
+**Status (2026-12-07): superseded in part.** Still valid: the index → shards → segments layer on core parts, the
+atomic snapshot swap at refresh, ES routing and BM25. Superseded: `_source` in LZ4 blocks of 128 documents through
+the block cache (now zstd blocks in a mapped file, ADR-0039); the text index built lazily on the first query (now
+written at flush, ADR-0036); queries and sorts reading whole decoded columns (value index and clause executor,
+ADR-0034, ADR-0035; decoded columns remain for the paths listed there); flush and refresh details (ADR-0040). The
+two consequences at the end were lifted earlier by ADR-0027 and ADR-0033.
+
 **Context.** We need a server that, for a Go application using the official client, is indistinguishable from Elasticsearch 9.5.7
 (test bench: 498 requests, reference responses). The core table (`cdb-engine::Table`) stores columns, but ES semantics also require
 per segment: a stored `_source` in the original bytes, `_id` → row, a full-text index with positions

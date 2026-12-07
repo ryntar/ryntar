@@ -1,5 +1,13 @@
 # ADR-0030. Segment structure cache under a memory quota
 
+**Status (2026-12-07): superseded in part.** Still valid: the structure cache with 45% of the memory limit, LRU
+eviction and one build per key, and the 15% block cache; decoded columns are still cached there (a separate 10%
+quota was tried and reverted, ADR-0037). Superseded: text indexes are no longer built structures in this cache but
+mapped files (ADR-0036; only the index handle and postings lists decoded for whole-list callers are counted);
+value indexes, id tables and `_source` are mapped as well (ADR-0034, ADR-0039). The cache now also holds vectors
+and their graphs (ADR-0038). The "Remaining" item is done (ADR-0031, ADR-0036). Request memory is accounted
+separately (ADR-0042).
+
 **Before.** Decoded columns (doc values) and text indexes were cached inside each segment with no memory
 accounting and no eviction. A merge decoded all columns of the source segments and left them in the cache. On the large
 profile (≈3M docs) with a 3 GB limit the process took 6.1 GB during loading and 6.8 GB under load; in a container
