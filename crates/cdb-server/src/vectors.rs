@@ -2235,9 +2235,9 @@ fn graph_scores(
     allowed: Option<&RoaringBitmap>,
     floor: Option<&hnsw::Floor>,
     rescore: usize,
-    approx: &mut Vec<f32>,
+    cands: &mut Vec<(f32, u32)>,
     mut emit: impl FnMut(u32, f32),
-) -> Option<u64> {
+) -> Option<(u64, bool)> {
     let graph = vg.graph.as_ref()?;
     // a small segment is scanned: on its int8 form when there is one (cheaper than the walk of its graph),
     // else exactly (by the caller)
@@ -2313,15 +2313,25 @@ fn graph_scores(
     };
     // the best by the approximate similarity are scored exactly: the rest would hardly be among the best
     let take = if quantized { rescore } else { usize::MAX };
-    approx.extend(found.iter().map(|s| s.score));
+    cands.extend(found.iter().map(|s| (s.score, s.node)));
     for s in found.into_iter().take(take) {
         let ord = s.node as usize;
         emit(col.row(ord), score(ord));
     }
-    Some(scored as u64)
+    Some((scored as u64, quantized))
 }
 
 // ------------------------------------------------------------------ kNN query
+
+/// What the search of one segment for nearest vectors gives (see `nearest`).
+struct Part {
+    /// the best documents, scored exactly
+    best: Vec<Worst>,
+    /// (similarity, ordinal) of the candidates of a graph search, best first
+    cands: Option<Vec<(f32, u32)>>,
+    /// the vectors, when the candidates are yet to be scored exactly
+    col: Option<Arc<VecCol>>,
+}
 
 /// A `knn` clause: of the query DSL, or of the top-level `knn` section of a search.
 #[derive(Debug)]
@@ -2530,8 +2540,8 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
         .unwrap_or_else(|| k.saturating_add(k / 2))
         .max(k)
         .min(MAX_CANDIDATES);
-    // candidates of a segment found on int8 vectors that are scored exactly
-    let rescore = k.saturating_mul(2).max(k.saturating_add(20)).min(ef);
+    // candidates found on int8 vectors that are scored exactly: the best `num_candidates` of the shard
+    let rescore = ef;
     let threshold = q.similarity.map(|s| score_threshold(spec, sim, s));
     // segments are searched side by side, each keeping its own best `k`; the best `k` of these are the
     // shard's (the order of `Worst` is total: the same documents as one pass over all segments)
@@ -2544,12 +2554,12 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
         })
         .collect();
     let floor = hnsw::Floor::default();
-    // one segment searched for `ef` candidates; with the similarities (approximate, comparable across segments)
-    // of the candidates when its graph was searched
-    let one = |si: usize, ef: usize, floor: Option<&hnsw::Floor>| -> EsResult<(Vec<Worst>, Option<Vec<f32>>)> {
+    // one segment searched for `ef` candidates: its best scored exactly, or — searched on int8 vectors — its
+    // candidates by their approximate similarities (comparable across segments), scored after all segments
+    let one = |si: usize, ef: usize, floor: Option<&hnsw::Floor>| -> EsResult<Part> {
         let st = &segs[si];
         let Some(col) = st.seg.vector_col(f.col)? else {
-            return Ok((Vec::new(), None));
+            return Ok(Part { best: Vec::new(), cands: None, col: None });
         };
         let mut allowed: Option<RoaringBitmap> = None;
         for fq in &q.filter {
@@ -2584,31 +2594,30 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
             true => None,
             false => st.seg.vector_graph(f.col)?,
         };
-        let mut approx = Vec::new();
-        let rescore = rescore.min(ef);
+        let mut cands = Vec::new();
         let searched = graph.as_ref().and_then(|g| {
-            graph_scores(&col, g, spec, sim, &qv, ef, allowed.as_ref(), floor, rescore, &mut approx, &mut offer)
+            graph_scores(&col, g, spec, sim, &qv, ef, allowed.as_ref(), floor, 0, &mut cands, &mut offer)
         });
-        let approx = match searched {
-            Some(n) => {
+        let (cands, quantized) = match searched {
+            Some((n, quantized)) => {
                 scored = n;
-                Some(approx)
+                (Some(cands), quantized)
             }
             None => {
                 scan_scores(&col, spec, sim, &qv, allowed.as_ref(), |row, score| {
                     scored += 1;
                     offer(row, score)
                 });
-                None
+                (None, false)
             }
         };
         if let Some(Ok(mut counts)) = q.scored.as_ref().map(|c| c.lock()) {
             *counts.entry(Arc::as_ptr(&st.seg) as usize).or_default() += scored;
         }
-        Ok((top.heap.into_vec(), approx))
+        let col = quantized.then_some(col);
+        Ok(Part { best: top.heap.into_vec(), cands, col })
     };
-    type Part = EsResult<(Vec<Worst>, Option<Vec<f32>>)>;
-    let run = |jobs: &[(usize, usize)], floor: &hnsw::Floor| -> Vec<(usize, Part)> {
+    let run = |jobs: &[(usize, usize)], floor: &hnsw::Floor| -> Vec<(usize, EsResult<Part>)> {
         // (only a search for all `ef` candidates may raise the floor: its `ef`-th best bounds the shard's)
         let job = |&(i, e): &(usize, usize)| (i, one(i, e, (e == ef).then_some(floor)));
         if jobs.len() > 1 {
@@ -2634,8 +2643,8 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
     let mut parts = run(&first, &floor);
     let mut approx: Vec<f32> = Vec::new();
     for (_, p) in &parts {
-        if let Ok((_, Some(a))) = p {
-            approx.extend_from_slice(a);
+        if let Ok(Part { cands: Some(c), .. }) = p {
+            approx.extend(c.iter().map(|c| c.0));
         }
     }
     let bar = match approx.len() >= ef {
@@ -2646,7 +2655,8 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
         .iter()
         .zip(&parts)
         .filter(|((_, e), (_, p))| {
-            *e < ef && matches!(p, Ok((_, Some(a))) if a.len() >= *e && a.last().is_some_and(|w| *w >= bar))
+            *e < ef
+                && matches!(p, Ok(Part { cands: Some(c), .. }) if c.len() >= *e && c.last().is_some_and(|w| w.0 >= bar))
         })
         .map(|((i, _), _)| (*i, ef))
         .collect();
@@ -2659,14 +2669,41 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
         }
     }
     parts.sort_by_key(|p| p.0);
-    let parts = parts.into_iter().map(|p| p.1.map(|r| r.0));
     let mut top = TopK {
         k,
         heap: std::collections::BinaryHeap::with_capacity(k.min(1 << 16) + 1),
     };
-    for part in parts {
-        for w in part? {
+    // the candidates found on int8 vectors: the shard's best `rescore` of them are scored exactly
+    let mut approx: Vec<(f32, usize, u32)> = Vec::new();
+    let mut cols: Vec<Option<Arc<VecCol>>> = vec![None; segs.len()];
+    for (si, part) in parts {
+        let part = part?;
+        for w in part.best {
             top.offer(w.score, w.doc, w.seg, w.row);
+        }
+        if let (Some(col), Some(cands)) = (part.col, part.cands) {
+            approx.extend(cands.into_iter().map(|(a, ord)| (a, si, ord)));
+            cols[si] = Some(col);
+        }
+    }
+    let cmp = |a: &(f32, usize, u32), b: &(f32, usize, u32)| {
+        b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2))
+    };
+    if approx.len() > rescore {
+        approx.select_nth_unstable_by(rescore, cmp);
+        approx.truncate(rescore);
+    }
+    approx.sort_unstable_by(|a, b| a.1.cmp(&b.1).then(a.2.cmp(&b.2)));
+    let mut scorer: Option<(usize, Box<dyn Fn(usize) -> f32 + '_>)> = None;
+    for (_, si, ord) in approx {
+        let Some(col) = cols[si].as_deref() else { continue };
+        if scorer.as_ref().is_none_or(|s| s.0 != si) {
+            scorer = exact_scorer(col, spec, sim, &qv).map(|f| (si, f));
+        }
+        let Some((_, score)) = &scorer else { continue };
+        let (row, score) = (col.row(ord as usize), score(ord as usize));
+        if threshold.is_none_or(|t| score >= t) {
+            top.offer(score, bases[si] + row as i64, si, row);
         }
     }
     let mut found = top.heap.into_vec();

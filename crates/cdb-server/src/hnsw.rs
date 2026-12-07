@@ -86,38 +86,42 @@ impl Ord for Scored {
     }
 }
 
-/// Nodes visited by one search: a mark per node, reset by advancing the epoch.
+/// Nodes visited by one search: a bit per node (small enough to stay in the core's cache); a reset clears only
+/// the words the search touched.
 struct Visited {
-    marks: Vec<u16>,
-    epoch: u16,
+    bits: Vec<u64>,
+    touched: Vec<u32>,
 }
 
 impl Visited {
     fn reset(&mut self, n: usize) {
-        if self.marks.len() < n {
-            self.marks.resize(n, 0);
+        for w in self.touched.drain(..) {
+            self.bits[w as usize] = 0;
         }
-        self.epoch = self.epoch.wrapping_add(1);
-        if self.epoch == 0 {
-            self.marks.fill(0);
-            self.epoch = 1;
+        let words = n.div_ceil(64);
+        if self.bits.len() < words {
+            self.bits.resize(words, 0);
         }
     }
 
     /// Marks a node; `false` — it was visited already.
     #[inline]
     fn insert(&mut self, node: u32) -> bool {
-        let m = &mut self.marks[node as usize];
-        if *m == self.epoch {
+        let (w, bit) = ((node >> 6) as usize, 1u64 << (node & 63));
+        let word = &mut self.bits[w];
+        if *word & bit != 0 {
             return false;
         }
-        *m = self.epoch;
+        if *word == 0 {
+            self.touched.push(w as u32);
+        }
+        *word |= bit;
         true
     }
 }
 
 thread_local! {
-    static VISITED: RefCell<Visited> = const { RefCell::new(Visited { marks: Vec::new(), epoch: 0 }) };
+    static VISITED: RefCell<Visited> = const { RefCell::new(Visited { bits: Vec::new(), touched: Vec::new() }) };
 }
 
 /// The least similarity a result must have, shared by the searches of one request over several graphs (the
