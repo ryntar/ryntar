@@ -231,9 +231,19 @@ impl GridDef {
     /// The cell a point (as the doc values hold it) is counted in, when the bounds take it.
     #[inline]
     pub fn cell(&self, lat: f64, lon: f64) -> Option<i64> {
+        self.cell_in(lat, lon, None)
+    }
+
+    /// [`GridDef::cell`], with the rows of a tile grid taken from `rows` (made for this grid's zoom).
+    #[inline]
+    pub fn cell_in(&self, lat: f64, lon: f64, rows: Option<&mut geo::TileRows>) -> Option<i64> {
         if self.tile {
             let n = 1u32 << self.precision;
-            let (x, y) = (geo::tile_x(lon, n), geo::tile_y(lat, n));
+            let y = match rows {
+                Some(r) => r.y(lat),
+                None => geo::tile_y(lat, n),
+            };
+            let x = geo::tile_x(lon, n);
             if let (Some([top, left, bottom, right]), Some(t)) = (self.bounds, self.tiles) {
                 let inside = t.min_y <= y
                     && t.max_y > y

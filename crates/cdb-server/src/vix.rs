@@ -1138,8 +1138,16 @@ impl ValueIndex {
     /// bitset of the segment's rows and added to `out` once: for many entries whose rows are scattered over the
     /// segment (keys that do not follow rows), where sorted batches would cost a sort.
     pub fn rows_dense(&self, ivs: &[(i64, i64)], extra: &[u32], out: &mut RoaringBitmap) -> EsResult<()> {
+        let d = self.rows_bytes(ivs, extra, 0);
+        or_dense(&d, out);
+        Ok(())
+    }
+
+    /// [`ValueIndex::rows_dense`] as the dense bitset itself (bit `r % 8` of byte `r / 8`), of at least
+    /// `rows` rows.
+    pub fn rows_bytes(&self, ivs: &[(i64, i64)], extra: &[u32], rows: u32) -> Vec<u8> {
         let ix = self.ix();
-        let top = extra.iter().copied().max().unwrap_or(0).max(self.l.row_max) as u64;
+        let top = extra.iter().copied().max().unwrap_or(0).max(self.l.row_max).max(rows) as u64;
         let mut d = vec![0u8; ((top / 64 + 1) * 8) as usize];
         for &(lo, hi) in ivs {
             if lo > hi || self.l.nb == 0 {
@@ -1163,8 +1171,7 @@ impl ValueIndex {
         for &r in extra {
             set_bit(&mut d, r);
         }
-        or_dense(&d, out);
-        Ok(())
+        d
     }
 
     /// Calls `f(key, row)` for every entry with lo <= key <= hi, in (key, row) order.

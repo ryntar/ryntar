@@ -41,7 +41,7 @@ use std::sync::Arc;
 /// Crossing cells with at most this many entries are classified point by point (tests: small, so that small
 /// segments have cells within and crossing regions).
 #[cfg(not(test))]
-pub const SCAN: u64 = 256;
+pub const SCAN: u64 = 32;
 #[cfg(test)]
 pub const SCAN: u64 = 4;
 /// Marks a geo index in the segment's cache of value indexes (keyed by column).

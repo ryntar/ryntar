@@ -2223,6 +2223,8 @@ struct GeoGen {
     /// points of the documents (lat, lon), for queries that touch them exactly
     pts: Vec<(f64, f64)>,
     centers: Vec<(f64, f64)>,
+    /// every document has `loc2` (a column without nulls)
+    full_loc2: bool,
 }
 
 const GEO_LATS: &[f64] = &[
@@ -2243,6 +2245,7 @@ impl GeoGen {
             r,
             pts: Vec::new(),
             centers,
+            full_loc2: seed % 2 == 0,
         }
     }
 
@@ -2321,7 +2324,7 @@ impl GeoGen {
             };
             d.insert("loc".into(), v);
         }
-        if !self.r.chance(0.2) {
+        if self.full_loc2 || !self.r.chance(0.2) {
             let p = self.point();
             d.insert("loc2".into(), json!({"lat": p.0, "lon": p.1}));
         }

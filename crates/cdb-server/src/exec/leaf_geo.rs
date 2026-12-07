@@ -186,6 +186,8 @@ pub(crate) struct GeoLeaf {
     found: OnceLock<Found>,
     /// the entries in the region the index's upper levels suggest (before `found`)
     rough: OnceLock<u64>,
+    /// see [`GeoLeaf::any_bytes`]
+    any_bytes: OnceLock<Vec<u8>>,
     full: OnceLock<RoaringBitmap>,
     /// row windows asked for so far
     windows: AtomicU32,
@@ -208,6 +210,7 @@ pub(crate) mod cov {
     pub static AGG_COUNT: AtomicU64 = AtomicU64::new(0);
     pub static AGG_DIST: AtomicU64 = AtomicU64::new(0);
     pub static AGG_GRID: AtomicU64 = AtomicU64::new(0);
+    pub static AGG_SLICES: AtomicU64 = AtomicU64::new(0);
 
     pub fn bump(c: &AtomicU64, n: u64) {
         c.fetch_add(n, Ordering::Relaxed);
@@ -218,7 +221,7 @@ pub(crate) mod cov {
         format!(
             "geo leaves: {}; full bitmaps {} by index, {} by scan; {} window scans, {} candidate tests, {} verifiers on the bitmap; \
              index: {} ranges within, {} single points in, {} uncertain points; block aggregations: \
-             {} centroids or bounds, {} value counts, {} distance ranges, {} grids",
+             {} centroids or bounds ({} by slices), {} value counts, {} distance ranges, {} grids",
             g(&LEAVES),
             g(&FULL_INDEX),
             g(&FULL_SCAN),
@@ -229,6 +232,7 @@ pub(crate) mod cov {
             g(&POINT_HITS),
             g(&MAYBE),
             g(&AGG_NUMS),
+            g(&AGG_SLICES),
             g(&AGG_COUNT),
             g(&AGG_DIST),
             g(&AGG_GRID)
@@ -247,7 +251,7 @@ macro_rules! bump {
 }
 
 /// Cells per level the estimate before the index search looks at.
-const ESTIMATE_CELLS: usize = 256;
+const ESTIMATE_CELLS: usize = 16;
 
 /// Row windows read from the columns before the full bitmap is built instead.
 const SCAN_WINDOWS: u32 = 2;
@@ -279,6 +283,7 @@ impl GeoLeaf {
             score,
             found: OnceLock::new(),
             rough: OnceLock::new(),
+            any_bytes: OnceLock::new(),
             full: OnceLock::new(),
             windows: AtomicU32::new(0),
         })
@@ -376,6 +381,27 @@ impl GeoLeaf {
         })
     }
 
+    /// The rows with a point in the region as a dense bitset (by the index), for verifiers that answer many
+    /// rows.
+    fn any_bytes(&self) -> EsResult<Option<&[u8]>> {
+        let Some(vx) = self.vx.as_deref() else { return Ok(None) };
+        if let Some(d) = self.any_bytes.get() {
+            return Ok(Some(d));
+        }
+        let f = self.found(vx);
+        let mut d = vx.rows_bytes(&f.ranges, &f.hits, self.rows);
+        if !f.maybe.is_empty() {
+            let mut v = self.verifier_of(Mode::Any);
+            for &r in &f.maybe {
+                let (i, b) = ((r >> 3) as usize, 1u8 << (r & 7));
+                if d[i] & b == 0 && v.matches(r)? {
+                    d[i] |= b;
+                }
+            }
+        }
+        Ok(Some(self.any_bytes.get_or_init(|| d)))
+    }
+
     fn full(&self) -> EsResult<&RoaringBitmap> {
         if let Some(b) = self.full.get() {
             return Ok(b);
@@ -429,6 +455,7 @@ impl GeoLeaf {
             lon: self.pts.lon.as_ref().map(|c| c.cursor()),
             switch: u64::MAX,
             calls: 0,
+            dense: None,
         }
     }
 }
@@ -441,14 +468,10 @@ impl Clause for GeoLeaf {
         let Some(vx) = self.vx.as_deref() else {
             return Est::bound(self.rows as u64);
         };
-        if self.found.get().is_none() {
-            // a clause that matches many rows: the estimate from the index's upper levels serves (the windows
-            // of a search reach their count soon, and an exact count would cost the whole index search)
-            let any = self.rough_any(vx);
-            let rows = match self.mode {
-                Mode::Any | Mode::All => any.min(self.rows as u64),
-                Mode::NotAny => vx.row_count().saturating_sub(any),
-            };
+        if self.mode == Mode::NotAny && self.found.get().is_none() {
+            // the rows outside a region, usually most: the estimate from the index's upper levels serves (the
+            // windows of a search reach their count soon, and an exact count would cost the whole index search)
+            let rows = vx.row_count().saturating_sub(self.rough_any(vx));
             if rows >= self.rows as u64 / 4 {
                 return Est::bound(rows);
             }
@@ -513,7 +536,7 @@ impl Clause for GeoLeaf {
         let mut v = self.verifier_of(self.mode);
         if let Some(vx) = self.vx.as_deref() {
             // (the full bitmap costs about a sixteenth of a row test per entry the index finds)
-            v.switch = (self.rough_any(vx) / 16).max(if cfg!(test) { 8 } else { 4096 });
+            v.switch = (self.rough_any(vx) / 16).max(if cfg!(test) { 8 } else { 256 });
         }
         Some(Box::new(v))
     }
@@ -535,6 +558,8 @@ struct GeoVerifier<'a> {
     /// rows tested before the full bitmap answers instead (`u64::MAX`: never)
     switch: u64,
     calls: u64,
+    /// the rows of the region once switched, when they answer for the mode
+    dense: Option<&'a [u8]>,
 }
 
 impl Verifier for GeoVerifier<'_> {
@@ -544,6 +569,16 @@ impl Verifier for GeoVerifier<'_> {
             if self.calls == self.switch {
                 bump!(SWITCHED);
                 self.calls += 1;
+                // a row of `Any` is in the dense rows of the region; of `NotAny` (every row with a point) not
+                let l = self.leaf;
+                let every = l.vx.as_deref().is_some_and(|vx| vx.row_count() == l.rows as u64);
+                if self.mode == Mode::Any || (self.mode == Mode::NotAny && every) {
+                    self.dense = l.any_bytes()?;
+                }
+            }
+            if let Some(d) = self.dense {
+                let hit = d.get((row >> 3) as usize).is_some_and(|x| x >> (row & 7) & 1 == 1);
+                return Ok(hit != (self.mode == Mode::NotAny));
             }
             return Ok(self.leaf.full()?.contains(row));
         }

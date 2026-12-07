@@ -35,10 +35,19 @@ const DENSE: u64 = 32;
 impl Planned {
     /// Reads the points from the decoded columns when the matches `docs` are many.
     fn dense_for(&mut self, docs: &RoaringBitmap) -> EsResult<()> {
-        if docs.len() * DENSE < self.seg.rows as u64 || self.lat.is_none() || self.lon.is_none() {
+        if self.lat.is_none() || self.lon.is_none() {
             return Ok(());
         }
-        let (a, b) = (self.seg.dv(self.col)?, self.seg.dv(self.col + 1)?);
+        let (a, b) = if docs.len() * DENSE >= self.seg.rows as u64 {
+            (self.seg.dv(self.col)?, self.seg.dv(self.col + 1)?)
+        } else {
+            // few matches: the decoded columns only when they are at hand (the key `Seg::dv` caches them by)
+            let cached = |col: u32| crate::index::STRUCTS.get::<Dv>((self.seg.reader.file_id(), 10, col));
+            match (cached(self.col), cached(self.col + 1)) {
+                (Some(a), Some(b)) => (a, b),
+                _ => return Ok(()),
+            }
+        };
         if matches!((&*a, &*b), (Dv::F { .. }, Dv::F { .. })) {
             self.dense = Some((a, b));
         }
@@ -193,7 +202,7 @@ fn rows_in(
 }
 
 /// Rows from which the work is split over several threads.
-const PAR_ROWS: u64 = 1 << 18;
+const PAR_ROWS: u64 = 1 << 14;
 /// Rows of one task (a whole number of blocks).
 const TASK_ROWS: u32 = 1 << 16;
 
@@ -248,6 +257,15 @@ pub(super) fn run(mut p: Planned, d: &AggDef, s: &mut St, docs: &RoaringBitmap) 
             cov(0);
             let op = *op;
             p.dense_for(docs)?;
+            if let (Some((a, b)), None, NumsOp::GeoCentroid) = (&p.dense, &p.more, op) {
+                if let (Dv::F { vals: la, valid: None }, Dv::F { vals: lo, valid: None }) = (&**a, &**b) {
+                    if la.len() >= p.seg.rows as usize && lo.len() >= p.seg.rows as usize {
+                        cov(4);
+                        centroid_dense(acc, la, lo, docs);
+                        return Ok(());
+                    }
+                }
+            }
             if p.dense.is_some() && op == NumsOp::GeoCentroid {
                 // one loop: the sums' chain of additions bounds it, the rest runs beside
                 let mut pts: Vec<(f64, f64)> = Vec::new();
@@ -362,11 +380,12 @@ pub(super) fn run(mut p: Planned, d: &AggDef, s: &mut St, docs: &RoaringBitmap) 
             cov(3);
             p.dense_for(docs)?;
             let mut cells: Vec<i64> = Vec::new();
+            let mut rows = def.tile.then(|| crate::geo::TileRows::new(1u32 << def.precision.min(31)));
             each_row(&p, docs, |row, first| {
                 cells.clear();
                 let mut push = |a: f64, b: f64| {
                     let (a, b) = crate::geo::quantize(a, b);
-                    if let Some(c) = def.cell(a, b) {
+                    if let Some(c) = def.cell_in(a, b, rows.as_mut()) {
                         cells.push(c);
                     }
                 };
@@ -409,6 +428,28 @@ fn centroid_sums(acc: &mut [f64], pts: &[(f64, f64)]) {
     acc[4] += pts.len() as f64;
     acc[5] = acc[5].max(0.0);
     acc[6] += pts.len() as f64;
+}
+
+/// [`centroid_sums`] of the rows `docs` of columns without nulls and further points: runs of consecutive
+/// rows are quantized a slice at a time (a loop without branches) before the sums take them.
+fn centroid_dense(acc: &mut [f64], la: &[f64], lo: &[f64], docs: &RoaringBitmap) {
+    const RUN: u32 = 4096;
+    let mut q: Vec<(f64, f64)> = Vec::with_capacity(RUN as usize);
+    let all = span(docs);
+    let mut a = all.start;
+    while a < all.end {
+        let b = a.saturating_add(RUN).min(all.end);
+        let n = docs.range_cardinality(a..b);
+        q.clear();
+        if n == (b - a) as u64 {
+            let (sa, so) = (&la[a as usize..b as usize], &lo[a as usize..b as usize]);
+            q.extend(sa.iter().zip(so).map(|(&y, &x)| crate::geo::quantize(y, x)));
+        } else if n > 0 {
+            q.extend(docs.range(a..b).map(|r| crate::geo::quantize(la[r as usize], lo[r as usize])));
+        }
+        centroid_sums(acc, &q);
+        a = b;
+    }
 }
 
 /// A conservative test that a point may lie within the farthest bound of the ranges of a `geo_distance`
@@ -478,7 +519,7 @@ impl Near {
 #[cfg(test)]
 fn cov(i: usize) {
     use crate::exec::leaf_geo::cov;
-    cov::bump([&cov::AGG_NUMS, &cov::AGG_COUNT, &cov::AGG_DIST, &cov::AGG_GRID][i], 1);
+    cov::bump([&cov::AGG_NUMS, &cov::AGG_COUNT, &cov::AGG_DIST, &cov::AGG_GRID, &cov::AGG_SLICES][i], 1);
 }
 #[cfg(not(test))]
 #[inline(always)]
