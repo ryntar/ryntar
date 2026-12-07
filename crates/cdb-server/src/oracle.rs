@@ -3181,6 +3181,9 @@ mod tests {
         for seed in 20..=25 {
             run_seed_geo(seed, 300, &mut stats);
         }
+        // a clock seed of oracle_long: a scored full-text bool whose `must` and `filter` clauses both fail
+        // (the error of the filter comes first, as in the legacy evaluation)
+        run_seed_with(1796616233341934838, 1250, 3000, false, &mut stats);
         assert!(stats.requests + stats.invalid >= 10_000, "{}", stats.report());
         check_health(&stats);
         eprintln!("oracle_smoke: {:.1} s", t.elapsed().as_secs_f64());

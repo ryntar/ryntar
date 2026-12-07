@@ -1157,7 +1157,19 @@ fn live_df(t: &TermDocs, dels: Option<&RoaringBitmap>) -> EsResult<u64> {
 
 /// The `k` best hits of a shard by `_score` (then doc) for a query the shard plan covers, with the total
 /// counted up to `track_total_hits` and the best score; `None`: the query is not covered (legacy path).
+/// A failing request also takes the other path: the plan compiles and scores the clauses of a `bool` in its
+/// own order (`must` before `filter`), the legacy evaluation reports the error of the clause it runs first.
 pub(crate) fn scored_topk(
+    ctx: &ShardCtx,
+    segs: &[SegState],
+    shard_idx: usize,
+    req: &SearchReq,
+    k: usize,
+) -> EsResult<Option<TopScored>> {
+    Ok(scored_topk_run(ctx, segs, shard_idx, req, k).unwrap_or(None))
+}
+
+fn scored_topk_run(
     ctx: &ShardCtx,
     segs: &[SegState],
     shard_idx: usize,
