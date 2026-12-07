@@ -182,7 +182,7 @@ fn rows_in(
                 };
                 f(r, pt);
             }
-        } else if (la.block_meta(b as usize).null_count as u32) < n {
+        } else if la.block_meta(b as usize).null_count < n {
             la.decode_f64(b as usize, &mut lav, &mut va)?;
             lo.decode_f64(b as usize, &mut lov, &mut vo)?;
             let mut one = |r: u32| {
@@ -293,28 +293,25 @@ pub(super) fn run(mut p: Planned, d: &AggDef, s: &mut St, docs: &RoaringBitmap) 
             cov(1);
             // a row counts its first latitude and every further point
             let mut n = 0u64;
-            match &p.lat {
-                Some(la) => {
-                    let br = la.block_rows() as u32;
-                    let mut va = Vec::new();
-                    for b in 0..la.blocks() {
-                        let first = b as u32 * br;
-                        let rows = la.rows_in_block(b) as u32;
-                        let range = first..first + rows;
-                        let k = docs.range_cardinality(range.clone());
-                        if k == 0 {
-                            continue;
-                        }
-                        let nulls = la.block_meta(b).null_count as u32;
-                        if nulls == 0 {
-                            n += k;
-                        } else if nulls < rows {
-                            la.validity(b, &mut va)?;
-                            n += docs.range(range).filter(|&r| bit(&va, (r - first) as usize)).count() as u64;
-                        }
+            if let Some(la) = &p.lat {
+                let br = la.block_rows() as u32;
+                let mut va = Vec::new();
+                for b in 0..la.blocks() {
+                    let first = b as u32 * br;
+                    let rows = la.rows_in_block(b) as u32;
+                    let range = first..first + rows;
+                    let k = docs.range_cardinality(range.clone());
+                    if k == 0 {
+                        continue;
+                    }
+                    let nulls = la.block_meta(b).null_count;
+                    if nulls == 0 {
+                        n += k;
+                    } else if nulls < rows {
+                        la.validity(b, &mut va)?;
+                        n += docs.range(range).filter(|&r| bit(&va, (r - first) as usize)).count() as u64;
                     }
                 }
-                None => {}
             }
             if let Some(a) = &p.lat_more {
                 n += docs.iter().map(|r| a.range(r).len() as u64).sum::<u64>();

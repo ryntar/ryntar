@@ -507,7 +507,7 @@ fn bind<'a>(f: &'a Func, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Bound<'a
                         offset: offset_ok(offset.as_ref().map(|o| meters(o, "offset")).transpose()?.unwrap_or(0.0))?,
                         curve: Curve::checked(*shape, meters(scale, "scale")?, *decay)?,
                         mode: *mode,
-                        single: st.seg.multi.get(&fd.col).is_none() && st.seg.multi.get(&(fd.col + 1)).is_none(),
+                        single: !st.seg.multi.contains_key(&fd.col) && !st.seg.multi.contains_key(&(fd.col + 1)),
                     }
                 }
                 FType::Date { .. } => {

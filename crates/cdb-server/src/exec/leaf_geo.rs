@@ -428,7 +428,7 @@ impl GeoLeaf {
             let n = la.rows_in_block(b as usize) as u32;
             let (s, e) = (rows.start.max(first), end.min(first + n));
             let wanted = only.is_none_or(|o| o.range(s..e).next().is_some());
-            if wanted && (la.block_meta(b as usize).null_count as u32) < n {
+            if wanted && la.block_meta(b as usize).null_count < n {
                 la.decode_f64(b as usize, &mut lav, &mut va)?;
                 lo.decode_f64(b as usize, &mut lov, &mut vo)?;
                 let mut one = |r: u32| {
