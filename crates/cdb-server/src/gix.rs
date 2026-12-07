@@ -444,6 +444,51 @@ pub struct HexRegion {
     lon: f64,
     outer: f64,
     inner: f64,
+    /// the cell's boundary as a ring in degrees ((lon, lat), closed), when it is a plain polygon there (not
+    /// across the antimeridian, away from the poles): its edges, great-circle arcs, are cut into short
+    /// pieces that stay within `margin` degrees of the arcs
+    ring: Option<Vec<(f64, f64)>>,
+    /// (min_lat, max_lat, min_lon, max_lon) of `ring`
+    bbox: (f64, f64, f64, f64),
+    margin: f64,
+}
+
+/// Pieces an edge of a cell's boundary is cut into.
+const HEX_PIECES: usize = 32;
+
+/// The unit vector of a point in degrees.
+fn unit(lat: f64, lon: f64) -> [f64; 3] {
+    let (y, x) = (lat.to_radians(), lon.to_radians());
+    [y.cos() * x.cos(), y.cos() * x.sin(), y.sin()]
+}
+
+/// The point in degrees (lat, lon) of a vector.
+fn degrees_of(v: [f64; 3]) -> (f64, f64) {
+    let h = (v[0] * v[0] + v[1] * v[1]).sqrt();
+    (v[2].atan2(h).to_degrees(), v[1].atan2(v[0]).to_degrees())
+}
+
+/// The point a fraction `t` along the great-circle arc a-b.
+fn along(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
+    let dot = (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]).clamp(-1.0, 1.0);
+    let w = dot.acos();
+    if w < 1e-15 {
+        return a;
+    }
+    let (p, q) = (((1.0 - t) * w).sin() / w.sin(), (t * w).sin() / w.sin());
+    [p * a[0] + q * b[0], p * a[1] + q * b[1], p * a[2] + q * b[2]]
+}
+
+/// The distance in the plane of degrees from point `p` to the segment a-b.
+fn to_segment(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let len = dx * dx + dy * dy;
+    let t = if len == 0.0 {
+        0.0
+    } else {
+        (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len).clamp(0.0, 1.0)
+    };
+    ((a.0 + t * dx - p.0).powi(2) + (a.1 + t * dy - p.1).powi(2)).sqrt()
 }
 
 impl HexRegion {
@@ -451,19 +496,67 @@ impl HexRegion {
         let c = h3o::LatLng::from(cell);
         let (lat, lon) = (c.lat(), c.lng());
         let (mut lo, mut hi) = (f64::INFINITY, 0.0f64);
-        for v in cell.boundary().iter() {
-            let d = geo::haversine_m(lat, lon, v.lat(), v.lng());
+        let verts: Vec<(f64, f64)> = cell.boundary().iter().map(|v| (v.lat(), v.lng())).collect();
+        for &(y, x) in &verts {
+            let d = geo::haversine_m(lat, lon, y, x);
             lo = lo.min(d);
             hi = hi.max(d);
         }
-        HexRegion {
+        let mut r = HexRegion {
             cell,
             res: cell.resolution(),
             lat,
             lon,
             outer: hi * 1.25 + 1000.0,
             inner: (lo * 0.7 - 1000.0).max(0.0),
+            ring: None,
+            bbox: (0.0, 0.0, 0.0, 0.0),
+            margin: 0.0,
+        };
+        let plain = verts.len() >= 3
+            && verts.iter().all(|&(y, _)| y.abs() < 80.0)
+            && verts.iter().zip(verts.iter().cycle().skip(1)).all(|(a, b)| (a.1 - b.1).abs() < 90.0);
+        if plain {
+            let mut ring: Vec<(f64, f64)> = Vec::with_capacity(verts.len() * HEX_PIECES + 1);
+            let mut dev = 0.0f64;
+            for i in 0..verts.len() {
+                let (a, b) = (verts[i], verts[(i + 1) % verts.len()]);
+                let (ua, ub) = (unit(a.0, a.1), unit(b.0, b.1));
+                for k in 0..HEX_PIECES {
+                    let (t0, t1) = (k as f64 / HEX_PIECES as f64, (k + 1) as f64 / HEX_PIECES as f64);
+                    let p0 = degrees_of(along(ua, ub, t0));
+                    let p1 = degrees_of(along(ua, ub, t1));
+                    ring.push((p0.1, p0.0));
+                    // how far the arc strays from the piece
+                    for j in 1..8 {
+                        let m = degrees_of(along(ua, ub, t0 + (t1 - t0) * j as f64 / 8.0));
+                        dev = dev.max(to_segment((m.1, m.0), (p0.1, p0.0), (p1.1, p1.0)));
+                    }
+                }
+            }
+            ring.push(ring[0]);
+            let fold = |(a, b, c, d): (f64, f64, f64, f64), &(x, y): &(f64, f64)| (a.min(y), b.max(y), c.min(x), d.max(x));
+            r.bbox = ring.iter().fold((f64::MAX, f64::MIN, f64::MAX, f64::MIN), fold);
+            r.margin = dev * 4.0 + 1e-6;
+            r.ring = Some(ring);
         }
+        r
+    }
+
+    /// From the ring: the box (south, north, west, east) lies inside the cell (`Some(true)`), outside it
+    /// (`Some(false)`), or near its boundary (`None`, also without a ring).
+    fn classify(&self, s: f64, n: f64, w: f64, e: f64) -> Option<bool> {
+        let ring = self.ring.as_ref()?;
+        let m = self.margin;
+        let (a, b, c, d) = self.bbox;
+        if n < a - m || s > b + m || e < c - m || w > d + m {
+            return Some(false);
+        }
+        let (s, n, w, e) = (s - m, n + m, w - m, e + m);
+        if ring.windows(2).any(|p| seg_meets_box(p[0], p[1], w, e, s, n)) {
+            return None;
+        }
+        Some(geo::point_in_ring((w + e) / 2.0, (s + n) / 2.0, ring))
     }
 }
 
@@ -477,7 +570,11 @@ impl Region for HexRegion {
         if max_angle(self.lat, self.lon, s, n, w, e) * r < self.inner {
             return Rel::Within;
         }
-        Rel::Crosses
+        match self.classify(s, n, w, e) {
+            Some(true) => Rel::Within,
+            Some(false) => Rel::Disjoint,
+            None => Rel::Crosses,
+        }
     }
 
     #[inline]
@@ -512,6 +609,33 @@ impl Found {
     pub fn entries(&self) -> u64 {
         self.range_entries + self.hits.len() as u64
     }
+}
+
+/// An estimate of the entries of `vx` in the region from the cells of a few levels: the entries of cells
+/// within it, and those of the cells across its edge where the descent stopped (at most about `budget`
+/// cells per level).
+pub fn estimate(vx: &ValueIndex, r: &dyn Region, budget: usize) -> (u64, u64) {
+    let (mut sure, mut across) = (0u64, 0u64);
+    let mut level_cells: Vec<(u32, u64)> = vec![(0, 0)];
+    while !level_cells.is_empty() {
+        let mut next = Vec::new();
+        let last = level_cells.len() * 4 > budget;
+        for (level, prefix) in level_cells {
+            let (cell, lo, hi) = Cell::of(level, prefix);
+            let n = vx.count(Some(lo), Some(hi));
+            if n == 0 {
+                continue;
+            }
+            match r.relate(&cell) {
+                Rel::Disjoint => {}
+                Rel::Within => sure += n,
+                Rel::Crosses if last || level >= 64 || n <= SCAN => across += n,
+                Rel::Crosses => next.extend((0..4u64).map(|q| (level + 2, prefix << 2 | q))),
+            }
+        }
+        level_cells = next;
+    }
+    (sure, across)
 }
 
 /// The entries of `vx` in the region (see the module documentation).
@@ -794,8 +918,12 @@ mod tests {
     /// Every "within" cell and "in" point must satisfy `exact` for each point the encoding stands for, every
     /// "disjoint" cell and "out" point must not: checked on raw points.
     fn check_region(r: &dyn Region, exact: &dyn Fn(f64, f64) -> bool, g: &mut Rng, near: (f64, f64, f64)) {
+        check_points(r, exact, g, near, 20_000)
+    }
+
+    fn check_points(r: &dyn Region, exact: &dyn Fn(f64, f64) -> bool, g: &mut Rng, near: (f64, f64, f64), n: usize) {
         let (clat, clon, spread) = near;
-        for _ in 0..20_000 {
+        for _ in 0..n {
             let lat = (clat + (g.unit() - 0.5) * spread).clamp(-90.0, 90.0);
             let mut lon = clon + (g.unit() - 0.5) * spread;
             if lon > 180.0 {
@@ -896,7 +1024,7 @@ mod tests {
         let mut g = Rng(13);
         for res in 0..=8u8 {
             let resolution = h3o::Resolution::try_from(res).unwrap();
-            for _ in 0..20 {
+            for nth in 0..20 {
                 let p = h3o::LatLng::new(g.lat(), g.lon()).unwrap();
                 let cell = p.to_cell(resolution);
                 let r = HexRegion::new(cell);
@@ -906,6 +1034,19 @@ mod tests {
                 };
                 let spread = r.outer / 111_194.9 * 2.5;
                 check_region(&r, &exact, &mut g, (r.lat, r.lon, spread.min(360.0)));
+                // points right at the boundary: along its arcs, moved a little
+                if nth >= 6 {
+                    continue;
+                }
+                let verts: Vec<(f64, f64)> = cell.boundary().iter().map(|v| (v.lat(), v.lng())).collect();
+                for i in 0..verts.len() {
+                    let (a, b) = (verts[i], verts[(i + 1) % verts.len()]);
+                    for _ in 0..12 {
+                        let (y, x) = degrees_of(along(unit(a.0, a.1), unit(b.0, b.1), g.unit()));
+                        let d = [1e-7, 1e-5, 1e-3, 1e-2][(g.unit() * 4.0) as usize % 4];
+                        check_points(&r, &exact, &mut g, (y, x, d), 12);
+                    }
+                }
             }
         }
     }

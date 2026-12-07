@@ -9,11 +9,11 @@ use serde_json::Value as J;
 #[derive(Debug)]
 pub struct DistDef {
     pub field: String,
-    lat: f64,
-    lon: f64,
+    pub(super) lat: f64,
+    pub(super) lon: f64,
     /// units in a meter
-    per_meter: f64,
-    plane: bool,
+    pub(super) per_meter: f64,
+    pub(super) plane: bool,
     pub keyed: bool,
     /// (key, from, to), in the order of the response
     pub ranges: Vec<(Option<String>, f64, Option<f64>)>,

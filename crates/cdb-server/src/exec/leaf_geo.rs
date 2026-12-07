@@ -37,8 +37,15 @@ type Rings = Vec<Vec<Vec<(f64, f64)>>>;
 pub(crate) enum Pred {
     /// `geo::point_in_box(.., top, left, bottom, right)`
     Box { top: f64, left: f64, bottom: f64, right: f64 },
-    /// arc distance at most `meters` and latitude within `band` of the center
-    Circle { lat: f64, lon: f64, meters: f64, band: f64 },
+    /// arc distance at most `meters` and latitude within `band` of the center (`lon_band`: points farther in
+    /// longitude are out too, a bound of ours that only saves the distance)
+    Circle {
+        lat: f64,
+        lon: f64,
+        meters: f64,
+        band: f64,
+        lon_band: f64,
+    },
     /// inside the shape's bounding box and `geo::point_in_shape`
     Shape { rings: Arc<Rings>, bbox: (f64, f64, f64, f64) },
     /// `GridCell::holds(rect, ..)`
@@ -50,11 +57,19 @@ pub(crate) enum Pred {
 impl Pred {
     /// The legacy band of a circle of `meters`: points farther in latitude are rejected without trigonometry.
     pub(crate) fn circle(lat: f64, lon: f64, meters: f64) -> Pred {
+        // the widest longitude of a cap of angular radius r around latitude φ: asin(sin r / cos φ), widened
+        let r = meters / geo::EARTH_MEAN_RADIUS_M;
+        let lon_band = if r.is_finite() && r >= 0.0 && lat.abs() + r.to_degrees() < 89.0 {
+            (r.sin() / lat.to_radians().cos()).min(1.0).asin().to_degrees() * 1.01 + 1e-6
+        } else {
+            f64::INFINITY
+        };
         Pred::Circle {
             lat,
             lon,
             meters,
             band: meters / 111_194.9 + 1e-9,
+            lon_band,
         }
     }
 
@@ -70,8 +85,19 @@ impl Pred {
     fn test(&self, y: f64, x: f64) -> bool {
         match self {
             Pred::Box { top, left, bottom, right } => geo::point_in_box(y, x, *top, *left, *bottom, *right),
-            Pred::Circle { lat, lon, meters, band } => {
-                (y - lat).abs() <= *band && geo::haversine_m(*lat, *lon, y, x) <= *meters
+            Pred::Circle {
+                lat,
+                lon,
+                meters,
+                band,
+                lon_band,
+            } => {
+                (y - lat).abs() <= *band
+                    && (*lon_band == f64::INFINITY || {
+                        let d = (x - lon).abs() % 360.0;
+                        d.min(360.0 - d) <= *lon_band
+                    })
+                    && geo::haversine_m(*lat, *lon, y, x) <= *meters
             }
             Pred::Shape { rings, bbox: (a, b, c, d) } => {
                 y >= *a && y <= *b && x >= *c && x <= *d && geo::point_in_shape(y, x, rings)
@@ -87,7 +113,9 @@ impl Pred {
     fn region(&self) -> Box<dyn Region + '_> {
         match self {
             Pred::Box { top, left, bottom, right } => Box::new(BoxRegion::bbox(*top, *left, *bottom, *right)),
-            Pred::Circle { lat, lon, meters, band } => Box::new(CircleRegion::new(*lat, *lon, *meters, *band)),
+            Pred::Circle {
+                lat, lon, meters, band, ..
+            } => Box::new(CircleRegion::new(*lat, *lon, *meters, *band)),
             Pred::Shape { rings, .. } => Box::new(PolyRegion::new(rings)),
             Pred::Rect(r) => Box::new(BoxRegion::rect(*r)),
             Pred::Hex(c) => Box::new(HexRegion::new(*c)),
@@ -156,6 +184,8 @@ pub(crate) struct GeoLeaf {
     vx: Option<Arc<ValueIndex>>,
     score: Option<f32>,
     found: OnceLock<Found>,
+    /// the entries in the region the index's upper levels suggest (before `found`)
+    rough: OnceLock<u64>,
     full: OnceLock<RoaringBitmap>,
     /// row windows asked for so far
     windows: AtomicU32,
@@ -173,6 +203,11 @@ pub(crate) mod cov {
     pub static RANGES: AtomicU64 = AtomicU64::new(0);
     pub static POINT_HITS: AtomicU64 = AtomicU64::new(0);
     pub static MAYBE: AtomicU64 = AtomicU64::new(0);
+    pub static SWITCHED: AtomicU64 = AtomicU64::new(0);
+    pub static AGG_NUMS: AtomicU64 = AtomicU64::new(0);
+    pub static AGG_COUNT: AtomicU64 = AtomicU64::new(0);
+    pub static AGG_DIST: AtomicU64 = AtomicU64::new(0);
+    pub static AGG_GRID: AtomicU64 = AtomicU64::new(0);
 
     pub fn bump(c: &AtomicU64, n: u64) {
         c.fetch_add(n, Ordering::Relaxed);
@@ -181,16 +216,22 @@ pub(crate) mod cov {
     pub fn report() -> String {
         let g = |c: &AtomicU64| c.load(Ordering::Relaxed);
         format!(
-            "geo leaves: {}; full bitmaps {} by index, {} by scan; {} window scans, {} candidate tests; \
-             index: {} ranges within, {} single points in, {} uncertain points",
+            "geo leaves: {}; full bitmaps {} by index, {} by scan; {} window scans, {} candidate tests, {} verifiers on the bitmap; \
+             index: {} ranges within, {} single points in, {} uncertain points; block aggregations: \
+             {} centroids or bounds, {} value counts, {} distance ranges, {} grids",
             g(&LEAVES),
             g(&FULL_INDEX),
             g(&FULL_SCAN),
             g(&WINDOW_SCANS),
             g(&SET_TESTS),
+            g(&SWITCHED),
             g(&RANGES),
             g(&POINT_HITS),
-            g(&MAYBE)
+            g(&MAYBE),
+            g(&AGG_NUMS),
+            g(&AGG_COUNT),
+            g(&AGG_DIST),
+            g(&AGG_GRID)
         )
     }
 }
@@ -204,6 +245,9 @@ macro_rules! bump {
         cov::bump(&cov::$c, $n as u64);
     }};
 }
+
+/// Cells per level the estimate before the index search looks at.
+const ESTIMATE_CELLS: usize = 256;
 
 /// Row windows read from the columns before the full bitmap is built instead.
 const SCAN_WINDOWS: u32 = 2;
@@ -234,6 +278,7 @@ impl GeoLeaf {
             vx: gix::open(seg, col)?,
             score,
             found: OnceLock::new(),
+            rough: OnceLock::new(),
             full: OnceLock::new(),
             windows: AtomicU32::new(0),
         })
@@ -247,6 +292,17 @@ impl GeoLeaf {
             bump!(POINT_HITS, f.hits.len());
             bump!(MAYBE, f.maybe.len());
             f
+        })
+    }
+
+    /// The entries in the region: as found, or as the upper levels of the index suggest.
+    fn rough_any(&self, vx: &ValueIndex) -> u64 {
+        if let Some(f) = self.found.get() {
+            return f.entries() + f.maybe.len() as u64;
+        }
+        *self.rough.get_or_init(|| {
+            let (sure, across) = gix::estimate(vx, &*self.pred.region(), ESTIMATE_CELLS);
+            sure + across / 2
         })
     }
 
@@ -371,6 +427,8 @@ impl GeoLeaf {
             mode,
             lat: self.pts.lat.as_ref().map(|c| c.cursor()),
             lon: self.pts.lon.as_ref().map(|c| c.cursor()),
+            switch: u64::MAX,
+            calls: 0,
         }
     }
 }
@@ -383,6 +441,18 @@ impl Clause for GeoLeaf {
         let Some(vx) = self.vx.as_deref() else {
             return Est::bound(self.rows as u64);
         };
+        if self.found.get().is_none() {
+            // a clause that matches many rows: the estimate from the index's upper levels serves (the windows
+            // of a search reach their count soon, and an exact count would cost the whole index search)
+            let any = self.rough_any(vx);
+            let rows = match self.mode {
+                Mode::Any | Mode::All => any.min(self.rows as u64),
+                Mode::NotAny => vx.row_count().saturating_sub(any),
+            };
+            if rows >= self.rows as u64 / 4 {
+                return Est::bound(rows);
+            }
+        }
         let f = self.found(vx);
         let sure = !vx.multi() && f.maybe.is_empty();
         let any = f.entries() + f.maybe.len() as u64;
@@ -405,7 +475,9 @@ impl Clause for GeoLeaf {
         match within {
             None => self.full().cloned(),
             Some(Within::Rows(w)) => {
-                if self.windows.fetch_add(1, Ordering::Relaxed) < SCAN_WINDOWS {
+                // (a test per row of an H3 cell costs more than the index's answer for the whole segment)
+                let scan_first = self.vx.is_none() || !matches!(self.pred, Pred::Hex(_));
+                if scan_first && self.windows.fetch_add(1, Ordering::Relaxed) < SCAN_WINDOWS {
                     bump!(WINDOW_SCANS);
                     self.scan(w.clone(), None)
                 } else {
@@ -438,7 +510,12 @@ impl Clause for GeoLeaf {
     }
 
     fn verifier(&self) -> Option<Box<dyn Verifier + '_>> {
-        Some(Box::new(self.verifier_of(self.mode)))
+        let mut v = self.verifier_of(self.mode);
+        if let Some(vx) = self.vx.as_deref() {
+            // (the full bitmap costs about a sixteenth of a row test per entry the index finds)
+            v.switch = (self.rough_any(vx) / 16).max(if cfg!(test) { 8 } else { 4096 });
+        }
+        Some(Box::new(v))
     }
 
     fn const_score(&self) -> Option<f32> {
@@ -455,10 +532,22 @@ struct GeoVerifier<'a> {
     mode: Mode,
     lat: Option<ColCursor<'a>>,
     lon: Option<ColCursor<'a>>,
+    /// rows tested before the full bitmap answers instead (`u64::MAX`: never)
+    switch: u64,
+    calls: u64,
 }
 
 impl Verifier for GeoVerifier<'_> {
     fn matches(&mut self, row: u32) -> EsResult<bool> {
+        if self.calls >= self.switch {
+            // many rows asked: the index's bitmap of the segment costs less than testing them one by one
+            if self.calls == self.switch {
+                bump!(SWITCHED);
+                self.calls += 1;
+            }
+            return Ok(self.leaf.full()?.contains(row));
+        }
+        self.calls += 1;
         let (Some(a), Some(b)) = (self.lat.as_mut(), self.lon.as_mut()) else {
             return Ok(false);
         };

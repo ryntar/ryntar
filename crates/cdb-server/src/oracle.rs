@@ -2533,7 +2533,9 @@ impl GeoGen {
     }
 
     fn sort(&mut self) -> J {
-        let f = self.field();
+        // (a field the index does not map, its rows all sorted as missing)
+        let unmapped = self.r.chance(0.15);
+        let f = if unmapped { "pin.location" } else { self.field() };
         let pts: J = if self.r.chance(0.2) {
             let (a, b) = (self.some_point(), self.some_point());
             json!([[a.1, a.0], [b.1, b.0]])
@@ -2551,7 +2553,13 @@ impl GeoGen {
         if self.r.chance(0.1) {
             g.insert("distance_type".into(), json!("plane"));
         }
+        if unmapped {
+            g.insert("ignore_unmapped".into(), json!(true));
+        }
         let mut s = vec![json!({"_geo_distance": g})];
+        if unmapped && self.r.chance(0.3) {
+            s.push(s[0].clone());
+        }
         if self.r.chance(0.3) {
             s.push(json!({"n": "asc"}));
         }
