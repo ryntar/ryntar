@@ -2694,8 +2694,22 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
         approx.truncate(rescore);
     }
     approx.sort_unstable_by(|a, b| a.1.cmp(&b.1).then(a.2.cmp(&b.2)));
+    // (the float vectors lie apart: each is fetched a few candidates before it is scored)
+    let ahead = |j: usize| {
+        let Some(&(_, si, ord)) = approx.get(j) else { return };
+        if let Some(VecCol { data: VecData::F32(d), width, .. }) = cols[si].as_deref() {
+            if let Some(v) = d.get(ord as usize * width..(ord as usize + 1) * width) {
+                for i in (0..v.len() * 4).step_by(64) {
+                    hnsw::prefetch((v.as_ptr() as *const u8).wrapping_add(i));
+                }
+            }
+        }
+    };
+    const AHEAD: usize = 8;
+    (0..AHEAD).for_each(ahead);
     let mut scorer: Option<(usize, Box<dyn Fn(usize) -> f32 + '_>)> = None;
-    for (_, si, ord) in approx {
+    for (j, &(_, si, ord)) in approx.iter().enumerate() {
+        ahead(j + AHEAD);
         let Some(col) = cols[si].as_deref() else { continue };
         if scorer.as_ref().is_none_or(|s| s.0 != si) {
             scorer = exact_scorer(col, spec, sim, &qv).map(|f| (si, f));
