@@ -1593,6 +1593,43 @@ impl Server {
         v
     }
 
+    /// `{"<action>": item_ok(..)}` of a bulk item, written out as `item_ok` serializes (one per document of a bulk
+    /// request: no JSON value is built).
+    #[allow(clippy::too_many_arguments)]
+    fn write_item_ok(
+        out: &mut Vec<u8>,
+        action: &str,
+        index: &Index,
+        id: &str,
+        o: &crate::index::OpOutcome,
+        status: u16,
+        forced_refresh: bool,
+    ) {
+        use std::io::Write;
+        let reps = index.settings.read().map(|s| s.replicas).unwrap_or(0);
+        let s = |out: &mut Vec<u8>, x: &str| {
+            let _ = serde_json::to_writer(&mut *out, x);
+        };
+        out.push(b'{');
+        s(out, action);
+        out.extend_from_slice(b":{\"_index\":");
+        s(out, &index.name);
+        out.extend_from_slice(b",\"_id\":");
+        s(out, id);
+        let _ = write!(out, ",\"_version\":{},\"result\":", o.version);
+        s(out, o.result.name());
+        if forced_refresh {
+            out.extend_from_slice(b",\"forced_refresh\":true");
+        }
+        let _ = write!(
+            out,
+            ",\"_shards\":{{\"total\":{},\"successful\":1,\"failed\":0}},\"_seq_no\":{},\"_primary_term\":{},\"status\":{status}}}}}",
+            1 + reps,
+            o.seq_no,
+            crate::index::PRIMARY_TERM
+        );
+    }
+
     /// `?if_seq_no=&if_primary_term=` of a single-document write.
     pub(crate) fn cas_param(req: &Request) -> EsResult<Option<(u64, u64)>> {
         let num = |k: &str| -> EsResult<Option<u64>> {
@@ -1935,7 +1972,14 @@ impl Server {
         let mut lines = body
             .split(|b| *b == b'\n')
             .filter(|l| !l.iter().all(|b| b.is_ascii_whitespace()));
-        let mut items = Vec::new();
+        // the items, serialized as they come (comma-separated)
+        let mut items: Vec<u8> = Vec::with_capacity(160 * 1024);
+        let push_item = |items: &mut Vec<u8>, v: &J| {
+            if !items.is_empty() {
+                items.push(b',');
+            }
+            items.extend_from_slice(&util::to_json_bytes(v));
+        };
         let mut errors = false;
         let mut touched: Vec<Arc<Index>> = Vec::new();
         // parse lines: (action, index, id, source)
@@ -1949,6 +1993,7 @@ impl Server {
             Option<(u64, u64)>,
         );
         let mut ops: Vec<Op> = Vec::new();
+        let mut last_alias: Option<(String, bool)> = None;
         let mut routings: Vec<Option<String>> = Vec::new();
         // (position of the action, its `pipeline`)
         let mut op_pipelines: Vec<(usize, String)> = Vec::new();
@@ -1996,7 +2041,14 @@ impl Server {
                 .or(m.get("_routing"))
                 .map(|r| r.as_str().map(String::from).unwrap_or_else(|| r.to_string()))
                 .or_else(|| req.param("routing").map(String::from));
-            routings.push(self.write_routing(&idx, given.as_deref())?);
+            // (the routing of an alias comes from the catalog; other targets take the given one)
+            if last_alias.as_ref().is_some_and(|(n, alias)| n == &idx && !alias) {
+                routings.push(given);
+            } else {
+                let alias = self.cat().aliases.contains_key(&idx);
+                routings.push(self.write_routing(&idx, given.as_deref())?);
+                last_alias = Some((idx.clone(), alias));
+            }
             ops.push((action.clone(), idx, id, src, retry, Self::cas_meta(m)?));
         }
         // ingest pipelines: named in the request, in an action, or set on an index. Most requests have none,
@@ -2045,6 +2097,25 @@ impl Server {
             )
             .collect();
         let skipped = |i: usize| dropped.get(i) == Some(&true) || ingest_errors.get(i).is_some_and(|e| e.is_some());
+        // the write targets that are an index or an alias of the catalog (not a data stream, which looks at each
+        // document) are resolved once per request, with their blocks and whether their mapping has a join field
+        let mut targets: HashMap<&str, Option<EsResult<(Arc<Index>, bool)>>> = HashMap::new();
+        for (_, idx, ..) in &ops {
+            if targets.contains_key(idx.as_str()) {
+                continue;
+            }
+            let plain = crate::datastream::get(self, idx).is_none() && {
+                let c = self.cat();
+                c.indices.contains_key(idx.as_str()) || c.aliases.contains_key(idx.as_str())
+            };
+            let resolve = || {
+                self.write_target_op(idx, false, None).map(|i| {
+                    let join = i.mapping().fields.values().any(|f| f.declared.as_deref() == Some("join"));
+                    (i, join)
+                })
+            };
+            targets.insert(idx.as_str(), plain.then(resolve));
+        }
         // parse documents in parallel; apply in order
         type Prepared = EsResult<(Arc<Index>, Option<crate::index::ParsedDoc>)>;
         let prepared: Vec<Prepared> = self.pool.install(|| {
@@ -2052,7 +2123,10 @@ impl Server {
             ops.par_iter()
                 .enumerate()
                 .map(|(i, (action, idx, _, src, _, _))| {
-                    let index = self.write_target_op(idx, action == "create", src.as_deref())?;
+                    let (index, join) = match targets.get(idx.as_str()) {
+                        Some(Some(r)) => r.clone()?,
+                        _ => (self.write_target_op(idx, action == "create", src.as_deref())?, true),
+                    };
                     let parsed = match (action.as_str(), src) {
                         // dropped or failed in a pipeline: nothing to parse
                         _ if skipped(i) => None,
@@ -2065,10 +2139,13 @@ impl Server {
                                     "[1:1] failed to parse: root must be an object",
                                 ));
                             }
-                            crate::join::routing_check(&index, &v, routings[i].is_some()).map_err(|mut e| {
-                                e.fill_doc(Some(s), ops[i].2.as_deref().unwrap_or(""));
-                                e
-                            })?;
+                            // (only a join field asks for a routing)
+                            if join {
+                                crate::join::routing_check(&index, &v, routings[i].is_some()).map_err(|mut e| {
+                                    e.fill_doc(Some(s), ops[i].2.as_deref().unwrap_or(""));
+                                    e
+                                })?;
+                            }
                             let mut d = index.parse_doc(&v).map_err(|mut e| {
                                 e.fill_doc(Some(s), ops[i].2.as_deref().unwrap_or(""));
                                 e
@@ -2129,7 +2206,7 @@ impl Server {
         for (i, ((action, idx, id, src, retry, cas), prep)) in ops.iter().zip(prepared).enumerate() {
             if dropped.get(i) == Some(&true) {
                 // a `drop` processor: the item is acknowledged and nothing is written
-                items.push(json!({ action.as_str(): {
+                push_item(&mut items, &json!({ action.as_str(): {
                     "_index": idx, "_id": id.as_deref().unwrap_or("auto-generated"), "_version": -3, "result": "noop",
                     "_shards": {"total": 0, "successful": 0, "failed": 0}, "status": 200
                 }}));
@@ -2200,23 +2277,31 @@ impl Server {
             })();
             match res {
                 Ok((index, id, o, st)) => {
-                    items.push(json!({ action.as_str(): Self::item_ok(&index, &id, &o, st, Self::forced(req)) }));
+                    if !items.is_empty() {
+                        items.push(b',');
+                    }
+                    Self::write_item_ok(&mut items, action.as_str(), &index, &id, &o, st, Self::forced(req));
                     if !touched.iter().any(|t| t.name == index.name) {
                         touched.push(index);
                     }
                 }
                 Err(e) => {
                     errors = true;
-                    items.push(json!({ action.as_str(): Self::item_err(idx, id.as_deref().unwrap_or(""), &e) }));
+                    push_item(&mut items, &json!({ action.as_str(): Self::item_err(idx, id.as_deref().unwrap_or(""), &e) }));
                 }
             }
         }
         self.after_write(req, &touched)?;
-        let mut out = json!({"errors": errors, "took": t0.elapsed().as_millis() as u64, "items": items});
+        use std::io::Write;
+        let mut out = Vec::with_capacity(items.len() + 64);
+        let _ = write!(out, "{{\"errors\":{errors},\"took\":{},\"items\":[", t0.elapsed().as_millis() as u64);
+        out.extend_from_slice(&items);
+        out.push(b']');
         if let Some(t) = ingest_took {
-            out["ingest_took"] = json!(t);
+            let _ = write!(out, ",\"ingest_took\":{}", json!(t));
         }
-        ok(out)
+        out.push(b'}');
+        Ok(Response::json(200, out))
     }
 
     fn index_one(&self, req: &Request, idx: &str, id: Option<&&str>, create: bool) -> EsResult<Response> {
@@ -3410,6 +3495,49 @@ mod server_tests {
             ));
         }
         b
+    }
+
+    #[test]
+    fn bulk_items_written_out_are_the_items_of_item_ok() {
+        let (s, dir) = server();
+        call(&s, "PUT", "/bi", r#"{"settings":{"number_of_shards":2,"number_of_replicas":1}}"#);
+        let body = "{\"index\":{\"_index\":\"bi\",\"_id\":\"a\\\"1\"}}\n{\"k\":1}\n\
+                    {\"create\":{\"_index\":\"bi\",\"_id\":\"a\\\"1\"}}\n{\"k\":2}\n\
+                    {\"index\":{\"_index\":\"bi\"}}\n{\"k\":3}\n\
+                    {\"delete\":{\"_index\":\"bi\",\"_id\":\"nope\"}}\n\
+                    {\"update\":{\"_index\":\"bi\",\"_id\":\"a\\\"1\"}}\n{\"doc\":{\"k\":4}}\n";
+        let (st, r) = call(&s, "POST", "/_bulk?refresh=true", body);
+        assert_eq!(st, 200);
+        let index = s.cat().indices.get("bi").cloned().unwrap();
+        let items = r["items"].as_array().unwrap();
+        assert_eq!(items.len(), 5);
+        assert_eq!(r["errors"], json!(true));
+        for (i, item) in items.iter().enumerate() {
+            let (action, v) = item.as_object().unwrap().iter().next().unwrap();
+            if v.get("error").is_some() {
+                continue;
+            }
+            let o = crate::index::OpOutcome {
+                result: match v["result"].as_str().unwrap() {
+                    "created" => OpResult::Created,
+                    "updated" => OpResult::Updated,
+                    "deleted" => OpResult::Deleted,
+                    "not_found" => OpResult::NotFound,
+                    x => panic!("{x}"),
+                },
+                version: v["_version"].as_u64().unwrap(),
+                seq_no: v["_seq_no"].as_u64().unwrap(),
+                shard: 0,
+            };
+            let id = v["_id"].as_str().unwrap();
+            let st = v["status"].as_u64().unwrap() as u16;
+            let mut out = Vec::new();
+            Server::write_item_ok(&mut out, action, &index, id, &o, st, true);
+            let want = serde_json::to_vec(&json!({ action.as_str(): Server::item_ok(&index, id, &o, st, true) })).unwrap();
+            assert_eq!(String::from_utf8(out).unwrap(), String::from_utf8(want).unwrap(), "item {i}");
+        }
+        assert_eq!(items[1]["create"]["status"], json!(409));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

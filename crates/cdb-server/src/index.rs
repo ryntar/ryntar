@@ -1843,33 +1843,39 @@ pub fn parse_shape(v: &J) -> Option<Vec<Rings>> {
 }
 
 /// Index blocks (`index.blocks.*`): (setting, id, description), in the order Elasticsearch reports them.
-const BLOCKS: [(&str, u8, &str); 5] = [
-    ("write", 8, "index write (api)"),
-    ("read_only", 5, "index read-only (api)"),
-    ("read_only_allow_delete", 12, "index read-only / allow delete (api)"),
-    ("metadata", 9, "index metadata (api)"),
-    ("read", 7, "index read (api)"),
+const BLOCKS: [(&str, &str, u8, &str); 5] = [
+    ("write", "index.blocks.write", 8, "index write (api)"),
+    ("read_only", "index.blocks.read_only", 5, "index read-only (api)"),
+    ("read_only_allow_delete", "index.blocks.read_only_allow_delete", 12, "index read-only / allow delete (api)"),
+    ("metadata", "index.blocks.metadata", 9, "index metadata (api)"),
+    ("read", "index.blocks.read", 7, "index read (api)"),
 ];
 
-impl Index {
-    /// Whether the block `index.blocks.<name>` is set.
-    pub fn blocked(&self, name: &str) -> bool {
-        self.settings.read().is_ok_and(|s| {
-            matches!(s.raw.get(format!("index.blocks.{name}")), Some(J::Bool(true)))
-                || s.raw.get(format!("index.blocks.{name}")).and_then(|v| v.as_str()) == Some("true")
-        })
+/// Whether the settings set the block of the key `index.blocks.<name>`.
+fn block_set(raw: &J, key: &str) -> bool {
+    match raw.get(key) {
+        Some(J::Bool(b)) => *b,
+        Some(J::String(s)) => s == "true",
+        _ => false,
     }
+}
 
-    /// The `cluster_block_exception` of the set blocks among `names`, if any.
+impl Index {
+    /// The `cluster_block_exception` of the set blocks among `names`, if any. (Asked for every document written:
+    /// one look at the settings, no allocation unless a block is set.)
     pub fn check_blocks(&self, names: &[&str]) -> EsResult<()> {
-        let hit: Vec<String> = BLOCKS
-            .iter()
-            .filter(|(n, _, _)| names.contains(n) && self.blocked(n))
-            .map(|(_, id, d)| format!("FORBIDDEN/{id}/{d}"))
-            .collect();
-        if hit.is_empty() {
+        let Ok(s) = self.settings.read() else {
+            return Ok(());
+        };
+        let set = |n: &&str, key: &str| names.contains(n) && block_set(&s.raw, key);
+        if !BLOCKS.iter().any(|(n, key, _, _)| set(n, key)) {
             return Ok(());
         }
+        let hit: Vec<String> = BLOCKS
+            .iter()
+            .filter(|(n, key, _, _)| set(n, key))
+            .map(|(_, _, id, d)| format!("FORBIDDEN/{id}/{d}"))
+            .collect();
         Err(EsError::new(
             403,
             "cluster_block_exception",
@@ -2034,8 +2040,9 @@ impl Index {
             if !self.known_into(&m, String::new(), root, &mut out, &mut count, limit)? {
                 return Ok(None);
             }
+            // (under the same read of the mapping)
+            self.finish_with(&m, &mut out, None)?;
         }
-        self.finish_doc(&mut out, None)?;
         Ok(Some(out))
     }
 
@@ -3201,14 +3208,30 @@ impl Index {
         }
         let total: usize = by_shard.iter().map(|v| v.len()).sum();
         let mut out: Vec<Option<EsResult<OpOutcome>>> = (0..total).map(|_| None).collect();
-        for (sh, group) in by_shard.into_iter().enumerate() {
-            if group.is_empty() {
-                continue;
-            }
+        // the shards whose lock is free first (requests that all took the shards in the same order queued up
+        // behind each other), then waiting for the rest
+        let mut left: std::collections::VecDeque<(usize, Vec<(usize, NewDoc)>)> =
+            by_shard.into_iter().enumerate().filter(|(_, g)| !g.is_empty()).collect();
+        let mut missed = 0usize;
+        while let Some((sh, group)) = left.pop_front() {
             let shard = &self.shards[sh];
-            let mut w = match shard.write.lock() {
+            let locked = if missed < left.len() + 1 {
+                match shard.write.try_lock() {
+                    Ok(w) => Ok(w),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        missed += 1;
+                        left.push_back((sh, group));
+                        continue;
+                    }
+                    Err(std::sync::TryLockError::Poisoned(_)) => Err(()),
+                }
+            } else {
+                shard.write.lock().map_err(|_| ())
+            };
+            missed = 0;
+            let mut w = match locked {
                 Ok(w) => w,
-                Err(_) => {
+                Err(()) => {
                     for (i, _) in group {
                         out[i] = Some(Err(EsError::new(500, "exception", "shard lock")));
                     }
