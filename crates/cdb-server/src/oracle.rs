@@ -159,6 +159,8 @@ impl Field {
 pub(crate) struct Nested {
     path: String,
     fields: Vec<Field>,
+    /// a nested path inside this one (`items.parts`, extended schemas)
+    sub: Option<Box<Nested>>,
 }
 
 #[derive(Clone, Debug)]
@@ -177,13 +179,20 @@ impl Schema {
         for f in &self.fields {
             props.insert(f.name.clone(), f.kind.mapping());
         }
-        if let Some(n) = &self.nested {
+        fn nested_props(n: &Nested) -> J {
             let mut inner = Map::new();
             for f in &n.fields {
                 let short = f.name.strip_prefix(&format!("{}.", n.path)).unwrap_or(&f.name);
                 inner.insert(short.into(), f.kind.mapping());
             }
-            props.insert(n.path.clone(), json!({"type": "nested", "properties": inner}));
+            if let Some(sub) = &n.sub {
+                let short = sub.path.strip_prefix(&format!("{}.", n.path)).unwrap_or(&sub.path);
+                inner.insert(short.into(), nested_props(sub));
+            }
+            json!({"type": "nested", "properties": inner})
+        }
+        if let Some(n) = &self.nested {
+            props.insert(n.path.clone(), nested_props(n));
         }
         let mut settings = json!({"number_of_shards": self.shards, "number_of_replicas": 0});
         if let Some((field, order)) = &self.sort {
@@ -264,6 +273,8 @@ pub(crate) struct Gen {
     /// `term`/`match`/`match_phrase`/`multi_match` and `bool` mixes of them with filters (plan stage 6: the
     /// sparse scorers against the legacy dense scores, compared exactly).
     text: bool,
+    /// `inner_hits` definitions handed out so far (their names)
+    next_ih: u64,
 }
 
 impl Gen {
@@ -281,6 +292,7 @@ impl Gen {
             ext: false,
             aggs: false,
             text: false,
+            next_ih: 0,
         }
     }
 
@@ -341,7 +353,9 @@ impl Gen {
                 Field::new("items.qty", Kind::Long, false, 20),
                 Field::new("items.at", Kind::Date, false, DATE_HOURS),
             ],
+            sub: None,
         });
+        let mut nested = nested;
         let shards = r.range(1, 3) as u64;
         let mut sort = None;
         if self.ext {
@@ -358,6 +372,19 @@ impl Gen {
             if r.chance(0.4) {
                 let field = *r.pick(&["n_int", "price", "kw_low", "ts"]);
                 sort = Some((field.to_string(), *r.pick(&["asc", "desc"])));
+            }
+            // a second nesting level
+            if let Some(n) = nested.as_mut() {
+                if r.chance(0.5) {
+                    n.sub = Some(Box::new(Nested {
+                        path: "items.parts".into(),
+                        fields: vec![
+                            Field::new("items.parts.p", Kind::Keyword, false, 6),
+                            Field::new("items.parts.n", Kind::Long, r.chance(0.3), 12),
+                        ],
+                        sub: None,
+                    }));
+                }
             }
         }
         if self.aggs {
@@ -483,6 +510,23 @@ impl Gen {
                         if let Some(v) = self.doc_value(f) {
                             let short = f.name.strip_prefix("items.").unwrap_or(&f.name);
                             o.insert(short.into(), v);
+                        }
+                    }
+                    if let Some(sub) = &n.sub {
+                        if !self.r.chance(0.2) {
+                            let parts: Vec<J> = (0..self.r.below(4))
+                                .map(|_| {
+                                    let mut p = Map::new();
+                                    for f in &sub.fields {
+                                        if let Some(v) = self.doc_value(f) {
+                                            let short = f.name.strip_prefix("items.parts.").unwrap_or(&f.name);
+                                            p.insert(short.into(), v);
+                                        }
+                                    }
+                                    J::Object(p)
+                                })
+                                .collect();
+                            o.insert("parts".into(), J::Array(parts));
                         }
                     }
                     items.push(J::Object(o));
@@ -964,16 +1008,86 @@ impl Gen {
             json!({"constant_score": q})
         } else if roll < 58 && !nested && self.s.nested.is_some() {
             let path = self.s.nested.as_ref().map(|n| n.path.clone()).unwrap_or_default();
-            let inner = self.gen_q(depth - 1, true);
+            // (extended: sometimes the second level straight from the documents)
+            let deep = self.ext && self.sub().is_some() && self.r.chance(0.2);
+            let (path, inner) = if deep {
+                ("items.parts".to_string(), self.gen_parts_q())
+            } else {
+                (path, self.gen_q(depth - 1, true))
+            };
             let mode = *self.r.pick(&["avg", "max", "min", "sum", "none"]);
-            if self.r.chance(0.5) {
+            let mut q = if self.r.chance(0.5) {
                 json!({"nested": {"path": path, "query": inner, "score_mode": mode}})
             } else {
                 json!({"nested": {"path": path, "query": inner}})
+            };
+            if self.ext && self.r.chance(0.3) {
+                q["nested"]["inner_hits"] = self.gen_inner_hits(&path);
             }
+            q
+        } else if nested && self.ext && self.sub().is_some() && roll < 62 {
+            // the second level inside the first
+            let inner = self.gen_parts_q();
+            let mut q = json!({"nested": {"path": "items.parts", "query": inner}});
+            if self.r.chance(0.5) {
+                q["nested"]["score_mode"] = json!(*self.r.pick(&["avg", "max", "min", "sum", "none"]));
+            }
+            if self.r.chance(0.3) {
+                q["nested"]["inner_hits"] = self.gen_inner_hits("items.parts");
+            }
+            q
         } else {
             self.gen_leaf(nested)
         }
+    }
+
+    /// The second nesting level of the schema, if any.
+    fn sub(&self) -> Option<&Nested> {
+        self.s.nested.as_ref().and_then(|n| n.sub.as_deref())
+    }
+
+    /// A query over the objects of the second level (`items.parts`): a leaf, or a `bool` of two.
+    fn gen_parts_q(&mut self) -> J {
+        let leaf = |g: &mut Gen| -> J {
+            match g.r.below(4) {
+                0 => json!({"term": {"items.parts.p": format!("k{}", g.r.skewed(6))}}),
+                1 => {
+                    let lo = g.r.range(-3, 12);
+                    json!({"range": {"items.parts.n": {"gte": lo, "lte": lo + g.r.range(0, 6)}}})
+                }
+                2 => json!({"exists": {"field": "items.parts.n"}}),
+                _ => json!({"match_all": {}}),
+            }
+        };
+        if self.r.chance(0.3) {
+            let (a, b) = (leaf(self), leaf(self));
+            json!({"bool": {"must": [a], "filter": [b]}})
+        } else {
+            leaf(self)
+        }
+    }
+
+    /// An `inner_hits` definition of a nested query on `path`, under a name of its own.
+    fn gen_inner_hits(&mut self, path: &str) -> J {
+        self.next_ih += 1;
+        let mut o = Map::new();
+        if self.r.chance(0.5) {
+            o.insert("name".into(), json!(format!("ih{}", self.next_ih)));
+        }
+        if self.r.chance(0.5) {
+            o.insert("size".into(), json!(*self.r.pick(&[1, 2, 3, 100])));
+        }
+        if self.r.chance(0.2) {
+            o.insert("from".into(), json!(self.r.range(0, 2)));
+        }
+        if self.r.chance(0.3) {
+            let f = if path == "items" { "items.qty" } else { "items.parts.n" };
+            o.insert("sort".into(), json!([{f: *self.r.pick(&["asc", "desc"])}]));
+        }
+        if self.r.chance(0.2) {
+            o.insert("_source".into(), json!(false));
+        }
+        J::Object(o)
     }
 
     fn gen_bool(&mut self, depth: u32, nested: bool) -> J {
@@ -1062,6 +1176,48 @@ impl Gen {
         keys
     }
 
+    /// A sort key by a field of the nested objects (one or two levels, filters, modes, missing values).
+    fn gen_nested_sort(&mut self, order: &str) -> J {
+        let deep = self.sub().is_some() && self.r.chance(0.35);
+        let f = if deep {
+            *self.r.pick(&["items.parts.n", "items.parts.p"])
+        } else {
+            *self.r.pick(&["items.qty", "items.sku", "items.at"])
+        };
+        let mut o = Map::new();
+        o.insert("order".into(), json!(order));
+        let mut nested = json!({"path": "items"});
+        if self.r.chance(0.4) {
+            nested["filter"] = json!({"range": {"items.qty": {"gte": 3}}});
+        }
+        if deep {
+            let mut sub = json!({"path": "items.parts"});
+            if self.r.chance(0.4) {
+                sub["filter"] = json!({"term": {"items.parts.p": format!("k{}", self.r.skewed(6))}});
+            }
+            nested["nested"] = sub;
+        } else if self.r.chance(0.1) {
+            nested["max_children"] = json!(self.r.range(1, 2));
+        }
+        o.insert("nested".into(), nested);
+        if self.r.chance(0.3) {
+            o.insert("mode".into(), json!(*self.r.pick(&["min", "max"])));
+        } else if self.r.chance(0.1) && !f.ends_with(".sku") && !f.ends_with(".p") {
+            o.insert("mode".into(), json!(*self.r.pick(&["sum", "avg"])));
+        }
+        if self.r.chance(0.25) {
+            let m = match self.r.below(3) {
+                0 => json!("_first"),
+                1 => json!("_last"),
+                _ if f.ends_with(".sku") || f.ends_with(".p") => json!("k3"),
+                _ if f.ends_with(".at") => json!(BASE_MS + 100 * HOUR_MS),
+                _ => json!(*self.r.pick(&[0, 5, -2])),
+            };
+            o.insert("missing".into(), m);
+        }
+        json!({f: o})
+    }
+
     /// Sorts of extended requests: every doc-valued type, `missing` (`_first`, `_last`, a custom value), every
     /// `mode`, `unmapped_type`, `format`/`numeric_type` on dates, distance, script and nested sorts,
     /// `_shard_doc`, and keys that tie (low-cardinality fields first).
@@ -1123,20 +1279,7 @@ impl Gen {
                         json!({"_script": {"type": "number", "order": order, "script": {"source": src}}})
                     }
                 }
-                10 if self.s.nested.is_some() => {
-                    let f = *self.r.pick(&["items.qty", "items.sku", "items.at"]);
-                    let mut o = Map::new();
-                    o.insert("order".into(), json!(order));
-                    let mut nested = json!({"path": "items"});
-                    if self.r.chance(0.4) {
-                        nested["filter"] = json!({"range": {"items.qty": {"gte": 3}}});
-                    }
-                    o.insert("nested".into(), nested);
-                    if self.r.chance(0.3) {
-                        o.insert("mode".into(), json!(*self.r.pick(&["min", "max"])));
-                    }
-                    json!({f: o})
-                }
+                10 if self.s.nested.is_some() => self.gen_nested_sort(order),
                 11 => {
                     // a field no document has
                     let mut o = Map::new();
@@ -1931,6 +2074,12 @@ impl Gen {
                     }
                 }
             }
+        }
+        if self.ext && self.s.nested.is_some() && self.r.chance(0.06) {
+            // a nested sort alone (the matches' keys only: exec::nested_sort)
+            let order = if self.r.chance(0.5) { "asc" } else { "desc" };
+            b.insert("sort".into(), json!([self.gen_nested_sort(order)]));
+            b.remove("aggs");
         }
         if self.ext && self.r.chance(0.15) {
             self.fetch_options(&mut b);

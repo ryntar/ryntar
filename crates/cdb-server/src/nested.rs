@@ -360,7 +360,7 @@ pub struct Table<'a> {
     pub join: Cow<'a, [u32]>,
 }
 
-fn not_nested(path: &str) -> EsError {
+pub(crate) fn not_nested(path: &str) -> EsError {
     EsError::new(
         400,
         "query_shard_exception",
@@ -370,7 +370,7 @@ fn not_nested(path: &str) -> EsError {
 
 /// A nested path used inside another one it does not lie in. Lucene pairs such objects with whatever
 /// enclosing object follows them in the index, which depends on the order of the fields in the source.
-fn not_inside(what: &str, path: &str, scope: &str) -> EsError {
+pub(crate) fn not_inside(what: &str, path: &str, scope: &str) -> EsError {
     EsError::illegal(format!(
         "not supported by this server: [{what}] with path [{path}] inside the nested path [{scope}] it is not a part of"
     ))
@@ -743,7 +743,14 @@ pub(crate) fn explain(ctx: &ShardCtx<'_>, n: &NestedQ, st: &SegState, row: u32, 
 
 /// The inner queries evaluated while fetching a page, by (nested query, table): once per segment, however
 /// many hits of the segment are on the page.
-pub type InnerCache = std::cell::RefCell<std::collections::HashMap<(usize, usize), Arc<Res>>>;
+pub type InnerCache = std::cell::RefCell<std::collections::HashMap<(usize, usize), Arc<Inner>>>;
+
+/// An inner query of `inner_hits` on a table: evaluated once by the legacy evaluator, or compiled once to a
+/// clause with a constant score that gives the matching objects of one hit at a time (clause executor).
+pub enum Inner {
+    Res(Res),
+    Clause(Box<dyn crate::exec::Clause>),
+}
 
 /// The level hits are fetched at when they are nested objects.
 pub(crate) struct HitLevel<'c, 'a> {
@@ -873,22 +880,46 @@ pub(crate) fn inner_hits(
         };
         let key = (Arc::as_ptr(n) as usize, Arc::as_ptr(&t.st.seg) as usize);
         let cached = cache.borrow().get(&key).cloned();
-        let res = match cached {
+        let inner = match cached {
             Some(r) => r,
             None => {
-                let r = Arc::new(t.ctx.eval(&n.query, &t.st, true)?);
+                // a constant-score inner query on the clause executor: only the objects of the hits are read
+                let mut r = None;
+                if t.ctx.new_exec && crate::exec::scope_const(&t.ctx, &n.query) {
+                    let c = crate::exec::compile(&t.ctx, &n.query, &t.st, true)?;
+                    if c.const_score().is_some() {
+                        #[cfg(test)]
+                        crate::exec::topk::cov::bump(&crate::exec::topk::cov::INNER_CLAUSES);
+                        r = Some(Inner::Clause(c));
+                    }
+                }
+                let r = match r {
+                    Some(r) => r,
+                    None => Inner::Res(t.ctx.eval(&n.query, &t.st, true)?),
+                };
+                let r = Arc::new(r);
                 cache.borrow_mut().insert(key, r.clone());
                 r
             }
         };
         let mine = children(&t.join, row);
-        let mut rows = RoaringBitmap::new();
-        rows.insert_range(mine.start as u32..mine.end as u32);
-        rows &= &res.docs;
-        out.insert(
-            ih.name.clone(),
-            crate::search::nested_page(&t, shard, &rows, res.scores.as_deref(), &ih.req, cache)?,
-        );
+        let mine = mine.start as u32..mine.end as u32;
+        let page = match &*inner {
+            Inner::Res(res) => {
+                let mut rows = RoaringBitmap::new();
+                rows.insert_range(mine);
+                rows &= &res.docs;
+                let scores = res.scores.as_deref();
+                crate::search::nested_page(&t, shard, &rows, &|r| scores.map_or(f32::NAN, |s| s[r as usize]), &ih.req, cache)?
+            }
+            Inner::Clause(c) => {
+                let rows = c.bitmap(Some(&crate::exec::Within::Rows(mine)))?;
+                // (the legacy evaluation has no scores when the context computes none)
+                let v = if t.ctx.scores { c.const_score().unwrap_or(f32::NAN) } else { f32::NAN };
+                crate::search::nested_page(&t, shard, &rows, &|_| v, &ih.req, cache)?
+            }
+        };
+        out.insert(ih.name.clone(), page);
     }
     Ok(out)
 }
@@ -965,7 +996,57 @@ pub(crate) fn sort_keys(
     spec: &crate::search::SortSpec,
     ns: &NestedSort,
 ) -> EsResult<(Vec<crate::search::SK>, crate::search::SK, crate::search::SK)> {
-    use crate::index::{Dv, MvVals};
+    let nk = sort_prepare(ctx, st, spec, ns)?;
+    if nk.unmapped {
+        return Ok((Vec::new(), nk.like, nk.missing));
+    }
+    let mut keys = vec![nk.missing.clone(); st.seg.rows as usize];
+    if let Some(o) = &nk.objs {
+        let n = o.t.st.seg.rows as usize;
+        let mut c = 0usize;
+        while c < n {
+            let parent = o.t.join[c];
+            let end = c + o.t.join[c..].partition_point(|p| *p == parent);
+            if let Some(k) = nk.key_of(o, c, end) {
+                keys[parent as usize] = k;
+            }
+            c = end;
+        }
+    }
+    Ok((keys, nk.like, nk.missing))
+}
+
+/// A sort by a field of nested objects prepared for one segment: what the key of a row is computed from.
+pub(crate) struct NestedKeys<'a> {
+    /// a key of the kind of the keys
+    pub like: crate::search::SK,
+    /// the key of a row none of whose selected objects has a value
+    pub missing: crate::search::SK,
+    /// the field is not mapped (every row is missing, the legacy keys are empty)
+    pub unmapped: bool,
+    mode: crate::search::SortMode,
+    max_children: usize,
+    /// `None`: no row has a selected object with a value
+    pub objs: Option<SortObjs<'a>>,
+}
+
+/// The objects of the last level of a nested sort in one segment.
+pub(crate) struct SortObjs<'a> {
+    /// the table, its join to the rows of the segment
+    pub t: Table<'a>,
+    /// the objects that pass the filters of all levels (`None`: all)
+    allowed: Option<RoaringBitmap>,
+    dv: Arc<crate::index::Dv>,
+    multi: Option<Arc<crate::index::MultiCol>>,
+}
+
+/// Prepares a nested sort on a segment, with the errors the sort reports.
+pub(crate) fn sort_prepare<'a>(
+    ctx: &ShardCtx<'a>,
+    st: &SegState,
+    spec: &crate::search::SortSpec,
+    ns: &NestedSort,
+) -> EsResult<NestedKeys<'a>> {
     use crate::mapping::FType;
     use crate::search::{missing_num, SortMode, SK};
     if ns.max_children_below {
@@ -986,10 +1067,16 @@ pub(crate) fn sort_keys(
         scope = Some(path.clone());
     }
     let last = ns.levels.last().map(|l| l.0.as_str()).unwrap_or_default();
-    let rows = st.seg.rows as usize;
     let Some(f) = ctx.mapping.get(&ns.field) else {
         let m = missing_num(spec, false).unwrap_or(SK::S(None));
-        return Ok((Vec::new(), m.clone(), m));
+        return Ok(NestedKeys {
+            like: m.clone(),
+            missing: m,
+            unmapped: true,
+            mode: SortMode::Min,
+            max_children: 0,
+            objs: None,
+        });
     };
     let mode = match spec.mode {
         Some(SortMode::Median) => return Err(EsError::illegal("Unsupported sort mode: MEDIAN")),
@@ -1039,9 +1126,16 @@ pub(crate) fn sort_keys(
             (SK::I(0), m)
         }
     };
-    let mut keys = vec![missing.clone(); rows];
+    let mut nk = NestedKeys {
+        like,
+        missing,
+        unmapped: false,
+        mode,
+        max_children: ns.max_children.unwrap_or(usize::MAX),
+        objs: None,
+    };
     if !f.in_scope(Some(last)) {
-        return Ok((keys, like, missing));
+        return Ok(nk);
     }
     // the objects of the last level that pass the filters of all levels
     let mut allowed: Option<RoaringBitmap> = None;
@@ -1052,7 +1146,7 @@ pub(crate) fn sort_keys(
             Some(up) => up.ctx.table(path, &up.st)?,
         };
         let Some(next) = next else {
-            return Ok((keys, like, missing));
+            return Ok(nk);
         };
         let mut pass = match filter {
             Some(q) => Some(next.ctx.eval(q, &next.st, false)?.docs),
@@ -1073,16 +1167,38 @@ pub(crate) fn sort_keys(
         level = Some(next);
     }
     let Some(t) = ctx.table(last, st)? else {
-        return Ok((keys, like, missing));
+        return Ok(nk);
     };
     let dv = t.st.seg.dv(f.col)?;
-    let multi = t.st.seg.multi.get(&f.col);
-    let max_children = ns.max_children.unwrap_or(usize::MAX);
-    let n = t.st.seg.rows as usize;
-    let mut c = 0usize;
-    while c < n {
-        let parent = t.join[c];
-        let end = c + t.join[c..].partition_point(|p| *p == parent);
+    let multi = t.st.seg.multi.get(&f.col).cloned();
+    nk.objs = Some(SortObjs { t, allowed, dv, multi });
+    Ok(nk)
+}
+
+impl NestedKeys<'_> {
+    /// The key of the row whose objects are the rows `c..end` of the table (`None`: the missing key).
+    pub(crate) fn key_of(&self, o: &SortObjs<'_>, c: usize, end: usize) -> Option<crate::search::SK> {
+        use crate::index::{Dv, MvVals};
+        use crate::search::{SortMode, SK};
+        let (like, mode, max_children) = (&self.like, self.mode, self.max_children);
+        let (allowed, dv, multi) = (&o.allowed, &*o.dv, o.multi.as_deref());
+        // the common case: the smallest or largest of single integer values of all objects
+        if let (SK::I(_), Dv::I { vals, valid }, None, None, SortMode::Min | SortMode::Max) =
+            (like, dv, allowed, multi, mode)
+        {
+            if max_children == usize::MAX {
+                let (mut lo, mut hi, mut any) = (i64::MAX, i64::MIN, false);
+                for row in c..end {
+                    if valid.as_ref().is_none_or(|v| v.get(row)) {
+                        let x = vals[row];
+                        lo = lo.min(x);
+                        hi = hi.max(x);
+                        any = true;
+                    }
+                }
+                return any.then_some(SK::I(if mode == SortMode::Max { hi } else { lo }));
+            }
+        }
         // over the values of the selected objects of this parent
         let (mut count, mut values) = (0usize, 0usize);
         let (mut sum, mut lo, mut hi) = (0f64, f64::INFINITY, f64::NEG_INFINITY);
@@ -1097,7 +1213,7 @@ pub(crate) fn sort_keys(
                 break;
             }
             let more = multi.map(|m| m.range(row as u32)).unwrap_or(0..0);
-            match (&like, &*dv) {
+            match (like, dv) {
                 (SK::S(_), Dv::K { dict, codes, .. }) => {
                     // codes follow the order of the values
                     let first = codes[row];
@@ -1145,27 +1261,26 @@ pub(crate) fn sort_keys(
                 }
             }
         }
-        if count > 0 {
-            keys[parent as usize] = match &like {
-                SK::S(_) => SK::S(if mode == SortMode::Max { shi } else { slo }),
-                SK::I(_) => SK::I(match mode {
-                    SortMode::Max => ihi,
-                    SortMode::Sum => isum,
-                    // (rounded half up, as the reference rounds the average of integers)
-                    SortMode::Avg => (isum as f64 / values.max(1) as f64 + 0.5).floor() as i64,
-                    _ => ilo,
-                }),
-                _ => SK::F(match mode {
-                    SortMode::Max => hi,
-                    SortMode::Sum => sum,
-                    SortMode::Avg => sum / values.max(1) as f64,
-                    _ => lo,
-                }),
-            };
+        if count == 0 {
+            return None;
         }
-        c = end;
+        Some(match like {
+            SK::S(_) => SK::S(if mode == SortMode::Max { shi } else { slo }),
+            SK::I(_) => SK::I(match mode {
+                SortMode::Max => ihi,
+                SortMode::Sum => isum,
+                // (rounded half up, as the reference rounds the average of integers)
+                SortMode::Avg => (isum as f64 / values.max(1) as f64 + 0.5).floor() as i64,
+                _ => ilo,
+            }),
+            _ => SK::F(match mode {
+                SortMode::Max => hi,
+                SortMode::Sum => sum,
+                SortMode::Avg => sum / values.max(1) as f64,
+                _ => lo,
+            }),
+        })
     }
-    Ok((keys, like, missing))
 }
 
 // ------------------------------------------------------------------ `fields` of nested objects

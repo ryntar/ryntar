@@ -156,9 +156,13 @@ pub fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<B
     let fallback = |score: Option<f32>| -> EsResult<Box<dyn Clause>> {
         Ok(Box::new(LegacyClause::new(ctx, q, st, scored, score)?))
     };
-    // inside a nested query the segments are tables of nested objects with their own rules
-    if ctx.scope.is_some() {
+    // inside a nested query the segments are tables of nested objects with their own rules (`_id`, scored
+    // keyword statistics): only the leaves that do not depend on the level are native there
+    if ctx.scope.is_some() && !super::leaf_nested::scope_native(ctx, q, need) {
         return legacy();
+    }
+    if let Q::Nested(n) = q {
+        return super::leaf_nested::compile_nested(ctx, q, n, st, need);
     }
     if let Some(f) = q.searched_field().and_then(|f| ctx.mapping.get(f)) {
         if f.declared.as_deref() == Some("histogram") {
@@ -441,6 +445,7 @@ pub fn const_shape(ctx: &ShardCtx, q: &Q) -> bool {
                     }))
         }
         Q::Bool { must, should, .. } => should.is_empty() && must.iter().all(|q| const_shape(ctx, q)),
+        Q::Nested(n) => super::leaf_nested::nested_const(ctx, n),
         _ => false,
     }
 }

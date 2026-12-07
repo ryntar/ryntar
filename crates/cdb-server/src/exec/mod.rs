@@ -65,6 +65,8 @@ pub(crate) mod reduce;
 mod leaf_basic;
 mod leaf_col;
 mod leaf_exists;
+mod leaf_nested;
+pub(crate) mod nested_sort;
 mod leaf_phrase;
 mod leaf_text;
 pub(crate) mod wand;
@@ -75,6 +77,7 @@ mod difftest;
 
 #[allow(unused_imports)]
 pub use clause::{compile, const_shape, Clause, Est, KeyRange, Scorer, Verifier, Within};
+pub(crate) use leaf_nested::scope_const;
 
 use crate::error::EsResult;
 use crate::index::SegState;
