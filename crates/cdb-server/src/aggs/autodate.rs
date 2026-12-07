@@ -189,15 +189,20 @@ impl AutoDef {
 
 /// [`AutoSt::collect`] for documents of one value each, outside a bucket of several and without
 /// sub-aggregations, fed in document order (the block collector, `block.rs`). A document whose rounded key is
-/// the one the previous document was counted under goes to a pending count instead of through the map: that
-/// is all `collect` does for it (its key is not new, so only the key's count grows, and the rounding only
-/// changes when a new key arrives). The pending count is settled before every document that takes the full
-/// path and at the end, so the state is the one document-by-document collection gives.
+/// already counted goes to a pending count of that key instead of through the map: that is all `collect`
+/// does for it (its key is not new, so only the key's count grows, and the rounding only changes when a new
+/// key arrives). The pending counts are settled before every document that takes the full path and at the
+/// end, so the state is the one document-by-document collection gives.
 pub struct AutoRun<'a> {
     st: &'a mut AutoSt,
     def: &'a AutoDef,
+    /// the key of the previous document and its pending count
     key: Option<i64>,
     pending: u64,
+    /// the wall-clock times of that key's unit at the current rounding: `[start, end)`
+    unit: (i64, i64),
+    /// pending counts of other keys known to be counted already
+    others: rustc_hash::FxHashMap<i64, u64>,
 }
 
 impl<'a> AutoRun<'a> {
@@ -209,20 +214,50 @@ impl<'a> AutoRun<'a> {
             def,
             key: None,
             pending: 0,
+            unit: (0, 0),
+            others: rustc_hash::FxHashMap::default(),
         }
+    }
+
+    /// Makes `k` (a key at the current rounding) the previous key, with `n` pending documents.
+    #[inline]
+    fn take_key(&mut self, k: i64, n: u64) {
+        self.key = Some(k);
+        self.pending = n;
+        self.unit = (k, next(self.st.idx, k));
     }
 
     /// One document with the value `v`.
     #[inline]
     pub fn one(&mut self, v: i64) {
+        let local = self.def.local(v);
+        if self.key.is_some() && local >= self.unit.0 && local < self.unit.1 {
+            self.pending += 1;
+            return;
+        }
         let k = self.st.key_now(self.def, v);
         if self.key == Some(k) {
             self.pending += 1;
             return;
         }
+        // the previous key's count waits with the others; this key becomes the previous one
+        if let Some(prev) = self.key {
+            if self.pending > 0 {
+                *self.others.entry(prev).or_default() += std::mem::take(&mut self.pending);
+            }
+        }
+        if let Some(n) = self.others.remove(&k) {
+            self.take_key(k, n + 1);
+            return;
+        }
+        if self.st.counts.contains_key(&k) {
+            self.take_key(k, 1);
+            return;
+        }
         self.settle();
         self.st.collect(self.def, &[v], None, None);
-        self.key = Some(self.st.key_now(self.def, v));
+        let k = self.st.key_now(self.def, v);
+        self.take_key(k, 0);
     }
 
     /// `n` documents whose values lie in `[lo, hi]`, when the wall clock is monotone over that range (no zone
@@ -244,9 +279,13 @@ impl<'a> AutoRun<'a> {
         Ok(true)
     }
 
+    /// Every pending count into the state (whose keys are those of the current rounding).
     fn settle(&mut self) {
         if let Some(k) = self.key {
             self.st.add_existing(k, std::mem::take(&mut self.pending));
+        }
+        for (k, n) in self.others.drain() {
+            self.st.add_existing(k, n);
         }
     }
 }

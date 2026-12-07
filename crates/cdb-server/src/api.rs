@@ -3517,6 +3517,22 @@ mod server_tests {
         while index.merge_once(0, &|| true).unwrap() {}
         assert!(index.shard_segments(0).len() <= crate::merge_policy::SEGS_PER_TIER);
         assert_eq!(count(), json!(89));
+        // `_forcemerge` without max_num_segments returns only once the policy asks for nothing more, also
+        // when a background merge takes its sources away meanwhile
+        for round in 0..3 {
+            for n in 0..30 {
+                let id = 1000 + round * 100 + n;
+                call(&s, "PUT", &format!("/bm/_doc/{id}?refresh=true"), &format!(r#"{{"n":{id},"v":0}}"#));
+            }
+            let bg = {
+                let index = index.clone();
+                std::thread::spawn(move || while index.merge_once(0, &|| true).unwrap() {})
+            };
+            assert_eq!(call(&s, "POST", "/bm/_forcemerge", "").0, 200);
+            assert!(!index.merge_wanted(0));
+            bg.join().unwrap();
+        }
+        assert_eq!(count(), json!(179));
         let _ = std::fs::remove_dir_all(dir);
     }
 

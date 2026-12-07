@@ -186,6 +186,11 @@ impl TermMatcher {
         })
     }
 
+    /// Literal start of every matching term (empty when there is none).
+    pub fn literal_prefix(&self) -> &str {
+        &self.prefix
+    }
+
     #[inline]
     pub fn is_match(&self, term: &str) -> bool {
         match &self.kind {

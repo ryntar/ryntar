@@ -82,20 +82,25 @@ pub(crate) mod cov {
     pub static FLOAT_SUMS: AtomicU64 = AtomicU64::new(0);
     pub static PIECES: AtomicU64 = AtomicU64::new(0);
     pub static VIX_COUNTS: AtomicU64 = AtomicU64::new(0);
+    pub static VIX_NO_ROWS: AtomicU64 = AtomicU64::new(0);
+    pub static VIX_TERMS: AtomicU64 = AtomicU64::new(0);
+    pub static AUTO_RANGE: AtomicU64 = AtomicU64::new(0);
+    pub static WIDE: AtomicU64 = AtomicU64::new(0);
     pub fn bump(c: &AtomicU64) {
         c.fetch_add(1, Ordering::Relaxed);
     }
     pub fn report() -> String {
         let g = |c: &AtomicU64| c.load(Ordering::Relaxed);
         format!(
-            "block aggs: {} tables ({} in parallel parts), {} trees, {} nested, {} auto, {} left to legacy; \
+            "block aggs: {} tables ({} in parallel parts), {} trees, {} nested, {} auto ({} on a key range without rows), {} left to legacy; \
              {} one-bucket blocks, {} metric blocks from statistics, {} integer sums ({} retried), {} double sums, \
-             {} piecewise keys, {} histograms counted on the value index",
+             {} piecewise keys, {} wide keys, {} histograms counted on the value index ({} without rows), {} keyword terms counted on it",
             g(&TABLES),
             g(&TABLES_PAR),
             g(&TREES),
             g(&NESTED),
             g(&AUTO),
+            g(&AUTO_RANGE),
             g(&LEGACY),
             g(&ONE_BUCKET_BLOCKS),
             g(&META_METRICS),
@@ -103,7 +108,10 @@ pub(crate) mod cov {
             g(&INT_RETRIES),
             g(&FLOAT_SUMS),
             g(&PIECES),
-            g(&VIX_COUNTS)
+            g(&WIDE),
+            g(&VIX_COUNTS),
+            g(&VIX_NO_ROWS),
+            g(&VIX_TERMS)
         )
     }
 }
@@ -148,6 +156,57 @@ pub(super) fn run_root(
     run(p.0, d, s, ctx, st, docs, kr)
 }
 
+/// The counts of a root aggregation over the rows of a segment whose query is exactly the key range `kr`
+/// (`n` live rows), taken from the value index without the rows ([`vix_counts`]); `None` when that does
+/// not apply (the caller collects the rows then). Nothing is written to the state yet ([`write_counted`]).
+/// An `auto_date_histogram` over the key range's own column is collected later, by [`write_counted`], from
+/// the column's blocks instead of a row set.
+pub(super) fn count_key_range(
+    p: Planned<'_>,
+    st: &SegState,
+    kr: crate::exec::KeyRange,
+    n: u64,
+) -> EsResult<Option<Counted>> {
+    if n == 0 {
+        return Ok(Some(Counted::Nothing));
+    }
+    match p.0 {
+        Plan::Table(mut t) => {
+            if t.keyer.is_none() || !t.accs.is_empty() {
+                return Ok(None);
+            }
+            Ok(vix_counts(&mut t, st, n, Some(kr))?.then_some(Counted::Table(t)))
+        }
+        Plan::Auto(a) if !a.float && a.r.col.id() == kr.col && kr.kind == crate::vix::VxKind::I64 => {
+            Ok(Some(Counted::Auto(a, kr.lo, kr.hi)))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Counts of [`count_key_range`].
+pub(super) enum Counted {
+    Nothing,
+    Table(Table),
+    /// the plan and the key range `[lo, hi]` of the query
+    Auto(AutoPlan, i64, i64),
+}
+
+pub(super) fn write_counted(c: Counted, d: &AggDef, s: &mut St, st: &SegState) -> EsResult<()> {
+    match c {
+        Counted::Nothing => Ok(()),
+        Counted::Table(t) => {
+            bump!(VIX_COUNTS);
+            bump!(VIX_NO_ROWS);
+            t.write(d, s)
+        }
+        Counted::Auto(a, lo, hi) => {
+            bump!(AUTO_RANGE);
+            a.run_range(d, s, st, lo, hi)
+        }
+    }
+}
+
 /// A root aggregation compiled for one segment.
 enum Plan<'a> {
     Table(Table),
@@ -172,8 +231,12 @@ fn run(
     let geo = Geo::of(&st.seg);
     match p {
         Plan::Table(mut t) => {
-            if vix_counts(&mut t, st, docs, kr)? {
+            if vix_counts(&mut t, st, docs.len(), kr)? {
                 bump!(VIX_COUNTS);
+                return t.write(d, s);
+            }
+            if vix_terms(&mut t, d, st, docs.len())? {
+                bump!(VIX_TERMS);
                 return t.write(d, s);
             }
             run_table(t, d, s, ctx, st, docs, &geo)
@@ -336,7 +399,8 @@ fn walk(
             })?;
         } else {
             buf.clear();
-            buf.extend(docs.range(lo..hi).map(|r| r - lo));
+            // (internal iteration: the bitmap's `fold`, much cheaper per row than `next`)
+            docs.range(lo..hi).for_each(|r| buf.push(r - lo));
             f(b, Sel { rows: &buf, all: false })?;
         }
         b += 1;
@@ -502,6 +566,18 @@ enum Keyer {
         qmin: i64,
         n: u32,
     },
+    /// histogram with a fixed interval and no zone over a range too wide for a dense table (outliers): the
+    /// quotients `wlo..wlo + d` (around where most blocks are) are ordinals `0..d`, the others get ordinals
+    /// from `d` on in the order they are met
+    Wide {
+        r: Reader,
+        interval: f64,
+        offset: f64,
+        wlo: i64,
+        d: u32,
+        map: FxHashMap<i64, u32>,
+        qs: Vec<i64>,
+    },
     /// date histogram with a calendar interval or a zone: the segment's range cut into pieces of one key
     Pieces { r: Reader, p: Arc<Pieces>, last: usize },
     Range {
@@ -593,8 +669,9 @@ impl Keyer {
                         return Ok(None);
                     }
                     let n = (qz - qa) as u64 + 1;
-                    if n > MAX_ORDS.min(st.seg.rows as u64 * 4 + 1024) {
-                        return Ok(None);
+                    let cap = MAX_ORDS.min(st.seg.rows as u64 * 4 + 1024);
+                    if n > cap {
+                        return Ok(Keyer::wide(r, *interval, *offset, qa as i64, qz as i64, cap));
                     }
                     // the keys of the ordinals must be distinct (they are unless the interval is lost in the
                     // magnitude of the values)
@@ -657,6 +734,41 @@ impl Keyer {
         }
     }
 
+    /// [`Keyer::Wide`] for quotients `qa..=qz` of a column read as doubles (`r`), `cap` ordinals at most in
+    /// the dense window, `None` when the keys of distinct quotients could be equal doubles.
+    fn wide(r: Reader, interval: f64, offset: f64, qa: i64, qz: i64, cap: u64) -> Option<Keyer> {
+        // consecutive keys `q * interval + offset` differ by `interval` up to two roundings of at most
+        // ulp(m) each: distinct when the interval exceeds four of them
+        let m = (qa.unsigned_abs().max(qz.unsigned_abs()) as f64 + 1.0) * interval.abs() + offset.abs();
+        if !(interval > 4.0 * m * f64::EPSILON) {
+            return None;
+        }
+        // the window: from a little below the median quotient of the blocks' smallest values
+        let d = cap.min(1 << 16) as i64;
+        let q = |v: f64| ((v - offset) / interval).floor() as i64;
+        let mut mins: Vec<i64> = (0..r.col.blocks())
+            .filter(|&b| r.meta(b).has_minmax)
+            .map(|b| q(r.meta_f64(b).0))
+            .collect();
+        if mins.is_empty() {
+            return None;
+        }
+        let mid = mins.len() / 2;
+        let med = *mins.select_nth_unstable(mid).1;
+        let wlo = med.saturating_sub(d / 4).clamp(qa, qz);
+        bump!(WIDE);
+        Some(Keyer::Wide {
+            r,
+            interval,
+            offset,
+            wlo,
+            d: d as u32,
+            map: FxHashMap::default(),
+            qs: Vec::new(),
+        })
+    }
+
+
     /// The same keys with buffers of its own (for a part collected on another thread); `None` for keys
     /// given in the order values are met, whose ordinals would differ between parts.
     fn fresh(&self) -> EsResult<Option<Keyer>> {
@@ -666,7 +778,7 @@ impl Keyer {
                 missing: *missing,
                 missing_key: missing_key.clone(),
             },
-            Keyer::Num { .. } => return Ok(None),
+            Keyer::Num { .. } | Keyer::Wide { .. } => return Ok(None),
             Keyer::Fixed {
                 r,
                 interval,
@@ -700,8 +812,9 @@ impl Keyer {
     fn ords(&self) -> usize {
         match self {
             Keyer::Code { r, missing_key, .. } => r.col.dict().len() as usize + missing_key.is_some() as usize,
-            Keyer::Num { .. } => 0,
+            Keyer::Num { keys, .. } => keys.len(),
             Keyer::Fixed { n, .. } => *n as usize,
+            Keyer::Wide { d, qs, .. } => *d as usize + qs.len(),
             Keyer::Pieces { p, .. } => p.keys.len(),
             Keyer::Range { ranges, .. } => ranges.len(),
             Keyer::Filters { docs, .. } => docs.len(),
@@ -722,6 +835,17 @@ impl Keyer {
             Keyer::Fixed {
                 interval, offset, qmin, ..
             } => GKey::H(f2key((*qmin + o as i64) as f64 * interval + offset)),
+            Keyer::Wide {
+                interval,
+                offset,
+                wlo,
+                d,
+                qs,
+                ..
+            } => {
+                let q = if o < *d { *wlo + o as i64 } else { qs[(o - *d) as usize] };
+                GKey::H(f2key(q as f64 * interval + offset))
+            }
             Keyer::Pieces { p, .. } => GKey::H(p.keys[o as usize]),
             Keyer::Range { .. } | Keyer::Filters { .. } => GKey::I(o as usize),
         })
@@ -821,6 +945,53 @@ impl Keyer {
                 }
                 if sc.ords.iter().any(|&o| o != NONE && o >= nords) {
                     return Err(internal("histogram key outside the segment's range"));
+                }
+                Ok(Assign::Rows)
+            }
+            Keyer::Wide {
+                r,
+                interval,
+                offset,
+                wlo,
+                d,
+                map,
+                qs,
+            } => {
+                let m = *r.meta(b);
+                if r.empty(b) {
+                    return Ok(Assign::Nothing);
+                }
+                let (interval, offset, wlo, d) = (*interval, *offset, *wlo, *d);
+                let q = |v: f64| ((v - offset) / interval).floor() as i64;
+                let mut ord = |q: i64| -> u32 {
+                    let w = q.wrapping_sub(wlo);
+                    if (0..d as i64).contains(&w) {
+                        return w as u32;
+                    }
+                    let next = d + qs.len() as u32;
+                    let o = *map.entry(q).or_insert(next);
+                    if o == next {
+                        qs.push(q);
+                    }
+                    o
+                };
+                let (a, z) = r.meta_f64(b);
+                if m.has_minmax && q(a) == q(z) && !m.has_nan {
+                    let o = ord(q(a));
+                    if m.null_count == 0 {
+                        bump!(ONE_BUCKET_BLOCKS);
+                        return Ok(Assign::One(o));
+                    }
+                    r.load(b)?;
+                    sc.ords.clear();
+                    sc.ords.extend(sel.rows.iter().map(|&i| if r.ok(i) { o } else { NONE }));
+                    return Ok(Assign::Rows);
+                }
+                r.load(b)?;
+                sc.ords.clear();
+                sc.ords.reserve(n);
+                for &i in sel.rows {
+                    sc.ords.push(if r.ok(i) { ord(q(r.f[i as usize])) } else { NONE });
                 }
                 Ok(Assign::Rows)
             }
@@ -1548,7 +1719,7 @@ fn card_key(r: &Reader, kw: bool, float: bool, bits: u64) -> EsResult<TKey> {
 
 /// A root aggregation whose sub-aggregations are leaves (or a leaf alone: `keyer` none, one ordinal),
 /// collected into dense tables per ordinal and written back once per segment.
-struct Table {
+pub(super) struct Table {
     keyer: Option<Keyer>,
     accs: Vec<Acc>,
     cnt: Vec<u64>,
@@ -1565,6 +1736,7 @@ impl Table {
             cnt: vec![0; n],
         }
     }
+
 
     fn order_free(&self) -> bool {
         self.accs.iter().all(Acc::order_free)
@@ -1599,11 +1771,12 @@ impl Table {
                 None => Assign::One(0),
                 Some(k) => k.assign(b, sel, geo, &mut sc)?,
             };
-            if let Some(Keyer::Num { keys, .. }) = keyer.as_ref() {
+            if let Some(k @ (Keyer::Num { .. } | Keyer::Wide { .. })) = keyer.as_ref() {
                 // keys met as they come: grow the tables
-                if keys.len() > cnt.len() {
-                    cnt.resize(keys.len(), 0);
-                    accs.iter_mut().for_each(|a| a.size(keys.len()));
+                let n = k.ords();
+                if n > cnt.len() {
+                    cnt.resize(n, 0);
+                    accs.iter_mut().for_each(|a| a.size(n));
                 }
             }
             let keyer = keyer.as_ref();
@@ -1697,7 +1870,20 @@ impl Table {
             }
             cards.push(by);
         }
-        for (o, &c) in self.cnt.iter().enumerate() {
+        // keyword codes the `include` rules out form no bucket anyway (the missing bucket is past the codes)
+        let all = 0..self.cnt.len();
+        let (head, tail) = match k {
+            Keyer::Code { r, .. } => match code_range(d, r)? {
+                Some((lo, hi)) => {
+                    let n = (r.col.dict().len() as usize).min(all.end);
+                    ((lo as usize).min(n)..(hi as usize).min(n), n..all.end)
+                }
+                None => (all, 0..0),
+            },
+            _ => (all, 0..0),
+        };
+        for o in head.chain(tail) {
+            let c = self.cnt[o];
             if c == 0 {
                 continue;
             }
@@ -1773,15 +1959,16 @@ fn bucket_mut<'s>(d: &AggDef, s: &'s mut St, k: GKey) -> EsResult<&'s mut Bucket
 /// from the column's value index instead of the rows, when the selection is every live row of the segment
 /// or exactly the rows whose key is in `kr` (the query compiled for the segment, a range on that same
 /// column). The values of each ordinal are cut by the keyer's own key function (the pieces of a calendar or
-/// zoned histogram; the first value of each ordinal of a fixed interval found by bisection over that
-/// expression), so buckets and keys are those of the block walk; each piece costs one `ValueIndex::count`.
-/// Deleted rows are read and taken out of their bucket. The counts must add up to the selection (the rows
-/// with a value, for every live row): otherwise nothing is kept and the block walk runs. `false`: not
-/// applicable here.
+/// zoned histogram; the first value of each ordinal of a fixed interval from that expression, checked, or
+/// by bisection over it), so buckets and keys are those of the block walk; only the pieces within the
+/// query's range are counted, each with a value costs about one `ValueIndex::count` per halving, and a
+/// span without values one. `sel`: the number of selected rows. Deleted rows are read and taken out of
+/// their bucket. The counts must add up to the selection (the rows with a value, for every live row):
+/// otherwise nothing is kept and the block walk runs. `false`: not applicable here.
 fn vix_counts(
     t: &mut Table,
     st: &SegState,
-    docs: &RoaringBitmap,
+    sel: u64,
     kr: Option<crate::exec::KeyRange>,
 ) -> EsResult<bool> {
     use crate::vix::VxKind;
@@ -1799,14 +1986,14 @@ fn vix_counts(
     let rows = st.seg.rows as u64;
     let deletes = st.deletes.as_ref().filter(|x| !x.is_empty());
     let dels = deletes.map_or(0, |x| x.len());
-    let all = docs.len() + dels == rows;
+    let all = sel + dels == rows;
     let (qlo, qhi) = match kr {
         _ if all => (i64::MIN, i64::MAX),
         Some(q) if q.col == r.col.id() && q.kind == VxKind::I64 => (q.lo, q.hi),
         _ => return Ok(false),
     };
     // deleted rows are looked up one by one: a segment with many is walked instead
-    if dels > 4096 && dels * 8 > docs.len() {
+    if dels > 4096 && dels * 8 > sel {
         return Ok(false);
     }
     let Some(vx) = st.seg.vix(r.col.id())? else { return Ok(false) };
@@ -1817,51 +2004,122 @@ fn vix_counts(
     if !((lo as f64).abs() < EXACT && (hi as f64).abs() < EXACT) {
         return Ok(false);
     }
-    // pieces of the value range: (first value, ordinal), increasing
-    let cuts: Vec<(i64, u32)> = match &*k {
-        Keyer::Pieces { p, .. } => p.starts.iter().copied().zip(p.ords.iter().copied()).collect(),
+    // the values counted: the segment's range within the query's
+    let (a0, z0) = (lo.max(qlo), hi.min(qhi));
+    // piece `i` of the value range (`0..np`) holds the values `first(i)..first(i + 1)` and has ordinal `ord(i)`:
+    // the pieces of a calendar or zoned histogram, the ordinals of a fixed interval
+    let fixed = match &*k {
+        Keyer::Pieces { .. } => None,
         Keyer::Fixed {
             interval,
             offset,
             qmin,
             n,
             ..
-        } => {
-            let q = |v: i64| ((v as f64 - offset) / interval).floor() as i64;
-            let mut cuts = Vec::with_capacity(*n as usize);
-            let mut at = lo;
-            for o in 0..*n {
-                let want = qmin + o as i64;
-                if q(at) < want {
-                    // smallest value in (at, hi] whose quotient reaches `want` (q(hi) is the last ordinal's)
-                    let (mut a, mut z) = (at, hi);
-                    if q(z) < want {
-                        return Ok(false);
-                    }
-                    while z - a > 1 {
-                        let mid = a + (z - a) / 2;
-                        if q(mid) >= want {
-                            z = mid;
-                        } else {
-                            a = mid;
-                        }
-                    }
-                    at = z;
-                }
-                if q(at) == want {
-                    cuts.push((at, o));
-                }
-            }
-            cuts
-        }
+        } => Some((*interval, *offset, *qmin, *n)),
         _ => return Ok(false),
     };
+    let pieces = match &*k {
+        Keyer::Pieces { p, .. } => Some(p.clone()),
+        _ => None,
+    };
+    let np = match (fixed, &pieces) {
+        (Some(f), _) => f.3 as usize,
+        (_, Some(p)) => p.starts.len(),
+        _ => return Ok(false),
+    };
+    // the smallest value in [lo, hi + 1] of piece `i` or later (`hi + 1`: none)
+    let first = |i: usize| -> i64 {
+        if i == 0 {
+            return lo;
+        }
+        if i >= np {
+            return hi.saturating_add(1);
+        }
+        match (fixed, &pieces) {
+            (Some((interval, offset, qmin, _)), _) => {
+                let want = qmin + i as i64;
+                let q = |v: i64| ((v as f64 - offset) / interval).floor() as i64;
+                // where the expression says the ordinal starts, corrected by a step or two of rounding;
+                // bisection when that does not settle it
+                let g = ((want as f64 * interval + offset).ceil() as i64).clamp(lo, hi.saturating_add(1));
+                for x in [g, g - 1, g + 1, g - 2, g + 2] {
+                    if x > lo && x <= hi && q(x) >= want && q(x - 1) < want {
+                        return x;
+                    }
+                }
+                let (mut a, mut z) = (lo, hi.saturating_add(1));
+                if q(lo) >= want {
+                    return lo;
+                }
+                while z - a > 1 {
+                    let mid = a + (z - a) / 2;
+                    if q(mid) >= want {
+                        z = mid;
+                    } else {
+                        a = mid;
+                    }
+                }
+                z
+            }
+            (_, Some(p)) => p.starts[i],
+            _ => unreachable!(),
+        }
+    };
+    let ord_of = |i: usize| -> u32 {
+        match &pieces {
+            Some(p) => p.ords[i],
+            None => i as u32,
+        }
+    };
+    // the pieces holding a0 and z0
+    let piece_of = |v: i64| -> usize {
+        match (fixed, &pieces) {
+            (Some((interval, offset, qmin, n)), _) => {
+                let mut i = ((((v as f64 - offset) / interval).floor() as i64 - qmin).max(0) as usize).min(n as usize - 1);
+                // the expression of the keys is monotone; `first` decides at the edges
+                while i > 0 && first(i) > v {
+                    i -= 1;
+                }
+                while i + 1 < np && first(i + 1) <= v {
+                    i += 1;
+                }
+                i
+            }
+            (_, Some(p)) => p.starts.partition_point(|&s| s <= v).saturating_sub(1),
+            _ => unreachable!(),
+        }
+    };
+    // pieces with a value: (first value counted, ordinal), increasing; a span of pieces without one costs a
+    // single count however many keys it covers (outliers stretch a segment's range over many empty keys)
+    let mut cuts: Vec<(i64, u32)> = Vec::new();
     let (n, ords) = (t.cnt.len(), &mut t.cnt);
-    for (i, &(a, o)) in cuts.iter().enumerate() {
-        let z = cuts.get(i + 1).map_or(hi, |c| c.0 - 1);
-        let (a, z) = (a.max(qlo), z.min(qhi));
-        if a <= z && (o as usize) < n {
-            ords[o as usize] += vx.count(Some(a), Some(z));
+    if a0 <= z0 && np > 0 {
+        let (pa, pz) = (piece_of(a0), piece_of(z0));
+        let mut stack = vec![(pa, pz)];
+        while let Some((x, y)) = stack.pop() {
+            let va = first(x).max(a0);
+            let vz = (first(y + 1) - 1).min(z0);
+            if va > vz {
+                continue;
+            }
+            let c = vx.count(Some(va), Some(vz));
+            if c == 0 {
+                continue;
+            }
+            if x == y {
+                let o = ord_of(x);
+                if (o as usize) >= n {
+                    return Ok(false);
+                }
+                ords[o as usize] += c;
+                cuts.push((va, o));
+                continue;
+            }
+            // the left half is popped first: cuts come out in value order
+            let mid = x + (y - x) / 2;
+            stack.push((mid + 1, y));
+            stack.push((x, mid));
         }
     }
     // deleted rows: out of their bucket when the range holds them
@@ -1899,10 +2157,116 @@ fn vix_counts(
         // the live rows with a value
         (vx.row_count() + dead_nulls).checked_sub(dels)
     } else {
-        Some(docs.len())
+        Some(sel)
     };
     if !ok || Some(ords.iter().sum::<u64>()) != want {
         ords.iter_mut().for_each(|c| *c = 0);
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Plan task 5.2: the counts of a keyword `terms` aggregation without sub-aggregations over every live row
+/// of the segment (`sel` of them), from the value index of the column: the entries per dictionary code
+/// (`ValueIndex::keys`; the code is the bucket's ordinal), the rows without a value for `missing`. Deleted
+/// rows are read and taken out of their bucket. The counts must add up to the selection, otherwise nothing
+/// is kept and the block walk runs. `false`: not applicable here.
+/// The codes `[lo, hi)` of a keyword `terms` aggregation that its `include` can accept: the dictionary is
+/// sorted, so the terms with the pattern's literal start are one run of codes. `None`: all codes.
+fn code_range(d: &AggDef, r: &Reader) -> EsResult<Option<(u32, u32)>> {
+    let Kind::Terms { filter: Some(f), .. } = &d.kind else { return Ok(None) };
+    let Some(p) = f.required_prefix() else { return Ok(None) };
+    let dict = r.col.dict();
+    let lo = dict.rank(p.as_bytes(), false)?;
+    // the least byte string above every string with this start
+    let mut up = p.as_bytes().to_vec();
+    while up.last() == Some(&0xff) {
+        up.pop();
+    }
+    let hi = match up.last_mut() {
+        Some(b) => {
+            *b += 1;
+            dict.rank(&up, false)?
+        }
+        None => dict.len(),
+    };
+    Ok(Some((lo, hi.max(lo))))
+}
+
+fn vix_terms(t: &mut Table, d: &AggDef, st: &SegState, sel: u64) -> EsResult<bool> {
+    use crate::vix::VxKind;
+    if !t.accs.is_empty() {
+        return Ok(false);
+    }
+    let Some(Keyer::Code { r, missing, .. }) = t.keyer.as_mut() else { return Ok(false) };
+    let rows = st.seg.rows as u64;
+    let deletes = st.deletes.as_ref().filter(|x| !x.is_empty());
+    let dels = deletes.map_or(0, |x| x.len());
+    if sel + dels != rows || (dels > 4096 && dels * 8 > sel) {
+        return Ok(false);
+    }
+    let Some(vx) = st.seg.vix(r.col.id())? else { return Ok(false) };
+    if vx.kind() != VxKind::Code || vx.multi() {
+        return Ok(false);
+    }
+    let missing = *missing;
+    let range = code_range(d, r)?;
+    let cnt = &mut t.cnt;
+    let (lo, hi) = range.unwrap_or((0, u32::MAX));
+    for (key, n) in vx.keys_from(lo as i64) {
+        if key >= hi as i64 {
+            break;
+        }
+        match cnt.get_mut(key as usize) {
+            Some(c) if key >= 0 => *c += n,
+            _ => {
+                cnt.iter_mut().for_each(|c| *c = 0);
+                return Ok(false);
+            }
+        }
+    }
+    let inside = |c: u32| lo <= c && c < hi;
+    // deleted rows: out of their bucket
+    let br = st.seg.reader.block_rows().max(1) as u32;
+    let mut dead_nulls = 0u64;
+    let mut ok = true;
+    for row in deletes.into_iter().flat_map(|x| x.iter()) {
+        r.load((row / br) as usize)?;
+        let i = row % br;
+        if !r.ok(i) {
+            dead_nulls += 1;
+            continue;
+        }
+        let code = r.c[i as usize];
+        if !inside(code) {
+            continue;
+        }
+        match cnt.get_mut(code as usize) {
+            Some(c) if *c > 0 => *c -= 1,
+            _ => {
+                ok = false;
+                break;
+            }
+        }
+    }
+    // the live rows without a value
+    let nulls = (rows - vx.row_count()).checked_sub(dead_nulls);
+    if ok && missing != NONE {
+        match (nulls, cnt.get_mut(missing as usize)) {
+            (Some(n), Some(c)) => *c += n,
+            _ => ok = false,
+        }
+    }
+    // with a range only the codes in it are counted; the deletes check them then
+    let want = if range.is_some() {
+        Some(cnt.iter().sum::<u64>())
+    } else if missing != NONE {
+        Some(sel)
+    } else {
+        nulls.map(|n| sel - n.min(sel))
+    };
+    if !ok || Some(cnt.iter().sum::<u64>()) != want {
+        cnt.iter_mut().for_each(|c| *c = 0);
         return Ok(false);
     }
     Ok(true)
@@ -2182,7 +2546,7 @@ impl<'a> NestedPlan<'a> {
 
 /// A root `auto_date_histogram` without sub-aggregations: documents in row order through
 /// [`autodate::AutoRun`]; a block whose values round to one key at the current rounding counts at once.
-struct AutoPlan {
+pub(super) struct AutoPlan {
     r: Reader,
     missing: Option<i64>,
     float: bool,
@@ -2208,6 +2572,54 @@ impl AutoPlan {
             missing,
             float,
         })))
+    }
+
+    /// [`AutoPlan::run`] over the live rows whose value is in `[lo, hi]` (the query of the segment is that
+    /// key range on this column), read from the column's blocks instead of a row set; the same rows in the
+    /// same order, so the same state.
+    fn run_range(mut self, d: &AggDef, s: &mut St, st: &SegState, lo: i64, hi: i64) -> EsResult<()> {
+        bump!(AUTO);
+        let St::X(x) = s else { return Err(internal("auto_date_histogram state")) };
+        let ext::XSt::Auto(auto) = &mut **x else { return Err(internal("auto_date_histogram state")) };
+        let Kind::X(xd) = &d.kind else { return Err(internal("auto_date_histogram definition")) };
+        let ext::XDef::AutoDate(def) = &**xd else { return Err(internal("auto_date_histogram definition")) };
+        let monotone = matches!(def.zone(), crate::tz::Zone::Fixed(_));
+        let mut run = autodate::AutoRun::new(auto, def);
+        let r = &mut self.r;
+        let geo = Geo::of(&st.seg);
+        let dels = st.deletes.as_ref().filter(|x| !x.is_empty());
+        for b in 0..geo.blocks {
+            let m = *r.meta(b);
+            if !m.has_minmax {
+                continue;
+            }
+            let (a, z) = (m.min as i64, m.max as i64);
+            if z < lo || a > hi {
+                continue;
+            }
+            let (rl, rh) = geo.span(b);
+            let n = (rh - rl) as usize;
+            let dead = dels.map_or(0, |x| x.range_cardinality(rl..rh));
+            if lo <= a && z <= hi && m.null_count == 0 && dead == 0 {
+                if monotone && run.many(a, z, n as u64)? {
+                    bump!(ONE_BUCKET_BLOCKS);
+                    continue;
+                }
+                r.load(b)?;
+                for &v in &r.i[..n] {
+                    run.one(v);
+                }
+                continue;
+            }
+            r.load(b)?;
+            for i in 0..n as u32 {
+                let v = r.i[i as usize];
+                if r.ok(i) && lo <= v && v <= hi && !(dead > 0 && dels.is_some_and(|x| x.contains(rl + i))) {
+                    run.one(v);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn run(mut self, d: &AggDef, s: &mut St, docs: &RoaringBitmap, geo: &Geo) -> EsResult<()> {

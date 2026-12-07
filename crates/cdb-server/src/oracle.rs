@@ -518,6 +518,13 @@ impl Gen {
                     let at = made as i64 * 7 * 60_000 + self.r.below(400_000) as i64;
                     doc["seq"] = json!(iso(BASE_MS + 40 * 86_400_000 + at));
                     doc["seq_n"] = json!(made as i64 * 3 + self.r.below(3) as i64);
+                    if self.r.chance(0.01) {
+                        // an outlier, far from the others (histograms too wide for a dense table of keys)
+                        let far = 40_000_000_000i64 + self.r.below(1_000_000) as i64;
+                        let sign = if self.r.chance(0.5) { -1 } else { 1 };
+                        doc["seq_n"] = json!(sign * far);
+                        doc["seq"] = json!(iso(BASE_MS + sign * 80 * 365 * 86_400_000));
+                    }
                 }
                 body.push_str(&format!("{{\"index\":{{\"_id\":\"d{id}\"}}}}\n{doc}\n"));
             }
@@ -1231,6 +1238,14 @@ impl Gen {
                     if self.r.chance(0.1) {
                         t.insert("min_doc_count".into(), json!(self.r.range(0, 3)));
                     }
+                    // patterns with a literal start narrow the dictionary codes block mode counts
+                    if f.kind == Kind::Keyword && self.r.chance(0.2) {
+                        let p = *self.r.pick(&["k1.*", "k1[0-4]?", "k2.*", "k.*", "k3|k4", "zz.*", "k1", "k\\.*"]);
+                        t.insert("include".into(), json!(p));
+                        if self.r.chance(0.3) {
+                            t.insert("exclude".into(), json!(*self.r.pick(&["k1", "k12.*"])));
+                        }
+                    }
                     json!({"terms": t})
                 }
                 2 => {
@@ -1372,6 +1387,18 @@ impl Gen {
         };
         if self.r.chance(0.2) {
             h.insert("min_doc_count".into(), json!(*self.r.pick(&[0, 2])));
+        }
+        if date && self.r.chance(0.3) {
+            // `auto_date_histogram` over a range on its own field: read from the column without a row set
+            let mut a = Map::new();
+            a.insert("field".into(), json!(field));
+            a.insert("buckets".into(), json!(self.r.range(1, 40)));
+            if let Some(z) = h.get("time_zone") {
+                a.insert("time_zone".into(), z.clone());
+            }
+            h = a;
+            let q = if self.r.chance(0.8) { Some(range) } else { None };
+            return (q, json!({"h": {"auto_date_histogram": h}}));
         }
         let kind = if date { "date_histogram" } else { "histogram" };
         let q = match self.r.below(4) {
@@ -2283,9 +2310,24 @@ fn by_query_round(g: &mut Gen, schema: &Schema, steps: &[Step], fail: &dyn Fn(&J
     let (a, b) = (server(), server());
     load(&a, schema, steps);
     load(&b, schema, steps);
+    // The two servers create their indexes apart, so an error naming the index
+    // carries different uuids.
+    fn drop_uuids(v: &mut J) {
+        match v {
+            J::Object(o) => {
+                o.shift_remove("index_uuid");
+                o.values_mut().for_each(drop_uuids);
+            }
+            J::Array(a) => a.iter_mut().for_each(drop_uuids),
+            _ => {}
+        }
+    }
     let strip = |mut r: (u16, J)| {
         if let Some(o) = r.1.as_object_mut() {
             o.shift_remove("took");
+            if let Some(e) = o.get_mut("error") {
+                drop_uuids(e);
+            }
         }
         r
     };

@@ -2213,13 +2213,50 @@ pub fn run_shard(
         };
         Ok(query::Res { docs, scores })
     };
+    // without hits, a segment whose query is one key range can be counted by the aggregations on the value
+    // index alone (`ShardAggs::collect_key_range`): no row set is made for it
+    let mut counted = vec![false; segs.len()];
+    if let Some(a) = agg.as_mut() {
+        if on_clauses
+            && plain
+            && !windowed
+            && k == 0
+            && !need_scores
+            && req.post_filter.is_none()
+            && a.wants_key_range()
+        {
+            for (si, st) in segs.iter().enumerate() {
+                // (clauses not compiled up front are compiled here, and kept for the loop)
+                if clauses[si].is_none() {
+                    clauses[si] = compile_seg(st);
+                }
+                let Some(Ok(c)) = &clauses[si] else { continue };
+                let Some(kr) = c.as_key_range() else { continue };
+                let Some(n) = exec::exact_live_count(&**c, st)? else { continue };
+                if a.collect_key_range(&ctx, st, kr, n)? {
+                    total += n;
+                    counted[si] = true;
+                    clauses[si] = None;
+                }
+            }
+        }
+    }
     let mut pre: Vec<Option<EsResult<query::Res>>> = if !windowed && on_clauses && plain && segs.len() > 1 {
         let cs: Vec<std::sync::Mutex<Option<EsResult<Box<dyn exec::Clause>>>>> =
             std::mem::take(&mut clauses).into_iter().map(std::sync::Mutex::new).collect();
-        let pre = seg_map(segs, |i, st| {
-            let c = cs[i].lock().ok().and_then(|mut c| c.take());
-            match_seg(c, st)
-        });
+        let take = |i: usize| cs[i].lock().ok().and_then(|mut c| c.take());
+        let pre = if counted.contains(&true) {
+            // the segments counted above are not matched
+            let left: Vec<usize> = (0..segs.len()).filter(|&i| !counted[i]).collect();
+            let left_segs: Vec<SegState> = left.iter().map(|&i| segs[i].clone()).collect();
+            let mut pre: Vec<Option<EsResult<query::Res>>> = (0..segs.len()).map(|_| None).collect();
+            for (j, r) in seg_map(&left_segs, |j, st| match_seg(take(left[j]), st)).into_iter().enumerate() {
+                pre[left[j]] = r;
+            }
+            pre
+        } else {
+            seg_map(segs, |i, st| match_seg(take(i), st))
+        };
         // the clauses of the segments left for the loop
         clauses = cs.into_iter().map(|c| c.into_inner().ok().flatten()).collect();
         pre
@@ -2242,6 +2279,10 @@ pub fn run_shard(
         worst: None,
     };
     for (si, st) in segs.iter().enumerate().filter(|_| !windowed) {
+        if counted[si] {
+            doc_base += st.seg.rows as i64;
+            continue;
+        }
         if !plain {
             if terminated {
                 break;

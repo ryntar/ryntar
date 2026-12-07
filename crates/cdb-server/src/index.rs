@@ -3861,9 +3861,27 @@ impl Index {
     pub fn merge_as_needed(&self) -> EsResult<()> {
         self.refresh()?;
         for shard in &self.shards {
-            while self.merge_once(shard.id, &|| true)? {}
+            // a merge that lost its sources to a background merge returns false too: done only once the
+            // policy asks for nothing more
+            while self.merge_once(shard.id, &|| true)? || self.merge_wanted(shard.id) {}
         }
         Ok(())
+    }
+
+    /// Whether the merge policy asks for a merge of the shard as it stands.
+    pub(crate) fn merge_wanted(&self, shard_id: u32) -> bool {
+        self.shards.get(shard_id as usize).is_some_and(|shard| {
+            crate::merge_policy::pick(&Self::merge_sizes(&shard.snapshot().segs)).is_some()
+        })
+    }
+
+    fn merge_sizes(segs: &[SegState]) -> Vec<crate::merge_policy::SegSize> {
+        segs.iter()
+            .map(|s| crate::merge_policy::SegSize {
+                rows: s.seg.rows as u64,
+                live: s.live_count(),
+            })
+            .collect()
     }
 
     /// Merge of selected shards only (in a cluster — the primary copies of this node).
@@ -4044,15 +4062,7 @@ impl Index {
             return Ok(false);
         };
         let snap = shard.snapshot();
-        let sizes: Vec<crate::merge_policy::SegSize> = snap
-            .segs
-            .iter()
-            .map(|s| crate::merge_policy::SegSize {
-                rows: s.seg.rows as u64,
-                live: s.live_count(),
-            })
-            .collect();
-        let Some(picked) = crate::merge_policy::pick(&sizes) else {
+        let Some(picked) = crate::merge_policy::pick(&Self::merge_sizes(&snap.segs)) else {
             return Ok(false);
         };
         let sources: Vec<SegState> = picked.iter().map(|i| snap.segs[*i].clone()).collect();

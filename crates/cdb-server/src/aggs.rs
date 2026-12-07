@@ -171,6 +171,14 @@ impl TermFilter {
 }
 
 impl TermFilter {
+    /// A start every accepted term has, from an `include` pattern (`None`: no such start).
+    pub(crate) fn required_prefix(&self) -> Option<&str> {
+        match &self.include {
+            Some(TermSet::Pattern(m)) if !self.ip && !m.literal_prefix().is_empty() => Some(m.literal_prefix()),
+            _ => None,
+        }
+    }
+
     /// The filter of a terms aggregation over an `ip` field: listed addresses become keys; patterns do not
     /// apply to addresses.
     fn for_ip(&self, agg: &str) -> EsResult<TermFilter> {
@@ -4914,9 +4922,51 @@ impl ShardAggs {
     }
 
     /// Some root aggregation could take its counts from a value index when the query of a segment is a key
-    /// range (the `kr` of [`ShardAggs::collect`]).
+    /// range (the `kr` of [`ShardAggs::collect`]), or read the column instead of a row set
+    /// ([`ShardAggs::collect_key_range`]).
     pub fn wants_key_range(&self) -> bool {
-        self.defs.iter().any(|d| matches!(d.kind, Kind::Histogram { .. }) && d.subs.is_empty())
+        self.defs.iter().any(|d| {
+            d.subs.is_empty()
+                && match &d.kind {
+                    Kind::Histogram { .. } => true,
+                    Kind::X(x) => matches!(&**x, ext::XDef::AutoDate(_)),
+                    _ => false,
+                }
+        })
+    }
+
+    /// Collects a segment whose query is exactly the rows with a key of a column in the range `kr`
+    /// (`exec::Clause::as_key_range`), `n` of them live, from the value index or the column without a row
+    /// set, when every root aggregation can (histograms and `auto_date_histogram` without sub-aggregations:
+    /// `block::count_key_range`). `false`: nothing was collected, the caller collects the rows.
+    pub fn collect_key_range(
+        &mut self,
+        ctx: &ShardCtx<'_>,
+        st: &SegState,
+        kr: crate::exec::KeyRange,
+        n: u64,
+    ) -> EsResult<bool> {
+        if self.wants_zero || !ctx.new_exec {
+            return Ok(false);
+        }
+        if self.deferred {
+            ext::enter_segment(ctx, st);
+        }
+        let mut counted = Vec::with_capacity(self.defs.len());
+        for d in &self.defs {
+            if matches!(d.kind, Kind::Global) {
+                return Ok(false);
+            }
+            let Some(p) = block::plan_root(d, ctx, st)? else { return Ok(false) };
+            match block::count_key_range(p, st, kr, n)? {
+                Some(c) => counted.push(c),
+                None => return Ok(false),
+            }
+        }
+        for ((c, d), s) in counted.into_iter().zip(&self.defs).zip(self.states.iter_mut()) {
+            block::write_counted(c, d, s, st)?;
+        }
+        Ok(true)
     }
 
     /// Collects the rows `docs` of a segment. `kr`: the query of this segment is exactly the rows with a key

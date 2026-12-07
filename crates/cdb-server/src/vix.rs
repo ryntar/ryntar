@@ -1155,6 +1155,15 @@ impl ValueIndex {
     }
 
     /// (key, entries) per distinct key, ascending.
+    /// [`keys`](Self::keys) from the first key `>= lo` on.
+    pub fn keys_from(&self, lo: i64) -> KeyCounts<'_> {
+        let ix = self.ix();
+        KeyCounts {
+            pos: if self.l.nb == 0 { Pos { b: 0, j: 0 } } else { ix.pos_lt(lo) },
+            ix,
+            buf: LeafBuf::new(),
+        }
+    }
     pub fn keys(&self) -> KeyCounts<'_> {
         KeyCounts {
             ix: self.ix(),
