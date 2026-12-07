@@ -2213,6 +2213,448 @@ fn run_gen(mut g: Gen, seed: u64, requests: u64, max_docs: u64, stats: &mut Stat
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Geo (plan stage 9)
+
+/// A geo-focused generator: `geo_point` fields (one multi-valued), points on borders (poles, the date line,
+/// cell and polygon edges, circles through other points), and geo queries, sorts and aggregations.
+struct GeoGen {
+    r: Rng,
+    /// points of the documents (lat, lon), for queries that touch them exactly
+    pts: Vec<(f64, f64)>,
+    centers: Vec<(f64, f64)>,
+}
+
+const GEO_LATS: &[f64] = &[
+    90.0, -90.0, 0.0, 45.0, -45.0, 22.5, 48.0, 49.0, 55.0, 60.0, 61.0, 48.75, 48.95, 89.999999, -89.5, 11.25,
+];
+const GEO_LONS: &[f64] = &[
+    180.0, -180.0, 0.0, 179.999999, -179.999999, 7.0, -0.1, 5.0, 15.0, 14.0, 2.2, 2.4, 11.25, 22.5, 90.0, -90.0,
+    -7.0, 45.0,
+];
+
+impl GeoGen {
+    fn new(seed: u64) -> GeoGen {
+        let mut r = Rng::new(seed ^ 0x6e0);
+        let centers = (0..4)
+            .map(|_| (r.range(-800, 800) as f64 / 10.0, r.range(-1790, 1790) as f64 / 10.0))
+            .collect();
+        GeoGen {
+            r,
+            pts: Vec::new(),
+            centers,
+        }
+    }
+
+    fn unit(&mut self) -> f64 {
+        (self.r.next() >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    /// A new point (lat, lon).
+    fn point(&mut self) -> (f64, f64) {
+        let p = match self.r.below(10) {
+            0..=3 => {
+                let c = *self.r.pick(&self.centers.clone());
+                let sp = *self.r.pick(&[0.01, 0.3, 3.0]);
+                let lat = (c.0 + (self.unit() - 0.5) * sp).clamp(-90.0, 90.0);
+                let lon = (c.1 + (self.unit() - 0.5) * sp).clamp(-180.0, 180.0);
+                ((lat * 1e6).round() / 1e6, (lon * 1e6).round() / 1e6)
+            }
+            4 | 5 => (*self.r.pick(GEO_LATS), *self.r.pick(GEO_LONS)),
+            6 => (self.r.range(-360, 360) as f64 / 4.0, self.r.range(-720, 720) as f64 / 4.0),
+            7 if !self.pts.is_empty() => *self.r.pick(&self.pts.clone()),
+            _ => (
+                ((self.unit() * 180.0 - 90.0) * 1e7).round() / 1e7,
+                ((self.unit() * 360.0 - 180.0) * 1e7).round() / 1e7,
+            ),
+        };
+        self.pts.push(p);
+        p
+    }
+
+    /// An existing point, or a new one.
+    fn some_point(&mut self) -> (f64, f64) {
+        if !self.pts.is_empty() && self.r.chance(0.6) {
+            *self.r.pick(&self.pts.clone())
+        } else {
+            let p = self.point();
+            self.pts.pop();
+            p
+        }
+    }
+
+    fn point_json(&mut self, (lat, lon): (f64, f64)) -> J {
+        match self.r.below(5) {
+            0 => json!([lon, lat]),
+            1 => json!(format!("{lat},{lon}")),
+            2 => json!(format!("POINT ({lon} {lat})")),
+            _ => json!({"lat": lat, "lon": lon}),
+        }
+    }
+
+    fn mapping(&mut self) -> J {
+        let shards = self.r.range(1, 3);
+        json!({
+            "settings": {"number_of_shards": shards},
+            "mappings": {"properties": {
+                "loc": {"type": "geo_point"},
+                "loc2": {"type": "geo_point"},
+                "kw": {"type": "keyword"},
+                "n": {"type": "long"}
+            }}
+        })
+    }
+
+    fn doc(&mut self) -> J {
+        let mut d = Map::new();
+        if !self.r.chance(0.1) {
+            let v = if self.r.chance(0.3) {
+                // (an empty array is rejected by the server: see the progress notes)
+                let n = self.r.range(1, 3);
+                J::Array((0..n).map(|_| {
+                    let p = self.point();
+                    self.point_json(p)
+                }).collect())
+            } else {
+                let p = self.point();
+                self.point_json(p)
+            };
+            d.insert("loc".into(), v);
+        }
+        if !self.r.chance(0.2) {
+            let p = self.point();
+            d.insert("loc2".into(), json!({"lat": p.0, "lon": p.1}));
+        }
+        d.insert("kw".into(), json!(format!("k{}", self.r.below(5))));
+        d.insert("n".into(), json!(self.r.range(0, 1000)));
+        J::Object(d)
+    }
+
+    fn docs(&mut self) -> Vec<Step> {
+        let n = self.r.range(300, 2500) as u64;
+        let bulks = self.r.range(2, 6) as u64;
+        let merge_at = self.r.chance(0.3).then(|| self.r.below(bulks));
+        let mut steps = Vec::new();
+        let mut id = 0u64;
+        for b in 0..bulks {
+            let mut body = String::new();
+            while id < n * (b + 1) / bulks {
+                if id > 10 && self.r.chance(0.02) {
+                    body.push_str(&format!("{{\"delete\":{{\"_id\":\"g{}\"}}}}\n", self.r.below(id)));
+                }
+                body.push_str(&format!("{{\"index\":{{\"_id\":\"g{id}\"}}}}\n{}\n", self.doc()));
+                id += 1;
+            }
+            steps.push(Step::Bulk(body));
+            steps.push(Step::Refresh);
+            if merge_at == Some(b) {
+                steps.push(Step::ForceMerge);
+            }
+        }
+        steps
+    }
+
+    fn field(&mut self) -> &'static str {
+        if self.r.chance(0.75) {
+            "loc"
+        } else {
+            "loc2"
+        }
+    }
+
+    fn distance(&mut self, from: (f64, f64)) -> J {
+        match self.r.below(4) {
+            // exactly the distance to another point: points on the circle
+            0 => {
+                let to = self.some_point();
+                json!(format!("{}m", crate::geo::haversine_m(from.0, from.1, to.0, to.1)))
+            }
+            1 => json!(format!("{}km", self.r.pick(&[1, 50, 300, 1500, 5000, 20000]))),
+            2 => json!(format!("{}m", self.r.range(1, 900_000))),
+            _ => json!(*self.r.pick(&["400km", "100km", "73204.78m", "73204.77m", "1mi"])),
+        }
+    }
+
+    /// A ring of `k` vertices around `c` (lon, lat), closed.
+    fn ring(&mut self, c: (f64, f64), rad: f64) -> Vec<J> {
+        let k = self.r.range(3, 7) as usize;
+        let mut angles: Vec<f64> = (0..k).map(|_| self.unit() * std::f64::consts::TAU).collect();
+        angles.sort_by(f64::total_cmp);
+        let mut v: Vec<(f64, f64)> = angles
+            .iter()
+            .map(|a| {
+                let r = rad * (0.4 + 0.6 * self.unit());
+                ((c.0 + r * a.cos()).clamp(-180.0, 180.0), (c.1 + r * a.sin()).clamp(-90.0, 90.0))
+            })
+            .collect();
+        // vertices on document points or on special values
+        for p in v.iter_mut() {
+            match self.r.below(6) {
+                0 if !self.pts.is_empty() => {
+                    let q = *self.r.pick(&self.pts.clone());
+                    *p = (q.1, q.0);
+                }
+                1 => p.0 = *self.r.pick(GEO_LONS),
+                2 => p.1 = *self.r.pick(GEO_LATS),
+                _ => {}
+            }
+        }
+        v.push(v[0]);
+        v.into_iter().map(|(x, y)| json!([x, y])).collect()
+    }
+
+    fn shape(&mut self) -> J {
+        let c = self.some_point();
+        let c = (c.1, c.0);
+        let rad = *self.r.pick(&[0.001, 0.5, 5.0, 20.0, 60.0]);
+        match self.r.below(9) {
+            0 => json!({"type": "multipolygon", "coordinates": [[self.ring(c, rad)], [self.ring((c.0 / 2.0, c.1 / 2.0), rad)]]}),
+            1 => {
+                let outer = self.ring(c, rad);
+                let hole = self.ring(c, rad * 0.3);
+                json!({"type": "polygon", "coordinates": [outer, hole]})
+            }
+            2 => json!({"type": "envelope", "coordinates": [[c.0 - rad, c.1 + rad / 2.0], [c.0 + rad, c.1 - rad / 2.0]]}),
+            3 => json!({"type": "point", "coordinates": [c.0, c.1]}),
+            4 => {
+                let to = self.some_point();
+                json!({"type": "linestring", "coordinates": [[c.0, c.1], [to.1, to.0]]})
+            }
+            5 => {
+                let from = (c.1, c.0);
+                json!({"type": "circle", "radius": self.distance(from), "coordinates": [c.0, c.1]})
+            }
+            6 => json!(format!("POLYGON (({} {}, {} {}, {} {}, {} {}))", c.0, c.1, c.0 + rad, c.1, c.0, c.1 + rad / 2.0, c.0, c.1)),
+            _ => json!({"type": "polygon", "coordinates": [self.ring(c, rad)]}),
+        }
+    }
+
+    fn leaf(&mut self) -> J {
+        let f = self.field();
+        match self.r.below(7) {
+            0 => {
+                let (a, b) = (self.some_point(), self.some_point());
+                let (top, bottom) = (a.0.max(b.0), a.0.min(b.0));
+                let (left, right) = if self.r.chance(0.7) { (a.1.min(b.1), a.1.max(b.1)) } else { (a.1.max(b.1), a.1.min(b.1)) };
+                json!({"geo_bounding_box": {f: {"top_left": {"lat": top, "lon": left}, "bottom_right": {"lat": bottom, "lon": right}}}})
+            }
+            1 | 2 => {
+                let c = self.some_point();
+                let mut q = Map::new();
+                q.insert(f.into(), self.point_json(c));
+                q.insert("distance".into(), self.distance(c));
+                if self.r.chance(0.1) {
+                    q.insert("distance_type".into(), json!("plane"));
+                }
+                json!({"geo_distance": q})
+            }
+            3 | 4 => {
+                let rel = *self.r.pick(&["intersects", "intersects", "within", "disjoint", "contains"]);
+                json!({"geo_shape": {f: {"shape": self.shape(), "relation": rel}}})
+            }
+            _ => {
+                let (lat, lon) = self.some_point();
+                let cell = match self.r.below(3) {
+                    0 => {
+                        let len = self.r.range(1, 7) as u32;
+                        json!({"geohash": crate::geo::geohash_text(crate::geo::geohash_cell(lat, lon, len), len)})
+                    }
+                    1 => {
+                        let z = self.r.range(0, 14) as u32;
+                        let n = 1u32 << z;
+                        json!({"geotile": format!("{z}/{}/{}", crate::geo::tile_x(lon, n), crate::geo::tile_y(lat, n))})
+                    }
+                    _ => {
+                        let res = h3o::Resolution::try_from(self.r.range(0, 5) as u8).expect("resolution");
+                        let (lat, lon) = crate::geo::quantize(lat, lon);
+                        let c = h3o::LatLng::new(lat, lon).expect("point").to_cell(res);
+                        json!({"geohex": format!("{:x}", u64::from(c))})
+                    }
+                };
+                json!({"geo_grid": {f: cell}})
+            }
+        }
+    }
+
+    fn query(&mut self) -> J {
+        match self.r.below(10) {
+            0..=5 => self.leaf(),
+            6 | 7 => json!({"bool": {"must": [self.leaf()], "filter": [self.leaf()]}}),
+            8 => json!({"bool": {"filter": [self.leaf(), {"term": {"kw": format!("k{}", self.r.below(5))}}]}}),
+            _ => json!({"bool": {"must": [self.leaf()], "must_not": [self.leaf()]}}),
+        }
+    }
+
+    fn agg(&mut self) -> J {
+        let f = self.field();
+        let bounds = |g: &mut GeoGen| {
+            let (a, b) = (g.some_point(), g.some_point());
+            json!({"top_left": {"lat": a.0.max(b.0), "lon": a.1.min(b.1)}, "bottom_right": {"lat": a.0.min(b.0), "lon": a.1.max(b.1)}})
+        };
+        let mut a = match self.r.below(8) {
+            0 => json!({"geo_centroid": {"field": f}}),
+            1 => json!({"value_count": {"field": f}}),
+            2 => json!({"geo_bounds": {"field": f}}),
+            3 => {
+                let o = self.some_point();
+                let unit = *self.r.pick(&["km", "m", "mi"]);
+                let mut ranges = vec![];
+                let mut at = 0.0;
+                for _ in 0..self.r.range(1, 4) {
+                    let next = at + *self.r.pick(&[10.0, 100.0, 1000.0, 5000.0]);
+                    ranges.push(json!({"from": at, "to": next}));
+                    at = next;
+                }
+                if self.r.chance(0.3) {
+                    ranges.push(json!({"from": at}));
+                }
+                json!({"geo_distance": {"field": f, "origin": format!("{}, {}", o.0, o.1), "unit": unit, "ranges": ranges}})
+            }
+            4 | 5 => {
+                let mut g = json!({"geohash_grid": {"field": f, "precision": self.r.range(1, 6)}});
+                if self.r.chance(0.4) {
+                    g["geohash_grid"]["bounds"] = bounds(self);
+                }
+                g
+            }
+            6 => {
+                let mut g = json!({"geotile_grid": {"field": f, "precision": self.r.range(0, 12)}});
+                if self.r.chance(0.4) {
+                    g["geotile_grid"]["bounds"] = bounds(self);
+                }
+                g
+            }
+            _ => json!({"geohex_grid": {"field": f, "precision": self.r.range(0, 3)}}),
+        };
+        if self.r.chance(0.2) && a.get("geo_centroid").is_none() && a.get("value_count").is_none() && a.get("geo_bounds").is_none() {
+            a["aggs"] = json!({"c": {"geo_centroid": {"field": "loc"}}, "v": {"value_count": {"field": "loc2"}}});
+        }
+        a
+    }
+
+    fn sort(&mut self) -> J {
+        let f = self.field();
+        let pts: J = if self.r.chance(0.2) {
+            let (a, b) = (self.some_point(), self.some_point());
+            json!([[a.1, a.0], [b.1, b.0]])
+        } else {
+            let p = self.some_point();
+            self.point_json(p)
+        };
+        let mut g = Map::new();
+        g.insert(f.into(), pts);
+        g.insert("order".into(), json!(*self.r.pick(&["asc", "asc", "desc"])));
+        g.insert("unit".into(), json!(*self.r.pick(&["km", "m"])));
+        if self.r.chance(0.4) {
+            g.insert("mode".into(), json!(*self.r.pick(&["min", "max", "avg", "median"])));
+        }
+        if self.r.chance(0.1) {
+            g.insert("distance_type".into(), json!("plane"));
+        }
+        let mut s = vec![json!({"_geo_distance": g})];
+        if self.r.chance(0.3) {
+            s.push(json!({"n": "asc"}));
+        }
+        J::Array(s)
+    }
+
+    fn request(&mut self) -> J {
+        let mut b = Map::new();
+        if !self.r.chance(0.1) {
+            b.insert("query".into(), self.query());
+        }
+        b.insert("size".into(), json!(*self.r.pick(&[0, 3, 10, 10, 50])));
+        match self.r.below(4) {
+            0 => {
+                b.insert("track_total_hits".into(), json!(true));
+            }
+            1 => {
+                b.insert("track_total_hits".into(), json!(*self.r.pick(&[5, 100])));
+            }
+            _ => {}
+        }
+        match self.r.below(10) {
+            0..=2 => {
+                b.insert("sort".into(), self.sort());
+            }
+            3 => {
+                b.insert("sort".into(), json!(["_doc"]));
+            }
+            _ => {}
+        }
+        if self.r.chance(0.4) {
+            b.insert("aggs".into(), json!({"a": self.agg()}));
+        }
+        J::Object(b)
+    }
+}
+
+/// Deletes the geo indexes of every other segment (by `seed`): those segments read the columns.
+fn strip_gix(s: &Server, seed: u64) -> u64 {
+    let Ok(Some(index)) = s.cat().write_index(INDEX) else { return 0 };
+    let mut n = 0;
+    let mut i = seed;
+    for sh in &index.shards {
+        for st in sh.snapshot().segs.iter() {
+            i += 1;
+            if i.is_multiple_of(2) {
+                continue;
+            }
+            let seg = &st.seg;
+            for c in seg.reader.column_ids().collect::<Vec<u32>>() {
+                let p = crate::gix::path_of(seg, c);
+                if seg.storage().exists(&p).unwrap_or(false) {
+                    let _ = seg.storage().delete(&p);
+                }
+            }
+            if let Ok(mut c) = seg.vix_cache.lock() {
+                c.clear();
+            }
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Geo seeds: a geo mapping and documents ([`GeoGen`]), `requests` geo requests both ways.
+pub(crate) fn run_seed_geo(seed: u64, requests: u64, stats: &mut Stats) {
+    let mut g = GeoGen::new(seed);
+    let mapping = g.mapping();
+    let steps = g.docs();
+    let storage: Arc<dyn cdb_format::storage::Storage> = Arc::new(cdb_format::storage::MemStorage::new());
+    let s = server_on(storage.clone());
+    let block = [0u32, 16, 64, 256][(seed % 4) as usize];
+    let key = Arc::as_ptr(&storage) as *const () as usize;
+    if block > 0 {
+        crate::index::TEST_BLOCK_ROWS.lock().expect("lock").push((key, block));
+    }
+    let (st, r) = http(&s, "PUT", &format!("/{INDEX}"), mapping.to_string().as_bytes());
+    assert_eq!(st, 200, "create index: {r}");
+    for step in &steps {
+        let (st, r) = match step {
+            Step::Bulk(b) => http(&s, "POST", &format!("/{INDEX}/_bulk"), b.as_bytes()),
+            Step::Refresh => http(&s, "POST", &format!("/{INDEX}/_refresh"), b""),
+            Step::ForceMerge => http(&s, "POST", &format!("/{INDEX}/_forcemerge?max_num_segments=1"), b""),
+        };
+        assert_eq!(st, 200, "load: {r}");
+        assert_ne!(r["errors"], json!(true), "bulk errors: {r}");
+    }
+    if block > 0 {
+        crate::index::TEST_BLOCK_ROWS.lock().expect("lock").retain(|(k, _)| *k != key);
+    }
+    let stripped = if seed % 3 == 1 { strip_gix(&s, seed) } else { 0 };
+    let (_, c) = http(&s, "GET", &format!("/{INDEX}/_count"), b"");
+    eprintln!("oracle geo seed {seed}: {} live docs, {stripped} segments without geo indexes", c["count"]);
+    for _ in 0..requests {
+        let body = g.request();
+        let (a, b) = run_both(&s, &body);
+        if let Err(d) = assert_same(&a, &b) {
+            panic!("oracle mismatch\n  geo seed: {seed}\n  mapping: {mapping}\n  request: {body}\n  first difference: {d}");
+        }
+        stats.record(&body, false, &a);
+    }
+}
+
 /// Deletes the value indexes of every other segment of the index (by `seed`): those segments run on the
 /// fallbacks. The number of segments stripped.
 fn strip_vix(s: &Server, seed: u64) -> u64 {
@@ -2334,6 +2776,7 @@ mod tests {
         eprintln!("{report}");
         eprintln!("{}", crate::exec::topk::cov::report());
         eprintln!("{}", crate::aggs::block_cov_report());
+        eprintln!("{}", crate::exec::leaf_geo::cov::report());
         assert!(stats.ok * 100 >= stats.requests * 95, "too many failing requests\n{report}");
         assert!(stats.nonempty_hits * 100 >= stats.want_hits * 50, "too few hits\n{report}");
         assert!(stats.nonzero_total * 100 >= stats.ok * 40, "too many zero totals\n{report}");
@@ -2356,9 +2799,29 @@ mod tests {
         for seed in 15..=19 {
             run_seed_aggs(seed, 400, 3000, &mut stats);
         }
+        // geo queries, sorts and aggregations
+        for seed in 20..=25 {
+            run_seed_geo(seed, 300, &mut stats);
+        }
         assert!(stats.requests + stats.invalid >= 10_000, "{}", stats.report());
         check_health(&stats);
         eprintln!("oracle_smoke: {:.1} s", t.elapsed().as_secs_f64());
+    }
+
+    /// Geo seeds only (`ORACLE_GEO_SEEDS=a..b`, default 20..26): `cargo test -p cdb-server oracle_geo -- --ignored`
+    #[test]
+    #[ignore]
+    fn oracle_geo() {
+        let (a, b) = std::env::var("ORACLE_GEO_SEEDS")
+            .ok()
+            .and_then(|v| v.split_once("..").and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))))
+            .unwrap_or((20u64, 26u64));
+        let mut stats = Stats::default();
+        for seed in a..b {
+            run_seed_geo(seed, 300, &mut stats);
+        }
+        eprintln!("{}", crate::exec::leaf_geo::cov::report());
+        check_health(&stats);
     }
 
     /// `ORACLE_SEEDS=1,2,3` (default: 8 seeds from the clock, printed) and `ORACLE_REQUESTS=N` (default 10 000,
@@ -2386,6 +2849,8 @@ mod tests {
             // aggregation-focused
             if i % 4 == 3 {
                 run_seed_aggs(seed, n, 3000, &mut stats);
+            } else if i % 4 == 2 {
+                run_seed_geo(seed, n, &mut stats);
             } else {
                 run_seed_with(seed, n, 3000, i % 2 == 1, &mut stats);
             }

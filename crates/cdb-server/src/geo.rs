@@ -5,29 +5,41 @@ type Rings = Vec<Vec<(f64, f64)>>;
 const LAT_DECODE: f64 = 180.0 / 4294967296.0;
 const LON_DECODE: f64 = 360.0 / 4294967296.0;
 
-fn enc_lat(lat: f64) -> i64 {
+pub(crate) fn enc_lat(lat: f64) -> i64 {
     if lat >= 90.0 {
         return i32::MAX as i64;
     }
     (lat / LAT_DECODE).floor() as i64
 }
-fn enc_lat_ceil(lat: f64) -> i64 {
+pub(crate) fn enc_lat_ceil(lat: f64) -> i64 {
     if lat >= 90.0 {
         return i32::MAX as i64;
     }
     (lat / LAT_DECODE).ceil() as i64
 }
-fn enc_lon(lon: f64) -> i64 {
+pub(crate) fn enc_lon(lon: f64) -> i64 {
     if lon >= 180.0 {
         return i32::MAX as i64;
     }
     (lon / LON_DECODE).floor() as i64
 }
-fn enc_lon_ceil(lon: f64) -> i64 {
+pub(crate) fn enc_lon_ceil(lon: f64) -> i64 {
     if lon >= 180.0 {
         return i32::MAX as i64;
     }
     (lon / LON_DECODE).ceil() as i64
+}
+
+/// Degrees of latitude per step of Lucene's 32-bit encoding.
+pub const LAT_STEP: f64 = LAT_DECODE;
+/// Degrees of longitude per step of Lucene's 32-bit encoding.
+pub const LON_STEP: f64 = LON_DECODE;
+
+/// A point in Lucene's 32-bit encoding (`GeoEncodingUtils`), the values every comparison here quantizes to:
+/// (latitude, longitude).
+#[inline]
+pub fn encode(lat: f64, lon: f64) -> (i32, i32) {
+    (enc_lat(lat) as i32, enc_lon(lon) as i32)
 }
 
 /// Point inside a rectangle (top_left, bottom_right), handling the date line crossing.
@@ -58,7 +70,7 @@ pub fn bbox(polys: &[Rings]) -> (f64, f64, f64, f64) {
     (a, b, c, d)
 }
 
-fn point_in_ring(x: f64, y: f64, ring: &[(f64, f64)]) -> bool {
+pub(crate) fn point_in_ring(x: f64, y: f64, ring: &[(f64, f64)]) -> bool {
     let mut inside = false;
     let n = ring.len();
     // (a line, a ring that does not close, has no inside)
@@ -298,7 +310,7 @@ pub fn shapes_intersect(shape: &[Rings], query: &[Rings], qb: (f64, f64, f64, f6
 }
 
 /// Mean earth radius in meters, as Lucene's `SloppyMath` / Elasticsearch use for `arc` distances.
-const EARTH_MEAN_RADIUS_M: f64 = 6_371_008.771_4;
+pub(crate) const EARTH_MEAN_RADIUS_M: f64 = 6_371_008.771_4;
 
 /// Great-circle (`arc`) distance between two points in meters.
 pub fn haversine_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {

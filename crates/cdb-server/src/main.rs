@@ -27,6 +27,7 @@ mod error;
 mod esql;
 mod exec;
 mod geo;
+mod gix;
 mod greekstem;
 mod grok;
 mod hitfields;

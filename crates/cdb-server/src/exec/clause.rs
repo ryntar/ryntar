@@ -195,6 +195,9 @@ pub fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<B
         }
         _ => {}
     }
+    if let Some(c) = super::leaf_geo::compile(ctx, q, st, need)? {
+        return Ok(c);
+    }
     Ok(match q {
         Q::Named { query, .. } => return compile(ctx, query, st, scored),
         Q::MatchAll(b) => Box::new(MatchAll::new(rows, score_of(need, *b))),
@@ -427,6 +430,21 @@ pub fn const_shape(ctx: &ShardCtx, q: &Q) -> bool {
                     }))
         }
         Q::Bool { must, should, .. } => should.is_empty() && must.iter().all(|q| const_shape(ctx, q)),
+        // the geo queries `leaf_geo` runs natively: constant scores
+        Q::GeoBox { field, .. }
+        | Q::GeoDistance {
+            field, plane: false, ..
+        }
+        | Q::GeoCircle { field, .. } => ctx.mapping.get(field).is_some_and(|f| matches!(f.ty, FType::GeoPoint)),
+        Q::GeoGrid { field, cell, .. } => {
+            ctx.mapping.get(field).is_some_and(|f| matches!(f.ty, FType::GeoPoint))
+                && (matches!(cell, crate::geo::GridCell::Hex(_)) || cell.encoded().is_ok())
+        }
+        Q::GeoShape { field, rings, relation } => {
+            ctx.mapping.get(field).is_some_and(|f| matches!(f.ty, FType::GeoPoint))
+                && !(relation == "contains"
+                    && matches!(rings.as_slice(), [poly] if poly.len() == 1 && poly[0].len() == 1))
+        }
         _ => false,
     }
 }
