@@ -1,39 +1,40 @@
-//! Unscored single-term text leaf: a `term` query on a text field, or a `match` whose text analyzes to one
-//! term, in filter context or in a request that needs no scores. Its rows are the term's postings in the
-//! segment's text index (deleted rows included, as the clause contract allows): the estimate is the term's
-//! document frequency, the verifier searches the postings (galloping forward from the last position), and a
-//! bitmap is built only when asked, for the rows asked.
+//! Text term leaves over the text index v3 (`textfmt.rs`): the unscored term clause and the BM25 term scorer.
 //!
-//! The leaf reads the index only through [`TermDocs`], so that the text index v3 (plan stage 6) replaces one
-//! small adaptor; scored text terms stay on the legacy evaluator until stage 6 gives them a scorer.
+//! - [`TextTermLeaf`]: a `term` query on a text field, or a `match` whose text analyzes to one term, in filter
+//!   context or in a request that needs no scores. Its rows are the term's postings (deleted rows included, as
+//!   the clause contract allows): the estimate is the term's document frequency, the verifier advances a
+//!   postings cursor (a row asked out of order starts a new cursor), and bitmaps are built from the documents
+//!   of the cursor inside the window or candidate range asked.
+//! - [`TermScorer`]: the same postings with BM25 scores, `sim.score(freq, norm)` exactly as the legacy
+//!   `term_res` computes them, and block-max skipping once a top-k collector says which score is competitive.
 
 use super::clause::{BitSink, Clause, Est, Verifier, Within};
-use crate::error::EsResult;
-use crate::text::TextField;
+use super::wand::DocScorer;
+use crate::error::{EsError, EsResult};
+use crate::text::{Bm25, TextField};
+use crate::textfmt::{PostingsCursor, TermInfo, NO_MORE};
 use roaring::RoaringBitmap;
 use std::sync::Arc;
 
-/// The postings of one term of a segment's text index.
+/// One term of a segment's text index.
 pub(crate) struct TermDocs {
-    tf: Arc<TextField>,
-    ord: usize,
-    df: u64,
+    pub(crate) tf: Arc<TextField>,
+    pub(crate) ti: TermInfo,
 }
 
 impl TermDocs {
     /// The term in the index, `None` when the segment has no row with it.
     pub(crate) fn open(tf: Arc<TextField>, term: &str) -> EsResult<Option<TermDocs>> {
-        Ok(tf.find_df(term)?.map(|(ord, df)| TermDocs { tf, ord, df }))
+        Ok(tf.term_info(term)?.map(|ti| TermDocs { tf, ti }))
     }
 
     /// Rows holding the term (deleted rows included).
     pub(crate) fn df(&self) -> u64 {
-        self.df
+        self.ti.df as u64
     }
 
-    /// The rows holding the term, ascending (loaded on first use and kept with the index).
-    pub(crate) fn docs(&self) -> EsResult<&[u32]> {
-        Ok(&self.tf.try_posting(self.ord)?.docs)
+    pub(crate) fn cursor(&self) -> EsResult<PostingsCursor<'_>> {
+        self.tf.postings(&self.ti)
     }
 }
 
@@ -51,16 +52,28 @@ impl TextTermLeaf {
         })
     }
 
-    fn docs(&self) -> EsResult<&[u32]> {
-        match &self.term {
-            Some(t) => t.docs(),
-            None => Ok(&[]),
+    /// The documents in `lo..hi`, ascending.
+    fn docs_in(&self, lo: u32, hi: u32) -> EsResult<Vec<u32>> {
+        let mut out = Vec::new();
+        let Some(t) = &self.term else { return Ok(out) };
+        let mut c = t.cursor()?;
+        if lo == 0 && hi >= self.rows {
+            out.reserve(t.df() as usize);
+            c.add_all(&mut out);
+        } else {
+            let mut d = c.advance(lo);
+            while d < hi {
+                out.push(d);
+                d = c.next();
+            }
         }
+        c.status()?;
+        Ok(out)
     }
 }
 
 /// The bitmap of sorted rows: one insert per row for a sparse list, 64-row words otherwise.
-fn sorted_bitmap(docs: &[u32], span: u32) -> RoaringBitmap {
+pub(crate) fn sorted_bitmap(docs: &[u32], span: u32) -> RoaringBitmap {
     if (docs.len() as u64) * 64 < span as u64 {
         return RoaringBitmap::from_sorted_iter(docs.iter().copied()).unwrap_or_default();
     }
@@ -78,57 +91,55 @@ fn sorted_bitmap(docs: &[u32], span: u32) -> RoaringBitmap {
     sink.finish()
 }
 
-/// The part of `docs` inside `lo..hi`.
-fn slice(docs: &[u32], lo: u32, hi: u32) -> &[u32] {
-    let a = docs.partition_point(|&d| d < lo);
-    let b = a + docs[a..].partition_point(|&d| d < hi);
-    &docs[a..b]
+/// Membership in a term's postings for rows asked mostly in ascending order: a cursor advanced to each row,
+/// replaced by a new one when a row goes back.
+pub(crate) struct CursorVerifier<'a> {
+    t: &'a TermDocs,
+    c: PostingsCursor<'a>,
+    /// the last row asked (the cursor is at the first document >= it)
+    last: u32,
 }
 
-/// Membership in sorted rows for rows asked mostly in ascending order: gallops forward from the last
-/// position, binary search over the part before it when a row goes back.
-pub(crate) struct PostingsVerifier<'a> {
-    docs: &'a [u32],
-    pos: usize,
-}
-
-impl<'a> PostingsVerifier<'a> {
-    pub(crate) fn new(docs: &'a [u32]) -> Self {
-        PostingsVerifier { docs, pos: 0 }
+impl<'a> CursorVerifier<'a> {
+    pub(crate) fn new(t: &'a TermDocs) -> EsResult<Self> {
+        Ok(CursorVerifier {
+            t,
+            c: t.cursor()?,
+            last: 0,
+        })
     }
 
     #[inline]
-    pub(crate) fn contains(&mut self, row: u32) -> bool {
-        let d = self.docs;
-        let p = self.pos;
-        let i = if p < d.len() && d[p] < row {
-            // forward: the first index at or after `row`, searched in growing steps from `p`
-            let (mut lo, mut step) = (p + 1, 1usize);
-            while lo + step < d.len() && d[lo + step] < row {
-                lo += step;
-                step *= 2;
-            }
-            let hi = (lo + step + 1).min(d.len());
-            lo + d[lo..hi].partition_point(|&x| x < row)
-        } else if p == 0 || d[p - 1] < row {
-            p
-        } else {
-            d[..p].partition_point(|&x| x < row)
-        };
-        self.pos = i;
-        i < d.len() && d[i] == row
+    pub(crate) fn contains(&mut self, row: u32) -> EsResult<bool> {
+        if row < self.last {
+            self.c = self.t.cursor()?;
+        }
+        self.last = row;
+        let d = self.c.advance(row);
+        if d == NO_MORE {
+            self.c.status()?;
+        }
+        Ok(d == row)
     }
 }
 
-impl Verifier for PostingsVerifier<'_> {
+impl Verifier for CursorVerifier<'_> {
     #[inline]
     fn matches(&mut self, row: u32) -> EsResult<bool> {
-        Ok(self.contains(row))
+        self.contains(row)
+    }
+}
+
+/// A verifier that matches nothing.
+pub(crate) struct NoRows;
+impl Verifier for NoRows {
+    fn matches(&mut self, _row: u32) -> EsResult<bool> {
+        Ok(false)
     }
 }
 
 /// A verifier whose postings could not be read: every test reports the error.
-struct Failed(crate::error::EsError);
+pub(crate) struct Failed(pub(crate) EsError);
 impl Verifier for Failed {
     fn matches(&mut self, _row: u32) -> EsResult<bool> {
         Err(self.0.clone())
@@ -141,21 +152,26 @@ impl Clause for TextTermLeaf {
     }
 
     fn bitmap(&self, within: Option<&Within>) -> EsResult<RoaringBitmap> {
-        let docs = self.docs()?;
         Ok(match within {
-            None => sorted_bitmap(docs, self.rows),
-            Some(Within::Rows(w)) => sorted_bitmap(slice(docs, w.start, w.end), w.end.saturating_sub(w.start)),
+            None => sorted_bitmap(&self.docs_in(0, self.rows)?, self.rows),
+            Some(Within::Rows(w)) => sorted_bitmap(&self.docs_in(w.start, w.end)?, w.end.saturating_sub(w.start)),
             Some(Within::Set(s)) => {
                 let (Some(lo), Some(hi)) = (s.min(), s.max()) else {
                     return Ok(RoaringBitmap::new());
                 };
-                let part = slice(docs, lo, hi.saturating_add(1));
-                if s.len() <= part.len() as u64 / 4 {
+                let Some(t) = &self.term else { return Ok(RoaringBitmap::new()) };
+                if s.len() <= t.df() / 4 {
                     // few candidates: each looked up
-                    let mut v = PostingsVerifier::new(part);
-                    RoaringBitmap::from_sorted_iter(s.iter().filter(|&r| v.contains(r))).unwrap_or_default()
+                    let mut v = CursorVerifier::new(t)?;
+                    let mut out = Vec::new();
+                    for r in s.iter() {
+                        if v.contains(r)? {
+                            out.push(r);
+                        }
+                    }
+                    RoaringBitmap::from_sorted_iter(out).unwrap_or_default()
                 } else {
-                    let mut b = sorted_bitmap(part, hi - lo + 1);
+                    let mut b = sorted_bitmap(&self.docs_in(lo, hi.saturating_add(1))?, hi - lo + 1);
                     b &= *s;
                     b
                 }
@@ -164,9 +180,12 @@ impl Clause for TextTermLeaf {
     }
 
     fn verifier(&self) -> Option<Box<dyn Verifier + '_>> {
-        Some(match self.docs() {
-            Ok(d) => Box::new(PostingsVerifier::new(d)),
-            Err(e) => Box::new(Failed(e)),
+        Some(match &self.term {
+            None => Box::new(NoRows),
+            Some(t) => match CursorVerifier::new(t) {
+                Ok(v) => Box::new(v),
+                Err(e) => Box::new(Failed(e)),
+            },
         })
     }
 
@@ -180,12 +199,110 @@ impl Clause for TextTermLeaf {
     }
 }
 
+/// BM25 scores of one term's postings (the legacy `term_res` arithmetic).
+pub(crate) struct TermScorer<'a> {
+    c: PostingsCursor<'a>,
+    sim: &'a Bm25,
+    norms: &'a [u8],
+    max: f32,
+    /// scores at or below this are not wanted (top-k threshold), `None`: every document
+    thr: Option<f32>,
+    /// the block the cursor may stay in (its bound is above the threshold)
+    checked_block: usize,
+}
+
+impl<'a> TermScorer<'a> {
+    pub(crate) fn new(t: &'a TermDocs, sim: &'a Bm25) -> EsResult<TermScorer<'a>> {
+        let c = t.cursor()?;
+        let mut max = 0f32;
+        for b in 0..c.blocks() {
+            let (_, mf, mn) = c.block_info(b);
+            max = max.max(sim.score(mf as f32, mn));
+        }
+        Ok(TermScorer {
+            c,
+            sim,
+            norms: &t.tf.norms,
+            max,
+            thr: None,
+            checked_block: usize::MAX,
+        })
+    }
+
+    /// Moves from the current document past the blocks whose bound is not above the threshold.
+    #[inline]
+    fn skip_blocks(&mut self) -> u32 {
+        let Some(thr) = self.thr else { return self.c.doc() };
+        loop {
+            let d = self.c.doc();
+            if d == NO_MORE {
+                return d;
+            }
+            let b = self.c.block();
+            if b == self.checked_block {
+                return d;
+            }
+            let (last, mf, mn) = self.c.block_info(b);
+            if self.sim.score(mf as f32, mn) > thr {
+                self.checked_block = b;
+                return d;
+            }
+            if last >= NO_MORE - 1 {
+                return self.c.advance(NO_MORE);
+            }
+            self.c.advance(last + 1);
+        }
+    }
+}
+
+impl DocScorer for TermScorer<'_> {
+    #[inline]
+    fn doc(&self) -> u32 {
+        self.c.doc()
+    }
+
+    #[inline]
+    fn next(&mut self) -> u32 {
+        self.c.next();
+        self.skip_blocks()
+    }
+
+    #[inline]
+    fn advance(&mut self, target: u32) -> u32 {
+        self.c.advance(target);
+        self.skip_blocks()
+    }
+
+    #[inline]
+    fn score(&mut self) -> f32 {
+        let d = self.c.doc();
+        self.sim.score(self.c.freq() as f32, self.norms[d as usize])
+    }
+
+    fn max_score(&self) -> f32 {
+        self.max
+    }
+
+    fn cost(&self) -> u64 {
+        self.c.df() as u64
+    }
+
+    fn set_min_competitive(&mut self, thr: f32) {
+        self.thr = Some(thr);
+        self.checked_block = usize::MAX;
+    }
+
+    fn status(&self) -> EsResult<()> {
+        self.c.status()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn verifier_and_bitmaps_agree_with_the_rows() {
+    fn sorted_bitmaps_agree_with_the_rows() {
         let mut seed = 0x2545_F491_4F6C_DD1Du64;
         let mut next = move || {
             seed ^= seed << 13;
@@ -200,24 +317,6 @@ mod tests {
                     .collect();
                 let want = RoaringBitmap::from_sorted_iter(docs.iter().copied()).unwrap();
                 assert_eq!(sorted_bitmap(&docs, rows), want, "rows {rows} step {step}");
-                // rows in random order, then ascending runs
-                let mut v = PostingsVerifier::new(&docs);
-                for _ in 0..2000 {
-                    let r = (next() % rows as u64) as u32;
-                    assert_eq!(v.contains(r), want.contains(r), "row {r}");
-                }
-                let mut v = PostingsVerifier::new(&docs);
-                let mut r = 0;
-                while r < rows {
-                    assert_eq!(v.contains(r), want.contains(r), "row {r}");
-                    r += 1 + (next() % 200) as u32;
-                }
-                let (a, b) = ((next() % rows as u64) as u32, (next() % rows as u64) as u32);
-                let (a, b) = (a.min(b), a.max(b));
-                let mut w = want.clone();
-                w.remove_range(..a);
-                w.remove_range(b..);
-                assert_eq!(sorted_bitmap(slice(&docs, a, b), b - a), w);
             }
         }
     }

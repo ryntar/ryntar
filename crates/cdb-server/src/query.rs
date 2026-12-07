@@ -3354,34 +3354,6 @@ impl<'a> ShardCtx<'a> {
     }
 
     /// Field statistics per shard: (doc_count, sum_ttf).
-    /// A query of a single term over a text field (without fuzziness): (field, term, boost) — for top-N with early termination.
-    pub(crate) fn single_term(&self, q: &Q) -> EsResult<Option<(&'a FieldDef, String, f32)>> {
-        let Q::Match {
-            field,
-            query,
-            fuzz,
-            boost,
-            analyzer,
-            ..
-        } = q
-        else {
-            return Ok(None);
-        };
-        if !matches!(fuzz, Fuzz::None | Fuzz::Fixed(0)) {
-            return Ok(None);
-        }
-        let Some(f) = self.field(field).filter(|f| f.ty.is_text()) else {
-            return Ok(None);
-        };
-        let an = self.search_analyzer(f, analyzer.as_deref())?;
-        let mut g = self.query_graph(&an, query);
-        if g.len() == 1 && g[0].len() == 1 && g[0][0].len() == 1 {
-            let term = g.remove(0).remove(0).remove(0);
-            return Ok(Some((f, term, *boost)));
-        }
-        Ok(None)
-    }
-
     /// BM25 term scorer from shard statistics (as in term_res).
     pub(crate) fn term_sim(&self, f: &FieldDef, term: &str, boost: f32) -> EsResult<Bm25> {
         let (dc, ttf) = self.field_stats(f)?;
@@ -3428,7 +3400,7 @@ impl<'a> ShardCtx<'a> {
         let mut df = 0;
         for st in self.stat_segments_of(f).iter() {
             let tf = st.seg.text_field(f, &self.index.analyzers)?;
-            df += tf.term(term).map_or(0, |p| p.docs.len() as u64);
+            df += tf.find_df(term)?.map_or(0, |x| x.1);
         }
         Ok(df)
     }
@@ -4735,7 +4707,7 @@ impl Combiner {
 }
 
 /// Phrase frequency: exact (slop = 0) — number of occurrences; with slop — sum of 1/(1+distance) (SloppyPhraseMatcher).
-fn phrase_freq(pos: &[&[u32]], offs: &[u32], slop: u32) -> f32 {
+pub(crate) fn phrase_freq(pos: &[&[u32]], offs: &[u32], slop: u32) -> f32 {
     if slop == 0 {
         let mut n = 0;
         'p: for &p0 in pos[0] {

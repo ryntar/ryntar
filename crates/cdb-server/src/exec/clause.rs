@@ -339,9 +339,16 @@ pub fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<B
             if graph.is_empty() {
                 return Ok(Box::new(MatchNone::new(Some(0.0))));
             }
-            let [alts] = graph.as_slice() else { return legacy() };
-            let [alt] = alts.as_slice() else { return legacy() };
-            let [term] = alt.as_slice() else { return legacy() };
+            // several terms: the scorers' row iteration (`exec::wand`), else the legacy evaluation
+            let several = || -> EsResult<Box<dyn Clause>> {
+                match super::wand::text_clause(ctx, q, st)? {
+                    Some(c) => Ok(c),
+                    None => legacy(),
+                }
+            };
+            let [alts] = graph.as_slice() else { return several() };
+            let [alt] = alts.as_slice() else { return several() };
+            let [term] = alt.as_slice() else { return several() };
             let tf = st.seg.text_field(f, &ctx.index.analyzers)?;
             if !*and {
                 // (an invalid value fails as in the legacy evaluation)
@@ -350,6 +357,13 @@ pub fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<B
                 }
             }
             Box::new(TextTermLeaf::new(tf, term, rows)?)
+        }
+        // `match_phrase` over a text field, nothing scored: the phrase scorer's rows
+        Q::MatchPhrase { field, .. } if !need && ctx.mapping.get(field).is_some_and(|f| f.ty.is_text()) => {
+            match super::wand::text_clause(ctx, q, st)? {
+                Some(c) => c,
+                None => return legacy(),
+            }
         }
         _ => return legacy(),
     })

@@ -3,25 +3,8 @@
 use crate::analysis::Registry;
 use crate::error::EsResult;
 use crate::mapping::{FType, FieldDef};
+use crate::textfmt::{encode_positions, PostingsCursor, TermInfo, TextFile, TextWriter};
 use std::collections::HashMap;
-
-/// Text values of a field by segment rows.
-#[cfg(test)]
-pub struct TextVals {
-    pub rows: Vec<Option<Box<[String]>>>,
-}
-
-#[cfg(test)]
-impl TextVals {
-    pub fn from_rows(v: Vec<Option<Vec<String>>>) -> Self {
-        TextVals {
-            rows: v.into_iter().map(|r| r.map(|x| x.into_boxed_slice())).collect(),
-        }
-    }
-    pub fn get(&self, row: u32) -> Option<&[String]> {
-        self.rows.get(row as usize).and_then(|r| r.as_deref())
-    }
-}
 
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 pub struct Postings {
@@ -50,112 +33,32 @@ impl Postings {
     }
 }
 
-/// Terms per block of the on-disk dictionary: the first term of each block stays in memory.
-const DICT_BLOCK: usize = 64;
-/// Start of an index file (files of the earlier format, which began with the header length, are rebuilt).
-const MAGIC: &[u8; 8] = b"RTXD0002";
-
-/// The term dictionary. On disk, only the first term of every [`DICT_BLOCK`] terms is kept in memory: a node
-/// with many segments of articles would otherwise hold every term of every segment (GBs), more than the cache
-/// holds, and every query would read the dictionaries again.
-enum Dict {
-    /// an index built in memory (tests)
-    #[cfg(test)]
-    Mem(Vec<String>),
-    File(FileDict),
+/// Length norms of a field by row, in the mapped index file.
+pub struct Norms {
+    map: std::sync::Arc<dyn cdb_format::storage::Mapped>,
+    off: usize,
+    len: usize,
 }
 
-struct FileDict {
-    storage: std::sync::Arc<dyn cdb_format::storage::Storage>,
-    path: String,
-    n: usize,
-    /// file offsets of the term blocks and of the postings
-    blocks_at: u64,
-    post_at: u64,
-    /// the first term of every block, and the offset of every block in the block area (one more at the end)
-    firsts: Vec<String>,
-    offs: Vec<u64>,
-}
-
-/// One dictionary entry on disk: the term, and the offset and length of its postings in the postings area.
-type Entry = (String, u64, u32);
-
-fn decode_block(b: &[u8], out: &mut Vec<Entry>) -> EsResult<()> {
-    let bad = || crate::error::EsError::new(500, "corrupt_index_exception", "text index: bad term block".to_string());
-    let mut i = 0usize;
-    while i < b.len() {
-        let l = u32::from_le_bytes(b.get(i..i + 4).ok_or_else(bad)?.try_into().map_err(|_| bad())?) as usize;
-        i += 4;
-        let t = std::str::from_utf8(b.get(i..i + l).ok_or_else(bad)?).map_err(|_| bad())?.to_string();
-        i += l;
-        let o = u64::from_le_bytes(b.get(i..i + 8).ok_or_else(bad)?.try_into().map_err(|_| bad())?);
-        let n = u32::from_le_bytes(b.get(i + 8..i + 12).ok_or_else(bad)?.try_into().map_err(|_| bad())?);
-        i += 12;
-        out.push((t, o, n));
-    }
-    Ok(())
-}
-
-impl FileDict {
-    fn block(&self, b: usize) -> EsResult<Vec<Entry>> {
-        let (a, z) = (self.offs[b], self.offs[b + 1]);
-        let raw = self.storage.read_at(&self.path, self.blocks_at + a, (z - a) as usize)?;
-        let mut out = Vec::with_capacity(DICT_BLOCK);
-        decode_block(&raw, &mut out)?;
-        Ok(out)
-    }
-    /// The block that would hold `t`.
-    fn block_of(&self, t: &str) -> usize {
-        self.firsts.partition_point(|x| x.as_bytes() <= t.as_bytes()).saturating_sub(1)
+impl std::ops::Deref for Norms {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        &self.map.bytes()[self.off..self.off + self.len]
     }
 }
 
-/// Writes the dictionary blocks while the postings are written.
-struct DictWriter {
-    w: Box<dyn cdb_format::storage::StorageWrite>,
-    buf: Vec<u8>,
-    in_block: usize,
-    n: usize,
-    written: u64,
-    firsts: Vec<String>,
-    offs: Vec<u64>,
-}
-
-impl DictWriter {
-    fn push(&mut self, t: &str, off: u64, len: u32) -> EsResult<()> {
-        if self.in_block == 0 {
-            self.firsts.push(t.to_string());
-            self.offs.push(self.written);
-        }
-        self.buf.extend_from_slice(&(t.len() as u32).to_le_bytes());
-        self.buf.extend_from_slice(t.as_bytes());
-        self.buf.extend_from_slice(&off.to_le_bytes());
-        self.buf.extend_from_slice(&len.to_le_bytes());
-        self.in_block += 1;
-        self.n += 1;
-        if self.in_block == DICT_BLOCK {
-            self.end_block()?;
-        }
-        Ok(())
-    }
-    fn end_block(&mut self) -> EsResult<()> {
-        self.w.write_all(&self.buf)?;
-        self.written += self.buf.len() as u64;
-        self.buf.clear();
-        self.in_block = 0;
-        Ok(())
-    }
-}
-
+/// The text index of a field of a segment: the mapped file (`textfmt.rs`) and, for the callers that work on
+/// whole postings lists (spans, highlighting, suggesters, ...), the lists they asked for, decoded once.
 pub struct TextField {
-    dict: Dict,
-    /// postings loaded so far, by term number. Entries are only added, never replaced or removed, so a
+    file: TextFile,
+    /// postings decoded so far, by term number. Entries are only added, never replaced or removed, so a
     /// reference to a boxed `Postings` stays valid while the index lives.
     postings: std::sync::Mutex<HashMap<u32, Box<Postings>>>,
-    /// the key of the index in [`crate::index::STRUCTS`], which is told of the postings loaded later
+    /// the key of the index in [`crate::index::STRUCTS`], which is told of the postings decoded later
     pub cache_key: std::sync::OnceLock<(u64, u8, u32)>,
     /// encoded length norm per row (0 — no field)
-    pub norms: Vec<u8>,
+    pub norms: Norms,
     pub doc_count: u64,
     pub sum_ttf: u64,
     /// the analyzer is approximate (dictionary-based scripts), see compatibility.md
@@ -213,30 +116,6 @@ impl Acc {
     /// Memory the postings take while they are collected.
     fn bytes(&self) -> usize {
         (self.docs.capacity() + self.freqs.capacity() + self.pos_start.capacity() + self.positions.capacity()) * 4 + 48
-    }
-    /// The postings of the term, with the per-block score bounds.
-    fn finish(self, norms: &[u8]) -> Postings {
-        let mut p = Postings {
-            docs: self.docs,
-            freqs: self.freqs,
-            pos_start: self.pos_start,
-            positions: self.positions,
-            bmax: Vec::new(),
-        };
-        p.docs.shrink_to_fit();
-        p.freqs.shrink_to_fit();
-        p.pos_start.shrink_to_fit();
-        p.positions.shrink_to_fit();
-        for (b, chunk) in p.docs.chunks(BLOCK).enumerate() {
-            let mf = p.freqs[b * BLOCK..b * BLOCK + chunk.len()]
-                .iter()
-                .copied()
-                .max()
-                .unwrap_or(0);
-            let mn = chunk.iter().map(|d| norms.get(*d as usize).copied().unwrap_or(0)).min().unwrap_or(0);
-            p.bmax.push((mf, mn));
-        }
-        p
     }
 }
 
@@ -527,347 +406,274 @@ fn write_index(
     mut map: HashMap<String, Acc>,
     runs: &[String],
 ) -> EsResult<()> {
-    let e = |x: Box<bincode::ErrorKind>| crate::error::EsError::new(500, "exception", x.to_string());
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let data_path = format!("{path}.{seq}.d.tmp");
-    let dict_path = format!("{path}.{seq}.t.tmp");
-    let mut dict = DictWriter {
-        w: storage.create(&dict_path)?,
-        buf: Vec::new(),
-        in_block: 0,
-        n: 0,
-        written: 0,
-        firsts: Vec::new(),
-        offs: Vec::new(),
-    };
-    let mut dw = storage.create(&data_path)?;
-    let mut written = 0u64;
-    // postings are finished and encoded in parallel, a batch of terms at a time, and written in term order
-    let norms = &st.norms;
-    let mut batch: Vec<(String, Acc)> = Vec::new();
-    let mut batch_bytes = 0usize;
-    let mut flush = |batch: &mut Vec<(String, Acc)>, dict: &mut DictWriter| -> EsResult<()> {
-        use rayon::prelude::*;
-        let encoded: Vec<(String, Vec<u8>)> = std::mem::take(batch)
-            .into_par_iter()
-            .map(|(t, acc)| {
-                let b = bincode::serialize(&acc.finish(norms)).map_err(e)?;
-                Ok((t, b))
-            })
-            .collect::<EsResult<Vec<(String, Vec<u8>)>>>()?;
-        for (t, b) in encoded {
-            dw.write_all(&b)?;
-            dict.push(&t, written, b.len() as u32)?;
-            written += b.len() as u64;
+    let mut w = TextWriter::create(&**storage, path, &st.norms, &st.present, approximate)?;
+    let mut pb: Vec<u8> = Vec::new();
+    let mut put = |w: &mut TextWriter<'_>, t: &[u8], acc: &Acc| -> EsResult<()> {
+        w.start_term(t);
+        for (i, &d) in acc.docs.iter().enumerate() {
+            pb.clear();
+            encode_positions(&acc.positions[acc.pos_start[i] as usize..acc.pos_start[i + 1] as usize], &mut pb);
+            w.add_doc(d, acc.freqs[i], &pb)?;
         }
-        Ok(())
+        w.finish_term()
     };
-    const BATCH_BYTES: usize = 64 << 20;
-    let res = (|| -> EsResult<()> {
-        let mut add = |t: String, acc: Acc, dict: &mut DictWriter| -> EsResult<()> {
-            batch_bytes += acc.bytes();
-            batch.push((t, acc));
-            if batch_bytes > BATCH_BYTES || batch.len() >= 65536 {
-                flush(&mut batch, dict)?;
-                batch_bytes = 0;
+    if runs.is_empty() {
+        let mut list: Vec<(String, Acc)> = map.drain().collect();
+        list.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        for (t, acc) in &list {
+            put(&mut w, t.as_bytes(), acc)?;
+        }
+    } else {
+        use std::cmp::Reverse;
+        let mut readers: Vec<Run> = runs.iter().map(|p| Run::open(&**storage, p.clone())).collect::<EsResult<_>>()?;
+        // the head of every run; the heap orders them by (term bytes, run), so the postings of a term are
+        // joined in run (= row) order
+        let mut heads: Vec<Option<Acc>> = Vec::with_capacity(readers.len());
+        type Heap = std::collections::BinaryHeap<Reverse<(Vec<u8>, usize)>>;
+        let mut heap: Heap = std::collections::BinaryHeap::new();
+        for (i, r) in readers.iter_mut().enumerate() {
+            match r.next()? {
+                Some((t, a)) => {
+                    heap.push(Reverse((t.into_bytes(), i)));
+                    heads.push(Some(a));
+                }
+                None => heads.push(None),
             }
-            Ok(())
-        };
-        if runs.is_empty() {
-            let mut list: Vec<(String, Acc)> = map.drain().collect();
-            list.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-            for (t, acc) in list {
-                add(t, acc, &mut dict)?;
+        }
+        while let Some(Reverse((t, i))) = heap.pop() {
+            let mut acc = heads[i].take().expect("head");
+            let mut advance = |i: usize, heads: &mut Vec<Option<Acc>>, heap: &mut Heap| -> EsResult<()> {
+                if let Some((nt, na)) = readers[i].next()? {
+                    heap.push(Reverse((nt.into_bytes(), i)));
+                    heads[i] = Some(na);
+                }
+                Ok(())
+            };
+            advance(i, &mut heads, &mut heap)?;
+            while heap.peek().is_some_and(|Reverse((x, _))| *x == t) {
+                let Some(Reverse((_, j))) = heap.pop() else { break };
+                acc.append(heads[j].take().expect("head"));
+                advance(j, &mut heads, &mut heap)?;
             }
-        } else {
-            use std::cmp::Reverse;
-            let mut readers: Vec<Run> = runs
-                .iter()
-                .map(|p| Run::open(&**storage, p.clone()))
-                .collect::<EsResult<_>>()?;
-            // the head of every run; the heap orders them by (term bytes, run), so the postings of a term are
-            // joined in run (= row) order
-            let mut heads: Vec<Option<Acc>> = Vec::with_capacity(readers.len());
-            let mut heap: std::collections::BinaryHeap<Reverse<(Vec<u8>, usize)>> = std::collections::BinaryHeap::new();
-            for (i, r) in readers.iter_mut().enumerate() {
-                match r.next()? {
-                    Some((t, a)) => {
-                        heap.push(Reverse((t.into_bytes(), i)));
-                        heads.push(Some(a));
-                    }
-                    None => heads.push(None),
+            put(&mut w, &t, &acc)?;
+        }
+    }
+    w.finish(st.doc_count, st.sum_ttf)
+}
+
+/// The text fields whose rows a segment or table of nested objects (`scope`: its path) holds.
+fn fields_in_scope(index: &crate::index::Index, scope: Option<&str>) -> Vec<FieldDef> {
+    let mut v: Vec<FieldDef> =
+        index.mapping().fields.values().filter(|f| f.ty.is_text() && f.in_scope(scope)).cloned().collect();
+    v.sort_by_key(|f| f.col);
+    v
+}
+
+/// Plan task 6.2: the text indexes of a new segment, built at flush from the documents of the batch (each
+/// `_source` parsed once for all fields; values taken as the build from `_source` takes them, so the files
+/// equal what a later build from the stored `_source` would write).
+pub(crate) fn build_at_flush(cx: &crate::segparts::BuildCx<'_>) -> EsResult<()> {
+    use rayon::prelude::*;
+    let scope = cx.child.map(|c| c.path.as_str());
+    let fields = fields_in_scope(cx.index, scope);
+    if fields.is_empty() {
+        return Ok(());
+    }
+    let n = cx.rows as usize;
+    // values[row][field]
+    let values: Vec<Vec<Option<Vec<String>>>> = (0..n)
+        .into_par_iter()
+        .with_min_len(256)
+        .map(|r| -> EsResult<Vec<Option<Vec<String>>>> {
+            let src = &cx.docs[cx.order[r]].source;
+            let v: serde_json::Value = serde_json::from_slice(src)
+                .map_err(|e| crate::error::EsError::new(500, "exception", e.to_string()))?;
+            Ok(fields.iter().map(|f| crate::index::text_values_in(cx.child, f, &v)).collect())
+        })
+        .collect::<EsResult<_>>()?;
+    // the fields side by side: the merge of a window's parts into one term map is sequential per field
+    fields
+        .par_iter()
+        .enumerate()
+        .map(|(k, f)| -> EsResult<()> {
+            let path = cx.file(&format!("tx{}c", f.col));
+            let get = |r: u32| -> EsResult<Option<Vec<String>>> { Ok(values[r as usize][k].clone()) };
+            TextField::build_to(f, &cx.index.analyzers, cx.rows, &get, cx.storage, &path)
+        })
+        .collect::<EsResult<Vec<()>>>()?;
+    Ok(())
+}
+
+/// Plan task 6.3: the text indexes of a merged segment from the sources' indexes, when the merge keeps row
+/// order (no index sort) and every source has its index in the current format; a field left out is built
+/// from `_source` by the rebuild after the merge (`TextPart::rebuild`).
+pub(crate) fn merge_indexes(cx: &crate::segparts::MergeCx<'_>) -> EsResult<()> {
+    use rayon::prelude::*;
+    let rm = cx.row_map();
+    if !rm.monotone() || cx.sources.is_empty() {
+        return Ok(());
+    }
+    let scope = cx.child.map(|c| c.path.as_str());
+    let fields = fields_in_scope(cx.index, scope);
+    fields
+        .par_iter()
+        .map(|f| -> EsResult<()> {
+            let mut srcs = Vec::with_capacity(cx.sources.len());
+            for st in cx.sources {
+                let p = st.seg.text_path(f.col);
+                if cx.storage.size(&p).is_err() {
+                    return Ok(());
+                }
+                match TextFile::open(&**cx.storage, &p) {
+                    Ok(Some(t)) if t.rows == st.seg.rows => srcs.push(t),
+                    _ => return Ok(()),
                 }
             }
-            while let Some(Reverse((t, i))) = heap.pop() {
-                let mut acc = heads[i].take().expect("head");
-                let mut advance = |i: usize, heads: &mut Vec<Option<Acc>>, heap: &mut std::collections::BinaryHeap<Reverse<(Vec<u8>, usize)>>| -> EsResult<()> {
-                    if let Some((nt, na)) = readers[i].next()? {
-                        heap.push(Reverse((nt.into_bytes(), i)));
-                        heads[i] = Some(na);
-                    }
-                    Ok(())
-                };
-                advance(i, &mut heads, &mut heap)?;
-                while heap.peek().is_some_and(|Reverse((x, _))| *x == t) {
-                    let Some(Reverse((_, j))) = heap.pop() else { break };
-                    acc.append(heads[j].take().expect("head"));
-                    advance(j, &mut heads, &mut heap)?;
+            let approximate = analyzer_of(f, &cx.index.analyzers)?.approximate;
+            merge_field(&**cx.storage, &cx.file(&format!("tx{}c", f.col)), &srcs, rm, approximate)
+        })
+        .collect::<EsResult<Vec<()>>>()?;
+    Ok(())
+}
+
+/// Merges the indexes of the sources of a monotone merge into `path`: per term (k-way over the
+/// dictionaries) the sources' postings in source order with rows mapped, dropped rows left out, positions
+/// copied as they are encoded; norms and `present` mapped; statistics recomputed.
+fn merge_field(
+    storage: &dyn cdb_format::storage::Storage,
+    path: &str,
+    srcs: &[TextFile],
+    rm: &crate::segparts::RowMap,
+    approximate: bool,
+) -> EsResult<()> {
+    use std::cmp::Reverse;
+    let rows = rm.rows() as usize;
+    let mut norms = vec![0u8; rows];
+    let mut present_rows: Vec<u32> = Vec::new();
+    let mut doc_count = 0u64;
+    for (s, f) in srcs.iter().enumerate() {
+        let map = rm.source(s);
+        for (old, &nr) in map.iter().enumerate() {
+            if nr != crate::segparts::RowMap::DROPPED {
+                let v = f.norms()[old];
+                norms[nr as usize] = v;
+                doc_count += (v != 0) as u64;
+            }
+        }
+        for old in f.present()? {
+            if let Some(&nr) = map.get(old as usize).filter(|n| **n != crate::segparts::RowMap::DROPPED) {
+                present_rows.push(nr);
+            }
+        }
+    }
+    let present = roaring::RoaringBitmap::from_sorted_iter(present_rows).map_err(|e| {
+        crate::error::EsError::new(500, "exception", format!("{path}: merged rows out of order: {e}"))
+    })?;
+    let mut w = TextWriter::create(storage, path, &norms, &present, approximate)?;
+    let mut iters: Vec<crate::textfmt::TermIter<'_>> = srcs.iter().map(|f| f.all_terms()).collect();
+    let mut heap: std::collections::BinaryHeap<Reverse<(Vec<u8>, usize)>> = std::collections::BinaryHeap::new();
+    for (i, it) in iters.iter_mut().enumerate() {
+        if it.next()? {
+            heap.push(Reverse((it.term().to_vec(), i)));
+        }
+    }
+    while let Some(Reverse((t, i))) = heap.pop() {
+        w.start_term(&t);
+        let mut s = i;
+        loop {
+            let map = rm.source(s);
+            let mut c = srcs[s].postings(&iters[s].info())?;
+            while c.doc() != crate::textfmt::NO_MORE {
+                let nr = map.get(c.doc() as usize).copied().unwrap_or(crate::segparts::RowMap::DROPPED);
+                if nr != crate::segparts::RowMap::DROPPED {
+                    let freq = c.freq();
+                    let pos = c.raw_positions()?;
+                    w.add_doc(nr, freq, pos)?;
                 }
-                add(String::from_utf8_lossy(&t).into_owned(), acc, &mut dict)?;
+                c.next();
+            }
+            c.status()?;
+            if iters[s].next()? {
+                heap.push(Reverse((iters[s].term().to_vec(), s)));
+            }
+            match heap.peek() {
+                Some(Reverse((x, j))) if *x == t => {
+                    s = *j;
+                    heap.pop();
+                }
+                _ => break,
             }
         }
-        if !batch.is_empty() {
-            flush(&mut batch, &mut dict)?;
-        }
-        if dict.in_block > 0 {
-            dict.end_block()?;
-        }
-        Ok(())
-    })();
-    let DictWriter { w: tw, n, written: dict_len, firsts, mut offs, .. } = dict;
-    offs.push(dict_len);
-    let fin = dw.finish();
-    let tfin = tw.finish();
-    let res = res
-        .and(fin.map(|_| ()).map_err(Into::into))
-        .and(tfin.map(|_| ()).map_err(Into::into))
-        .and_then(|_| {
-        let mut present = Vec::new();
-        st.present
-            .serialize_into(&mut present)
-            .map_err(|x| crate::error::EsError::new(500, "exception", x.to_string()))?;
-        let head = bincode::serialize(&(
-            n as u64,
-            &firsts,
-            &offs,
-            &st.norms,
-            st.doc_count,
-            st.sum_ttf,
-            approximate,
-            present,
-        ))
-        .map_err(e)?;
-        let tmp = format!("{path}.{seq}.tmp");
-        let mut w = storage.create(&tmp)?;
-        w.write_all(MAGIC)?;
-        w.write_all(&(head.len() as u64).to_le_bytes())?;
-        w.write_all(&head)?;
-        drop(head);
-        for (src, len) in [(&dict_path, dict_len), (&data_path, written)] {
-            let mut off = 0u64;
-            while off < len {
-                let n = (len - off).min(8 << 20) as usize;
-                w.write_all(&storage.read_at(src, off, n)?)?;
-                off += n as u64;
-            }
-        }
-        w.finish()?;
-        storage.rename(&tmp, path)?;
-        Ok(())
-    });
-    let _ = storage.delete(&data_path);
-    let _ = storage.delete(&dict_path);
-    res
+        w.finish_term()?;
+    }
+    let sum_ttf = w.sum_ttf();
+    w.finish(doc_count, sum_ttf)
 }
 
 /// Position gap between array values (default position_increment_gap).
 const POSITION_GAP: u32 = 100;
 
 impl TextField {
-    /// The index built in memory (tests compare [`TextField::build_to`] with it).
-    #[cfg(test)]
-    pub fn build(f: &FieldDef, reg: &Registry, vals: Option<&TextVals>, rows: u32) -> EsResult<TextField> {
-        let an = analyzer_of(f, reg)?;
-        // rows are analysed in parallel in ranges; each range collects its postings (rows ascending), and the
-        // ranges are then joined in row order, so every term's documents stay sorted
-        let n = rows as usize;
-        let threads = rayon::current_num_threads().max(1);
-        let chunk = n.div_ceil(threads * 4).max(4096);
-        let ranges: Vec<(u32, u32)> = (0..n)
-            .step_by(chunk.max(1))
-            .map(|a| (a as u32, (a + chunk).min(n) as u32))
-            .collect();
-        use rayon::prelude::*;
-        let parts: Vec<Part> = match vals {
-            None => Vec::new(),
-            Some(vals) => {
-                let get = |r: u32| -> EsResult<Option<Vec<String>>> { Ok(vals.get(r).map(|v| v.to_vec())) };
-                ranges
-                    .par_iter()
-                    .map(|&(a, b)| analyze_range(&an, f.shingle, a, b, &get))
-                    .collect::<EsResult<_>>()?
-            }
-        };
-        let mut st = Stats::new(n);
-        let mut map: HashMap<String, Acc> = HashMap::new();
-        for part in parts {
-            st.add(&part);
-            for (t, acc) in part.map {
-                join(&mut map, t, acc);
-            }
-        }
-        let Stats {
-            norms,
-            doc_count,
-            sum_ttf,
-            present,
-        } = st;
-        let mut list: Vec<(String, Acc)> = map.into_iter().collect();
-        list.par_sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-        let (terms, accs): (Vec<String>, Vec<Acc>) = list.into_iter().unzip();
-        let postings: Vec<Postings> = accs.into_par_iter().map(|acc| acc.finish(&norms)).collect();
-        let postings = postings.into_iter().enumerate().map(|(i, p)| (i as u32, Box::new(p))).collect();
-        Ok(TextField {
-            dict: Dict::Mem(terms),
-            postings: std::sync::Mutex::new(postings),
-            cache_key: std::sync::OnceLock::new(),
-            norms,
-            doc_count,
-            sum_ttf,
-            approximate: an.approximate,
-            present,
-        })
-    }
-
-    /// Index memory estimate (cache weight): the dictionary sample and the postings in memory. The postings
-    /// loaded later are added to the weight as they come (see [`TextField::try_posting`]).
+    /// Index memory estimate (cache weight): the presence bitmap and the postings decoded for legacy callers
+    /// (the file itself is mapped). Postings decoded later are added to the weight as they come (see
+    /// [`TextField::try_posting`]).
     pub fn bytes(&self) -> usize {
-        let d = match &self.dict {
-            #[cfg(test)]
-            Dict::Mem(t) => t.iter().map(|s| s.len() + 40).sum(),
-            Dict::File(f) => f.firsts.iter().map(|s| s.len() + 40).sum::<usize>() + f.offs.len() * 8,
-        };
         let p: usize = self.postings.lock().unwrap_or_else(|p| p.into_inner()).values().map(|p| p.bytes()).sum();
-        d + p + self.norms.len() + self.present.serialized_size()
+        p + self.present.serialized_size() + 256
     }
 
-    /// Open an index from disk: the header with the first term of every dictionary block.
+    /// Opens an index file (an error for a file of an older format, which the caller rebuilds).
     pub fn open(storage: std::sync::Arc<dyn cdb_format::storage::Storage>, path: &str) -> EsResult<TextField> {
-        let bad = |m: String| crate::error::EsError::new(500, "corrupt_index_exception", format!("{path}: {m}"));
-        let h = storage.read_at(path, 0, 16)?;
-        if h.len() < 16 || &h[..8] != MAGIC {
-            return Err(bad("not a text index of this version".into()));
-        }
-        let hl = u64::from_le_bytes(h[8..16].try_into().map_err(|_| bad("header".into()))?);
-        let head = storage.read_at(path, 16, hl as usize)?;
-        type Wire = (u64, Vec<String>, Vec<u64>, Vec<u8>, u64, u64, bool, Vec<u8>);
-        let (n, firsts, offs, norms, doc_count, sum_ttf, approximate, present): Wire =
-            bincode::deserialize(&head).map_err(|x| bad(x.to_string()))?;
-        if offs.len() != firsts.len() + 1 {
-            return Err(bad("dictionary blocks".into()));
-        }
-        let present = roaring::RoaringBitmap::deserialize_from(&present[..]).map_err(|x| bad(x.to_string()))?;
-        let blocks_at = 16 + hl;
-        let post_at = blocks_at + offs.last().copied().unwrap_or(0);
+        let file = TextFile::open(&*storage, path)?.ok_or_else(|| {
+            crate::error::EsError::new(500, "corrupt_index_exception", format!("{path}: not a text index of this version"))
+        })?;
+        let (map, off, len) = file.norms_view();
         Ok(TextField {
-            dict: Dict::File(FileDict {
-                storage,
-                path: path.to_string(),
-                n: n as usize,
-                blocks_at,
-                post_at,
-                firsts,
-                offs,
-            }),
+            norms: Norms { map, off, len },
+            doc_count: file.doc_count,
+            sum_ttf: file.sum_ttf,
+            approximate: file.approximate,
+            present: file.present()?,
+            file,
             postings: std::sync::Mutex::new(HashMap::new()),
             cache_key: std::sync::OnceLock::new(),
-            norms,
-            doc_count,
-            sum_ttf,
-            approximate,
-            present,
         })
     }
 
     /// The number of terms.
     pub fn term_count(&self) -> usize {
-        match &self.dict {
-            #[cfg(test)]
-            Dict::Mem(t) => t.len(),
-            Dict::File(f) => f.n,
-        }
+        self.file.n_terms as usize
+    }
+
+    /// The dictionary entry of a term.
+    pub fn term_info(&self, t: &str) -> EsResult<Option<TermInfo>> {
+        self.file.find(t.as_bytes())
+    }
+
+    /// A cursor over the postings of a term.
+    pub fn postings(&self, ti: &TermInfo) -> EsResult<PostingsCursor<'_>> {
+        self.file.postings(ti)
     }
 
     /// The number of a term, if the dictionary has it.
     pub fn find(&self, t: &str) -> EsResult<Option<usize>> {
-        // (the terms are sorted by their bytes)
-        match &self.dict {
-            #[cfg(test)]
-            Dict::Mem(v) => Ok(v.binary_search_by(|x| x.as_bytes().cmp(t.as_bytes())).ok()),
-            Dict::File(f) => {
-                if f.n == 0 {
-                    return Ok(None);
-                }
-                let b = f.block_of(t);
-                let block = f.block(b)?;
-                Ok(block
-                    .binary_search_by(|x| x.0.as_bytes().cmp(t.as_bytes()))
-                    .ok()
-                    .map(|i| b * DICT_BLOCK + i))
-            }
-        }
+        Ok(self.term_info(t)?.map(|ti| ti.ord as usize))
     }
 
-    /// The number of a term and its document frequency, if the dictionary has it. The frequency comes from
-    /// the postings when they are loaded, else from the length prefix of their encoding (8 bytes read, nothing
-    /// decoded).
+    /// The number of a term and its document frequency, if the dictionary has it.
     pub fn find_df(&self, t: &str) -> EsResult<Option<(usize, u64)>> {
-        let cached = |i: usize| {
-            self.postings
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .get(&(i as u32))
-                .map(|p| p.docs.len() as u64)
-        };
-        match &self.dict {
-            #[cfg(test)]
-            Dict::Mem(_) => match self.find(t)? {
-                Some(i) => Ok(Some((i, cached(i).unwrap_or(0)))),
-                None => Ok(None),
-            },
-            Dict::File(f) => {
-                if f.n == 0 {
-                    return Ok(None);
-                }
-                let b = f.block_of(t);
-                let block = f.block(b)?;
-                let Ok(j) = block.binary_search_by(|x| x.0.as_bytes().cmp(t.as_bytes())) else {
-                    return Ok(None);
-                };
-                let i = b * DICT_BLOCK + j;
-                if let Some(df) = cached(i) {
-                    return Ok(Some((i, df)));
-                }
-                // (`Postings` is encoded by bincode with its `docs` first: a u64 length, little-endian)
-                let (_, o, n) = &block[j];
-                let raw = if *n >= 8 { f.storage.read_at(&f.path, f.post_at + o, 8)? } else { Vec::new() };
-                let df = raw.get(..8).and_then(|b| b.try_into().ok()).map(u64::from_le_bytes).ok_or_else(|| {
-                    crate::error::EsError::new(500, "corrupt_index_exception", format!("{}: postings of term {i}", f.path))
-                })?;
-                Ok(Some((i, df)))
-            }
-        }
+        Ok(self.term_info(t)?.map(|ti| (ti.ord as usize, ti.df as u64)))
     }
 
     /// All terms in dictionary order, for queries that look at the whole dictionary (fuzzy, wildcard, regexp,
-    /// statistics). Read from disk on first use and kept in the cache next to the index, under its own key, so
-    /// the cache can drop it alone.
-    #[allow(clippy::infallible_destructuring_match)] // (the other variant exists in tests)
+    /// statistics). Read on first use and kept in the cache next to the index, under its own key, so the
+    /// cache can drop it alone.
     pub fn terms(&self) -> EsResult<std::sync::Arc<Vec<String>>> {
-        let f = match &self.dict {
-            #[cfg(test)]
-            Dict::Mem(v) => return Ok(std::sync::Arc::new(v.clone())),
-            Dict::File(f) => f,
-        };
         let read = || -> EsResult<(Vec<String>, usize)> {
-            let raw = f.storage.read_at(&f.path, f.blocks_at, (f.post_at - f.blocks_at) as usize)?;
-            let mut out = Vec::with_capacity(f.n);
-            let mut entries = Vec::with_capacity(DICT_BLOCK);
-            for b in 0..f.firsts.len() {
-                entries.clear();
-                decode_block(&raw[f.offs[b] as usize..f.offs[b + 1] as usize], &mut entries)?;
-                out.extend(entries.drain(..).map(|e| e.0));
+            let mut out = Vec::with_capacity(self.term_count());
+            let mut it = self.file.all_terms();
+            while it.next()? {
+                out.push(String::from_utf8_lossy(it.term()).into_owned());
             }
             let w = out.iter().map(|s| s.len() + 40).sum();
             Ok((out, w))
@@ -878,7 +684,45 @@ impl TextField {
         }
     }
 
-    /// Postings of a term by number (loaded from disk on first access). A read or decode error is returned,
+    /// The whole postings list of a term, decoded (with the per-block score bounds).
+    pub fn materialize(&self, ti: &TermInfo) -> EsResult<Postings> {
+        let mut c = self.postings(ti)?;
+        let n = ti.df as usize;
+        let mut p = Postings {
+            docs: Vec::with_capacity(n),
+            freqs: Vec::with_capacity(n),
+            pos_start: Vec::with_capacity(n + 1),
+            positions: Vec::with_capacity(ti.ttf as usize),
+            bmax: Vec::with_capacity(n.div_ceil(BLOCK)),
+        };
+        p.pos_start.push(0);
+        let mut pos = Vec::new();
+        while c.doc() != crate::textfmt::NO_MORE {
+            p.docs.push(c.doc());
+            p.freqs.push(c.freq());
+            c.positions(&mut pos)?;
+            p.positions.extend_from_slice(&pos);
+            p.pos_start.push(p.positions.len() as u32);
+            c.next();
+        }
+        c.status()?;
+        if p.docs.len() != n {
+            return Err(crate::error::EsError::new(
+                500,
+                "corrupt_index_exception",
+                format!("{}: postings of term {} hold {} documents, not {n}", self.file.path(), ti.ord, p.docs.len()),
+            ));
+        }
+        let norms: &[u8] = &self.norms;
+        for (b, chunk) in p.docs.chunks(BLOCK).enumerate() {
+            let mf = p.freqs[b * BLOCK..b * BLOCK + chunk.len()].iter().copied().max().unwrap_or(0);
+            let mn = chunk.iter().map(|d| norms.get(*d as usize).copied().unwrap_or(0)).min().unwrap_or(0);
+            p.bmax.push((mf, mn));
+        }
+        Ok(p)
+    }
+
+    /// Postings of a term by number (decoded on first access and kept). A read or decode error is returned,
     /// not cached: a later call reads again.
     pub fn try_posting(&self, i: usize) -> EsResult<&Postings> {
         let stable = |p: &Postings| -> &Postings {
@@ -889,23 +733,8 @@ impl TextField {
         if let Some(p) = self.postings.lock().unwrap_or_else(|p| p.into_inner()).get(&(i as u32)) {
             return Ok(stable(p));
         }
-        let p: Postings = match &self.dict {
-            #[cfg(test)]
-            Dict::Mem(_) => Postings::default(),
-            Dict::File(f) => {
-                let bad = |m: String| crate::error::EsError::new(500, "corrupt_index_exception", format!("{}: {m}", f.path));
-                if i >= f.n {
-                    return Err(bad(format!("no postings for term {i}")));
-                }
-                let block = f.block(i / DICT_BLOCK)?;
-                let (_, o, n) = block.get(i % DICT_BLOCK).ok_or_else(|| bad(format!("no postings for term {i}")))?;
-                let b = f
-                    .storage
-                    .read_at(&f.path, f.post_at + o, *n as usize)
-                    .map_err(|e| crate::error::EsError::new(500, "exception", format!("{}: {e}", f.path)))?;
-                bincode::deserialize(&b).map_err(|e| bad(e.to_string()))?
-            }
-        };
+        let (ti, _) = self.file.by_ord(i as u32)?;
+        let p = self.materialize(&ti)?;
         let mut g = self.postings.lock().unwrap_or_else(|p| p.into_inner());
         let e = g.entry(i as u32).or_insert_with(|| {
             if let Some(k) = self.cache_key.get() {
@@ -934,52 +763,17 @@ impl TextField {
 
     /// Terms with a prefix (in dictionary order), with their numbers.
     pub fn prefix<'a>(&'a self, p: &'a str) -> Box<dyn Iterator<Item = (usize, String)> + 'a> {
-        match &self.dict {
-            #[cfg(test)]
-            Dict::Mem(v) => {
-                let start = v.partition_point(|t| t.as_bytes() < p.as_bytes());
-                Box::new(
-                    v[start..]
-                        .iter()
-                        .enumerate()
-                        .take_while(move |(_, t)| t.starts_with(p))
-                        .map(move |(i, t)| (start + i, t.clone())),
-                )
+        let mut it = match self.file.terms_from(p.as_bytes()) {
+            Ok(it) => it,
+            Err(e) => panic!("text index cannot be read: {}", e.reason),
+        };
+        Box::new(std::iter::from_fn(move || match it.next() {
+            Ok(true) if it.term().starts_with(p.as_bytes()) => {
+                Some((it.info().ord as usize, String::from_utf8_lossy(it.term()).into_owned()))
             }
-            Dict::File(f) => {
-                let mut b = f.block_of(p);
-                let mut block: std::vec::IntoIter<Entry> = Vec::new().into_iter();
-                let mut i = b * DICT_BLOCK;
-                let mut loaded = false;
-                Box::new(
-                    std::iter::from_fn(move || loop {
-                        if !loaded {
-                            if b >= f.firsts.len() {
-                                return None;
-                            }
-                            block = match f.block(b) {
-                                Ok(v) => v.into_iter(),
-                                Err(e) => panic!("text index cannot be read: {}", e.reason),
-                            };
-                            i = b * DICT_BLOCK;
-                            loaded = true;
-                        }
-                        match block.next() {
-                            Some(e) => {
-                                i += 1;
-                                return Some((i - 1, e.0));
-                            }
-                            None => {
-                                b += 1;
-                                loaded = false;
-                            }
-                        }
-                    })
-                    .skip_while(move |(_, t)| t.as_bytes() < p.as_bytes())
-                    .take_while(move |(_, t)| t.starts_with(p)),
-                )
-            }
-        }
+            Ok(_) => None,
+            Err(e) => panic!("text index cannot be read: {}", e.reason),
+        }))
     }
 }
 
@@ -1099,6 +893,11 @@ impl Bm25 {
             cache,
         }
     }
+    /// An upper bound of every score (the limit for an unbounded frequency).
+    pub fn max(&self) -> f32 {
+        self.weight.max(0.0)
+    }
+
     #[inline]
     pub fn score(&self, freq: f32, norm: u8) -> f32 {
         let ni = self.cache[norm as usize];
@@ -1109,6 +908,7 @@ impl Bm25 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::textfmt::NO_MORE;
     #[test]
     fn small_float_roundtrip() {
         for i in 0..24 {
@@ -1122,56 +922,179 @@ mod tests {
             assert!(byte4_to_int(b) > byte4_to_int(b - 1));
         }
     }
-    /// The streaming build (with runs spilled to disk and merged) writes the same index as the build in memory.
-    #[test]
-    fn build_to_matches_build() {
-        let reg = Registry::from_settings(&serde_json::json!({})).unwrap();
-        let m = crate::mapping::Mapping::from_json(&serde_json::json!({"properties": {"t": {"type": "text"}}})).unwrap();
-        let f = m.get("t").unwrap().clone();
+
+    fn sample_rows(n: u32) -> Vec<Option<Vec<String>>> {
         let words = ["alpha", "beta", "gamma", "delta", "eps", "zeta", "eta", "theta"];
-        let rows: Vec<Option<Vec<String>>> = (0..3000u32)
+        (0..n)
             .map(|r| {
                 (r % 7 != 3).then(|| {
-                    let a: String = (0..(r % 11 + 1)).map(|i| words[((r + i * 3) % 8) as usize]).collect::<Vec<_>>().join(" ");
+                    let a: String =
+                        (0..(r % 11 + 1)).map(|i| words[((r + i * 3) % 8) as usize]).collect::<Vec<_>>().join(" ");
                     let mut v = vec![a];
                     if r % 5 == 0 {
                         v.push(format!("w{} beta", r % 97));
                     }
+                    if r % 13 == 0 {
+                        v.push(String::new());
+                    }
                     v
                 })
             })
-            .collect();
-        let vals = TextVals::from_rows(rows.clone());
-        let mem = TextField::build(&f, &reg, Some(&vals), 3000).unwrap();
+            .collect()
+    }
+
+    /// The streaming build (with runs spilled to disk and merged) writes the same file whatever the run size
+    /// and window, and the file holds exactly the postings of the rows.
+    #[test]
+    fn build_to_writes_the_postings_of_the_rows() {
+        let reg = Registry::from_settings(&serde_json::json!({})).unwrap();
+        let m = crate::mapping::Mapping::from_json(&serde_json::json!({"properties": {"t": {"type": "text"}}})).unwrap();
+        let f = m.get("t").unwrap().clone();
+        let n = 3000u32;
+        let rows = sample_rows(n);
+        // the reference: term -> doc -> positions, by analysing every row
+        let an = analyzer_of(&f, &reg).unwrap();
+        let mut want: std::collections::BTreeMap<Vec<u8>, Vec<(u32, Vec<u32>)>> = Default::default();
+        let mut norms = vec![0u8; n as usize];
+        let mut present = roaring::RoaringBitmap::new();
+        let (mut dc, mut ttf) = (0u64, 0u64);
+        for (r, v) in rows.iter().enumerate() {
+            let Some(v) = v else { continue };
+            present.insert(r as u32);
+            let mut per: std::collections::BTreeMap<Vec<u8>, Vec<u32>> = Default::default();
+            let (mut base, mut len) = (0u32, 0u32);
+            for s in v {
+                let toks = an.analyze(s);
+                let mut last = 0;
+                for t in toks {
+                    len += 1;
+                    last = last.max(t.pos);
+                    per.entry(t.term.into_bytes()).or_default().push(base + t.pos);
+                }
+                base += last + 1 + POSITION_GAP;
+            }
+            if per.is_empty() {
+                continue;
+            }
+            dc += 1;
+            norms[r] = int_to_byte4(len);
+            for (t, p) in per {
+                ttf += p.len() as u64;
+                want.entry(t).or_default().push((r as u32, p));
+            }
+        }
         let st: std::sync::Arc<dyn cdb_format::storage::Storage> =
             std::sync::Arc::new(cdb_format::storage::MemStorage::new());
         let get = |r: u32| -> EsResult<Option<Vec<String>>> { Ok(rows[r as usize].clone()) };
+        let mut files = Vec::new();
         for (run, window, name) in [(usize::MAX, 4096, "a"), (2000, 100, "b"), (1, 7, "c")] {
-            TextField::build_to_with(&f, &reg, 3000, &get, &st, name, run, window).unwrap();
+            TextField::build_to_with(&f, &reg, n, &get, &st, name, run, window).unwrap();
+            files.push(st.read_all(name).unwrap());
             let disk = TextField::open(st.clone(), name).unwrap();
-            let terms = mem.terms().unwrap();
-            assert_eq!(*disk.terms().unwrap(), *terms, "{name}");
-            assert_eq!(disk.term_count(), terms.len());
-            for (i, t) in terms.iter().enumerate() {
-                assert_eq!(disk.find(t).unwrap(), Some(i), "{t}");
+            assert_eq!(disk.term_count(), want.len());
+            assert_eq!(&*disk.norms, &norms[..]);
+            assert_eq!((disk.doc_count, disk.sum_ttf), (dc, ttf));
+            assert_eq!(disk.present, present);
+            let terms = disk.terms().unwrap();
+            assert_eq!(terms.iter().map(|t| t.as_bytes().to_vec()).collect::<Vec<_>>(), want.keys().cloned().collect::<Vec<_>>());
+            for (i, (t, docs)) in want.iter().enumerate() {
+                let ts = std::str::from_utf8(t).unwrap();
+                assert_eq!(disk.find(ts).unwrap(), Some(i), "{ts}");
+                let p = disk.posting(i);
+                assert_eq!(p.docs, docs.iter().map(|d| d.0).collect::<Vec<_>>());
+                for (k, (_, pos)) in docs.iter().enumerate() {
+                    assert_eq!(p.positions_of(k), &pos[..]);
+                    assert_eq!(p.freqs[k] as usize, pos.len());
+                }
+                // a cursor advancing in steps agrees with the list
+                let ti = disk.term_info(ts).unwrap().unwrap();
+                assert_eq!(ti.ttf, docs.iter().map(|d| d.1.len() as u64).sum::<u64>());
+                for step in [1u32, 3, 50, 700] {
+                    let mut c = disk.postings(&ti).unwrap();
+                    let mut target = 0u32;
+                    let mut pos = Vec::new();
+                    loop {
+                        let d = c.advance(target);
+                        let k = docs.partition_point(|x| x.0 < target);
+                        if k == docs.len() {
+                            assert_eq!(d, NO_MORE);
+                            break;
+                        }
+                        assert_eq!(d, docs[k].0, "{ts} step {step} target {target}");
+                        if step % 2 == 1 {
+                            c.positions(&mut pos).unwrap();
+                            assert_eq!(pos, docs[k].1);
+                        }
+                        target = d + step;
+                    }
+                    c.status().unwrap();
+                }
             }
             assert_eq!(disk.find("").unwrap(), None);
             assert_eq!(disk.find("zzzz").unwrap(), None);
-            assert_eq!(disk.prefix("w1").collect::<Vec<_>>(), mem.prefix("w1").collect::<Vec<_>>());
+            assert_eq!(disk.prefix("w1").count(), want.keys().filter(|k| k.starts_with(b"w1")).count());
             assert_eq!(disk.prefix("w").count(), 97);
-            assert_eq!(disk.norms, mem.norms);
-            assert_eq!((disk.doc_count, disk.sum_ttf), (mem.doc_count, mem.sum_ttf));
-            assert_eq!(disk.present, mem.present);
-            for i in 0..mem.term_count() {
-                let (a, b) = (disk.posting(i), mem.posting(i));
-                assert_eq!((&a.docs, &a.freqs, &a.pos_start, &a.positions, &a.bmax), (&b.docs, &b.freqs, &b.pos_start, &b.positions, &b.bmax));
-            }
             // no temporary files are left
-            assert_eq!(st.list("").unwrap(), {
-                let mut v: Vec<String> = ["a", "b", "c"].iter().take_while(|x| **x <= name).map(|x| x.to_string()).collect();
-                v.sort();
-                v
-            });
+            let mut left = st.list("").unwrap();
+            left.sort();
+            assert!(left.iter().all(|x| !x.contains("tmp")), "{left:?}");
+        }
+        assert!(files.windows(2).all(|w| w[0] == w[1]));
+    }
+
+    /// Long postings (several blocks, frequencies above one, rows near the end) survive the block encoding.
+    #[test]
+    fn long_postings_roundtrip() {
+        let st: std::sync::Arc<dyn cdb_format::storage::Storage> =
+            std::sync::Arc::new(cdb_format::storage::MemStorage::new());
+        let rows = 1_000_003u32;
+        let norms: Vec<u8> = (0..rows).map(|r| (r % 200) as u8 + 1).collect();
+        let present: roaring::RoaringBitmap = (0..rows).collect();
+        let mut w = TextWriter::create(&*st, "x", &norms, &present, false).unwrap();
+        let mut want = Vec::new();
+        let mut pb = Vec::new();
+        for (t, step) in [("a", 1u32), ("b", 7), ("c", 1000), ("d", 333_333), ("e", 9_999)] {
+            w.start_term(t.as_bytes());
+            let mut docs = Vec::new();
+            let mut d = (step / 2) % rows;
+            while d < rows {
+                let freq = 1 + (d % 5) * (d % 3);
+                let pos: Vec<u32> = (0..freq).map(|i| i * 3 + d % 7).collect();
+                pb.clear();
+                encode_positions(&pos, &mut pb);
+                w.add_doc(d, freq, &pb).unwrap();
+                docs.push((d, freq, pos));
+                d += step + (d % 3);
+            }
+            w.finish_term().unwrap();
+            want.push((t, docs));
+        }
+        w.finish(1, 2).unwrap();
+        let tf = TextField::open(st.clone(), "x").unwrap();
+        assert_eq!((tf.doc_count, tf.sum_ttf), (1, 2));
+        for (t, docs) in &want {
+            let ti = tf.term_info(t).unwrap().unwrap();
+            assert_eq!(ti.df as usize, docs.len());
+            let p = tf.materialize(&ti).unwrap();
+            assert_eq!(p.docs, docs.iter().map(|x| x.0).collect::<Vec<_>>(), "{t}");
+            assert_eq!(p.freqs, docs.iter().map(|x| x.1).collect::<Vec<_>>(), "{t}");
+            for (k, x) in docs.iter().enumerate() {
+                assert_eq!(p.positions_of(k), &x.2[..]);
+            }
+            // block bounds hold the documents of the blocks
+            let mut c = tf.postings(&ti).unwrap();
+            for b in 0..c.blocks() {
+                let (last, mf, mn) = c.block_info(b);
+                let chunk = &docs[b * BLOCK..((b + 1) * BLOCK).min(docs.len())];
+                assert_eq!(last, chunk.last().unwrap().0);
+                assert_eq!(mf, chunk.iter().map(|x| x.1).max().unwrap());
+                assert_eq!(mn, chunk.iter().map(|x| norms[x.0 as usize]).min().unwrap());
+            }
+            let mut n = 0;
+            let mut all = Vec::new();
+            c.add_all(&mut all);
+            n += all.len();
+            assert_eq!(n, docs.len());
         }
     }
 }

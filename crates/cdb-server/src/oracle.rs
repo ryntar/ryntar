@@ -260,6 +260,10 @@ pub(crate) struct Gen {
     /// over a schema with a time-ordered date (`seq`), a time-ordered number (`seq_n`) and integers large
     /// enough for sums to leave the exact doubles across segments (`n_e13`). Off, the streams are unchanged.
     aggs: bool,
+    /// Full-text-focused generation (`new_text`, extended too): scored requests ranked by `_score` over
+    /// `term`/`match`/`match_phrase`/`multi_match` and `bool` mixes of them with filters (plan stage 6: the
+    /// sparse scorers against the legacy dense scores, compared exactly).
+    text: bool,
 }
 
 impl Gen {
@@ -276,7 +280,15 @@ impl Gen {
             texts: vec![],
             ext: false,
             aggs: false,
+            text: false,
         }
+    }
+
+    /// A full-text-focused generator (see `text`).
+    pub(crate) fn new_text(seed: u64) -> Self {
+        let mut g = Gen::new_ext(seed);
+        g.text = true;
+        g
     }
 
     /// An aggregation-focused generator (see `aggs`).
@@ -1676,7 +1688,162 @@ impl Gen {
         }
     }
 
+    /// A text leaf in query context.
+    fn gen_text_leaf(&mut self) -> J {
+        let Some(f) = self.field_of(false, &[Kind::Text]) else { return json!({"match_all": {}}) };
+        let name = f.name.clone();
+        let boost = self.boost();
+        let mut q = match self.r.below(12) {
+            0 | 1 => json!({"term": {name.clone(): {"value": self.words(1)}}}),
+            2..=4 => {
+                let n = self.r.range(1, 5) as u64;
+                let mut o = json!({"query": self.words(n)});
+                match self.r.below(4) {
+                    0 => o["operator"] = json!(*self.r.pick(&["and", "or"])),
+                    1 => o["minimum_should_match"] = json!(*self.r.pick(&["1", "2", "3", "-1", "50%", "75%", "100%"])),
+                    _ => {}
+                }
+                json!({"match": {name.clone(): o}})
+            }
+            5..=7 => {
+                let p = self.phrase();
+                let slop = *self.r.pick(&[0, 0, 0, 1, 2, 3]);
+                json!({"match_phrase": {name.clone(): {"query": p, "slop": slop}}})
+            }
+            8 => {
+                // the legacy path: fuzziness, synonyms of other shapes, multi_match
+                json!({"match": {name.clone(): {"query": self.words(2), "fuzziness": "AUTO"}}})
+            }
+            9 => {
+                let ty = *self.r.pick(&["best_fields", "most_fields", "phrase"]);
+                let fields: Vec<String> = self.fields(false).into_iter().filter(|f| f.kind == Kind::Text).map(|f| f.name).collect();
+                json!({"multi_match": {"query": self.words(2), "fields": fields, "type": ty}})
+            }
+            10 => json!({"match": {name.clone(): self.words(1)}}),
+            _ => {
+                // words that are not in the index, mixed with ones that are
+                json!({"match": {name.clone(): format!("{} zzzunknown", self.words(1))}})
+            }
+        };
+        if let Some(b) = boost {
+            if let Some(o) = q.as_object_mut().and_then(|o| o.values_mut().next()).and_then(|v| v.as_object_mut()) {
+                if let Some(inner) = o.values_mut().next().and_then(|v| v.as_object_mut()) {
+                    inner.insert("boost".into(), b);
+                } else if o.contains_key("query") {
+                    o.insert("boost".into(), b);
+                }
+            }
+        }
+        q
+    }
+
+    /// A scored full-text query: a text leaf, or a `bool` of them with constant-score clauses and filters.
+    fn gen_text_query(&mut self, depth: u32) -> J {
+        if depth == 0 || self.r.chance(0.35) {
+            return self.gen_text_leaf();
+        }
+        let mut b = Map::new();
+        let mut scoring = 0;
+        for (occur, max) in [("must", 2u64), ("should", 3), ("filter", 2), ("must_not", 1)] {
+            let n = self.r.below(max + 1);
+            if n == 0 {
+                continue;
+            }
+            let qs: Vec<J> = (0..n)
+                .map(|_| match occur {
+                    "must" | "should" => {
+                        scoring += 1;
+                        if self.r.chance(0.2) {
+                            // a constant-score clause among the scored ones
+                            self.gen_q(0, false)
+                        } else {
+                            self.gen_text_query(depth - 1)
+                        }
+                    }
+                    _ => self.gen_q(1, false),
+                })
+                .collect();
+            b.insert(occur.into(), J::Array(qs));
+        }
+        if scoring == 0 {
+            b.insert("must".into(), json!([self.gen_text_leaf()]));
+        }
+        let should = b.get("should").and_then(|s| s.as_array()).map_or(0, |a| a.len());
+        if should > 0 && self.r.chance(0.35) {
+            let msm = match self.r.below(3) {
+                0 => json!(self.r.range(1, should as i64)),
+                1 => json!(format!("{}%", self.r.pick(&[25, 50, 75, 100]))),
+                _ => json!(-1),
+            };
+            b.insert("minimum_should_match".into(), msm);
+        }
+        let b = self.with_boost(b);
+        json!({"bool": b})
+    }
+
+    /// A text-focused request: mostly ranked by `_score` alone, with the totals, pages and options that decide
+    /// how much the scorers may skip.
+    fn gen_text_request(&mut self) -> GenReq {
+        let mut b = Map::new();
+        let depth = self.r.below(3) as u32;
+        b.insert("query".into(), self.gen_text_query(depth));
+        match self.r.below(10) {
+            0 => {
+                b.insert("sort".into(), json!(["_score"]));
+            }
+            1 => {
+                b.insert("sort".into(), json!([{"_score": "desc"}, "_doc"]));
+            }
+            2 => {
+                let sort = self.gen_sort();
+                if !sort.is_empty() {
+                    b.insert("sort".into(), J::Array(sort));
+                }
+            }
+            _ => {}
+        }
+        b.insert("size".into(), json!(*self.r.pick(&[1, 3, 10, 10, 10, 25, 100])));
+        if self.r.chance(0.2) {
+            b.insert("from".into(), json!(self.r.range(0, 40)));
+        }
+        match self.r.below(6) {
+            0 => {
+                b.insert("track_total_hits".into(), json!(true));
+            }
+            1 => {
+                b.insert("track_total_hits".into(), json!(false));
+            }
+            2 | 3 => {
+                b.insert("track_total_hits".into(), json!(*self.r.pick(&[1, 5, 10, 50, 100, 500])));
+            }
+            _ => {}
+        }
+        match self.r.below(20) {
+            0 => {
+                b.insert("post_filter".into(), self.gen_q(1, false));
+            }
+            1 => {
+                b.insert("min_score".into(), json!(*self.r.pick(&[0.5, 1.0, 2.0])));
+            }
+            2 => {
+                b.insert("aggs".into(), json!({"k": {"terms": {"field": "kw_low"}}}));
+            }
+            3 => {
+                b.insert("track_scores".into(), json!(true));
+            }
+            _ => {}
+        }
+        GenReq {
+            body: J::Object(b),
+            follow: false,
+            invalid: false,
+        }
+    }
+
     pub(crate) fn gen_request(&mut self) -> GenReq {
+        if self.text && self.r.chance(0.8) {
+            return self.gen_text_request();
+        }
         let mut b = Map::new();
         if self.r.chance(0.85) {
             let depth = self.r.below(4) as u32;
@@ -2101,6 +2268,11 @@ pub(crate) fn run_seed_with(seed: u64, requests: u64, max_docs: u64, ext: bool, 
     run_gen(g, seed, requests, max_docs, stats)
 }
 
+/// [`run_seed_with`] extended and full-text-focused ([`Gen::new_text`]).
+pub(crate) fn run_seed_text(seed: u64, requests: u64, max_docs: u64, stats: &mut Stats) {
+    run_gen(Gen::new_text(seed), seed, requests, max_docs, stats)
+}
+
 /// [`run_seed_with`] extended and aggregation-focused ([`Gen::new_aggs`]).
 pub(crate) fn run_seed_aggs(seed: u64, requests: u64, max_docs: u64, stats: &mut Stats) {
     run_gen(Gen::new_aggs(seed), seed, requests, max_docs, stats)
@@ -2398,6 +2570,10 @@ mod tests {
         for seed in 15..=19 {
             run_seed_aggs(seed, 400, 3000, &mut stats);
         }
+        // full text: sparse scorers and pruning against the legacy dense scores
+        for seed in 20..=24 {
+            run_seed_text(seed, 400, 4000, &mut stats);
+        }
         assert!(stats.requests + stats.invalid >= 10_000, "{}", stats.report());
         check_health(&stats);
         eprintln!("oracle_smoke: {:.1} s", t.elapsed().as_secs_f64());
@@ -2425,14 +2601,239 @@ mod tests {
         for (i, &seed) in seeds.iter().enumerate() {
             let n = total / seeds.len() as u64 + u64::from((i as u64) < total % seeds.len() as u64);
             // every other seed extended (more types, aliases, `_count`, scrolls, by-query), every fourth
-            // aggregation-focused
+            // aggregation-focused, every fourth (the third of four) full-text-focused
             if i % 4 == 3 {
                 run_seed_aggs(seed, n, 3000, &mut stats);
+            } else if i % 4 == 2 {
+                run_seed_text(seed, n, 5000, &mut stats);
             } else {
                 run_seed_with(seed, n, 3000, i % 2 == 1, &mut stats);
             }
         }
         check_health(&stats);
+    }
+
+    /// Segments in the storage layout from before id file version 2 (an `_id` column, id file version 1, the
+    /// `_source` directory in the meta file, LZ4 blocks of 32 documents) answer as segments in the current
+    /// layout do: two servers get the same writes, one of them writes its first segments in the old layout;
+    /// gets, mgets, searches with versions and seq_nos, routing, nested `inner_hits` with `_source`, scrolls,
+    /// `_id` terms are compared after deletes and updates, `_update_by_query`, restarts and a force merge that
+    /// converts the old segments.
+    #[test]
+    fn old_storage_layout_answers_alike() {
+        let mut rng = Rng::new(77);
+        let mk = || {
+            let st: Arc<dyn cdb_format::storage::Storage> = Arc::new(cdb_format::storage::MemStorage::new());
+            (server_on(st.clone()), st)
+        };
+        let (mut old, old_st) = mk();
+        let (mut new, new_st) = mk();
+        let mapping = json!({
+            "settings": {"number_of_shards": 2},
+            "mappings": {"properties": {
+                "k": {"type": "keyword"}, "n": {"type": "long"}, "body": {"type": "text"},
+                "items": {"type": "nested", "properties": {
+                    "name": {"type": "keyword"}, "v": {"type": "long"},
+                    "sub": {"type": "nested", "properties": {"w": {"type": "keyword"}}}
+                }}
+            }}
+        });
+        for s in [&old, &new] {
+            let (st, r) = http(s, "PUT", "/t", mapping.to_string().as_bytes());
+            assert_eq!(st, 200, "{r}");
+        }
+        let uuid = old.cat().write_index("t").expect("index").expect("index").uuid.clone();
+        crate::index::LEGACY_LAYOUT.lock().expect("lock").push(uuid.clone());
+        let words = ["alpha", "bravo", "charlie", "delta", "echo"];
+        let mut doc = |rng: &mut Rng, i: u64| {
+            let items: Vec<J> = (0..rng.below(4))
+                .map(|j| {
+                    let sub: Vec<J> = (0..rng.below(3)).map(|x| json!({"w": format!("w{}", (x + j) % 3)})).collect();
+                    json!({"name": format!("i{}", rng.below(5)), "v": rng.range(0, 50), "sub": sub})
+                })
+                .collect();
+            json!({
+                "k": format!("k{}", rng.below(20)),
+                "n": i as i64 * 3 - 100,
+                "body": format!("{} {} {}", rng.pick(&words), rng.pick(&words), "x".repeat(rng.below(400) as usize)),
+                "items": items,
+            })
+        };
+        // ids of every shape, some written with routing
+        let id = |i: u64| match i % 4 {
+            0 => format!("doc{i}"),
+            1 => format!("AaJLXPJ2AAAA{i:08}"),
+            2 => format!("é-{i}-{}", "z".repeat((i % 9) as usize)),
+            _ => format!("{i}"),
+        };
+        let routing = |i: u64| i.is_multiple_of(5).then(|| format!("r{}", i % 3));
+        let both = |old: &Server, new: &Server, m: &str, p: &str, b: &[u8]| {
+            let a = http(old, m, p, b);
+            let c = http(new, m, p, b);
+            assert!(a.0 < 300 || p.contains("if_seq_no"), "{p}: {}", a.1);
+            assert_same(&a, &c).unwrap_or_else(|d| panic!("{m} {p}: {d}"));
+        };
+        let bulk = |rng: &mut Rng, doc: &mut dyn FnMut(&mut Rng, u64) -> J, ids: std::ops::Range<u64>, del: u64| {
+            let mut b = String::new();
+            for i in ids {
+                let mut meta = json!({"_id": id(i)});
+                if let Some(r) = routing(i) {
+                    meta["routing"] = json!(r);
+                }
+                if del > 0 && i % del == 0 {
+                    b += &format!("{}\n", json!({"delete": meta}));
+                } else {
+                    b += &format!("{}\n{}\n", json!({"index": meta}), doc(rng, i));
+                }
+            }
+            b
+        };
+        let compare = |old: &Server, new: &Server, rng: &mut Rng, stage: &str| {
+            let check = |m: &str, p: &str, b: &J| {
+                let a = http(old, m, p, b.to_string().as_bytes());
+                let c = http(new, m, p, b.to_string().as_bytes());
+                assert_same(&a, &c).unwrap_or_else(|d| panic!("{stage}: {m} {p} {b}: {d}"));
+                a
+            };
+            let mut found = 0;
+            for i in (0..700).step_by(7) {
+                let p = match routing(i) {
+                    Some(r) => format!("/t/_doc/{}?routing={r}", urlenc(&id(i))),
+                    None => format!("/t/_doc/{}", urlenc(&id(i))),
+                };
+                found += (check("GET", &p, &J::Null).1["found"] == json!(true)) as usize;
+            }
+            assert!(found >= 50, "{stage}: {found} found");
+            let docs: Vec<J> = (0..700)
+                .step_by(3)
+                .map(|i| match routing(i) {
+                    Some(r) => json!({"_id": id(i), "routing": r}),
+                    None => json!({"_id": id(i)}),
+                })
+                .collect();
+            check("POST", "/t/_mget", &json!({"docs": docs}));
+            let ids: Vec<String> = (0..700).step_by(11).map(id).collect();
+            check(
+                "POST",
+                "/t/_search",
+                &json!({"size": 100, "query": {"ids": {"values": ids}}, "version": true,
+                        "seq_no_primary_term": true, "sort": [{"n": "asc"}]}),
+            );
+            for q in [
+                json!({"match_all": {}}),
+                json!({"match": {"body": rng.pick(&words)}}),
+                json!({"nested": {"path": "items", "query": {"term": {"items.name": "i1"}},
+                       "inner_hits": {"size": 3, "version": true}}}),
+                json!({"nested": {"path": "items.sub", "query": {"term": {"items.sub.w": "w1"}},
+                       "inner_hits": {"_source": ["items.sub.w"]}}}),
+                json!({"nested": {"path": "items", "query": {"nested": {"path": "items.sub",
+                       "query": {"exists": {"field": "items.sub.w"}}, "inner_hits": {"name": "deep"}}},
+                       "inner_hits": {"_source": false, "docvalue_fields": ["items.v"]}}}),
+            ] {
+                let nested = q.get("nested").is_some();
+                let r = check(
+                    "POST",
+                    "/t/_search",
+                    &json!({"size": 40, "query": q, "version": true, "seq_no_primary_term": true,
+                            "sort": [{"n": "desc"}], "track_total_hits": true}),
+                );
+                let hits = r.1["hits"]["hits"].as_array().cloned().unwrap_or_default();
+                assert!(!hits.is_empty(), "{stage}: {q}: {}", r.1);
+                assert!(!nested || hits.iter().all(|h| h.get("inner_hits").is_some()), "{stage}: {}", r.1);
+            }
+            check(
+                "POST",
+                "/t/_search",
+                &json!({"size": 0, "aggs": {"ids": {"terms": {"field": "_id", "size": 30}},
+                        "it": {"nested": {"path": "items"}, "aggs": {"top": {"top_hits": {"size": 2,
+                        "sort": [{"items.v": "desc"}]}}}}}}),
+            );
+            // a scroll over everything, page by page
+            let a = http(old, "POST", "/t/_search?scroll=1m", json!({"size": 97, "sort": ["_doc"], "version": true}).to_string().as_bytes());
+            let c = http(new, "POST", "/t/_search?scroll=1m", json!({"size": 97, "sort": ["_doc"], "version": true}).to_string().as_bytes());
+            let (mut ia, mut ic) = (a.1["_scroll_id"].clone(), c.1["_scroll_id"].clone());
+            let (mut ha, mut hc) = (a.1["hits"]["hits"].clone(), c.1["hits"]["hits"].clone());
+            let mut pages = 0;
+            loop {
+                assert_eq!(ha, hc, "{stage}: scroll page {pages}");
+                if ha.as_array().is_none_or(|h| h.is_empty()) {
+                    break;
+                }
+                pages += 1;
+                let a = http(old, "POST", "/_search/scroll", json!({"scroll": "1m", "scroll_id": ia}).to_string().as_bytes());
+                let c = http(new, "POST", "/_search/scroll", json!({"scroll": "1m", "scroll_id": ic}).to_string().as_bytes());
+                (ia, ic) = (a.1["_scroll_id"].clone(), c.1["_scroll_id"].clone());
+                (ha, hc) = (a.1["hits"]["hits"].clone(), c.1["hits"]["hits"].clone());
+            }
+            assert!(pages >= 3, "{stage}: {pages} scroll pages");
+        };
+        let restart = |s: Server, st: &Arc<dyn cdb_format::storage::Storage>| {
+            let mut last = String::new();
+            s.save_catalog(&mut last).expect("save");
+            let s2 = server_on(st.clone());
+            s2.load_catalog().expect("load");
+            drop(s);
+            s2
+        };
+        // phase 1: the old server writes old segments: three refreshes, updates and deletes between them
+        for (k, (ids, del)) in [(0..400, 0), (200..600, 17), (550..700, 13)].into_iter().enumerate() {
+            let mut r1 = Rng::new(1000 + k as u64);
+            let b = bulk(&mut r1, &mut doc, ids, del);
+            both(&old, &new, "POST", "/t/_bulk?refresh=true", b.as_bytes());
+        }
+        both(&old, &new, "PUT", &format!("/t/_doc/{}?version=9&version_type=external&refresh=true", id(3)), b"{\"k\":\"ext\",\"n\":1}");
+        both(&old, &new, "POST", "/t/_doc/doc8?if_seq_no=999&if_primary_term=1", b"{\"n\":2}");
+        compare(&old, &new, &mut rng, "old segments");
+        let index = old.cat().write_index("t").expect("index").expect("index");
+        let mut v1 = 0;
+        for sh in &index.shards {
+            for st in sh.snapshot().segs.iter() {
+                assert!(matches!(st.seg.idt, crate::idtable::IdTable::File(_)), "{}", st.seg.base);
+                assert!(st.seg.reader.column(0).expect("column").is_some(), "{}", st.seg.base);
+                v1 += 1;
+            }
+        }
+        assert!(v1 >= 4, "{v1} old segments");
+        drop(index);
+        crate::index::LEGACY_LAYOUT.lock().expect("lock").retain(|u| *u != uuid);
+        old = restart(old, &old_st);
+        new = restart(new, &new_st);
+        compare(&old, &new, &mut rng, "old segments reopened");
+        // phase 2: new segments beside the old ones, then a merge of all
+        let mut r2 = Rng::new(2000);
+        let b = bulk(&mut r2, &mut doc, 100..300, 19);
+        both(&old, &new, "POST", "/t/_bulk?refresh=true", b.as_bytes());
+        let ubq = json!({"query": {"term": {"k": "k3"}}, "script": {"source": "ctx._source.n = 7", "lang": "painless"}});
+        both(&old, &new, "POST", "/t/_update_by_query?refresh=true", ubq.to_string().as_bytes());
+        compare(&old, &new, &mut rng, "old and new segments");
+        both(&old, &new, "POST", "/t/_forcemerge?max_num_segments=1", b"");
+        compare(&old, &new, &mut rng, "merged");
+        let index = old.cat().write_index("t").expect("index").expect("index");
+        for sh in &index.shards {
+            for st in sh.snapshot().segs.iter() {
+                assert!(matches!(st.seg.idt, crate::idtable::IdTable::Mapped(_)), "{}", st.seg.base);
+                assert!(st.seg.reader.column(0).expect("column").is_none(), "{}", st.seg.base);
+            }
+        }
+        drop(index);
+        old = restart(old, &old_st);
+        new = restart(new, &new_st);
+        compare(&old, &new, &mut rng, "merged and reopened");
+        let mut r3 = Rng::new(3000);
+        let b = bulk(&mut r3, &mut doc, 650..800, 7);
+        both(&old, &new, "POST", "/t/_bulk?refresh=true", b.as_bytes());
+        both(&old, &new, "POST", "/t/_forcemerge?max_num_segments=1", b"");
+        compare(&old, &new, &mut rng, "merged again");
+    }
+
+    /// Percent-encodes a path segment.
+    fn urlenc(s: &str) -> String {
+        s.bytes()
+            .map(|b| match b {
+                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' => (b as char).to_string(),
+                _ => format!("%{b:02X}"),
+            })
+            .collect()
     }
 
     #[test]
