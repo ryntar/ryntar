@@ -491,11 +491,16 @@ pub(crate) fn build_at_flush(cx: &crate::segparts::BuildCx<'_>) -> EsResult<()> 
             Ok(fields.iter().map(|f| crate::index::text_values_in(cx.child, f, &v)).collect())
         })
         .collect::<EsResult<_>>()?;
-    for (k, f) in fields.iter().enumerate() {
-        let path = cx.file(&format!("tx{}c", f.col));
-        let get = |r: u32| -> EsResult<Option<Vec<String>>> { Ok(values[r as usize][k].clone()) };
-        TextField::build_to(f, &cx.index.analyzers, cx.rows, &get, cx.storage, &path)?;
-    }
+    // the fields side by side: the merge of a window's parts into one term map is sequential per field
+    fields
+        .par_iter()
+        .enumerate()
+        .map(|(k, f)| -> EsResult<()> {
+            let path = cx.file(&format!("tx{}c", f.col));
+            let get = |r: u32| -> EsResult<Option<Vec<String>>> { Ok(values[r as usize][k].clone()) };
+            TextField::build_to(f, &cx.index.analyzers, cx.rows, &get, cx.storage, &path)
+        })
+        .collect::<EsResult<Vec<()>>>()?;
     Ok(())
 }
 
