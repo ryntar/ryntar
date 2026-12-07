@@ -977,6 +977,7 @@ impl Drop for Seg {
         self.cache.purge_file(self.reader.file_id());
         self.cache.purge_file(self.reader.file_id() ^ 0x5352_4300);
         STRUCTS.purge(self.reader.file_id());
+        COLS.purge(self.reader.file_id());
     }
 }
 
@@ -993,7 +994,7 @@ impl Seg {
     /// Doc values column (cached in the segment).
     /// Decoded column: structure cache (own memory quota, LRU, one build per key; ADR-0030).
     pub fn dv(&self, col: u32) -> EsResult<Arc<Dv>> {
-        STRUCTS.get_or_build((self.reader.file_id(), 10, col), || {
+        COLS.get_or_build((self.reader.file_id(), 10, col), || {
             let d = self.decode_col(col)?;
             let w = d.bytes();
             Ok((d, w))
@@ -1007,7 +1008,7 @@ impl Seg {
         let Dv::K { codes, valid, dict } = &*dv else {
             return Ok(None);
         };
-        STRUCTS
+        COLS
             .get_or_build((self.reader.file_id(), 13, col), || {
                 let mut n = vec![0u32; dict.len()];
                 let mut total = 0u64;
@@ -1029,7 +1030,7 @@ impl Seg {
 
     /// Column without putting it into the cache (merge: each column is needed once).
     pub fn dv_uncached(&self, col: u32) -> EsResult<Arc<Dv>> {
-        match STRUCTS.get::<Dv>((self.reader.file_id(), 10, col)) {
+        match COLS.get::<Dv>((self.reader.file_id(), 10, col)) {
             Some(d) => Ok(d),
             None => Ok(Arc::new(self.decode_col(col)?)),
         }
@@ -5151,7 +5152,8 @@ mod tests {
     }
 }
 
-/// Cache of built segment structures (decoded columns, text indices): own memory quota,
+/// Cache of built segment structures (text indices, vectors, vector graphs in [`STRUCTS`]; decoded columns in
+/// [`COLS`]): own memory quota,
 /// LRU eviction, one build per key — other threads wait for the finished result (ADR-0030).
 pub struct StructCache {
     map: Mutex<(
@@ -5170,6 +5172,19 @@ pub static STRUCTS: std::sync::LazyLock<StructCache> = std::sync::LazyLock::new(
     map: Mutex::new((HashMap::new(), 0, 0)),
     building: Mutex::new(HashMap::new()),
     cap: std::sync::atomic::AtomicUsize::new(1 << 30),
+    hits: AtomicU64::new(0),
+    misses: AtomicU64::new(0),
+    evictions: AtomicU64::new(0),
+});
+
+/// Whole decoded columns (`Seg::dv`, kind 10) and the per-code row counts of keyword columns (kind 13): what
+/// the row-by-row readers without a block or index path still ask for (plan task 13.2 lists them). Apart from
+/// [`STRUCTS`] and with a small quota of its own (10% of the memory limit), so that these columns cannot push
+/// out text indexes and vectors.
+pub static COLS: std::sync::LazyLock<StructCache> = std::sync::LazyLock::new(|| StructCache {
+    map: Mutex::new((HashMap::new(), 0, 0)),
+    building: Mutex::new(HashMap::new()),
+    cap: std::sync::atomic::AtomicUsize::new(256 << 20),
     hits: AtomicU64::new(0),
     misses: AtomicU64::new(0),
     evictions: AtomicU64::new(0),

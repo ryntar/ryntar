@@ -42,7 +42,7 @@ impl Planned {
             (self.seg.dv(self.col)?, self.seg.dv(self.col + 1)?)
         } else {
             // few matches: the decoded columns only when they are at hand (the key `Seg::dv` caches them by)
-            let cached = |col: u32| crate::index::STRUCTS.get::<Dv>((self.seg.reader.file_id(), 10, col));
+            let cached = |col: u32| crate::index::COLS.get::<Dv>((self.seg.reader.file_id(), 10, col));
             match (cached(self.col), cached(self.col + 1)) {
                 (Some(a), Some(b)) => (a, b),
                 _ => return Ok(()),

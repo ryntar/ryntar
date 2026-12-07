@@ -277,15 +277,17 @@ impl Server {
         if let Some(fds) = crate::obs::open_fds() {
             g.push(("process_open_fds", vec![], fds as f64));
         }
-        let (n, b, h, m, e) = crate::index::STRUCTS.stats();
-        for (k, v) in [
-            ("entries", n as f64),
-            ("bytes", b as f64),
-            ("hits", h as f64),
-            ("misses", m as f64),
-            ("evictions", e as f64),
-        ] {
-            g.push(("cache_stat", vec![("cache", "struct".into()), ("stat", k.into())], v));
+        for (name, c) in [("struct", &*crate::index::STRUCTS), ("columns", &*crate::index::COLS)] {
+            let (n, b, h, m, e) = c.stats();
+            for (k, v) in [
+                ("entries", n as f64),
+                ("bytes", b as f64),
+                ("hits", h as f64),
+                ("misses", m as f64),
+                ("evictions", e as f64),
+            ] {
+                g.push(("cache_stat", vec![("cache", name.into()), ("stat", k.into())], v));
+            }
         }
         if let Ok(c) = crate::search::REQ_CACHE.lock() {
             let (n, b, h, m, e) = c.stats();
