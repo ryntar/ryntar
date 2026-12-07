@@ -33,6 +33,8 @@ const UNIT_EPS: f32 = 1e-3;
 const MAX_CANDIDATES: usize = 10_000;
 /// Fields with fewer vectors in a segment get no graph: an exact scan of them costs no more than a search of one.
 const GRAPH_MIN: usize = 4096;
+/// Segments of at most this many times the candidates of a search are scanned on their int8 vectors.
+const QUANT_SCAN: usize = 20;
 /// Insertion threads of a graph built at merge, and at flush (a refresh waits for the graph of its batch;
 /// small graphs are built by one thread, see `hnsw::build`).
 const MERGE_THREADS: usize = 4;
@@ -1846,40 +1848,85 @@ pub fn square_distance(a: &[f32], b: &[f32]) -> f32 {
     s
 }
 
-/// Dot product of byte vectors (exact integer arithmetic): sixteen independent sums over 16-bit products,
-/// which the compiler turns into widening vector multiplies.
+/// Dot product of byte vectors (exact integer arithmetic, so any order of the sums gives the same result).
 #[inline]
 pub fn dot_i8(a: &[i8], b: &[i8]) -> i32 {
-    let mut acc = [0i32; 16];
-    let (ca, cb) = (a.chunks_exact(16), b.chunks_exact(16));
-    let (ra, rb) = (ca.remainder(), cb.remainder());
-    for (x, y) in ca.zip(cb) {
-        for i in 0..16 {
-            acc[i] += (x[i] as i16 * y[i] as i16) as i32;
+    let n = a.len().min(b.len());
+    let done = n / 16 * 16;
+    #[cfg(target_arch = "aarch64")]
+    let sum = {
+        use std::arch::aarch64::*;
+        // SAFETY: NEON is part of every aarch64 target; the loads read 16 bytes at offsets below
+        // `done <= n`, within both slices.
+        unsafe {
+            let (mut lo, mut hi) = (vdupq_n_s32(0), vdupq_n_s32(0));
+            for i in (0..done).step_by(16) {
+                let x = vld1q_s8(a.as_ptr().add(i));
+                let y = vld1q_s8(b.as_ptr().add(i));
+                // 16-bit products (|x·y| <= 2^14), added in pairs into 32-bit sums
+                lo = vpadalq_s16(lo, vmull_s8(vget_low_s8(x), vget_low_s8(y)));
+                hi = vpadalq_s16(hi, vmull_high_s8(x, y));
+            }
+            vaddvq_s32(vaddq_s32(lo, hi))
         }
-    }
-    acc.iter().sum::<i32>() + ra.iter().zip(rb).map(|(x, y)| *x as i32 * *y as i32).sum::<i32>()
+    };
+    #[cfg(not(target_arch = "aarch64"))]
+    let sum = {
+        let mut acc = [0i32; 16];
+        for (x, y) in a[..done].chunks_exact(16).zip(b[..done].chunks_exact(16)) {
+            for i in 0..16 {
+                acc[i] += (x[i] as i16 * y[i] as i16) as i32;
+            }
+        }
+        acc.iter().sum::<i32>()
+    };
+    sum + a[done..n].iter().zip(&b[done..n]).map(|(x, y)| *x as i32 * *y as i32).sum::<i32>()
 }
 
+/// Squared euclidean distance of byte vectors (exact integer arithmetic).
 #[inline]
 pub fn square_distance_i8(a: &[i8], b: &[i8]) -> i32 {
-    let mut acc = [0i32; 16];
-    let (ca, cb) = (a.chunks_exact(16), b.chunks_exact(16));
-    let (ra, rb) = (ca.remainder(), cb.remainder());
-    for (x, y) in ca.zip(cb) {
-        for i in 0..16 {
-            let d = x[i] as i16 - y[i] as i16;
-            acc[i] += (d as i32) * (d as i32);
+    let n = a.len().min(b.len());
+    let done = n / 16 * 16;
+    #[cfg(target_arch = "aarch64")]
+    let sum = {
+        use std::arch::aarch64::*;
+        // SAFETY: as in `dot_i8`.
+        unsafe {
+            let (mut lo, mut hi) = (vdupq_n_s32(0), vdupq_n_s32(0));
+            for i in (0..done).step_by(16) {
+                let x = vld1q_s8(a.as_ptr().add(i));
+                let y = vld1q_s8(b.as_ptr().add(i));
+                // 16-bit differences (|d| <= 255), squared into 32-bit sums
+                let dl = vsubl_s8(vget_low_s8(x), vget_low_s8(y));
+                let dh = vsubl_high_s8(x, y);
+                lo = vmlal_s16(lo, vget_low_s16(dl), vget_low_s16(dl));
+                hi = vmlal_high_s16(hi, dl, dl);
+                lo = vmlal_s16(lo, vget_low_s16(dh), vget_low_s16(dh));
+                hi = vmlal_high_s16(hi, dh, dh);
+            }
+            vaddvq_s32(vaddq_s32(lo, hi))
         }
-    }
-    acc.iter().sum::<i32>()
-        + ra.iter()
-            .zip(rb)
-            .map(|(x, y)| {
-                let d = *x as i32 - *y as i32;
-                d * d
-            })
-            .sum::<i32>()
+    };
+    #[cfg(not(target_arch = "aarch64"))]
+    let sum = {
+        let mut acc = [0i32; 16];
+        for (x, y) in a[..done].chunks_exact(16).zip(b[..done].chunks_exact(16)) {
+            for i in 0..16 {
+                let d = x[i] as i16 - y[i] as i16;
+                acc[i] += (d as i32) * (d as i32);
+            }
+        }
+        acc.iter().sum::<i32>()
+    };
+    sum + a[done..n]
+        .iter()
+        .zip(&b[done..n])
+        .map(|(x, y)| {
+            let d = *x as i32 - *y as i32;
+            d * d
+        })
+        .sum::<i32>()
 }
 
 /// Number of differing bits.
@@ -2172,10 +2219,15 @@ fn graph_scores(
     ef: usize,
     allowed: Option<&RoaringBitmap>,
     floor: Option<&hnsw::Floor>,
+    rescore: usize,
+    approx: &mut Vec<f32>,
     mut emit: impl FnMut(u32, f32),
 ) -> Option<u64> {
     let graph = vg.graph.as_ref()?;
-    if graph.len() != col.count || ef * 2 >= col.count {
+    // a small segment is scanned: on its int8 form when there is one (cheaper than the walk of its graph),
+    // else exactly (by the caller)
+    let scan = col.count <= ef.saturating_mul(QUANT_SCAN);
+    if graph.len() != col.count || (ef * 2 >= col.count && vg.quant.is_none()) {
         return None;
     }
     let limit = match allowed {
@@ -2192,9 +2244,11 @@ fn graph_scores(
     // float vectors: the graph is searched on their int8 form, with the query in the same form; similarities
     // are brought back to the floats' scale (segments have scales of their own, the floor is shared)
     let qq: Vec<i8>;
+    let mut quantized = false;
     let (qsim, fetch): (Box<dyn Fn(u32) -> f32 + '_>, Box<dyn Fn(u32) + '_>) = match (&vg.quant, q) {
         (Some((scale, data)), QueryVec::F32(qf)) if qf.len() == w && data.len() == col.count * w => {
             qq = quantize_with(qf, *scale);
+            quantized = true;
             let inv = 1.0 / (scale * scale);
             let v = move |o: u32| &data[o as usize * w..(o as usize + 1) * w];
             let fetch = Box::new(move |o: u32| fetch_lines(data[o as usize * w..].as_ptr() as *const u8, w));
@@ -2203,21 +2257,49 @@ fn graph_scores(
                 _ => (Box::new(move |o| dot_i8(&qq, v(o)) as f32 * inv), fetch),
             }
         }
+        _ if scan && ef * 2 >= col.count => return None,
         _ => (graph_sim(col, sim, q)?, Box::new(|_| {})),
     };
     let score = exact_scorer(col, spec, sim, q)?;
     let accept = allowed.map(|rows| move |ord: u32| rows.contains(col.row(ord as usize)));
     let mut scored = 0usize;
-    let found = graph.search(
-        &*qsim,
-        &*fetch,
-        ef,
-        accept.as_ref().map(|a| a as &dyn Fn(u32) -> bool),
-        limit,
-        floor,
-        &mut scored,
-    )?;
-    for s in found {
+    let found = match scan && quantized {
+        true => {
+            let ok = |o: u32| accept.as_ref().is_none_or(|a| a(o));
+            let bar = || floor.map_or(f32::NEG_INFINITY, |f| f.get());
+            let mut res: std::collections::BinaryHeap<std::cmp::Reverse<hnsw::Scored>> =
+                std::collections::BinaryHeap::with_capacity(ef + 1);
+            for o in (0..col.count as u32).filter(|&o| ok(o)) {
+                scored += 1;
+                let s = hnsw::Scored { score: qsim(o), node: o };
+                if res.len() < ef {
+                    res.push(std::cmp::Reverse(s));
+                } else if res.peek().is_some_and(|w| s > w.0) && s.score >= bar() {
+                    res.pop();
+                    res.push(std::cmp::Reverse(s));
+                    if let (Some(f), Some(w)) = (floor, res.peek()) {
+                        f.raise(w.0.score);
+                    }
+                }
+            }
+            let mut out: Vec<hnsw::Scored> = res.into_iter().map(|r| r.0).collect();
+            out.sort_unstable_by(|a, b| b.cmp(a));
+            out
+        }
+        false => graph.search(
+            &*qsim,
+            &*fetch,
+            ef,
+            accept.as_ref().map(|a| a as &dyn Fn(u32) -> bool),
+            limit,
+            floor,
+            &mut scored,
+        )?,
+    };
+    // the best by the approximate similarity are scored exactly: the rest would hardly be among the best
+    let take = if quantized { rescore } else { usize::MAX };
+    approx.extend(found.iter().map(|s| s.score));
+    for s in found.into_iter().take(take) {
         let ord = s.node as usize;
         emit(col.row(ord), score(ord));
     }
@@ -2433,6 +2515,8 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
         .unwrap_or_else(|| k.saturating_add(k / 2))
         .max(k)
         .min(MAX_CANDIDATES);
+    // candidates of a segment found on int8 vectors that are scored exactly
+    let rescore = k.saturating_mul(2).max(k.saturating_add(20)).min(ef);
     let threshold = q.similarity.map(|s| score_threshold(spec, sim, s));
     // segments are searched side by side, each keeping its own best `k`; the best `k` of these are the
     // shard's (the order of `Worst` is total: the same documents as one pass over all segments)
@@ -2445,10 +2529,12 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
         })
         .collect();
     let floor = hnsw::Floor::default();
-    let one = |si: usize| -> EsResult<Vec<Worst>> {
+    // one segment searched for `ef` candidates; with the similarities (approximate, comparable across segments)
+    // of the candidates when its graph was searched
+    let one = |si: usize, ef: usize, floor: Option<&hnsw::Floor>| -> EsResult<(Vec<Worst>, Option<Vec<f32>>)> {
         let st = &segs[si];
         let Some(col) = st.seg.vector_col(f.col)? else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         };
         let mut allowed: Option<RoaringBitmap> = None;
         for fq in &q.filter {
@@ -2483,32 +2569,82 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
             true => None,
             false => st.seg.vector_graph(f.col)?,
         };
-        let searched = graph
-            .as_ref()
-            .and_then(|g| graph_scores(&col, g, spec, sim, &qv, ef, allowed.as_ref(), Some(&floor), &mut offer));
-        match searched {
-            Some(n) => scored = n,
-            None => scan_scores(&col, spec, sim, &qv, allowed.as_ref(), |row, score| {
-                scored += 1;
-                offer(row, score)
-            }),
-        }
+        let mut approx = Vec::new();
+        let rescore = rescore.min(ef);
+        let searched = graph.as_ref().and_then(|g| {
+            graph_scores(&col, g, spec, sim, &qv, ef, allowed.as_ref(), floor, rescore, &mut approx, &mut offer)
+        });
+        let approx = match searched {
+            Some(n) => {
+                scored = n;
+                Some(approx)
+            }
+            None => {
+                scan_scores(&col, spec, sim, &qv, allowed.as_ref(), |row, score| {
+                    scored += 1;
+                    offer(row, score)
+                });
+                None
+            }
+        };
         if let Some(Ok(mut counts)) = q.scored.as_ref().map(|c| c.lock()) {
             *counts.entry(Arc::as_ptr(&st.seg) as usize).or_default() += scored;
         }
-        Ok(top.heap.into_vec())
+        Ok((top.heap.into_vec(), approx))
     };
-    // largest segments first: their results raise the shared floor that cuts the searches of the others short
+    type Part = EsResult<(Vec<Worst>, Option<Vec<f32>>)>;
+    let run = |jobs: &[(usize, usize)], floor: &hnsw::Floor| -> Vec<(usize, Part)> {
+        // (only a search for all `ef` candidates may raise the floor: its `ef`-th best bounds the shard's)
+        let job = |&(i, e): &(usize, usize)| (i, one(i, e, (e == ef).then_some(floor)));
+        if jobs.len() > 1 {
+            use rayon::prelude::*;
+            jobs.par_iter().map(job).collect()
+        } else {
+            jobs.iter().map(job).collect()
+        }
+    };
+    // As Lucene's optimistic search of many segments: a segment is first searched for its share of the
+    // candidates (with a margin), and searched again for all of them only when its last candidate is still
+    // among the best `ef` of the shard. Largest segments first: they raise the shared floor that cuts the
+    // searches of the others short.
+    let total = segs.iter().map(|st| st.seg.rows as f64).sum::<f64>().max(1.0);
+    let share = |i: usize| -> usize {
+        let p = segs[i].seg.rows as f64 / total;
+        let e = ef as f64 * p + 16.0 * (ef as f64 * p * (1.0 - p)).sqrt();
+        (e.ceil() as usize).clamp(k.min(ef), ef)
+    };
     let mut order: Vec<usize> = (0..segs.len()).collect();
     order.sort_by_key(|&i| std::cmp::Reverse(segs[i].seg.rows));
-    let mut parts: Vec<(usize, EsResult<Vec<Worst>>)> = if segs.len() > 1 {
-        use rayon::prelude::*;
-        order.par_iter().map(|&i| (i, one(i))).collect()
-    } else {
-        order.iter().map(|&i| (i, one(i))).collect()
+    let first: Vec<(usize, usize)> = order.iter().map(|&i| (i, share(i))).collect();
+    let mut parts = run(&first, &floor);
+    let mut approx: Vec<f32> = Vec::new();
+    for (_, p) in &parts {
+        if let Ok((_, Some(a))) = p {
+            approx.extend_from_slice(a);
+        }
+    }
+    let bar = match approx.len() >= ef {
+        true => *approx.select_nth_unstable_by(ef - 1, |a, b| b.total_cmp(a)).1,
+        false => f32::NEG_INFINITY,
     };
+    let again: Vec<(usize, usize)> = first
+        .iter()
+        .zip(&parts)
+        .filter(|((_, e), (_, p))| {
+            *e < ef && matches!(p, Ok((_, Some(a))) if a.len() >= *e && a.last().is_some_and(|w| *w >= bar))
+        })
+        .map(|((i, _), _)| (*i, ef))
+        .collect();
+    if !again.is_empty() {
+        floor.raise(bar);
+        for (i, p) in run(&again, &floor) {
+            if let Some(slot) = parts.iter_mut().find(|q| q.0 == i) {
+                slot.1 = p;
+            }
+        }
+    }
     parts.sort_by_key(|p| p.0);
-    let parts = parts.into_iter().map(|p| p.1);
+    let parts = parts.into_iter().map(|p| p.1.map(|r| r.0));
     let mut top = TopK {
         k,
         heap: std::collections::BinaryHeap::with_capacity(k.min(1 << 16) + 1),
@@ -3323,6 +3459,27 @@ mod tests {
 
     /// Scores of the similarities, against values Elasticsearch 9.5.7 returns.
     #[test]
+    fn byte_kernels_are_exact() {
+        let mut x = 3u64;
+        let mut r = || {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (x >> 56) as u8 as i8
+        };
+        for n in [0usize, 1, 15, 16, 17, 96, 100, 1024] {
+            let mut a: Vec<i8> = (0..n).map(|_| r()).collect();
+            let b: Vec<i8> = (0..n).map(|_| r()).collect();
+            if n > 0 {
+                a[0] = -128;
+            }
+            let dot: i32 = a.iter().zip(&b).map(|(x, y)| *x as i32 * *y as i32).sum();
+            let l2: i32 = a.iter().zip(&b).map(|(x, y)| (*x as i32 - *y as i32).pow(2)).sum();
+            assert_eq!(dot_i8(&a, &b), dot, "{n}");
+            assert_eq!(square_distance_i8(&a, &b), l2, "{n}");
+            assert_eq!(dot_i8(&a, &a), a.iter().map(|x| *x as i32 * *x as i32).sum::<i32>());
+        }
+    }
+
+    #[test]
     fn graph_search_finds_what_the_scan_finds() {
         let (n, w) = (6000usize, 16usize);
         let mut x = 7u64;
@@ -3357,7 +3514,11 @@ mod tests {
                 let mut found = Vec::new();
                 let allowed: RoaringBitmap = (0..n as u32).filter(|r| qi % 2 == 0 || r % 3 != 0).collect();
                 let filter = (qi % 2 == 1).then_some(&allowed);
-                graph_scores(&col, &graph, &s, sim, &q, 50, filter, None, |row, sc| found.push((sc, row))).unwrap();
+                // (a search of 300 candidates scans these 6000 vectors on their int8 form)
+                let ef = if qi % 4 < 2 { 50 } else { 300 };
+                graph_scores(&col, &graph, &s, sim, &q, ef, filter, None, 30, &mut Vec::new(), |row, sc| found.push((sc, row)))
+                    .unwrap();
+                assert!(found.len() <= 30);
                 let want: Vec<(f32, u32)> =
                     exact.into_iter().filter(|(_, row)| filter.is_none_or(|a| a.contains(*row))).take(10).collect();
                 for (sc, row) in &found {

@@ -185,13 +185,15 @@ fn search_level(
         }
     }
     let (mut buf, mut fresh) = (Vec::with_capacity(64), Vec::with_capacity(64));
-    let bar = || floor.map_or(f32::NEG_INFINITY, |f| f.get());
+    // the floor of other searches counts only once this one holds `ef` results of its own: before that the
+    // search would stop where it entered the graph, far from the query
+    let bar = |full: bool| if full { floor.map_or(f32::NEG_INFINITY, |f| f.get()) } else { f32::NEG_INFINITY };
     while let Some(c) = cand.pop() {
         if res.len() >= ef && res.peek().is_some_and(|w| c.score < w.0.score) {
             break;
         }
         // other searches of the same request already hold `ef` better results
-        if c.score < bar() {
+        if c.score < bar(res.len() >= ef) {
             break;
         }
         neighbours(c.node, &mut buf);
@@ -210,7 +212,7 @@ fn search_level(
             }
             let s = Scored { score: sim(n), node: n };
             let full = res.len() >= ef;
-            if (!full || res.peek().is_some_and(|w| s > w.0)) && s.score >= bar() {
+            if (!full || res.peek().is_some_and(|w| s > w.0)) && s.score >= bar(full) {
                 cand.push(s);
                 if ok(n) {
                     res.push(Reverse(s));
