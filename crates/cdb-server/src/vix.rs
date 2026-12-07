@@ -1002,6 +1002,12 @@ impl ValueIndex {
     }
 
     /// Entries with lo <= key <= hi (`None`: unbounded). O(log blocks) + two in-leaf binary searches.
+    /// Entries with a key below `x`.
+    pub fn rank(&self, x: i64) -> u64 {
+        let ix = self.ix();
+        ix.global(ix.pos_lt(x))
+    }
+
     pub fn count(&self, lo: Option<i64>, hi: Option<i64>) -> u64 {
         let ix = self.ix();
         let a = lo.map_or(0, |x| ix.global(ix.pos_lt(x)));

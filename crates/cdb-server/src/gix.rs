@@ -41,7 +41,7 @@ use std::sync::Arc;
 /// Crossing cells with at most this many entries are classified point by point (tests: small, so that small
 /// segments have cells within and crossing regions).
 #[cfg(not(test))]
-pub const SCAN: u64 = 32;
+pub const SCAN: u64 = 64;
 #[cfg(test)]
 pub const SCAN: u64 = 4;
 /// Marks a geo index in the segment's cache of value indexes (keyed by column).
@@ -641,13 +641,14 @@ pub fn estimate(vx: &ValueIndex, r: &dyn Region, budget: usize) -> (u64, u64) {
 /// The entries of `vx` in the region (see the module documentation).
 pub fn search(vx: &ValueIndex, r: &dyn Region) -> Found {
     let mut f = Found::default();
-    let mut stack: Vec<(u32, u64)> = vec![(0, 0)];
-    while let Some((level, prefix)) = stack.pop() {
-        let (cell, lo, hi) = Cell::of(level, prefix);
-        let n = vx.count(Some(lo), Some(hi));
+    // (level, prefix, entries before the cell, entries in it): a cell's children are counted from the
+    // ranks of their three inner bounds
+    let mut stack: Vec<(u32, u64, u64, u64)> = vec![(0, 0, 0, vx.count(None, None))];
+    while let Some((level, prefix, before, n)) = stack.pop() {
         if n == 0 {
             continue;
         }
+        let (cell, lo, hi) = Cell::of(level, prefix);
         match r.relate(&cell) {
             Rel::Disjoint => {}
             Rel::Within => {
@@ -666,9 +667,13 @@ pub fn search(vx: &ValueIndex, r: &dyn Region) -> Found {
                 }
             }),
             Rel::Crosses => {
+                let mut ranks = [before, 0, 0, 0, before + n];
+                for (c, r) in ranks.iter_mut().enumerate().take(4).skip(1) {
+                    *r = vx.rank(Cell::of(level + 2, prefix << 2 | c as u64).1);
+                }
                 // children in reverse key order: the stack visits them in key order
-                for c in (0..4u64).rev() {
-                    stack.push((level + 2, prefix << 2 | c));
+                for c in (0..4usize).rev() {
+                    stack.push((level + 2, prefix << 2 | c as u64, ranks[c], ranks[c + 1].saturating_sub(ranks[c])));
                 }
             }
         }
