@@ -281,16 +281,25 @@ pub struct CircleRegion {
     meters: f64,
     band: f64,
     tol: f64,
+    /// a bound (degrees) on the longitude difference of a point within the circle (`INFINITY`: none)
+    lon_band: f64,
 }
 
 impl CircleRegion {
     pub fn new(lat: f64, lon: f64, meters: f64, band: f64) -> CircleRegion {
+        let tol = 1.0 + meters * 1e-9;
+        // on the sphere the points within angle ρ of a center at latitude φ differ in longitude by at most
+        // asin(sin ρ / cos φ) (with a margin)
+        let rho = (meters + tol) / geo::EARTH_MEAN_RADIUS_M;
+        let x = rho.sin() / lat.to_radians().cos();
+        let lon_band = if rho < 1.0 && x < 0.9 { x.asin().to_degrees() * 1.01 + 1e-6 } else { f64::INFINITY };
         CircleRegion {
             lat,
             lon,
             meters,
             band,
-            tol: 1.0 + meters * 1e-9,
+            tol,
+            lon_band,
         }
     }
 }
@@ -320,6 +329,10 @@ impl Region for CircleRegion {
         }
         let la = (lat as f64 + 0.5) * geo::LAT_STEP;
         let lo = (lon as f64 + 0.5) * geo::LON_STEP;
+        let dlon = (lo - self.lon).abs();
+        if dlon.min(360.0 - dlon) > self.lon_band {
+            return Hit::Out;
+        }
         let d = geo::haversine_m(self.lat, self.lon, la, lo);
         if d > self.meters + self.tol {
             return Hit::Out;

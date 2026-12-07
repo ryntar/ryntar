@@ -597,8 +597,10 @@ impl Verifier for GeoVerifier<'_> {
     }
 
     fn matches_of(&mut self, acc: &RoaringBitmap) -> EsResult<Option<RoaringBitmap>> {
-        // as many rows as would switch to the region's rows, and enough of the segment's: bitmap operations answer
-        if acc.len() < self.switch || acc.len() * 16 < self.leaf.rows as u64 {
+        // as many rows as would switch to the region's rows, dense enough over their span (a search's window, or
+        // the segment): bitmap operations answer
+        let (Some(lo), Some(hi)) = (acc.min(), acc.max()) else { return Ok(None) };
+        if acc.len() < self.switch || ((hi - lo) as u64) > acc.len() * 64 {
             return Ok(None);
         }
         let l = self.leaf;
@@ -608,7 +610,10 @@ impl Verifier for GeoVerifier<'_> {
         }
         let Some(d) = l.any_bytes()? else { return Ok(None) };
         bump!(BULK);
-        let region = RoaringBitmap::from_lsb0_bytes(0, d);
+        // the region's rows over the span, from a container boundary
+        let start = lo & !0xffff;
+        let end = ((hi as usize >> 3) + 1).min(d.len());
+        let region = RoaringBitmap::from_lsb0_bytes(start, &d[(start as usize >> 3).min(end)..end]);
         Ok(Some(if self.mode == Mode::Any { acc & region } else { acc - region }))
     }
 }
