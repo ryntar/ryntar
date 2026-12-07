@@ -61,6 +61,7 @@ mod painless;
 mod percolate;
 mod phrase;
 mod pipeline;
+mod qmem;
 mod qsyntax;
 mod query;
 mod querystring;

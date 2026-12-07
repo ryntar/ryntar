@@ -89,6 +89,10 @@ impl BlockCache {
     pub fn bytes(&self) -> usize {
         self.bytes.load(Ordering::Relaxed)
     }
+    /// The memory budget the cache is accounted in.
+    pub fn budget(&self) -> &Arc<MemoryBudget> {
+        &self.budget
+    }
 
     fn shard(&self, k: &CacheKey) -> &Mutex<Shard> {
         // the shard is chosen by the high bits of the hash, the table within the shard by the low bits

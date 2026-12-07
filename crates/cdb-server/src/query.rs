@@ -1865,6 +1865,9 @@ pub struct ShardCtx<'a> {
     /// core predicates of long `terms` lists, converted (and sorted) once per request instead of once per
     /// segment (see `exec::clause::terms_pred_cached`)
     pub(crate) term_lists: std::sync::Mutex<HashMap<(usize, usize, u32), (J, Option<Arc<Pred>>)>>,
+    /// what this shard's part of the request holds in the query memory pool (`qmem`): given back when the
+    /// context is dropped
+    pub(crate) mem: crate::qmem::QueryMem,
 }
 
 /// A term expanded over the dictionaries of all segments of the shard.
@@ -2156,6 +2159,7 @@ impl<'a> ShardCtx<'a> {
             runtime: Vec::new(),
             new_exec: !crate::exec::legacy_enabled(),
             term_lists: std::sync::Mutex::new(HashMap::new()),
+            mem: crate::qmem::QueryMem::new(index.query_budget()),
         }
     }
 

@@ -3464,6 +3464,71 @@ mod server_tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Requests reserve what they materialize in the query memory pool and give it back; over the quota a
+    /// search fails with 429 `circuit_breaking_exception` as a failed shard (plan task 13.3).
+    #[test]
+    fn requests_over_the_query_memory_get_429() {
+        use cdb_common::mem::Pool;
+        let dir = std::env::temp_dir().join(format!("cdbs-test-{}", util::new_id()));
+        let storage: Arc<dyn Storage> = Arc::new(cdb_format::storage::LocalFs::new(&dir).expect("fs"));
+        // query quota: 128 KiB
+        let budget = cdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 128 << 10, 256 << 20);
+        let cache = BlockCache::new(64 << 20, budget.clone());
+        let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().expect("pool"));
+        let conf = ServerConf {
+            version: "9.5.7".into(),
+            cluster_name: "t".into(),
+            node_name: "n".into(),
+        };
+        let s = Server::new(conf, storage, cache, pool, budget.clone());
+        assert_eq!(call(&s, "PUT", "/cb", r#"{"settings":{"number_of_shards":1}}"#).0, 200);
+        let mut body = String::new();
+        for i in 0..50_000 {
+            body.push_str(&format!("{{\"index\":{{}}}}\n{{\"n\":{i},\"k\":\"v{}\"}}\n", i % 7));
+        }
+        assert_eq!(call(&s, "POST", "/cb/_bulk", &body).0, 200);
+        assert_eq!(call(&s, "POST", "/cb/_refresh", "").0, 200);
+        let used = || budget.pool_used(Pool::Query);
+        let base = used();
+        // within the quota: hits by a sort, an aggregation over a filter, a count
+        for q in [
+            r#"{"size":10,"sort":[{"n":"desc"}]}"#,
+            r#"{"size":0,"query":{"term":{"k":"v3"}},"aggs":{"m":{"max":{"field":"n"}}}}"#,
+            r#"{"size":3,"query":{"range":{"n":{"lt":100}}},"post_filter":{"term":{"k":"v1"}}}"#,
+        ] {
+            let (st, r) = call(&s, "POST", "/cb/_search", q);
+            assert_eq!(st, 200, "{q}: {r}");
+            assert_eq!(used(), base, "{q}: the reservation is given back");
+        }
+        // the candidates of a deep page do not fit
+        let (st, r) = call(&s, "POST", "/cb/_search", r#"{"size":10000,"sort":[{"n":"desc"}]}"#);
+        assert_eq!(st, 429, "{r}");
+        let e = &r["error"];
+        assert_eq!(e["type"], json!("search_phase_execution_exception"), "{r}");
+        assert_eq!(e["root_cause"][0]["type"], json!("circuit_breaking_exception"), "{r}");
+        assert_eq!(e["root_cause"][0]["bytes_limit"], json!(128 << 10), "{r}");
+        assert_eq!(e["root_cause"][0]["durability"], json!("TRANSIENT"), "{r}");
+        assert!(e["root_cause"][0]["bytes_wanted"].as_u64().unwrap() > 128 << 10, "{r}");
+        let reason = e["root_cause"][0]["reason"].as_str().unwrap();
+        assert!(reason.starts_with("[request] Data too large, data for [<top_k>] would be ["), "{reason}");
+        assert!(reason.ends_with("which is larger than the limit of [131072/128kb]"), "{reason}");
+        assert_eq!(e["caused_by"]["type"], json!("circuit_breaking_exception"), "{r}");
+        assert_eq!(e["failed_shards"][0]["reason"]["type"], json!("circuit_breaking_exception"), "{r}");
+        assert_eq!(used(), base, "a failed request holds nothing");
+        // per-row scores of the legacy evaluation (4 bytes a row) do not fit either
+        let q = r#"{"size":1,"query":{"script_score":{"query":{"match_all":{}},"script":{"source":"1.0"}}},
+            "aggs":{"m":{"max":{"field":"n"}}}}"#;
+        let (st, r) = call(&s, "POST", "/cb/_search", q);
+        assert_eq!(st, 429, "{r}");
+        assert_eq!(r["error"]["root_cause"][0]["type"], json!("circuit_breaking_exception"), "{r}");
+        assert_eq!(used(), base);
+        // and the server goes on answering
+        let (st, r) = call(&s, "POST", "/cb/_search", r#"{"size":1,"query":{"term":{"k":"v2"}}}"#);
+        assert_eq!((st, &r["hits"]["total"]["value"]), (200, &json!(7143)), "{r}");
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn call(s: &Server, method: &str, path_q: &str, body: &str) -> (u16, J) {
         let (path, q) = path_q.split_once('?').unwrap_or((path_q, ""));
         let query = q

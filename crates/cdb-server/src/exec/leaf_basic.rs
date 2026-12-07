@@ -194,6 +194,10 @@ impl LegacyClause {
     ) -> EsResult<LegacyClause> {
         // (a known score needs no scores from the evaluation)
         let r = ctx.eval(q, st, scored && known.is_none())?;
+        ctx.mem.reserve(
+            crate::qmem::bitmap_bytes(&r.docs) + r.scores.as_ref().map_or(0, |s| s.len() * 4),
+            "<legacy_clause>",
+        )?;
         if !(scored && ctx.scores) {
             return Ok(LegacyClause {
                 docs: r.docs,

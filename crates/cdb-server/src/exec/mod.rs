@@ -103,7 +103,9 @@ pub fn filter_docs(ctx: &ShardCtx, q: &Q, st: &SegState) -> EsResult<RoaringBitm
         return Ok(ctx.eval(q, st, false)?.docs);
     }
     let c = compile(ctx, q, st, false)?;
-    live_matches(&*c, st, None)
+    let b = live_matches(&*c, st, None)?;
+    ctx.mem.reserve(crate::qmem::bitmap_bytes(&b), "<filter_bitmap>")?;
+    Ok(b)
 }
 
 /// [`filter_docs`] restricted to `rows` (which must hold live rows only).

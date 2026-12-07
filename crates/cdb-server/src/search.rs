@@ -1895,6 +1895,13 @@ pub fn run_shard(
     let after = ip_after.as_ref().or(after);
     let mut total = 0u64;
     let mut cands: Vec<Cand> = Vec::new();
+    // the candidates of the shard's top k are counted before they are collected
+    let shard_rows: u64 = t.snap.segs.iter().map(|st| st.seg.rows as u64).sum();
+    ctx.mem.reserve(
+        (k as u64).min(shard_rows) as usize
+            * (std::mem::size_of::<Cand>() + specs.len().max(1) * std::mem::size_of::<SK>()),
+        "<top_k>",
+    )?;
     let mut max_score = f32::NEG_INFINITY;
     let mut agg = match &req.aggs {
         Some(a) => Some(aggs::ShardAggs::new(a, &ctx)?),
@@ -2182,6 +2189,10 @@ pub fn run_shard(
             if let Some(d) = &st.deletes {
                 res.docs -= &**d;
             }
+            ctx.mem.reserve(
+                crate::qmem::bitmap_bytes(&res.docs) + res.scores.as_ref().map_or(0, |s| s.len() * 4),
+                "<legacy_scores>",
+            )?;
             return Ok(res);
         };
         let c = c?;
@@ -2197,6 +2208,10 @@ pub fn run_shard(
         } else {
             None
         };
+        ctx.mem.reserve(
+            crate::qmem::bitmap_bytes(&docs) + scores.as_ref().map_or(0, |s| s.len() * 4),
+            "<match_bitmap>",
+        )?;
         Ok(query::Res { docs, scores })
     };
     // without hits, a segment whose query is one key range can be counted by the aggregations on the value
@@ -3377,7 +3392,13 @@ pub fn search_with(
             Ok(r) => r,
             Err(e) => {
                 let (index, shard, node) = exec.describe(i);
-                failures.push(json!({"shard": shard, "index": index, "node": node, "reason": {"type": e.typ, "reason": e.reason}}));
+                // (the request breaker's error keeps its details: `bytes_wanted`, `bytes_limit`, `durability`)
+                let reason = if e.typ == "circuit_breaking_exception" {
+                    J::Object(e.cause())
+                } else {
+                    json!({"type": e.typ, "reason": e.reason})
+                };
+                failures.push(json!({"shard": shard, "index": index, "node": node, "reason": reason}));
                 // query errors (an invalid query, a feature the licence does not cover) are the same on all
                 // shards — returned immediately
                 if e.status == 400 || e.status == 403 {
@@ -3412,7 +3433,13 @@ pub fn search_with(
     let page: Vec<Cand> = all.into_iter().skip(req.from).take(req.size).collect();
     if let Some(e) = first_err {
         if !allow_partial || failures.len() == n {
-            let mut err = EsError::new(503, "search_phase_execution_exception", "all shards failed");
+            // (shards over the query memory: 429, the status of their error, with it as the cause)
+            let breaker = e.typ == "circuit_breaking_exception";
+            let mut err = EsError::new(
+                if breaker { 429 } else { 503 },
+                "search_phase_execution_exception",
+                "all shards failed",
+            );
             if failures.len() < n {
                 err.reason = "Search rejected due to missing shards".into();
             }
@@ -3421,6 +3448,9 @@ pub fn search_with(
                 ("grouped".into(), J::Bool(true)),
                 ("failed_shards".into(), J::Array(failures)),
             ];
+            if breaker {
+                err.extra.push(("caused_by".into(), J::Object(e.cause())));
+            }
             err.inner = Some(Box::new(e));
             return Err(err);
         }

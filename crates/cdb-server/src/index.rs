@@ -1900,6 +1900,13 @@ fn block_set(raw: &J, key: &str) -> bool {
 }
 
 impl Index {
+    /// The memory budget of the node, where requests reserve what they materialize (`qmem`).
+    pub(crate) fn query_budget(&self) -> Arc<cdb_common::mem::MemoryBudget> {
+        self.cache.budget().clone()
+    }
+}
+
+impl Index {
     /// The `cluster_block_exception` of the set blocks among `names`, if any. (Asked for every document written:
     /// one look at the settings, no allocation unless a block is set.)
     pub fn check_blocks(&self, names: &[&str]) -> EsResult<()> {
