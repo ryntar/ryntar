@@ -97,7 +97,7 @@ pub struct Cell {
 impl Cell {
     /// The cell of the first `level` bits (even, at most 64) of the Morton code `prefix` (in the low bits), and
     /// its key range.
-    fn of(level: u32, prefix: u64) -> (Cell, i64, i64) {
+    pub(crate) fn of(level: u32, prefix: u64) -> (Cell, i64, i64) {
         let (lo, hi) = if level == 0 {
             (0u64, u64::MAX)
         } else if level >= 64 {
@@ -231,7 +231,7 @@ impl Region for BoxRegion {
 }
 
 /// Smallest angle (radians) between (lat, lon) and any point of the box (south, north, west, east) in degrees.
-fn min_angle(lat: f64, lon: f64, s: f64, n: f64, w: f64, e: f64) -> f64 {
+pub(crate) fn min_angle(lat: f64, lon: f64, s: f64, n: f64, w: f64, e: f64) -> f64 {
     if lon >= w && lon <= e {
         return if lat < s {
             (s - lat).to_radians()
@@ -267,7 +267,7 @@ fn min_angle(lat: f64, lon: f64, s: f64, n: f64, w: f64, e: f64) -> f64 {
 
 /// An upper bound of the angle (radians) between (lat, lon) and any point of the box: to the box's center, then
 /// along the center's parallel and a meridian.
-fn max_angle(lat: f64, lon: f64, s: f64, n: f64, w: f64, e: f64) -> f64 {
+pub(crate) fn max_angle(lat: f64, lon: f64, s: f64, n: f64, w: f64, e: f64) -> f64 {
     let (ml, mo) = ((s + n) / 2.0, (w + e) / 2.0);
     let to_center = geo::haversine_m(lat, lon, ml, mo) / geo::EARTH_MEAN_RADIUS_M;
     to_center + ((n - s) / 2.0).to_radians() + ml.to_radians().cos().abs() * ((e - w) / 2.0).to_radians()
