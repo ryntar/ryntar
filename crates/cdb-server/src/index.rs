@@ -495,6 +495,8 @@ const SRC_BLOCK_DOCS: usize = 128;
 const MERGES_AT_ONCE: usize = 2;
 /// Bytes of a source's `_source` blocks a merge asks to be read in ahead of the copy.
 const SRC_READ_AHEAD: usize = 8 << 20;
+/// Merges of one shard side by side in a `_forcemerge` of an index with fewer shards than are merged at once.
+const MAX_MERGES_AT_ONCE: usize = 4;
 /// Columns a merge encodes at the same time (each holds its column of every source decoded).
 const MERGE_COLS_AT_ONCE: usize = 4;
 /// A `_source` block is closed once its documents reach this many bytes.
@@ -4423,6 +4425,9 @@ impl Index {
     pub fn merge_as_needed(&self) -> EsResult<()> {
         self.refresh()?;
         // shards side by side, a few at a time (each merge holds its inputs of a few columns decoded)
+        let threads = crate::merge_policy::SHARDS_AT_ONCE.min(self.shards.len());
+        // the merges of a shard side by side, more of them when fewer shards merge at once
+        let width = (MERGES_AT_ONCE * crate::merge_policy::SHARDS_AT_ONCE / threads.max(1)).min(MAX_MERGES_AT_ONCE);
         let next = AtomicUsize::new(0);
         let work = || -> EsResult<()> {
             loop {
@@ -4431,10 +4436,9 @@ impl Index {
                 };
                 // a merge that lost its sources to a background merge returns false too: done only once the
                 // policy asks for nothing more
-                while self.merge_once(shard.id, &|| true)? || self.merge_wanted(shard.id) {}
+                while self.merge_some(shard.id, &|| true, width)? || self.merge_wanted(shard.id) {}
             }
         };
-        let threads = crate::merge_policy::SHARDS_AT_ONCE.min(self.shards.len());
         std::thread::scope(|sc| {
             let hs: Vec<_> = (1..threads).map(|_| sc.spawn(work)).collect();
             let mut r = work();
@@ -4644,12 +4648,17 @@ impl Index {
     /// writes; only its publication takes the write lock of the shard. `allowed` is asked before publishing (the
     /// index still exists; in a cluster: the copy is still the primary). Returns whether segments were merged.
     pub fn merge_once(&self, shard_id: u32, allowed: &dyn Fn() -> bool) -> EsResult<bool> {
+        self.merge_some(shard_id, allowed, MERGES_AT_ONCE)
+    }
+
+    /// `merge_once` with up to `width` merges side by side.
+    fn merge_some(&self, shard_id: u32, allowed: &dyn Fn() -> bool, width: usize) -> EsResult<bool> {
         let Some(shard) = self.shards.get(shard_id as usize) else {
             return Ok(false);
         };
         let _merging = shard.merging.lock().unwrap_or_else(|p| p.into_inner());
         let snap = shard.snapshot();
-        let picks = crate::merge_policy::pick_many(&Self::merge_sizes(&snap.segs), MERGES_AT_ONCE);
+        let picks = crate::merge_policy::pick_many(&Self::merge_sizes(&snap.segs), width);
         if picks.is_empty() {
             return Ok(false);
         }
