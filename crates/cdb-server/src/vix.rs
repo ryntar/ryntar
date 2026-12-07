@@ -300,6 +300,13 @@ impl Sink {
     }
 }
 
+/// Rows of a heavy key collected before they go into its bitmap at once.
+const HEAVY_CHUNK: usize = 1 << 16;
+
+fn unsorted(path: &str) -> EsError {
+    EsError::new(500, "illegal_state_exception", format!("value index [{path}]: rows out of order"))
+}
+
 /// Streaming writer of a value index. Input must be sorted by (key, row); equal pairs are stored once. Memory:
 /// one leaf, the current key's rows (a bitmap once the key is heavy), the directory (40 bytes per 512 entries)
 /// and a bitset of the rows seen (for the `rows` total and the `multi` flag; one bit per row up to the largest
@@ -313,8 +320,10 @@ pub struct VxWriter {
     last: Option<(i64, u32)>,
     /// start in `lk`/`lr` of the current key's entries while it has fewer than `HEAVY` entries
     gs: usize,
-    /// rows of the current key once it is heavy
+    /// rows of the current key once it is heavy, and its further rows not yet in the bitmap (appended in
+    /// chunks: `RoaringBitmap::push` looks for the maximum of a bitmap container from its end on every call)
     heavy: Option<RoaringBitmap>,
+    hrows: Vec<u32>,
     /// entries not yet in a leaf: of finished light keys, then (from `gs`) of the current key while it is light
     lk: Vec<i64>,
     lr: Vec<u32>,
@@ -350,6 +359,7 @@ impl VxWriter {
             last: None,
             gs: 0,
             heavy: None,
+            hrows: Vec::new(),
             lk: Vec::with_capacity(2 * LEAF),
             lr: Vec::with_capacity(2 * LEAF),
             seen: Vec::new(),
@@ -393,7 +403,10 @@ impl VxWriter {
         self.row_max = self.row_max.max(row);
         match self.heavy.as_mut() {
             Some(h) => {
-                h.push(row);
+                self.hrows.push(row);
+                if self.hrows.len() >= HEAVY_CHUNK {
+                    h.append(self.hrows.drain(..)).map_err(|_| unsorted(&self.path))?;
+                }
             }
             None => {
                 self.lk.push(key);
@@ -413,7 +426,8 @@ impl VxWriter {
     }
 
     fn end_group(&mut self, key: i64) -> EsResult<()> {
-        if let Some(h) = self.heavy.take() {
+        if let Some(mut h) = self.heavy.take() {
+            h.append(self.hrows.drain(..)).map_err(|_| unsorted(&self.path))?;
             self.sink.run(key, &h)?;
         } else {
             self.flush_leaves(false)?;
