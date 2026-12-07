@@ -22,6 +22,8 @@ struct IndexNumbers {
     deleted: u64,
     bytes: u64,
     segments: u64,
+    /// shards merging now
+    merging: u64,
 }
 
 impl IndexNumbers {
@@ -30,6 +32,7 @@ impl IndexNumbers {
         deleted: 0,
         bytes: 0,
         segments: 0,
+        merging: 0,
     };
 
     fn add(&mut self, o: &IndexNumbers) {
@@ -37,6 +40,7 @@ impl IndexNumbers {
         self.deleted += o.deleted;
         self.bytes += o.bytes;
         self.segments += o.segments;
+        self.merging += o.merging;
     }
 }
 
@@ -52,6 +56,7 @@ fn shard_numbers(srv: &Server, i: &Index) -> Vec<IndexNumbers> {
                 n.bytes += srv.storage.size(st.seg.reader.path()).unwrap_or(0);
                 n.segments += 1;
             }
+            n.merging = s.merging_now() as u64;
             n
         })
         .collect()
@@ -133,7 +138,10 @@ fn stats_object(n: &IndexNumbers, shards: u64, metrics: &Option<Vec<&str>>) -> J
         (
             "merges",
             json!({
-                "current": 0, "current_docs": 0, "current_size_in_bytes": 0, "total": 0, "total_time_in_millis": 0,
+                // (vector graphs still built for new segments count as merges under way)
+                "current": n.merging + crate::vectors::graphs_pending() as u64, "current_docs": 0,
+                "current_size_in_bytes": 0,
+                "total": 0, "total_time_in_millis": 0,
                 "total_docs": 0, "total_size_in_bytes": 0, "total_stopped_time_in_millis": 0,
                 "total_throttled_time_in_millis": 0, "total_auto_throttle_in_bytes": 20971520
             }),
@@ -709,6 +717,7 @@ pub fn cluster_stats(srv: &Server) -> EsResult<Response> {
         deleted: 0,
         bytes: 0,
         segments: 0,
+        merging: 0,
     };
     let mut shards = 0u64;
     let mut yellow = false;
@@ -792,6 +801,7 @@ pub fn nodes_stats(srv: &Server) -> EsResult<Response> {
         deleted: 0,
         bytes: 0,
         segments: 0,
+        merging: 0,
     };
     let mut shards = 0u64;
     for i in &list {

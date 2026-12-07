@@ -80,6 +80,7 @@ impl SegBinding {
         match self.cols.iter().find(|(n, _)| n == field)?.1 {
             Col::Num(ref dv, _) => Some(crate::script::FastCol::Num(dv.clone())),
             Col::Geo(ref la, ref lo, _) => Some(crate::script::FastCol::Geo(la.clone(), lo.clone())),
+            Col::Vector(ref v) => v.fast_col().map(crate::script::FastCol::Vector),
             _ => None,
         }
     }
