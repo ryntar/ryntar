@@ -931,6 +931,7 @@ pub(crate) fn sorted_shard(
             None => {
                 bump!(FILTER_FIRST);
                 let docs = Matches::new(cs.clone(), st)?.all()?;
+                ctx.mem.reserve(crate::qmem::bitmap_bytes(&docs), "<match_bitmap>")?;
                 total += docs.len();
                 counted = true;
                 sr.select_filtered(&docs, k)?
