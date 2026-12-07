@@ -333,6 +333,24 @@ fn units(s: &str) -> usize {
 /// Tokens of `text`. A token longer than `max_len` UTF-16 units is cut where the scanner's buffer of that
 /// size ends, and the rest is scanned as new text — which is how Lucene splits long tokens.
 pub fn tokenize(text: &str, max_len: usize, out: &mut Vec<Token>) {
+    scan(text, max_len, |start, end, pos| {
+        out.push(Token {
+            term: text[start..end].to_string(),
+            pos,
+            start,
+            end,
+        })
+    });
+}
+
+/// The tokens of [`tokenize`] as (start, end, position), without building them.
+pub fn scan(text: &str, max_len: usize, emit: impl FnMut(usize, usize, u32)) {
+    scan_with(text, max_len, true, emit)
+}
+
+/// `scan`; `quick`: ASCII letters and digits up to a space or the end of the text are taken as one token
+/// without the scanner (what the grammar makes of them: a word, which nothing extends across a space).
+fn scan_with(text: &str, max_len: usize, quick: bool, mut emit: impl FnMut(usize, usize, u32)) {
     let scanner = Scanner {
         text,
         bytes: text.as_bytes(),
@@ -343,7 +361,20 @@ pub fn tokenize(text: &str, max_len: usize, out: &mut Vec<Token>) {
     // a buffer of one unit cannot hold a character outside the basic plane: the scanner reads nothing more
     // and the text ends there
     let tiny = max_len < 2;
+    let bytes = text.as_bytes();
     while let Some((class, next)) = scanner.at(i) {
+        if quick && bytes[i].is_ascii_alphanumeric() {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_alphanumeric() {
+                j += 1;
+            }
+            if j - i <= max_len && (j == bytes.len() || matches!(bytes[j], b' ' | b'\n' | b'\t' | b'\r')) {
+                emit(i, j, pos);
+                pos += 1;
+                i = j;
+                continue;
+            }
+        }
         if tiny && next - i == 4 {
             break;
         }
@@ -389,12 +420,7 @@ pub fn tokenize(text: &str, max_len: usize, out: &mut Vec<Token>) {
                 }
             }
         }
-        out.push(Token {
-            term: text[i..end].to_string(),
-            pos,
-            start: i,
-            end,
-        });
+        emit(i, end, pos);
         pos += 1;
         i = end;
     }
@@ -456,6 +482,32 @@ mod tests {
             terms("🏥 👩‍⚕️ 🇺🇸 1️⃣ 👍🏽 a🏥b"),
             ["🏥", "👩‍⚕️", "🇺🇸", "1️⃣", "👍🏽", "a", "🏥", "b"]
         );
+    }
+
+    /// The quick path for ASCII words gives what the scanner gives.
+    #[test]
+    fn quick_ascii_words_equal_the_scanner() {
+        let pieces = [
+            "a", "Ab", "x9", "42", "3", "_", "'", "\"", ".", ",", ":", "-", "@", "#", "*", " ", "  ", "\n", "\t", "\r",
+            "é", "日本", "ب", "🏥", "\u{200d}", "\u{301}", "\u{fe0f}", "\u{20e3}", "ä", "ﬁ", "ｱ", "ก", "a'b", "1.5",
+        ];
+        let mut seed = 0x2545F4914F6CDD1Du64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..20_000 {
+            let n = 1 + (next() % 12) as usize;
+            let text: String = (0..n).map(|_| pieces[(next() % pieces.len() as u64) as usize]).collect();
+            for max_len in [1, 2, 3, 255] {
+                let (mut a, mut b) = (Vec::new(), Vec::new());
+                scan_with(&text, max_len, true, |s, e, p| a.push((s, e, p)));
+                scan_with(&text, max_len, false, |s, e, p| b.push((s, e, p)));
+                assert_eq!(a, b, "round {round} {text:?} max_len {max_len}");
+            }
+        }
     }
 
     #[test]

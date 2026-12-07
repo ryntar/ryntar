@@ -1467,6 +1467,48 @@ mod tests {
             .collect()
     }
 
+    /// The one-lock parse of documents with nested objects equals the key-by-key parse (and leaves to it
+    /// what it does not take).
+    #[test]
+    fn known_parse_equals_the_slow_parse() {
+        let dir = std::env::temp_dir().join(format!("ryntar-known-nested-{}", std::process::id()));
+        let index = index(&dir);
+        let mapping = Mapping::from_json(&json!({"properties": {
+            "t": {"type": "keyword"},
+            "n": {"type": "integer"},
+            "o": {"properties": {"q": {"type": "nested", "properties": {"k": {"type": "keyword"}, "d": {"type": "date"}}}}},
+            "a": {"type": "nested", "properties": {
+                "k": {"type": "keyword"},
+                "s": {"type": "text"},
+                "c": {"type": "nested", "properties": {"z": {"type": "keyword"}, "i": {"type": "long"}}}}},
+            "p": {"type": "nested", "include_in_parent": true, "properties": {"k": {"type": "keyword"}}}}}))
+        .expect("mapping");
+        *index.mapping.write().expect("mapping") = mapping;
+        let docs = [
+            json!({"t": "x", "a": [{"k": "b", "c": [{"z": "1"}, {"z": "0", "i": 5}]}, {"k": ["a", "c", "a"]}], "n": 3}),
+            json!({"a": {"k": "solo", "s": "some words"}, "t": ["q", "p"]}),
+            json!({"a": [null, {"c": null}, {"c": {"z": "y"}}], "o": {"q": [{"k": "v", "d": "2020-01-02"}, {"k": "w"}]}}),
+            json!({"o": {"q": {"k": "u"}}, "a": [], "t": null}),
+            json!({"a": [{"k": "b", "c": [{"z": "1"}]}], "p": [{"k": "p"}]}),
+            json!({"a": [{"k": "b", "zz": 1}]}),
+            json!({"a": [1]}),
+            json!({"t": "only"}),
+        ];
+        let mut fast = 0;
+        for d in &docs {
+            let root = d.as_object().expect("object");
+            // (first: the slow parse may map a new field)
+            let known = index.parse_known(root).expect("known");
+            let slow = format!("{:?}", index.parse_slow(root));
+            if let Some(k) = known {
+                fast += 1;
+                assert_eq!(format!("{:?}", Ok::<_, EsError>(k)), slow, "{d}");
+            }
+        }
+        assert_eq!(fast, 5);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn children_are_the_rows_of_one_parent() {
         let rows = [0, 0, 2, 2, 2, 5];
