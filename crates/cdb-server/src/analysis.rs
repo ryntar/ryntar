@@ -563,7 +563,19 @@ impl Filter {
                 .collect()
         };
         match self {
-            Filter::Lowercase => map(toks, &lower),
+            // (ASCII terms in place: the common case allocates nothing)
+            Filter::Lowercase => toks
+                .into_iter()
+                .map(|mut t| {
+                    if t.term.is_ascii() {
+                        t.term.make_ascii_lowercase();
+                    } else {
+                        t.term = lower(&t.term);
+                    }
+                    t
+                })
+                .filter(|t| !t.term.is_empty())
+                .collect(),
             Filter::TurkishLowercase => map(toks, &|s| {
                 s.chars()
                     .map(|c| match c {
