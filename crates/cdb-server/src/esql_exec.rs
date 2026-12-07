@@ -221,6 +221,14 @@ pub(super) fn run(src: &Src, p: &Plan, ex: &mut Exec) -> EsResult<Out> {
         if let Some(out) = nearest_sort(src, p, &an, ex)? {
             return Ok(out);
         }
+        if matches!(an.exacts[..], [Exact::Never]) {
+            // no row can pass
+            return Ok(Out {
+                documents: 0,
+                values: 0,
+                rows: None,
+            });
+        }
         if let Some(out) = sparse_stream(src, &an, ex)? {
             return Ok(out);
         }
