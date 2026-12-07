@@ -68,11 +68,6 @@ pub trait Verifier {
     }
 }
 
-/// Per-row scores of a clause that has no constant score (stage 6).
-pub trait Scorer {
-    fn score(&mut self, row: u32) -> EsResult<f32>;
-}
-
 /// `M` is exactly: rows with at least one value of column `col` whose value-index key (`vix.rs`: integers as is,
 /// doubles through `f64_key`, keywords/ip/version as the segment's dictionary code) is in `lo..=hi`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,12 +86,8 @@ pub trait Clause: Send + Sync {
     fn bitmap(&self, within: Option<&Within>) -> EsResult<RoaringBitmap>;
     /// Per-row test by column point access, when the clause has one.
     fn verifier(&self) -> Option<Box<dyn Verifier + '_>>;
-    /// Constant score of every match (filters, match_all, constant-score leaves); `None`: needs a scorer.
+    /// Constant score of every match (filters, match_all, constant-score leaves); `None`: per-row scores (`take_scores`, or the scorers of `wand`).
     fn const_score(&self) -> Option<f32>;
-    /// Stage 6; `Ok(None)` for now.
-    fn scorer(&self) -> EsResult<Option<Box<dyn Scorer + '_>>> {
-        Ok(None)
-    }
     /// The clause is exactly "key of column c in [lo, hi]" (lets a sort or a histogram be answered by the index).
     fn as_key_range(&self) -> Option<KeyRange> {
         None
@@ -107,6 +98,7 @@ pub trait Clause: Send + Sync {
         None
     }
     /// Short name of the physical clause (profiles, tests).
+    #[allow(dead_code)] // (tests name the clause they report)
     fn name(&self) -> &'static str;
 }
 

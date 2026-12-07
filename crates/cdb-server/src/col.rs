@@ -5,12 +5,11 @@
 //! and reuses, a cursor keeps one block (the block cache's `Arc`) at a time. Values have exactly the meaning
 //! of the whole-column `Dv` (`Seg::decode_col`): `f64` also reads integer columns, `i64` reads only integer
 //! columns, `code` only keyword columns, and an absent column is all null.
-#![allow(dead_code)]
 
 use crate::error::{EsError, EsResult};
 use crate::index::Seg;
 use cdb_codec::block::EncodedBlock;
-use cdb_format::segment::{BlockMeta, ColumnMeta, DictEntry};
+use cdb_format::segment::{BlockMeta, ColumnMeta};
 use cdb_format::{ColType, SegmentReader};
 use std::sync::Arc;
 
@@ -54,6 +53,7 @@ impl Col {
     pub fn id(&self) -> u32 {
         self.meta.id
     }
+    #[cfg(test)]
     pub fn rows(&self) -> u32 {
         self.rows
     }
@@ -249,10 +249,6 @@ impl KwDict<'_> {
     /// Bytes of the value with this code (a copy; `entry` and `with` borrow instead).
     pub fn get(&self, code: u32) -> EsResult<Vec<u8>> {
         Ok(self.col.reader.dict_get(&self.col.meta, code)?)
-    }
-    /// The value with this code, borrowed from the cached dictionary chunk (no copy, no allocation).
-    pub fn entry(&self, code: u32) -> EsResult<DictEntry> {
-        Ok(self.col.reader.dict_entry(&self.col.meta, code)?)
     }
     /// `f` applied to the bytes of the value with this code, without copying them.
     pub fn with<R>(&self, code: u32, f: impl FnOnce(&[u8]) -> R) -> EsResult<R> {
@@ -540,13 +536,12 @@ mod tests {
         assert_eq!(d.len() as usize, dict.len(), "{what}");
         for (c, s) in dict.iter().enumerate() {
             assert_eq!(d.get(c as u32).unwrap(), s.as_bytes(), "{what} code {c}");
-            assert_eq!(d.entry(c as u32).unwrap().bytes(), s.as_bytes(), "{what} entry {c}");
             assert!(d.with(c as u32, |b| b == s.as_bytes()).unwrap(), "{what} with {c}");
             assert_eq!(d.get_str(c as u32).unwrap(), &**s, "{what} get_str {c}");
             assert_eq!(d.lookup(s.as_bytes()).unwrap(), Some(c as u32), "{what} lookup {s}");
         }
         assert!(d.get(dict.len() as u32).is_err());
-        assert!(d.entry(dict.len() as u32).is_err() && d.with(dict.len() as u32, |_| ()).is_err());
+        assert!(d.with(dict.len() as u32, |_| ()).is_err());
         let mut probes: Vec<Vec<u8>> = vec![b"".to_vec(), b"\0".to_vec(), b"\xff\xff".to_vec(), b"w".to_vec()];
         for s in dict.iter() {
             probes.push(s.as_bytes().to_vec());

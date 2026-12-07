@@ -315,6 +315,7 @@ pub(crate) struct ColLeaf {
     plan_a: bool,
     est: Est,
     score: Option<f32>,
+    #[allow(dead_code)]
     name: &'static str,
     /// all matches, computed once when windows or candidate sets ask for them repeatedly
     full: OnceLock<RoaringBitmap>,

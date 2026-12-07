@@ -484,11 +484,6 @@ impl KeyIx {
         })
     }
 
-    /// The keys of every spec on the segment.
-    pub(crate) fn all(specs: &[SortSpec], ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Vec<KeyIx>> {
-        specs.iter().map(|s| KeyIx::of(s, ctx, st)).collect()
-    }
-
     /// The kind of key and the missing key (what a `null` in `search_after` stands for).
     pub(crate) fn like(&self) -> (SK, Option<SK>) {
         match self {

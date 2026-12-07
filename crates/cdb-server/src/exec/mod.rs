@@ -66,12 +66,8 @@
 //! computed for them alone ([`nested_sort`]); a nested key elsewhere, or with `search_after`/scroll, keeps the
 //! legacy key source.
 
-// Parts of the clause interface serve later stages (scorers, key ranges) and tests.
-#![allow(dead_code)]
-
 mod clause;
 mod conj;
-pub mod count;
 pub mod window;
 pub(crate) mod sortkey;
 pub mod topk;
@@ -91,7 +87,7 @@ mod bench;
 mod difftest;
 
 #[allow(unused_imports)]
-pub use clause::{compile, const_shape, Clause, Est, KeyRange, Scorer, Verifier, Within};
+pub use clause::{compile, const_shape, Clause, Est, KeyRange, Verifier, Within};
 pub(crate) use leaf_nested::scope_const;
 
 use crate::error::EsResult;
