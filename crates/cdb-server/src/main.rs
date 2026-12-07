@@ -33,6 +33,7 @@ mod grok;
 mod hitfields;
 mod hll;
 mod hll_tables;
+mod hnsw;
 mod http;
 mod idtable;
 mod ilm;

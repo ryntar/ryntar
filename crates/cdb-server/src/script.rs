@@ -1004,6 +1004,8 @@ pub enum FastCol {
     Num(std::sync::Arc<crate::index::Dv>),
     /// latitudes and longitudes
     Geo(std::sync::Arc<crate::index::Dv>, std::sync::Arc<crate::index::Dv>),
+    /// the vectors of a `dense_vector` field
+    Vector(std::sync::Arc<crate::vectors::VecCol>),
 }
 
 /// A script compiled for one segment: numbers only, the columns bound. [`Fast::eval`] answers `None` where
@@ -1026,6 +1028,8 @@ enum F {
     Neg(Box<F>),
     Bin(Op, Box<F>, Box<F>),
     Call(Math, Vec<F>),
+    /// a vector function of a constant query vector
+    Vec(Box<crate::vectors::FastVec>),
 }
 
 /// The functions a [`Fast`] script calls.
@@ -1058,11 +1062,18 @@ fn fast_node(e: &E, p: &HashMap<String, Val>, cols: &dyn Fn(&str) -> Option<Fast
         },
         E::Doc(f) | E::DocOr0(f) => match cols(f)? {
             FastCol::Num(dv) => F::Col(dv, matches!(e, E::DocOr0(_))),
-            FastCol::Geo(..) => return None,
+            FastCol::Geo(..) | FastCol::Vector(_) => return None,
         },
         E::DocGeo(f, lat, or_zero) => match cols(f)? {
             FastCol::Geo(la, lo) => F::Geo(la, lo, *lat, *or_zero),
-            FastCol::Num(_) => return None,
+            FastCol::Num(_) | FastCol::Vector(_) => return None,
+        },
+        E::VecFn(func, q, f) => match (&**q, cols(f)?) {
+            (E::Param(n), FastCol::Vector(col)) => match p.get(n) {
+                Some(Val::List(q)) => F::Vec(Box::new(crate::vectors::FastVec::new(*func, q, col)?)),
+                _ => return None,
+            },
+            _ => return None,
         },
         E::Score => F::Score,
         E::Un('-', x) => F::Neg(sub(x)?),
@@ -1134,6 +1145,7 @@ fn vec_col(dv: &crate::index::Dv, rows: &[u32], or_zero: bool, ok: &mut [bool]) 
 
 fn vec_ev(f: &F, rows: &[u32], score: &[f64], ok: &mut [bool]) -> Vec<f64> {
     match f {
+        F::Vec(v) => v.many(rows, ok),
         F::C(x) => vec![*x; rows.len()],
         F::Score => score.to_vec(),
         F::Col(dv, or_zero) => vec_col(dv, rows, *or_zero, ok),
@@ -1201,6 +1213,7 @@ fn vec_ev(f: &F, rows: &[u32], score: &[f64], ok: &mut [bool]) -> Vec<f64> {
 
 fn fast_ev(f: &F, r: usize, score: f64) -> Option<f64> {
     Some(match f {
+        F::Vec(v) => v.at(r as u32)?,
         F::C(x) => *x,
         F::Score => score,
         F::Col(dv, or_zero) => match dv.f64(r) {

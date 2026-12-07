@@ -13,6 +13,7 @@
 //! `cosine` float vectors are stored normalised with their length, as Elasticsearch does, and read back as
 //! the product of the two — which is also what `fields` and a rehydrated `_source` print.
 use crate::error::{EsError, EsResult};
+use crate::hnsw;
 use crate::index::{Index, ParsedDoc, SegState, Val};
 use crate::mapping::{FType, FieldDef};
 use crate::query::{Res, ShardCtx, Q};
@@ -30,6 +31,12 @@ const MAX_BIT_DIMS: u32 = 4096 * 8;
 const UNIT_EPS: f32 = 1e-3;
 /// `num_candidates` limit of a kNN search.
 const MAX_CANDIDATES: usize = 10_000;
+/// Fields with fewer vectors in a segment get no graph: an exact scan of them costs no more than a search of one.
+const GRAPH_MIN: usize = 4096;
+/// Insertion threads of a graph built at merge, and at flush (a refresh waits for the graph of its batch;
+/// small graphs are built by one thread, see `hnsw::build`).
+const MERGE_THREADS: usize = 4;
+const FLUSH_THREADS: usize = 4;
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq)]
 pub enum Elem {
@@ -955,6 +962,232 @@ pub fn hit_source(index: &Index, raw: &[u8], filter: &SourceFilter, exclude: Opt
     Ok(crate::search::filter_source(&src, filter))
 }
 
+// ------------------------------------------------------------------ vectors outside `_source`
+
+/// Marker of a vector left out of a stored `_source`: the JSON string `"\u0000v:COL"` in place of the value.
+const SRC_MARK: &[u8] = b"\"\\u0000v:";
+
+/// End of the JSON value starting at `at` (no validation beyond what finding its end needs).
+fn value_end(b: &[u8], mut at: usize) -> Option<usize> {
+    match *b.get(at)? {
+        b'"' => {
+            at += 1;
+            loop {
+                match *b.get(at)? {
+                    b'\\' => at += 2,
+                    b'"' => return Some(at + 1),
+                    _ => at += 1,
+                }
+            }
+        }
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            loop {
+                match *b.get(at)? {
+                    b'"' => {
+                        at = value_end(b, at)?;
+                        continue;
+                    }
+                    b'{' | b'[' => depth += 1,
+                    b'}' | b']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some(at + 1);
+                        }
+                    }
+                    _ => {}
+                }
+                at += 1;
+            }
+        }
+        _ => {
+            while at < b.len() && !matches!(b[at], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
+                at += 1;
+            }
+            Some(at)
+        }
+    }
+}
+
+fn skip_ws(b: &[u8], mut at: usize) -> usize {
+    while at < b.len() && matches!(b[at], b' ' | b'\t' | b'\r' | b'\n') {
+        at += 1;
+    }
+    at
+}
+
+/// The values of top-level members of a source object named in `keys`: (key index, value range).
+fn top_members(b: &[u8], keys: &[&str]) -> Option<Vec<(usize, std::ops::Range<usize>)>> {
+    let mut out = Vec::new();
+    let mut at = skip_ws(b, 0);
+    if b.get(at) != Some(&b'{') {
+        return None;
+    }
+    at = skip_ws(b, at + 1);
+    if b.get(at) == Some(&b'}') {
+        return Some(out);
+    }
+    loop {
+        let kend = value_end(b, at)?;
+        let key = b.get(at + 1..kend - 1)?;
+        at = skip_ws(b, kend);
+        if b.get(at) != Some(&b':') {
+            return None;
+        }
+        let vstart = skip_ws(b, at + 1);
+        let vend = value_end(b, vstart)?;
+        if let Some(i) = keys.iter().position(|k| k.as_bytes() == key) {
+            out.push((i, vstart..vend));
+        }
+        at = skip_ws(b, vend);
+        match b.get(at)? {
+            b',' => at = skip_ws(b, at + 1),
+            b'}' => return Some(out),
+            _ => return None,
+        }
+    }
+}
+
+/// `_source` of documents as a segment stores it (`order` — the documents in row order): unless the index
+/// keeps vectors in `_source` (`index.mapping.exclude_source_vectors: false`), the value of an indexed vector
+/// field is replaced by a marker naming its column — the vector is in the vector file, and reads of `_source`
+/// that need it put it back ([`restore_source`]) as the index holds it, which is also how Elasticsearch
+/// returns it. Only top-level members are replaced (other sources are kept whole). `None` — no document
+/// changes; otherwise per row the changed source, if any.
+pub fn stored_sources(index: &Index, docs: &[&crate::index::PendingDoc], order: &[usize]) -> Option<Vec<Option<Vec<u8>>>> {
+    if !index.has_vectors.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let m = index.mapping();
+    if m.vectors_in_source {
+        return None;
+    }
+    let fields: Vec<(u32, &str)> = m
+        .fields
+        .values()
+        .filter(|f| f.alias_of.is_none() && !f.path.contains('.'))
+        .filter(|f| matches!(&f.ty, FType::DenseVector(spec) if spec.sim.is_some()))
+        .map(|f| (f.col, f.path.as_str()))
+        .collect();
+    if fields.is_empty() {
+        return None;
+    }
+    let keys: Vec<&str> = fields.iter().map(|f| f.1).collect();
+    let mut any = false;
+    let out: Vec<Option<Vec<u8>>> = order
+        .iter()
+        .map(|&i| {
+            let d = docs[i];
+            // (a `cosine` vector that was normalised stays: read back and read again it would not print the
+            // same numbers)
+            let has = |col: u32| {
+                d.doc.vals.iter().any(|(c, v)| {
+                    *c == col && matches!(v, Val::Vector(x) if !matches!(&**x, VecVal::F32 { mag, .. } if *mag != 1.0))
+                })
+            };
+            if !fields.iter().any(|f| has(f.0)) {
+                return None;
+            }
+            let src = &d.source;
+            let mut found = top_members(src, &keys)?;
+            // a key given twice keeps its value (the vector of the document is the last one written)
+            found.retain(|(k, _)| has(fields[*k].0));
+            let mut seen = Vec::new();
+            if found.iter().any(|(k, _)| {
+                let dup = seen.contains(k);
+                seen.push(*k);
+                dup
+            }) || found.is_empty()
+            {
+                return None;
+            }
+            let mut s = Vec::with_capacity(src.len());
+            let mut last = 0;
+            for (k, r) in found {
+                s.extend_from_slice(&src[last..r.start]);
+                s.extend_from_slice(SRC_MARK);
+                s.extend_from_slice(fields[k].0.to_string().as_bytes());
+                s.push(b'"');
+                last = r.end;
+            }
+            s.extend_from_slice(&src[last..]);
+            any = true;
+            Some(s)
+        })
+        .collect();
+    any.then_some(out)
+}
+
+/// A vector of a segment as `_source` shows it when read back from the index (see [`rehydrate`]).
+fn vector_json(col: &VecCol, ord: usize) -> J {
+    let w = col.width;
+    let at = ord * w..(ord + 1) * w;
+    J::Array(match &col.data {
+        VecData::F32(v) => {
+            let mag = col.mag(ord);
+            v[at].iter().map(|x| f32_json(if mag == 1.0 { *x } else { x * mag })).collect()
+        }
+        VecData::I8(v) => v[at].iter().map(|x| json!(*x)).collect(),
+        VecData::Bits(v) => v[at].iter().map(|x| json!(*x as i8)).collect(),
+    })
+}
+
+/// `_source` of a row with the vectors [`stored_sources`] left out put back; `None` — it has none left out.
+pub fn restore_source(seg: &crate::index::Seg, row: u32, raw: &[u8]) -> EsResult<Option<Vec<u8>>> {
+    let find = |from: usize| raw.get(from..)?.windows(SRC_MARK.len()).position(|w| w == SRC_MARK).map(|p| p + from);
+    let Some(mut at) = find(0) else { return Ok(None) };
+    let mut out = Vec::with_capacity(raw.len() + 2048);
+    let mut last = 0;
+    loop {
+        let digits = at + SRC_MARK.len();
+        let end = raw[digits..].iter().position(|b| !b.is_ascii_digit()).map_or(raw.len(), |p| p + digits);
+        let col: Option<u32> = std::str::from_utf8(&raw[digits..end]).ok().and_then(|d| d.parse().ok());
+        if raw.get(end) == Some(&b'"') {
+            if let Some(col) = col {
+                let value = match seg.vector_col(col)? {
+                    Some(c) => c.ord(row).map(|o| vector_json(&c, o)),
+                    None => None,
+                };
+                out.extend_from_slice(&raw[last..at]);
+                serde_json::to_writer(&mut out, &value.unwrap_or(J::Null))
+                    .map_err(|e| EsError::new(500, "exception", e.to_string()))?;
+                last = end + 1;
+            }
+        }
+        match find(end) {
+            Some(next) => at = next,
+            None => break,
+        }
+    }
+    out.extend_from_slice(&raw[last..]);
+    Ok(Some(out))
+}
+
+/// Whether a hit's `_source` shows some vector field ([`hit_source`] keeps or reads it back rather than
+/// leaving it out).
+pub fn source_wants_vectors(index: &Index, filter: &SourceFilter, exclude: Option<bool>) -> bool {
+    if matches!(filter, SourceFilter::None) {
+        return false;
+    }
+    if exclude == Some(false) {
+        return true;
+    }
+    let includes: &[String] = match filter {
+        SourceFilter::Filter { includes, .. } => includes,
+        _ => &[],
+    };
+    if includes.is_empty() {
+        return false;
+    }
+    let mapping = index.mapping();
+    mapping.fields.values().any(|f| {
+        matches!(f.ty, FType::DenseVector(_))
+            && includes
+                .iter()
+                .any(|p| crate::util::wildcard(p, &f.path) || f.path.starts_with(&format!("{p}.")))
+    })
+}
+
 // ------------------------------------------------------------------ segment storage
 
 /// Where the vectors of one field are in the `.vec` file of a segment.
@@ -1071,6 +1304,8 @@ struct VecWriter<'a> {
     w: Option<Box<dyn cdb_format::storage::StorageWrite>>,
     pos: u64,
     dirs: Vec<VecDir>,
+    /// encoded graphs by column, written to `{base}.vgr`
+    graphs: Vec<(u32, Vec<u8>)>,
 }
 
 impl<'a> VecWriter<'a> {
@@ -1081,10 +1316,11 @@ impl<'a> VecWriter<'a> {
             w: None,
             pos: 0,
             dirs: Vec::new(),
+            graphs: Vec::new(),
         }
     }
 
-    fn add(&mut self, buf: FieldBuf, seg_rows: usize) -> EsResult<()> {
+    fn add(&mut self, buf: &FieldBuf, seg_rows: usize) -> EsResult<()> {
         if buf.rows.is_empty() {
             return Ok(());
         }
@@ -1133,9 +1369,38 @@ impl<'a> VecWriter<'a> {
         Ok(())
     }
 
+    /// Builds the graph of a field just added (fields without a graph type, or with few vectors, have none).
+    fn add_graph(&mut self, buf: &FieldBuf, params: Option<hnsw::Params>, sim: Option<Sim>, threads: usize) {
+        let (Some(params), Some(sim)) = (params, sim) else { return };
+        if buf.rows.len() < GRAPH_MIN {
+            return;
+        }
+        let (i8s, scale, sim) = match buf.elem {
+            // float vectors: the graph is built and searched on their int8 form
+            Elem::Float => {
+                let (scale, q) = quantize(&buf.floats, buf.width);
+                (q, scale, quantized_sim(sim))
+            }
+            Elem::Byte => (buf.bytes.iter().map(|b| *b as i8).collect(), 0.0, sim),
+            Elem::Bit => (Vec::new(), 0.0, sim),
+        };
+        let data = match buf.elem {
+            Elem::Bit => SpaceData::Bits(&buf.bytes),
+            _ => SpaceData::I8(&i8s),
+        };
+        let space = FieldSpace::new(data, buf.width, buf.rows.len(), sim);
+        let graph = hnsw::build(&space, params, threads);
+        let mut bytes = scale.to_le_bytes().to_vec();
+        graph.encode(&mut bytes);
+        self.graphs.push((buf.col, bytes));
+    }
+
     fn finish(self) -> EsResult<Vec<VecDir>> {
         if let Some(w) = self.w {
             w.finish()?;
+        }
+        if !self.graphs.is_empty() {
+            write_graphs(self.storage, &self.path.replace(".vec", ".vgr"), &self.graphs)?;
         }
         Ok(self.dirs)
     }
@@ -1169,7 +1434,8 @@ pub fn write_built(
                 buf.push(row as u32, x);
             }
         }
-        w.add(buf, rows)?;
+        w.add(&buf, rows)?;
+        w.add_graph(&buf, graph_params(def), spec.sim, FLUSH_THREADS);
     }
     w.finish()
 }
@@ -1180,10 +1446,11 @@ pub fn write_merged(
     base: &str,
     segs: &[SegState],
     rows: &[(u32, u32)],
-    cols: &[u32],
+    defs: &[&FieldDef],
 ) -> EsResult<Vec<VecDir>> {
     let mut w = VecWriter::new(storage, base);
-    for &col in cols {
+    for def in defs {
+        let col = def.col;
         // one field at a time: the inputs of a field are in memory only while it is written
         let inputs: Vec<Option<Arc<VecCol>>> = segs
             .iter()
@@ -1216,7 +1483,12 @@ pub fn write_merged(
             }
             buf.rows.push(row as u32);
         }
-        w.add(buf, rows.len())?;
+        w.add(&buf, rows.len())?;
+        let sim = match &def.ty {
+            FType::DenseVector(spec) => spec.sim,
+            _ => None,
+        };
+        w.add_graph(&buf, graph_params(def), sim, MERGE_THREADS);
     }
     w.finish()
 }
@@ -1253,6 +1525,220 @@ pub fn read_col(storage: &dyn Storage, base: &str, d: &VecDir) -> EsResult<VecCo
         rows,
         mags,
     })
+}
+
+// ------------------------------------------------------------------ graphs
+
+/// Graph parameters of a field, `None` — the field gets no graph (not indexed, or a `flat` type).
+fn graph_params(def: &FieldDef) -> Option<hnsw::Params> {
+    let FType::DenseVector(spec) = &def.ty else { return None };
+    if spec.flat || spec.sim.is_none() {
+        return None;
+    }
+    let o = def.extra.get("index_options");
+    let get = |k: &str, d: usize| o.and_then(|o| o.get(k)).and_then(|v| v.as_u64()).map_or(d, |v| v as usize);
+    Some(hnsw::Params {
+        m: get("m", 16).clamp(2, 512),
+        ef_construction: get("ef_construction", 100).clamp(1, 3200),
+    })
+}
+
+/// The stored vectors of a field as a graph sees them (float vectors in their int8 form).
+enum SpaceData<'a> {
+    I8(&'a [i8]),
+    Bits(&'a [u8]),
+}
+
+/// The similarity of a field between its stored vectors, in a form that orders like the `_score` (larger —
+/// closer): dot products, negated distances.
+struct FieldSpace<'a> {
+    data: SpaceData<'a>,
+    width: usize,
+    count: usize,
+    sim: Sim,
+    /// squared lengths of byte vectors (`cosine`)
+    norms: Vec<f32>,
+}
+
+impl<'a> FieldSpace<'a> {
+    fn new(data: SpaceData<'a>, width: usize, count: usize, sim: Sim) -> FieldSpace<'a> {
+        let norms = match (&data, sim) {
+            (SpaceData::I8(v), Sim::Cosine) => v.chunks_exact(width.max(1)).map(|x| dot_i8(x, x) as f32).collect(),
+            _ => Vec::new(),
+        };
+        FieldSpace {
+            data,
+            width,
+            count,
+            sim,
+            norms,
+        }
+    }
+}
+
+impl hnsw::Space for FieldSpace<'_> {
+    fn len(&self) -> usize {
+        self.count
+    }
+
+    #[inline]
+    fn prefetch(&self, a: u32) {
+        let at = a as usize * self.width;
+        match &self.data {
+            SpaceData::I8(d) => fetch_lines(d[at..].as_ptr() as *const u8, self.width),
+            SpaceData::Bits(d) => fetch_lines(d[at..].as_ptr(), self.width),
+        }
+    }
+
+    #[inline]
+    fn sim(&self, a: u32, b: u32) -> f32 {
+        let w = self.width;
+        let (a, b) = (a as usize, b as usize);
+        match &self.data {
+            SpaceData::I8(d) => {
+                let (x, y) = (&d[a * w..(a + 1) * w], &d[b * w..(b + 1) * w]);
+                match self.sim {
+                    Sim::L2Norm => -(square_distance_i8(x, y) as f32),
+                    Sim::Cosine => dot_i8(x, y) as f32 / (self.norms[a] * self.norms[b]).sqrt(),
+                    _ => dot_i8(x, y) as f32,
+                }
+            }
+            SpaceData::Bits(d) => -(hamming(&d[a * w..(a + 1) * w], &d[b * w..(b + 1) * w]) as f32),
+        }
+    }
+}
+
+/// Prefetches the cache lines of `len` bytes at `p` (at most four).
+#[inline(always)]
+fn fetch_lines(p: *const u8, len: usize) {
+    for i in (0..len.min(256)).step_by(64) {
+        hnsw::prefetch(p.wrapping_add(i));
+    }
+}
+
+const GRAPH_MAGIC: &[u8; 4] = b"VGR1";
+
+/// Writes `{base}.vgr`: magic, number of graphs, per graph its column, offset and length, then the graphs.
+fn write_graphs(storage: &dyn Storage, path: &str, graphs: &[(u32, Vec<u8>)]) -> EsResult<()> {
+    let mut head = Vec::with_capacity(8 + graphs.len() * 20);
+    head.extend_from_slice(GRAPH_MAGIC);
+    head.extend_from_slice(&(graphs.len() as u32).to_le_bytes());
+    let mut off = (8 + graphs.len() * 20) as u64;
+    for (col, g) in graphs {
+        head.extend_from_slice(&col.to_le_bytes());
+        head.extend_from_slice(&off.to_le_bytes());
+        head.extend_from_slice(&(g.len() as u64).to_le_bytes());
+        off += g.len() as u64;
+    }
+    let mut w = storage.create(path)?;
+    w.write_all(&head)?;
+    for (_, g) in graphs {
+        w.write_all(g)?;
+    }
+    w.finish()?;
+    Ok(())
+}
+
+/// The graph of a field read from `{base}.vgr` (`graph` `None` — the segment has none for it), with the int8
+/// form of float vectors the graph is searched on.
+pub struct VecGraph {
+    pub graph: Option<hnsw::Graph>,
+    /// float vectors: the scale of their int8 form and that form (recomputed from the vectors on reading)
+    quant: Option<(f32, Vec<i8>)>,
+}
+
+impl VecGraph {
+    pub fn bytes(&self) -> usize {
+        self.graph.as_ref().map_or(64, |g| g.bytes()) + self.quant.as_ref().map_or(0, |q| q.1.len())
+    }
+}
+
+/// Bound of the int8 form of float vectors: the quantile of the magnitudes of their elements at the confidence
+/// interval Elasticsearch uses for `int8_hnsw` (`1 - 1/(dims + 1)`), over a sample of at most 20000 vectors.
+fn quant_scale(floats: &[f32], width: usize) -> f32 {
+    let count = floats.len() / width.max(1);
+    if count == 0 {
+        return 1.0;
+    }
+    let step = count.div_ceil(20_000);
+    let mut mags: Vec<f32> = (0..count)
+        .step_by(step)
+        .flat_map(|i| floats[i * width..(i + 1) * width].iter().map(|x| x.abs()))
+        .filter(|x| x.is_finite())
+        .collect();
+    if mags.is_empty() {
+        return 1.0;
+    }
+    let at = (((1.0 - 1.0 / (width as f64 + 1.0)) * mags.len() as f64) as usize).min(mags.len() - 1);
+    let (_, bound, _) = mags.select_nth_unstable_by(at, |a, b| a.total_cmp(b));
+    if *bound > 0.0 {
+        127.0 / *bound
+    } else {
+        1.0
+    }
+}
+
+#[inline]
+fn quantize_with(floats: &[f32], scale: f32) -> Vec<i8> {
+    floats.iter().map(|x| (x * scale).round().clamp(-127.0, 127.0) as i8).collect()
+}
+
+/// The int8 form of float vectors: (scale, values).
+fn quantize(floats: &[f32], width: usize) -> (f32, Vec<i8>) {
+    let scale = quant_scale(floats, width);
+    (scale, quantize_with(floats, scale))
+}
+
+/// The similarity a graph of int8 float vectors orders by: `cosine` vectors are stored normalised (their dot
+/// product), `max_inner_product` is the dot product too.
+fn quantized_sim(sim: Sim) -> Sim {
+    match sim {
+        Sim::L2Norm => Sim::L2Norm,
+        _ => Sim::DotProduct,
+    }
+}
+
+/// Reads the graph of a column (segments written before graphs, and fields of few vectors, have none); `col`
+/// — the field's vectors (the int8 form of float vectors is derived from them).
+pub fn read_graph(storage: &dyn Storage, base: &str, col: u32, vecs: Option<&VecCol>) -> EsResult<VecGraph> {
+    let path = format!("{base}.vgr");
+    let none = VecGraph {
+        graph: None,
+        quant: None,
+    };
+    if !storage.exists(&path)? {
+        return Ok(none);
+    }
+    let corrupt = || EsError::new(500, "corrupt_index_exception", format!("vector graph file [{path}]"));
+    let head = storage.read_at(&path, 0, 8)?;
+    if head.len() != 8 || &head[..4] != GRAPH_MAGIC {
+        return Err(corrupt());
+    }
+    let count = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
+    let dir = storage.read_at(&path, 8, count * 20)?;
+    if dir.len() != count * 20 {
+        return Err(corrupt());
+    }
+    for e in dir.chunks_exact(20) {
+        let word = |i: usize| u64::from_le_bytes(e[i..i + 8].try_into().unwrap_or_default());
+        if u32::from_le_bytes([e[0], e[1], e[2], e[3]]) == col {
+            let bytes = storage.read_at(&path, word(4), word(12) as usize)?;
+            if bytes.len() < 4 {
+                return Err(corrupt());
+            }
+            let scale = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            let graph = hnsw::Graph::decode(&bytes[4..]).ok_or_else(corrupt)?;
+            let quant = match vecs.map(|v| &v.data) {
+                Some(VecData::F32(f)) if scale > 0.0 => Some((scale, quantize_with(f, scale))),
+                _ => None,
+            };
+            return Ok(VecGraph {
+                graph: Some(graph),
+                quant,
+            });
+        }
+    }
+    Ok(none)
 }
 
 // ------------------------------------------------------------------ distances
@@ -1295,20 +1781,40 @@ pub fn square_distance(a: &[f32], b: &[f32]) -> f32 {
     s
 }
 
+/// Dot product of byte vectors (exact integer arithmetic): sixteen independent sums over 16-bit products,
+/// which the compiler turns into widening vector multiplies.
 #[inline]
 pub fn dot_i8(a: &[i8], b: &[i8]) -> i32 {
-    a.iter().zip(b).map(|(x, y)| *x as i32 * *y as i32).sum()
+    let mut acc = [0i32; 16];
+    let (ca, cb) = (a.chunks_exact(16), b.chunks_exact(16));
+    let (ra, rb) = (ca.remainder(), cb.remainder());
+    for (x, y) in ca.zip(cb) {
+        for i in 0..16 {
+            acc[i] += (x[i] as i16 * y[i] as i16) as i32;
+        }
+    }
+    acc.iter().sum::<i32>() + ra.iter().zip(rb).map(|(x, y)| *x as i32 * *y as i32).sum::<i32>()
 }
 
 #[inline]
 pub fn square_distance_i8(a: &[i8], b: &[i8]) -> i32 {
-    a.iter()
-        .zip(b)
-        .map(|(x, y)| {
-            let d = *x as i32 - *y as i32;
-            d * d
-        })
-        .sum()
+    let mut acc = [0i32; 16];
+    let (ca, cb) = (a.chunks_exact(16), b.chunks_exact(16));
+    let (ra, rb) = (ca.remainder(), cb.remainder());
+    for (x, y) in ca.zip(cb) {
+        for i in 0..16 {
+            let d = x[i] as i16 - y[i] as i16;
+            acc[i] += (d as i32) * (d as i32);
+        }
+    }
+    acc.iter().sum::<i32>()
+        + ra.iter()
+            .zip(rb)
+            .map(|(x, y)| {
+                let d = *x as i32 - *y as i32;
+                d * d
+            })
+            .sum::<i32>()
 }
 
 /// Number of differing bits.
@@ -1522,6 +2028,133 @@ fn scan_scores(
     }
 }
 
+/// The exact `_score` of one stored vector: the same arithmetic as [`scan_scores`] (a document found through
+/// a graph scores what an exact scan gives it).
+fn exact_scorer<'a>(col: &'a VecCol, spec: &VecSpec, sim: Sim, q: &'a QueryVec) -> Option<Box<dyn Fn(usize) -> f32 + 'a>> {
+    let w = col.width;
+    Some(match (&col.data, q) {
+        (VecData::F32(data), QueryVec::F32(q)) if q.len() == w => {
+            let v = move |ord: usize| &data[ord * w..(ord + 1) * w];
+            match sim {
+                Sim::Cosine | Sim::DotProduct => Box::new(move |o| ((1.0 + dot(q, v(o))) / 2.0).max(0.0)),
+                Sim::L2Norm => Box::new(move |o| 1.0 / (1.0 + square_distance(q, v(o)))),
+                Sim::MaxInnerProduct => Box::new(move |o| scale_inner_product(dot(q, v(o)))),
+            }
+        }
+        (VecData::I8(data), QueryVec::I8(q, qnorm)) if q.len() == w => {
+            let v = move |ord: usize| &data[ord * w..(ord + 1) * w];
+            let denom = (w as f32) * 32768.0;
+            let qnorm = *qnorm;
+            match sim {
+                Sim::Cosine => Box::new(move |o| {
+                    let d = v(o);
+                    let cos = (dot_i8(q, d) as f64 / ((qnorm as f64) * (dot_i8(d, d) as f64)).sqrt()) as f32;
+                    (1.0 + cos) / 2.0
+                }),
+                Sim::DotProduct => Box::new(move |o| 0.5 + dot_i8(q, v(o)) as f32 / denom),
+                Sim::L2Norm => Box::new(move |o| 1.0 / (1.0 + square_distance_i8(q, v(o)) as f32)),
+                Sim::MaxInnerProduct => Box::new(move |o| scale_inner_product(dot_i8(q, v(o)) as f32)),
+            }
+        }
+        (VecData::Bits(data), QueryVec::Bits(q)) if q.len() == w => {
+            let bits = spec.dims as f32;
+            Box::new(move |o| (bits - hamming(q, &data[o * w..(o + 1) * w]) as f32) / bits)
+        }
+        _ => return None,
+    })
+}
+
+/// The similarity of the query to a stored vector in the graph's terms (see [`FieldSpace`]).
+fn graph_sim<'a>(col: &'a VecCol, sim: Sim, q: &'a QueryVec) -> Option<Box<dyn Fn(u32) -> f32 + 'a>> {
+    let w = col.width;
+    Some(match (&col.data, q) {
+        (VecData::F32(data), QueryVec::F32(q)) if q.len() == w => {
+            let v = move |ord: u32| &data[ord as usize * w..(ord as usize + 1) * w];
+            match sim {
+                Sim::L2Norm => Box::new(move |o| -square_distance(q, v(o))),
+                _ => Box::new(move |o| dot(q, v(o))),
+            }
+        }
+        (VecData::I8(data), QueryVec::I8(q, qnorm)) if q.len() == w => {
+            let v = move |ord: u32| &data[ord as usize * w..(ord as usize + 1) * w];
+            let qnorm = *qnorm as f32;
+            match sim {
+                Sim::L2Norm => Box::new(move |o| -(square_distance_i8(q, v(o)) as f32)),
+                Sim::Cosine => Box::new(move |o| {
+                    let d = v(o);
+                    dot_i8(q, d) as f32 / (qnorm * dot_i8(d, d) as f32).sqrt()
+                }),
+                _ => Box::new(move |o| dot_i8(q, v(o)) as f32),
+            }
+        }
+        (VecData::Bits(data), QueryVec::Bits(q)) if q.len() == w => {
+            Box::new(move |o| -(hamming(q, &data[o as usize * w..(o as usize + 1) * w]) as f32))
+        }
+        _ => return None,
+    })
+}
+
+/// Searches the graph of a segment's field: the best `ef` vectors that pass `allowed`, scored exactly. Returns
+/// the number of similarities computed, or `None` when the graph is not worth it here (a selective filter, or
+/// the search would visit more nodes than the filter allows) — the caller scans instead.
+#[allow(clippy::too_many_arguments)]
+fn graph_scores(
+    col: &VecCol,
+    vg: &VecGraph,
+    spec: &VecSpec,
+    sim: Sim,
+    q: &QueryVec,
+    ef: usize,
+    allowed: Option<&RoaringBitmap>,
+    mut emit: impl FnMut(u32, f32),
+) -> Option<u64> {
+    let graph = vg.graph.as_ref()?;
+    if graph.len() != col.count || ef * 2 >= col.count {
+        return None;
+    }
+    let limit = match allowed {
+        None => usize::MAX,
+        Some(rows) => {
+            let n = rows.len() as usize;
+            if n <= ef * 4 || n < col.count / 100 {
+                return None;
+            }
+            n
+        }
+    };
+    let w = col.width;
+    // float vectors: the graph is searched on their int8 form, with the query in the same form
+    let qq: Vec<i8>;
+    let (qsim, fetch): (Box<dyn Fn(u32) -> f32 + '_>, Box<dyn Fn(u32) + '_>) = match (&vg.quant, q) {
+        (Some((scale, data)), QueryVec::F32(qf)) if qf.len() == w && data.len() == col.count * w => {
+            qq = quantize_with(qf, *scale);
+            let v = move |o: u32| &data[o as usize * w..(o as usize + 1) * w];
+            let fetch = Box::new(move |o: u32| fetch_lines(data[o as usize * w..].as_ptr() as *const u8, w));
+            match quantized_sim(sim) {
+                Sim::L2Norm => (Box::new(move |o| -(square_distance_i8(&qq, v(o)) as f32)), fetch),
+                _ => (Box::new(move |o| dot_i8(&qq, v(o)) as f32), fetch),
+            }
+        }
+        _ => (graph_sim(col, sim, q)?, Box::new(|_| {})),
+    };
+    let score = exact_scorer(col, spec, sim, q)?;
+    let accept = allowed.map(|rows| move |ord: u32| rows.contains(col.row(ord as usize)));
+    let mut scored = 0usize;
+    let found = graph.search(
+        &*qsim,
+        &*fetch,
+        ef,
+        accept.as_ref().map(|a| a as &dyn Fn(u32) -> bool),
+        limit,
+        &mut scored,
+    )?;
+    for s in found {
+        let ord = s.node as usize;
+        emit(col.row(ord), score(ord));
+    }
+    Some(scored as u64)
+}
+
 // ------------------------------------------------------------------ kNN query
 
 /// A `knn` clause: of the query DSL, or of the top-level `knn` section of a search.
@@ -1725,44 +2358,90 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
     if k == 0 {
         return Ok(out);
     }
+    // candidates of a graph search per segment: `num_candidates`, by default 1.5 `k` as in Elasticsearch
+    let ef = q
+        .num_candidates
+        .unwrap_or_else(|| k.saturating_add(k / 2))
+        .max(k)
+        .min(MAX_CANDIDATES);
     let threshold = q.similarity.map(|s| score_threshold(spec, sim, s));
+    // segments are searched side by side, each keeping its own best `k`; the best `k` of these are the
+    // shard's (the order of `Worst` is total: the same documents as one pass over all segments)
+    let bases: Vec<i64> = segs
+        .iter()
+        .scan(0i64, |b, st| {
+            let at = *b;
+            *b += st.seg.rows as i64;
+            Some(at)
+        })
+        .collect();
+    let one = |si: usize| -> EsResult<Vec<Worst>> {
+        let st = &segs[si];
+        let Some(col) = st.seg.vector_col(f.col)? else {
+            return Ok(Vec::new());
+        };
+        let mut allowed: Option<RoaringBitmap> = None;
+        for fq in &q.filter {
+            let docs = crate::exec::filter_docs(ctx, fq, st)?;
+            allowed = Some(match allowed {
+                Some(a) => a & docs,
+                None => docs,
+            });
+        }
+        if let Some(deleted) = &st.deletes {
+            allowed = Some(match allowed {
+                Some(a) => a - &**deleted,
+                None => {
+                    let mut live = RoaringBitmap::new();
+                    live.insert_range(0..st.seg.rows);
+                    live - &**deleted
+                }
+            });
+        }
+        let mut top = TopK {
+            k,
+            heap: std::collections::BinaryHeap::with_capacity(k.min(1 << 16) + 1),
+        };
+        let base = bases[si];
+        let mut scored = 0u64;
+        let mut offer = |row: u32, score: f32| {
+            if threshold.is_none_or(|t| score >= t) {
+                top.offer(score, base + row as i64, si, row);
+            }
+        };
+        let graph = match spec.flat {
+            true => None,
+            false => st.seg.vector_graph(f.col)?,
+        };
+        let searched = graph
+            .as_ref()
+            .and_then(|g| graph_scores(&col, g, spec, sim, &qv, ef, allowed.as_ref(), &mut offer));
+        match searched {
+            Some(n) => scored = n,
+            None => scan_scores(&col, spec, sim, &qv, allowed.as_ref(), |row, score| {
+                scored += 1;
+                offer(row, score)
+            }),
+        }
+        if let Some(Ok(mut counts)) = q.scored.as_ref().map(|c| c.lock()) {
+            *counts.entry(Arc::as_ptr(&st.seg) as usize).or_default() += scored;
+        }
+        Ok(top.heap.into_vec())
+    };
+    let parts: Vec<EsResult<Vec<Worst>>> = if segs.len() > 1 {
+        use rayon::prelude::*;
+        (0..segs.len()).into_par_iter().map(one).collect()
+    } else {
+        (0..segs.len()).map(one).collect()
+    };
     let mut top = TopK {
         k,
         heap: std::collections::BinaryHeap::with_capacity(k.min(1 << 16) + 1),
     };
-    let mut base = 0i64;
-    for (si, st) in segs.iter().enumerate() {
-        if let Some(col) = st.seg.vector_col(f.col)? {
-            let mut allowed: Option<RoaringBitmap> = None;
-            for fq in &q.filter {
-                let docs = crate::exec::filter_docs(ctx, fq, st)?;
-                allowed = Some(match allowed {
-                    Some(a) => a & docs,
-                    None => docs,
-                });
-            }
-            if let Some(deleted) = &st.deletes {
-                allowed = Some(match allowed {
-                    Some(a) => a - &**deleted,
-                    None => {
-                        let mut live = RoaringBitmap::new();
-                        live.insert_range(0..st.seg.rows);
-                        live - &**deleted
-                    }
-                });
-            }
-            let mut scored = 0u64;
-            scan_scores(&col, spec, sim, &qv, allowed.as_ref(), |row, score| {
-                scored += 1;
-                if threshold.is_none_or(|t| score >= t) {
-                    top.offer(score, base + row as i64, si, row);
-                }
-            });
-            if let Some(Ok(mut counts)) = q.scored.as_ref().map(|c| c.lock()) {
-                *counts.entry(Arc::as_ptr(&st.seg) as usize).or_default() += scored;
-            }
+    for part in parts {
+        for w in part? {
+            top.offer(w.score, w.doc, w.seg, w.row);
         }
-        base += st.seg.rows as i64;
     }
     let mut found = top.heap.into_vec();
     found.sort_unstable_by_key(|w| (w.seg, w.row));
@@ -1812,6 +2491,73 @@ pub struct KnnDocs {
 #[inline(never)]
 pub fn eval_docs(d: &KnnDocs, st: &SegState, need: bool) -> Res {
     seg_res(d.segs.get(&(Arc::as_ptr(&st.seg) as usize)), st.seg.rows, 1.0, need)
+}
+
+/// The hits of a shard for a query that is a `knn` clause, or the nearest documents of a `knn` section, as
+/// they are: scored documents of each segment, without the dense score arrays the generic evaluation fills
+/// (`None` — another query). The scores and the total are those of the evaluation ([`seg_res`]).
+pub(crate) fn knn_topk(
+    ctx: &ShardCtx<'_>,
+    segs: &[SegState],
+    shard_idx: usize,
+    req: &SearchReq,
+) -> EsResult<Option<crate::exec::wand::TopScored>> {
+    if req.knn.is_some() || req.dfs_collect.is_some() {
+        return Ok(None);
+    }
+    let per_seg: Vec<Option<(&[u32], &[f32])>>;
+    let hits;
+    let boost = match &req.query {
+        Q::Knn(q) => {
+            hits = shard_hits(ctx, q)?;
+            per_seg = segs
+                .iter()
+                .map(|st| {
+                    let si = ctx.snap.segs.iter().position(|s| Arc::ptr_eq(&s.seg, &st.seg))?;
+                    hits.segs.get(si).map(|(r, s)| (&r[..], &s[..]))
+                })
+                .collect();
+            q.boost
+        }
+        Q::KnnDocs(d) => {
+            per_seg = segs
+                .iter()
+                .map(|st| d.segs.get(&(Arc::as_ptr(&st.seg) as usize)).map(|(r, s)| (&r[..], &s[..])))
+                .collect();
+            1.0
+        }
+        _ => return Ok(None),
+    };
+    let mut cands = Vec::new();
+    let mut max_score = f32::NEG_INFINITY;
+    let mut doc_base = 0i64;
+    for (si, (st, found)) in segs.iter().zip(per_seg).enumerate() {
+        for (&row, &score) in found.into_iter().flat_map(|(r, s)| r.iter().zip(s)) {
+            if !st.live(row) {
+                continue;
+            }
+            let score = score * boost;
+            max_score = max_score.max(score);
+            cands.push(crate::search::Cand {
+                keys: vec![crate::search::SK::Score(score)],
+                shard_idx,
+                seg: si,
+                row,
+                score,
+                doc: doc_base + row as i64,
+            });
+        }
+        doc_base += st.seg.rows as i64;
+    }
+    let total = match req.track_total {
+        Some(cap) => (cands.len() as u64).min(cap.saturating_add(1)),
+        None => 0,
+    };
+    Ok(Some(crate::exec::wand::TopScored {
+        total,
+        cands,
+        max_score,
+    }))
 }
 
 /// The `knn` section of a search request.
@@ -2167,6 +2913,11 @@ impl ScriptVec {
         self.col.as_ref().is_some_and(|c| c.ord(row).is_some())
     }
 
+    /// The vectors, for a compiled script ([`FastVec`]).
+    pub fn fast_col(&self) -> Option<Arc<VecCol>> {
+        self.col.clone()
+    }
+
     fn at(&self, row: u32) -> EsResult<(&VecCol, usize)> {
         self.col
             .as_deref()
@@ -2326,6 +3077,137 @@ impl ScriptVec {
     }
 }
 
+/// A vector function of a constant query vector over the float vectors of a segment, for a compiled script:
+/// the numbers of [`ScriptVec::call`] — the same single-precision sums in the same order — computed for a batch
+/// of rows at once (several rows interleaved, so that the sums of different rows proceed side by side).
+pub struct FastVec {
+    func: VecFn,
+    q: Vec<f32>,
+    /// the query's own sum of squares (`cosineSimilarity`), summed as `call` sums it
+    qq: f32,
+    col: Arc<VecCol>,
+}
+
+impl FastVec {
+    /// `None` — not a float field, another number of dimensions, or a function `call` refuses: the interpreter
+    /// runs the script and gives the error.
+    pub fn new(func: VecFn, q: &[f64], col: Arc<VecCol>) -> Option<FastVec> {
+        if !matches!(col.data, VecData::F32(_)) || q.len() != col.width || func == VecFn::Hamming {
+            return None;
+        }
+        let q: Vec<f32> = q.iter().map(|x| *x as f32).collect();
+        let mut qq = 0f32;
+        for a in &q {
+            qq += a * a;
+        }
+        Some(FastVec { func, q, qq, col })
+    }
+
+    /// The function for one row; `None` — the row has no vector.
+    pub fn at(&self, row: u32) -> Option<f64> {
+        let ord = self.col.ord(row)?;
+        let mut out = [0f64];
+        self.score(&[ord], &mut out);
+        Some(out[0])
+    }
+
+    /// The function for many rows; a row without a vector is marked not `ok`.
+    pub fn many(&self, rows: &[u32], ok: &mut [bool]) -> Vec<f64> {
+        let mut out = vec![0f64; rows.len()];
+        let mut ords = Vec::with_capacity(rows.len());
+        let mut at = Vec::with_capacity(rows.len());
+        for (i, r) in rows.iter().enumerate() {
+            match self.col.ord(*r) {
+                Some(o) => {
+                    ords.push(o);
+                    at.push(i);
+                }
+                None => ok[i] = false,
+            }
+        }
+        if at.len() == rows.len() {
+            self.score(&ords, &mut out);
+        } else {
+            let mut part = vec![0f64; ords.len()];
+            self.score(&ords, &mut part);
+            for (i, x) in at.into_iter().zip(part) {
+                out[i] = x;
+            }
+        }
+        out
+    }
+
+    fn score(&self, ords: &[usize], out: &mut [f64]) {
+        let VecData::F32(data) = &self.col.data else { return };
+        let w = self.col.width;
+        let q = &self.q[..];
+        let scaled = self.col.mags.is_some();
+        const LANES: usize = 8;
+        for (os, outs) in ords.chunks(LANES).zip(out.chunks_mut(LANES)) {
+            let n = os.len();
+            let mut docs: [&[f32]; LANES] = [&[]; LANES];
+            let mut mags = [1f32; LANES];
+            for j in 0..n {
+                docs[j] = &data[os[j] * w..(os[j] + 1) * w];
+                mags[j] = self.col.mag(os[j]);
+            }
+            for j in n..LANES {
+                docs[j] = docs[0];
+            }
+            // the element of the document as `call` reads it: times its length when it was normalised
+            let el = |j: usize, i: usize| if scaled { docs[j][i] * mags[j] } else { docs[j][i] };
+            match self.func {
+                VecFn::Dot => {
+                    let mut s = [0f32; LANES];
+                    for i in 0..w {
+                        for j in 0..LANES {
+                            s[j] += q[i] * el(j, i);
+                        }
+                    }
+                    for j in 0..n {
+                        outs[j] = s[j] as f64;
+                    }
+                }
+                VecFn::Cosine => {
+                    let (mut ab, mut bb) = ([0f32; LANES], [0f32; LANES]);
+                    for i in 0..w {
+                        for j in 0..LANES {
+                            let b = el(j, i);
+                            ab[j] += q[i] * b;
+                            bb[j] += b * b;
+                        }
+                    }
+                    for j in 0..n {
+                        outs[j] = (ab[j] as f64) / ((self.qq as f64).sqrt() * (bb[j] as f64).sqrt());
+                    }
+                }
+                VecFn::L1 => {
+                    let mut s = [0f64; LANES];
+                    for i in 0..w {
+                        for j in 0..LANES {
+                            s[j] += (q[i] - el(j, i)).abs() as f64;
+                        }
+                    }
+                    outs[..n].copy_from_slice(&s[..n]);
+                }
+                VecFn::L2 => {
+                    let mut s = [0f32; LANES];
+                    for i in 0..w {
+                        for j in 0..LANES {
+                            let d = q[i] - el(j, i);
+                            s[j] += d * d;
+                        }
+                    }
+                    for j in 0..n {
+                        outs[j] = (s[j] as f64).sqrt();
+                    }
+                }
+                VecFn::Hamming => {}
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2362,6 +3244,74 @@ mod tests {
     }
 
     /// Scores of the similarities, against values Elasticsearch 9.5.7 returns.
+    #[test]
+    fn graph_search_finds_what_the_scan_finds() {
+        let (n, w) = (6000usize, 16usize);
+        let mut x = 7u64;
+        let mut r = || {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((x >> 33) as f32) / (1u64 << 31) as f32 - 0.5
+        };
+        let floats: Vec<f32> = (0..n * w).map(|_| r()).collect();
+        let col = VecCol {
+            width: w,
+            count: n,
+            data: VecData::F32(floats.clone()),
+            rows: None,
+            mags: None,
+        };
+        for sim in [Sim::DotProduct, Sim::L2Norm] {
+            let s = spec(w as u32, Elem::Float, Some(sim));
+            // as a segment builds and reads it: on the int8 form of the vectors
+            let (scale, q8) = quantize(&floats, w);
+            let space = FieldSpace::new(SpaceData::I8(&q8), w, n, quantized_sim(sim));
+            let graph = VecGraph {
+                graph: Some(hnsw::build(&space, hnsw::Params { m: 16, ef_construction: 100 }, 1)),
+                quant: Some((scale, q8.clone())),
+            };
+            let (mut hits, mut total) = (0, 0);
+            for qi in 0..40 {
+                let qv: Vec<f32> = (0..w).map(|_| r()).collect();
+                let q = QueryVec::F32(qv);
+                let mut exact = Vec::new();
+                scan_scores(&col, &s, sim, &q, None, |row, sc| exact.push((sc, row)));
+                exact.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+                let mut found = Vec::new();
+                let allowed: RoaringBitmap = (0..n as u32).filter(|r| qi % 2 == 0 || r % 3 != 0).collect();
+                let filter = (qi % 2 == 1).then_some(&allowed);
+                graph_scores(&col, &graph, &s, sim, &q, 50, filter, |row, sc| found.push((sc, row))).unwrap();
+                let want: Vec<(f32, u32)> =
+                    exact.into_iter().filter(|(_, row)| filter.is_none_or(|a| a.contains(*row))).take(10).collect();
+                for (sc, row) in &found {
+                    // a document found through the graph scores what the scan gives it
+                    if let Some(e) = want.iter().find(|e| e.1 == *row) {
+                        assert_eq!(e.0, *sc);
+                    }
+                    assert!(filter.is_none_or(|a| a.contains(*row)));
+                }
+                hits += want.iter().filter(|e| found.iter().any(|f| f.1 == e.1)).count();
+                total += want.len();
+            }
+            assert!(hits * 100 >= total * 97, "{sim:?}: recall {hits}/{total}");
+            // the file form
+            let mut bytes = Vec::new();
+            graph.graph.as_ref().unwrap().encode(&mut bytes);
+            assert_eq!(hnsw::Graph::decode(&bytes).map(|g| g.len()), Some(n));
+        }
+    }
+
+    #[test]
+    fn vectors_leave_the_source_and_come_back() {
+        let src = br#"{"a": "x\"}", "v" : [1.5, -2, 3e-1], "n": {"v": [1]}, "z": null}"#;
+        let found = top_members(src, &["v", "z"]).unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(&src[found[0].1.clone()], b"[1.5, -2, 3e-1]");
+        assert_eq!(&src[found[1].1.clone()], b"null");
+        assert_eq!(top_members(b"{}", &["v"]), Some(vec![]));
+        assert_eq!(top_members(b"[1]", &["v"]), None);
+        assert_eq!(top_members(br#"{"v": [1}"#, &["v"]), None);
+    }
+
     #[test]
     fn scores_match_the_reference() {
         let score = |spec: &VecSpec, doc: J, query: J| -> f32 {
@@ -2558,10 +3508,10 @@ mod tests {
         c.push(2, &VecVal::Bytes(vec![0xa5].into()));
         // (a value of the wrong shape is left out)
         c.push(3, &VecVal::Bytes(vec![1, 2].into()));
-        w.add(a, 5).unwrap();
-        w.add(b, 5).unwrap();
-        w.add(c, 5).unwrap();
-        w.add(FieldBuf::new(9, Elem::Float, 2), 5).unwrap();
+        w.add(&a, 5).unwrap();
+        w.add(&b, 5).unwrap();
+        w.add(&c, 5).unwrap();
+        w.add(&FieldBuf::new(9, Elem::Float, 2), 5).unwrap();
         let dirs = w.finish().unwrap();
         assert_eq!(
             dirs.iter()

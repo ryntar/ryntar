@@ -1163,6 +1163,22 @@ impl Seg {
             .map(Some)
     }
 
+    /// The HNSW graph of a `dense_vector` column (`None` inside — the segment has none for it), read once and
+    /// kept in the structure cache.
+    pub fn vector_graph(&self, col: u32) -> EsResult<Option<Arc<crate::vectors::VecGraph>>> {
+        if !self.vectors.iter().any(|d| d.col == col) {
+            return Ok(None);
+        }
+        STRUCTS
+            .get_or_build((self.reader.file_id(), 14, col), || {
+                let vecs = self.vector_col(col)?;
+                let g = crate::vectors::read_graph(&*self.storage, &self.base, col, vecs.as_deref())?;
+                let w = g.bytes();
+                Ok((g, w))
+            })
+            .map(Some)
+    }
+
     /// The same without putting the vectors into the cache (merge: each field is needed once).
     pub fn vector_col_uncached(&self, col: u32) -> EsResult<Option<Arc<VecCol>>> {
         let Some(dir) = self.vectors.iter().find(|d| d.col == col) else {
@@ -1181,7 +1197,14 @@ impl Seg {
     /// `_source` of a row (raw JSON bytes).
     pub fn source(&self, row: u32) -> EsResult<Arc<[u8]>> {
         let mut memo = None;
-        Ok(Arc::from(self.source_in(row, &mut memo)?))
+        let raw = self.source_in(row, &mut memo)?;
+        // vectors kept in the vector file only are put back
+        if !self.vectors.is_empty() {
+            if let Some(full) = crate::vectors::restore_source(self, row, raw)? {
+                return Ok(Arc::from(full));
+            }
+        }
+        Ok(Arc::from(raw))
     }
 
     /// `_source` of a row borrowed from its decoded block, which `memo` keeps for the next rows: a page of hits
@@ -4268,7 +4291,15 @@ impl Index {
         let src_path = file("src");
         let write_src = || -> EsResult<Vec<(u64, u32, u32)>> {
             let mut sw = SrcWriter::create(&*self.storage, &src_path, legacy_layout(base))?;
-            let in_order: Vec<&[u8]> = order.iter().map(|&i| &*docs[i].source).collect();
+            // (indexed vectors are kept in the vector file only, see `vectors::stored_sources`)
+            let stripped = match child {
+                None => crate::vectors::stored_sources(self, docs, order),
+                Some(_) => None,
+            };
+            let in_order: Vec<&[u8]> = match &stripped {
+                Some(s) => order.iter().zip(s).map(|(&i, s)| s.as_deref().unwrap_or(&docs[i].source)).collect(),
+                None => order.iter().map(|&i| &*docs[i].source).collect(),
+            };
             sw.push_all(&in_order)?;
             sw.finish()
         };

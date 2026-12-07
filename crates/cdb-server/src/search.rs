@@ -1925,7 +1925,11 @@ pub fn run_shard(
         // (constant-score queries: the clause executor below)
         && !exec::const_shape(&ctx, &req.query)
     {
-        if let Some(mut r) = exec::wand::scored_topk(&ctx, &t.snap.segs, shard_idx, req, k)? {
+        let ranked = match crate::vectors::knn_topk(&ctx, &t.snap.segs, shard_idx, req)? {
+            Some(r) => Some(r),
+            None => exec::wand::scored_topk(&ctx, &t.snap.segs, shard_idx, req, k)?,
+        };
+        if let Some(mut r) = ranked {
             trim(&mut r.cands, specs, k);
             return Ok(ShardResult {
                 total: r.total,
@@ -3823,7 +3827,19 @@ fn fetch_part(
             if legacy || src_memo.0 != (c.shard_idx, c.seg) {
                 src_memo = ((c.shard_idx, c.seg), None);
             }
-            let raw = st.seg.source_in(c.row, &mut src_memo.1)?;
+            let mut raw = st.seg.source_in(c.row, &mut src_memo.1)?;
+            // vectors kept in the vector file only are put back where the hit needs them
+            let restored;
+            if !st.seg.vectors.is_empty()
+                && (extras
+                    || req.highlight.is_some()
+                    || (source_wanted && crate::vectors::source_wants_vectors(t.index, &req.source, req.exclude_vectors)))
+            {
+                if let Some(full) = crate::vectors::restore_source(&st.seg, c.row, raw)? {
+                    restored = full;
+                    raw = &restored;
+                }
+            }
             // (a nested object is put back at its path: field names and source patterns are full paths)
             let parse = |raw: &[u8]| -> EsResult<J> {
                 let v: J = serde_json::from_slice(raw).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
