@@ -334,6 +334,38 @@ pub fn sloppy_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     1.27420175428E7 * t.asin((key * 0.5).sqrt().min(1.0))
 }
 
+/// [`sloppy_m`] from one point: what depends on it alone computed once (the same operations, the same bits).
+pub struct SloppyFrom {
+    t: &'static Sloppy,
+    lon1: f64,
+    x1: f64,
+    cos1: f64,
+}
+
+impl SloppyFrom {
+    pub fn new(lat1: f64, lon1: f64) -> SloppyFrom {
+        let t = sloppy_tables();
+        let x1 = lat1.to_radians();
+        SloppyFrom {
+            t,
+            lon1,
+            x1,
+            cos1: t.cos(x1),
+        }
+    }
+
+    #[inline]
+    pub fn m(&self, lat2: f64, lon2: f64) -> f64 {
+        let t = self.t;
+        let x2 = lat2.to_radians();
+        let h1 = 1.0 - t.cos(self.x1 - x2);
+        let h2 = 1.0 - t.cos((self.lon1 - lon2).to_radians());
+        let h = h1 + self.cos1 * t.cos(x2) * h2;
+        let key = f64::from_bits(h.to_bits() & 0xFFFF_FFFF_FFFF_FFF8);
+        1.27420175428E7 * t.asin((key * 0.5).sqrt().min(1.0))
+    }
+}
+
 struct Sloppy {
     delta_hi: f64,
     delta_lo: f64,
@@ -401,6 +433,7 @@ fn sloppy_tables() -> &'static Sloppy {
 }
 
 impl Sloppy {
+    #[inline]
     fn cos(&self, a: f64) -> f64 {
         let a = a.abs();
         if a > self.max_modulo {
@@ -413,6 +446,7 @@ impl Sloppy {
         c + d * (-s + d * (-c * 0.5 + d * (s * 0.16666666666666666 + d * c * 0.041666666666666664)))
     }
 
+    #[inline]
     fn asin(&self, v: f64) -> f64 {
         let (v, neg) = if v < 0.0 { (-v, true) } else { (v, false) };
         let r = if v <= self.asin_max {
@@ -921,6 +955,25 @@ pub fn geohash_len_for(meters: f64) -> u32 {
 
 #[cfg(test)]
 mod grid_tests {
+    #[test]
+    fn sloppy_from_matches_sloppy_m() {
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut f = move |lo: f64, hi: f64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            lo + (hi - lo) * (x >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for _ in 0..200 {
+            let (la, lo) = (f(-90.0, 90.0), f(-180.0, 180.0));
+            let s = super::SloppyFrom::new(la, lo);
+            for _ in 0..500 {
+                let (a, b) = (f(-90.0, 90.0), f(-180.0, 180.0));
+                assert_eq!(s.m(a, b).to_bits(), super::sloppy_m(la, lo, a, b).to_bits());
+            }
+        }
+    }
+
     use super::*;
 
     #[test]

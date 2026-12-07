@@ -373,6 +373,8 @@ enum Bound<'a> {
         offset: f64,
         curve: Curve,
         mode: DecayMode,
+        /// no row has more than one point
+        single: bool,
     },
     /// the field is not mapped: the function is neutral
     Neutral,
@@ -505,6 +507,7 @@ fn bind<'a>(f: &'a Func, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Bound<'a
                         offset: offset_ok(offset.as_ref().map(|o| meters(o, "offset")).transpose()?.unwrap_or(0.0))?,
                         curve: Curve::checked(*shape, meters(scale, "scale")?, *decay)?,
                         mode: *mode,
+                        single: st.seg.multi.get(&fd.col).is_none() && st.seg.multi.get(&(fd.col + 1)).is_none(),
                     }
                 }
                 FType::Date { .. } => {
@@ -639,6 +642,7 @@ impl Bound<'_> {
                 offset,
                 curve,
                 mode,
+                ..
             } => {
                 // the distances of the document's points, combined by `multi_value_mode`
                 let mut ds = Vec::new();
@@ -683,6 +687,12 @@ pub fn eval_function_score(ctx: &ShardCtx<'_>, fs: &FunctionScore, st: &SegState
             None => None,
         };
         bound.push((filter, f.weight, bind(f, ctx, st)?));
+    }
+    if let Some(scores) = geo_decay_only(fs, &bound, &base.docs, base.scores.as_deref(), rows) {
+        return Ok(Res {
+            docs: base.docs,
+            scores: need.then_some(scores),
+        });
     }
     let mut docs = base.docs;
     let mut scores = vec![0f32; rows];
@@ -753,6 +763,68 @@ pub fn eval_function_score(ctx: &ShardCtx<'_>, fs: &FunctionScore, st: &SegState
         docs,
         scores: need.then_some(scores),
     })
+}
+
+/// The scores of `function_score` with one geo decay function and no filter, over single-valued points in
+/// decoded columns: the same arithmetic as the general loop, without its per-row allocation, in parallel parts.
+fn geo_decay_only(
+    fs: &FunctionScore,
+    bound: &[(Option<RoaringBitmap>, Option<f32>, Bound<'_>)],
+    docs: &RoaringBitmap,
+    base: Option<&[f32]>,
+    rows: usize,
+) -> Option<Vec<f32>> {
+    use rayon::prelude::*;
+    let [(None, weight, Bound::DecayGeo {
+        pts,
+        origin,
+        offset,
+        curve,
+        single: true,
+        ..
+    })] = bound
+    else {
+        return None;
+    };
+    if fs.min_score.is_some() {
+        return None;
+    }
+    let (Dv::F { vals: la, valid: va }, Dv::F { vals: lo, valid: vo }) = (&*pts.lat, &*pts.lon) else {
+        return None;
+    };
+    let w = weight.unwrap_or(1.0) as f64;
+    let (from, offset, curve) = (crate::geo::SloppyFrom::new(origin.0, origin.1), *offset, *curve);
+    let one = |row: usize| -> f32 {
+        let qs = base.map_or(1.0, |s| s[row]);
+        let has = va.as_ref().is_none_or(|v| v.get(row)) && vo.as_ref().is_none_or(|v| v.get(row));
+        let v = if has {
+            let (a, b) = crate::geo::quantize(la[row], lo[row]);
+            curve.at((from.m(a, b) - offset).max(0.0))
+        } else {
+            1.0
+        };
+        // one function: score_mode combines nothing (`avg` divides by its own weight)
+        let factor = match fs.score_mode {
+            Mode::Avg if w != 0.0 => v * w / w,
+            _ => v * w,
+        }
+        .min(fs.max_boost as f64);
+        (combine(fs.boost_mode, qs as f64, factor) * fs.boost as f64) as f32
+    };
+    let mut scores = vec![0f32; rows];
+    const PART: usize = 1 << 14;
+    if docs.len() == rows as u64 {
+        scores.par_chunks_mut(PART).enumerate().for_each(|(p, out)| {
+            for (i, s) in out.iter_mut().enumerate() {
+                *s = one(p * PART + i);
+            }
+        });
+    } else {
+        for row in docs {
+            scores[row as usize] = one(row as usize);
+        }
+    }
+    Some(scores)
 }
 
 /// `script_score`: the score is what the script returns for the document (`_score` is the query's score).
