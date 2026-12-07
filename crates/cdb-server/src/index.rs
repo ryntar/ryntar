@@ -1509,6 +1509,11 @@ fn lookup_in<'a>(
 }
 
 impl Shard {
+    /// Whether a merge of the shard runs now (index stats: `merges.current`).
+    pub fn merging_now(&self) -> bool {
+        matches!(self.merging.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+    }
+
     /// [`lookup_in`] over the written-out and the published segments of the shard.
     fn lookup(&self, w: &ShardWrite, id: &str) -> Option<IdEntry> {
         if let Some(e) = w.ids.get(id) {
