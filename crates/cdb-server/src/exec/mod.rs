@@ -1,7 +1,9 @@
 //! Query executor (plan stage 3).
 //!
-//! The legacy path (`ShardCtx::eval` and `Res`) stays reachable behind `RYNTAR_LEGACY_EXEC=1` until it is
-//! removed, and the oracle tests (`oracle.rs`) run every request both ways.
+//! The legacy evaluator (`ShardCtx::eval` and `Res`) is what a `LegacyClause` runs for the queries without a
+//! native clause, and what scores a query with per-row scores the scorers of `wand` do not cover. As the
+//! executor of a whole request it is reachable only from tests ([`with_legacy`]): the oracle tests
+//! (`oracle.rs`) run every request both ways. A server always runs on the clauses.
 //!
 //! # Clauses (tasks 3.1–3.3)
 //!
@@ -32,11 +34,11 @@
 //!
 //! # Execution (tasks 3.4–3.7)
 //!
-//! `search::run_shard` runs on the clauses unless `ctx.new_exec` is off (`RYNTAR_LEGACY_EXEC=1`, the legacy path
-//! intact) or the request is scored and its query has per-row scores ([`const_shape`] false: until stage 6 those
+//! `search::run_shard` runs on the clauses unless `ctx.new_exec` is off (a test's [`with_legacy`], the legacy
+//! path intact) or the request is scored and its query has per-row scores ([`const_shape`] false: until stage 6 those
 //! take matches and scores from `ctx.eval`, once). Hits in row order (`_doc`, or one constant score) without
 //! aggregations run window by window with early stop ([`window`]); totals stop at `track_total_hits`
-//! ([`count`]); otherwise the segments' matches are computed up front, in parallel when the first segment shows
+//! (`window::Count`); otherwise the segments' matches are computed up front, in parallel when the first segment shows
 //! the work is worth it (`search::seg_map`), then ranked as before. `post_filter`, `filter`/`filters`
 //! aggregations and kNN filters go through [`filter_docs`]/[`filter_within`]; alias filters, `_count` and the
 //! by-query APIs reach the executor through the search request. The executor choice of a test thread
@@ -155,21 +157,15 @@ pub fn exact_live_count(c: &dyn Clause, st: &SegState) -> EsResult<Option<u64>> 
     Ok(Some(e.rows - dead))
 }
 
-use std::sync::OnceLock;
-
-/// Whether the legacy executor is selected: env `RYNTAR_LEGACY_EXEC` set to `1` or `true`, read once.
-/// Tests may override it for the current thread with [`with_legacy`].
+/// Whether the legacy executor runs the whole request: never in a server (the `RYNTAR_LEGACY_EXEC` switch is
+/// gone, plan task 13.2); only a test chooses it for its thread with [`with_legacy`], which is how the oracle
+/// (`oracle.rs`) compares the two.
 pub fn legacy_enabled() -> bool {
     #[cfg(test)]
     if let Some(v) = OVERRIDE.with(|o| o.get()) {
         return v;
     }
-    static ENV: OnceLock<bool> = OnceLock::new();
-    *ENV.get_or_init(|| {
-        std::env::var("RYNTAR_LEGACY_EXEC")
-            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
-            .unwrap_or(false)
-    })
+    false
 }
 
 /// The executor choice of the current thread, carried to the threads that work for the same request (shard and

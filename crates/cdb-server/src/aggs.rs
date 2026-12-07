@@ -4984,7 +4984,7 @@ impl ShardAggs {
             ext::enter_segment(ctx, st);
         }
         // block mode (`block`) for the root aggregations it covers in this segment, on the clause executor
-        // (`RYNTAR_LEGACY_EXEC=1` keeps every aggregation on the row-by-row collectors below). Plans are made
+        // (the oracle's legacy mode keeps every aggregation on the row-by-row collectors below). Plans are made
         // first and the legacy preparations of the others next, so that an error reaches the response as the
         // row-by-row path gives it; terms with `min_doc_count: 0` read the dictionaries of every segment
         // through the preparations and keep the whole request there.

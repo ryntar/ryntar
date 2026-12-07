@@ -5,7 +5,7 @@
 //! ordinal, and accumulates into tables indexed by that ordinal. The states it leaves are the legacy ones
 //! ([`St`], [`Met`], [`Bucket`]), so `finish_shard`, `merge_state` and `reduce` are unchanged, and a segment
 //! may be collected either way: whatever this module does not cover (see [`plan`]) stays on the legacy
-//! collector for that segment, and `RYNTAR_LEGACY_EXEC=1` (`ctx.new_exec` off) keeps every segment there, so
+//! collector for that segment, and the legacy mode of a test (`ctx.new_exec` off) keeps every segment there, so
 //! the oracle compares the two.
 //!
 //! # Exactness

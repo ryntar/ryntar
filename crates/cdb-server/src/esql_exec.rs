@@ -67,16 +67,14 @@ pub(super) struct Out {
     pub rows: Option<Vec<Vec<V>>>,
 }
 
-/// Whether the native executor runs: not with `RYNTAR_ESQL_LEGACY=1` (or a test's [`with_legacy`]).
+/// Whether the native executor runs: always in a server (the `RYNTAR_ESQL_LEGACY` switch is gone, plan task
+/// 13.2; what `prepare` does not take still scrolls); a test may force the legacy source ([`with_legacy`]).
 pub(super) fn enabled() -> bool {
     #[cfg(test)]
     if let Some(v) = LEGACY.with(|l| l.get()) {
         return !v;
     }
-    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    !*ENV.get_or_init(|| {
-        std::env::var("RYNTAR_ESQL_LEGACY").is_ok_and(|v| matches!(v.trim(), "1" | "true"))
-    })
+    true
 }
 
 #[cfg(test)]
