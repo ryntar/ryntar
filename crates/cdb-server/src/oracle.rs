@@ -2571,6 +2571,229 @@ mod tests {
         check_health(&stats);
     }
 
+    /// Segments in the storage layout from before id file version 2 (an `_id` column, id file version 1, the
+    /// `_source` directory in the meta file, LZ4 blocks of 32 documents) answer as segments in the current
+    /// layout do: two servers get the same writes, one of them writes its first segments in the old layout;
+    /// gets, mgets, searches with versions and seq_nos, routing, nested `inner_hits` with `_source`, scrolls,
+    /// `_id` terms are compared after deletes and updates, `_update_by_query`, restarts and a force merge that
+    /// converts the old segments.
+    #[test]
+    fn old_storage_layout_answers_alike() {
+        let mut rng = Rng::new(77);
+        let mk = || {
+            let st: Arc<dyn cdb_format::storage::Storage> = Arc::new(cdb_format::storage::MemStorage::new());
+            (server_on(st.clone()), st)
+        };
+        let (mut old, old_st) = mk();
+        let (mut new, new_st) = mk();
+        let mapping = json!({
+            "settings": {"number_of_shards": 2},
+            "mappings": {"properties": {
+                "k": {"type": "keyword"}, "n": {"type": "long"}, "body": {"type": "text"},
+                "items": {"type": "nested", "properties": {
+                    "name": {"type": "keyword"}, "v": {"type": "long"},
+                    "sub": {"type": "nested", "properties": {"w": {"type": "keyword"}}}
+                }}
+            }}
+        });
+        for s in [&old, &new] {
+            let (st, r) = http(s, "PUT", "/t", mapping.to_string().as_bytes());
+            assert_eq!(st, 200, "{r}");
+        }
+        let uuid = old.cat().write_index("t").expect("index").expect("index").uuid.clone();
+        crate::index::LEGACY_LAYOUT.lock().expect("lock").push(uuid.clone());
+        let words = ["alpha", "bravo", "charlie", "delta", "echo"];
+        let mut doc = |rng: &mut Rng, i: u64| {
+            let items: Vec<J> = (0..rng.below(4))
+                .map(|j| {
+                    let sub: Vec<J> = (0..rng.below(3)).map(|x| json!({"w": format!("w{}", (x + j) % 3)})).collect();
+                    json!({"name": format!("i{}", rng.below(5)), "v": rng.range(0, 50), "sub": sub})
+                })
+                .collect();
+            json!({
+                "k": format!("k{}", rng.below(20)),
+                "n": i as i64 * 3 - 100,
+                "body": format!("{} {} {}", rng.pick(&words), rng.pick(&words), "x".repeat(rng.below(400) as usize)),
+                "items": items,
+            })
+        };
+        // ids of every shape, some written with routing
+        let id = |i: u64| match i % 4 {
+            0 => format!("doc{i}"),
+            1 => format!("AaJLXPJ2AAAA{i:08}"),
+            2 => format!("é-{i}-{}", "z".repeat((i % 9) as usize)),
+            _ => format!("{i}"),
+        };
+        let routing = |i: u64| i.is_multiple_of(5).then(|| format!("r{}", i % 3));
+        let both = |old: &Server, new: &Server, m: &str, p: &str, b: &[u8]| {
+            let a = http(old, m, p, b);
+            let c = http(new, m, p, b);
+            assert!(a.0 < 300 || p.contains("if_seq_no"), "{p}: {}", a.1);
+            assert_same(&a, &c).unwrap_or_else(|d| panic!("{m} {p}: {d}"));
+        };
+        let bulk = |rng: &mut Rng, doc: &mut dyn FnMut(&mut Rng, u64) -> J, ids: std::ops::Range<u64>, del: u64| {
+            let mut b = String::new();
+            for i in ids {
+                let mut meta = json!({"_id": id(i)});
+                if let Some(r) = routing(i) {
+                    meta["routing"] = json!(r);
+                }
+                if del > 0 && i % del == 0 {
+                    b += &format!("{}\n", json!({"delete": meta}));
+                } else {
+                    b += &format!("{}\n{}\n", json!({"index": meta}), doc(rng, i));
+                }
+            }
+            b
+        };
+        let compare = |old: &Server, new: &Server, rng: &mut Rng, stage: &str| {
+            let check = |m: &str, p: &str, b: &J| {
+                let a = http(old, m, p, b.to_string().as_bytes());
+                let c = http(new, m, p, b.to_string().as_bytes());
+                assert_same(&a, &c).unwrap_or_else(|d| panic!("{stage}: {m} {p} {b}: {d}"));
+                a
+            };
+            let mut found = 0;
+            for i in (0..700).step_by(7) {
+                let p = match routing(i) {
+                    Some(r) => format!("/t/_doc/{}?routing={r}", urlenc(&id(i))),
+                    None => format!("/t/_doc/{}", urlenc(&id(i))),
+                };
+                found += (check("GET", &p, &J::Null).1["found"] == json!(true)) as usize;
+            }
+            assert!(found >= 50, "{stage}: {found} found");
+            let docs: Vec<J> = (0..700)
+                .step_by(3)
+                .map(|i| match routing(i) {
+                    Some(r) => json!({"_id": id(i), "routing": r}),
+                    None => json!({"_id": id(i)}),
+                })
+                .collect();
+            check("POST", "/t/_mget", &json!({"docs": docs}));
+            let ids: Vec<String> = (0..700).step_by(11).map(id).collect();
+            check(
+                "POST",
+                "/t/_search",
+                &json!({"size": 100, "query": {"ids": {"values": ids}}, "version": true,
+                        "seq_no_primary_term": true, "sort": [{"n": "asc"}]}),
+            );
+            for q in [
+                json!({"match_all": {}}),
+                json!({"match": {"body": rng.pick(&words)}}),
+                json!({"nested": {"path": "items", "query": {"term": {"items.name": "i1"}},
+                       "inner_hits": {"size": 3, "version": true}}}),
+                json!({"nested": {"path": "items.sub", "query": {"term": {"items.sub.w": "w1"}},
+                       "inner_hits": {"_source": ["items.sub.w"]}}}),
+                json!({"nested": {"path": "items", "query": {"nested": {"path": "items.sub",
+                       "query": {"exists": {"field": "items.sub.w"}}, "inner_hits": {"name": "deep"}}},
+                       "inner_hits": {"_source": false, "docvalue_fields": ["items.v"]}}}),
+            ] {
+                let nested = q.get("nested").is_some();
+                let r = check(
+                    "POST",
+                    "/t/_search",
+                    &json!({"size": 40, "query": q, "version": true, "seq_no_primary_term": true,
+                            "sort": [{"n": "desc"}], "track_total_hits": true}),
+                );
+                let hits = r.1["hits"]["hits"].as_array().cloned().unwrap_or_default();
+                assert!(!hits.is_empty(), "{stage}: {q}: {}", r.1);
+                assert!(!nested || hits.iter().all(|h| h.get("inner_hits").is_some()), "{stage}: {}", r.1);
+            }
+            check(
+                "POST",
+                "/t/_search",
+                &json!({"size": 0, "aggs": {"ids": {"terms": {"field": "_id", "size": 30}},
+                        "it": {"nested": {"path": "items"}, "aggs": {"top": {"top_hits": {"size": 2,
+                        "sort": [{"items.v": "desc"}]}}}}}}),
+            );
+            // a scroll over everything, page by page
+            let a = http(old, "POST", "/t/_search?scroll=1m", json!({"size": 97, "sort": ["_doc"], "version": true}).to_string().as_bytes());
+            let c = http(new, "POST", "/t/_search?scroll=1m", json!({"size": 97, "sort": ["_doc"], "version": true}).to_string().as_bytes());
+            let (mut ia, mut ic) = (a.1["_scroll_id"].clone(), c.1["_scroll_id"].clone());
+            let (mut ha, mut hc) = (a.1["hits"]["hits"].clone(), c.1["hits"]["hits"].clone());
+            let mut pages = 0;
+            loop {
+                assert_eq!(ha, hc, "{stage}: scroll page {pages}");
+                if ha.as_array().is_none_or(|h| h.is_empty()) {
+                    break;
+                }
+                pages += 1;
+                let a = http(old, "POST", "/_search/scroll", json!({"scroll": "1m", "scroll_id": ia}).to_string().as_bytes());
+                let c = http(new, "POST", "/_search/scroll", json!({"scroll": "1m", "scroll_id": ic}).to_string().as_bytes());
+                (ia, ic) = (a.1["_scroll_id"].clone(), c.1["_scroll_id"].clone());
+                (ha, hc) = (a.1["hits"]["hits"].clone(), c.1["hits"]["hits"].clone());
+            }
+            assert!(pages >= 3, "{stage}: {pages} scroll pages");
+        };
+        let restart = |s: Server, st: &Arc<dyn cdb_format::storage::Storage>| {
+            let mut last = String::new();
+            s.save_catalog(&mut last).expect("save");
+            let s2 = server_on(st.clone());
+            s2.load_catalog().expect("load");
+            drop(s);
+            s2
+        };
+        // phase 1: the old server writes old segments: three refreshes, updates and deletes between them
+        for (k, (ids, del)) in [(0..400, 0), (200..600, 17), (550..700, 13)].into_iter().enumerate() {
+            let mut r1 = Rng::new(1000 + k as u64);
+            let b = bulk(&mut r1, &mut doc, ids, del);
+            both(&old, &new, "POST", "/t/_bulk?refresh=true", b.as_bytes());
+        }
+        both(&old, &new, "PUT", &format!("/t/_doc/{}?version=9&version_type=external&refresh=true", id(3)), b"{\"k\":\"ext\",\"n\":1}");
+        both(&old, &new, "POST", "/t/_doc/doc8?if_seq_no=999&if_primary_term=1", b"{\"n\":2}");
+        compare(&old, &new, &mut rng, "old segments");
+        let index = old.cat().write_index("t").expect("index").expect("index");
+        let mut v1 = 0;
+        for sh in &index.shards {
+            for st in sh.snapshot().segs.iter() {
+                assert!(matches!(st.seg.idt, crate::idtable::IdTable::File(_)), "{}", st.seg.base);
+                assert!(st.seg.reader.column(0).expect("column").is_some(), "{}", st.seg.base);
+                v1 += 1;
+            }
+        }
+        assert!(v1 >= 4, "{v1} old segments");
+        drop(index);
+        crate::index::LEGACY_LAYOUT.lock().expect("lock").retain(|u| *u != uuid);
+        old = restart(old, &old_st);
+        new = restart(new, &new_st);
+        compare(&old, &new, &mut rng, "old segments reopened");
+        // phase 2: new segments beside the old ones, then a merge of all
+        let mut r2 = Rng::new(2000);
+        let b = bulk(&mut r2, &mut doc, 100..300, 19);
+        both(&old, &new, "POST", "/t/_bulk?refresh=true", b.as_bytes());
+        let ubq = json!({"query": {"term": {"k": "k3"}}, "script": {"source": "ctx._source.n = 7", "lang": "painless"}});
+        both(&old, &new, "POST", "/t/_update_by_query?refresh=true", ubq.to_string().as_bytes());
+        compare(&old, &new, &mut rng, "old and new segments");
+        both(&old, &new, "POST", "/t/_forcemerge?max_num_segments=1", b"");
+        compare(&old, &new, &mut rng, "merged");
+        let index = old.cat().write_index("t").expect("index").expect("index");
+        for sh in &index.shards {
+            for st in sh.snapshot().segs.iter() {
+                assert!(matches!(st.seg.idt, crate::idtable::IdTable::Mapped(_)), "{}", st.seg.base);
+                assert!(st.seg.reader.column(0).expect("column").is_none(), "{}", st.seg.base);
+            }
+        }
+        drop(index);
+        old = restart(old, &old_st);
+        new = restart(new, &new_st);
+        compare(&old, &new, &mut rng, "merged and reopened");
+        let mut r3 = Rng::new(3000);
+        let b = bulk(&mut r3, &mut doc, 650..800, 7);
+        both(&old, &new, "POST", "/t/_bulk?refresh=true", b.as_bytes());
+        both(&old, &new, "POST", "/t/_forcemerge?max_num_segments=1", b"");
+        compare(&old, &new, &mut rng, "merged again");
+    }
+
+    /// Percent-encodes a path segment.
+    fn urlenc(s: &str) -> String {
+        s.bytes()
+            .map(|b| match b {
+                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' => (b as char).to_string(),
+                _ => format!("%{b:02X}"),
+            })
+            .collect()
+    }
+
     #[test]
     fn generator_is_deterministic() {
         let take = |seed| {

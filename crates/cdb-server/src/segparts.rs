@@ -179,9 +179,6 @@ pub struct MergeCx<'a> {
     pub sources: &'a [SegState],
     /// the gather list: `gather[new row]` = (source, old row)
     pub gather: &'a [(u32, u32)],
-    /// ids and (version, seq_no) of the sources, read once for the `_id` column (empty for nested tables)
-    pub src_ids: &'a [Vec<Box<str>>],
-    pub src_vers: &'a [Vec<(u64, u64)>],
     /// the multi-value structures of the merged segment, computed while the columns were written
     pub multi: &'a MultiCols,
     /// the column file of the merged segment, written and open
@@ -199,8 +196,6 @@ impl<'a> MergeCx<'a> {
         defs: &'a [FieldDef],
         sources: &'a [SegState],
         gather: &'a [(u32, u32)],
-        src_ids: &'a [Vec<Box<str>>],
-        src_vers: &'a [Vec<(u64, u64)>],
         multi: &'a MultiCols,
         reader: &'a Arc<SegmentReader>,
     ) -> MergeCx<'a> {
@@ -212,8 +207,6 @@ impl<'a> MergeCx<'a> {
             defs,
             sources,
             gather,
-            src_ids,
-            src_vers,
             multi,
             reader,
             row_map: OnceLock::new(),
@@ -431,52 +424,76 @@ impl SegPart for IdsPart {
         if cx.child.is_some() {
             return Ok(PartOut::default());
         }
-        let ids: Vec<Box<str>> = cx
-            .order
-            .iter()
-            .map(|&i| cx.docs[i].id.clone().into_boxed_str())
-            .collect();
-        let vers: Vec<(u64, u64)> = cx
-            .order
-            .iter()
-            .map(|&i| (cx.docs[i].version, cx.docs[i].seq_no))
-            .collect();
         let path = cx.file("ids");
-        crate::idtable::write(&**cx.storage, &path, &ids, &vers)?;
+        #[cfg(test)]
+        if crate::index::legacy_layout(cx.base) {
+            let ids: Vec<Box<str>> = cx.order.iter().map(|&i| cx.docs[i].id.clone().into()).collect();
+            let vers: Vec<(u64, u64)> = cx.order.iter().map(|&i| (cx.docs[i].version, cx.docs[i].seq_no)).collect();
+            crate::idtable::write_v1(&**cx.storage, &path, &ids, &vers)?;
+            return Ok(PartOut {
+                idt: Some(IdTable::open(cx.storage.clone(), &path)?),
+                ..PartOut::default()
+            });
+        }
+        let mut w = crate::idtable::IdWriter::create(&**cx.storage, &path, cx.order.len())?;
+        for &i in cx.order {
+            let d = cx.docs[i];
+            w.push(d.id.as_bytes(), d.version, d.seq_no)?;
+        }
+        w.finish()?;
         Ok(PartOut {
             idt: Some(IdTable::open(cx.storage.clone(), &path)?),
             ..PartOut::default()
         })
     }
 
+    /// Streams the ids and versions of the gathered rows from the sources (either id file version, or ids
+    /// kept in an old meta file) into a version 2 file.
     fn merge(&self, cx: &MergeCx<'_>) -> EsResult<PartOut> {
         if cx.child.is_some() {
             return Ok(PartOut::default());
         }
-        let ids: Vec<Box<str>> = cx
-            .gather
-            .iter()
-            .map(|&(si, r)| {
-                cx.src_ids
-                    .get(si as usize)
-                    .and_then(|v| v.get(r as usize))
-                    .cloned()
-                    .unwrap_or_default()
-            })
-            .collect();
-        let vers: Vec<(u64, u64)> = cx
-            .gather
-            .iter()
-            .map(|&(si, r)| {
-                cx.src_vers
-                    .get(si as usize)
-                    .and_then(|v| v.get(r as usize))
-                    .copied()
-                    .unwrap_or((1, 0))
-            })
-            .collect();
         let path = cx.file("ids");
-        crate::idtable::write(&**cx.storage, &path, &ids, &vers)?;
+        #[cfg(test)]
+        if crate::index::legacy_layout(cx.base) {
+            let mut curs: Vec<_> = cx.sources.iter().map(|s| s.seg.idt.cursor()).collect();
+            let mut ids: Vec<Box<str>> = Vec::with_capacity(cx.gather.len());
+            let mut vers = Vec::with_capacity(cx.gather.len());
+            for &(si, r) in cx.gather {
+                ids.push(String::from_utf8_lossy(curs[si as usize].get(r)).into());
+                vers.push(cx.sources[si as usize].seg.idt.ver(r));
+            }
+            crate::idtable::write_v1(&**cx.storage, &path, &ids, &vers)?;
+            return Ok(PartOut {
+                idt: Some(IdTable::open(cx.storage.clone(), &path)?),
+                ..PartOut::default()
+            });
+        }
+        let mut w = crate::idtable::IdWriter::create(&**cx.storage, &path, cx.gather.len())?;
+        // a version 1 file is read whole once (a read per row would cost a syscall each)
+        let mut old: Vec<Option<(Vec<Box<str>>, Vec<(u64, u64)>)>> = Vec::with_capacity(cx.sources.len());
+        for s in cx.sources {
+            old.push(match &s.seg.idt {
+                IdTable::File(_) => Some((s.seg.idt.all_ids()?, s.seg.idt.all_vers()?)),
+                _ => None,
+            });
+        }
+        let mut curs: Vec<_> = cx.sources.iter().map(|s| s.seg.idt.cursor()).collect();
+        for &(si, r) in cx.gather {
+            let si = si as usize;
+            match &old[si] {
+                Some((ids, vers)) => {
+                    let id = ids.get(r as usize).map_or(&b""[..], |s| s.as_bytes());
+                    let (v, q) = vers.get(r as usize).copied().unwrap_or((1, 0));
+                    w.push(id, v, q)?;
+                }
+                None => {
+                    let (v, q) = cx.sources[si].seg.idt.ver(r);
+                    w.push(curs[si].get(r), v, q)?;
+                }
+            }
+        }
+        w.finish()?;
         Ok(PartOut {
             idt: Some(IdTable::open(cx.storage.clone(), &path)?),
             ..PartOut::default()
