@@ -4922,6 +4922,12 @@ impl Index {
         self.merge_some(shard_id, allowed, MERGES_AT_ONCE)
     }
 
+    /// `merge_once` for the merge thread: `alone` — no other shard is merged at the same time, so this one
+    /// gets the merges the others would have run ([`MAX_MERGES_AT_ONCE`] side by side).
+    pub fn merge_background(&self, shard_id: u32, allowed: &(dyn Fn() -> bool + Sync), alone: bool) -> EsResult<bool> {
+        self.merge_some(shard_id, allowed, if alone { MAX_MERGES_AT_ONCE } else { MERGES_AT_ONCE })
+    }
+
     /// `merge_once` with up to `width` merges side by side.
     fn merge_some(&self, shard_id: u32, allowed: &dyn Fn() -> bool, width: usize) -> EsResult<bool> {
         let Some(shard) = self.shards.get(shard_id as usize) else {

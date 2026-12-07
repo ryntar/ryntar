@@ -576,22 +576,44 @@ fn main() {
             .spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
                     let list: Vec<_> = server.catalog.read().map(|c| c.indices.values().cloned().collect()).unwrap_or_default();
-                    let mut merged = false;
-                    for i in list {
-                        // a merge of an index deleted meanwhile is dropped, not published
-                        let exists = || server.catalog.read().is_ok_and(|c| c.indices.get(&i.name).is_some_and(|x| Arc::ptr_eq(x, &i)));
-                        for shard in 0..i.shard_count() {
-                            if stop.load(Ordering::Relaxed) || !exists() {
+                    // the shards over their budget now: two of them are merged side by side (two merges each);
+                    // a single one runs four merges. (One shard at a time fell behind a bulk load: its merges
+                    // were left to the force-merge at the end.)
+                    let due: Vec<(Arc<index::Index>, u32)> = list
+                        .iter()
+                        .flat_map(|i| (0..i.shard_count()).filter(|s| i.merge_wanted(*s)).map(|s| (i.clone(), s)))
+                        .collect();
+                    let alone = due.len() == 1;
+                    let next = std::sync::atomic::AtomicUsize::new(0);
+                    let merged = std::sync::atomic::AtomicBool::new(false);
+                    let work = || {
+                        while let Some((i, shard)) = due.get(next.fetch_add(1, Ordering::SeqCst)) {
+                            // a merge of an index deleted meanwhile is dropped, not published
+                            let exists = || server.catalog.read().is_ok_and(|c| c.indices.get(&i.name).is_some_and(|x| Arc::ptr_eq(x, i)));
+                            if stop.load(Ordering::Relaxed) {
                                 break;
                             }
-                            match i.merge_once(shard, &exists) {
-                                Ok(m) => merged |= m,
+                            if !exists() {
+                                continue;
+                            }
+                            match i.merge_background(*shard, &exists, alone) {
+                                Ok(m) => {
+                                    merged.fetch_or(m, Ordering::Relaxed);
+                                }
                                 Err(e) => cdb_common::log!(Module::Ingest, Level::Warn, "background merge failed"; index = i.name.as_str(), error = e.reason.as_str()),
                             }
                         }
+                    };
+                    if due.len() > 1 {
+                        std::thread::scope(|sc| {
+                            sc.spawn(work);
+                            work();
+                        });
+                    } else {
+                        work();
                     }
-                    // one merge at a time; the next one starts at once while shards are over their budget
-                    if !merged {
+                    // the next round starts at once while shards are over their budget
+                    if !merged.load(Ordering::Relaxed) {
                         std::thread::sleep(merge_policy::IDLE);
                     }
                 }
