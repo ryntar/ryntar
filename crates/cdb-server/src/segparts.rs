@@ -984,7 +984,8 @@ mod tests {
             }
             // the meta file comes after the parts
             assert!(!cx.storage.exists(&cx.file("meta"))?, "meta before parts");
-            assert!(cx.storage.exists(&cx.file("seg"))? && cx.storage.exists(&cx.file("src"))?);
+            // (`_source` is written beside the parts at a flush: its file may not be there yet)
+            assert!(cx.storage.exists(&cx.file("seg"))?);
             let tokens: Vec<u64> = cx.order.iter().map(|&i| fnv(&cx.docs[i].source)).collect();
             assert_eq!(tokens.len(), cx.rows as usize);
             write_file(&**cx.storage, &cx.file("dmy"), &tokens)?;

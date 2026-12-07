@@ -2506,6 +2506,7 @@ impl Server {
             });
         let mut out = Vec::new();
         for i in list {
+            i.note_search();
             for s in &i.shards {
                 if only.as_ref().is_some_and(|o| !o.contains(&s.id)) {
                     continue;

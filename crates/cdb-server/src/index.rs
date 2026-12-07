@@ -1467,6 +1467,68 @@ fn inflight_cap() -> usize {
     rayon::current_num_threads().max(4)
 }
 
+/// Threads of the pool one segment build runs in (`RYNTAR_BUILD_THREADS`).
+fn build_threads() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| env_count("RYNTAR_BUILD_THREADS").unwrap_or(3))
+}
+
+fn env_count(name: &str) -> Option<usize> {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).filter(|n| *n > 0)
+}
+/// Idle build pools kept for the next builds.
+static BUILD_POOLS: Mutex<Vec<rayon::ThreadPool>> = Mutex::new(Vec::new());
+
+/// Runs a segment build in a small thread pool of its own. In a pool shared by the builds (and the merges) a
+/// worker that waits for a part of its build takes up parts of other builds meanwhile, and they wait in turn:
+/// under a steady bulk stream the first build of a worker stayed under the later ones until the stream paused,
+/// its batch held in memory and unpublished all that time.
+fn in_build_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    // builds at once (`RYNTAR_BUILD_SLOTS`): each holds the term maps of its text fields in memory
+    let slots = BUILD_SLOTS.get_or_init(|| {
+        let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+        // (measured on pmc, 10 cores: 4 builds at once load in 239 s with a peak footprint of 4.4 GB, 6 in
+        // 207 s with 5.2 GB, unbounded in 201 s with 8.5 GB)
+        let n = env_count("RYNTAR_BUILD_SLOTS").unwrap_or((cores * 3).div_ceil(5).max(2));
+        (Mutex::new(n), std::sync::Condvar::new())
+    });
+    {
+        let mut free = slots.0.lock().unwrap_or_else(|p| p.into_inner());
+        while *free == 0 {
+            free = slots.1.wait(free).unwrap_or_else(|p| p.into_inner());
+        }
+        *free -= 1;
+    }
+    struct Slot<'a>(&'a (Mutex<usize>, std::sync::Condvar));
+    impl Drop for Slot<'_> {
+        fn drop(&mut self) {
+            *self.0 .0.lock().unwrap_or_else(|p| p.into_inner()) += 1;
+            self.0 .1.notify_one();
+        }
+    }
+    let _slot = Slot(slots);
+    let cached = BUILD_POOLS.lock().ok().and_then(|mut p| p.pop());
+    let pool = match cached {
+        Some(p) => p,
+        None => match rayon::ThreadPoolBuilder::new()
+            .num_threads(build_threads())
+            .thread_name(|i| format!("build-{i}"))
+            .build()
+        {
+            Ok(p) => p,
+            // no threads to be had: in the caller's
+            Err(_) => return f(),
+        },
+    };
+    let out = pool.install(f);
+    if let Ok(mut p) = BUILD_POOLS.lock() {
+        p.push(pool);
+    }
+    out
+}
+/// Segment builds that may start now (see `in_build_pool`).
+static BUILD_SLOTS: std::sync::OnceLock<(Mutex<usize>, std::sync::Condvar)> = std::sync::OnceLock::new();
+
 /// Another batch of this shard may be written out without the lock now: batches being written out hold memory
 /// too, at most twice the indexing buffer budget of the node.
 fn inflight_room(w: &ShardWrite) -> bool {
@@ -1474,6 +1536,8 @@ fn inflight_room(w: &ShardWrite) -> bool {
         && INFLIGHT_TOTAL.load(Ordering::Relaxed) < inflight_cap()
         && INFLIGHT_BYTES.load(Ordering::Relaxed) / 2 < PENDING_BUDGET.load(Ordering::Relaxed)
 }
+/// An index not searched for this long is search-idle (`Index::search_idle`): 30 s, as in Elasticsearch.
+const SEARCH_IDLE_MS: u64 = 30_000;
 /// A refresh writes a buffer of less than this under the shard lock (see `refresh_shard`).
 const REFRESH_LOCKED_BYTES: usize = 4 << 20;
 
@@ -1485,8 +1549,8 @@ pub static PENDING_BUDGET: AtomicUsize = AtomicUsize::new(usize::MAX);
 /// (Batches being written out are not counted against the budget here: writing out the buffer early does not
 /// free them, it only makes small segments; [`inflight_room`] bounds them.)
 fn over_pending_budget(w: &ShardWrite) -> bool {
-    w.pending_bytes >= FLUSH_BYTES
-        || (w.pending_bytes >= 4 << 20
+    w.pending_bytes >= w.flush_bytes
+        || (w.pending_bytes >= (4 << 20).min(w.flush_bytes)
             && PENDING_TOTAL
                 .load(Ordering::Relaxed)
                 .saturating_sub(INFLIGHT_BYTES.load(Ordering::Relaxed))
@@ -1577,6 +1641,10 @@ pub struct ShardWrite {
     /// segments flushed from the buffer but not yet published (become visible on refresh)
     flushed: Vec<SegState>,
     pending_deletes: Vec<(u64, u32)>,
+    /// queued deletes of rows whose document was written again: the seq_no of the write that replaced the row.
+    /// A refresh that publishes while that write is still buffered keeps the delete back (the document would
+    /// vanish from search between the two refreshes otherwise).
+    replaced_by: HashMap<(u64, u32), u64>,
     ids: HashMap<Box<str>, IdEntry>,
     next_seq: u64,
     dirty: bool,
@@ -1585,7 +1653,13 @@ pub struct ShardWrite {
     base: u32,
     /// batches taken from the buffer and being built into a segment without the lock: (first number, documents,
     /// their share of PENDING_TOTAL)
-    inflight: Vec<(u32, Arc<Vec<PendingDoc>>, usize)>,
+    inflight: Vec<(u32, Arc<Vec<PendingDoc>>, usize, u64)>,
+    /// batches taken from the buffer so far: the last one's serial (the fourth field of `inflight`)
+    batches_taken: u64,
+    /// batches that could not be written out and went back into the buffer
+    build_failures: u64,
+    /// the buffer size at which it is written out ([`FLUSH_BYTES`]; tests lower it)
+    flush_bytes: usize,
 }
 
 impl ShardWrite {
@@ -1596,8 +1670,8 @@ impl ShardWrite {
         }
         self.inflight
             .iter()
-            .find(|(start, b, _)| n >= *start && ((n - start) as usize) < b.len())
-            .map(|(start, b, _)| &b[(n - start) as usize])
+            .find(|(start, b, _, _)| n >= *start && ((n - start) as usize) < b.len())
+            .map(|(start, b, _, _)| &b[(n - start) as usize])
     }
 
     /// The number the next buffered document gets.
@@ -1671,6 +1745,8 @@ pub struct Index {
     cache: Arc<BlockCache>,
     /// Time of the last refresh (for refresh_interval).
     pub last_refresh: Mutex<std::time::Instant>,
+    /// when the index was last searched (or created), in milliseconds since the epoch: see `search_idle`
+    last_search: AtomicU64,
     /// The index has, or has had, a `dense_vector` field with values: `_source` is then looked at for
     /// vectors before it is returned (see `vectors::hit_source`). Never reset.
     pub has_vectors: std::sync::atomic::AtomicBool,
@@ -1688,6 +1764,8 @@ struct Batch {
     bytes: usize,
     /// the documents that were the live version of their `_id` when it was taken
     live: Vec<usize>,
+    /// its number among the batches taken from the shard
+    serial: u64,
 }
 
 pub enum OpResult {
@@ -1982,6 +2060,10 @@ impl Index {
                     accounted: 0,
                     flushed: Vec::new(),
                     pending_deletes: Vec::new(),
+                    replaced_by: HashMap::new(),
+                    batches_taken: 0,
+                    build_failures: 0,
+                    flush_bytes: FLUSH_BYTES,
                     ids: HashMap::new(),
                     next_seq: 0,
                     dirty: false,
@@ -2005,9 +2087,18 @@ impl Index {
             storage,
             cache,
             last_refresh: Mutex::new(std::time::Instant::now()),
+            last_search: AtomicU64::new(crate::util::now_ms() as u64),
             has_vectors: std::sync::atomic::AtomicBool::new(has_vectors),
             this: std::sync::OnceLock::new(),
         })
+    }
+
+    /// The buffer size at which the shards write their buffer out (tests: small batches).
+    #[cfg(test)]
+    pub(crate) fn set_flush_bytes(&self, n: usize) {
+        for sh in &self.shards {
+            sh.write.lock().unwrap().flush_bytes = n;
+        }
     }
 
     /// The index behind an `Arc`, knowing it (see `this`).
@@ -3315,7 +3406,7 @@ impl Index {
                 if over_pending_budget(&w) {
                     self.flush_locked(&mut w, shard.id)?;
                 }
-            } else if w.pending_bytes >= 2 * FLUSH_BYTES {
+            } else if w.pending_bytes >= 2 * w.flush_bytes {
                 // batches are still being written and the buffer filled again: wait for one of them, then write
                 // this one out the same way (the other writers of the shard go on filling the buffer meanwhile)
                 drop(w);
@@ -3373,6 +3464,7 @@ impl Index {
         }) = prev
         {
             w.pending_deletes.push((s, r));
+            w.replaced_by.insert((s, r), seq_no);
         }
         // (a previous version still in the buffer is skipped when the buffer is written out: checked by ids)
         let pi = w.next_pending();
@@ -3537,6 +3629,49 @@ impl Index {
         Ok(None)
     }
 
+    /// No search has read the index for [`SEARCH_IDLE_MS`] and its `refresh_interval` is the default: as in
+    /// Elasticsearch (`index.search.idle.after`) the scheduled refreshes then stop writing the buffers out, and
+    /// the next search refreshes first. (An index that is only written to, a bulk load, would otherwise write a
+    /// small segment per shard every second.)
+    fn search_idle(&self) -> bool {
+        let last = self.last_search.load(Ordering::Relaxed);
+        (crate::util::now_ms() as u64).saturating_sub(last) > SEARCH_IDLE_MS
+            && self.settings.read().is_ok_and(|s| s.refresh_interval.is_none())
+    }
+
+    /// A search is about to read the index: an index that was search-idle is refreshed first.
+    pub fn note_search(&self) {
+        let idle = self.search_idle();
+        self.last_search.store(crate::util::now_ms() as u64, Ordering::Relaxed);
+        if idle {
+            if let Err(e) = self.refresh() {
+                cdb_common::log!(cdb_common::log::Module::Ingest, cdb_common::log::Level::Warn, "refresh of a search-idle index failed"; index = self.name.as_str(), error = e.reason.as_str());
+            }
+        }
+    }
+
+    /// The refresh of the `refresh_interval` timer. A search-idle index only publishes the segments its shards
+    /// have written out by themselves (they can be merged, and their buffers' memory is accounted for by the
+    /// flushes); once in [`SEARCH_IDLE_MS`] it is refreshed in full all the same, for the readers that do not
+    /// announce themselves through `note_search`.
+    pub fn refresh_scheduled(&self) -> EsResult<()> {
+        if !self.search_idle()
+            || self.last_refresh.lock().is_ok_and(|t| t.elapsed().as_millis() as u64 > SEARCH_IDLE_MS)
+        {
+            return self.refresh();
+        }
+        for shard in &self.shards {
+            let mut w = shard
+                .write
+                .lock()
+                .map_err(|_| EsError::new(500, "exception", "shard lock"))?;
+            if !w.flushed.is_empty() {
+                self.publish_locked(shard, &mut w)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Publish buffered changes of all shards (refresh).
     pub fn refresh(&self) -> EsResult<()> {
         // the shards side by side: a shard's build is partly sequential (the term maps of a text field)
@@ -3644,7 +3779,9 @@ impl Index {
                 matches!(w.ids.get(pending[i].id.as_str()), Some(IdEntry { loc: Some(Loc::Pending(j)), .. }) if *j as usize == start as usize + i)
             })
             .collect();
-        w.inflight.push((start, pending.clone(), bytes));
+        w.batches_taken += 1;
+        let serial = w.batches_taken;
+        w.inflight.push((start, pending.clone(), bytes, serial));
         INFLIGHT_TOTAL.fetch_add(1, Ordering::Relaxed);
         INFLIGHT_BYTES.fetch_add(bytes, Ordering::Relaxed);
         drop(w);
@@ -3653,6 +3790,7 @@ impl Index {
             docs: pending,
             bytes,
             live,
+            serial,
         }
     }
 
@@ -3663,6 +3801,7 @@ impl Index {
             docs: pending,
             bytes,
             live,
+            serial: _,
         } = batch;
         let built = if live.is_empty() {
             Ok(None)
@@ -3675,11 +3814,12 @@ impl Index {
             .write
             .lock()
             .map_err(|_| EsError::new(500, "exception", "shard lock"))?;
-        w.inflight.retain(|(s, _, _)| *s != start);
+        w.inflight.retain(|(s, _, _, _)| *s != start);
         INFLIGHT_TOTAL.fetch_sub(1, Ordering::Relaxed);
         INFLIGHT_BYTES.fetch_sub(bytes, Ordering::Relaxed);
         PENDING_TOTAL.fetch_sub(bytes, Ordering::Relaxed);
         if built.is_err() {
+            w.build_failures += 1;
             // the segment could not be written: the batch goes back in front of the buffer
             let mut back: Vec<PendingDoc> = pending.iter().cloned().collect();
             if start + pending.len() as u32 == w.base {
@@ -3716,6 +3856,10 @@ impl Index {
                     } else {
                         // overwritten or deleted while the segment was built
                         w.pending_deletes.push((seg_id, row as u32));
+                        if let Some(IdEntry { loc: Some(Loc::Pending(_)), seq_no, .. }) = w.ids.get(p.id.as_str()) {
+                            let by = *seq_no;
+                            w.replaced_by.insert((seg_id, row as u32), by);
+                        }
                     }
                 }
                 w.flushed.push(SegState {
@@ -3735,11 +3879,56 @@ impl Index {
     /// Refresh of a single shard; returns the seq_no up to which operations went into segments, inclusive.
     pub fn refresh_shard_id(&self, id: u32) -> EsResult<u64> {
         let sh = &self.shards[id as usize];
-        self.refresh_shard(sh)?;
+        self.refresh_shard_settled(sh)?;
         Ok(sh.write.lock().map(|w| w.published_seq).unwrap_or(0))
     }
 
+    /// Refresh of a shard that does not wait for the writers to pause: everything acknowledged before the call
+    /// is published (the buffer is written out as a batch, and the batches being written out at the call are
+    /// waited for), while batches taken later go on and are published by a later refresh. Under a steady bulk
+    /// stream some batch is always in flight: waiting for none (`refresh_shard_settled`) never returned.
     fn refresh_shard(&self, shard: &Shard) -> EsResult<()> {
+        let lock = || shard.write.lock().map_err(|_| EsError::new(500, "exception", "shard lock"));
+        for _ in 0..3 {
+            let mut w = lock()?;
+            if !w.dirty {
+                return Ok(());
+            }
+            if w.base >= u32::MAX / 2 {
+                drop(w);
+                return self.refresh_shard_settled(shard);
+            }
+            if w.inflight.is_empty() && w.pending_bytes < REFRESH_LOCKED_BYTES {
+                // a small buffer and nothing in flight: written under the lock
+                self.flush_locked(&mut w, shard.id)?;
+                return self.publish_locked(shard, &mut w);
+            }
+            let failures = w.build_failures;
+            let mut upto = w.batches_taken;
+            if !w.pending.is_empty() {
+                let batch = Self::take_batch(w);
+                upto = batch.serial;
+                self.write_batch(shard, batch)?;
+                w = lock()?;
+            }
+            while w.inflight.iter().any(|(_, _, _, serial)| *serial <= upto) {
+                w = shard
+                    .settled
+                    .wait(w)
+                    .map_err(|_| EsError::new(500, "exception", "shard lock"))?;
+            }
+            if w.build_failures != failures {
+                // a batch taken before the call went back into the buffer: once more
+                continue;
+            }
+            return self.publish_locked(shard, &mut w);
+        }
+        Err(EsError::new(500, "exception", "refresh: batches of the shard could not be written out"))
+    }
+
+    /// Refresh of a shard once no batch is being written out: afterwards every operation up to the returned
+    /// `published_seq` is in the published segments and nothing is buffered (what a cluster publication needs).
+    fn refresh_shard_settled(&self, shard: &Shard) -> EsResult<()> {
         let w = shard.lock_settled()?;
         if !w.dirty {
             return Ok(());
@@ -3759,9 +3948,33 @@ impl Index {
         }
         let mut w = w;
         self.flush_locked(&mut w, shard.id)?;
+        self.publish_locked(shard, &mut w)
+    }
+
+    /// Publishes the segments written out so far (`flushed`) and the queued deletes. Documents still buffered or
+    /// in a batch being written out stay unpublished, and so do the deletes of the rows they replace.
+    fn publish_locked(&self, shard: &Shard, w: &mut ShardWrite) -> EsResult<()> {
+        // (with documents left unpublished this is the highest seq_no given out, not a bound below which
+        // everything is in segments: a restart must not give a seq_no out twice)
         let published = w.next_seq.saturating_sub(1);
         // (the buffered state is cleared only once the manifest is written: a storage error keeps it)
-        let deletes = w.pending_deletes.clone();
+        let unpublished: Option<std::collections::HashSet<u64>> =
+            (!w.replaced_by.is_empty() && (!w.inflight.is_empty() || !w.pending.is_empty())).then(|| {
+                w.inflight
+                    .iter()
+                    .flat_map(|(_, b, _, _)| b.iter())
+                    .chain(w.pending.iter())
+                    .map(|p| p.seq_no)
+                    .collect()
+            });
+        let (kept, deletes): (Vec<(u64, u32)>, Vec<(u64, u32)>) = match &unpublished {
+            Some(u) => w
+                .pending_deletes
+                .iter()
+                .copied()
+                .partition(|d| w.replaced_by.get(d).is_some_and(|by| u.contains(by))),
+            None => (Vec::new(), w.pending_deletes.clone()),
+        };
         let cur = shard.snapshot();
         let mut segs = cur.segs.clone();
         // (batches written out side by side are installed as they finish: in the order they were taken)
@@ -3783,9 +3996,15 @@ impl Index {
         // manifest — before swapping the snapshot: deleting old files (segment Drop) does not get ahead of it
         self.write_local_manifest(shard.id, &segs, published)?;
         w.published_seq = published;
-        w.pending_deletes.clear();
+        if kept.is_empty() {
+            w.replaced_by.clear();
+        } else {
+            let k: std::collections::HashSet<(u64, u32)> = kept.iter().copied().collect();
+            w.replaced_by.retain(|d, _| k.contains(d));
+        }
+        w.pending_deletes = kept;
         w.flushed.clear();
-        w.dirty = false;
+        w.dirty = !(w.inflight.is_empty() && w.pending.is_empty() && w.pending_deletes.is_empty());
         let snap = Arc::new(ShardSnapshot::new(segs, cur.version + 1));
         *shard
             .snap
@@ -4195,6 +4414,10 @@ impl Index {
 
     /// Build a segment from documents. Returns the segment and the row order (document number in the input).
     fn build_segment(&self, shard: u32, seg_id: u64, docs: Vec<&PendingDoc>) -> EsResult<(Seg, Vec<usize>)> {
+        in_build_pool(|| self.build_segment_here(shard, seg_id, docs))
+    }
+
+    fn build_segment_here(&self, shard: u32, seg_id: u64, docs: Vec<&PendingDoc>) -> EsResult<(Seg, Vec<usize>)> {
         let order = self.sort_order(&docs);
         let base = format!("{}/{shard}/seg-{seg_id:08}", self.uuid);
         // the nested objects of the documents go to tables of their own, in the order of the rows
@@ -4627,8 +4850,12 @@ impl Index {
                     }
                 }
             }
-            for d in w.pending_deletes.iter_mut() {
+            let wr = &mut *w;
+            for d in wr.pending_deletes.iter_mut() {
                 if let Some(new_row) = moved.get(d) {
+                    if let Some(by) = wr.replaced_by.remove(d) {
+                        wr.replaced_by.insert((seg_id, *new_row), by);
+                    }
                     *d = (seg_id, *new_row);
                 }
             }
@@ -4700,6 +4927,12 @@ impl Index {
     /// index still exists; in a cluster: the copy is still the primary). Returns whether segments were merged.
     pub fn merge_once(&self, shard_id: u32, allowed: &dyn Fn() -> bool) -> EsResult<bool> {
         self.merge_some(shard_id, allowed, MERGES_AT_ONCE)
+    }
+
+    /// `merge_once` for the merge thread: `alone` — no other shard is merged at the same time, so this one
+    /// gets the merges the others would have run ([`MAX_MERGES_AT_ONCE`] side by side).
+    pub fn merge_background(&self, shard_id: u32, allowed: &(dyn Fn() -> bool + Sync), alone: bool) -> EsResult<bool> {
+        self.merge_some(shard_id, allowed, if alone { MAX_MERGES_AT_ONCE } else { MERGES_AT_ONCE })
     }
 
     /// `merge_once` with up to `width` merges side by side.
@@ -5148,6 +5381,172 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn plain_index(name: &str) -> (Arc<Index>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("ryntar-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let storage: Arc<dyn Storage> = Arc::new(LocalFs::new(&dir).expect("fs"));
+        let budget = cdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
+        let cache = BlockCache::new(16 << 20, budget);
+        let mapping = Mapping::from_json(&serde_json::json!({"properties": {"k": {"type": "keyword"}}})).expect("mapping");
+        let settings =
+            Settings::parse(&serde_json::json!({"index": {"number_of_shards": 1}}), name.into(), 0).expect("settings");
+        (Index::new(name, settings, mapping, storage, cache).expect("index").into_shared(), dir)
+    }
+
+    fn put_k(index: &Index, id: &str, k: &str) {
+        let doc = serde_json::json!({ "k": k });
+        let parsed = index.parse_doc(&doc).expect("parse");
+        index
+            .index_doc(id.to_string(), Arc::from(doc.to_string().into_bytes()), parsed, false, None)
+            .expect("index");
+    }
+
+    /// The published version of a document (what a search sees), by its `k`.
+    fn published_k(index: &Index, id: &str) -> Option<String> {
+        let (src, _, _) = index.get_doc(id, None, false).expect("get")?;
+        let v: J = serde_json::from_slice(&src).expect("json");
+        Some(v["k"].as_str().unwrap_or_default().to_string())
+    }
+
+    /// An explicit refresh publishes what was acknowledged before it while other threads keep bulking (some
+    /// batch of the shard is being written out all the time): it used to wait for the stream to pause.
+    #[test]
+    fn refresh_publishes_under_a_steady_bulk_stream() {
+        let (index, dir) = plain_index("steady");
+        index.set_flush_bytes(16 << 10);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writers: Vec<_> = (0..4)
+            .map(|t| {
+                let (index, stop) = (index.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    let mut n = 0u64;
+                    while !stop.load(Ordering::Relaxed) {
+                        let docs: Vec<NewDoc> = (0..200)
+                            .map(|_| {
+                                n += 1;
+                                let doc = serde_json::json!({ "k": format!("w{t}-{n}") });
+                                NewDoc {
+                                    id: format!("w{t}-{n}"),
+                                    source: Arc::from(doc.to_string().into_bytes()),
+                                    doc: index.parse_doc(&doc).expect("parse"),
+                                    create: false,
+                                    if_seq: None,
+                                    auto_id: false,
+                                }
+                            })
+                            .collect();
+                        for r in index.index_docs(docs) {
+                            r.expect("bulk");
+                        }
+                    }
+                })
+            })
+            .collect();
+        // the stream is under way: batches are being written out
+        let t0 = std::time::Instant::now();
+        while index.shards[0].write.lock().unwrap().batches_taken < 8 {
+            assert!(t0.elapsed() < std::time::Duration::from_secs(60), "no batch was written out");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let mut seen = 0;
+        for round in 0..5 {
+            let id = format!("mine-{round}");
+            put_k(&index, &id, "x");
+            let (tx, rx) = std::sync::mpsc::channel();
+            let i2 = index.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(i2.refresh());
+            });
+            // (waiting for a pause of this stream took 15 s a refresh on average)
+            let r = rx.recv_timeout(std::time::Duration::from_secs(10));
+            if r.is_err() {
+                stop.store(true, Ordering::Relaxed);
+            }
+            r.expect("the refresh did not return while the bulk stream went on").expect("refresh");
+            assert_eq!(published_k(&index, &id).as_deref(), Some("x"), "{id} is published by the refresh");
+            let now = index.doc_count();
+            assert!(now > seen, "each refresh publishes more of the stream");
+            seen = now;
+        }
+        stop.store(true, Ordering::Relaxed);
+        for h in writers {
+            h.join().expect("writer");
+        }
+        index.refresh().expect("refresh");
+        let total: u64 = index.shards[0].write.lock().unwrap().next_seq;
+        assert_eq!(index.doc_count(), total, "every document is published once the stream stopped");
+        drop(index);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The timer's refresh of an index nobody searches publishes only what the shards wrote out themselves;
+    /// the search that comes next refreshes first.
+    #[test]
+    fn scheduled_refresh_of_a_search_idle_index() {
+        let (index, dir) = plain_index("idle");
+        put_k(&index, "a", "a1");
+        index.refresh_scheduled().expect("refresh");
+        assert_eq!(index.doc_count(), 1, "searched (created) a moment ago: a full refresh");
+        index.last_search.store(0, Ordering::Relaxed);
+        put_k(&index, "b", "b1");
+        index.refresh_scheduled().expect("refresh");
+        assert_eq!(index.doc_count(), 1, "idle: the buffer stays");
+        // a batch the shard wrote out by itself is published by the timer
+        let shard = &index.shards[0];
+        index.flush_unlocked(shard, shard.write.lock().unwrap()).expect("flush");
+        put_k(&index, "c", "c1");
+        index.refresh_scheduled().expect("refresh");
+        assert_eq!(index.doc_count(), 2);
+        index.note_search();
+        assert_eq!(index.doc_count(), 3, "the search refreshed first");
+        put_k(&index, "d", "d1");
+        index.refresh_scheduled().expect("refresh");
+        assert_eq!(index.doc_count(), 4, "searched a moment ago: a full refresh");
+        drop(index);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A publication while a batch is still being written out keeps back the delete of a row whose new version
+    /// is in that batch: the document is found in its old version meanwhile, not missing and not twice.
+    #[test]
+    fn publication_keeps_the_old_version_until_the_new_one_is_written_out() {
+        let (index, dir) = plain_index("heldback");
+        let shard = &index.shards[0];
+        put_k(&index, "a", "a1");
+        put_k(&index, "b", "b1");
+        index.refresh().expect("refresh");
+        put_k(&index, "a", "a2");
+        index.delete_doc_cas("b", None, None).expect("delete");
+        let batch = Index::take_batch(shard.write.lock().unwrap());
+        put_k(&index, "c", "c1");
+        {
+            let mut w = shard.write.lock().unwrap();
+            index.publish_locked(shard, &mut w).expect("publish");
+            assert!(w.dirty);
+        }
+        assert_eq!(published_k(&index, "a").as_deref(), Some("a1"));
+        assert_eq!(published_k(&index, "b"), None, "a delete is published at once");
+        assert_eq!(index.doc_count(), 1);
+        index.write_batch(shard, batch).expect("write");
+        // written again while its batch was written out: the row of `a2` goes when `a3` is published
+        put_k(&index, "a", "a3");
+        let batch = Index::take_batch(shard.write.lock().unwrap());
+        {
+            let mut w = shard.write.lock().unwrap();
+            index.publish_locked(shard, &mut w).expect("publish");
+        }
+        assert_eq!(published_k(&index, "a").as_deref(), Some("a2"));
+        assert_eq!(index.doc_count(), 1);
+        index.write_batch(shard, batch).expect("write");
+        index.refresh().expect("refresh");
+        assert_eq!(published_k(&index, "a").as_deref(), Some("a3"));
+        assert_eq!(published_k(&index, "c").as_deref(), Some("c1"));
+        assert_eq!(index.doc_count(), 2);
+        assert!(!shard.write.lock().unwrap().dirty);
+        drop(index);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn dates() {
         assert_eq!(parse_date_str("1970-01-01"), Some(0));
@@ -5405,7 +5804,7 @@ impl Index {
         self.shards[shard as usize]
             .write
             .lock()
-            .map(|w| w.pending.len() + w.inflight.iter().map(|(_, b, _)| b.len()).sum::<usize>())
+            .map(|w| w.pending.len() + w.inflight.iter().map(|(_, b, _, _)| b.len()).sum::<usize>())
             .unwrap_or(0)
     }
 
@@ -5421,6 +5820,7 @@ impl Index {
         w.sync_pending();
         w.flushed.clear();
         w.pending_deletes.clear();
+        w.replaced_by.clear();
         w.ids = HashMap::new();
         w.next_seq = 0;
         w.published_seq = 0;
@@ -5521,6 +5921,7 @@ impl Index {
         w.sync_pending();
         w.flushed.clear();
         w.pending_deletes.clear();
+        w.replaced_by.clear();
         w.ids = ids;
         w.next_seq = w.next_seq.max(upto.saturating_add(1));
         for (k, e) in tomb {
@@ -5540,6 +5941,7 @@ impl Index {
             }) = lookup_in(&w.ids, states.iter(), p.id.as_str())
             {
                 w.pending_deletes.push((s, r));
+                w.replaced_by.insert((s, r), p.seq_no);
             }
             let i = w.next_pending();
             w.ids.insert(
@@ -5604,6 +6006,7 @@ impl Index {
                 }) = prev
                 {
                     w.pending_deletes.push((s, r));
+                    w.replaced_by.insert((s, r), *seq_no);
                 }
                 let pi = w.next_pending();
                 w.pending_bytes += source.len() + 96 + doc.vals.len() * 48;
