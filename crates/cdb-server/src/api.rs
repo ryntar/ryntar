@@ -472,13 +472,7 @@ impl Server {
                 .map_err(|e| EsError::new(500, "corrupt_state_exception", e.to_string()))?;
             let mapping: Mapping = serde_json::from_value(d["mapping"].clone())
                 .map_err(|e| EsError::new(500, "corrupt_state_exception", e.to_string()))?;
-            let idx = Arc::new(Index::new(
-                n,
-                settings,
-                mapping,
-                self.storage.clone(),
-                self.cache.clone(),
-            )?);
+            let idx = Index::new(n, settings, mapping, self.storage.clone(), self.cache.clone())?.into_shared();
             idx.load_local()?;
             cat.indices.insert(n.clone(), idx);
         }
@@ -1201,13 +1195,7 @@ impl Server {
                 settings.total_fields_limit
             )));
         }
-        let idx = Arc::new(Index::new(
-            name,
-            settings,
-            mapping,
-            self.storage.clone(),
-            self.cache.clone(),
-        )?);
+        let idx = Index::new(name, settings, mapping, self.storage.clone(), self.cache.clone())?.into_shared();
         if let Some(a) = body.get("aliases").and_then(|x| x.as_object()) {
             for (an, f) in a.iter().filter_map(|(an, ad)| Some((an, ad.get("filter")?))) {
                 check_alias_filter(an, f)?;
