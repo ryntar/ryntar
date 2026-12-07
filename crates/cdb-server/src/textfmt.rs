@@ -57,6 +57,39 @@ pub fn put_vint(out: &mut Vec<u8>, mut v: u64) {
 
 /// Reads a vint at `*i` (advanced past it); `None` past the end of `b` or on an overlong encoding.
 #[inline]
+/// Moves `i` past `n` varints of `b` without decoding them (eight bytes at a time: a varint ends at each byte
+/// below 0x80); `None` if `b` ends first.
+pub fn skip_vints(b: &[u8], i: &mut usize, mut n: u64) -> Option<()> {
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    let mut at = *i;
+    while n > 0 {
+        if let Some(w) = b.get(at..at + 8) {
+            let w = u64::from_le_bytes(w.try_into().ok()?);
+            // a set bit 7 of a byte here marks the last byte of a varint
+            let ends = !w & HIGH;
+            let k = ends.count_ones() as u64;
+            if k < n {
+                n -= k;
+                at += 8;
+                continue;
+            }
+            // the n-th end within this word
+            let mut m = ends;
+            for _ in 1..n {
+                m &= m - 1;
+            }
+            at += (m.trailing_zeros() / 8) as usize + 1;
+            break;
+        }
+        if *b.get(at)? < 0x80 {
+            n -= 1;
+        }
+        at += 1;
+    }
+    *i = at;
+    Some(())
+}
+
 pub fn get_vint(b: &[u8], i: &mut usize) -> Option<u64> {
     let mut v = 0u64;
     let mut shift = 0u32;
@@ -1061,9 +1094,7 @@ impl<'a> PostingsCursor<'a> {
             self.pos_i = self.i;
         }
         while self.pos_i < self.i {
-            for _ in 0..self.freqs[self.pos_i] {
-                get_vint(b, &mut self.pos_at).ok_or_else(bad)?;
-            }
+            skip_vints(b, &mut self.pos_at, self.freqs[self.pos_i] as u64).ok_or_else(bad)?;
             self.pos_i += 1;
         }
         self.last_pos_at = self.pos_at;
@@ -1089,15 +1120,11 @@ impl<'a> PostingsCursor<'a> {
             self.pos_i = self.i;
         }
         while self.pos_i < self.i {
-            for _ in 0..self.freqs[self.pos_i] {
-                get_vint(b, &mut self.pos_at).ok_or_else(bad)?;
-            }
+            skip_vints(b, &mut self.pos_at, self.freqs[self.pos_i] as u64).ok_or_else(bad)?;
             self.pos_i += 1;
         }
         let start = self.pos_at;
-        for _ in 0..self.freqs[self.i] {
-            get_vint(b, &mut self.pos_at).ok_or_else(bad)?;
-        }
+        skip_vints(b, &mut self.pos_at, self.freqs[self.i] as u64).ok_or_else(bad)?;
         self.last_pos_at = start;
         self.pos_i += 1;
         Ok(&b[start..self.pos_at])
@@ -1130,5 +1157,38 @@ impl<'a> PostingsCursor<'a> {
             self.i = self.n - 1;
             self.next();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skip_vints_lands_where_decoding_does() {
+        let mut b = Vec::new();
+        let vals: Vec<u64> = (0..500u64).map(|i| (i * 7919) % (1 << (i % 30))).collect();
+        for &v in &vals {
+            put_vint(&mut b, v);
+        }
+        for start in [0usize, 1, 3, 17, 100] {
+            for n in [0u64, 1, 2, 7, 8, 9, 63, 200] {
+                if start + n as usize > vals.len() {
+                    continue;
+                }
+                let mut want = 0usize;
+                for _ in 0..start {
+                    get_vint(&b, &mut want).unwrap();
+                }
+                let mut got = want;
+                for _ in 0..n {
+                    get_vint(&b, &mut want).unwrap();
+                }
+                skip_vints(&b, &mut got, n).unwrap();
+                assert_eq!(got, want, "start {start}, n {n}");
+            }
+        }
+        let mut at = 0;
+        assert!(skip_vints(&b, &mut at, vals.len() as u64 + 1).is_none());
     }
 }
