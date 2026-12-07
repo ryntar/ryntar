@@ -1371,9 +1371,29 @@ impl<'a> VecWriter<'a> {
 
     /// Builds the graph of a field just added (fields without a graph type, or with few vectors, have none).
     fn add_graph(&mut self, buf: &FieldBuf, params: Option<hnsw::Params>, sim: Option<Sim>, threads: usize) {
-        let (Some(params), Some(sim)) = (params, sim) else { return };
+        if let Some(bytes) = graph_bytes(buf, params, sim, threads) {
+            self.graphs.push((buf.col, bytes));
+        }
+    }
+
+    fn finish(self) -> EsResult<Vec<VecDir>> {
+        if let Some(w) = self.w {
+            w.finish()?;
+        }
+        if !self.graphs.is_empty() {
+            write_graphs(self.storage, &self.path.replace(".vec", ".vgr"), &self.graphs)?;
+        }
+        Ok(self.dirs)
+    }
+}
+
+/// The encoded graph of a field (`None` — no graph type, or few vectors): the scale of the int8 form of float
+/// vectors (0 for others), then the graph.
+fn graph_bytes(buf: &FieldBuf, params: Option<hnsw::Params>, sim: Option<Sim>, threads: usize) -> Option<Vec<u8>> {
+    {
+        let (Some(params), Some(sim)) = (params, sim) else { return None };
         if buf.rows.len() < GRAPH_MIN {
-            return;
+            return None;
         }
         let (i8s, scale, sim) = match buf.elem {
             // float vectors: the graph is built and searched on their int8 form
@@ -1392,29 +1412,65 @@ impl<'a> VecWriter<'a> {
         let graph = hnsw::build(&space, params, threads);
         let mut bytes = scale.to_le_bytes().to_vec();
         graph.encode(&mut bytes);
-        self.graphs.push((buf.col, bytes));
+        Some(bytes)
     }
+}
 
-    fn finish(self) -> EsResult<Vec<VecDir>> {
-        if let Some(w) = self.w {
-            w.finish()?;
+/// The graphs of a new segment, built after it: (storage, base path, per field its vectors, graph parameters
+/// and similarity).
+type GraphJob = (
+    Arc<dyn Storage>,
+    String,
+    Vec<(FieldBuf, Option<hnsw::Params>, Option<Sim>)>,
+);
+
+/// Graphs of flushed segments are built by one background thread, oldest first, and appear as `{base}.vgr`
+/// when done: a flush (and a refresh waiting for it) does not wait for them, and until then the segment is
+/// scanned exactly. A segment merged away in the meantime is skipped (its vector file is gone).
+static GRAPH_JOBS: std::sync::LazyLock<Mutex<std::sync::mpsc::Sender<GraphJob>>> = std::sync::LazyLock::new(|| {
+    let (tx, rx) = std::sync::mpsc::channel::<GraphJob>();
+    let _ = std::thread::Builder::new().name("vector-graphs".into()).spawn(move || {
+        for (storage, base, fields) in rx {
+            let vec = format!("{base}.vec");
+            if !storage.exists(&vec).unwrap_or(false) {
+                continue;
+            }
+            let graphs: Vec<(u32, Vec<u8>)> = fields
+                .iter()
+                .filter_map(|(buf, params, sim)| graph_bytes(buf, *params, *sim, FLUSH_THREADS).map(|g| (buf.col, g)))
+                .collect();
+            if graphs.is_empty() {
+                continue;
+            }
+            let (tmp, path) = (format!("{base}.vgr.tmp"), format!("{base}.vgr"));
+            if write_graphs(&*storage, &tmp, &graphs).is_err() || storage.rename(&tmp, &path).is_err() {
+                let _ = storage.delete(&tmp);
+                continue;
+            }
+            // (the segment went while its graph was built: the file goes too)
+            if !storage.exists(&vec).unwrap_or(true) {
+                let _ = storage.delete(&path);
+            }
         }
-        if !self.graphs.is_empty() {
-            write_graphs(self.storage, &self.path.replace(".vec", ".vgr"), &self.graphs)?;
-        }
-        Ok(self.dirs)
-    }
+    });
+    Mutex::new(tx)
+});
+
+/// Whether a field of a segment is to have a graph (one may still be on its way, see [`GRAPH_JOBS`]).
+pub fn graph_expected(d: &VecDir) -> bool {
+    d.count as usize >= GRAPH_MIN
 }
 
 /// Writes the vectors of a segment built from documents. `fields` — per vector field its column, element
 /// type and the values of the rows.
 pub fn write_built(
-    storage: &dyn Storage,
+    storage: &Arc<dyn Storage>,
     base: &str,
     rows: usize,
     fields: &[(&FieldDef, &Vec<Option<&Val>>)],
 ) -> EsResult<Vec<VecDir>> {
-    let mut w = VecWriter::new(storage, base);
+    let mut w = VecWriter::new(&**storage, base);
+    let mut later = Vec::new();
     for (def, vals) in fields {
         let FType::DenseVector(spec) = &def.ty else { continue };
         // (the shape of the first vector stands in for dimensions the mapping copy does not have yet)
@@ -1435,9 +1491,18 @@ pub fn write_built(
             }
         }
         w.add(&buf, rows)?;
-        w.add_graph(&buf, graph_params(def), spec.sim, FLUSH_THREADS);
+        let params = graph_params(def);
+        if params.is_some() && buf.rows.len() >= GRAPH_MIN {
+            later.push((buf, params, spec.sim));
+        }
     }
-    w.finish()
+    let dirs = w.finish()?;
+    if !later.is_empty() {
+        if let Ok(tx) = GRAPH_JOBS.lock() {
+            let _ = tx.send((storage.clone(), base.to_string(), later));
+        }
+    }
+    Ok(dirs)
 }
 
 /// Writes the vectors of a merged segment: `rows` — (input segment, row) of every row of the new one.
@@ -2106,6 +2171,7 @@ fn graph_scores(
     q: &QueryVec,
     ef: usize,
     allowed: Option<&RoaringBitmap>,
+    floor: Option<&hnsw::Floor>,
     mut emit: impl FnMut(u32, f32),
 ) -> Option<u64> {
     let graph = vg.graph.as_ref()?;
@@ -2123,16 +2189,18 @@ fn graph_scores(
         }
     };
     let w = col.width;
-    // float vectors: the graph is searched on their int8 form, with the query in the same form
+    // float vectors: the graph is searched on their int8 form, with the query in the same form; similarities
+    // are brought back to the floats' scale (segments have scales of their own, the floor is shared)
     let qq: Vec<i8>;
     let (qsim, fetch): (Box<dyn Fn(u32) -> f32 + '_>, Box<dyn Fn(u32) + '_>) = match (&vg.quant, q) {
         (Some((scale, data)), QueryVec::F32(qf)) if qf.len() == w && data.len() == col.count * w => {
             qq = quantize_with(qf, *scale);
+            let inv = 1.0 / (scale * scale);
             let v = move |o: u32| &data[o as usize * w..(o as usize + 1) * w];
             let fetch = Box::new(move |o: u32| fetch_lines(data[o as usize * w..].as_ptr() as *const u8, w));
             match quantized_sim(sim) {
-                Sim::L2Norm => (Box::new(move |o| -(square_distance_i8(&qq, v(o)) as f32)), fetch),
-                _ => (Box::new(move |o| dot_i8(&qq, v(o)) as f32), fetch),
+                Sim::L2Norm => (Box::new(move |o| -(square_distance_i8(&qq, v(o)) as f32) * inv), fetch),
+                _ => (Box::new(move |o| dot_i8(&qq, v(o)) as f32 * inv), fetch),
             }
         }
         _ => (graph_sim(col, sim, q)?, Box::new(|_| {})),
@@ -2146,6 +2214,7 @@ fn graph_scores(
         ef,
         accept.as_ref().map(|a| a as &dyn Fn(u32) -> bool),
         limit,
+        floor,
         &mut scored,
     )?;
     for s in found {
@@ -2375,6 +2444,7 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
             Some(at)
         })
         .collect();
+    let floor = hnsw::Floor::default();
     let one = |si: usize| -> EsResult<Vec<Worst>> {
         let st = &segs[si];
         let Some(col) = st.seg.vector_col(f.col)? else {
@@ -2415,7 +2485,7 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
         };
         let searched = graph
             .as_ref()
-            .and_then(|g| graph_scores(&col, g, spec, sim, &qv, ef, allowed.as_ref(), &mut offer));
+            .and_then(|g| graph_scores(&col, g, spec, sim, &qv, ef, allowed.as_ref(), Some(&floor), &mut offer));
         match searched {
             Some(n) => scored = n,
             None => scan_scores(&col, spec, sim, &qv, allowed.as_ref(), |row, score| {
@@ -2428,12 +2498,17 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
         }
         Ok(top.heap.into_vec())
     };
-    let parts: Vec<EsResult<Vec<Worst>>> = if segs.len() > 1 {
+    // largest segments first: their results raise the shared floor that cuts the searches of the others short
+    let mut order: Vec<usize> = (0..segs.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(segs[i].seg.rows));
+    let mut parts: Vec<(usize, EsResult<Vec<Worst>>)> = if segs.len() > 1 {
         use rayon::prelude::*;
-        (0..segs.len()).into_par_iter().map(one).collect()
+        order.par_iter().map(|&i| (i, one(i))).collect()
     } else {
-        (0..segs.len()).map(one).collect()
+        order.iter().map(|&i| (i, one(i))).collect()
     };
+    parts.sort_by_key(|p| p.0);
+    let parts = parts.into_iter().map(|p| p.1);
     let mut top = TopK {
         k,
         heap: std::collections::BinaryHeap::with_capacity(k.min(1 << 16) + 1),
@@ -3154,6 +3229,9 @@ impl FastVec {
             for j in n..LANES {
                 docs[j] = docs[0];
             }
+            // (slices of known length: the loops below index without bounds checks)
+            let docs = docs.map(|d| &d[..w]);
+            let q = &q[..w];
             // the element of the document as `call` reads it: times its length when it was normalised
             let el = |j: usize, i: usize| if scaled { docs[j][i] * mags[j] } else { docs[j][i] };
             match self.func {
@@ -3279,7 +3357,7 @@ mod tests {
                 let mut found = Vec::new();
                 let allowed: RoaringBitmap = (0..n as u32).filter(|r| qi % 2 == 0 || r % 3 != 0).collect();
                 let filter = (qi % 2 == 1).then_some(&allowed);
-                graph_scores(&col, &graph, &s, sim, &q, 50, filter, |row, sc| found.push((sc, row))).unwrap();
+                graph_scores(&col, &graph, &s, sim, &q, 50, filter, None, |row, sc| found.push((sc, row))).unwrap();
                 let want: Vec<(f32, u32)> =
                     exact.into_iter().filter(|(_, row)| filter.is_none_or(|a| a.contains(*row))).take(10).collect();
                 for (sc, row) in &found {

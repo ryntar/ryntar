@@ -120,6 +120,40 @@ thread_local! {
     static VISITED: RefCell<Visited> = const { RefCell::new(Visited { marks: Vec::new(), epoch: 0 }) };
 }
 
+/// The least similarity a result must have, shared by the searches of one request over several graphs (the
+/// segments of a shard): when one search holds `ef` results, a node below its worst cannot be among the best
+/// `ef` of all of them, so the others stop following such nodes (as Lucene's multi-leaf collector does).
+pub struct Floor(std::sync::atomic::AtomicU32);
+
+impl Default for Floor {
+    fn default() -> Self {
+        Floor(std::sync::atomic::AtomicU32::new(Floor::key(f32::NEG_INFINITY)))
+    }
+}
+
+impl Floor {
+    /// The bits of a float in an order that agrees with the float's.
+    fn key(x: f32) -> u32 {
+        let b = x.to_bits();
+        if b >> 31 == 1 {
+            !b
+        } else {
+            b | 1 << 31
+        }
+    }
+
+    #[inline]
+    pub fn get(&self) -> f32 {
+        let k = self.0.load(AtomicOrdering::Relaxed);
+        f32::from_bits(if k >> 31 == 1 { k & !(1 << 31) } else { !k })
+    }
+
+    #[inline]
+    pub fn raise(&self, x: f32) {
+        self.0.fetch_max(Floor::key(x), AtomicOrdering::Relaxed);
+    }
+}
+
 /// The beam search of one level. `entry` — starting nodes (scored); `accept` — nodes that may be results;
 /// `limit` — the most nodes to score. Returns the best `ef` accepted nodes, best first, or `None` when the limit
 /// was reached.
@@ -132,6 +166,7 @@ fn search_level(
     ef: usize,
     accept: Option<&dyn Fn(u32) -> bool>,
     limit: usize,
+    floor: Option<&Floor>,
     vis: &mut Visited,
     scored: &mut usize,
 ) -> Option<Vec<Scored>> {
@@ -150,8 +185,13 @@ fn search_level(
         }
     }
     let (mut buf, mut fresh) = (Vec::with_capacity(64), Vec::with_capacity(64));
+    let bar = || floor.map_or(f32::NEG_INFINITY, |f| f.get());
     while let Some(c) = cand.pop() {
         if res.len() >= ef && res.peek().is_some_and(|w| c.score < w.0.score) {
+            break;
+        }
+        // other searches of the same request already hold `ef` better results
+        if c.score < bar() {
             break;
         }
         neighbours(c.node, &mut buf);
@@ -170,12 +210,17 @@ fn search_level(
             }
             let s = Scored { score: sim(n), node: n };
             let full = res.len() >= ef;
-            if !full || res.peek().is_some_and(|w| s > w.0) {
+            if (!full || res.peek().is_some_and(|w| s > w.0)) && s.score >= bar() {
                 cand.push(s);
                 if ok(n) {
                     res.push(Reverse(s));
                     if res.len() > ef {
                         res.pop();
+                    }
+                    if let (Some(f), true) = (floor, res.len() >= ef) {
+                        if let Some(w) = res.peek() {
+                            f.raise(w.0.score);
+                        }
                     }
                 }
             }
@@ -236,7 +281,7 @@ impl Building {
                     out.extend(g.iter().map(|x| x.0));
                 }
             };
-            if let Some(best) = search_level(&sim, &fetch, &mut nb, &ep, 1, None, usize::MAX, vis, &mut scored) {
+            if let Some(best) = search_level(&sim, &fetch, &mut nb, &ep, 1, None, usize::MAX, None, vis, &mut scored) {
                 if !best.is_empty() {
                     ep = best;
                 }
@@ -250,7 +295,7 @@ impl Building {
                     out.extend(g.iter().map(|x| x.0));
                 }
             };
-            let Some(found) = search_level(&sim, &fetch, &mut nb, &ep, self.ef, None, usize::MAX, vis, &mut scored)
+            let Some(found) = search_level(&sim, &fetch, &mut nb, &ep, self.ef, None, usize::MAX, None, vis, &mut scored)
             else {
                 continue;
             };
@@ -471,6 +516,7 @@ impl Graph {
 
     /// The best `ef` accepted nodes to the query, best first; `None` — more than `limit` nodes would have to
     /// be scored (the caller scans instead). `scored` counts the similarities computed.
+    #[allow(clippy::too_many_arguments)]
     pub fn search(
         &self,
         sim: &dyn Fn(u32) -> f32,
@@ -478,6 +524,7 @@ impl Graph {
         ef: usize,
         accept: Option<&dyn Fn(u32) -> bool>,
         limit: usize,
+        floor: Option<&Floor>,
         scored: &mut usize,
     ) -> Option<Vec<Scored>> {
         let n = self.len();
@@ -498,7 +545,7 @@ impl Graph {
                     out.clear();
                     out.extend_from_slice(lv.of(x));
                 };
-                let best = search_level(sim, fetch, &mut nb, &ep, 1, None, usize::MAX, &mut vis, scored)?;
+                let best = search_level(sim, fetch, &mut nb, &ep, 1, None, usize::MAX, None, &mut vis, scored)?;
                 if !best.is_empty() {
                     ep = best;
                 }
@@ -509,7 +556,7 @@ impl Graph {
                 out.clear();
                 out.extend_from_slice(l0.of(x));
             };
-            search_level(sim, fetch, &mut nb, &ep, ef.max(1), accept, limit, &mut vis, scored)
+            search_level(sim, fetch, &mut nb, &ep, ef.max(1), accept, limit, floor, &mut vis, scored)
         })
     }
 
@@ -652,7 +699,7 @@ mod tests {
             let mut exact: Vec<Scored> = (0..3000).map(|x| Scored { score: sim(x), node: x }).collect();
             exact.sort_unstable_by(|a, b| b.cmp(a));
             let mut scored = 0;
-            let found = g.search(&sim, &|_| {}, 20, None, usize::MAX, &mut scored).unwrap();
+            let found = g.search(&sim, &|_| {}, 20, None, usize::MAX, None, &mut scored).unwrap();
             assert!(scored < 3000);
             let top: Vec<u32> = found.iter().take(10).map(|s| s.node).collect();
             hits += exact[..10].iter().filter(|e| top.contains(&e.node)).count();
@@ -660,12 +707,26 @@ mod tests {
         assert!(hits >= 950, "recall@10 {hits}/1000");
         // a filter keeps only accepted nodes; a low limit gives up
         let sim = |x: u32| -(x as f32);
-        let even = |x: u32| x % 2 == 0;
+        let even = |x: u32| x.is_multiple_of(2);
         let mut scored = 0;
-        let found = g.search(&sim, &|_| {}, 5, Some(&even), usize::MAX, &mut scored).unwrap();
+        let found = g.search(&sim, &|_| {}, 5, Some(&even), usize::MAX, None, &mut scored).unwrap();
         assert!(found.iter().all(|s| s.node % 2 == 0));
-        assert!(g.search(&sim, &|_| {}, 5, None, 3, &mut scored).is_none());
+        assert!(g.search(&sim, &|_| {}, 5, None, 3, None, &mut scored).is_none());
         assert!(Graph::decode(&bytes[..bytes.len() - 1]).is_none());
+    }
+
+    #[test]
+    fn floor_orders_like_floats() {
+        let f = Floor::default();
+        assert_eq!(f.get(), f32::NEG_INFINITY);
+        for x in [-3.5f32, -0.0, 0.25, 7.0, 2.0] {
+            f.raise(x);
+        }
+        assert_eq!(f.get(), 7.0);
+        let g = Floor::default();
+        g.raise(-2.0);
+        g.raise(-5.0);
+        assert_eq!(g.get(), -2.0);
     }
 
     #[test]
@@ -677,7 +738,7 @@ mod tests {
             let target = p.0[(q * 597) as usize];
             let sim = |x: u32| -p.0[x as usize].iter().zip(&target).map(|(a, b)| (a - b) * (a - b)).sum::<f32>();
             let mut scored = 0;
-            let found = g.search(&sim, &|_| {}, 32, None, usize::MAX, &mut scored).unwrap();
+            let found = g.search(&sim, &|_| {}, 32, None, usize::MAX, None, &mut scored).unwrap();
             hits += found.first().is_some_and(|s| s.node == q * 597) as usize;
         }
         assert!(hits >= 49, "{hits}/50");

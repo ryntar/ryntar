@@ -1166,11 +1166,19 @@ impl Seg {
     /// The HNSW graph of a `dense_vector` column (`None` inside — the segment has none for it), read once and
     /// kept in the structure cache.
     pub fn vector_graph(&self, col: u32) -> EsResult<Option<Arc<crate::vectors::VecGraph>>> {
-        if !self.vectors.iter().any(|d| d.col == col) {
+        let Some(dir) = self.vectors.iter().find(|d| d.col == col) else {
+            return Ok(None);
+        };
+        let key = (self.reader.file_id(), 14, col);
+        if let Some(g) = STRUCTS.get::<crate::vectors::VecGraph>(key) {
+            return Ok(Some(g));
+        }
+        // a graph built after the segment (flush) is cached once its file is there
+        if !crate::vectors::graph_expected(dir) || !self.storage.exists(&format!("{}.vgr", self.base))? {
             return Ok(None);
         }
         STRUCTS
-            .get_or_build((self.reader.file_id(), 14, col), || {
+            .get_or_build(key, || {
                 let vecs = self.vector_col(col)?;
                 let g = crate::vectors::read_graph(&*self.storage, &self.base, col, vecs.as_deref())?;
                 let w = g.bytes();

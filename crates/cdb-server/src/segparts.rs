@@ -542,7 +542,7 @@ impl SegPart for VectorsPart {
         let vectors = if fields.is_empty() {
             Vec::new()
         } else {
-            crate::vectors::write_built(&**cx.storage, cx.base, cx.rows as usize, &fields)?
+            crate::vectors::write_built(cx.storage, cx.base, cx.rows as usize, &fields)?
         };
         Ok(PartOut {
             vectors: Some(vectors),
