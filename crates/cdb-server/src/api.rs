@@ -2483,7 +2483,7 @@ impl Server {
     }
 
     /// Search targets: all shards of the indices (in order of index name and shard number, as in ES).
-    fn targets(&self, expr: &str, req: &Request) -> EsResult<Vec<Target>> {
+    pub(crate) fn targets(&self, expr: &str, req: &Request) -> EsResult<Vec<Target>> {
         let allow_none = req.param("allow_no_indices") != Some("false");
         let ignore = req.param("ignore_unavailable") == Some("true");
         let list = match self.cat().resolve(expr, allow_none) {
@@ -5944,6 +5944,21 @@ mod server_tests {
             call(&s, "POST", "/q/_terms_enum", r#"{"field":"k","string":"x"}"#).1["terms"],
             json!([])
         );
+        // the dictionary path and the aggregation give the same answers
+        for body in [
+            r#"{"field":"k","string":"k"}"#,
+            r#"{"field":"k","string":"k","size":1}"#,
+            r#"{"field":"k","string":"k1"}"#,
+            r#"{"field":"k","string":"k","search_after":"k0"}"#,
+            r#"{"field":"k","string":"k","search_after":"k1"}"#,
+            r#"{"field":"k","string":"zz"}"#,
+            r#"{"field":"nope","string":"k"}"#,
+        ] {
+            let fast = call(&s, "POST", "/q/_terms_enum", body);
+            let slow = crate::docapi::with_terms_enum_dict(false, || call(&s, "POST", "/q/_terms_enum", body));
+            assert_eq!(fast, slow, "{body}");
+            assert_eq!(fast.0, 200, "{body}");
+        }
         // _termvectors: positions and offsets of the analyzed text, statistics on request
         let (_, r) = call(&s, "GET", "/q/_termvectors/1?term_statistics=true", "");
         let fox = &r["term_vectors"]["t"]["terms"]["fox"];

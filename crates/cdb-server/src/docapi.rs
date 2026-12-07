@@ -567,6 +567,15 @@ pub fn terms_enum(srv: &Server, req: &Request, index: &str) -> EsResult<Response
         }
     }
     pattern.push_str(".*");
+    if !case_insensitive && body.get("index_filter").is_none_or(|f| f.is_null()) {
+        if let Some((terms, complete, shards)) = terms_enum_dict(srv, req, index, field, prefix, size, after)? {
+            return ok(json!({
+                "_shards": {"total": shards, "successful": shards, "skipped": 0, "failed": 0},
+                "terms": terms,
+                "complete": complete
+            }));
+        }
+    }
     let mut query = json!({"match_all": {}});
     if let Some(a) = after {
         query = json!({"range": {field: {"gt": a}}});
@@ -602,6 +611,117 @@ pub fn terms_enum(srv: &Server, req: &Request, index: &str) -> EsResult<Response
     let complete = terms.len() as u64 <= size;
     terms.truncate(size as usize);
     ok(json!({"_shards": r["_shards"], "terms": terms, "complete": complete}))
+}
+
+#[cfg(test)]
+thread_local! {
+    static NO_DICT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with the dictionary path of `_terms_enum` on or off on this thread (tests compare the two).
+#[cfg(test)]
+pub(crate) fn with_terms_enum_dict<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let old = NO_DICT.with(|c| c.replace(!on));
+    let r = f();
+    NO_DICT.with(|c| c.set(old));
+    r
+}
+
+/// `_terms_enum` from the sorted dictionaries of the keyword column, segment by segment: the first terms with
+/// the prefix (after `after`) of every segment, merged. The answer is the one of the terms aggregation the
+/// request otherwise becomes, so the path is taken only where the dictionary of a segment is exactly the set
+/// of terms of its live documents: a plain `keyword` field outside nested objects, no deleted rows in any
+/// segment, no alias filter, a prefix that is not empty. `None`: not taken. Gives the terms, whether the list
+/// is complete, and the number of shards.
+fn terms_enum_dict(
+    srv: &Server,
+    req: &Request,
+    index: &str,
+    field: &str,
+    prefix: &str,
+    size: u64,
+    after: Option<&str>,
+) -> EsResult<Option<(Vec<String>, bool, usize)>> {
+    #[cfg(test)]
+    if NO_DICT.with(|c| c.get()) {
+        return Ok(None);
+    }
+    if prefix.is_empty() || size >= 10_000 {
+        return Ok(None);
+    }
+    if srv.cat().alias_filters(index).values().any(Option::is_some) {
+        return Ok(None);
+    }
+    let Ok(targets) = srv.targets(index, req) else { return Ok(None) };
+    if targets.is_empty() {
+        return Ok(None);
+    }
+    let want = size as usize + 1;
+    let mut terms: std::collections::BTreeSet<Vec<u8>> = Default::default();
+    for t in &targets {
+        let mapping = t.index.mapping();
+        if !mapping.nested_chain(field).is_empty() {
+            return Ok(None);
+        }
+        let Some(f) = mapping.get(field) else {
+            // (some index of the request must map the field for the aggregation to answer as this path does)
+            continue;
+        };
+        if !matches!(f.ty, FType::Keyword { .. })
+            || f.declared.is_some()
+            || f.constant.is_some()
+            || f.alias_of.is_some()
+            || f.extra.get("doc_values") == Some(&J::Bool(false))
+        {
+            return Ok(None);
+        }
+        for st in &t.snap.segs {
+            if st.deletes.as_ref().is_some_and(|d| !d.is_empty()) {
+                return Ok(None);
+            }
+            let Some(col) = crate::col::Col::open(&st.seg, f.col)? else { continue };
+            let dict = col.dict();
+            let mut code = dict.rank(prefix.as_bytes(), false)?;
+            if let Some(a) = after {
+                code = code.max(dict.rank(a.as_bytes(), true)?);
+            }
+            // the segment's first `want` terms with the prefix; one that is past the largest of a full list
+            // ends the segment (the dictionary is sorted)
+            for code in code..dict.len().min(code.saturating_add(want as u32)) {
+                let go_on = dict.with(code, |b| {
+                    if !b.starts_with(prefix.as_bytes()) {
+                        return false;
+                    }
+                    if terms.contains(b) {
+                        return true;
+                    }
+                    if terms.len() >= want {
+                        match terms.last() {
+                            Some(last) if b >= last.as_slice() => return false,
+                            _ => {
+                                terms.pop_last();
+                            }
+                        }
+                    }
+                    terms.insert(b.to_vec());
+                    true
+                })?;
+                if !go_on {
+                    break;
+                }
+            }
+        }
+    }
+    if !targets.iter().any(|t| t.index.mapping().get(field).is_some()) {
+        return Ok(None);
+    }
+    let complete = terms.len() as u64 <= size;
+    let out = terms
+        .into_iter()
+        .take(size as usize)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .collect();
+    Ok(Some((out, complete, targets.len())))
 }
 
 /// `GET|POST /{index}/_termvectors/{id}`: terms of the text fields of one document, with positions and
