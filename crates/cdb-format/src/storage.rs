@@ -25,6 +25,8 @@ pub trait ReadAt: Send + Sync {
 /// The bytes stay valid while the `Arc` is alive, even after the path is renamed or deleted.
 pub trait Mapped: Send + Sync {
     fn bytes(&self) -> &[u8];
+    /// Hint that bytes `off..off + len` will be read soon (a mapping starts reading them in); a no-op by default.
+    fn will_need(&self, _off: usize, _len: usize) {}
 }
 impl Mapped for Vec<u8> {
     fn bytes(&self) -> &[u8] {
@@ -146,6 +148,18 @@ impl Mapped for Mapping {
         // SAFETY: ptr/len come from a successful PROT_READ mmap that stays mapped until self is dropped;
         // the returned slice borrows self, and the underlying file is never modified in place.
         unsafe { std::slice::from_raw_parts(self.ptr as *const u8, self.len) }
+    }
+    fn will_need(&self, off: usize, len: usize) {
+        let end = off.saturating_add(len).min(self.len);
+        if off >= end {
+            return;
+        }
+        // SAFETY: sysconf has no preconditions.
+        let page = (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).max(1) as usize;
+        let start = off / page * page;
+        // SAFETY: start..end lies inside the live mapping owned by self (start is rounded down to a page
+        // boundary of a page-aligned mapping); MADV_WILLNEED is only a hint, a failure is ignored.
+        unsafe { libc::madvise((self.ptr as *mut u8).add(start) as *mut libc::c_void, end - start, libc::MADV_WILLNEED) };
     }
 }
 impl Drop for Mapping {
@@ -480,7 +494,12 @@ impl Storage for LocalFs {
             for ent in rd {
                 let ent = io_ctx!(ent, "list {}", d.display())?;
                 let p = ent.path();
-                if p.is_dir() {
+                // (the entry's type comes with the directory listing; a stat per file only for a link)
+                let dir = match ent.file_type() {
+                    Ok(t) if !t.is_symlink() => t.is_dir(),
+                    _ => p.is_dir(),
+                };
+                if dir {
                     stack.push(p);
                 } else if let Ok(rel) = p.strip_prefix(&self.root) {
                     out.push(rel.to_string_lossy().replace('\\', "/"));

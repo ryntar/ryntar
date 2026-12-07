@@ -14,7 +14,7 @@ use cdb_codec::compress::{self, Compression};
 use cdb_codec::Bitmap;
 use cdb_engine::scan::SegmentView;
 use cdb_format::cache::CacheKey;
-use cdb_format::segment::{KeywordOpts, SegmentWriter, WriteOpts};
+use cdb_format::segment::{KeywordOpts, PreparedCol, SegmentWriter, WriteOpts};
 use cdb_format::storage::Storage;
 use cdb_format::{BlockCache, ColType, SegmentReader, StrVec};
 use roaring::RoaringBitmap;
@@ -491,6 +491,12 @@ pub(crate) fn legacy_layout(base: &str) -> bool {
 
 /// Documents per `_source` block at most.
 const SRC_BLOCK_DOCS: usize = 128;
+/// Background merges of one shard run side by side (on disjoint segments).
+const MERGES_AT_ONCE: usize = 2;
+/// Bytes of a source's `_source` blocks a merge asks to be read in ahead of the copy.
+const SRC_READ_AHEAD: usize = 8 << 20;
+/// Columns a merge encodes at the same time (each holds its column of every source decoded).
+const MERGE_COLS_AT_ONCE: usize = 4;
 /// A `_source` block is closed once its documents reach this many bytes.
 const SRC_BLOCK_BYTES: usize = 64 * 1024;
 /// Compression of the `_source` blocks written now (blocks of older segments keep theirs: the codec is in each
@@ -610,6 +616,12 @@ impl SrcFile {
             }
         };
         self.map.bytes().get(off..off + len)
+    }
+
+    /// Starts reading in `bytes` of the file from offset `off` on (a merge copying blocks in order would
+    /// otherwise fault the file in page by page).
+    fn prefetch(&self, off: usize, bytes: usize) {
+        self.map.will_need(off, bytes);
     }
 
     /// Whether the blocks were written with the current layout (a merge copies those as they are).
@@ -3863,125 +3875,152 @@ impl Index {
         }
         let mut multi = MultiCols::new();
         let mut shapes = HashMap::new();
+        // (a range field is two columns of its bounds' type)
+        let mut jobs: Vec<(u32, &FType)> = Vec::new();
         for d in mapping
             .fields
             .values()
             .filter(|f| !f.ty.is_text() && f.alias_of.is_none())
         {
-            // (a range field is two columns of its bounds' type)
             let (ncols, ty) = match &d.ty {
                 FType::GeoPoint => (2, &d.ty),
                 FType::GeoShape => (4, &d.ty),
                 FType::Range(kind) => (2, kind.column_type()),
                 ty => (1, ty),
             };
-            for k in 0..ncols {
-                let col = d.col + k;
-                let dvs: Vec<Arc<Dv>> = segs.iter().map(|st| st.seg.dv_uncached(col)).collect::<EsResult<_>>()?;
-                let valid = Bitmap::from_fn(n, |i| dvs[rows[i].0 as usize].has(rows[i].1 as usize));
-                if valid.count_ones() == 0 {
-                    continue;
-                }
-                let vref = (!valid.all()).then_some(&valid);
-                // the multi-value structures of the inputs for this column (none for most columns)
-                let mvs: Vec<Option<&Arc<MultiCol>>> = segs.iter().map(|st| st.seg.multi.get(&col)).collect();
-                let has_mv = mvs.iter().any(|m| m.is_some());
-                match ty {
-                    FType::Keyword { .. } | FType::Ip | FType::Version => {
-                        let mut sv = StrVec::with_capacity(n, 0);
-                        for &(si, r) in rows {
-                            sv.push(dvs[si as usize].str(r as usize).unwrap_or("").as_bytes());
-                        }
-                        if !has_mv {
-                            w.write_keyword(col, &sv, vref, KeywordOpts::default())?;
+            jobs.extend((0..ncols).map(|k| (d.col + k, ty)));
+        }
+        // the columns are encoded a few at a time in parallel (each holds its inputs decoded) and written in
+        // order: the file is the same as from one column after the other
+        let opts = w.opts();
+        let encode = |&(col, ty): &(u32, &FType)| -> EsResult<Option<(PreparedCol, Option<Arc<MultiCol>>)>> {
+            let dvs: Vec<Arc<Dv>> = segs.iter().map(|st| st.seg.dv_uncached(col)).collect::<EsResult<_>>()?;
+            let valid = Bitmap::from_fn(n, |i| dvs[rows[i].0 as usize].has(rows[i].1 as usize));
+            if valid.count_ones() == 0 {
+                return Ok(None);
+            }
+            let vref = (!valid.all()).then_some(&valid);
+            // the multi-value structures of the inputs for this column (none for most columns)
+            let mvs: Vec<Option<&Arc<MultiCol>>> = segs.iter().map(|st| st.seg.multi.get(&col)).collect();
+            let has_mv = mvs.iter().any(|m| m.is_some());
+            Ok(Some(match ty {
+                FType::Keyword { .. } | FType::Ip | FType::Version => {
+                    let mut sv = StrVec::with_capacity(n, 0);
+                    for &(si, r) in rows {
+                        sv.push(dvs[si as usize].str(r as usize).unwrap_or("").as_bytes());
+                    }
+                    if !has_mv {
+                        let p = SegmentWriter::prepare_keyword(&opts, &sv, vref, &[], KeywordOpts::default())?;
+                        return Ok(Some((p, None)));
+                    }
+                    // further values travel as strings: every input has its own dictionary
+                    let mut ex: Vec<(u32, &[u8])> = Vec::new();
+                    for (row, &(si, r)) in rows.iter().enumerate() {
+                        let (Some(m), Dv::K { dict, .. }) = (mvs[si as usize], &*dvs[si as usize]) else {
                             continue;
+                        };
+                        if let MvVals::K(codes) = m.vals() {
+                            for c in codes.slice(m.range(r)) {
+                                if let Some(s) = dict.get(c as usize) {
+                                    ex.push((row as u32, s.as_bytes()));
+                                }
+                            }
                         }
-                        // further values travel as strings: every input has its own dictionary
-                        let mut ex: Vec<(u32, &[u8])> = Vec::new();
+                    }
+                    let ex_vals: Vec<&[u8]> = ex.iter().map(|e| e.1).collect();
+                    let p = SegmentWriter::prepare_keyword(&opts, &sv, vref, &ex_vals, KeywordOpts::default())?;
+                    let mut mc = None;
+                    if !ex.is_empty() {
+                        let dict = sorted_dict(
+                            (0..n)
+                                .filter(|i| valid.get(*i))
+                                .map(|i| sv.get(i))
+                                .chain(ex_vals.iter().copied()),
+                        );
+                        let pairs: Vec<(u32, u32)> = ex
+                            .iter()
+                            .map(|(r, v)| (*r, dict.binary_search(v).unwrap_or(0) as u32))
+                            .collect();
+                        mc = Some(Arc::new(MultiCol::build(&pairs, MvData::K)));
+                    }
+                    (p, mc)
+                }
+                t if t.is_float() || matches!(t, FType::GeoPoint | FType::GeoShape) => {
+                    let x: Vec<f64> = rows
+                        .iter()
+                        .map(|&(si, r)| dvs[si as usize].f64(r as usize).unwrap_or(0.0))
+                        .collect();
+                    let p = SegmentWriter::prepare_f64(&opts, &x, vref);
+                    let mut mc = None;
+                    if has_mv {
+                        let mut pairs: Vec<(u32, f64)> = Vec::new();
                         for (row, &(si, r)) in rows.iter().enumerate() {
-                            let (Some(m), Dv::K { dict, .. }) = (mvs[si as usize], &*dvs[si as usize]) else {
-                                continue;
-                            };
-                            if let MvVals::K(codes) = m.vals() {
-                                for c in codes.slice(m.range(r)) {
-                                    if let Some(s) = dict.get(c as usize) {
-                                        ex.push((row as u32, s.as_bytes()));
-                                    }
+                            if let Some(m) = mvs[si as usize] {
+                                if let MvVals::F(v) = m.vals() {
+                                    pairs.extend(v.slice(m.range(r)).map(|x| (row as u32, x)));
                                 }
                             }
                         }
-                        let ex_vals: Vec<&[u8]> = ex.iter().map(|e| e.1).collect();
-                        w.write_keyword_with_dict(col, &sv, vref, &ex_vals, KeywordOpts::default())?;
-                        if !ex.is_empty() {
-                            let dict = sorted_dict(
-                                (0..n)
-                                    .filter(|i| valid.get(*i))
-                                    .map(|i| sv.get(i))
-                                    .chain(ex_vals.iter().copied()),
-                            );
-                            let pairs: Vec<(u32, u32)> = ex
-                                .iter()
-                                .map(|(r, v)| (*r, dict.binary_search(v).unwrap_or(0) as u32))
-                                .collect();
-                            multi.insert(col, Arc::new(MultiCol::build(&pairs, MvData::K)));
+                        if !pairs.is_empty() {
+                            mc = Some(Arc::new(MultiCol::build(&pairs, MvData::F)));
                         }
                     }
-                    t if t.is_float() || matches!(t, FType::GeoPoint | FType::GeoShape) => {
-                        let x: Vec<f64> = rows
-                            .iter()
-                            .map(|&(si, r)| dvs[si as usize].f64(r as usize).unwrap_or(0.0))
-                            .collect();
-                        w.write_f64(col, &x, vref)?;
-                        if has_mv {
-                            let mut pairs: Vec<(u32, f64)> = Vec::new();
-                            for (row, &(si, r)) in rows.iter().enumerate() {
-                                if let Some(m) = mvs[si as usize] {
-                                    if let MvVals::F(v) = m.vals() {
-                                        pairs.extend(v.slice(m.range(r)).map(|x| (row as u32, x)));
-                                    }
+                    (p, mc)
+                }
+                _ => {
+                    let x: Vec<i64> = rows
+                        .iter()
+                        .map(|&(si, r)| dvs[si as usize].i64(r as usize).unwrap_or(0))
+                        .collect();
+                    let p = SegmentWriter::prepare_i64(&opts, &x, vref);
+                    let mut mc = None;
+                    if has_mv {
+                        let mut pairs: Vec<(u32, i64)> = Vec::new();
+                        for (row, &(si, r)) in rows.iter().enumerate() {
+                            if let Some(m) = mvs[si as usize] {
+                                if let MvVals::I(v) = m.vals() {
+                                    pairs.extend(v.slice(m.range(r)).map(|x| (row as u32, x)));
                                 }
                             }
-                            if !pairs.is_empty() {
-                                multi.insert(col, Arc::new(MultiCol::build(&pairs, MvData::F)));
-                            }
+                        }
+                        if !pairs.is_empty() {
+                            mc = Some(Arc::new(MultiCol::build(&pairs, MvData::I)));
                         }
                     }
-                    _ => {
-                        let x: Vec<i64> = rows
-                            .iter()
-                            .map(|&(si, r)| dvs[si as usize].i64(r as usize).unwrap_or(0))
-                            .collect();
-                        w.write_i64(col, &x, vref)?;
-                        if has_mv {
-                            let mut pairs: Vec<(u32, i64)> = Vec::new();
-                            for (row, &(si, r)) in rows.iter().enumerate() {
-                                if let Some(m) = mvs[si as usize] {
-                                    if let MvVals::I(v) = m.vals() {
-                                        pairs.extend(v.slice(m.range(r)).map(|x| (row as u32, x)));
-                                    }
-                                }
-                            }
-                            if !pairs.is_empty() {
-                                multi.insert(col, Arc::new(MultiCol::build(&pairs, MvData::I)));
-                            }
-                        }
+                    (p, mc)
+                }
+            }))
+        };
+        for wave in jobs.chunks(MERGE_COLS_AT_ONCE) {
+            use rayon::prelude::*;
+            let done: Vec<EsResult<Option<(PreparedCol, Option<Arc<MultiCol>>)>>> =
+                wave.par_iter().map(encode).collect();
+            for (&(col, _), r) in wave.iter().zip(done) {
+                if let Some((p, mc)) = r? {
+                    w.write_prepared(col, p)?;
+                    if let Some(mc) = mc {
+                        multi.insert(col, mc);
                     }
                 }
             }
-            if matches!(d.ty, FType::GeoShape) {
-                let rings: Vec<Option<Arc<Vec<Rings>>>> = rows
-                    .iter()
-                    .map(|&(si, r)| {
-                        segs[si as usize]
-                            .seg
-                            .shapes
-                            .get(&d.path)
-                            .and_then(|v| v.get(r as usize).cloned().flatten())
-                    })
-                    .collect();
-                if rings.iter().any(|x| x.is_some()) {
-                    shapes.insert(d.path.clone(), Arc::new(rings));
-                }
+        }
+        for d in mapping
+            .fields
+            .values()
+            .filter(|f| matches!(f.ty, FType::GeoShape) && f.alias_of.is_none())
+        {
+            let rings: Vec<Option<Arc<Vec<Rings>>>> = rows
+                .iter()
+                .map(|&(si, r)| {
+                    segs[si as usize]
+                        .seg
+                        .shapes
+                        .get(&d.path)
+                        .and_then(|v| v.get(r as usize).cloned().flatten())
+                })
+                .collect();
+            if rings.iter().any(|x| x.is_some()) {
+                shapes.insert(d.path.clone(), Arc::new(rings));
             }
         }
         w.finish()?;
@@ -3991,12 +4030,20 @@ impl Index {
         let legacy = legacy_layout(base);
         let mut sw = SrcWriter::create(&*self.storage, &src_path, legacy)?;
         let mut memo: Vec<Option<(usize, Arc<SrcBlock>)>> = vec![None; segs.len()];
+        // per source: where the bytes hinted to be read in end
+        let mut hinted: Vec<usize> = vec![0; segs.len()];
         let mut i = 0usize;
         while i < n {
             let (si, r) = rows[i];
             let seg = &segs[si as usize].seg;
             if seg.src.current() && !legacy {
                 let b = seg.src.block_of(r);
+                let h = &mut hinted[si as usize];
+                let at = seg.src.stored(b).map_or(0, |s| s.as_ptr() as usize - seg.src.map.bytes().as_ptr() as usize);
+                if at + SRC_READ_AHEAD / 2 >= *h {
+                    seg.src.prefetch(at, SRC_READ_AHEAD);
+                    *h = at + SRC_READ_AHEAD;
+                }
                 let br = seg.src.block_rows(b);
                 let c = br.len();
                 if br.start == r
@@ -4352,12 +4399,32 @@ impl Index {
     /// `_forcemerge` without `max_num_segments`: publishes the buffers, then merges what the merge policy asks for.
     pub fn merge_as_needed(&self) -> EsResult<()> {
         self.refresh()?;
-        for shard in &self.shards {
-            // a merge that lost its sources to a background merge returns false too: done only once the
-            // policy asks for nothing more
-            while self.merge_once(shard.id, &|| true)? || self.merge_wanted(shard.id) {}
-        }
-        Ok(())
+        // shards side by side, a few at a time (each merge holds its inputs of a few columns decoded)
+        let next = AtomicUsize::new(0);
+        let work = || -> EsResult<()> {
+            loop {
+                let Some(shard) = self.shards.get(next.fetch_add(1, Ordering::SeqCst)) else {
+                    return Ok(());
+                };
+                // a merge that lost its sources to a background merge returns false too: done only once the
+                // policy asks for nothing more
+                while self.merge_once(shard.id, &|| true)? || self.merge_wanted(shard.id) {}
+            }
+        };
+        let threads = crate::merge_policy::SHARDS_AT_ONCE.min(self.shards.len());
+        std::thread::scope(|sc| {
+            let hs: Vec<_> = (1..threads).map(|_| sc.spawn(work)).collect();
+            let mut r = work();
+            for h in hs {
+                let x = h
+                    .join()
+                    .unwrap_or_else(|_| Err(EsError::new(500, "exception", "merge thread panicked")));
+                if r.is_ok() {
+                    r = x;
+                }
+            }
+            r
+        })
     }
 
     /// Whether the merge policy asks for a merge of the shard as it stands.
@@ -4404,7 +4471,10 @@ impl Index {
                     .write
                     .lock()
                     .map_err(|_| EsError::new(500, "exception", "shard lock"))?;
-                if self.commit_merge(shard, &mut w, &sources, merged, seg_id)? {
+                let done = self.commit_merge(shard, &mut w, &sources, merged, seg_id);
+                drop(w);
+                crate::segparts::shared_listing(|| drop(sources));
+                if done? {
                     break;
                 }
             }
@@ -4546,32 +4616,69 @@ impl Index {
         self.commit_merge(shard, &mut w, &sources, merged, seg_id)
     }
 
-    /// One background merge of a shard, if the merge policy asks for one (see `merge_policy`). The merge reads
-    /// a snapshot and does not block writes; only its publication takes the write lock of the shard.
-    /// `allowed` is asked before publishing (the index still exists; in a cluster: the copy is still the primary).
-    /// Returns whether segments were merged.
+    /// The background merges of a shard the merge policy asks for (see `merge_policy`), up to
+    /// [`MERGES_AT_ONCE`] of them side by side on disjoint segments. A merge reads a snapshot and does not block
+    /// writes; only its publication takes the write lock of the shard. `allowed` is asked before publishing (the
+    /// index still exists; in a cluster: the copy is still the primary). Returns whether segments were merged.
     pub fn merge_once(&self, shard_id: u32, allowed: &dyn Fn() -> bool) -> EsResult<bool> {
         let Some(shard) = self.shards.get(shard_id as usize) else {
             return Ok(false);
         };
         let _merging = shard.merging.lock().unwrap_or_else(|p| p.into_inner());
         let snap = shard.snapshot();
-        let Some(picked) = crate::merge_policy::pick(&Self::merge_sizes(&snap.segs)) else {
-            return Ok(false);
-        };
-        let sources: Vec<SegState> = picked.iter().map(|i| snap.segs[*i].clone()).collect();
-        drop(snap);
-        let seg_id = self.next_seg.fetch_add(1, Ordering::SeqCst);
-        let merged = self.merge_segments(shard.id, seg_id, &sources)?;
-        // (asked before the lock is taken: the answer may need locks of its own)
-        if !allowed() {
+        let picks = crate::merge_policy::pick_many(&Self::merge_sizes(&snap.segs), MERGES_AT_ONCE);
+        if picks.is_empty() {
             return Ok(false);
         }
-        let mut w = shard
-            .write
-            .lock()
-            .map_err(|_| EsError::new(500, "exception", "shard lock"))?;
-        self.commit_merge(shard, &mut w, &sources, merged, seg_id)
+        let jobs: Vec<(Vec<SegState>, u64)> = picks
+            .iter()
+            .map(|picked| {
+                let sources: Vec<SegState> = picked.iter().map(|i| snap.segs[*i].clone()).collect();
+                (sources, self.next_seg.fetch_add(1, Ordering::SeqCst))
+            })
+            .collect();
+        drop(snap);
+        let merged: Vec<EsResult<Option<Seg>>> = std::thread::scope(|sc| {
+            let hs: Vec<_> = jobs
+                .iter()
+                .skip(1)
+                .map(|(sources, seg_id)| sc.spawn(move || self.merge_segments(shard.id, *seg_id, sources)))
+                .collect();
+            let mut out = vec![self.merge_segments(shard.id, jobs[0].1, &jobs[0].0)];
+            out.extend(hs.into_iter().map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(EsError::new(500, "exception", "merge thread panicked")))
+            }));
+            out
+        });
+        let mut any = false;
+        let mut first_err = None;
+        for ((sources, seg_id), merged) in jobs.into_iter().zip(merged) {
+            let merged = match merged {
+                Ok(m) => m,
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                    continue;
+                }
+            };
+            // (asked before the lock is taken: the answer may need locks of its own)
+            if !allowed() {
+                continue;
+            }
+            let mut w = shard
+                .write
+                .lock()
+                .map_err(|_| EsError::new(500, "exception", "shard lock"))?;
+            let done = self.commit_merge(shard, &mut w, &sources, merged, seg_id);
+            drop(w);
+            // (the replaced sources are deleted here, with one listing of the shard directory for all of them)
+            crate::segparts::shared_listing(|| drop(sources));
+            any |= done?;
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(any),
+        }
     }
 }
 

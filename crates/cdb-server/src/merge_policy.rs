@@ -30,6 +30,10 @@ pub fn enabled() -> bool {
     std::env::var("RYNTAR_BACKGROUND_MERGE").map_or(true, |v| v != "false")
 }
 
+/// Shards a `_forcemerge` without `max_num_segments` merges side by side; each merge holds a few columns of
+/// its inputs decoded.
+pub const SHARDS_AT_ONCE: usize = 3;
+
 /// Pause of the merge thread when no shard needed a merge.
 pub const IDLE: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -158,6 +162,28 @@ pub fn pick(segs: &[SegSize]) -> Option<Vec<usize>> {
     Some(picked)
 }
 
+/// Up to `width` merges to run at the same time: the first is [`pick`]; each next one is what [`pick`] asks for
+/// once the merges before it are done, as long as it does not take the result of one of them (disjoint sources).
+pub fn pick_many(segs: &[SegSize], width: usize) -> Vec<Vec<usize>> {
+    // the shard as it will be: sizes, and the index in `segs` (none for the result of a merge picked here)
+    let mut cur: Vec<(SegSize, Option<usize>)> = segs.iter().copied().zip((0..segs.len()).map(Some)).collect();
+    let mut out = Vec::new();
+    while out.len() < width {
+        let sizes: Vec<SegSize> = cur.iter().map(|c| c.0).collect();
+        let Some(picked) = pick(&sizes) else { break };
+        let Some(orig) = picked.iter().map(|&i| cur[i].1).collect::<Option<Vec<usize>>>() else {
+            break;
+        };
+        let live: u64 = picked.iter().map(|&i| cur[i].0.live).sum();
+        for &i in picked.iter().rev() {
+            cur.remove(i);
+        }
+        cur.push((SegSize { rows: live, live }, None));
+        out.push(orig);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -282,5 +308,25 @@ mod tests {
         // segments of half the maximum and more are final
         let big: Vec<SegSize> = (0..30).map(|_| full(MAX_MERGED_ROWS / 2)).collect();
         assert_eq!(pick(&big), None);
+    }
+
+    #[test]
+    fn merges_side_by_side_are_disjoint_and_what_the_policy_asks_next() {
+        // 40 flushed segments: four merges of ten are due
+        let segs: Vec<SegSize> = (0..40).map(|i| full(100_000 + i)).collect();
+        let picks = pick_many(&segs, 3);
+        assert_eq!(picks.len(), 3);
+        assert_eq!(Some(&picks[0]), pick(&segs).as_ref());
+        let mut seen = std::collections::HashSet::new();
+        for p in &picks {
+            assert!(p.iter().all(|i| seen.insert(*i)), "{picks:?}");
+        }
+        // a shard within its budget: nothing
+        assert!(pick_many(&segs[..5], 3).is_empty());
+        // a next merge that would take the result of a picked one is not run beside it
+        let tier: Vec<SegSize> = (0..11).map(|_| full(100_000)).chain((0..9).map(|_| full(1_000_000))).collect();
+        for p in pick_many(&tier, 3) {
+            assert!(p.iter().all(|i| *i < tier.len()));
+        }
     }
 }
