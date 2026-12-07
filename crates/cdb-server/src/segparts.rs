@@ -575,6 +575,9 @@ impl SegPart for VectorsPart {
     fn suffixes(&self, seg: &Seg) -> Vec<String> {
         if seg.vectors.is_empty() {
             Vec::new()
+        } else if seg.storage().exists(&format!("{}.vgr", seg.base)).unwrap_or(false) {
+            // the graphs (segments written before them, and segments of few vectors, have none)
+            vec!["vec".to_string(), "vgr".to_string()]
         } else {
             vec!["vec".to_string()]
         }
@@ -590,7 +593,7 @@ impl SegPart for VectorsPart {
         let vectors = if fields.is_empty() {
             Vec::new()
         } else {
-            crate::vectors::write_built(&**cx.storage, cx.base, cx.rows as usize, &fields)?
+            crate::vectors::write_built(cx.storage, cx.base, cx.rows as usize, &fields)?
         };
         Ok(PartOut {
             vectors: Some(vectors),
@@ -599,16 +602,15 @@ impl SegPart for VectorsPart {
     }
 
     fn merge(&self, cx: &MergeCx<'_>) -> EsResult<PartOut> {
-        let cols: Vec<u32> = cx
+        let defs: Vec<&FieldDef> = cx
             .defs
             .iter()
             .filter(|d| matches!(d.ty, FType::DenseVector(_)))
-            .map(|d| d.col)
             .collect();
-        let vectors = if cols.is_empty() {
+        let vectors = if defs.is_empty() {
             Vec::new()
         } else {
-            crate::vectors::write_merged(&**cx.storage, cx.base, cx.sources, cx.gather, &cols)?
+            crate::vectors::write_merged(&**cx.storage, cx.base, cx.sources, cx.gather, &defs)?
         };
         Ok(PartOut {
             vectors: Some(vectors),

@@ -849,15 +849,41 @@ pub fn eval_script_score(
     let mut docs = base.docs;
     let mut scores = vec![0f32; st.seg.rows as usize];
     let mut dropped: Vec<u32> = Vec::new();
+    // a compiled script over many documents: computed for all of them by the pool's threads first
+    const PAR_ROWS: u64 = 1 << 15;
+    let (all, all_pre): (Vec<u32>, Vec<Option<f64>>) = match &fast {
+        Some(f) if docs.len() >= PAR_ROWS => {
+            use rayon::prelude::*;
+            let all: Vec<u32> = docs.iter().collect();
+            let pre = all
+                .par_chunks(4096)
+                .flat_map_iter(|rows| {
+                    let qs: Vec<f64> = rows
+                        .iter()
+                        .map(|r| base.scores.as_ref().map_or(0.0, |s| s[*r as usize]) as f64)
+                        .collect();
+                    f.eval_many(rows, &qs)
+                })
+                .collect();
+            (all, pre)
+        }
+        _ => (Vec::new(), Vec::new()),
+    };
     let (mut rows_it, mut chunk) = (docs.iter(), Vec::with_capacity(512));
     let mut pre: Vec<Option<f64>> = Vec::new();
+    let mut done = 0usize;
     loop {
         chunk.clear();
         chunk.extend(rows_it.by_ref().take(512));
         if chunk.is_empty() {
             break;
         }
-        if let Some(f) = &fast {
+        if !all_pre.is_empty() {
+            debug_assert_eq!(all.get(done), chunk.first());
+            pre.clear();
+            pre.extend_from_slice(&all_pre[done..done + chunk.len()]);
+            done += chunk.len();
+        } else if let Some(f) = &fast {
             let qs: Vec<f64> = chunk
                 .iter()
                 .map(|r| base.scores.as_ref().map_or(0.0, |s| s[*r as usize]) as f64)

@@ -291,6 +291,40 @@ impl GeoLeaf {
         })
     }
 
+    /// The rows of a single-valued segment with their point in the region (`Mode::Any`), deleted rows included,
+    /// counted from the index without building them (`None`: no index, several points per row, another mode).
+    pub(crate) fn count_any(&self) -> EsResult<Option<u64>> {
+        let Some(vx) = self.vx.as_deref() else { return Ok(None) };
+        if vx.multi() || self.mode != Mode::Any {
+            return Ok(None);
+        }
+        let f = self.found(vx);
+        let mut n = f.entries();
+        if !f.maybe.is_empty() {
+            let mut v = self.verifier_of(Mode::Any);
+            let mut m = f.maybe.clone();
+            m.sort_unstable();
+            m.dedup();
+            for r in m {
+                if v.matches(r)? {
+                    n += 1;
+                }
+            }
+        }
+        Ok(Some(n))
+    }
+
+    /// The answer for a row whose only point is (lat, lon), as the columns give it.
+    #[inline]
+    pub(crate) fn test_point(&self, lat: f64, lon: f64) -> bool {
+        self.pred.test(lat, lon) != (self.mode == Mode::NotAny)
+    }
+
+    /// Rows of the segment with a point, by the index (`None`: no index).
+    pub(crate) fn point_count(&self) -> Option<u64> {
+        self.vx.as_deref().filter(|vx| !vx.multi()).map(|vx| vx.row_count())
+    }
+
     fn found(&self, vx: &ValueIndex) -> &Found {
         self.found.get_or_init(|| {
             let region = self.pred.region();
