@@ -383,15 +383,11 @@ fn main() {
             std::process::exit(2);
         }
     };
-    // server memory quotas (ADR-0030): the structure cache (text indices, vectors) gets 35% of the limit, whole
-    // decoded columns 10% (only the row-by-row readers without a block path ask for them: plan task 13.2),
+    // server memory quotas (ADR-0030): the structure cache (columns, text indices) gets 45% of the limit,
     // the raw block cache at most 15% (it is needed mainly for _source and one-off decoding)
     index::STRUCTS
         .cap
-        .store(cfg.memory_limit * 35 / 100, std::sync::atomic::Ordering::Relaxed);
-    index::COLS
-        .cap
-        .store(cfg.memory_limit / 10, std::sync::atomic::Ordering::Relaxed);
+        .store(cfg.memory_limit * 45 / 100, std::sync::atomic::Ordering::Relaxed);
     // indexing buffers of all shards: 10% of the memory limit (each shard still flushes at 48 MiB)
     index::PENDING_BUDGET.store((cfg.memory_limit / 10) as usize, std::sync::atomic::Ordering::Relaxed);
     let cache = cdb_format::BlockCache::new(cfg.block_cache_size.min(cfg.memory_limit * 15 / 100), budget.clone());
@@ -457,11 +453,10 @@ fn main() {
     let cluster_node = if masters.is_empty() {
         None
     } else {
-        // cluster mode: replication buffers and recoveries need headroom — the structure cache gets 20% of the
-        // limit (decoded columns keep their 10%)
+        // cluster mode: replication buffers and recoveries need headroom — the structure cache gets 30% of the limit
         index::STRUCTS
             .cap
-            .store(cfg.memory_limit * 20 / 100, std::sync::atomic::Ordering::Relaxed);
+            .store(cfg.memory_limit * 30 / 100, std::sync::atomic::Ordering::Relaxed);
         // cluster mode: --masters id=host:port,...; the node — --node-id, --advertise, --zone, --roles, --store
         let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "node-0".into());
         let id = flag(&rest, "node-id", "RYNTAR_NODE_ID", &host);
