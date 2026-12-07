@@ -90,6 +90,28 @@ struct ColEntry {
     meta: Vec<u8>,
 }
 
+/// A column encoded by `SegmentWriter::prepare_*`, not yet in a file.
+pub struct PreparedCol {
+    rows: usize,
+    body: Prepared,
+}
+
+enum Prepared {
+    /// every value null: nothing is written
+    Empty,
+    Num(ColType, Vec<(Vec<u8>, BlockStats)>),
+    Keyword(Box<PreparedKw>),
+}
+
+struct PreparedKw {
+    card: usize,
+    /// stored dictionary chunks with their first keys
+    dict: Vec<(Vec<u8>, Vec<u8>)>,
+    inverted: Option<Vec<u8>>,
+    bloom: Option<Vec<u8>>,
+    blocks: Vec<(Vec<u8>, BlockStats)>,
+}
+
 pub struct SegmentWriter {
     w: Box<dyn StorageWrite>,
     pos: u64,
@@ -157,36 +179,43 @@ impl SegmentWriter {
         }
     }
 
-    fn write_blocks<T: Copy>(
-        &mut self,
+    /// Encodes the blocks of a column (no I/O): what `write_prepared` emits, in order.
+    fn encode_blocks<T: Copy>(
+        opts: &WriteOpts,
         values: &[T],
         validity: Option<&Bitmap>,
         enc: impl Fn(&[T], Option<&Bitmap>, Compression, &mut Vec<u8>) -> BlockStats,
-        meta: &mut Vec<u8>,
-    ) -> Result<()> {
-        let br = self.opts.block_rows as usize;
+    ) -> Vec<(Vec<u8>, BlockStats)> {
+        let br = opts.block_rows as usize;
         let nblocks = values.len().div_ceil(br);
-        meta.extend_from_slice(&(nblocks as u32).to_le_bytes());
-        let mut entries = Vec::with_capacity(nblocks * BLOCK_ENTRY);
-        let mut buf = Vec::new();
+        let mut out = Vec::with_capacity(nblocks);
         for b in 0..nblocks {
             let (s, e) = (b * br, ((b + 1) * br).min(values.len()));
             let sub = validity.map(|v| Bitmap::from_fn(e - s, |i| v.get(s + i)));
             let sub = sub.as_ref().filter(|m| !m.all());
-            buf.clear();
-            let st = enc(&values[s..e], sub, self.opts.compression, &mut buf);
-            let (off, len, c) = self.emit(&buf)?;
-            entries.extend_from_slice(&off.to_le_bytes());
-            entries.extend_from_slice(&len.to_le_bytes());
-            entries.extend_from_slice(&c.to_le_bytes());
-            entries.extend_from_slice(&st.null_count.to_le_bytes());
-            entries.push(st.has_minmax as u8 | (st.has_nan as u8) << 1);
-            entries.extend_from_slice(&st.min.to_le_bytes());
-            entries.extend_from_slice(&st.max.to_le_bytes());
-            entries.extend_from_slice(&st.sum[0].to_le_bytes());
-            entries.extend_from_slice(&st.sum[1].to_le_bytes());
+            let mut buf = Vec::new();
+            let st = enc(&values[s..e], sub, opts.compression, &mut buf);
+            out.push((buf, st));
         }
-        meta.extend_from_slice(&entries);
+        out
+    }
+
+    /// Emits encoded blocks; their count and entries go to `meta`.
+    fn write_blocks(&mut self, blocks: &[(Vec<u8>, BlockStats)], meta: &mut Vec<u8>) -> Result<()> {
+        meta.extend_from_slice(&(blocks.len() as u32).to_le_bytes());
+        meta.reserve(blocks.len() * BLOCK_ENTRY);
+        for (buf, st) in blocks {
+            let (off, len, c) = self.emit(buf)?;
+            meta.extend_from_slice(&off.to_le_bytes());
+            meta.extend_from_slice(&len.to_le_bytes());
+            meta.extend_from_slice(&c.to_le_bytes());
+            meta.extend_from_slice(&st.null_count.to_le_bytes());
+            meta.push(st.has_minmax as u8 | (st.has_nan as u8) << 1);
+            meta.extend_from_slice(&st.min.to_le_bytes());
+            meta.extend_from_slice(&st.max.to_le_bytes());
+            meta.extend_from_slice(&st.sum[0].to_le_bytes());
+            meta.extend_from_slice(&st.sum[1].to_le_bytes());
+        }
         Ok(())
     }
 
@@ -196,33 +225,13 @@ impl SegmentWriter {
 
     /// Write a double column. A completely empty column takes nothing in the file.
     pub fn write_f64(&mut self, id: u32, values: &[f64], validity: Option<&Bitmap>) -> Result<()> {
-        self.check_rows(id, values.len())?;
-        if Self::all_null(validity, values.len()) {
-            return Ok(());
-        }
-        let mut meta = Vec::new();
-        self.write_blocks(values, validity, encode_block_f64, &mut meta)?;
-        self.cols.push(ColEntry {
-            id,
-            ty: ColType::F64,
-            meta,
-        });
-        Ok(())
+        let p = Self::prepare_f64(&self.opts, values, validity);
+        self.write_prepared(id, p)
     }
 
     pub fn write_i64(&mut self, id: u32, values: &[i64], validity: Option<&Bitmap>) -> Result<()> {
-        self.check_rows(id, values.len())?;
-        if Self::all_null(validity, values.len()) {
-            return Ok(());
-        }
-        let mut meta = Vec::new();
-        self.write_blocks(values, validity, encode_block_i64, &mut meta)?;
-        self.cols.push(ColEntry {
-            id,
-            ty: ColType::I64,
-            meta,
-        });
-        Ok(())
+        let p = Self::prepare_i64(&self.opts, values, validity);
+        self.write_prepared(id, p)
     }
 
     /// Write a keyword column: the segment's sorted dictionary (code order = byte order),
@@ -248,10 +257,48 @@ impl SegmentWriter {
         extra: &[&[u8]],
         kopts: KeywordOpts,
     ) -> Result<()> {
+        let p = Self::prepare_keyword(&self.opts, values, validity, extra, kopts)?;
+        self.write_prepared(id, p)
+    }
+
+    /// The options the columns of this writer are encoded with (for [`Self::prepare_f64`] and the others).
+    pub fn opts(&self) -> WriteOpts {
+        self.opts
+    }
+
+    /// A double column encoded without writing it (columns can be encoded in parallel, then written in order
+    /// by [`Self::write_prepared`]: the file is the same as from [`Self::write_f64`]).
+    pub fn prepare_f64(opts: &WriteOpts, values: &[f64], validity: Option<&Bitmap>) -> PreparedCol {
+        let rows = values.len();
+        if Self::all_null(validity, rows) {
+            return PreparedCol { rows, body: Prepared::Empty };
+        }
+        let blocks = Self::encode_blocks(opts, values, validity, encode_block_f64);
+        PreparedCol { rows, body: Prepared::Num(ColType::F64, blocks) }
+    }
+
+    /// An integer column encoded without writing it (see [`Self::prepare_f64`]).
+    pub fn prepare_i64(opts: &WriteOpts, values: &[i64], validity: Option<&Bitmap>) -> PreparedCol {
+        let rows = values.len();
+        if Self::all_null(validity, rows) {
+            return PreparedCol { rows, body: Prepared::Empty };
+        }
+        let blocks = Self::encode_blocks(opts, values, validity, encode_block_i64);
+        PreparedCol { rows, body: Prepared::Num(ColType::I64, blocks) }
+    }
+
+    /// A keyword column encoded without writing it (see [`Self::prepare_f64`] and
+    /// [`Self::write_keyword_with_dict`]).
+    pub fn prepare_keyword(
+        opts: &WriteOpts,
+        values: &StrVec,
+        validity: Option<&Bitmap>,
+        extra: &[&[u8]],
+        kopts: KeywordOpts,
+    ) -> Result<PreparedCol> {
         let n = values.len();
-        self.check_rows(id, n)?;
         if Self::all_null(validity, n) {
-            return Ok(());
+            return Ok(PreparedCol { rows: n, body: Prepared::Empty });
         }
         let is_valid = |i: usize| validity.is_none_or(|v| v.get(i));
         let mut uniq: HashMap<&[u8], u32> = HashMap::new();
@@ -280,9 +327,8 @@ impl SegmentWriter {
             .collect();
 
         // dictionary in chunks
-        let mut index = Vec::new();
-        index.extend_from_slice(&(card.div_ceil(DICT_CHUNK) as u32).to_le_bytes());
-        let (mut raw, mut stored) = (Vec::new(), Vec::new());
+        let mut dict = Vec::with_capacity(card.div_ceil(DICT_CHUNK));
+        let mut raw = Vec::new();
         for chunk in sorted.chunks(DICT_CHUNK) {
             raw.clear();
             raw.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
@@ -292,27 +338,38 @@ impl SegmentWriter {
             for s in chunk {
                 raw.extend_from_slice(s);
             }
-            stored.clear();
-            compress::wrap(self.opts.compression, &raw, &mut stored);
-            let (off, len, c) = self.emit(&stored)?;
-            index.extend_from_slice(&off.to_le_bytes());
-            index.extend_from_slice(&len.to_le_bytes());
-            index.extend_from_slice(&c.to_le_bytes());
-            index.extend_from_slice(&(chunk[0].len() as u32).to_le_bytes());
-            index.extend_from_slice(chunk[0]);
+            let mut stored = Vec::new();
+            compress::wrap(opts.compression, &raw, &mut stored);
+            dict.push((stored, chunk[0].to_vec()));
         }
-        let (idx_off, idx_len, idx_crc) = self.emit(&index)?;
 
         // inverted index: code → Roaring bitmap of rows
         let want_inv = kopts.inverted.unwrap_or(card <= 1024.max(n / 16));
-        let (mut inv_off, mut inv_len) = (0u64, 0u64);
+        let mut inverted = None;
         if want_inv && card > 0 {
-            let mut bms = vec![RoaringBitmap::new(); card];
+            // the rows of every code, grouped by a counting sort (rows ascending within a code); each bitmap is
+            // built from its sorted rows in one pass (`RoaringBitmap::push` looks for the maximum of a bitmap
+            // container from its end on every call)
+            let mut start_of = vec![0u32; card + 1];
             for i in (0..n).filter(|i| is_valid(*i)) {
-                bms[codes[i] as usize].push(i as u32);
+                start_of[codes[i] as usize + 1] += 1;
             }
+            for c in 0..card {
+                start_of[c + 1] += start_of[c];
+            }
+            let mut next = start_of.clone();
+            let mut grouped = vec![0u32; start_of[card] as usize];
+            for i in (0..n).filter(|i| is_valid(*i)) {
+                let c = codes[i] as usize;
+                grouped[next[c] as usize] = i as u32;
+                next[c] += 1;
+            }
+            drop(next);
             let mut blob = vec![0u8; (card + 1) * 8];
-            for (c, bm) in bms.iter().enumerate() {
+            for c in 0..card {
+                let rows = &grouped[start_of[c] as usize..start_of[c + 1] as usize];
+                let bm = RoaringBitmap::from_sorted_iter(rows.iter().copied())
+                    .map_err(|_| Error::invalid("inverted index rows out of order"))?;
                 let start = blob.len() as u64;
                 blob[c * 8..c * 8 + 8].copy_from_slice(&start.to_le_bytes());
                 let mut ser = Vec::with_capacity(bm.serialized_size());
@@ -323,41 +380,84 @@ impl SegmentWriter {
             }
             let end = blob.len() as u64;
             blob[card * 8..card * 8 + 8].copy_from_slice(&end.to_le_bytes());
-            let (o, _, _) = self.emit(&blob)?;
-            inv_off = o;
-            inv_len = blob.len() as u64;
+            inverted = Some(blob);
         }
 
         // bloom over dictionary values
-        let (mut bloom_off, mut bloom_len, mut bloom_crc) = (0u64, 0u32, 0u32);
-        if kopts.bloom && card > 0 {
-            let bloom = Bloom::build(sorted.iter().copied(), card);
-            let blob = bloom.to_bytes();
-            (bloom_off, bloom_len, bloom_crc) = self.emit(&blob)?;
-        }
+        let bloom = (kopts.bloom && card > 0).then(|| Bloom::build(sorted.iter().copied(), card).to_bytes());
+        let blocks = Self::encode_blocks(opts, &codes, validity, encode_block_i64);
+        Ok(PreparedCol {
+            rows: n,
+            body: Prepared::Keyword(Box::new(PreparedKw {
+                card,
+                dict,
+                inverted,
+                bloom,
+                blocks,
+            })),
+        })
+    }
 
-        let mut meta = Vec::new();
-        let mut kw = Vec::with_capacity(KW_HEADER);
-        kw.extend_from_slice(&(card as u32).to_le_bytes());
-        kw.extend_from_slice(&idx_off.to_le_bytes());
-        kw.extend_from_slice(&idx_len.to_le_bytes());
-        kw.extend_from_slice(&idx_crc.to_le_bytes());
-        kw.extend_from_slice(&inv_off.to_le_bytes());
-        kw.extend_from_slice(&inv_len.to_le_bytes());
-        kw.extend_from_slice(&bloom_off.to_le_bytes());
-        kw.extend_from_slice(&bloom_len.to_le_bytes());
-        kw.extend_from_slice(&bloom_crc.to_le_bytes());
-        let mut blocks = Vec::new();
-        self.write_blocks(&codes, validity, encode_block_i64, &mut blocks)?;
-        // layout: num_blocks, kw header, block entries
-        meta.extend_from_slice(&blocks[..4]);
-        meta.extend_from_slice(&kw);
-        meta.extend_from_slice(&blocks[4..]);
-        self.cols.push(ColEntry {
-            id,
-            ty: ColType::Keyword,
-            meta,
-        });
+    /// Writes a column encoded by one of the `prepare_*` functions (with these writer options).
+    pub fn write_prepared(&mut self, id: u32, p: PreparedCol) -> Result<()> {
+        self.check_rows(id, p.rows)?;
+        let (ty, meta) = match p.body {
+            Prepared::Empty => return Ok(()),
+            Prepared::Num(ty, blocks) => {
+                let mut meta = Vec::new();
+                self.write_blocks(&blocks, &mut meta)?;
+                (ty, meta)
+            }
+            Prepared::Keyword(kw) => {
+                let PreparedKw {
+                    card,
+                    dict,
+                    inverted,
+                    bloom,
+                    blocks,
+                } = *kw;
+                let mut index = Vec::new();
+                index.extend_from_slice(&(dict.len() as u32).to_le_bytes());
+                for (stored, first) in &dict {
+                    let (off, len, c) = self.emit(stored)?;
+                    index.extend_from_slice(&off.to_le_bytes());
+                    index.extend_from_slice(&len.to_le_bytes());
+                    index.extend_from_slice(&c.to_le_bytes());
+                    index.extend_from_slice(&(first.len() as u32).to_le_bytes());
+                    index.extend_from_slice(first);
+                }
+                let (idx_off, idx_len, idx_crc) = self.emit(&index)?;
+                let (mut inv_off, mut inv_len) = (0u64, 0u64);
+                if let Some(blob) = &inverted {
+                    let (o, _, _) = self.emit(blob)?;
+                    inv_off = o;
+                    inv_len = blob.len() as u64;
+                }
+                let (mut bloom_off, mut bloom_len, mut bloom_crc) = (0u64, 0u32, 0u32);
+                if let Some(blob) = &bloom {
+                    (bloom_off, bloom_len, bloom_crc) = self.emit(blob)?;
+                }
+                let mut kwh = Vec::with_capacity(KW_HEADER);
+                kwh.extend_from_slice(&(card as u32).to_le_bytes());
+                kwh.extend_from_slice(&idx_off.to_le_bytes());
+                kwh.extend_from_slice(&idx_len.to_le_bytes());
+                kwh.extend_from_slice(&idx_crc.to_le_bytes());
+                kwh.extend_from_slice(&inv_off.to_le_bytes());
+                kwh.extend_from_slice(&inv_len.to_le_bytes());
+                kwh.extend_from_slice(&bloom_off.to_le_bytes());
+                kwh.extend_from_slice(&bloom_len.to_le_bytes());
+                kwh.extend_from_slice(&bloom_crc.to_le_bytes());
+                let mut bl = Vec::new();
+                self.write_blocks(&blocks, &mut bl)?;
+                // layout: num_blocks, kw header, block entries
+                let mut meta = Vec::with_capacity(bl.len() + kwh.len());
+                meta.extend_from_slice(&bl[..4]);
+                meta.extend_from_slice(&kwh);
+                meta.extend_from_slice(&bl[4..]);
+                (ColType::Keyword, meta)
+            }
+        };
+        self.cols.push(ColEntry { id, ty, meta });
         Ok(())
     }
 
