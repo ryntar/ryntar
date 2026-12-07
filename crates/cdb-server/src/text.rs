@@ -6,6 +6,10 @@ use crate::mapping::{FType, FieldDef};
 use crate::textfmt::{encode_positions, PostingsCursor, TermInfo, TextFile, TextWriter};
 use std::collections::HashMap;
 
+/// Term → postings while an index is built (FxHash: the terms are not chosen by an adversary that could
+/// flood one bucket, and SipHash was a tenth of the build).
+type TermMap<V> = HashMap<String, V, rustc_hash::FxBuildHasher>;
+
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 pub struct Postings {
     pub docs: Vec<u32>,
@@ -77,6 +81,15 @@ struct Acc {
 }
 
 impl Acc {
+    /// (a placeholder: no `pos_start`)
+    fn empty() -> Acc {
+        Acc {
+            docs: Vec::new(),
+            freqs: Vec::new(),
+            pos_start: Vec::new(),
+            positions: Vec::new(),
+        }
+    }
     fn new() -> Acc {
         Acc {
             docs: Vec::new(),
@@ -95,10 +108,36 @@ impl Acc {
     }
 }
 
+/// The term maps of a build are split by term into this many partitions (a power of two), which are joined
+/// side by side.
+const PARTS: usize = 16;
+
+/// The partition of a term.
+#[inline]
+fn part_of(t: &str) -> usize {
+    use std::hash::BuildHasher;
+    (rustc_hash::FxBuildHasher.hash_one(t) >> (64 - PARTS.trailing_zeros())) as usize
+}
+
+fn new_maps() -> Vec<TermMap<Acc>> {
+    (0..PARTS).map(|_| TermMap::default()).collect()
+}
+
+/// The postings of all partitions, sorted by term.
+fn sorted_terms(maps: &mut [TermMap<Acc>]) -> Vec<(String, Acc)> {
+    use rayon::prelude::*;
+    let mut list: Vec<(String, Acc)> = Vec::with_capacity(maps.iter().map(|m| m.len()).sum());
+    for m in maps.iter_mut() {
+        list.extend(m.drain());
+    }
+    list.par_sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    list
+}
+
 /// What one range of rows contributes to an index being built.
-#[derive(Default)]
 struct Part {
-    map: HashMap<String, Acc>,
+    /// by partition ([`part_of`])
+    maps: Vec<TermMap<Acc>>,
     norms: Vec<(u32, u8)>,
     present: Vec<u32>,
     doc_count: u64,
@@ -119,7 +158,7 @@ impl Acc {
     }
 }
 
-fn join(map: &mut HashMap<String, Acc>, t: String, acc: Acc) -> usize {
+fn join(map: &mut TermMap<Acc>, t: String, acc: Acc) -> usize {
     match map.entry(t) {
         std::collections::hash_map::Entry::Vacant(e) => {
             let b = acc.bytes() + e.key().len();
@@ -161,7 +200,51 @@ impl Stats {
     }
 }
 
-/// Analyses rows `a..b` (their values come from `get`).
+impl Part {
+    fn new() -> Part {
+        Part {
+            maps: new_maps(),
+            norms: Vec::new(),
+            present: Vec::new(),
+            doc_count: 0,
+            sum_ttf: 0,
+        }
+    }
+}
+
+/// The terms and positions of `shingle_for(shingle, an.analyze(text))`. The standard tokenizer with at most a
+/// lowercase filter (the default analyzer) does not build the tokens: the terms go to `f` from one buffer.
+fn for_each_term(an: &crate::analysis::Analyzer, shingle: u8, text: &str, f: &mut dyn FnMut(&str, u32)) {
+    use crate::analysis::{Filter, Tokenizer};
+    if let (0, Tokenizer::Standard { max_len }, [] | [Filter::Lowercase]) = (shingle, &an.tokenizer, &an.filters[..]) {
+        let lower = !an.filters.is_empty();
+        let mut buf = String::new();
+        crate::uax29::scan(text, *max_len, |start, end, pos| {
+            let t = &text[start..end];
+            if !lower {
+                return f(t, pos);
+            }
+            buf.clear();
+            if t.is_ascii() {
+                buf.push_str(t);
+                buf.make_ascii_lowercase();
+            } else {
+                buf.push_str(&crate::analysis::lower(t));
+            }
+            // (the lowercase filter drops empty terms)
+            if !buf.is_empty() {
+                f(&buf, pos);
+            }
+        });
+        return;
+    }
+    for t in shingle_for(shingle, an.analyze(text)) {
+        f(&t.term, t.pos);
+    }
+}
+
+/// Analyses rows `a..b` (their values come from `get`). Each distinct term of the range gets a slot once; a
+/// row adds its positions to the slots of its terms.
 fn analyze_range(
     an: &crate::analysis::Analyzer,
     shingle: u8,
@@ -169,42 +252,70 @@ fn analyze_range(
     b: u32,
     get: &(dyn Fn(u32) -> EsResult<Option<Vec<String>>> + Sync),
 ) -> EsResult<Part> {
-    let mut part = Part::default();
+    let mut part = Part::new();
+    let mut slots: TermMap<u32> = TermMap::default();
+    let mut accs: Vec<Acc> = Vec::new();
+    // the slots of the row's terms
+    let mut touched: Vec<u32> = Vec::new();
     for row in a..b {
         let Some(values) = get(row)? else { continue };
         part.present.push(row);
-        let mut per_doc: HashMap<String, Vec<u32>> = HashMap::new();
         let mut base = 0u32;
         let mut len = 0u32;
+        let mut ttf = 0u64;
         for v in &values {
-            let toks = shingle_for(shingle, an.analyze(v));
             let mut last = 0u32;
             let mut prev_pos: Option<u32> = None;
-            for t in toks {
+            for_each_term(an, shingle, v, &mut |term: &str, pos: u32| {
                 // overlapping tokens (same position) do not count towards length (discountOverlaps)
-                if prev_pos != Some(t.pos) {
+                if prev_pos != Some(pos) {
                     len += 1;
                 }
-                prev_pos = Some(t.pos);
-                last = last.max(t.pos);
-                per_doc.entry(t.term).or_default().push(base + t.pos);
-            }
+                prev_pos = Some(pos);
+                last = last.max(pos);
+                let slot = match slots.get(term) {
+                    Some(&s) => s,
+                    None => {
+                        let s = accs.len() as u32;
+                        slots.insert(term.to_string(), s);
+                        accs.push(Acc::new());
+                        s
+                    }
+                };
+                let acc = &mut accs[slot as usize];
+                if acc.docs.last() != Some(&row) {
+                    acc.docs.push(row);
+                    acc.freqs.push(0);
+                    touched.push(slot);
+                }
+                acc.positions.push(base + pos);
+                if let Some(f) = acc.freqs.last_mut() {
+                    *f += 1;
+                }
+                ttf += 1;
+            });
             base += last + 1 + POSITION_GAP;
         }
-        if per_doc.is_empty() {
+        if touched.is_empty() {
             continue;
         }
         part.doc_count += 1;
-        part.sum_ttf += per_doc.values().map(|p| p.len() as u64).sum::<u64>();
+        part.sum_ttf += ttf;
         part.norms.push((row, int_to_byte4(len)));
-        for (t, mut pos) in per_doc {
-            pos.sort_unstable();
-            let acc = part.map.entry(t).or_insert_with(Acc::new);
-            acc.docs.push(row);
-            acc.freqs.push(pos.len() as u32);
-            acc.positions.extend_from_slice(&pos);
+        for &s in &touched {
+            let acc = &mut accs[s as usize];
+            let from = acc.pos_start.last().copied().unwrap_or(0) as usize;
+            let doc = &mut acc.positions[from..];
+            if !doc.is_sorted() {
+                doc.sort_unstable();
+            }
             acc.pos_start.push(acc.positions.len() as u32);
         }
+        touched.clear();
+    }
+    for (t, s) in slots {
+        let acc = std::mem::replace(&mut accs[s as usize], Acc::empty());
+        part.maps[part_of(&t)].insert(t, acc);
     }
     Ok(part)
 }
@@ -223,11 +334,10 @@ fn spill(
     storage: &dyn cdb_format::storage::Storage,
     path: &str,
     k: usize,
-    map: &mut HashMap<String, Acc>,
+    maps: &mut [TermMap<Acc>],
 ) -> EsResult<String> {
     let p = format!("{path}.r{k}.tmp");
-    let mut list: Vec<(String, Acc)> = map.drain().collect();
-    list.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    let list = sorted_terms(maps);
     let mut w = storage.create(&p)?;
     let mut buf = Vec::with_capacity(1 << 20);
     for (t, acc) in list {
@@ -358,7 +468,7 @@ impl TextField {
         let an = analyzer_of(f, reg)?;
         let n = rows as usize;
         let mut st = Stats::new(n);
-        let mut map: HashMap<String, Acc> = HashMap::new();
+        let mut maps = new_maps();
         let mut held = 0usize;
         let mut runs: Vec<String> = Vec::new();
         let threads = rayon::current_num_threads().max(1) as u32;
@@ -372,24 +482,39 @@ impl TextField {
                     .par_iter()
                     .map(|&(x, y)| analyze_range(&an, f.shingle, x, y, get))
                     .collect::<EsResult<_>>()?;
-                for part in parts {
+                // the partitions side by side, each taking the parts in row order
+                let mut by_part: Vec<Vec<TermMap<Acc>>> = (0..PARTS).map(|_| Vec::with_capacity(parts.len())).collect();
+                for mut part in parts {
                     st.add(&part);
-                    for (t, acc) in part.map {
-                        held += join(&mut map, t, acc);
+                    for (p, m) in part.maps.drain(..).enumerate() {
+                        by_part[p].push(m);
                     }
                 }
+                held += maps
+                    .par_iter_mut()
+                    .zip(by_part)
+                    .map(|(map, srcs)| {
+                        let mut h = 0;
+                        for src in srcs {
+                            for (t, acc) in src {
+                                h += join(map, t, acc);
+                            }
+                        }
+                        h
+                    })
+                    .sum::<usize>();
                 if held > run_bytes {
-                    runs.push(spill(&**storage, path, runs.len(), &mut map)?);
+                    runs.push(spill(&**storage, path, runs.len(), &mut maps)?);
                     held = 0;
                 }
                 a = b;
             }
-            if !runs.is_empty() && !map.is_empty() {
-                runs.push(spill(&**storage, path, runs.len(), &mut map)?);
+            if !runs.is_empty() && maps.iter().any(|m| !m.is_empty()) {
+                runs.push(spill(&**storage, path, runs.len(), &mut maps)?);
             }
             Ok(())
         })();
-        let out = res.and_then(|_| write_index(storage, path, an.approximate, st, map, &runs));
+        let out = res.and_then(|_| write_index(storage, path, an.approximate, st, maps, &runs));
         for r in &runs {
             let _ = storage.delete(r);
         }
@@ -403,7 +528,7 @@ fn write_index(
     path: &str,
     approximate: bool,
     st: Stats,
-    mut map: HashMap<String, Acc>,
+    mut maps: Vec<TermMap<Acc>>,
     runs: &[String],
 ) -> EsResult<()> {
     let mut w = TextWriter::create(&**storage, path, &st.norms, &st.present, approximate)?;
@@ -418,8 +543,7 @@ fn write_index(
         w.finish_term()
     };
     if runs.is_empty() {
-        let mut list: Vec<(String, Acc)> = map.drain().collect();
-        list.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        let list = sorted_terms(&mut maps);
         for (t, acc) in &list {
             put(&mut w, t.as_bytes(), acc)?;
         }
@@ -480,8 +604,11 @@ pub(crate) fn build_at_flush(cx: &crate::segparts::BuildCx<'_>) -> EsResult<()> 
         return Ok(());
     }
     let n = cx.rows as usize;
-    // values[row][field]
-    let values: Vec<Vec<Option<Vec<String>>>> = (0..n)
+    // values of a field by row, in chunks of `CHUNK` rows behind a lock each; the build takes each value once (no
+    // copy of the text), so it is released as the rows are analysed
+    const CHUNK: usize = 64;
+    type Chunk = std::sync::Mutex<Vec<Option<Vec<String>>>>;
+    let rows: Vec<Vec<Option<Vec<String>>>> = (0..n)
         .into_par_iter()
         .with_min_len(256)
         .map(|r| -> EsResult<Vec<Option<Vec<String>>>> {
@@ -491,13 +618,28 @@ pub(crate) fn build_at_flush(cx: &crate::segparts::BuildCx<'_>) -> EsResult<()> 
             Ok(fields.iter().map(|f| crate::index::text_values_in(cx.child, f, &v)).collect())
         })
         .collect::<EsResult<_>>()?;
+    let mut values: Vec<Vec<Chunk>> = fields.iter().map(|_| Vec::with_capacity(n.div_ceil(CHUNK))).collect();
+    for (i, row) in rows.into_iter().enumerate() {
+        for (k, v) in row.into_iter().enumerate() {
+            if i % CHUNK == 0 {
+                values[k].push(Chunk::new(Vec::with_capacity(CHUNK)));
+            }
+            if let Some(c) = values[k].last_mut() {
+                c.get_mut().unwrap_or_else(|p| p.into_inner()).push(v);
+            }
+        }
+    }
     // the fields side by side: the merge of a window's parts into one term map is sequential per field
     fields
         .par_iter()
         .enumerate()
         .map(|(k, f)| -> EsResult<()> {
             let path = cx.file(&format!("tx{}c", f.col));
-            let get = |r: u32| -> EsResult<Option<Vec<String>>> { Ok(values[r as usize][k].clone()) };
+            // (`build_to` asks for every row once)
+            let get = |r: u32| -> EsResult<Option<Vec<String>>> {
+                let r = r as usize;
+                Ok(values[k][r / CHUNK].lock().map(|mut c| c[r % CHUNK].take()).unwrap_or_default())
+            };
             TextField::build_to(f, &cx.index.analyzers, cx.rows, &get, cx.storage, &path)
         })
         .collect::<EsResult<Vec<()>>>()?;
@@ -941,6 +1083,25 @@ mod tests {
                 })
             })
             .collect()
+    }
+
+    /// The terms of the default analyzer without tokens equal those of `analyze`.
+    #[test]
+    fn terms_without_tokens_equal_the_analyzer() {
+        let reg = Registry::from_settings(&serde_json::json!({})).unwrap();
+        let an = reg.get("standard").unwrap();
+        for text in [
+            "The QUICK brown fox's 3.5 Ünïcödé İstanbul ΣΑΣ straße",
+            "a\u{301}B 日本語 🏥 x_Y, end.",
+            "",
+            "   ",
+            &"Long".repeat(100),
+        ] {
+            let mut got = Vec::new();
+            for_each_term(&an, 0, text, &mut |t, p| got.push((t.to_string(), p)));
+            let want: Vec<(String, u32)> = an.analyze(text).into_iter().map(|t| (t.term, t.pos)).collect();
+            assert_eq!(got, want, "{text}");
+        }
     }
 
     /// The streaming build (with runs spilled to disk and merged) writes the same file whatever the run size
