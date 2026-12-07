@@ -172,7 +172,7 @@ impl Drop for Timed {
 /// Sorts (key, row) pairs for a writer in bounded memory: up to `SPILL_ENTRIES` pairs in memory (and as many in
 /// the radix sort's second buffer), sorted runs of 12-byte records in temporary files `{path}.r{i}.tmp` beyond
 /// that, merged at the end.
-struct Sorter<'a> {
+pub(crate) struct Sorter<'a> {
     storage: &'a Arc<dyn Storage>,
     path: String,
     buf: Vec<(i64, u32)>,
@@ -239,7 +239,7 @@ fn radix_sort(v: &mut Vec<(i64, u32)>, tmp: &mut Vec<(i64, u32)>, rows_sorted: b
 }
 
 impl<'a> Sorter<'a> {
-    fn new(storage: &'a Arc<dyn Storage>, path: &str) -> Sorter<'a> {
+    pub(crate) fn new(storage: &'a Arc<dyn Storage>, path: &str) -> Sorter<'a> {
         Sorter {
             storage,
             path: path.to_string(),
@@ -253,7 +253,7 @@ impl<'a> Sorter<'a> {
     }
 
     #[inline]
-    fn push(&mut self, key: i64, row: u32) -> EsResult<()> {
+    pub(crate) fn push(&mut self, key: i64, row: u32) -> EsResult<()> {
         if row < self.last_row {
             self.rows_sorted = false;
         }
@@ -291,7 +291,7 @@ impl<'a> Sorter<'a> {
     }
 
     /// Feeds every pair, sorted, to `out`.
-    fn finish(mut self, out: &mut VxWriter) -> EsResult<()> {
+    pub(crate) fn finish(mut self, out: &mut VxWriter) -> EsResult<()> {
         if self.runs.is_empty() {
             self.sort();
             self.tmp = Vec::new();

@@ -61,6 +61,11 @@ pub enum Within<'a> {
 /// Per-row test of a clause (point reads of columns).
 pub trait Verifier {
     fn matches(&mut self, row: u32) -> EsResult<bool>;
+
+    /// The rows of `acc` it matches, when it has a cheaper way than [`Verifier::matches`] row by row.
+    fn matches_of(&mut self, _acc: &RoaringBitmap) -> EsResult<Option<RoaringBitmap>> {
+        Ok(None)
+    }
 }
 
 /// Per-row scores of a clause that has no constant score (stage 6).
@@ -194,6 +199,9 @@ pub fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<B
             return legacy()
         }
         _ => {}
+    }
+    if let Some(c) = super::leaf_geo::compile(ctx, q, st, need)? {
+        return Ok(c);
     }
     Ok(match q {
         Q::Named { query, .. } => return compile(ctx, query, st, scored),
@@ -441,6 +449,21 @@ pub fn const_shape(ctx: &ShardCtx, q: &Q) -> bool {
                     }))
         }
         Q::Bool { must, should, .. } => should.is_empty() && must.iter().all(|q| const_shape(ctx, q)),
+        // the geo queries `leaf_geo` runs natively: constant scores
+        Q::GeoBox { field, .. }
+        | Q::GeoDistance {
+            field, plane: false, ..
+        }
+        | Q::GeoCircle { field, .. } => ctx.mapping.get(field).is_some_and(|f| matches!(f.ty, FType::GeoPoint)),
+        Q::GeoGrid { field, cell, .. } => {
+            ctx.mapping.get(field).is_some_and(|f| matches!(f.ty, FType::GeoPoint))
+                && (matches!(cell, crate::geo::GridCell::Hex(_)) || cell.encoded().is_ok())
+        }
+        Q::GeoShape { field, rings, relation } => {
+            ctx.mapping.get(field).is_some_and(|f| matches!(f.ty, FType::GeoPoint))
+                && !(relation == "contains"
+                    && matches!(rings.as_slice(), [poly] if poly.len() == 1 && poly[0].len() == 1))
+        }
         _ => false,
     }
 }

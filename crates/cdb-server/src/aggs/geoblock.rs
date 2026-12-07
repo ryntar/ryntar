@@ -1,0 +1,614 @@
+//! Block-mode collection of root aggregations over a `geo_point` field: `geo_centroid`, `geo_bounds`,
+//! `value_count`, `geo_distance` and the grids, without sub-aggregations. The points of the matching rows are
+//! read in tight loops: from the decoded columns the row-by-row collectors read too (`Seg::dv`, cached) when
+//! the matches are many, else by point reads of the column blocks; they go into the accumulators in row order,
+//! each row's first point and then its further ones, so the sums come out bit for bit as the row-by-row
+//! collectors (`collect_one`) give them.
+
+use super::ext::{XDef, XSt};
+use super::{AggDef, Bucket, Kind, MetricKind, NumsOp, St};
+use crate::col::Col;
+use crate::error::EsResult;
+use crate::index::{Dv, MultiCol, MvVals, Seg, SegState};
+use crate::mapping::FType;
+use crate::query::ShardCtx;
+use roaring::RoaringBitmap;
+use std::sync::Arc;
+
+/// An aggregation this module collects in a segment, with the columns of its field.
+pub(super) struct Planned {
+    what: What,
+    lat: Option<Col>,
+    lon: Option<Col>,
+    more: Option<(Arc<MultiCol>, Arc<MultiCol>)>,
+    /// the further latitudes alone (what `value_count` counts)
+    lat_more: Option<Arc<MultiCol>>,
+    seg: Arc<Seg>,
+    col: u32,
+    /// the decoded columns, when the rows are read from them (see [`Planned::dense_for`])
+    dense: Option<(Arc<Dv>, Arc<Dv>)>,
+}
+
+/// Matches per row of the segment from which the points are read from the decoded columns.
+const DENSE: u64 = 32;
+
+impl Planned {
+    /// Reads the points from the decoded columns when the matches `docs` are many.
+    fn dense_for(&mut self, docs: &RoaringBitmap) -> EsResult<()> {
+        if self.lat.is_none() || self.lon.is_none() {
+            return Ok(());
+        }
+        let (a, b) = if docs.len() * DENSE >= self.seg.rows as u64 {
+            (self.seg.dv(self.col)?, self.seg.dv(self.col + 1)?)
+        } else {
+            // few matches: the decoded columns only when they are at hand (the key `Seg::dv` caches them by)
+            let cached = |col: u32| crate::index::STRUCTS.get::<Dv>((self.seg.reader.file_id(), 10, col));
+            match (cached(self.col), cached(self.col + 1)) {
+                (Some(a), Some(b)) => (a, b),
+                _ => return Ok(()),
+            }
+        };
+        if matches!((&*a, &*b), (Dv::F { .. }, Dv::F { .. })) {
+            self.dense = Some((a, b));
+        }
+        Ok(())
+    }
+}
+
+enum What {
+    Nums(NumsOp),
+    Count,
+    Distance,
+    Grid,
+}
+
+/// The plan for root aggregation `d` in segment `st`, when this module takes it.
+pub(super) fn plan(d: &AggDef, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Option<Planned>> {
+    if !d.subs.is_empty() {
+        return Ok(None);
+    }
+    let (what, field) = match &d.kind {
+        Kind::Nums {
+            op: op @ (NumsOp::GeoCentroid | NumsOp::GeoBounds),
+            fields,
+            missing,
+            filters,
+            ..
+        } if filters.is_empty() && missing.iter().all(Option::is_none) => (What::Nums(*op), &fields[0]),
+        Kind::Metric {
+            kind: MetricKind::ValueCount,
+            field,
+            missing: None,
+        } => (What::Count, field),
+        Kind::X(x) => match &**x {
+            XDef::GeoDistance(def) if !def.ranges.is_empty() => (What::Distance, &def.field),
+            XDef::GeoGrid(def) => (What::Grid, &def.field),
+            _ => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    if ctx.runtime_field(field).is_some() {
+        return Ok(None);
+    }
+    let Some(f) = ctx.mapping.get(field).filter(|f| matches!(f.ty, FType::GeoPoint)) else {
+        return Ok(None);
+    };
+    let seg = &st.seg;
+    let more = match (seg.multi.get(&f.col), seg.multi.get(&(f.col + 1))) {
+        (Some(a), Some(b)) => Some((a.clone(), b.clone())),
+        _ => None,
+    };
+    Ok(Some(Planned {
+        what,
+        lat: Col::open(seg, f.col)?,
+        lon: Col::open(seg, f.col + 1)?,
+        more,
+        lat_more: seg.multi.get(&f.col).cloned(),
+        seg: seg.clone(),
+        col: f.col,
+        dense: None,
+    }))
+}
+
+#[inline]
+fn bit(valid: &[u64], i: usize) -> bool {
+    valid.get(i / 64).is_some_and(|w| w >> (i % 64) & 1 == 1)
+}
+
+/// Calls `f(row, first point)` for every row of `docs` in row order (`None`: the row has no first point).
+fn each_row(p: &Planned, docs: &RoaringBitmap, f: impl FnMut(u32, Option<(f64, f64)>)) -> EsResult<()> {
+    rows_in(p, docs, span(docs), f)
+}
+
+/// The rows from the first of `docs` to its last.
+fn span(docs: &RoaringBitmap) -> std::ops::Range<u32> {
+    match (docs.min(), docs.max()) {
+        (Some(a), Some(z)) => a..z + 1,
+        _ => 0..0,
+    }
+}
+
+/// [`each_row`] over the rows of `docs` in `rows`.
+fn rows_in(
+    p: &Planned,
+    docs: &RoaringBitmap,
+    rows: std::ops::Range<u32>,
+    mut f: impl FnMut(u32, Option<(f64, f64)>),
+) -> EsResult<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    if let Some((a, b)) = &p.dense {
+        let (Dv::F { vals: la, valid: va }, Dv::F { vals: lo, valid: vo }) = (&**a, &**b) else {
+            unreachable!("dense columns are of doubles");
+        };
+        let mut one = |r: u32| {
+            let i = r as usize;
+            let ok = i < la.len()
+                && i < lo.len()
+                && va.as_ref().is_none_or(|v| v.get(i))
+                && vo.as_ref().is_none_or(|v| v.get(i));
+            f(r, ok.then(|| (la[i], lo[i])));
+        };
+        if docs.range_cardinality(rows.clone()) == rows.len() as u64 {
+            rows.for_each(&mut one);
+        } else {
+            docs.range(rows).for_each(&mut one);
+        }
+        return Ok(());
+    }
+    let (Some(la), Some(lo)) = (&p.lat, &p.lon) else {
+        docs.range(rows).for_each(|r| f(r, None));
+        return Ok(());
+    };
+    let br = la.block_rows() as u32;
+    let (mut lav, mut lov, mut va, mut vo) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut ca, mut co) = (la.cursor(), lo.cursor());
+    let blocks = rows.start / br..(rows.end.div_ceil(br)).min(la.blocks() as u32);
+    for b in blocks {
+        let first = b * br;
+        let n = la.rows_in_block(b as usize) as u32;
+        let range = first.max(rows.start)..(first + n).min(rows.end);
+        let k = docs.range_cardinality(range.clone());
+        if k == 0 {
+            continue;
+        }
+        if k * 16 < n as u64 {
+            // a few rows of the block: point reads, without unpacking it
+            for r in docs.range(range) {
+                let pt = match (ca.f64(r)?, co.f64(r)?) {
+                    (Some(a), Some(b)) => Some((a, b)),
+                    _ => None,
+                };
+                f(r, pt);
+            }
+        } else if la.block_meta(b as usize).null_count < n {
+            la.decode_f64(b as usize, &mut lav, &mut va)?;
+            lo.decode_f64(b as usize, &mut lov, &mut vo)?;
+            let mut one = |r: u32| {
+                let i = (r - first) as usize;
+                f(r, (bit(&va, i) && bit(&vo, i)).then(|| (lav[i], lov[i])));
+            };
+            if k == (range.end - range.start) as u64 {
+                range.for_each(&mut one);
+            } else {
+                docs.range(range).for_each(&mut one);
+            }
+        } else {
+            docs.range(range).for_each(|r| f(r, None));
+        }
+    }
+    Ok(())
+}
+
+/// Rows from which the work is split over several threads.
+const PAR_ROWS: u64 = 1 << 14;
+/// Rows of one task (a whole number of blocks).
+const TASK_ROWS: u32 = 1 << 16;
+
+/// `work` over consecutive ranges of the rows `docs` spans, on several threads when there are many rows;
+/// `fold` takes the results in row order.
+fn by_tasks<T: Send>(
+    p: &Planned,
+    docs: &RoaringBitmap,
+    work: impl Fn(std::ops::Range<u32>) -> EsResult<T> + Sync,
+    mut fold: impl FnMut(T),
+) -> EsResult<()> {
+    use rayon::prelude::*;
+    let all = span(docs);
+    if docs.len() < PAR_ROWS {
+        fold(work(all)?);
+        return Ok(());
+    }
+    let br = p.lat.as_ref().map_or(1, |c| c.block_rows() as u32).max(1);
+    let per = (TASK_ROWS / br).max(1) * br;
+    let first = all.start - all.start % per;
+    let tasks: Vec<std::ops::Range<u32>> = (first..all.end)
+        .step_by(per as usize)
+        .map(|a| a.max(all.start)..(a + per).min(all.end))
+        .collect();
+    // (a few tasks per thread at a time, so that the results waiting for the fold stay small)
+    let wave = rayon::current_num_threads().max(1) * 2;
+    for group in tasks.chunks(wave) {
+        let done: Vec<EsResult<T>> = group.par_iter().map(|r| work(r.clone())).collect();
+        for t in done {
+            fold(t?);
+        }
+    }
+    Ok(())
+}
+
+/// Calls `f` with every further point of `row`.
+#[inline]
+fn more_of(p: &Planned, row: u32, mut f: impl FnMut(f64, f64)) {
+    if let Some((a, b)) = &p.more {
+        if let (MvVals::F(la), MvVals::F(lo)) = (a.vals(), b.vals()) {
+            for i in a.range(row) {
+                f(la.get(i), lo.get(i));
+            }
+        }
+    }
+}
+
+/// Collects the rows `docs` of the segment into `s`.
+pub(super) fn run(mut p: Planned, d: &AggDef, s: &mut St, docs: &RoaringBitmap) -> EsResult<()> {
+    match (&p.what, &d.kind, s) {
+        (What::Nums(op), _, St::Nums(acc)) => {
+            cov(0);
+            let op = *op;
+            p.dense_for(docs)?;
+            if let (Some((a, b)), None, NumsOp::GeoCentroid) = (&p.dense, &p.more, op) {
+                if let (Dv::F { vals: la, valid: None }, Dv::F { vals: lo, valid: None }) = (&**a, &**b) {
+                    if la.len() >= p.seg.rows as usize && lo.len() >= p.seg.rows as usize {
+                        cov(4);
+                        centroid_dense(acc, la, lo, docs);
+                        return Ok(());
+                    }
+                }
+            }
+            if p.dense.is_some() && op == NumsOp::GeoCentroid {
+                // one loop: the sums' chain of additions bounds it, the rest runs beside
+                let mut pts: Vec<(f64, f64)> = Vec::new();
+                each_row(&p, docs, |row, first| {
+                    if let Some((a, b)) = first {
+                        pts.push(crate::geo::quantize(a, b));
+                    }
+                    more_of(&p, row, |a, b| pts.push(crate::geo::quantize(a, b)));
+                    if pts.len() >= 4096 {
+                        centroid_sums(acc, &pts);
+                        pts.clear();
+                    }
+                })?;
+                centroid_sums(acc, &pts);
+                return Ok(());
+            }
+            each_row(&p, docs, |row, first| {
+                if let Some((a, b)) = first {
+                    op.add(acc, a, b);
+                }
+                more_of(&p, row, |a, b| op.add(acc, a, b));
+            })
+        }
+        (What::Count, _, St::Met(m)) => {
+            cov(1);
+            // a row counts its first latitude and every further point
+            let mut n = 0u64;
+            if let Some(la) = &p.lat {
+                let br = la.block_rows() as u32;
+                let mut va = Vec::new();
+                for b in 0..la.blocks() {
+                    let first = b as u32 * br;
+                    let rows = la.rows_in_block(b) as u32;
+                    let range = first..first + rows;
+                    let k = docs.range_cardinality(range.clone());
+                    if k == 0 {
+                        continue;
+                    }
+                    let nulls = la.block_meta(b).null_count;
+                    if nulls == 0 {
+                        n += k;
+                    } else if nulls < rows {
+                        la.validity(b, &mut va)?;
+                        n += docs.range(range).filter(|&r| bit(&va, (r - first) as usize)).count() as u64;
+                    }
+                }
+            }
+            if let Some(a) = &p.lat_more {
+                n += docs.iter().map(|r| a.range(r).len() as u64).sum::<u64>();
+            }
+            m.count += n;
+            Ok(())
+        }
+        (What::Distance, Kind::X(x), St::X(xs)) => {
+            let (XDef::GeoDistance(def), XSt::Buckets(map)) = (&**x, &mut **xs) else {
+                unreachable!("planned for a geo_distance aggregation");
+            };
+            cov(2);
+            let near = Near::new(def);
+            let mut counts = vec![0u64; def.ranges.len()];
+            p.dense_for(docs)?;
+            by_tasks(
+                &p,
+                docs,
+                |blocks| {
+                    let mut counts = vec![0u64; def.ranges.len()];
+                    let mut ds: Vec<f64> = Vec::new();
+                    rows_in(&p, docs, blocks, |row, first| {
+                        ds.clear();
+                        // as `ext::geo_points`: the quantized points of the row
+                        let mut push = |a: f64, b: f64| {
+                            let (a, b) = crate::geo::quantize(a, b);
+                            if near.may(a, b) {
+                                ds.push(def.distance(a, b));
+                            }
+                        };
+                        if let Some((a, b)) = first {
+                            push(a, b);
+                        }
+                        more_of(&p, row, &mut push);
+                        if ds.is_empty() {
+                            return;
+                        }
+                        for (i, (_, from, to)) in def.ranges.iter().enumerate() {
+                            if ds.iter().any(|d| *d >= *from && to.is_none_or(|to| *d < to)) {
+                                counts[i] += 1;
+                            }
+                        }
+                    })?;
+                    Ok(counts)
+                },
+                |c| counts.iter_mut().zip(c).for_each(|(x, y)| *x += y),
+            )?;
+            for (i, c) in counts.into_iter().enumerate() {
+                if c > 0 {
+                    let b = map.entry(super::TKey::I(i as i64)).or_insert_with(|| Bucket {
+                        count: 0,
+                        subs: Vec::new(),
+                    });
+                    b.count += c;
+                }
+            }
+            Ok(())
+        }
+        (What::Grid, Kind::X(x), St::X(xs)) => {
+            let (XDef::GeoGrid(def), XSt::Buckets(map)) = (&**x, &mut **xs) else {
+                unreachable!("planned for a grid aggregation");
+            };
+            cov(3);
+            p.dense_for(docs)?;
+            let mut cells: Vec<i64> = Vec::new();
+            let mut rows = def.tile.then(|| crate::geo::TileRows::new(1u32 << def.precision.min(31)));
+            each_row(&p, docs, |row, first| {
+                cells.clear();
+                let mut push = |a: f64, b: f64| {
+                    let (a, b) = crate::geo::quantize(a, b);
+                    if let Some(c) = def.cell_in(a, b, rows.as_mut()) {
+                        cells.push(c);
+                    }
+                };
+                if let Some((a, b)) = first {
+                    push(a, b);
+                }
+                more_of(&p, row, &mut push);
+                if cells.len() > 1 {
+                    cells.sort_unstable();
+                    cells.dedup();
+                }
+                for &c in &cells {
+                    map.entry(super::TKey::I(c))
+                        .or_insert_with(|| Bucket {
+                            count: 0,
+                            subs: Vec::new(),
+                        })
+                        .count += 1;
+                }
+            })
+        }
+        _ => unreachable!("a plan of this module is made for its state"),
+    }
+}
+
+/// `NumsOp::GeoCentroid.add` of the quantized points `pts` in order, the steps that do not depend on the
+/// order taken once.
+fn centroid_sums(acc: &mut [f64], pts: &[(f64, f64)]) {
+    if pts.is_empty() {
+        return;
+    }
+    match (exact_total(acc[0], acc[1]), exact_total(acc[2], acc[3])) {
+        (Some(lat), Some(lon)) => {
+            let (mut dlat, mut dlon) = (0i128, 0i128);
+            for part in pts.chunks(1 << 16) {
+                let (mut a, mut b) = (0i64, 0i64);
+                for &(y, x) in part {
+                    debug_assert!((y * GRID).fract() == 0.0 && (x * GRID).fract() == 0.0);
+                    a += (y * GRID) as i64;
+                    b += (x * GRID) as i64;
+                }
+                dlat += a as i128;
+                dlon += b as i128;
+            }
+            set_total(&mut acc[0..2], lat + dlat);
+            set_total(&mut acc[2..4], lon + dlon);
+        }
+        _ => {
+            let (mut lat, mut lon) = ([acc[0], acc[1]], [acc[2], acc[3]]);
+            for &(a, b) in pts {
+                super::compensated_add(&mut lat, a);
+                super::compensated_add(&mut lon, b);
+            }
+            acc[0..2].copy_from_slice(&lat);
+            acc[2..4].copy_from_slice(&lon);
+        }
+    }
+    // (counts of whole numbers: one sum is the same as as many additions of one)
+    acc[4] += pts.len() as f64;
+    acc[5] = acc[5].max(0.0);
+    acc[6] += pts.len() as f64;
+}
+
+/// Quantized coordinates are whole multiples of 2⁻³⁰ degrees (`k · 180 / 2³²`, `k · 360 / 2³²`).
+const GRID: f64 = (1u64 << 30) as f64;
+
+/// The exact total that a compensated sum `(s, c)` (see `compensated_add`) of quantized coordinates stands for,
+/// in units of 2⁻³⁰.
+///
+/// Values on that lattice of at most 2⁸ in size keep every step of the compensated sum exact but one: `v - c`
+/// is exact (both on the lattice, small), `s + corrected` is the exact running total rounded once, and
+/// `(t - s) - corrected` is exactly that rounding's error (Fast2Sum: a sum on the lattice is inexact only above
+/// 2²³, far above `corrected`). So after any sequence of additions `s` is the total rounded to the nearest
+/// double and `c = s - total`, whatever the order: the sum of the values as integers gives the same state.
+/// (Below 2⁶⁰ a rounding error stays within 2⁸.) `None`: a state off the lattice or beyond the bounds (the additions then go one by one).
+fn exact_total(s: f64, c: f64) -> Option<i128> {
+    let (a, b) = (s * GRID, c * GRID);
+    let whole = |x: f64| x.is_finite() && x.fract() == 0.0 && x.abs() < 2f64.powi(100);
+    (whole(a) && whole(b) && s.abs() < 2f64.powi(60) && c.abs() <= 256.0).then(|| a as i128 - b as i128)
+}
+
+/// The state of a compensated sum whose exact total is `t` units of 2⁻³⁰ (see [`exact_total`]).
+fn set_total(acc: &mut [f64], t: i128) {
+    let s = t as f64;
+    acc[0] = s / GRID;
+    acc[1] = ((s as i128) - t) as f64 / GRID;
+}
+
+/// [`centroid_sums`] of the rows `docs` of columns without nulls and further points: runs of consecutive
+/// rows are quantized a slice at a time (a loop without branches) before the sums take them.
+fn centroid_dense(acc: &mut [f64], la: &[f64], lo: &[f64], docs: &RoaringBitmap) {
+    const RUN: u32 = 4096;
+    let mut q: Vec<(f64, f64)> = Vec::with_capacity(RUN as usize);
+    let all = span(docs);
+    let mut a = all.start;
+    while a < all.end {
+        let b = a.saturating_add(RUN).min(all.end);
+        let n = docs.range_cardinality(a..b);
+        q.clear();
+        if n == (b - a) as u64 {
+            let (sa, so) = (&la[a as usize..b as usize], &lo[a as usize..b as usize]);
+            q.extend(sa.iter().zip(so).map(|(&y, &x)| crate::geo::quantize(y, x)));
+        } else if n > 0 {
+            q.extend(docs.range(a..b).map(|r| crate::geo::quantize(la[r as usize], lo[r as usize])));
+        }
+        centroid_sums(acc, &q);
+        a = b;
+    }
+}
+
+/// A conservative test that a point may lie within the farthest bound of the ranges of a `geo_distance`
+/// aggregation (every range bounded): a point it rejects is in no range. The box around the origin is that
+/// of the circle on the sphere, widened by half a percent and a hundredth of a degree, far more than the
+/// error of the distance the ranges are tested with.
+struct Near {
+    on: bool,
+    lat0: f64,
+    lat1: f64,
+    lon0: f64,
+    lon1: f64,
+}
+
+impl Near {
+    fn new(def: &super::geoagg::DistDef) -> Near {
+        let off = Near {
+            on: false,
+            lat0: 0.0,
+            lat1: 0.0,
+            lon0: 0.0,
+            lon1: 0.0,
+        };
+        let Some(max) = def.ranges.iter().map(|r| r.2).try_fold(0.0f64, |m, t| t.map(|t| m.max(t))) else {
+            return off;
+        };
+        if def.plane || !max.is_finite() || !def.lat.is_finite() || !def.lon.is_finite() {
+            return off;
+        }
+        let meters = max / def.per_meter;
+        let r = meters / crate::geo::EARTH_MEAN_RADIUS_M * 1.005 + 0.01f64.to_radians();
+        let lat = def.lat.to_radians();
+        let (lat0, lat1) = (lat - r, lat + r);
+        if r >= std::f64::consts::FRAC_PI_4 || lat0 <= -std::f64::consts::FRAC_PI_2 || lat1 >= std::f64::consts::FRAC_PI_2 {
+            return off;
+        }
+        let dlon = (r.sin() / lat.cos()).min(1.0).asin();
+        Near {
+            on: true,
+            lat0: lat0.to_degrees(),
+            lat1: lat1.to_degrees(),
+            lon0: def.lon - dlon.to_degrees(),
+            lon1: def.lon + dlon.to_degrees(),
+        }
+    }
+
+    #[inline]
+    fn may(&self, lat: f64, lon: f64) -> bool {
+        if !self.on {
+            return true;
+        }
+        if lat < self.lat0 || lat > self.lat1 {
+            return false;
+        }
+        // (longitudes compared on the turn nearest the origin)
+        let mut x = lon;
+        let mid = (self.lon0 + self.lon1) * 0.5;
+        if x - mid > 180.0 {
+            x -= 360.0;
+        } else if mid - x > 180.0 {
+            x += 360.0;
+        }
+        x >= self.lon0 && x <= self.lon1
+    }
+}
+
+#[cfg(test)]
+fn cov(i: usize) {
+    use crate::exec::leaf_geo::cov;
+    cov::bump([&cov::AGG_NUMS, &cov::AGG_COUNT, &cov::AGG_DIST, &cov::AGG_GRID, &cov::AGG_SLICES][i], 1);
+}
+#[cfg(not(test))]
+#[inline(always)]
+fn cov(_: usize) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The integer sums leave exactly the state the compensated additions one by one do.
+    #[test]
+    fn centroid_sums_match_compensated_additions() {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for case in 0..40 {
+            // clustered or spread points, some cases far from zero so the totals round early
+            let (base, spread) = match case % 4 {
+                0 => ((55.0, 7.0), 2.0),
+                1 => ((-89.9, 179.9), 0.1),
+                2 => ((0.0, 0.0), 90.0),
+                _ => ((89.0, -179.0), 1.0),
+            };
+            let mut one = vec![0.0; 7];
+            let mut bulk = vec![0.0; 7];
+            for _ in 0..(1 + next() % 6) {
+                let n = (next() % 300_000) as usize;
+                let pts: Vec<(f64, f64)> = (0..n)
+                    .map(|_| {
+                        let f = |r: u64| (r % 2_000_001) as f64 / 1_000_000.0 - 1.0;
+                        let la = (base.0 + spread * f(next())).clamp(-90.0, 90.0);
+                        let lo = (base.1 + spread * f(next())).clamp(-180.0, 180.0);
+                        crate::geo::quantize(la, lo)
+                    })
+                    .collect();
+                for &(a, b) in &pts {
+                    crate::aggs::compensated_add(&mut one[0..2], a);
+                    crate::aggs::compensated_add(&mut one[2..4], b);
+                }
+                centroid_sums(&mut bulk, &pts);
+                for i in 0..4 {
+                    assert_eq!(one[i].to_bits(), bulk[i].to_bits(), "case {case} slot {i}: {one:?} {bulk:?}");
+                }
+            }
+        }
+    }
+}

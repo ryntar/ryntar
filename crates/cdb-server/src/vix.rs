@@ -1002,6 +1002,12 @@ impl ValueIndex {
     }
 
     /// Entries with lo <= key <= hi (`None`: unbounded). O(log blocks) + two in-leaf binary searches.
+    /// Entries with a key below `x`.
+    pub fn rank(&self, x: i64) -> u64 {
+        let ix = self.ix();
+        ix.global(ix.pos_lt(x))
+    }
+
     pub fn count(&self, lo: Option<i64>, hi: Option<i64>) -> u64 {
         let ix = self.ix();
         let a = lo.map_or(0, |x| ix.global(ix.pos_lt(x)));
@@ -1132,6 +1138,76 @@ impl ValueIndex {
             Acc::Sparse(mut v) => flush_sorted(&mut v, out),
         }
         Ok(())
+    }
+
+    /// The rows of the entries in the key intervals `ivs` (disjoint) and the rows `extra`, gathered in a dense
+    /// bitset of the segment's rows and added to `out` once: for many entries whose rows are scattered over the
+    /// segment (keys that do not follow rows), where sorted batches would cost a sort.
+    pub fn rows_dense(&self, ivs: &[(i64, i64)], extra: &[u32], out: &mut RoaringBitmap) -> EsResult<()> {
+        let d = self.rows_bytes(ivs, extra, 0);
+        or_dense(&d, out);
+        Ok(())
+    }
+
+    /// [`ValueIndex::rows_dense`] as the dense bitset itself (bit `r % 8` of byte `r / 8`), of at least
+    /// `rows` rows.
+    pub fn rows_bytes(&self, ivs: &[(i64, i64)], extra: &[u32], rows: u32) -> Vec<u8> {
+        let ix = self.ix();
+        let top = extra.iter().copied().max().unwrap_or(0).max(self.l.row_max).max(rows) as u64;
+        let mut d = vec![0u8; ((top / 64 + 1) * 8) as usize];
+        for &(lo, hi) in ivs {
+            if lo > hi || self.l.nb == 0 {
+                continue;
+            }
+            let (s, e) = (ix.pos_lt(lo), ix.pos_le(hi));
+            if ix.global(s) >= ix.global(e) {
+                continue;
+            }
+            let last = if e.j == 0 { e.b } else { e.b + 1 };
+            for b in s.b..last {
+                if ix.is_run(b) {
+                    ix.run(b).or_dense(&mut d);
+                    continue;
+                }
+                let j0 = if b == s.b { s.j } else { 0 };
+                let j1 = if b == e.b { e.j } else { ix.n(b) };
+                ix.leaf(b).for_rows(j0, j1, |r| set_bit(&mut d, r));
+            }
+        }
+        for &r in extra {
+            set_bit(&mut d, r);
+        }
+        d
+    }
+
+    /// Calls `f(key, row)` for every entry with lo <= key <= hi, in (key, row) order.
+    pub fn for_each(&self, lo: i64, hi: i64, mut f: impl FnMut(i64, u32)) {
+        let ix = self.ix();
+        if lo > hi || self.l.nb == 0 {
+            return;
+        }
+        let (s, e) = (ix.pos_lt(lo), ix.pos_le(hi));
+        if ix.global(s) >= ix.global(e) {
+            return;
+        }
+        let last = if e.j == 0 { e.b } else { e.b + 1 };
+        for b in s.b..last {
+            if ix.is_run(b) {
+                let k = ix.kmin(b);
+                for r in ix.run(b).iter() {
+                    f(k, r);
+                }
+                continue;
+            }
+            let j0 = if b == s.b { s.j } else { 0 };
+            let j1 = if b == e.b { e.j } else { ix.n(b) };
+            let lf = ix.leaf(b);
+            let mut j = j0;
+            lf.for_rows(j0, j1, |r| {
+                f(lf.key(j), r);
+                j += 1;
+            });
+        }
     }
 
     /// The run of `key`, when the key is heavy (has at least `HEAVY` entries).

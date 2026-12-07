@@ -2023,17 +2023,27 @@ pub fn run_shard(
         && matches!(specs[0].field, SortField::Score)
         && specs[0].desc
         && uniform_v.is_some();
-    // a sort by `_doc` alone without scores: rows win in doc order, as with equal scores (a scroll sorts so)
+    // a sort by `_doc` alone without scores: rows win in doc order, as with equal scores (a scroll sorts so);
+    // so do sorts whose keys are the same on every row of the shard (a `_geo_distance` on a field the index
+    // does not map, with `ignore_unmapped`: the keys are equal and ties go by doc)
+    let same_keys = !specs.is_empty()
+        && specs.iter().all(|s| {
+            matches!(&s.field, SortField::Geo(g) if g.ignore_unmapped && ctx.mapping.get(&g.field).is_none())
+        });
     let doc_order = k > 0
         && !need_scores
         && req.collapse.is_none()
         && req.rescore.is_empty()
-        && specs.len() == 1
-        && matches!(specs[0].field, SortField::Doc)
-        && !specs[0].desc;
+        && (same_keys || (specs.len() == 1 && matches!(specs[0].field, SortField::Doc) && !specs[0].desc));
     // every row scores the same and the first rows win: the score is known without a column of scores
+    // (aggregations that may read the score of a row want the column of scores)
+    let aggs_scoreless = agg.is_none()
+        || req.aggs.as_ref().is_some_and(|a| {
+            let text = a.to_string();
+            !["top_hits", "sampler", "top_metrics", "_score", "script"].iter().any(|k| text.contains(k))
+        });
     let uni_score = match uniform_v {
-        Some(v) if uniform && req.cursor.is_none() && after.is_none() && req.min_score.is_none() && agg.is_none() => {
+        Some(v) if uniform && req.cursor.is_none() && after.is_none() && req.min_score.is_none() && aggs_scoreless => {
             Some(if !plain && boost != 1.0 { v * boost } else { v })
         }
         _ => None,
@@ -2192,18 +2202,19 @@ pub fn run_shard(
     let mut pre: Vec<Option<EsResult<query::Res>>> = if !windowed && on_clauses && plain && segs.len() > 1 {
         let cs: Vec<std::sync::Mutex<Option<EsResult<Box<dyn exec::Clause>>>>> =
             std::mem::take(&mut clauses).into_iter().map(std::sync::Mutex::new).collect();
-        let take = |i: usize| cs[i].lock().ok().and_then(|mut c| c.take());
+        // (a segment whose clause the parallel compile above left out compiles here)
+        let take = |i: usize, st: &SegState| cs[i].lock().ok().and_then(|mut c| c.take()).or_else(|| compile_seg(st));
         let pre = if counted.contains(&true) {
             // the segments counted above are not matched
             let left: Vec<usize> = (0..segs.len()).filter(|&i| !counted[i]).collect();
             let left_segs: Vec<SegState> = left.iter().map(|&i| segs[i].clone()).collect();
             let mut pre: Vec<Option<EsResult<query::Res>>> = (0..segs.len()).map(|_| None).collect();
-            for (j, r) in seg_map(&left_segs, |j, st| match_seg(take(left[j]), st)).into_iter().enumerate() {
+            for (j, r) in seg_map(&left_segs, |j, st| match_seg(take(left[j], st), st)).into_iter().enumerate() {
                 pre[left[j]] = r;
             }
             pre
         } else {
-            seg_map(segs, |i, st| match_seg(take(i), st))
+            seg_map(segs, |i, st| match_seg(take(i, st), st))
         };
         // the clauses of the segments left for the loop
         clauses = cs.into_iter().map(|c| c.into_inner().ok().flatten()).collect();

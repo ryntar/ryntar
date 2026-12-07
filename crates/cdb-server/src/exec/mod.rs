@@ -65,6 +65,7 @@ pub(crate) mod reduce;
 mod leaf_basic;
 mod leaf_col;
 mod leaf_exists;
+pub(crate) mod leaf_geo;
 mod leaf_phrase;
 mod leaf_text;
 pub(crate) mod wand;

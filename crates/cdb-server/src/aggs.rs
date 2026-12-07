@@ -21,6 +21,7 @@ pub(crate) fn block_cov_report() -> String {
 }
 mod ext;
 mod geoagg;
+mod geoblock;
 mod sig;
 mod xstats;
 
@@ -4994,11 +4995,19 @@ impl ShardAggs {
                 false => None,
             });
         }
+        // (root aggregations over a `geo_point` field the block plans leave: `geoblock`)
+        let mut geo: Vec<Option<geoblock::Planned>> = Vec::with_capacity(self.defs.len());
+        for (d, b) in self.defs.iter().zip(&plans) {
+            geo.push(match b.is_none() && ctx.new_exec && !self.wants_zero {
+                true => geoblock::plan(d, ctx, st)?,
+                false => None,
+            });
+        }
         let mut preps: Vec<Prep> = self
             .defs
             .iter()
-            .zip(&plans)
-            .map(|(d, b)| if b.is_some() { Ok(Prep::idle()) } else { prep(d, ctx, st) })
+            .zip(plans.iter().zip(&geo))
+            .map(|(d, (b, g))| if b.is_some() || g.is_some() { Ok(Prep::idle()) } else { prep(d, ctx, st) })
             .collect::<EsResult<_>>()?;
         for p in preps.iter_mut() {
             p.root = true;
@@ -5009,6 +5018,11 @@ impl ShardAggs {
         for (i, b) in plans.into_iter().enumerate() {
             if let Some(b) = b {
                 block::run_root(b, &self.defs[i], &mut self.states[i], ctx, st, docs, kr)?;
+            }
+        }
+        for (i, g) in geo.into_iter().enumerate() {
+            if let Some(g) = g {
+                geoblock::run(g, &self.defs[i], &mut self.states[i], docs)?;
             }
         }
         // columnar collectors for frequent root shapes (terms over keyword with metrics, metrics, cardinality):

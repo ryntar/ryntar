@@ -5,29 +5,41 @@ type Rings = Vec<Vec<(f64, f64)>>;
 const LAT_DECODE: f64 = 180.0 / 4294967296.0;
 const LON_DECODE: f64 = 360.0 / 4294967296.0;
 
-fn enc_lat(lat: f64) -> i64 {
+pub(crate) fn enc_lat(lat: f64) -> i64 {
     if lat >= 90.0 {
         return i32::MAX as i64;
     }
     (lat / LAT_DECODE).floor() as i64
 }
-fn enc_lat_ceil(lat: f64) -> i64 {
+pub(crate) fn enc_lat_ceil(lat: f64) -> i64 {
     if lat >= 90.0 {
         return i32::MAX as i64;
     }
     (lat / LAT_DECODE).ceil() as i64
 }
-fn enc_lon(lon: f64) -> i64 {
+pub(crate) fn enc_lon(lon: f64) -> i64 {
     if lon >= 180.0 {
         return i32::MAX as i64;
     }
     (lon / LON_DECODE).floor() as i64
 }
-fn enc_lon_ceil(lon: f64) -> i64 {
+pub(crate) fn enc_lon_ceil(lon: f64) -> i64 {
     if lon >= 180.0 {
         return i32::MAX as i64;
     }
     (lon / LON_DECODE).ceil() as i64
+}
+
+/// Degrees of latitude per step of Lucene's 32-bit encoding.
+pub const LAT_STEP: f64 = LAT_DECODE;
+/// Degrees of longitude per step of Lucene's 32-bit encoding.
+pub const LON_STEP: f64 = LON_DECODE;
+
+/// A point in Lucene's 32-bit encoding (`GeoEncodingUtils`), the values every comparison here quantizes to:
+/// (latitude, longitude).
+#[inline]
+pub fn encode(lat: f64, lon: f64) -> (i32, i32) {
+    (enc_lat(lat) as i32, enc_lon(lon) as i32)
 }
 
 /// Point inside a rectangle (top_left, bottom_right), handling the date line crossing.
@@ -58,7 +70,7 @@ pub fn bbox(polys: &[Rings]) -> (f64, f64, f64, f64) {
     (a, b, c, d)
 }
 
-fn point_in_ring(x: f64, y: f64, ring: &[(f64, f64)]) -> bool {
+pub(crate) fn point_in_ring(x: f64, y: f64, ring: &[(f64, f64)]) -> bool {
     let mut inside = false;
     let n = ring.len();
     // (a line, a ring that does not close, has no inside)
@@ -298,7 +310,7 @@ pub fn shapes_intersect(shape: &[Rings], query: &[Rings], qb: (f64, f64, f64, f6
 }
 
 /// Mean earth radius in meters, as Lucene's `SloppyMath` / Elasticsearch use for `arc` distances.
-const EARTH_MEAN_RADIUS_M: f64 = 6_371_008.771_4;
+pub(crate) const EARTH_MEAN_RADIUS_M: f64 = 6_371_008.771_4;
 
 /// Great-circle (`arc`) distance between two points in meters.
 pub fn haversine_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
@@ -320,6 +332,38 @@ pub fn sloppy_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     let h = h1 + t.cos(x1) * t.cos(x2) * h2;
     let key = f64::from_bits(h.to_bits() & 0xFFFF_FFFF_FFFF_FFF8);
     1.27420175428E7 * t.asin((key * 0.5).sqrt().min(1.0))
+}
+
+/// [`sloppy_m`] from one point: what depends on it alone computed once (the same operations, the same bits).
+pub struct SloppyFrom {
+    t: &'static Sloppy,
+    lon1: f64,
+    x1: f64,
+    cos1: f64,
+}
+
+impl SloppyFrom {
+    pub fn new(lat1: f64, lon1: f64) -> SloppyFrom {
+        let t = sloppy_tables();
+        let x1 = lat1.to_radians();
+        SloppyFrom {
+            t,
+            lon1,
+            x1,
+            cos1: t.cos(x1),
+        }
+    }
+
+    #[inline]
+    pub fn m(&self, lat2: f64, lon2: f64) -> f64 {
+        let t = self.t;
+        let x2 = lat2.to_radians();
+        let h1 = 1.0 - t.cos(self.x1 - x2);
+        let h2 = 1.0 - t.cos((self.lon1 - lon2).to_radians());
+        let h = h1 + self.cos1 * t.cos(x2) * h2;
+        let key = f64::from_bits(h.to_bits() & 0xFFFF_FFFF_FFFF_FFF8);
+        1.27420175428E7 * t.asin((key * 0.5).sqrt().min(1.0))
+    }
 }
 
 struct Sloppy {
@@ -389,6 +433,7 @@ fn sloppy_tables() -> &'static Sloppy {
 }
 
 impl Sloppy {
+    #[inline]
     fn cos(&self, a: f64) -> f64 {
         let a = a.abs();
         if a > self.max_modulo {
@@ -401,6 +446,7 @@ impl Sloppy {
         c + d * (-s + d * (-c * 0.5 + d * (s * 0.16666666666666666 + d * c * 0.041666666666666664)))
     }
 
+    #[inline]
     fn asin(&self, v: f64) -> f64 {
         let (v, neg) = if v < 0.0 { (-v, true) } else { (v, false) };
         let r = if v <= self.asin_max {
@@ -597,6 +643,7 @@ pub fn doc_value(lat: f64, lon: f64) -> i64 {
 
 /// The coordinates of a point as Elasticsearch's doc values hold them: (latitude, longitude) of the lattice
 /// point of Lucene's 32-bit encoding.
+#[inline]
 pub fn quantize(lat: f64, lon: f64) -> (f64, f64) {
     (enc_lat(lat) as f64 * LAT_DECODE, enc_lon(lon) as f64 * LON_DECODE)
 }
@@ -606,11 +653,20 @@ pub fn quantize(lat: f64, lon: f64) -> (f64, f64) {
 pub fn geohash_cell(lat: f64, lon: f64, len: u32) -> u64 {
     let la = (enc_lat(lat) as i32 as u32) ^ 0x8000_0000;
     let lo = (enc_lon(lon) as i32 as u32) ^ 0x8000_0000;
-    let mut m = 0u64;
-    for i in 0..32 {
-        m |= ((la >> i & 1) as u64) << (2 * i) | ((lo >> i & 1) as u64) << (2 * i + 1);
-    }
+    // bit i of the latitude to bit 2i, of the longitude to bit 2i + 1
+    let m = spread_bits(la) | spread_bits(lo) << 1;
     (m >> 4) >> (60 - 5 * len)
+}
+
+/// Bit i of `x` to bit 2i.
+#[inline]
+fn spread_bits(x: u32) -> u64 {
+    let mut v = x as u64;
+    v = (v | v << 16) & 0x0000_FFFF_0000_FFFF;
+    v = (v | v << 8) & 0x00FF_00FF_00FF_00FF;
+    v = (v | v << 4) & 0x0F0F_0F0F_0F0F_0F0F;
+    v = (v | v << 2) & 0x3333_3333_3333_3333;
+    (v | v << 1) & 0x5555_5555_5555_5555
 }
 
 /// The characters of a geohash cell.
@@ -685,6 +741,53 @@ pub fn tile_y(lat: f64, tiles: u32) -> u32 {
     let sin = (std::f64::consts::FRAC_PI_2 - lat.to_radians()).cos();
     let y = ((0.5 - ((1.0 + sin) / (1.0 - sin)).ln() / (4.0 * std::f64::consts::PI)) * tiles as f64).floor();
     (y.max(0.0) as u32).min(tiles - 1)
+}
+
+/// [`tile_y`] for many points of one zoom: the latitudes of the rows met so far, so that a point well inside
+/// one of them takes its row without the logarithm (a point within a billionth of a degree of a row's edge
+/// takes the formula).
+pub struct TileRows {
+    tiles: u32,
+    /// (south, north, row), by south
+    rows: Vec<(f64, f64, u32)>,
+}
+
+impl TileRows {
+    const MAX_ROWS: usize = 1024;
+    const EDGE: f64 = 1e-9;
+
+    pub fn new(tiles: u32) -> TileRows {
+        TileRows { tiles, rows: Vec::new() }
+    }
+
+    /// The north edge of row `y` (its south edge is the north edge of row `y + 1`).
+    fn north(&self, y: u32) -> f64 {
+        let n = std::f64::consts::PI * (1.0 - 2.0 * y as f64 / self.tiles as f64);
+        n.sinh().atan().to_degrees()
+    }
+
+    #[inline]
+    pub fn y(&mut self, lat: f64) -> u32 {
+        if lat.abs() < TILE_MAX_LAT - 1e-6 {
+            let i = self.rows.partition_point(|r| r.0 <= lat);
+            if let Some(&(s, n, y)) = i.checked_sub(1).and_then(|i| self.rows.get(i)) {
+                if lat >= s + Self::EDGE && lat <= n - Self::EDGE {
+                    return y;
+                }
+            }
+        }
+        let y = tile_y(lat, self.tiles);
+        if self.rows.len() < Self::MAX_ROWS && y + 1 < self.tiles && lat.abs() < TILE_MAX_LAT - 1e-6 {
+            let (s, n) = (self.north(y + 1), self.north(y));
+            if s < n && lat >= s && lat <= n {
+                let i = self.rows.partition_point(|r| r.0 < s);
+                if self.rows.get(i).is_none_or(|r| r.2 != y) {
+                    self.rows.insert(i, (s, n, y));
+                }
+            }
+        }
+        y
+    }
 }
 
 /// The rectangle of a map tile: (north, west, south, east).
@@ -852,7 +955,54 @@ pub fn geohash_len_for(meters: f64) -> u32 {
 
 #[cfg(test)]
 mod grid_tests {
+    #[test]
+    fn sloppy_from_matches_sloppy_m() {
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut f = move |lo: f64, hi: f64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            lo + (hi - lo) * (x >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for _ in 0..200 {
+            let (la, lo) = (f(-90.0, 90.0), f(-180.0, 180.0));
+            let s = super::SloppyFrom::new(la, lo);
+            for _ in 0..500 {
+                let (a, b) = (f(-90.0, 90.0), f(-180.0, 180.0));
+                assert_eq!(s.m(a, b).to_bits(), super::sloppy_m(la, lo, a, b).to_bits());
+            }
+        }
+    }
+
     use super::*;
+
+    #[test]
+    fn geohash_bits_and_tile_rows() {
+        // the interleave against the bit-by-bit one; the cached tile rows against the formula
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut rows: Vec<TileRows> = (0..=29).map(|z| TileRows::new(1u32 << z)).collect();
+        for _ in 0..200_000 {
+            let (lat, lon) = (next() * 180.0 - 90.0, next() * 360.0 - 180.0);
+            let (lat, lon) = if next() < 0.3 { (48.8 + next() * 0.2, 2.2 + next() * 0.2) } else { (lat, lon) };
+            let la = (enc_lat(lat) as i32 as u32) ^ 0x8000_0000;
+            let lo = (enc_lon(lon) as i32 as u32) ^ 0x8000_0000;
+            let mut m = 0u64;
+            for i in 0..32 {
+                m |= ((la >> i & 1) as u64) << (2 * i) | ((lo >> i & 1) as u64) << (2 * i + 1);
+            }
+            for len in 1..=12 {
+                assert_eq!(geohash_cell(lat, lon, len), (m >> 4) >> (60 - 5 * len));
+            }
+            let z = (next() * 30.0) as usize % 30;
+            assert_eq!(rows[z].y(lat), tile_y(lat, 1u32 << z), "lat {lat} zoom {z}");
+        }
+    }
 
     #[test]
     fn a_geohash_cell_is_the_prefix_of_the_points_hash() {

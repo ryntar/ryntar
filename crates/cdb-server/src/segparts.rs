@@ -21,6 +21,7 @@
 //! - [`VectorsPart`]: the vector file `{base}.vec` (`vectors.rs`).
 //! - [`MultiPart`]: the multi-valued column files `{base}.{tag}mv{col}` (`multival.rs`).
 //! - [`VixPart`](crate::vixpart::VixPart): the value indexes `{base}.{tag}vx{col}` (`vix.rs`, `vixpart.rs`).
+//! - [`GixPart`](crate::gix::GixPart): the geo indexes `{base}.{tag}gx{col}` of `geo_point` fields (`gix.rs`).
 //! - [`TextPart`]: the text indexes `{base}.{tag}tx{col}c` (`text.rs`, `textfmt.rs`), built at flush and merged.
 //!
 //! `_source` (`.src`) and the columns (`.seg`) stay in `index.rs`: the multi-value structures are computed while
@@ -323,6 +324,7 @@ static BUILTIN: LazyLock<Vec<Arc<dyn SegPart>>> = LazyLock::new(|| {
         Arc::new(VectorsPart),
         Arc::new(MultiPart),
         Arc::new(crate::vixpart::VixPart),
+        Arc::new(crate::gix::GixPart),
         Arc::new(TextPart),
     ]
 });

@@ -1,0 +1,717 @@
+//! Geo queries over `geo_point` fields (plan task 9.2): `geo_bounding_box`, `geo_distance` (arc), `geo_grid`
+//! (geohash, geotile, geohex), and `geo_shape` with a polygon or a circle (intersects, within, disjoint).
+//!
+//! The per-point predicate ([`Pred::test`]) is the legacy one (`ShardCtx::eval`, `query.rs`) on the exact
+//! coordinates the columns hold, and so is the per-row combination ([`Mode`]): a row matches when some point
+//! is in the region (`Any`), when every point is (`All`, rows with a point only), or when it has a point and
+//! none is in the region (`NotAny`, a `disjoint`). Everything this module computes is that row set.
+//!
+//! Physical plans per segment:
+//! - with a geo index (`gix.rs`): the index search gives key ranges within the region, single points in it and
+//!   points to decide from the columns ("maybe": near a border); `est` comes from it without building rows
+//!   (exact when the segment is single-valued and nothing was uncertain), the full bitmap from the ranges'
+//!   rows in bulk plus the single rows, then the uncertain and the multi-valued rows decided by the predicate
+//!   on the row's coordinates;
+//! - without one (segments written before geo indexes): the columns are scanned block by block;
+//! - row windows read the column blocks of the window (the first ones; a request that keeps asking for
+//!   windows gets the full bitmap instead), candidate sets are tested row by row when small;
+//! - verifier: point reads of both columns and, for a multi-valued row, its further points.
+
+use super::clause::{restrict, score_of, Clause, Est, Verifier, Within};
+use super::leaf_basic::MatchNone;
+use crate::col::{Col, ColCursor};
+use crate::error::EsResult;
+use crate::geo;
+use crate::gix::{self, BoxRegion, CircleRegion, Found, HexRegion, PolyRegion, Region};
+use crate::index::SegState;
+use crate::multival::{MultiCol, MvVals};
+use crate::query::{ShardCtx, Q};
+use crate::vix::ValueIndex;
+use roaring::RoaringBitmap;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
+
+type Rings = Vec<Vec<Vec<(f64, f64)>>>;
+
+/// The legacy per-point predicate of a geo query.
+pub(crate) enum Pred {
+    /// `geo::point_in_box(.., top, left, bottom, right)`
+    Box { top: f64, left: f64, bottom: f64, right: f64 },
+    /// arc distance at most `meters` and latitude within `band` of the center (`lon_band`: points farther in
+    /// longitude are out too, a bound of ours that only saves the distance)
+    Circle {
+        lat: f64,
+        lon: f64,
+        meters: f64,
+        band: f64,
+        lon_band: f64,
+    },
+    /// inside the shape's bounding box and `geo::point_in_shape`
+    Shape { rings: Arc<Rings>, bbox: (f64, f64, f64, f64) },
+    /// `GridCell::holds(rect, ..)`
+    Rect((i64, i64, i64, i64)),
+    /// the H3 cell of the doc-value coordinates at the cell's resolution
+    Hex(h3o::CellIndex),
+}
+
+impl Pred {
+    /// The legacy band of a circle of `meters`: points farther in latitude are rejected without trigonometry.
+    pub(crate) fn circle(lat: f64, lon: f64, meters: f64) -> Pred {
+        // the widest longitude of a cap of angular radius r around latitude φ: asin(sin r / cos φ), widened
+        let r = meters / geo::EARTH_MEAN_RADIUS_M;
+        let lon_band = if r.is_finite() && r >= 0.0 && lat.abs() + r.to_degrees() < 89.0 {
+            (r.sin() / lat.to_radians().cos()).min(1.0).asin().to_degrees() * 1.01 + 1e-6
+        } else {
+            f64::INFINITY
+        };
+        Pred::Circle {
+            lat,
+            lon,
+            meters,
+            band: meters / 111_194.9 + 1e-9,
+            lon_band,
+        }
+    }
+
+    pub(crate) fn shape(rings: Rings) -> Pred {
+        let bbox = geo::bbox(&rings);
+        Pred::Shape {
+            rings: Arc::new(rings),
+            bbox,
+        }
+    }
+
+    #[inline]
+    fn test(&self, y: f64, x: f64) -> bool {
+        match self {
+            Pred::Box { top, left, bottom, right } => geo::point_in_box(y, x, *top, *left, *bottom, *right),
+            Pred::Circle {
+                lat,
+                lon,
+                meters,
+                band,
+                lon_band,
+            } => {
+                (y - lat).abs() <= *band
+                    && (*lon_band == f64::INFINITY || {
+                        let d = (x - lon).abs() % 360.0;
+                        d.min(360.0 - d) <= *lon_band
+                    })
+                    && geo::haversine_m(*lat, *lon, y, x) <= *meters
+            }
+            Pred::Shape { rings, bbox: (a, b, c, d) } => {
+                y >= *a && y <= *b && x >= *c && x <= *d && geo::point_in_shape(y, x, rings)
+            }
+            Pred::Rect(r) => geo::GridCell::holds(r, y, x),
+            Pred::Hex(cell) => {
+                let (y, x) = geo::quantize(y, x);
+                h3o::LatLng::new(y, x).is_ok_and(|p| p.to_cell(cell.resolution()) == *cell)
+            }
+        }
+    }
+
+    fn region(&self) -> Box<dyn Region + '_> {
+        match self {
+            Pred::Box { top, left, bottom, right } => Box::new(BoxRegion::bbox(*top, *left, *bottom, *right)),
+            Pred::Circle {
+                lat, lon, meters, band, ..
+            } => Box::new(CircleRegion::new(*lat, *lon, *meters, *band)),
+            Pred::Shape { rings, .. } => Box::new(PolyRegion::new(rings)),
+            Pred::Rect(r) => Box::new(BoxRegion::rect(*r)),
+            Pred::Hex(c) => Box::new(HexRegion::new(*c)),
+        }
+    }
+}
+
+/// How the points of a row combine (see the module documentation).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Any,
+    All,
+    NotAny,
+}
+
+/// The coordinates of one segment's `geo_point` field: both columns and the further points of multi-valued
+/// rows (the same rows and order in both structures, see `index::GeoPts`).
+struct Pts {
+    lat: Option<Col>,
+    lon: Option<Col>,
+    more: Option<(Arc<MultiCol>, Arc<MultiCol>)>,
+}
+
+impl Pts {
+    /// Calls `f` with every further point of `row`.
+    #[inline]
+    fn more_of(&self, row: u32, mut f: impl FnMut(f64, f64) -> bool) -> bool {
+        if let Some((a, b)) = &self.more {
+            if let (MvVals::F(la), MvVals::F(lo)) = (a.vals(), b.vals()) {
+                for i in a.range(row) {
+                    if !f(la.get(i), lo.get(i)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+/// A row's answer from its points (first point given, `None`: the row has none).
+#[inline]
+fn row_answer(pred: &Pred, mode: Mode, pts: &Pts, row: u32, first: Option<(f64, f64)>) -> bool {
+    let Some((y, x)) = first else { return false };
+    match mode {
+        Mode::Any | Mode::NotAny => {
+            let mut hit = pred.test(y, x);
+            if !hit && pts.more.is_some() {
+                pts.more_of(row, |y, x| {
+                    hit = pred.test(y, x);
+                    !hit
+                });
+            }
+            hit != (mode == Mode::NotAny)
+        }
+        Mode::All => pred.test(y, x) && pts.more_of(row, |y, x| pred.test(y, x)),
+    }
+}
+
+/// A geo query over one segment's `geo_point` field.
+pub(crate) struct GeoLeaf {
+    rows: u32,
+    pred: Pred,
+    mode: Mode,
+    pts: Pts,
+    vx: Option<Arc<ValueIndex>>,
+    score: Option<f32>,
+    found: OnceLock<Found>,
+    /// the entries in the region the index's upper levels suggest (before `found`)
+    rough: OnceLock<u64>,
+    /// see [`GeoLeaf::any_bytes`]
+    any_bytes: OnceLock<Vec<u8>>,
+    full: OnceLock<RoaringBitmap>,
+    /// row windows asked for so far
+    windows: AtomicU32,
+}
+
+/// How often each path ran (tests: the geo oracle prints them).
+#[cfg(test)]
+pub(crate) mod cov {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    pub static LEAVES: AtomicU64 = AtomicU64::new(0);
+    pub static FULL_INDEX: AtomicU64 = AtomicU64::new(0);
+    pub static FULL_SCAN: AtomicU64 = AtomicU64::new(0);
+    pub static WINDOW_SCANS: AtomicU64 = AtomicU64::new(0);
+    pub static SET_TESTS: AtomicU64 = AtomicU64::new(0);
+    pub static RANGES: AtomicU64 = AtomicU64::new(0);
+    pub static POINT_HITS: AtomicU64 = AtomicU64::new(0);
+    pub static MAYBE: AtomicU64 = AtomicU64::new(0);
+    pub static SWITCHED: AtomicU64 = AtomicU64::new(0);
+    pub static BULK: AtomicU64 = AtomicU64::new(0);
+    pub static AGG_NUMS: AtomicU64 = AtomicU64::new(0);
+    pub static AGG_COUNT: AtomicU64 = AtomicU64::new(0);
+    pub static AGG_DIST: AtomicU64 = AtomicU64::new(0);
+    pub static AGG_GRID: AtomicU64 = AtomicU64::new(0);
+    pub static AGG_SLICES: AtomicU64 = AtomicU64::new(0);
+
+    pub fn bump(c: &AtomicU64, n: u64) {
+        c.fetch_add(n, Ordering::Relaxed);
+    }
+
+    pub fn report() -> String {
+        let g = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        format!(
+            "geo leaves: {}; full bitmaps {} by index, {} by scan; {} window scans, {} candidate tests, {} verifiers on the bitmap, {} by bitmap operations; \
+             index: {} ranges within, {} single points in, {} uncertain points; block aggregations: \
+             {} centroids or bounds ({} by slices), {} value counts, {} distance ranges, {} grids",
+            g(&LEAVES),
+            g(&FULL_INDEX),
+            g(&FULL_SCAN),
+            g(&WINDOW_SCANS),
+            g(&SET_TESTS),
+            g(&SWITCHED),
+            g(&BULK),
+            g(&RANGES),
+            g(&POINT_HITS),
+            g(&MAYBE),
+            g(&AGG_NUMS),
+            g(&AGG_SLICES),
+            g(&AGG_COUNT),
+            g(&AGG_DIST),
+            g(&AGG_GRID)
+        )
+    }
+}
+
+macro_rules! bump {
+    ($c:ident) => {
+        bump!($c, 1)
+    };
+    ($c:ident, $n:expr) => {{
+        #[cfg(test)]
+        cov::bump(&cov::$c, $n as u64);
+    }};
+}
+
+/// Cells per level the estimate before the index search looks at.
+const ESTIMATE_CELLS: usize = 16;
+
+/// Row windows read from the columns before the full bitmap is built instead.
+const SCAN_WINDOWS: u32 = 2;
+
+#[inline]
+fn bit(valid: &[u64], i: usize) -> bool {
+    valid.get(i / 64).is_some_and(|w| w >> (i % 64) & 1 == 1)
+}
+
+impl GeoLeaf {
+    /// The query on the field whose latitude column is `col`.
+    pub(crate) fn new(st: &SegState, col: u32, pred: Pred, mode: Mode, score: Option<f32>) -> EsResult<GeoLeaf> {
+        let seg = &st.seg;
+        let more = match (seg.multi.get(&col), seg.multi.get(&(col + 1))) {
+            (Some(a), Some(b)) => Some((a.clone(), b.clone())),
+            _ => None,
+        };
+        bump!(LEAVES);
+        Ok(GeoLeaf {
+            rows: seg.rows,
+            pred,
+            mode,
+            pts: Pts {
+                lat: Col::open(seg, col)?,
+                lon: Col::open(seg, col + 1)?,
+                more,
+            },
+            vx: gix::open(seg, col)?,
+            score,
+            found: OnceLock::new(),
+            rough: OnceLock::new(),
+            any_bytes: OnceLock::new(),
+            full: OnceLock::new(),
+            windows: AtomicU32::new(0),
+        })
+    }
+
+    fn found(&self, vx: &ValueIndex) -> &Found {
+        self.found.get_or_init(|| {
+            let region = self.pred.region();
+            let f = gix::search(vx, &*region);
+            bump!(RANGES, f.ranges.len());
+            bump!(POINT_HITS, f.hits.len());
+            bump!(MAYBE, f.maybe.len());
+            f
+        })
+    }
+
+    /// The entries in the region: as found, or as the upper levels of the index suggest.
+    fn rough_any(&self, vx: &ValueIndex) -> u64 {
+        if let Some(f) = self.found.get() {
+            return f.entries() + f.maybe.len() as u64;
+        }
+        *self.rough.get_or_init(|| {
+            let (sure, across) = gix::estimate(vx, &*self.pred.region(), ESTIMATE_CELLS);
+            sure + across / 2
+        })
+    }
+
+    /// Rows with some point in the region (by the index).
+    fn any_rows(&self, vx: &ValueIndex) -> EsResult<RoaringBitmap> {
+        let f = self.found(vx);
+        let mut b = RoaringBitmap::new();
+        let dense_bytes = vx.row_count().max(self.rows as u64) / 8;
+        if f.entries() * 16 >= dense_bytes {
+            vx.rows_dense(&f.ranges, &f.hits, &mut b)?;
+        } else {
+            vx.rows_many(&f.ranges, &mut b)?;
+            let mut h = f.hits.clone();
+            h.sort_unstable();
+            h.dedup();
+            b |= RoaringBitmap::from_sorted_iter(h).unwrap_or_default();
+        }
+        if !f.maybe.is_empty() {
+            let mut v = self.verifier_of(Mode::Any);
+            let mut m = f.maybe.clone();
+            m.sort_unstable();
+            m.dedup();
+            for r in m {
+                if !b.contains(r) && v.matches(r)? {
+                    b.insert(r);
+                }
+            }
+        }
+        Ok(b)
+    }
+
+    /// Rows with a point (by the index).
+    fn point_rows(&self, vx: &ValueIndex) -> EsResult<RoaringBitmap> {
+        let mut b = RoaringBitmap::new();
+        if vx.row_count() == self.rows as u64 {
+            b.insert_range(0..self.rows);
+        } else {
+            vx.rows_dense(&[(i64::MIN, i64::MAX)], &[], &mut b)?;
+        }
+        Ok(b)
+    }
+
+    fn compute_full(&self) -> EsResult<RoaringBitmap> {
+        let Some(vx) = self.vx.as_deref() else {
+            bump!(FULL_SCAN);
+            return self.scan(0..self.rows, None);
+        };
+        bump!(FULL_INDEX);
+        Ok(match self.mode {
+            Mode::Any => self.any_rows(vx)?,
+            Mode::NotAny => {
+                let mut b = self.point_rows(vx)?;
+                b -= self.any_rows(vx)?;
+                b
+            }
+            Mode::All => {
+                let mut b = self.any_rows(vx)?;
+                if vx.multi() {
+                    // rows with several points: every one must be in the region
+                    if let Some((a, _)) = &self.pts.more {
+                        let mut v = self.verifier_of(Mode::All);
+                        for (r, _) in a.iter() {
+                            if b.contains(r) && !v.matches(r)? {
+                                b.remove(r);
+                            }
+                        }
+                    }
+                }
+                b
+            }
+        })
+    }
+
+    /// The rows with a point in the region as a dense bitset (by the index), for verifiers that answer many
+    /// rows.
+    fn any_bytes(&self) -> EsResult<Option<&[u8]>> {
+        let Some(vx) = self.vx.as_deref() else { return Ok(None) };
+        if let Some(d) = self.any_bytes.get() {
+            return Ok(Some(d));
+        }
+        let f = self.found(vx);
+        let mut d = vx.rows_bytes(&f.ranges, &f.hits, self.rows);
+        if !f.maybe.is_empty() {
+            let mut v = self.verifier_of(Mode::Any);
+            for &r in &f.maybe {
+                let (i, b) = ((r >> 3) as usize, 1u8 << (r & 7));
+                if d[i] & b == 0 && v.matches(r)? {
+                    d[i] |= b;
+                }
+            }
+        }
+        Ok(Some(self.any_bytes.get_or_init(|| d)))
+    }
+
+    fn full(&self) -> EsResult<&RoaringBitmap> {
+        if let Some(b) = self.full.get() {
+            return Ok(b);
+        }
+        let b = self.compute_full()?;
+        Ok(self.full.get_or_init(|| b))
+    }
+
+    /// The matches among `rows` read from the columns (the rows of `only` among them, when given).
+    fn scan(&self, rows: std::ops::Range<u32>, only: Option<&RoaringBitmap>) -> EsResult<RoaringBitmap> {
+        let mut out = RoaringBitmap::new();
+        let (Some(la), Some(lo)) = (&self.pts.lat, &self.pts.lon) else {
+            return Ok(out);
+        };
+        let br = la.block_rows() as u32;
+        let (mut lav, mut lov, mut va, mut vo) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut hits: Vec<u32> = Vec::new();
+        let end = rows.end.min(self.rows);
+        let mut b = rows.start / br;
+        while b * br < end {
+            let first = b * br;
+            let n = la.rows_in_block(b as usize) as u32;
+            let (s, e) = (rows.start.max(first), end.min(first + n));
+            let wanted = only.is_none_or(|o| o.range(s..e).next().is_some());
+            if wanted && la.block_meta(b as usize).null_count < n {
+                la.decode_f64(b as usize, &mut lav, &mut va)?;
+                lo.decode_f64(b as usize, &mut lov, &mut vo)?;
+                let mut one = |r: u32| {
+                    let i = (r - first) as usize;
+                    let p = (bit(&va, i) && bit(&vo, i)).then(|| (lav[i], lov[i]));
+                    if row_answer(&self.pred, self.mode, &self.pts, r, p) {
+                        hits.push(r);
+                    }
+                };
+                match only {
+                    Some(o) => o.range(s..e).for_each(&mut one),
+                    None => (s..e).for_each(&mut one),
+                }
+            }
+            b += 1;
+        }
+        out.extend(hits);
+        Ok(out)
+    }
+
+    fn verifier_of(&self, mode: Mode) -> GeoVerifier<'_> {
+        GeoVerifier {
+            leaf: self,
+            mode,
+            lat: self.pts.lat.as_ref().map(|c| c.cursor()),
+            lon: self.pts.lon.as_ref().map(|c| c.cursor()),
+            switch: u64::MAX,
+            calls: 0,
+            dense: None,
+        }
+    }
+}
+
+impl Clause for GeoLeaf {
+    fn est(&self) -> Est {
+        if let Some(b) = self.full.get() {
+            return Est::exact(b.len());
+        }
+        let Some(vx) = self.vx.as_deref() else {
+            return Est::bound(self.rows as u64);
+        };
+        if self.mode == Mode::NotAny && self.found.get().is_none() {
+            // the rows outside a region, usually most: the estimate from the index's upper levels serves (the
+            // windows of a search reach their count soon, and an exact count would cost the whole index search)
+            let rows = vx.row_count().saturating_sub(self.rough_any(vx));
+            if rows >= self.rows as u64 / 4 {
+                return Est::bound(rows);
+            }
+        }
+        let f = self.found(vx);
+        let sure = !vx.multi() && f.maybe.is_empty();
+        let any = f.entries() + f.maybe.len() as u64;
+        match self.mode {
+            Mode::Any | Mode::All => Est {
+                rows: any.min(self.rows as u64),
+                exact: sure,
+            },
+            Mode::NotAny if sure => Est::exact(vx.row_count().saturating_sub(any)),
+            Mode::NotAny => Est::bound(vx.row_count()),
+        }
+    }
+
+    fn bitmap(&self, within: Option<&Within>) -> EsResult<RoaringBitmap> {
+        if let Some(b) = self.full.get() {
+            let mut b = b.clone();
+            restrict(&mut b, within);
+            return Ok(b);
+        }
+        match within {
+            None => self.full().cloned(),
+            Some(Within::Rows(w)) => {
+                // (a test per row of an H3 cell costs more than the index's answer for the whole segment)
+                let scan_first = self.vx.is_none() || !matches!(self.pred, Pred::Hex(_));
+                if scan_first && self.windows.fetch_add(1, Ordering::Relaxed) < SCAN_WINDOWS {
+                    bump!(WINDOW_SCANS);
+                    self.scan(w.clone(), None)
+                } else {
+                    let mut b = self.full()?.clone();
+                    restrict(&mut b, within);
+                    Ok(b)
+                }
+            }
+            Some(Within::Set(s)) => {
+                if s.len() * 16 <= self.rows as u64 {
+                    bump!(SET_TESTS);
+                    let mut v = self.verifier_of(self.mode);
+                    let mut out = Vec::new();
+                    for r in s.iter() {
+                        if r < self.rows && v.matches(r)? {
+                            out.push(r);
+                        }
+                    }
+                    Ok(RoaringBitmap::from_sorted_iter(out).unwrap_or_default())
+                } else if self.vx.is_some() {
+                    let mut b = self.full()?.clone();
+                    b &= *s;
+                    Ok(b)
+                } else {
+                    let (lo, hi) = (s.min().unwrap_or(0), s.max().map_or(0, |m| m + 1));
+                    self.scan(lo..hi, Some(s))
+                }
+            }
+        }
+    }
+
+    fn verifier(&self) -> Option<Box<dyn Verifier + '_>> {
+        let mut v = self.verifier_of(self.mode);
+        if let Some(vx) = self.vx.as_deref() {
+            // (the full bitmap costs about a sixteenth of a row test per entry the index finds)
+            v.switch = (self.rough_any(vx) / 16).max(if cfg!(test) { 8 } else { 256 });
+        }
+        Some(Box::new(v))
+    }
+
+    fn const_score(&self) -> Option<f32> {
+        self.score
+    }
+
+    fn name(&self) -> &'static str {
+        "geo"
+    }
+}
+
+struct GeoVerifier<'a> {
+    leaf: &'a GeoLeaf,
+    mode: Mode,
+    lat: Option<ColCursor<'a>>,
+    lon: Option<ColCursor<'a>>,
+    /// rows tested before the full bitmap answers instead (`u64::MAX`: never)
+    switch: u64,
+    calls: u64,
+    /// the rows of the region once switched, when they answer for the mode
+    dense: Option<&'a [u8]>,
+}
+
+impl Verifier for GeoVerifier<'_> {
+    fn matches(&mut self, row: u32) -> EsResult<bool> {
+        if self.calls >= self.switch {
+            // many rows asked: the index's bitmap of the segment costs less than testing them one by one
+            if self.calls == self.switch {
+                bump!(SWITCHED);
+                self.calls += 1;
+                // a row of `Any` is in the dense rows of the region; of `NotAny` (every row with a point) not
+                let l = self.leaf;
+                let every = l.vx.as_deref().is_some_and(|vx| vx.row_count() == l.rows as u64);
+                if self.mode == Mode::Any || (self.mode == Mode::NotAny && every) {
+                    self.dense = l.any_bytes()?;
+                }
+            }
+            if let Some(d) = self.dense {
+                let hit = d.get((row >> 3) as usize).is_some_and(|x| x >> (row & 7) & 1 == 1);
+                return Ok(hit != (self.mode == Mode::NotAny));
+            }
+            return Ok(self.leaf.full()?.contains(row));
+        }
+        self.calls += 1;
+        let (Some(a), Some(b)) = (self.lat.as_mut(), self.lon.as_mut()) else {
+            return Ok(false);
+        };
+        let first = match (a.f64(row)?, b.f64(row)?) {
+            (Some(y), Some(x)) => Some((y, x)),
+            _ => None,
+        };
+        let l = self.leaf;
+        Ok(row_answer(&l.pred, self.mode, &l.pts, row, first))
+    }
+
+    fn matches_of(&mut self, acc: &RoaringBitmap) -> EsResult<Option<RoaringBitmap>> {
+        // as many rows as would switch to the region's rows, dense enough over their span (a search's window, or
+        // the segment): bitmap operations answer
+        let (Some(lo), Some(hi)) = (acc.min(), acc.max()) else { return Ok(None) };
+        if acc.len() < self.switch || ((hi - lo) as u64) > acc.len() * 64 {
+            return Ok(None);
+        }
+        let l = self.leaf;
+        let every = l.vx.as_deref().is_some_and(|vx| vx.row_count() == l.rows as u64);
+        if !(self.mode == Mode::Any || (self.mode == Mode::NotAny && every)) {
+            return Ok(None);
+        }
+        let Some(d) = l.any_bytes()? else { return Ok(None) };
+        bump!(BULK);
+        // the region's rows over the span, from a container boundary
+        let start = lo & !0xffff;
+        let end = ((hi as usize >> 3) + 1).min(d.len());
+        let region = RoaringBitmap::from_lsb0_bytes(start, &d[(start as usize >> 3).min(end)..end]);
+        Ok(Some(if self.mode == Mode::Any { acc & region } else { acc - region }))
+    }
+}
+
+/// The native clause of a geo query on a `geo_point` field (`None`: the legacy evaluation runs it: other field
+/// types, `plane` distances, `contains` with a point, a cell the legacy evaluation reports an error for).
+pub(crate) fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, need: bool) -> EsResult<Option<Box<dyn Clause>>> {
+    use crate::mapping::FType;
+    let point_field = |field: &str| ctx.mapping.get(field).filter(|f| matches!(f.ty, FType::GeoPoint));
+    let leaf = |col: u32, pred: Pred, mode: Mode, boost: f32| -> EsResult<Option<Box<dyn Clause>>> {
+        Ok(Some(Box::new(GeoLeaf::new(st, col, pred, mode, score_of(need, boost))?)))
+    };
+    let none = |boost: f32| -> EsResult<Option<Box<dyn Clause>>> { Ok(Some(Box::new(MatchNone::new(score_of(need, boost))))) };
+    match q {
+        Q::GeoBox {
+            field,
+            top,
+            left,
+            bottom,
+            right,
+        } => match ctx.mapping.get(field) {
+            None => none(1.0),
+            Some(_) => match point_field(field) {
+                Some(f) => leaf(
+                    f.col,
+                    Pred::Box {
+                        top: *top,
+                        left: *left,
+                        bottom: *bottom,
+                        right: *right,
+                    },
+                    Mode::Any,
+                    1.0,
+                ),
+                None => Ok(None),
+            },
+        },
+        Q::GeoDistance {
+            field,
+            lat,
+            lon,
+            meters,
+            plane: false,
+            boost,
+        } => match ctx.mapping.get(field) {
+            None => none(*boost),
+            Some(_) => match point_field(field) {
+                Some(f) => leaf(f.col, Pred::circle(*lat, *lon, *meters), Mode::Any, *boost),
+                None => Ok(None),
+            },
+        },
+        Q::GeoGrid { field, cell, boost, .. } => {
+            let Some(f) = point_field(field) else { return Ok(None) };
+            let pred = match cell {
+                crate::geo::GridCell::Hex(h) => Pred::Hex(*h),
+                c => match c.encoded() {
+                    Ok(r) => Pred::Rect(r),
+                    Err(_) => return Ok(None),
+                },
+            };
+            leaf(f.col, pred, Mode::Any, *boost)
+        }
+        Q::GeoCircle {
+            field,
+            lat,
+            lon,
+            meters,
+            relation,
+        } => match ctx.mapping.get(field) {
+            None => none(1.0),
+            Some(_) => match point_field(field) {
+                Some(_) if relation == "contains" => none(1.0),
+                Some(f) => leaf(f.col, Pred::circle(*lat, *lon, *meters), mode_of(relation), 1.0),
+                None => Ok(None),
+            },
+        },
+        Q::GeoShape { field, rings, relation } => match ctx.mapping.get(field) {
+            None => none(1.0),
+            Some(_) => match point_field(field) {
+                Some(_) if relation == "contains" => {
+                    // only a query that is one point can be contained by points
+                    match rings.as_slice() {
+                        [poly] if poly.len() == 1 && poly[0].len() == 1 => Ok(None),
+                        _ => none(1.0),
+                    }
+                }
+                Some(f) => leaf(f.col, Pred::shape(rings.clone()), mode_of(relation), 1.0),
+                None => Ok(None),
+            },
+        },
+        _ => Ok(None),
+    }
+}
+
+fn mode_of(relation: &str) -> Mode {
+    match relation {
+        "disjoint" => Mode::NotAny,
+        "within" => Mode::All,
+        _ => Mode::Any,
+    }
+}
