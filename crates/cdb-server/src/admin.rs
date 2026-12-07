@@ -133,7 +133,9 @@ fn stats_object(n: &IndexNumbers, shards: u64, metrics: &Option<Vec<&str>>) -> J
         (
             "merges",
             json!({
-                "current": 0, "current_docs": 0, "current_size_in_bytes": 0, "total": 0, "total_time_in_millis": 0,
+                // (vector graphs still built for new segments count as merges under way)
+                "current": crate::vectors::graphs_pending(), "current_docs": 0, "current_size_in_bytes": 0,
+                "total": 0, "total_time_in_millis": 0,
                 "total_docs": 0, "total_size_in_bytes": 0, "total_stopped_time_in_millis": 0,
                 "total_throttled_time_in_millis": 0, "total_auto_throttle_in_bytes": 20971520
             }),

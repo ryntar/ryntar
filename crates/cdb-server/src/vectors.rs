@@ -1392,30 +1392,28 @@ impl<'a> VecWriter<'a> {
 /// The encoded graph of a field (`None` — no graph type, or few vectors): the scale of the int8 form of float
 /// vectors (0 for others), then the graph.
 fn graph_bytes(buf: &FieldBuf, params: Option<hnsw::Params>, sim: Option<Sim>, threads: usize) -> Option<Vec<u8>> {
-    {
-        let (Some(params), Some(sim)) = (params, sim) else { return None };
-        if buf.rows.len() < GRAPH_MIN {
-            return None;
-        }
-        let (i8s, scale, sim) = match buf.elem {
-            // float vectors: the graph is built and searched on their int8 form
-            Elem::Float => {
-                let (scale, q) = quantize(&buf.floats, buf.width);
-                (q, scale, quantized_sim(sim))
-            }
-            Elem::Byte => (buf.bytes.iter().map(|b| *b as i8).collect(), 0.0, sim),
-            Elem::Bit => (Vec::new(), 0.0, sim),
-        };
-        let data = match buf.elem {
-            Elem::Bit => SpaceData::Bits(&buf.bytes),
-            _ => SpaceData::I8(&i8s),
-        };
-        let space = FieldSpace::new(data, buf.width, buf.rows.len(), sim);
-        let graph = hnsw::build(&space, params, threads);
-        let mut bytes = scale.to_le_bytes().to_vec();
-        graph.encode(&mut bytes);
-        Some(bytes)
+    let (Some(params), Some(sim)) = (params, sim) else { return None };
+    if buf.rows.len() < GRAPH_MIN {
+        return None;
     }
+    let (i8s, scale, sim) = match buf.elem {
+        // float vectors: the graph is built and searched on their int8 form
+        Elem::Float => {
+            let (scale, q) = quantize(&buf.floats, buf.width);
+            (q, scale, quantized_sim(sim))
+        }
+        Elem::Byte => (buf.bytes.iter().map(|b| *b as i8).collect(), 0.0, sim),
+        Elem::Bit => (Vec::new(), 0.0, sim),
+    };
+    let data = match buf.elem {
+        Elem::Bit => SpaceData::Bits(&buf.bytes),
+        _ => SpaceData::I8(&i8s),
+    };
+    let space = FieldSpace::new(data, buf.width, buf.rows.len(), sim);
+    let graph = hnsw::build(&space, params, threads);
+    let mut bytes = scale.to_le_bytes().to_vec();
+    graph.encode(&mut bytes);
+    Some(bytes)
 }
 
 /// The graphs of a new segment, built after it: (storage, base path, per field its vectors, graph parameters
@@ -1433,30 +1431,44 @@ static GRAPH_JOBS: std::sync::LazyLock<Mutex<std::sync::mpsc::Sender<GraphJob>>>
     let (tx, rx) = std::sync::mpsc::channel::<GraphJob>();
     let _ = std::thread::Builder::new().name("vector-graphs".into()).spawn(move || {
         for (storage, base, fields) in rx {
-            let vec = format!("{base}.vec");
-            if !storage.exists(&vec).unwrap_or(false) {
-                continue;
-            }
-            let graphs: Vec<(u32, Vec<u8>)> = fields
-                .iter()
-                .filter_map(|(buf, params, sim)| graph_bytes(buf, *params, *sim, FLUSH_THREADS).map(|g| (buf.col, g)))
-                .collect();
-            if graphs.is_empty() {
-                continue;
-            }
-            let (tmp, path) = (format!("{base}.vgr.tmp"), format!("{base}.vgr"));
-            if write_graphs(&*storage, &tmp, &graphs).is_err() || storage.rename(&tmp, &path).is_err() {
-                let _ = storage.delete(&tmp);
-                continue;
-            }
-            // (the segment went while its graph was built: the file goes too)
-            if !storage.exists(&vec).unwrap_or(true) {
-                let _ = storage.delete(&path);
-            }
+            build_later(&*storage, &base, &fields);
+            GRAPHS_PENDING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         }
     });
     Mutex::new(tx)
 });
+
+/// Segments whose graphs are queued or being built.
+static GRAPHS_PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The number of new segments whose vector graphs are not built yet (see [`GRAPH_JOBS`]).
+pub fn graphs_pending() -> usize {
+    GRAPHS_PENDING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// One job of [`GRAPH_JOBS`].
+fn build_later(storage: &dyn Storage, base: &str, fields: &[(FieldBuf, Option<hnsw::Params>, Option<Sim>)]) {
+    let vec = format!("{base}.vec");
+    if !storage.exists(&vec).unwrap_or(false) {
+        return;
+    }
+    let graphs: Vec<(u32, Vec<u8>)> = fields
+        .iter()
+        .filter_map(|(buf, params, sim)| graph_bytes(buf, *params, *sim, FLUSH_THREADS).map(|g| (buf.col, g)))
+        .collect();
+    if graphs.is_empty() {
+        return;
+    }
+    let (tmp, path) = (format!("{base}.vgr.tmp"), format!("{base}.vgr"));
+    if write_graphs(storage, &tmp, &graphs).is_err() || storage.rename(&tmp, &path).is_err() {
+        let _ = storage.delete(&tmp);
+        return;
+    }
+    // (the segment went while its graph was built: the file goes too)
+    if !storage.exists(&vec).unwrap_or(true) {
+        let _ = storage.delete(&path);
+    }
+}
 
 /// Whether a field of a segment is to have a graph (one may still be on its way, see [`GRAPH_JOBS`]).
 pub fn graph_expected(d: &VecDir) -> bool {
@@ -1501,7 +1513,10 @@ pub fn write_built(
     let dirs = w.finish()?;
     if !later.is_empty() {
         if let Ok(tx) = GRAPH_JOBS.lock() {
-            let _ = tx.send((storage.clone(), base.to_string(), later));
+            GRAPHS_PENDING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if tx.send((storage.clone(), base.to_string(), later)).is_err() {
+                GRAPHS_PENDING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            }
         }
     }
     Ok(dirs)
