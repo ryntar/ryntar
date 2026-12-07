@@ -51,6 +51,18 @@
 //! segments and blocks that cannot reach the page, and [`reduce`] merges the sorted shard lists. Keys the
 //! rank does not cover (geo distance, scripts, nested, sum/avg/median modes, `_score` with `search_after`,
 //! collapse, ...) keep the legacy ranking; see the module docs of [`topk`].
+//!
+//! # Nested (stage 8)
+//!
+//! A `nested` query is a native clause (`leaf_nested`): its inner query compiles against the table of the
+//! path with the context of that path (where only the leaves that do not depend on the level are native:
+//! `range`, `terms`, unscored `term`/`match` on non-text fields, `match_all`, `bool`, `constant_score`, deeper
+//! `nested`), its matches mapped to the enclosing rows through the join array; constant scores for the score
+//! modes `avg`/`min`/`max`/`none` over a constant inner score, anything else scored stays legacy.
+//! `inner_hits` of a constant-score inner query compile it once per table and read only the objects of the
+//! page's hits (`nested::inner_hits`). A sort whose only key is a nested field ranks the matches by keys
+//! computed for them alone ([`nested_sort`]); a nested key elsewhere, or with `search_after`/scroll, keeps the
+//! legacy key source.
 
 // Parts of the clause interface serve later stages (scorers, key ranges) and tests.
 #![allow(dead_code)]
