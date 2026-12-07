@@ -311,7 +311,8 @@ pub trait SegPart: Send + Sync {
     fn rebuild(&self, cx: &RebuildCx<'_>) -> EsResult<()>;
 
     /// Deletes the part's files of a segment whose last handle is closed (`Seg::drop`). Errors are ignored.
-    fn remove(&self, seg: &Seg) {
+    /// `dir` lists the segment's directory once for all parts that look for left-over files.
+    fn remove(&self, seg: &Seg, _dir: &DirFiles<'_>) {
         for s in self.suffixes(seg) {
             let _ = seg.storage().delete(&format!("{}.{s}", seg.base));
         }
@@ -400,8 +401,58 @@ pub(crate) fn suffixes(seg: &Seg) -> Vec<String> {
 
 /// Deletes every part's files of one segment or table.
 pub(crate) fn remove_all(seg: &Seg) {
+    let dir = DirFiles::new(seg);
     for p in parts() {
-        p.remove(seg);
+        p.remove(seg, &dir);
+    }
+}
+
+/// The files in the directory of a segment, listed on first use and shared by the parts' `remove`: a shard
+/// directory holds some files per segment for every part, and a merge drops several segments at once.
+pub struct DirFiles<'a> {
+    seg: &'a Seg,
+    list: std::sync::OnceLock<Option<Arc<Vec<String>>>>,
+}
+
+thread_local! {
+    /// Directory listings shared by the segments dropped inside [`shared_listing`] (directory → files).
+    static LISTINGS: std::cell::RefCell<Option<HashMap<String, Option<Arc<Vec<String>>>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` (which drops segments, e.g. the sources of a merge) with one listing per directory for all the
+/// segments it drops: each part's `remove` looks for its own files of its own segment in it, so files deleted
+/// meanwhile and files created after the listing (of other segments) do not matter.
+pub(crate) fn shared_listing<R>(f: impl FnOnce() -> R) -> R {
+    let outer = LISTINGS.with(|l| l.borrow_mut().replace(HashMap::new()));
+    let r = f();
+    LISTINGS.with(|l| *l.borrow_mut() = outer);
+    r
+}
+
+impl<'a> DirFiles<'a> {
+    fn new(seg: &'a Seg) -> Self {
+        DirFiles {
+            seg,
+            list: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// The directory of the segment and its file name, with the directory's files (as `Storage::list` gives
+    /// them); `None` when the segment has no directory or the listing failed.
+    pub fn get(&self) -> Option<(&'a str, &'a str, &[String])> {
+        let (dir, name) = self.seg.base.rsplit_once('/')?;
+        let list = self
+            .list
+            .get_or_init(|| {
+                let fresh = || self.seg.storage().list(dir).ok().map(Arc::new);
+                LISTINGS.with(|l| match l.borrow_mut().as_mut() {
+                    Some(m) => m.entry(dir.to_string()).or_insert_with(fresh).clone(),
+                    None => fresh(),
+                })
+            })
+            .as_deref()?;
+        Some((dir, name, list))
     }
 }
 
@@ -671,12 +722,9 @@ impl SegPart for TextPart {
         cx.seg.prebuild_text(&fields, &cx.index.analyzers)
     }
 
-    fn remove(&self, seg: &Seg) {
+    fn remove(&self, seg: &Seg, files: &DirFiles<'_>) {
         // the index files and whatever an interrupted build left behind
-        let Some((dir, name)) = seg.base.rsplit_once('/') else {
-            return;
-        };
-        let Ok(list) = seg.storage().list(dir) else {
+        let Some((dir, name, list)) = files.get() else {
             return;
         };
         let texts = format!("{name}.{}", seg.suffix("tx"));

@@ -889,17 +889,14 @@ impl SegPart for VixPart {
         Ok(())
     }
 
-    fn remove(&self, seg: &Seg) {
+    fn remove(&self, seg: &Seg, files: &crate::segparts::DirFiles<'_>) {
         // the indexes and whatever an interrupted build or merge left behind (temporary files, sort runs)
-        let Some((dir, name)) = seg.base.rsplit_once('/') else {
-            return;
-        };
-        let Ok(list) = seg.storage().list(dir) else {
+        let Some((dir, name, list)) = files.get() else {
             return;
         };
         let lead = format!("{name}.{}", seg.suffix("vx"));
         for f in list {
-            let file = f.rsplit('/').next().unwrap_or(&f);
+            let file = f.rsplit('/').next().unwrap_or(f);
             if !file.starts_with(&lead) {
                 continue;
             }
