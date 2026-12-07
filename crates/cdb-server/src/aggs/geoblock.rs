@@ -417,17 +417,61 @@ fn centroid_sums(acc: &mut [f64], pts: &[(f64, f64)]) {
     if pts.is_empty() {
         return;
     }
-    let (mut lat, mut lon) = ([acc[0], acc[1]], [acc[2], acc[3]]);
-    for &(a, b) in pts {
-        super::compensated_add(&mut lat, a);
-        super::compensated_add(&mut lon, b);
+    match (exact_total(acc[0], acc[1]), exact_total(acc[2], acc[3])) {
+        (Some(lat), Some(lon)) => {
+            let (mut dlat, mut dlon) = (0i128, 0i128);
+            for part in pts.chunks(1 << 16) {
+                let (mut a, mut b) = (0i64, 0i64);
+                for &(y, x) in part {
+                    debug_assert!((y * GRID).fract() == 0.0 && (x * GRID).fract() == 0.0);
+                    a += (y * GRID) as i64;
+                    b += (x * GRID) as i64;
+                }
+                dlat += a as i128;
+                dlon += b as i128;
+            }
+            set_total(&mut acc[0..2], lat + dlat);
+            set_total(&mut acc[2..4], lon + dlon);
+        }
+        _ => {
+            let (mut lat, mut lon) = ([acc[0], acc[1]], [acc[2], acc[3]]);
+            for &(a, b) in pts {
+                super::compensated_add(&mut lat, a);
+                super::compensated_add(&mut lon, b);
+            }
+            acc[0..2].copy_from_slice(&lat);
+            acc[2..4].copy_from_slice(&lon);
+        }
     }
-    acc[0..2].copy_from_slice(&lat);
-    acc[2..4].copy_from_slice(&lon);
     // (counts of whole numbers: one sum is the same as as many additions of one)
     acc[4] += pts.len() as f64;
     acc[5] = acc[5].max(0.0);
     acc[6] += pts.len() as f64;
+}
+
+/// Quantized coordinates are whole multiples of 2⁻³⁰ degrees (`k · 180 / 2³²`, `k · 360 / 2³²`).
+const GRID: f64 = (1u64 << 30) as f64;
+
+/// The exact total that a compensated sum `(s, c)` (see `compensated_add`) of quantized coordinates stands for,
+/// in units of 2⁻³⁰.
+///
+/// Values on that lattice of at most 2⁸ in size keep every step of the compensated sum exact but one: `v - c`
+/// is exact (both on the lattice, small), `s + corrected` is the exact running total rounded once, and
+/// `(t - s) - corrected` is exactly that rounding's error (Fast2Sum: a sum on the lattice is inexact only above
+/// 2²³, far above `corrected`). So after any sequence of additions `s` is the total rounded to the nearest
+/// double and `c = s - total`, whatever the order: the sum of the values as integers gives the same state.
+/// (Below 2⁶⁰ a rounding error stays within 2⁸.) `None`: a state off the lattice or beyond the bounds (the additions then go one by one).
+fn exact_total(s: f64, c: f64) -> Option<i128> {
+    let (a, b) = (s * GRID, c * GRID);
+    let whole = |x: f64| x.is_finite() && x.fract() == 0.0 && x.abs() < 2f64.powi(100);
+    (whole(a) && whole(b) && s.abs() < 2f64.powi(60) && c.abs() <= 256.0).then(|| a as i128 - b as i128)
+}
+
+/// The state of a compensated sum whose exact total is `t` units of 2⁻³⁰ (see [`exact_total`]).
+fn set_total(acc: &mut [f64], t: i128) {
+    let s = t as f64;
+    acc[0] = s / GRID;
+    acc[1] = ((s as i128) - t) as f64 / GRID;
 }
 
 /// [`centroid_sums`] of the rows `docs` of columns without nulls and further points: runs of consecutive
@@ -524,3 +568,50 @@ fn cov(i: usize) {
 #[cfg(not(test))]
 #[inline(always)]
 fn cov(_: usize) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The integer sums leave exactly the state the compensated additions one by one do.
+    #[test]
+    fn centroid_sums_match_compensated_additions() {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for case in 0..40 {
+            // clustered or spread points, some cases far from zero so the totals round early
+            let (base, spread) = match case % 4 {
+                0 => ((55.0, 7.0), 2.0),
+                1 => ((-89.9, 179.9), 0.1),
+                2 => ((0.0, 0.0), 90.0),
+                _ => ((89.0, -179.0), 1.0),
+            };
+            let mut one = vec![0.0; 7];
+            let mut bulk = vec![0.0; 7];
+            for _ in 0..(1 + next() % 6) {
+                let n = (next() % 300_000) as usize;
+                let pts: Vec<(f64, f64)> = (0..n)
+                    .map(|_| {
+                        let f = |r: u64| (r % 2_000_001) as f64 / 1_000_000.0 - 1.0;
+                        let la = (base.0 + spread * f(next())).clamp(-90.0, 90.0);
+                        let lo = (base.1 + spread * f(next())).clamp(-180.0, 180.0);
+                        crate::geo::quantize(la, lo)
+                    })
+                    .collect();
+                for &(a, b) in &pts {
+                    crate::aggs::compensated_add(&mut one[0..2], a);
+                    crate::aggs::compensated_add(&mut one[2..4], b);
+                }
+                centroid_sums(&mut bulk, &pts);
+                for i in 0..4 {
+                    assert_eq!(one[i].to_bits(), bulk[i].to_bits(), "case {case} slot {i}: {one:?} {bulk:?}");
+                }
+            }
+        }
+    }
+}

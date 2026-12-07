@@ -61,6 +61,11 @@ pub enum Within<'a> {
 /// Per-row test of a clause (point reads of columns).
 pub trait Verifier {
     fn matches(&mut self, row: u32) -> EsResult<bool>;
+
+    /// The rows of `acc` it matches, when it has a cheaper way than [`Verifier::matches`] row by row.
+    fn matches_of(&mut self, _acc: &RoaringBitmap) -> EsResult<Option<RoaringBitmap>> {
+        Ok(None)
+    }
 }
 
 /// Per-row scores of a clause that has no constant score (stage 6).

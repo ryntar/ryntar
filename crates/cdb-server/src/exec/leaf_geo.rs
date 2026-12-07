@@ -206,6 +206,7 @@ pub(crate) mod cov {
     pub static POINT_HITS: AtomicU64 = AtomicU64::new(0);
     pub static MAYBE: AtomicU64 = AtomicU64::new(0);
     pub static SWITCHED: AtomicU64 = AtomicU64::new(0);
+    pub static BULK: AtomicU64 = AtomicU64::new(0);
     pub static AGG_NUMS: AtomicU64 = AtomicU64::new(0);
     pub static AGG_COUNT: AtomicU64 = AtomicU64::new(0);
     pub static AGG_DIST: AtomicU64 = AtomicU64::new(0);
@@ -219,7 +220,7 @@ pub(crate) mod cov {
     pub fn report() -> String {
         let g = |c: &AtomicU64| c.load(Ordering::Relaxed);
         format!(
-            "geo leaves: {}; full bitmaps {} by index, {} by scan; {} window scans, {} candidate tests, {} verifiers on the bitmap; \
+            "geo leaves: {}; full bitmaps {} by index, {} by scan; {} window scans, {} candidate tests, {} verifiers on the bitmap, {} by bitmap operations; \
              index: {} ranges within, {} single points in, {} uncertain points; block aggregations: \
              {} centroids or bounds ({} by slices), {} value counts, {} distance ranges, {} grids",
             g(&LEAVES),
@@ -228,6 +229,7 @@ pub(crate) mod cov {
             g(&WINDOW_SCANS),
             g(&SET_TESTS),
             g(&SWITCHED),
+            g(&BULK),
             g(&RANGES),
             g(&POINT_HITS),
             g(&MAYBE),
@@ -592,6 +594,22 @@ impl Verifier for GeoVerifier<'_> {
         };
         let l = self.leaf;
         Ok(row_answer(&l.pred, self.mode, &l.pts, row, first))
+    }
+
+    fn matches_of(&mut self, acc: &RoaringBitmap) -> EsResult<Option<RoaringBitmap>> {
+        // as many rows as would switch to the region's rows, and enough of the segment's: bitmap operations answer
+        if acc.len() < self.switch || acc.len() * 16 < self.leaf.rows as u64 {
+            return Ok(None);
+        }
+        let l = self.leaf;
+        let every = l.vx.as_deref().is_some_and(|vx| vx.row_count() == l.rows as u64);
+        if !(self.mode == Mode::Any || (self.mode == Mode::NotAny && every)) {
+            return Ok(None);
+        }
+        let Some(d) = l.any_bytes()? else { return Ok(None) };
+        bump!(BULK);
+        let region = RoaringBitmap::from_lsb0_bytes(0, d);
+        Ok(Some(if self.mode == Mode::Any { acc & region } else { acc - region }))
     }
 }
 

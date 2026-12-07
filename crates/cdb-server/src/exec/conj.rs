@@ -169,6 +169,9 @@ pub(crate) struct BoolClause {
 
 /// Keeps the rows of `acc` the verifier accepts.
 fn filter_rows(acc: &RoaringBitmap, v: &mut dyn Verifier, keep: bool) -> EsResult<RoaringBitmap> {
+    if let Some(m) = v.matches_of(acc)? {
+        return Ok(if keep { m } else { acc - m });
+    }
     let mut out = RoaringBitmap::new();
     for r in acc {
         if v.matches(r)? == keep {
@@ -287,6 +290,60 @@ impl Verifier for BoolVerifier<'_> {
             }
         }
         Ok(true)
+    }
+
+    fn matches_of(&mut self, acc: &RoaringBitmap) -> EsResult<Option<RoaringBitmap>> {
+        // the clauses with bitmap answers go first (each answer is its matches among `acc`); the rest row by row
+        let (mut req, mut not) = (Vec::new(), Vec::new());
+        for v in self.req.iter_mut() {
+            req.push(v.matches_of(acc)?);
+        }
+        for v in self.not.iter_mut() {
+            not.push(v.matches_of(acc)?);
+        }
+        if req.iter().chain(&not).all(Option::is_none) {
+            return Ok(None);
+        }
+        let mut out = acc.clone();
+        out.remove_range(self.rows..);
+        for m in req.iter().flatten() {
+            out &= m;
+        }
+        for m in not.iter().flatten() {
+            out -= m;
+        }
+        if self.msm == 0 && req.iter().chain(&not).all(Option::is_some) {
+            return Ok(Some(out));
+        }
+        let mut kept = RoaringBitmap::new();
+        'rows: for r in &out {
+            for (v, m) in self.req.iter_mut().zip(&req) {
+                if m.is_none() && !v.matches(r)? {
+                    continue 'rows;
+                }
+            }
+            if self.msm > 0 {
+                let mut n = 0;
+                for v in &mut self.opt {
+                    if v.matches(r)? {
+                        n += 1;
+                        if n >= self.msm {
+                            break;
+                        }
+                    }
+                }
+                if n < self.msm {
+                    continue;
+                }
+            }
+            for (v, m) in self.not.iter_mut().zip(&not) {
+                if m.is_none() && v.matches(r)? {
+                    continue 'rows;
+                }
+            }
+            kept.push(r);
+        }
+        Ok(Some(kept))
     }
 }
 
