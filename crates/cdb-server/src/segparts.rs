@@ -353,11 +353,14 @@ pub fn parts() -> Vec<Arc<dyn SegPart>> {
     v
 }
 
-/// Runs every part for a new segment.
+/// Runs every part for a new segment: side by side (each writes files of its own from the written columns),
+/// their outputs taken in the order the parts are registered.
 pub(crate) fn build_all(cx: &BuildCx<'_>) -> EsResult<PartOut> {
+    use rayon::prelude::*;
+    let built: Vec<EsResult<PartOut>> = parts().par_iter().map(|p| p.build(cx)).collect();
     let mut out = PartOut::default();
-    for p in parts() {
-        out.absorb(p.build(cx)?);
+    for o in built {
+        out.absorb(o?);
     }
     Ok(out)
 }
