@@ -1842,7 +1842,7 @@ fn par_estimate(took: std::time::Duration, rows: u64, rest: &[SegState]) -> std:
 /// expansions) and then the largest, timed (its time per row is the least distorted by fixed costs). The others
 /// run as tasks of the current pool when that time per row, times their rows, is above [`PAR_MIN`]; for a cheap
 /// query (a term over postings, a phrase) tasks would cost more than they save.
-fn seg_map<T: Send>(segs: &[SegState], f: impl Fn(usize, &SegState) -> T + Sync) -> Vec<Option<T>> {
+pub(crate) fn seg_map<T: Send>(segs: &[SegState], f: impl Fn(usize, &SegState) -> T + Sync) -> Vec<Option<T>> {
     let mut out: Vec<Option<T>> = (0..segs.len()).map(|_| None).collect();
     let rows = |i: usize| segs[i].seg.rows as u64;
     let small = (0..segs.len()).min_by_key(|&i| rows(i));
@@ -1976,6 +1976,30 @@ pub fn run_shard(
         && matches!(specs.first().map(|s| &s.field), Some(SortField::Field(_)))
     {
         if let Some(r) = exec::topk::sorted_shard(&ctx, segs, shard_idx, req, specs, k, after)? {
+            return Ok(ShardResult {
+                total: r.total,
+                cands: r.cands,
+                aggs: None,
+                max_score,
+                terminated: false,
+                timed_out: false,
+            });
+        }
+    }
+    // sorted by a field of nested objects first: keys of the matched rows only (exec::nested_sort)
+    if ctx.new_exec
+        && !segs.is_empty()
+        && plain
+        && agg.is_none()
+        && k > 0
+        && !need_scores
+        && req.collapse.is_none()
+        && req.rescore.is_empty()
+        && after.is_none()
+        && req.cursor.is_none()
+        && matches!(specs.first().map(|s| &s.field), Some(SortField::Nested(_)))
+    {
+        if let Some(r) = exec::nested_sort::sorted_shard(&ctx, segs, shard_idx, req, specs, k)? {
             return Ok(ShardResult {
                 total: r.total,
                 cands: r.cands,
@@ -4045,7 +4069,7 @@ pub(crate) fn nested_page(
     t: &crate::nested::Table<'_>,
     shard: u32,
     rows: &RoaringBitmap,
-    scores: Option<&[f32]>,
+    score_of: &dyn Fn(u32) -> f32,
     req: &SearchReq,
     cache: &crate::nested::InnerCache,
 ) -> EsResult<J> {
@@ -4054,7 +4078,7 @@ pub(crate) fn nested_page(
     let mut max_score = f32::NEG_INFINITY;
     let mut cands: Vec<Cand> = Vec::with_capacity(rows.len() as usize);
     for row in rows {
-        let score = scores.map_or(f32::NAN, |s| s[row as usize]);
+        let score = score_of(row);
         if score > max_score {
             max_score = score;
         }

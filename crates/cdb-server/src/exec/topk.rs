@@ -63,6 +63,9 @@ pub(crate) mod cov {
     pub static SKIPPED_SEGS: AtomicU64 = AtomicU64::new(0);
     pub static LOOP_NATIVE: AtomicU64 = AtomicU64::new(0);
     pub static LOOP_LEGACY: AtomicU64 = AtomicU64::new(0);
+    pub static NESTED_CLAUSES: AtomicU64 = AtomicU64::new(0);
+    pub static NESTED_SORTED: AtomicU64 = AtomicU64::new(0);
+    pub static INNER_CLAUSES: AtomicU64 = AtomicU64::new(0);
     pub fn bump(c: &AtomicU64) {
         c.fetch_add(1, Ordering::Relaxed);
     }
@@ -70,7 +73,8 @@ pub(crate) mod cov {
         let g = |c: &AtomicU64| c.load(Ordering::Relaxed);
         format!(
             "top-k: {} sorted shards ({} left to the shard loop), {} walks ({} with range bounds, {} abandoned), \
-             {} filter-first segments, {} segments skipped by the bound; shard loop: {} segments native, {} legacy",
+             {} filter-first segments, {} segments skipped by the bound; shard loop: {} segments native, {} legacy; \
+             nested: {} native clauses, {} shards sorted by a nested key, {} inner_hits on clauses",
             g(&SORTED_SHARDS),
             g(&SORTED_FALLBACK),
             g(&WALKS),
@@ -79,7 +83,10 @@ pub(crate) mod cov {
             g(&FILTER_FIRST),
             g(&SKIPPED_SEGS),
             g(&LOOP_NATIVE),
-            g(&LOOP_LEGACY)
+            g(&LOOP_LEGACY),
+            g(&NESTED_CLAUSES),
+            g(&NESTED_SORTED),
+            g(&INNER_CLAUSES)
         )
     }
 }
