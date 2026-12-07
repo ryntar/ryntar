@@ -31,6 +31,9 @@ const PAGE: usize = 1000;
 
 type Rings = Vec<Vec<(f64, f64)>>;
 
+#[path = "esql_exec.rs"]
+mod native;
+
 // ---------------------------------------------------------------- errors
 
 fn line_col(src: &str, at: usize) -> (usize, usize) {
@@ -2181,6 +2184,29 @@ fn inline(e: &E, origins: &[Origin]) -> E {
     }
 }
 
+/// [`inline`] for the native executor: also columns that are fields become the field's position among the
+/// source's fields (`src`), so that the expression evaluates on a row as the source produces it. `None` when a
+/// column is a field the source does not read.
+fn inline_src(e: &E, origins: &[Origin], src: &[(String, Ty)]) -> Option<E> {
+    let all = |a: &[E]| a.iter().map(|x| inline_src(x, origins, src)).collect::<Option<Vec<E>>>();
+    let one = |a: &E| inline_src(a, origins, src).map(Box::new);
+    Some(match e {
+        E::Col(i) => match &origins[*i] {
+            Origin::Expr(x) => inline_src(x, origins, src)?,
+            Origin::Field(f) => E::Col(src.iter().position(|(n, _)| n == f)?),
+        },
+        E::Fun(f, a) => E::Fun(*f, all(a)?),
+        E::Cmp(op, a, b) => E::Cmp(op, one(a)?, one(b)?),
+        E::And(a, b) => E::And(one(a)?, one(b)?),
+        E::Or(a, b) => E::Or(one(a)?, one(b)?),
+        E::Not(a) => E::Not(one(a)?),
+        E::Neg(a) => E::Neg(one(a)?),
+        E::Arith(op, a, b, t) => E::Arith(op, one(a)?, one(b)?, *t),
+        E::IsNull(a, n) => E::IsNull(one(a)?, *n),
+        E::Lit(v) => E::Lit(v.clone()),
+    })
+}
+
 fn conjuncts(e: E, out: &mut Vec<E>) {
     match e {
         E::And(a, b) => {
@@ -2218,6 +2244,10 @@ fn push(e: &E, origins: &[Origin]) -> Option<J> {
                 V::Null => return Some(json!({"match_none": {}})),
                 _ => return None,
             };
+            if *rel == Rel::Contains {
+                // a point contains a shape only when every vertex of the shape is that point
+                return native::never_contained(&s).then(|| json!({"match_none": {}}));
+            }
             let q = json!({"geo_shape": {f.clone(): {"shape": s.geojson(), "relation": "intersects"}}});
             match rel {
                 Rel::Intersects | Rel::Within => Some(q),
@@ -2505,6 +2535,8 @@ struct Plan {
     filter: Vec<J>,
     steps: Vec<Step>,
     cols: Vec<Col>,
+    /// the steps up to the first blocking one, as the native executor reads them
+    native: native::Steps,
 }
 
 fn field_cols(srv: &Server, names: &[String], src: &str) -> EsResult<(String, Vec<Col>)> {
@@ -2553,7 +2585,9 @@ fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, extra_filter: Option<J>) -> EsR
         filter: extra_filter.into_iter().collect(),
         steps: vec![],
         cols: vec![],
+        native: native::Steps::default(),
     };
+    p.native.extra_filter = !p.filter.is_empty();
     match it.next() {
         Some(Cmd::From(names)) => {
             let (expr, fc) = field_cols(srv, &names, src)?;
@@ -2600,6 +2634,16 @@ fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, extra_filter: Option<J>) -> EsR
                             p.filter.push(q);
                         }
                     }
+                    let mut cs = Vec::new();
+                    if p.native.limit_first {
+                        // (a condition after a LIMIT must not take rows away before it counts them)
+                        p.native.opaque = true;
+                    }
+                    match inline_src(&e, &origins, p.source.as_ref().map_or(&[][..], |s| &s.1)) {
+                        Some(x) => conjuncts(x, &mut cs),
+                        None => p.native.opaque = true,
+                    }
+                    p.native.wheres.extend(cs.into_iter().map(fold));
                 }
                 p.steps.push(Step::Where(e));
             }
@@ -2616,6 +2660,10 @@ fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, extra_filter: Option<J>) -> EsR
                         ty: t,
                     });
                     if pushable {
+                        match inline_src(&e, &origins, p.source.as_ref().map_or(&[][..], |s| &s.1)) {
+                            Some(x) => p.native.evals.push(fold(x)),
+                            None => p.native.opaque = true,
+                        }
                         origins.push(Origin::Expr(e));
                     }
                     p.steps.push(Step::Eval(std::mem::take(&mut exprs)));
@@ -2630,7 +2678,7 @@ fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, extra_filter: Option<J>) -> EsR
                 }
             }
             Cmd::Stats(aggs, by) => {
-                pushable = false;
+                let first_blocking = std::mem::replace(&mut pushable, false);
                 let mut groups = Vec::new();
                 let mut group_cols = Vec::new();
                 for g in &by {
@@ -2728,6 +2776,21 @@ fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, extra_filter: Option<J>) -> EsR
                     i += 1;
                     keep[i - 1]
                 });
+                if first_blocking {
+                    let src = p.source.as_ref().map_or(&[][..], |s| &s.1);
+                    let args: Option<Vec<(AggKind, Option<E>)>> = out_aggs
+                        .iter()
+                        .map(|a| match &a.arg {
+                            Some(e) => inline_src(e, &origins, src).map(|x| (a.kind.clone(), Some(fold(x)))),
+                            None => Some((a.kind.clone(), None)),
+                        })
+                        .collect();
+                    let keys: Option<Vec<E>> = groups.iter().map(|g| inline_src(g, &origins, src).map(fold)).collect();
+                    match (args, keys) {
+                        (Some(a), Some(k)) => p.native.stats = Some((a, k)),
+                        _ => p.native.opaque = true,
+                    }
+                }
                 p.steps.push(Step::Stats(out_aggs, groups));
                 if keep.iter().any(|k| !k) {
                     p.steps.push(Step::Project(
@@ -2737,7 +2800,7 @@ fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, extra_filter: Option<J>) -> EsR
                 cols = all;
             }
             Cmd::Sort(orders) => {
-                pushable = false;
+                let first_blocking = std::mem::replace(&mut pushable, false);
                 let mut keys = Vec::new();
                 for o in orders {
                     let (e, t) = cx.compile(&o.expr, &cols)?;
@@ -2746,9 +2809,23 @@ fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, extra_filter: Option<J>) -> EsR
                     }
                     keys.push((fold(e), o.desc, o.nulls_first));
                 }
+                if first_blocking {
+                    let src = p.source.as_ref().map_or(&[][..], |s| &s.1);
+                    let inl: Option<Vec<(E, bool, bool)>> = keys
+                        .iter()
+                        .map(|(e, d, n)| inline_src(e, &origins, src).map(|x| (fold(x), *d, *n)))
+                        .collect();
+                    match inl {
+                        Some(k) => p.native.sort = Some(k),
+                        None => p.native.opaque = true,
+                    }
+                }
                 p.steps.push(Step::Sort(keys));
             }
             Cmd::Limit(n) => {
+                if pushable {
+                    p.native.limit_first = true;
+                }
                 p.steps.push(Step::Limit(n.min(MAX_LIMIT)));
             }
             Cmd::Keep(names) => {
@@ -2934,7 +3011,7 @@ impl<'a> Exec<'a> {
         if stop == self.steps.len() {
             return (self.out, self.w, self.emitted);
         }
-        let mut rows = match &self.steps[stop] {
+        let rows = match &self.steps[stop] {
             Step::Stats(aggs, groups) => {
                 let (map, order) = self.stats.take().unwrap_or_default();
                 let mut map = map;
@@ -2959,7 +3036,19 @@ impl<'a> Exec<'a> {
             }
             _ => unreachable!(),
         };
-        // the remaining steps, on the whole set
+        self.rest(stop, rows)
+    }
+
+    /// Ends the input with the rows the first blocking step gives, computed elsewhere (the native executor's
+    /// `STATS`): runs everything after that step on them.
+    fn finish_with(mut self, rows: Vec<Vec<V>>) -> (Vec<Vec<V>>, Warnings, u64) {
+        let stop = self.blocking();
+        self.emitted += rows.len() as u64;
+        self.rest(stop, rows)
+    }
+
+    /// The steps after the blocking step `stop`, on the whole set of its rows.
+    fn rest(mut self, stop: usize, mut rows: Vec<Vec<V>>) -> (Vec<Vec<V>>, Warnings, u64) {
         for step in &self.steps[stop + 1..] {
             match step {
                 Step::Eval(es) => {
@@ -3219,9 +3308,20 @@ pub fn handle(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http:
     let mut ex = Exec::new(&p.steps);
     let mut documents = 0u64;
     let mut values = 0u64;
-    match &p.source {
-        None => ex.push(p.row.clone()),
-        Some((index, fields)) => {
+    let mut blocked = None;
+    let native_src = match &p.source {
+        Some((index, fields)) if native::enabled() => native::prepare(srv, &p, index, fields),
+        _ => None,
+    };
+    match (&p.source, native_src) {
+        (None, _) => ex.push(p.row.clone()),
+        (Some(_), Some(src)) => {
+            let out = native::run(&src, &p, &mut ex)?;
+            documents = out.documents;
+            values = out.values;
+            blocked = out.rows;
+        }
+        (Some((index, fields)), None) => {
             let query = if p.filter.is_empty() {
                 json!({"match_all": {}})
             } else {
@@ -3270,7 +3370,10 @@ pub fn handle(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http:
             }
         }
     }
-    let (rows, warnings, emitted) = ex.finish();
+    let (rows, warnings, emitted) = match blocked {
+        Some(rows) => ex.finish_with(rows),
+        None => ex.finish(),
+    };
     let took = t0.elapsed();
     let columns: Vec<J> = p
         .cols
