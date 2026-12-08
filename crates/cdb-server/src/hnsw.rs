@@ -162,10 +162,17 @@ impl Floor {
 /// `limit` — the most nodes to score. Returns the best `ef` accepted nodes, best first, or `None` when the limit
 /// was reached.
 #[allow(clippy::too_many_arguments)]
+/// Where [`search_level`] finds the neighbours of a node: the level of a built graph (read in place), or a
+/// function that copies them out (a graph under construction, whose lists are behind locks).
+enum Nbrs<'a> {
+    Level(&'a Level),
+    Copy(&'a mut dyn FnMut(u32, &mut Vec<u32>)),
+}
+
 fn search_level(
     sim: &dyn Fn(u32) -> f32,
     fetch: &dyn Fn(u32),
-    neighbours: &mut dyn FnMut(u32, &mut Vec<u32>),
+    mut neighbours: Nbrs<'_>,
     entry: &[Scored],
     ef: usize,
     accept: Option<&dyn Fn(u32) -> bool>,
@@ -200,10 +207,16 @@ fn search_level(
         if c.score < bar(res.len() >= ef) {
             break;
         }
-        neighbours(c.node, &mut buf);
+        let list: &[u32] = match &mut neighbours {
+            Nbrs::Level(lv) => lv.of(c.node),
+            Nbrs::Copy(f) => {
+                f(c.node, &mut buf);
+                &buf
+            }
+        };
         // the vectors of the unvisited neighbours are fetched together before any is scored
         fresh.clear();
-        for &n in &buf {
+        for &n in list {
             if vis.insert(n) {
                 fetch(n);
                 fresh.push(n);
@@ -287,7 +300,8 @@ impl Building {
                     out.extend(g.iter().map(|x| x.0));
                 }
             };
-            if let Some(best) = search_level(&sim, &fetch, &mut nb, &ep, 1, None, usize::MAX, None, vis, &mut scored) {
+            let nbrs = Nbrs::Copy(&mut nb);
+            if let Some(best) = search_level(&sim, &fetch, nbrs, &ep, 1, None, usize::MAX, None, vis, &mut scored) {
                 if !best.is_empty() {
                     ep = best;
                 }
@@ -301,7 +315,8 @@ impl Building {
                     out.extend(g.iter().map(|x| x.0));
                 }
             };
-            let Some(found) = search_level(&sim, &fetch, &mut nb, &ep, self.ef, None, usize::MAX, None, vis, &mut scored)
+            let nbrs = Nbrs::Copy(&mut nb);
+            let Some(found) = search_level(&sim, &fetch, nbrs, &ep, self.ef, None, usize::MAX, None, vis, &mut scored)
             else {
                 continue;
             };
@@ -445,7 +460,12 @@ pub fn build<S: Space>(space: &S, params: Params, threads: usize) -> Graph {
         ef: params.ef_construction.max(params.m),
     };
     let next = AtomicUsize::new(0);
+    // (the insertion threads run at the scheduling class of the caller: a background build stays one)
+    let low = is_utility();
     let work = || {
+        if low {
+            utility_qos();
+        }
         VISITED.with(|v| {
             let mut vis = v.borrow_mut();
             loop {
@@ -471,6 +491,65 @@ pub fn build<S: Space>(space: &S, params: Params, threads: usize) -> Graph {
         });
     }
     b.freeze()
+}
+
+/// Lowers the calling thread to the `utility` QoS class (macOS; elsewhere nothing): the scheduler then
+/// prefers threads of a higher class, such as those answering searches, when cores are short.
+fn utility_qos() {
+    #[cfg(target_os = "macos")]
+    // SAFETY: changes the scheduling class of the calling thread only
+    unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
+    }
+}
+
+#[cfg(target_os = "macos")]
+thread_local! {
+    /// The QoS class a thread had before [`set_utility_qos`] first lowered it.
+    static OWN_QOS: std::cell::Cell<Option<libc::qos_class_t>> = const { std::cell::Cell::new(None) };
+}
+
+/// Puts the calling thread in the `utility` QoS class (`true`) or back in the class it had (`false`).
+pub fn set_utility_qos(low: bool) {
+    #[cfg(target_os = "macos")]
+    {
+        let own = OWN_QOS.with(|c| match c.get() {
+            Some(q) => q,
+            None => {
+                let mut class = libc::qos_class_t::QOS_CLASS_UNSPECIFIED;
+                let mut prio = 0;
+                // SAFETY: reads the class of the calling thread into the two locals
+                unsafe { libc::pthread_get_qos_class_np(libc::pthread_self(), &mut class, &mut prio) };
+                c.set(Some(class));
+                class
+            }
+        });
+        if low {
+            utility_qos();
+        } else if !matches!(own, libc::qos_class_t::QOS_CLASS_UNSPECIFIED) {
+            // SAFETY: changes the scheduling class of the calling thread only
+            unsafe { libc::pthread_set_qos_class_self_np(own, 0) };
+        } else if is_utility() {
+            // SAFETY: as above
+            unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_DEFAULT, 0) };
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = low;
+}
+
+/// Whether the calling thread runs at the `utility` QoS class (see [`utility_qos`]).
+fn is_utility() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let mut class = libc::qos_class_t::QOS_CLASS_UNSPECIFIED;
+        let mut prio = 0;
+        // SAFETY: reads the class of the calling thread into the two locals
+        let ok = unsafe { libc::pthread_get_qos_class_np(libc::pthread_self(), &mut class, &mut prio) } == 0;
+        ok && matches!(class, libc::qos_class_t::QOS_CLASS_UTILITY)
+    }
+    #[cfg(not(target_os = "macos"))]
+    false
 }
 
 // ------------------------------------------------------------------ search
@@ -547,22 +626,15 @@ impl Graph {
             for l in (1..self.levels.len()).rev() {
                 vis.reset(n);
                 let lv = &self.levels[l];
-                let mut nb = |x: u32, out: &mut Vec<u32>| {
-                    out.clear();
-                    out.extend_from_slice(lv.of(x));
-                };
-                let best = search_level(sim, fetch, &mut nb, &ep, 1, None, usize::MAX, None, &mut vis, scored)?;
+                let best =
+                    search_level(sim, fetch, Nbrs::Level(lv), &ep, 1, None, usize::MAX, None, &mut vis, scored)?;
                 if !best.is_empty() {
                     ep = best;
                 }
             }
             vis.reset(n);
             let l0 = &self.levels[0];
-            let mut nb = |x: u32, out: &mut Vec<u32>| {
-                out.clear();
-                out.extend_from_slice(l0.of(x));
-            };
-            search_level(sim, fetch, &mut nb, &ep, ef.max(1), accept, limit, floor, &mut vis, scored)
+            search_level(sim, fetch, Nbrs::Level(l0), &ep, ef.max(1), accept, limit, floor, &mut vis, scored)
         })
     }
 
