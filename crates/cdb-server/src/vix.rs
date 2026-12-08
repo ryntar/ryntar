@@ -1024,8 +1024,22 @@ impl ValueIndex {
 
     pub fn count(&self, lo: Option<i64>, hi: Option<i64>) -> u64 {
         let ix = self.ix();
-        let a = lo.map_or(0, |x| ix.global(ix.pos_lt(x)));
-        let z = hi.map_or(self.l.entries, |x| ix.global(ix.pos_le(x)));
+        // bounds outside the keys of the index: no search
+        if self.l.nb == 0 {
+            return 0;
+        }
+        let (kmin, kmax) = (ix.kmin(0), ix.kmax(self.l.nb - 1));
+        if lo.is_some_and(|x| x > kmax) || hi.is_some_and(|x| x < kmin) {
+            return 0;
+        }
+        let a = match lo {
+            Some(x) if x > kmin => ix.global(ix.pos_lt(x)),
+            _ => 0,
+        };
+        let z = match hi {
+            Some(x) if x < kmax => ix.global(ix.pos_le(x)),
+            _ => self.l.entries,
+        };
         z.saturating_sub(a)
     }
 

@@ -1829,6 +1829,10 @@ impl DfsStats {
     }
 }
 
+/// Converted `range` predicates of a request: field column, bounds (`gt`, `gte`, `lt`, `lte`), date options, and
+/// the predicate.
+pub(crate) type RangePreds = Vec<(u32, [Option<J>; 4], crate::datemath::DateOpts, Option<Arc<Pred>>)>;
+
 pub struct ShardCtx<'a> {
     pub index: &'a Index,
     pub snap: &'a ShardSnapshot,
@@ -1865,6 +1869,9 @@ pub struct ShardCtx<'a> {
     /// core predicates of long `terms` lists, converted (and sorted) once per request instead of once per
     /// segment (see `exec::clause::terms_pred_cached`)
     pub(crate) term_lists: std::sync::Mutex<HashMap<(usize, usize, u32), (J, Option<Arc<Pred>>)>>,
+    /// core predicates of `range` queries (bounds and date options as the key), converted once per request
+    /// instead of once per segment (see `exec::clause::range_pred_cached`)
+    pub(crate) range_preds: std::sync::Mutex<RangePreds>,
     /// what this shard's part of the request holds in the query memory pool (`qmem`): given back when the
     /// context is dropped
     pub(crate) mem: crate::qmem::QueryMem,
@@ -2159,6 +2166,7 @@ impl<'a> ShardCtx<'a> {
             runtime: Vec::new(),
             new_exec: !crate::exec::legacy_enabled(),
             term_lists: std::sync::Mutex::new(HashMap::new()),
+            range_preds: std::sync::Mutex::new(Vec::new()),
             mem: crate::qmem::QueryMem::new(index.query_budget()),
         }
     }

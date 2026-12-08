@@ -254,6 +254,45 @@ fn check_seg(
         let s = random_set(r, rows, &full, st.deletes.as_deref());
         let got = c.bitmap(Some(&Within::Set(&s))).expect("set");
         assert_eq!(got, &full & &s, "set of {} rows\n{}", s.len(), ctx());
+        // the verifier's answer for a whole set, when it has one
+        if let Some(mut v) = c.verifier() {
+            if let Some(m) = v.matches_of(&s).expect("matches_of") {
+                assert_eq!(m, &full & &s, "verifier set of {} rows\n{}", s.len(), ctx());
+            }
+        }
+    }
+    // row-window scans: first rows after a start and counts, materialized or window by window
+    {
+        let live = live_matches(&*c, st, None).expect("live");
+        let m = window::Matches::new(vec![&*c], st).expect("matches");
+        for _ in 0..3 {
+            let from = r.below(rows as u64 + 1) as u32;
+            let need = r.below(20) as usize;
+            let (count, limit) = match r.below(3) {
+                0 => (window::Count::Skip, None),
+                1 => (window::Count::Exact, None),
+                _ => {
+                    let l = r.below(live.len() + 2);
+                    (window::Count::Upto(l), Some(l))
+                }
+            };
+            let sc = m.scan(from, need, count).expect("scan");
+            let want: Vec<u32> = live.range(from..).take(need).collect();
+            assert_eq!(sc.rows, want, "scan rows from {from} need {need}\n{}", ctx());
+            match (count, limit) {
+                (window::Count::Exact, _) => assert_eq!(sc.counted, live.len(), "scan count\n{}", ctx()),
+                (_, Some(l)) => {
+                    assert_eq!(sc.over, live.len() > l, "scan over {l}\n{}", ctx());
+                    if !sc.over {
+                        assert_eq!(sc.counted, live.len(), "scan count up to {l}\n{}", ctx());
+                    }
+                }
+                _ => {}
+            }
+            if sc.any {
+                assert!(!live.is_empty(), "scan any\n{}", ctx());
+            }
+        }
     }
     // constant scores
     if let (Some(x), Some(sc)) = (c.const_score(), &res.scores) {
