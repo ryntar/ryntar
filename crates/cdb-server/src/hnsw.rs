@@ -222,6 +222,12 @@ fn search_level(
                 fresh.push(n);
             }
         }
+        // the neighbours of the candidate likely followed next are fetched while these are scored
+        let mut ahead = None;
+        if let (Nbrs::Level(lv), Some(nx)) = (&neighbours, cand.peek()) {
+            lv.prefetch_list(nx.node);
+            ahead = Some(nx.node);
+        }
         for &n in &fresh {
             *scored += 1;
             if *scored > limit {
@@ -230,6 +236,10 @@ fn search_level(
             let s = Scored { score: sim(n), node: n };
             let full = res.len() >= ef;
             if (!full || res.peek().is_some_and(|w| s > w.0)) && s.score >= bar(full) {
+                // (where its neighbour list lies is fetched now, in case the node is followed later)
+                if let Nbrs::Level(lv) = &neighbours {
+                    lv.prefetch_off(n);
+                }
                 cand.push(s);
                 if ok(n) {
                     res.push(Reverse(s));
@@ -242,6 +252,12 @@ fn search_level(
                         }
                     }
                 }
+            }
+        }
+        // (a neighbour scored better than that candidate is followed next instead)
+        if let (Nbrs::Level(lv), Some(nx)) = (&neighbours, cand.peek()) {
+            if ahead != Some(nx.node) {
+                lv.prefetch_list(nx.node);
             }
         }
     }
@@ -562,6 +578,33 @@ struct Level {
 }
 
 impl Level {
+    /// Fetches the offset of a node's list of level 0 into the cache (a hint; upper levels: nothing).
+    #[inline]
+    fn prefetch_off(&self, node: u32) {
+        if self.nodes.is_none() {
+            if let Some(o) = self.off.get(node as usize) {
+                prefetch(o as *const u32 as *const u8);
+            }
+        }
+    }
+
+    /// Fetches a node's list of level 0 into the cache (a hint; upper levels: nothing).
+    #[inline]
+    fn prefetch_list(&self, node: u32) {
+        if self.nodes.is_some() {
+            return;
+        }
+        let i = node as usize;
+        if let (Some(&a), Some(&b)) = (self.off.get(i), self.off.get(i + 1)) {
+            if let Some(list) = self.nbrs.get(a as usize..b as usize) {
+                let p = list.as_ptr() as *const u8;
+                for at in (0..list.len() * 4).step_by(64) {
+                    prefetch(p.wrapping_add(at));
+                }
+            }
+        }
+    }
+
     #[inline]
     fn of(&self, node: u32) -> &[u32] {
         let i = match &self.nodes {
