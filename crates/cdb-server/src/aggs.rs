@@ -300,6 +300,9 @@ pub enum Kind {
     Filters {
         named: Vec<(String, Q)>,
         keyed: bool,
+        /// `adjacency_matrix` with this separator: the filters by name and every pair of them (`a&b`),
+        /// rendered as a list of the non-empty buckets by key
+        adjacency: Option<String>,
     },
     /// `months` > 0 — calendar interval in months (month, quarter, year), otherwise a fixed `interval`
     Histogram {
@@ -2167,6 +2170,7 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                                 .map(|(n, q)| Ok((n.clone(), query::parse(q)?)))
                                 .collect::<EsResult<_>>()?,
                             keyed: true,
+                            adjacency: None,
                         },
                         J::Array(a) => Kind::Filters {
                             named: a
@@ -2175,8 +2179,49 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                                 .map(|(i, q)| Ok((i.to_string(), query::parse(q)?)))
                                 .collect::<EsResult<_>>()?,
                             keyed: false,
+                            adjacency: None,
                         },
                         _ => return Err(EsError::parsing("[filters] malformed")),
+                    }
+                }
+                "adjacency_matrix" => {
+                    // ES `AdjacencyMatrixAggregator`: the filters sorted by name, then the intersection of every
+                    // pair `i < j` keyed `name_i + separator + name_j`
+                    let m = match v.get("filters") {
+                        Some(J::Object(m)) => m,
+                        Some(_) => return Err(EsError::parsing("[adjacency_matrix] filters must be an object")),
+                        None => return Err(EsError::parsing("[adjacency_matrix] requires filters")),
+                    };
+                    let sep = match v.get("separator") {
+                        None => "&".to_string(),
+                        Some(J::String(x)) => x.clone(),
+                        Some(_) => return Err(EsError::parsing("[adjacency_matrix] separator must be a string")),
+                    };
+                    let mut singles: Vec<(String, Q)> = m
+                        .iter()
+                        .map(|(n, q)| Ok((n.clone(), query::parse(q)?)))
+                        .collect::<EsResult<_>>()?;
+                    singles.sort_by(|a, b| a.0.cmp(&b.0));
+                    let mut named = singles.clone();
+                    for i in 0..singles.len() {
+                        for j in i + 1..singles.len() {
+                            named.push((
+                                format!("{}{sep}{}", singles[i].0, singles[j].0),
+                                Q::Bool {
+                                    must: vec![],
+                                    filter: vec![singles[i].1.clone(), singles[j].1.clone()],
+                                    should: vec![],
+                                    must_not: vec![],
+                                    msm: None,
+                                    boost: 1.0,
+                                },
+                            ));
+                        }
+                    }
+                    Kind::Filters {
+                        named,
+                        keyed: true,
+                        adjacency: Some(sep),
                     }
                 }
                 "histogram" | "date_histogram" => {
@@ -6291,7 +6336,24 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
             render_subs(&d.subs, b.subs, cx, &mut o)?;
             J::Object(o)
         }
-        (Kind::Filters { named, keyed }, St::Many(bs)) => {
+        (Kind::Filters { named, adjacency: Some(_), .. }, St::Many(bs)) => {
+            // the buckets with documents, by key
+            let mut out: Vec<(String, J)> = Vec::new();
+            for ((n, _), b) in named.iter().zip(bs) {
+                if b.count == 0 {
+                    continue;
+                }
+                let mut o = Map::new();
+                o.insert("key".into(), json!(n));
+                o.insert("doc_count".into(), json!(b.count));
+                render_subs(&d.subs, b.subs, cx, &mut o)?;
+                out.push((n.clone(), J::Object(o)));
+            }
+            cx.budget.add(out.len())?;
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            json!({"buckets": out.into_iter().map(|x| x.1).collect::<Vec<_>>()})
+        }
+        (Kind::Filters { named, keyed, .. }, St::Many(bs)) => {
             cx.budget.add(bs.len())?;
             let mut keyed_out = Map::new();
             let mut arr = Vec::new();

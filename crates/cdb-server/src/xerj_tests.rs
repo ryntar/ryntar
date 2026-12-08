@@ -533,6 +533,53 @@ fn dis_max_and_best_fields_over_constant_queries_equal_legacy() {
 }
 
 #[test]
+fn adjacency_matrix_buckets_by_key() {
+    let d = docs(120);
+    let s = setup(&d);
+    let live = |f: &dyn Fn(&J) -> bool| (1..d.len()).filter(|&i| f(&d[i])).count() as u64;
+    let ok = |x: &J| x["status"] == "ok";
+    let fast = |x: &J| x["latency_ms"].as_u64().unwrap() < 100;
+    let gpt = |x: &J| x["model"] == "gpt-4o";
+    let r = search(
+        &s,
+        &json!({"size": 0, "aggs": {"a": {"adjacency_matrix": {"filters": {
+            "ok": {"term": {"status": "ok"}},
+            "fast": {"range": {"latency_ms": {"lt": 100}}},
+            "gpt": {"term": {"model": "gpt-4o"}},
+            "none": {"term": {"model": "nothing"}}
+        }}, "aggs": {"c": {"sum": {"field": "latency_ms"}}}}}}),
+    );
+    let b = r["aggregations"]["a"]["buckets"].as_array().unwrap();
+    let mut want = vec![
+        ("fast", live(&fast)),
+        ("fast&gpt", live(&|x| fast(x) && gpt(x))),
+        ("fast&ok", live(&|x| fast(x) && ok(x))),
+        ("gpt", live(&gpt)),
+        ("gpt&ok", live(&|x| gpt(x) && ok(x))),
+        ("ok", live(&ok)),
+    ];
+    want.retain(|w| w.1 > 0);
+    let got: Vec<(String, u64)> =
+        b.iter().map(|x| (x["key"].as_str().unwrap().to_string(), x["doc_count"].as_u64().unwrap())).collect();
+    assert_eq!(got, want.iter().map(|(k, n)| (k.to_string(), *n)).collect::<Vec<_>>());
+    let sum_ok: u64 = (1..d.len()).filter(|&i| ok(&d[i])).map(|i| d[i]["latency_ms"].as_u64().unwrap()).sum();
+    let okb = b.iter().find(|x| x["key"] == "ok").unwrap();
+    assert_eq!(okb["c"]["value"], json!(sum_ok as f64));
+    // a separator of its own, under a query
+    let r = search(
+        &s,
+        &json!({"size": 0, "query": {"term": {"status": "ok"}}, "aggs": {"a": {"adjacency_matrix": {"separator": "|",
+            "filters": {"b": {"term": {"model": "gpt-4o"}}, "a": {"range": {"latency_ms": {"lt": 100}}}}}}}}),
+    );
+    let keys: Vec<&str> =
+        r["aggregations"]["a"]["buckets"].as_array().unwrap().iter().map(|x| x["key"].as_str().unwrap()).collect();
+    assert_eq!(keys.first(), Some(&"a"));
+    assert!(keys.iter().all(|k| ["a", "a|b", "b"].contains(k)), "{keys:?}");
+    let (st, _) = http(&s, "POST", &format!("{IX}/_search"), br#"{"aggs": {"a": {"adjacency_matrix": {"filters": [{"match_all": {}}]}}}}"#);
+    assert_eq!(st, 400);
+}
+
+#[test]
 fn query_string_over_keyword_fields_equals_legacy() {
     let d = docs(250);
     let s = setup(&d);
