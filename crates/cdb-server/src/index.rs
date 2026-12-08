@@ -5725,9 +5725,9 @@ impl StructCache {
 
     /// Drops one entry (a structure replaced by another).
     pub fn remove(&self, k: (u64, u8, u32)) {
-        let mut g = self.map.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self.map.write().unwrap_or_else(|p| p.into_inner());
         if let Some(old) = g.0.remove(&k) {
-            g.1 -= old.1;
+            g.1 -= old.w;
         }
     }
 

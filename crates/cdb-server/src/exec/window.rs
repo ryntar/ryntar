@@ -154,7 +154,7 @@ impl<'a> Matches<'a> {
         let mut out = Scan::default();
         // materialized matches: rows and count straight from them, no window is visited (a segment with few
         // or no matches would otherwise walk all its windows for rows it does not have)
-        if let Some(a) = &self.all {
+        if let Some(a) = self.all.get() {
             let n = a.len();
             out.any = n > 0;
             if count != Count::Skip {
