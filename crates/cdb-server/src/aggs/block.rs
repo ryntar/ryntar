@@ -86,6 +86,7 @@ pub(crate) mod cov {
     pub static VIX_TERMS: AtomicU64 = AtomicU64::new(0);
     pub static AUTO_RANGE: AtomicU64 = AtomicU64::new(0);
     pub static WIDE: AtomicU64 = AtomicU64::new(0);
+    pub static ROOT_CARD: AtomicU64 = AtomicU64::new(0);
     pub fn bump(c: &AtomicU64) {
         c.fetch_add(1, Ordering::Relaxed);
     }
@@ -2328,6 +2329,55 @@ fn vix_terms(t: &mut Table, d: &AggDef, st: &SegState, sel: u64) -> EsResult<boo
     Ok(true)
 }
 
+/// A root `cardinality` over a single-valued keyword column: the dictionary values of the selected rows,
+/// marked by code in a bitset (the table's set of `(ordinal, code)` pairs holds the same codes). When every
+/// row of the segment is selected they are the codes some row holds, from the segment's code counts.
+fn root_keyword_cardinality(
+    col: u32,
+    set: &mut FxHashSet<TKey>,
+    st: &SegState,
+    docs: &RoaringBitmap,
+) -> EsResult<()> {
+    bump!(ROOT_CARD);
+    let dv = st.seg.dv(col)?;
+    let Dv::K { codes, valid, dict } = &*dv else { return Ok(()) };
+    let mut bits = vec![0u64; dict.len().div_ceil(64)];
+    let counts = match docs.len() == st.seg.rows as u64 {
+        true => st.seg.code_counts(col)?,
+        false => None,
+    };
+    match counts {
+        Some(cc) => {
+            for (c, &n) in cc.0.iter().enumerate() {
+                if n > 0 {
+                    bits[c >> 6] |= 1 << (c & 63);
+                }
+            }
+        }
+        None => {
+            for row in docs {
+                let r = row as usize;
+                if r < codes.len() && valid.as_ref().is_none_or(|v| v.get(r)) {
+                    let c = codes[r] as usize;
+                    bits[c >> 6] |= 1 << (c & 63);
+                }
+            }
+        }
+    }
+    for (w, &word) in bits.iter().enumerate() {
+        let mut b = word;
+        while b != 0 {
+            let c = w * 64 + b.trailing_zeros() as usize;
+            b &= b - 1;
+            let k = TKey::S(dict[c].clone());
+            if !set.contains(&k) {
+                set.insert(k);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn run_table(
     mut t: Table,
     d: &AggDef,
@@ -2338,6 +2388,9 @@ fn run_table(
     geo: &Geo,
 ) -> EsResult<()> {
     bump!(TABLES);
+    if let (None, [Acc::Card { r, kw: true, .. }], St::Card(set)) = (&t.keyer, t.accs.as_slice(), &mut *s) {
+        return root_keyword_cardinality(r.col.id(), set, st, docs);
+    }
     let threads = rayon::current_num_threads().max(1);
     let parts = (geo.blocks / PART_BLOCKS).min(threads);
     let mut done = false;
