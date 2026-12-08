@@ -3297,6 +3297,61 @@ pub fn search_cached(
     search_with(&Local(targets, cache_key), req, pool, true)
 }
 
+/// The shards of a request, taken one at a time by the threads that work for it ([`search_with`]). The pool
+/// thread that runs the request starts two helper tasks and takes shards itself; each helper starts one more
+/// when it begins while shards are left. Cheap shards (a `match_all` page, a selective term) are done before
+/// many pool threads are woken: a thread woken from sleep costs more than such a shard, and the first thread
+/// paid one wake-up per shard when every shard was its own task. Expensive ones still spread over the pool.
+struct ShardClaim<'a> {
+    next: std::sync::atomic::AtomicUsize,
+    /// helper tasks spawned (at most one per shard after the first)
+    helpers: std::sync::atomic::AtomicUsize,
+    n: usize,
+    run: &'a (dyn Fn(usize) + Sync),
+}
+
+impl<'a> ShardClaim<'a> {
+    /// Helpers the first thread starts.
+    const FIRST_HELPERS: usize = 2;
+
+    /// Runs the shards: on the thread of the request, with helpers on the pool of `sc`.
+    fn work<'s>(&'s self, sc: &rayon::ScopeFifo<'s>)
+    where
+        'a: 's,
+    {
+        self.spawn(sc, Self::FIRST_HELPERS);
+        self.take();
+    }
+
+    /// Spawns up to `k` helpers while at least two shards are left (the spawning thread takes one of them).
+    fn spawn<'s>(&'s self, sc: &rayon::ScopeFifo<'s>, k: usize)
+    where
+        'a: 's,
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        for _ in 0..k {
+            if self.next.load(Relaxed) + 1 >= self.n || self.helpers.fetch_add(1, Relaxed) + 1 >= self.n {
+                break;
+            }
+            sc.spawn_fifo(move |sc| {
+                self.spawn(sc, 1);
+                self.take();
+            });
+        }
+    }
+
+    /// Takes shards until none are left.
+    fn take(&self) {
+        loop {
+            let i = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if i >= self.n {
+                break;
+            }
+            (self.run)(i);
+        }
+    }
+}
+
 /// Search via an executor. `allow_partial` — like allow_partial_search_results in ES: if some shards fail,
 /// a response with `_shards.failed` and `failures`, otherwise an error.
 pub fn search_with(
@@ -3363,14 +3418,18 @@ pub fn search_with(
         let r = pool.install(|| timed(0, &specs, after.as_ref()));
         *slots[0].lock().unwrap_or_else(|p| p.into_inner()) = Some(r);
     } else {
-        pool.scope_fifo(|sc| {
-            for (i, slot) in slots.iter().enumerate() {
-                let (specs, after, timed) = (&specs, after.as_ref(), &timed);
-                sc.spawn_fifo(move |_| {
-                    *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(timed(i, specs, after));
-                });
-            }
-        });
+        // (shards are taken in order: those of earlier requests are not displaced by new ones, the pool's
+        // queues are FIFO)
+        let run = |i: usize| {
+            *slots[i].lock().unwrap_or_else(|p| p.into_inner()) = Some(timed(i, &specs, after.as_ref()));
+        };
+        let claim = ShardClaim {
+            next: std::sync::atomic::AtomicUsize::new(0),
+            helpers: std::sync::atomic::AtomicUsize::new(0),
+            n,
+            run: &run,
+        };
+        pool.scope_fifo(|sc| claim.work(sc));
     }
     let results: Vec<EsResult<ShardResult>> = slots
         .into_iter()
@@ -4928,4 +4987,38 @@ pub fn id_fielddata() -> EsError {
     EsError::illegal(
         "Fielddata access on the _id field is disallowed, you can re-enable it by updating the dynamic cluster setting: indices.id_field_data.enabled",
     )
+}
+
+#[cfg(test)]
+mod shard_claim_tests {
+    use super::ShardClaim;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Every shard runs exactly once, whatever the pool and the number of shards.
+    #[test]
+    fn each_shard_runs_once() {
+        for threads in [1, 2, 8] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().expect("pool");
+            for n in [2usize, 3, 5, 17] {
+                let runs: Vec<AtomicUsize> = (0..n).map(|_| AtomicUsize::new(0)).collect();
+                let run = |i: usize| {
+                    // some shards take a while, so that helpers find work
+                    if i % 3 == 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    runs[i].fetch_add(1, Ordering::Relaxed);
+                };
+                let claim = ShardClaim {
+                    next: AtomicUsize::new(0),
+                    helpers: AtomicUsize::new(0),
+                    n,
+                    run: &run,
+                };
+                pool.scope_fifo(|sc| claim.work(sc));
+                assert!(runs.iter().all(|r| r.load(Ordering::Relaxed) == 1), "threads {threads}, n {n}");
+                // (a failed attempt counts too: at most one per shard, and one per thread that tried)
+                assert!(claim.helpers.load(Ordering::Relaxed) <= 2 * n);
+            }
+        }
+    }
 }
