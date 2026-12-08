@@ -275,7 +275,8 @@ impl<'a> Sorter<'a> {
         self.sort();
         let p = format!("{}.r{}.tmp", self.path, self.runs.len());
         self.runs.push(p.clone());
-        let mut w = self.storage.create(&p)?;
+        // (a run is read back by the same build and deleted)
+        let mut w = self.storage.create_scratch(&p)?;
         let mut bytes = Vec::with_capacity(REC << 13);
         for (k, r) in self.buf.drain(..) {
             bytes.extend_from_slice(&k.to_le_bytes());

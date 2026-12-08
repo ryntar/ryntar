@@ -251,8 +251,9 @@ impl<'a> TextWriter<'a> {
             storage,
             path: path.to_string(),
             main: Some(storage.create(&tmp)?),
-            pos: Some(storage.create(&pos_tmp)?),
-            dict: Some(storage.create(&dict_tmp)?),
+            // (read back into the main file by `finish` and deleted: scratch files)
+            pos: Some(storage.create_scratch(&pos_tmp)?),
+            dict: Some(storage.create_scratch(&dict_tmp)?),
             tmp,
             pos_tmp,
             dict_tmp,
