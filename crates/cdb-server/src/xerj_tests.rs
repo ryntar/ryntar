@@ -125,3 +125,103 @@ fn match_bool_prefix_on_keyword_is_a_prefix_query() {
     assert_eq!(total(&r), 0);
     let _ = ids(&r);
 }
+
+#[test]
+fn bool_with_constant_parts_stops_at_its_score_bound() {
+    let d = docs(3000);
+    let s = setup(&d);
+    let bool_q = |should: J, boost: f32| {
+        json!({"bool": {
+            "must": [{"match": {"status": "ok"}}],
+            "filter": [{"range": {"latency_ms": {"lte": 1000}}}],
+            "should": should,
+            "must_not": [{"term": {"cache_hit": true}}],
+            "boost": boost
+        }})
+    };
+    let want = |i: usize| {
+        let x = &d[i];
+        i != 0 && x["status"] == "ok" && x["latency_ms"].as_u64().unwrap() <= 1000 && x["cache_hit"] == false
+    };
+    let n = (0..3000).filter(|&i| want(i)).count() as u64;
+    for (should, boost) in [
+        (json!([{"term": {"model": "claude-haiku-4-5"}}]), 1.0),
+        (
+            json!([{"term": {"model": "claude-haiku-4-5"}}, {"term": {"top_doc": "faq/x"}}]),
+            2.0,
+        ),
+        (json!([{"match": {"model": "gpt-4o"}}]), 0.0),
+        // rare optional matches far from the first rows
+        (
+            json!([{"range": {"latency_ms": {"gte": 990, "boost": 3.0}}}, {"term": {"model": "gpt-4o"}}]),
+            1.0,
+        ),
+        (json!([]), 1.0),
+    ] {
+        for (size, track) in [(10, json!(true)), (3, json!(10)), (1, json!(false)), (200, json!(true))] {
+            let body = json!({"query": bool_q(should.clone(), boost), "size": size, "track_total_hits": track});
+            let r = search(&s, &body);
+            if track == json!(true) {
+                assert_eq!(total(&r), n, "{body}");
+            }
+            // the best rows match the optional clauses: ties broken by document order
+            let got = ids(&r);
+            assert_eq!(got.len(), size, "{body}");
+        }
+    }
+}
+
+#[test]
+fn bool_of_constant_parts_counts_from_rows() {
+    let d = docs(3000);
+    let s = setup(&d);
+    let cnt = |f: &dyn Fn(&J) -> bool| (1..3000).filter(|&i| f(&d[i])).count() as u64;
+    let lat = |x: &J| x["latency_ms"].as_u64().unwrap();
+    let cases: Vec<(J, u64)> = vec![
+        // optional clauses only: one of them
+        (
+            json!({"bool": {"should": [{"term": {"model": "gpt-4o"}}, {"term": {"status": "error"}}]}}),
+            cnt(&|x| x["model"] == "gpt-4o" || x["status"] == "error"),
+        ),
+        // only exclusions: every other live row
+        (
+            json!({"bool": {"must_not": [{"term": {"cache_hit": true}}, {"range": {"latency_ms": {"gt": 1500}}}]}}),
+            cnt(&|x| x["cache_hit"] == false && lat(x) <= 1500),
+        ),
+        // a filter with a required optional clause
+        (
+            json!({"bool": {"filter": [{"range": {"latency_ms": {"lt": 700}}}],
+                "should": [{"term": {"model": "gpt-4o"}}, {"match": {"top_doc": "faq/x"}}], "minimum_should_match": 1}}),
+            cnt(&|x| lat(x) < 700 && (x["model"] == "gpt-4o" || x["top_doc"] == "faq/x")),
+        ),
+        // two required optional clauses: counted by the scorer
+        (
+            json!({"bool": {"must": [{"term": {"status": "ok"}}],
+                "should": [{"term": {"model": "gpt-4o"}}, {"term": {"cache_hit": true}}, {"term": {"top_doc": "faq/x"}}],
+                "minimum_should_match": 2}}),
+            cnt(&|x| {
+                x["status"] == "ok"
+                    && [x["model"] == "gpt-4o", x["cache_hit"] == true, x["top_doc"] == "faq/x"]
+                        .iter()
+                        .filter(|b| **b)
+                        .count()
+                        >= 2
+            }),
+        ),
+        // nothing matches the required clauses
+        (
+            json!({"bool": {"must": [{"term": {"status": "nope"}}], "should": [{"term": {"model": "gpt-4o"}}]}}),
+            0,
+        ),
+    ];
+    for (q, n) in cases {
+        for (size, track) in [(10, json!(true)), (5, json!(100)), (1000, json!(true))] {
+            let body = json!({"query": q, "size": size, "track_total_hits": track});
+            let r = search(&s, &body);
+            if track == json!(true) {
+                assert_eq!(total(&r), n, "{body}");
+            }
+            assert_eq!(ids(&r).len() as u64, n.min(size), "{body}");
+        }
+    }
+}

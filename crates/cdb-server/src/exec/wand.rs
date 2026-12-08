@@ -815,6 +815,8 @@ struct BoolScorer<'a> {
     score: f32,
     should_on: Vec<bool>,
     err: Option<EsError>,
+    /// an upper bound of every score (`f32::INFINITY` when the parts give none)
+    bound: f32,
 }
 
 fn part_scorer(p: &BPart) -> EsResult<Box<dyn DocScorer + '_>> {
@@ -864,6 +866,23 @@ impl<'a> BoolScorer<'a> {
         };
         let must_not = must_not.iter().map(|c| Check::of(&**c)).collect::<EsResult<_>>()?;
         let n = should.len();
+        // the score's own arithmetic over the parts' maxima (an optional part that does not match adds 0): rounding
+        // is monotone, so no row scores above it
+        let bound = {
+            let mut acc = 0f64;
+            for p in &must {
+                acc += p.max_score() as f64;
+            }
+            for p in &should {
+                acc += p.max_score().max(0.0) as f64;
+            }
+            let b = (acc as f32) * boost;
+            if b.is_nan() || boost < 0.0 {
+                f32::INFINITY
+            } else {
+                b
+            }
+        };
         let mut s = BoolScorer {
             must,
             should,
@@ -876,6 +895,7 @@ impl<'a> BoolScorer<'a> {
             score: 0.0,
             should_on: vec![false; n],
             err: None,
+            bound,
         };
         s.doc = s.find(0);
         Ok(s)
@@ -999,7 +1019,14 @@ impl DocScorer for BoolScorer<'_> {
         self.score
     }
     fn max_score(&self) -> f32 {
-        f32::INFINITY
+        self.bound
+    }
+    /// Nothing can score above the bound: once it is not competitive, the iteration ends (a later row with an
+    /// equal score loses the tie).
+    fn set_min_competitive(&mut self, thr: f32) {
+        if thr >= self.bound {
+            self.doc = NO_MORE;
+        }
     }
     fn cost(&self) -> u64 {
         match &self.lead {
@@ -1184,6 +1211,86 @@ fn live_df(t: &TermDocs, dels: Option<&RoaringBitmap>) -> EsResult<u64> {
     Ok(df - dead)
 }
 
+/// The live matches of a `bool` whose scoring clauses are all constant-score, counted from the clauses' rows
+/// (`must` and filters intersected, at least one `should` when one is required, no `must_not`), so that the
+/// scorer need not visit every match to count it (and may stop at its score bound); `None` for any other
+/// shape (several required `should` clauses among them).
+fn const_bool_count(b: &Bound, dels: Option<&RoaringBitmap>) -> EsResult<Option<u64>> {
+    let Bound::Bool {
+        must,
+        should,
+        filter,
+        must_not,
+        min_should,
+        rows,
+        ..
+    } = b
+    else {
+        return Ok(None);
+    };
+    let mut req: Vec<&dyn Clause> = Vec::with_capacity(must.len() + filter.len());
+    for p in must {
+        match p {
+            BPart::Const(c, _) => req.push(&**c),
+            BPart::Scored(_) => return Ok(None),
+        }
+    }
+    let mut opt: Vec<&dyn Clause> = Vec::with_capacity(should.len());
+    for p in should {
+        match p {
+            BPart::Const(c, _) => opt.push(&**c),
+            BPart::Scored(_) => return Ok(None),
+        }
+    }
+    if *min_should > 1 || (*min_should == 1 && opt.is_empty()) {
+        return Ok(None);
+    }
+    req.extend(filter.iter().map(|c| &**c));
+    let mut base: Option<RoaringBitmap> = None;
+    for c in req {
+        let r = c.bitmap(None)?;
+        let x = match base.take() {
+            None => r,
+            Some(mut x) => {
+                x &= &r;
+                x
+            }
+        };
+        if x.is_empty() {
+            return Ok(Some(0));
+        }
+        base = Some(x);
+    }
+    if *min_should == 1 {
+        let mut any = RoaringBitmap::new();
+        for c in opt {
+            any |= c.bitmap(None)?;
+        }
+        base = Some(match base.take() {
+            None => any,
+            Some(mut x) => {
+                x &= &any;
+                x
+            }
+        });
+    }
+    let mut base = base.unwrap_or_else(|| {
+        let mut all = RoaringBitmap::new();
+        all.insert_range(0..*rows);
+        all
+    });
+    for c in must_not {
+        if base.is_empty() {
+            break;
+        }
+        base -= c.bitmap(None)?;
+    }
+    if let Some(d) = dels {
+        base -= d;
+    }
+    Ok(Some(base.len()))
+}
+
 /// The `k` best hits of a shard by `_score` (then doc) for a query the shard plan covers, with the total
 /// counted up to `track_total_hits` and the best score; `None`: the query is not covered (legacy path).
 /// A failing request also takes the other path: the plan compiles and scores the clauses of a `bool` in its
@@ -1231,6 +1338,14 @@ fn scored_topk_run(
                     Some(t) => live_df(t, dels)?,
                     None => 0,
                 };
+                counting = false;
+            } else if let Some(n) = match cap {
+                // only when the cap leaves every row of the segment to count: else the scorer counts up to the
+                // cap and then stops at its score bound, without the clauses' whole row sets
+                Some(c) if c.saturating_sub(total) >= st.seg.rows as u64 => const_bool_count(b, dels)?,
+                _ => None,
+            } {
+                total += n;
                 counting = false;
             }
         }
