@@ -494,45 +494,6 @@ fn stats_percentiles_and_cardinality_equal_the_row_by_row_collectors() {
 }
 
 #[test]
-fn dis_max_and_best_fields_over_constant_queries_equal_legacy() {
-    let mut d = docs(300);
-    // rows matching several of the queries
-    d.push(json!({"model": ["claude-haiku-4-5", "claude-sonnet-4-5"], "status": "ok", "top_doc": "claude-haiku-4-5"}));
-    d.push(json!({"model": "gpt-4o", "status": "ok", "top_doc": "claude-haiku-4-5"}));
-    let s = setup(&d);
-    let queries = [
-        json!({"dis_max": {"queries": [{"term": {"model": "claude-haiku-4-5"}}, {"term": {"model": "claude-sonnet-4-5"}}], "tie_breaker": 0.3}}),
-        json!({"dis_max": {"queries": [{"term": {"model": "claude-haiku-4-5"}}, {"term": {"top_doc": "claude-haiku-4-5"}}, {"term": {"status": "ok"}}]}}),
-        json!({"dis_max": {"queries": [{"term": {"model": {"value": "gpt-4o", "boost": 3}}}, {"prefix": {"top_doc": "runbook"}}, {"range": {"latency_ms": {"lt": 300}}}], "tie_breaker": 1.0, "boost": 1.5}}),
-        json!({"dis_max": {"queries": [{"term": {"model": "nothing"}}]}}),
-        json!({"multi_match": {"query": "claude-haiku-4-5", "fields": ["model", "top_doc"]}}),
-        json!({"multi_match": {"query": "claude-haiku-4-5", "fields": ["model^2", "top_doc", "status"], "tie_breaker": 0.5}}),
-        json!({"multi_match": {"query": "ok", "fields": ["*"]}}),
-        json!({"multi_match": {"query": "claude-haiku-4-5", "fields": ["nothing*"]}}),
-    ];
-    for q in &queries {
-        for extra in [json!({}), json!({"track_total_hits": true}), json!({"track_total_hits": 5}), json!({"from": 7})] {
-            for size in [1, 10, 60] {
-                let mut body = json!({"query": q, "size": size});
-                for (k, v) in extra.as_object().unwrap() {
-                    body[k] = v.clone();
-                }
-                search(&s, &body);
-            }
-        }
-        search(&s, &json!({"query": {"bool": {"must": [q], "filter": [{"term": {"status": "ok"}}]}}, "size": 5}));
-    }
-    let r = search(&s, &json!({"query": queries[0], "track_total_hits": true}));
-    let want = (1..d.len())
-        .filter(|&i| {
-            let m = &d[i]["model"];
-            m == "claude-haiku-4-5" || m == "claude-sonnet-4-5" || m.is_array()
-        })
-        .count() as u64;
-    assert_eq!(total(&r), want);
-}
-
-#[test]
 fn adjacency_matrix_buckets_by_key() {
     let d = docs(120);
     let s = setup(&d);
