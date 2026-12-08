@@ -97,6 +97,11 @@ pub trait Clause: Send + Sync {
     fn take_scores(self: Box<Self>) -> Option<Vec<f32>> {
         None
     }
+    /// A lower bound of the matches (deleted rows not subtracted) known without building them: lets a count that
+    /// stops at a limit stop before any row window is read. `0`: none known.
+    fn min_rows(&self) -> u64 {
+        0
+    }
     /// Short name of the physical clause (profiles, tests).
     #[allow(dead_code)] // (tests name the clause they report)
     fn name(&self) -> &'static str;

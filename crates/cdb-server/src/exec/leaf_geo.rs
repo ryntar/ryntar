@@ -525,6 +525,18 @@ impl Clause for GeoLeaf {
         }
     }
 
+    fn min_rows(&self) -> u64 {
+        if let Some(b) = self.full.get() {
+            return b.len();
+        }
+        // single-valued: one index entry per row, and the entries found within the region match for sure (the
+        // uncertain ones near its border are not counted); `est` has run the index search for these modes
+        match (self.vx.as_deref(), self.found.get()) {
+            (Some(vx), Some(f)) if !vx.multi() && matches!(self.mode, Mode::Any | Mode::All) => f.entries(),
+            _ => 0,
+        }
+    }
+
     fn bitmap(&self, within: Option<&Within>) -> EsResult<RoaringBitmap> {
         if let Some(b) = self.full.get() {
             let mut b = b.clone();

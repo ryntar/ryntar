@@ -18,6 +18,10 @@ use roaring::RoaringBitmap;
 /// Rows per window: one Roaring container.
 pub const WINDOW: u32 = 1 << 16;
 
+/// Rows of the first part of a window that a scan for a few rows reads first ([`Matches::first_part`]) (tests:
+/// a few, so that the small segments of the differential tests take the path).
+const PART: u32 = if cfg!(test) { 8 } else { 4096 };
+
 /// What a scan counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Count {
@@ -147,6 +151,19 @@ impl<'a> Matches<'a> {
         Ok(false)
     }
 
+    /// Rows of a first part of a window expected to hold `need` matches four times over, by the lead's estimate
+    /// (a multiple of [`PART`]); `None`: about the whole window.
+    fn first_part(&self, need: usize) -> Option<u32> {
+        let rows = self.st.seg.rows as u64;
+        let est = self.cs.first()?.est().rows.min(rows);
+        if need == 0 || est == 0 {
+            return None;
+        }
+        let want = (need as u64 * 4).saturating_mul(rows) / est;
+        let part = want.div_ceil(PART as u64).max(1) * PART as u64;
+        (part <= WINDOW as u64 / 4).then_some(part as u32)
+    }
+
     /// The first `need` live matches at or after `from_row` and the count `count` asks for, visiting windows
     /// in row order and stopping as soon as both are known.
     pub fn scan(&self, from_row: u32, need: usize, count: Count) -> EsResult<Scan> {
@@ -179,6 +196,18 @@ impl<'a> Matches<'a> {
                 counting = Count::Skip;
             }
         }
+        // a count that stops at its limit: a lower bound above the limit settles it without a window (a dense
+        // geo region, whose uncertain border points leave its estimate inexact)
+        if let (Count::Upto(l), [c]) = (counting, &self.cs[..]) {
+            let dead = self.st.deletes.as_ref().map_or(0, |d| d.len());
+            let lb = c.min_rows().saturating_sub(dead);
+            if lb > l {
+                out.counted = lb;
+                out.over = true;
+                out.any = true;
+                counting = Count::Skip;
+            }
+        }
         if counting == Count::Exact && need == 0 {
             let n = self.all()?.len();
             out.counted = n;
@@ -196,6 +225,28 @@ impl<'a> Matches<'a> {
             let want = out.rows.len() < need && b > from_row;
             if counting == Count::Skip && !want {
                 break;
+            }
+            // the first rows wanted, nothing to count, a dense lead: a part of the window that likely holds them
+            // is read first (the rest only when it falls short)
+            if counting == Count::Skip && want && !self.small && out.rows.is_empty() {
+                let start = from_row.max(a);
+                if let Some(part) = self.first_part(need) {
+                    let e = start.saturating_add(part);
+                    if e < b {
+                        let w = self.window(start..e)?;
+                        out.any |= !w.is_empty();
+                        out.rows.extend(w.iter().take(need));
+                        if out.rows.len() >= need {
+                            break;
+                        }
+                        let w = self.window(e..b)?;
+                        out.any |= !w.is_empty();
+                        let left = need - out.rows.len();
+                        out.rows.extend(w.iter().take(left));
+                        a = b;
+                        continue;
+                    }
+                }
             }
             let w = self.window(a..b)?;
             out.any |= !w.is_empty();
