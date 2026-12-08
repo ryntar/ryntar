@@ -651,6 +651,8 @@ pub struct XPrep {
     missing_instant: Option<i64>,
     /// the aggregations of `xstats`: the column of every field, `None` where it is not mapped
     cols: Vec<Option<(Arc<Dv>, Option<Arc<crate::index::MultiCol>>)>>,
+    /// per field of `cols`: mapped as a boolean
+    bools: Vec<bool>,
 }
 
 pub(super) fn fielddata_error(f: &FieldDef, ctx: &ShardCtx<'_>) -> EsError {
@@ -717,6 +719,7 @@ pub(super) fn prep(d: &AggDef, x: &XDef, ctx: &ShardCtx<'_>, st: &SegState) -> E
         shapes: None,
         missing_instant: None,
         cols: Vec::new(),
+        bools: Vec::new(),
     };
     let column = |p: &mut XPrep, f: &FieldDef| -> EsResult<()> {
         p.dv = Some(st.seg.dv(f.col)?);
@@ -832,7 +835,9 @@ pub(super) fn prep(d: &AggDef, x: &XDef, ctx: &ShardCtx<'_>, st: &SegState) -> E
         XDef::Stats(def) => {
             xstats::check(def, &d.name, ctx)?;
             for name in def.fields() {
-                p.cols.push(match ctx.mapping.get(name) {
+                let f = ctx.mapping.get(name);
+                p.bools.push(f.is_some_and(|f| matches!(f.ty, FType::Boolean)));
+                p.cols.push(match f {
                     Some(f) => Some((st.seg.dv(f.col)?, st.seg.multi.get(&f.col).cloned())),
                     None => None,
                 });
@@ -994,7 +999,7 @@ pub(super) fn collect(
     let Prep { x: xp, subs, .. } = p;
     let Some(xp) = xp.as_deref() else { return Ok(()) };
     match (x, s) {
-        (XDef::Stats(def), XSt::Stats(st)) => xstats::collect(def, st, &xp.cols, row),
+        (XDef::Stats(def), XSt::Stats(st)) => xstats::collect(def, st, &xp.cols, &xp.bools, row, score)?,
         (XDef::RareTerms { .. }, XSt::Buckets(map)) => {
             let mut keys = match xp.dv.as_deref() {
                 Some(dv) => row_terms(dv, xp.multi.as_deref(), row),
@@ -1751,6 +1756,7 @@ pub(super) fn finish_shard(_d: &AggDef, x: &XDef, s: &mut XSt, _single: bool, wa
             }
         }
         (_, XSt::Auto(auto)) => auto.buckets_mut().for_each(|b| walk(&mut b.subs)),
+        (XDef::Stats(def), XSt::Stats(st)) => xstats::finish_shard(def, st),
         (XDef::TopMetrics { sort, .. }, XSt::TopM { rows, heap, .. }) => {
             // the array as Elasticsearch holds it, sorted stably
             if !*heap {
@@ -2004,6 +2010,7 @@ fn key_into(o: &mut Map<String, J>, k: &TKey, fty: Option<&FType>, format: Optio
 pub(super) fn render(d: &AggDef, x: &XDef, s: XSt, cx: &RenderCx<'_>) -> EsResult<J> {
     let ty = |f: &str| cx.types.get(f);
     Ok(match (x, s) {
+        (XDef::Stats(def @ xstats::SDef::Scripted(_)), XSt::Stats(st)) => xstats::render_scripted(def, st)?,
         (XDef::Stats(def), XSt::Stats(st)) => xstats::render(def, st, cx.span.get()),
         (
             XDef::RareTerms {

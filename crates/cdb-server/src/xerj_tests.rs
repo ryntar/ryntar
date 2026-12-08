@@ -601,3 +601,37 @@ fn query_string_over_keyword_fields_equals_legacy() {
         }
     }
 }
+
+#[test]
+fn scripted_metric_runs_init_map_combine_and_reduce() {
+    let d = docs(120);
+    let s = setup(&d);
+    let lat = |i: usize| d[i]["latency_ms"].as_u64().unwrap() as f64;
+    let want_all: f64 = (1..d.len()).map(lat).sum();
+    let want_ok: f64 = (1..d.len()).filter(|&i| d[i]["status"] == "ok").map(lat).sum();
+    let r = search(
+        &s,
+        &json!({"size": 0, "aggs": {"p": {"scripted_metric": {
+            "init_script": "state.t = []",
+            "map_script": "if (doc['status'].value == params.st) { state.t.add(doc['latency_ms'].value * params.k) }",
+            "combine_script": "double s = 0; for (x in state.t) { s += x } return s",
+            "reduce_script": "double s = 0; for (a in states) { s += a } return s",
+            "params": {"st": "ok", "k": 1}
+        }}}}),
+    );
+    assert_eq!(r["aggregations"]["p"]["value"].as_f64(), Some(want_ok), "{r}");
+    // under a query, without init script, `doc.field` access, as a sub-aggregation
+    let r = search(
+        &s,
+        &json!({"size": 0, "aggs": {"m": {"terms": {"field": "status"}, "aggs": {"p": {"scripted_metric": {
+            "map_script": "state.n = (state.n == null ? 0 : state.n) + doc.latency_ms.value",
+            "combine_script": "return state.n == null ? 0 : state.n",
+            "reduce_script": "double s = 0; for (a in states) { s += a } return s"
+        }}}}}}),
+    );
+    let total: f64 = r["aggregations"]["m"]["buckets"].as_array().unwrap().iter().map(|b| b["p"]["value"].as_f64().unwrap()).sum();
+    assert_eq!(total, want_all, "{r}");
+    // the scripts it needs
+    let (st, _) = http(&s, "POST", &format!("{IX}/_search"), br#"{"aggs": {"p": {"scripted_metric": {"map_script": "state.x = 1"}}}}"#);
+    assert_eq!(st, 400);
+}
