@@ -338,7 +338,8 @@ fn spill(
 ) -> EsResult<String> {
     let p = format!("{path}.r{k}.tmp");
     let list = sorted_terms(maps);
-    let mut w = storage.create(&p)?;
+    // (a run is read back by the same build and deleted)
+    let mut w = storage.create_scratch(&p)?;
     let mut buf = Vec::with_capacity(1 << 20);
     for (t, acc) in list {
         wr_u32(&mut buf, t.len() as u32);
@@ -503,7 +504,9 @@ impl TextField {
                         h
                     })
                     .sum::<usize>();
-                if held > run_bytes {
+                // (after the last window a run would not lower the peak, which is already held: the postings in
+                // memory go to the file as they are, unless earlier runs have to be merged with them)
+                if held > run_bytes && b < rows {
                     runs.push(spill(&**storage, path, runs.len(), &mut maps)?);
                     held = 0;
                 }
@@ -544,8 +547,10 @@ fn write_index(
     };
     if runs.is_empty() {
         let list = sorted_terms(&mut maps);
-        for (t, acc) in &list {
-            put(&mut w, t.as_bytes(), acc)?;
+        drop(maps);
+        // (each term's postings are freed once written)
+        for (t, acc) in list {
+            put(&mut w, t.as_bytes(), &acc)?;
         }
     } else {
         use std::cmp::Reverse;
@@ -1148,7 +1153,7 @@ mod tests {
             std::sync::Arc::new(cdb_format::storage::MemStorage::new());
         let get = |r: u32| -> EsResult<Option<Vec<String>>> { Ok(rows[r as usize].clone()) };
         let mut files = Vec::new();
-        for (run, window, name) in [(usize::MAX, 4096, "a"), (2000, 100, "b"), (1, 7, "c")] {
+        for (run, window, name) in [(usize::MAX, 4096, "a"), (2000, 100, "b"), (1, 7, "c"), (1, 4096, "d")] {
             TextField::build_to_with(&f, &reg, n, &get, &st, name, run, window).unwrap();
             files.push(st.read_all(name).unwrap());
             let disk = TextField::open(st.clone(), name).unwrap();

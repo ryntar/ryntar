@@ -62,6 +62,12 @@ pub trait Storage: Send + Sync + 'static {
     fn exists(&self, path: &str) -> Result<bool>;
     /// Create (overwrite) a file.
     fn create(&self, path: &str) -> Result<Box<dyn StorageWrite>>;
+    /// Create (overwrite) a scratch file: read back and deleted by the process that writes it, never reachable
+    /// after a restart, so finishing it needs no fsync (on macOS a full flush of the drive cache per file).
+    /// The default is [`Storage::create`].
+    fn create_scratch(&self, path: &str) -> Result<Box<dyn StorageWrite>> {
+        self.create(path)
+    }
     /// Atomically rename with replacement.
     fn rename(&self, from: &str, to: &str) -> Result<()>;
     /// Like [`Storage::rename`], without making the new directory entry durable by itself: for files that only
@@ -210,6 +216,20 @@ impl LocalFs {
     }
     pub fn root(&self) -> &Path {
         &self.root
+    }
+    fn create_with(&self, path: &str, durable: bool) -> Result<Box<dyn StorageWrite>> {
+        let full = self.full(path)?;
+        if let Some(p) = full.parent() {
+            io_ctx!(std::fs::create_dir_all(p), "mkdir {}", p.display())?;
+        }
+        self.forget(path);
+        let file = io_ctx!(File::create(&full), "create {}", full.display())?;
+        Ok(Box::new(LocalWriter {
+            file: std::io::BufWriter::with_capacity(1 << 20, file),
+            path: full,
+            written: 0,
+            durable,
+        }))
     }
     fn full(&self, path: &str) -> Result<PathBuf> {
         if path.split('/').any(|c| c == "..") || path.starts_with('/') {
@@ -407,18 +427,10 @@ impl Storage for LocalFs {
         Ok(self.full(path)?.exists())
     }
     fn create(&self, path: &str) -> Result<Box<dyn StorageWrite>> {
-        let full = self.full(path)?;
-        if let Some(p) = full.parent() {
-            io_ctx!(std::fs::create_dir_all(p), "mkdir {}", p.display())?;
-        }
-        self.forget(path);
-        let file = io_ctx!(File::create(&full), "create {}", full.display())?;
-        Ok(Box::new(LocalWriter {
-            file: std::io::BufWriter::with_capacity(1 << 20, file),
-            path: full,
-            written: 0,
-            durable: self.durable,
-        }))
+        self.create_with(path, self.durable)
+    }
+    fn create_scratch(&self, path: &str) -> Result<Box<dyn StorageWrite>> {
+        self.create_with(path, false)
     }
     fn rename(&self, from: &str, to: &str) -> Result<()> {
         let (f, t) = (self.full(from)?, self.full(to)?);
@@ -859,6 +871,24 @@ mod tests {
             assert_eq!(fs.read_all("empty").unwrap(), b"");
             std::fs::remove_dir_all(&d).unwrap();
         }
+    }
+
+    /// A scratch file of a durable local storage reads back as written (it is only not fsynced).
+    #[test]
+    fn scratch_files_read_back() {
+        let d = tmp("scratch");
+        let fs = LocalFs::new(&d).unwrap();
+        let mem = MemStorage::new();
+        for s in [&fs as &dyn Storage, &mem] {
+            let mut w = s.create_scratch("x/run.tmp").unwrap();
+            w.write_all(b"abc").unwrap();
+            w.write_all(b"def").unwrap();
+            assert_eq!(w.finish().unwrap(), 6);
+            assert_eq!(s.read_all("x/run.tmp").unwrap(), b"abcdef");
+            s.delete("x/run.tmp").unwrap();
+            assert!(!s.exists("x/run.tmp").unwrap());
+        }
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
