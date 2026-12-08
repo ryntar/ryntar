@@ -283,6 +283,12 @@ pub struct CircleRegion {
     tol: f64,
     /// a bound (degrees) on the longitude difference of a point within the circle (`INFINITY`: none)
     lon_band: f64,
+    /// `cos` of the center's latitude in radians, as `geo::haversine_m` computes it
+    cos_lat: f64,
+    /// bounds on the haversine term `a` of `geo::haversine_m` (d = 2R·asin(√a)) below which a point is surely
+    /// nearer than `meters - tol` and above which it is surely farther than `meters + tol` (`NAN`: unused)
+    a_in: f64,
+    a_out: f64,
 }
 
 impl CircleRegion {
@@ -293,6 +299,15 @@ impl CircleRegion {
         let rho = (meters + tol) / geo::EARTH_MEAN_RADIUS_M;
         let x = rho.sin() / lat.to_radians().cos();
         let lon_band = if rho < 1.0 && x < 0.9 { x.asin().to_degrees() * 1.01 + 1e-6 } else { f64::INFINITY };
+        // d ≤ x ⟺ a ≤ sin²(x / 2R) while x / 2R < π/2; the margins dwarf the rounding of sqrt and asin
+        let hav = |x: f64| {
+            let h = x / (2.0 * geo::EARTH_MEAN_RADIUS_M);
+            if x > 0.0 && h < 1.5 {
+                h.sin().powi(2)
+            } else {
+                f64::NAN
+            }
+        };
         CircleRegion {
             lat,
             lon,
@@ -300,6 +315,9 @@ impl CircleRegion {
             band,
             tol,
             lon_band,
+            cos_lat: lat.to_radians().cos(),
+            a_in: hav(meters - tol) * (1.0 - 1e-9),
+            a_out: hav(meters + tol) * (1.0 + 1e-9),
         }
     }
 }
@@ -333,11 +351,21 @@ impl Region for CircleRegion {
         if dlon.min(360.0 - dlon) > self.lon_band {
             return Hit::Out;
         }
+        let band_in = s >= self.lat - self.band + 1e-9 && n <= self.lat + self.band - 1e-9;
+        // the haversine term of `geo::haversine_m`, decided without its arcsine when far from both bounds
+        let dp = (la - self.lat).to_radians();
+        let dl = (lo - self.lon).to_radians();
+        let a = (dp / 2.0).sin().powi(2) + self.cos_lat * la.to_radians().cos() * (dl / 2.0).sin().powi(2);
+        if a > self.a_out {
+            return Hit::Out;
+        }
+        if a < self.a_in {
+            return if band_in { Hit::In } else { Hit::Maybe };
+        }
         let d = geo::haversine_m(self.lat, self.lon, la, lo);
         if d > self.meters + self.tol {
             return Hit::Out;
         }
-        let band_in = s >= self.lat - self.band + 1e-9 && n <= self.lat + self.band - 1e-9;
         if d < self.meters - self.tol && band_in {
             return Hit::In;
         }

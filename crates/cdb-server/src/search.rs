@@ -1822,8 +1822,13 @@ fn apply_rescore(ctx: &ShardCtx<'_>, t: &Target, req: &SearchReq, cands: &mut [C
     Ok(())
 }
 
-/// Estimated work of the remaining segments above which they run in parallel (see [`seg_map`]).
-const PAR_MIN: std::time::Duration = std::time::Duration::from_millis(2);
+/// Estimated work of the remaining segments above which they run in parallel (see [`seg_map`]). The estimate
+/// extrapolates the largest segment's time per row, which falls short for work that does not shrink with a
+/// segment's rows (an index search across a region's border costs about the same in a small segment as in a
+/// large one), and a query's work may be split between the compile and the match pass, each judged on its own:
+/// 2 ms left a shard's 1-2 ms of remaining segments on one thread, depending on how the rows happened to be
+/// spread over segments after the load.
+const PAR_MIN: std::time::Duration = std::time::Duration::from_millis(1);
 
 /// The time the segments `rest` would take on one thread, from one segment of `rows` rows that took `took`: the
 /// smaller of the per-row and the per-segment extrapolations (a query whose cost is mostly per segment, such as
