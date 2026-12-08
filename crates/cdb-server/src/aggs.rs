@@ -2790,6 +2790,16 @@ fn new_state(d: &AggDef) -> St {
     }
 }
 
+/// The live rows of a segment.
+fn live_rows(st: &SegState) -> RoaringBitmap {
+    let mut all = RoaringBitmap::new();
+    all.insert_range(0..st.seg.rows);
+    if let Some(del) = &st.deletes {
+        all -= &**del;
+    }
+    all
+}
+
 /// Node prepared for a segment: columns and precomputed filters.
 struct Prep<'a> {
     /// `nested` / `reverse_nested`: the level the sub-aggregations are collected at (`None` — the segment
@@ -4990,7 +5000,7 @@ impl ShardAggs {
         // through the preparations and keep the whole request there.
         let mut plans: Vec<Option<block::Planned>> = Vec::with_capacity(self.defs.len());
         for d in &self.defs {
-            plans.push(match ctx.new_exec && !self.wants_zero && !matches!(d.kind, Kind::Global) {
+            plans.push(match ctx.new_exec && !self.wants_zero {
                 true => block::plan_root(d, ctx, st)?,
                 false => None,
             });
@@ -5015,8 +5025,15 @@ impl ShardAggs {
         if self.wants_zero {
             gather_zero(&self.defs, &preps, "", &mut self.zero);
         }
+        // (`global`: every live row of the segment, not only those the query matched)
+        let mut live: Option<RoaringBitmap> = None;
         for (i, b) in plans.into_iter().enumerate() {
             if let Some(b) = b {
+                if matches!(self.defs[i].kind, Kind::Global) {
+                    let all = live.get_or_insert_with(|| live_rows(st));
+                    block::run_root(b, &self.defs[i], &mut self.states[i], ctx, st, all, None)?;
+                    continue;
+                }
                 block::run_root(b, &self.defs[i], &mut self.states[i], ctx, st, docs, kr)?;
             }
         }
@@ -5034,12 +5051,8 @@ impl ShardAggs {
             }
             if matches!(d.kind, Kind::Global) {
                 // every live row of the segment, not only those the query matched
-                let mut all = RoaringBitmap::new();
-                all.insert_range(0..st.seg.rows);
-                if let Some(del) = &st.deletes {
-                    all -= &**del;
-                }
-                for row in &all {
+                let all = live.get_or_insert_with(|| live_rows(st));
+                for row in all.iter() {
                     collect_one(d, &mut preps[i], &mut self.states[i], row, 0.0, ctx, st)?;
                 }
                 continue;

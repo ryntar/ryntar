@@ -268,3 +268,35 @@ fn fuzzy_on_multi_valued_keyword_keeps_the_legacy_scores() {
     );
     assert_eq!(ids(&r)[0], "40", "two expanded terms of one row add up");
 }
+
+#[test]
+fn global_aggregation_over_every_live_row() {
+    let mut d = docs(3000);
+    // a document without most fields, and one with only a cost
+    d.push(json!({"status": "error"}));
+    d.push(json!({"cost_usd": 1.5}));
+    let s = setup(&d);
+    let live = |f: &dyn Fn(&J) -> bool| (1..d.len()).filter(|&i| f(&d[i])).count() as u64;
+    // global under a query: every live document
+    let r = search(
+        &s,
+        &json!({"size": 0, "query": {"term": {"status": "error"}}, "track_total_hits": true,
+            "aggs": {"all": {"global": {}, "aggs": {
+                "c": {"value_count": {"field": "model"}},
+                "lat": {"stats": {"field": "latency_ms"}},
+                "by": {"terms": {"field": "status"}},
+                "ok": {"filter": {"term": {"status": "ok"}}}
+            }}}}),
+    );
+    assert_eq!(r["aggregations"]["all"]["doc_count"], json!(live(&|_| true)));
+    assert_eq!(r["aggregations"]["all"]["c"]["value"], json!(live(&|x| x.get("model").is_some())));
+    assert_eq!(total(&r), live(&|x| x["status"] == "error"));
+    // global without sub-aggregations, and next to a query aggregation
+    let r = search(
+        &s,
+        &json!({"size": 0, "query": {"range": {"latency_ms": {"lt": 10}}},
+            "aggs": {"all": {"global": {}}, "m": {"terms": {"field": "model"}}}}),
+    );
+    assert_eq!(r["aggregations"]["all"]["doc_count"], json!(live(&|_| true)));
+}
+
