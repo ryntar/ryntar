@@ -4572,6 +4572,20 @@ impl<'a> ShardCtx<'a> {
                     need,
                 );
             }
+            if matches!(f.ty, FType::Keyword { .. }) {
+                // the keyword analyzer (with the field's normalizer) gives one token, the last one: a prefix
+                // query on the normalized value (ES `MatchQueryParser` boolean-prefix with a single term)
+                let value = f.normalize(query).into_owned();
+                return self.eval(
+                    &Q::Prefix {
+                        field: field.into(),
+                        value,
+                        boost,
+                    },
+                    st,
+                    need,
+                );
+            }
             return Ok(none());
         }
         let an = self.search_analyzer(f, None)?;
