@@ -785,12 +785,7 @@ impl Server {
         let mut rows = Vec::new();
         for i in list {
             let reps = i.settings.read().map(|s| s.replicas).unwrap_or(0);
-            let bytes: u64 = i
-                .shards
-                .iter()
-                .flat_map(|s| s.snapshot().segs.clone())
-                .map(|s| self.storage.size(s.seg.reader.path()).unwrap_or(0))
-                .sum();
+            let bytes: u64 = i.shards.iter().map(|s| i.shard_store_bytes(s.id, &s.snapshot())).sum();
             rows.push(vec![
                 if reps > 0 { "yellow".into() } else { "green".into() },
                 "open".into(),
@@ -5984,6 +5979,80 @@ mod server_tests {
             call(&s, "POST", "/q/_doc/1/_update", r#"{"doc":{"n":100}}"#).1["result"],
             json!("updated")
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `store.size_in_bytes` and the store columns of `_cat` are the bytes on disk of all files of the index's
+    /// shards (columns, `_source`, ids, text, value and geo indexes, vectors, nested tables, manifests), also
+    /// after files are added to published segments and after a merge replaces segments.
+    #[test]
+    fn store_size_is_bytes_on_disk_of_the_shards() {
+        let (s, dir) = server();
+        let body = r#"{"settings":{"number_of_shards":2},"mappings":{"properties":{
+            "t":{"type":"text"},"k":{"type":"keyword"},"n":{"type":"long"},"g":{"type":"geo_point"},
+            "v":{"type":"dense_vector","dims":3,"similarity":"l2_norm"},
+            "o":{"type":"nested","properties":{"a":{"type":"keyword"},"b":{"type":"text"}}}}}}"#;
+        assert_eq!(call(&s, "PUT", "/st", body).0, 200);
+        let mut bulk = String::new();
+        for i in 0..300 {
+            bulk.push_str(&format!("{{\"index\":{{\"_id\":\"{i}\"}}}}\n"));
+            bulk.push_str(&format!(
+                "{{\"t\":\"word{} other text {i}\",\"k\":\"k{}\",\"n\":{i},\"g\":{{\"lat\":{},\"lon\":{}}},\"v\":[{i},1,2],\"o\":[{{\"a\":\"x{i}\",\"b\":\"nested words {i}\"}}]}}\n",
+                i % 7, i % 5, (i % 80) as f64, (i % 170) as f64
+            ));
+            if i % 100 == 99 {
+                assert_eq!(call(&s, "POST", "/st/_bulk?refresh=true", &bulk).1["errors"], json!(false));
+                bulk.clear();
+            }
+        }
+        let uuid = s.cat().resolve("st", true).unwrap()[0].uuid.clone();
+        let on_disk = || -> u64 {
+            fn walk(p: &std::path::Path) -> u64 {
+                std::fs::read_dir(p)
+                    .map(|rd| {
+                        rd.flatten()
+                            .map(|e| {
+                                let m = e.metadata().unwrap();
+                                if m.is_dir() { walk(&e.path()) } else { m.len() }
+                            })
+                            .sum()
+                    })
+                    .unwrap_or(0)
+            }
+            (0..2).map(|sh| walk(&dir.join(&uuid).join(sh.to_string()))).sum()
+        };
+        let api = |s: &Server| -> u64 {
+            call(s, "GET", "/st/_stats/store", "").1["_all"]["primaries"]["store"]["size_in_bytes"].as_u64().unwrap()
+        };
+        let check = |s: &Server| {
+            let want = on_disk();
+            assert!(want > 0);
+            assert_eq!(api(s), want);
+            let r = call(s, "GET", "/_nodes/stats", "").1;
+            let node = r["nodes"].as_object().unwrap().values().next().unwrap().clone();
+            assert_eq!(node["indices"]["store"]["size_in_bytes"].as_u64(), Some(want));
+            let req = Request {
+                method: "GET".into(),
+                path: "/_cat/indices/st".into(),
+                query: vec![("h".into(), "store.size".into())],
+                headers: vec![],
+                body: vec![],
+            };
+            assert_eq!(String::from_utf8(s.handle(&req).body).unwrap().trim(), format_bytes(want));
+        };
+        check(&s);
+        // a text index built on first use is a file added to a published segment
+        assert_eq!(call(&s, "GET", "/st/_search", r#"{"query":{"match":{"t":"word3"}}}"#).0, 200);
+        assert_eq!(
+            call(&s, "GET", "/st/_search", r#"{"query":{"nested":{"path":"o","query":{"match":{"o.b":"words"}}}}}"#).0,
+            200
+        );
+        check(&s);
+        // deletes (kept in the shard manifests) and a merge that replaces the segments
+        assert_eq!(call(&s, "POST", "/st/_delete_by_query?refresh=true", r#"{"query":{"range":{"n":{"lt":50}}}}"#).0, 200);
+        check(&s);
+        assert_eq!(call(&s, "POST", "/st/_forcemerge?max_num_segments=1", "").0, 200);
+        check(&s);
         let _ = std::fs::remove_dir_all(dir);
     }
 

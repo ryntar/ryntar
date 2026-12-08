@@ -45,32 +45,33 @@ impl IndexNumbers {
 }
 
 /// What each shard of an index holds on this node.
-fn shard_numbers(srv: &Server, i: &Index) -> Vec<IndexNumbers> {
+fn shard_numbers(i: &Index) -> Vec<IndexNumbers> {
     i.shards
         .iter()
         .map(|s| {
             let mut n = IndexNumbers::ZERO;
-            for st in &s.snapshot().segs {
+            let snap = s.snapshot();
+            for st in &snap.segs {
                 n.docs += st.live_count();
                 n.deleted += st.deletes.as_ref().map_or(0, |d| d.len());
-                n.bytes += srv.storage.size(st.seg.reader.path()).unwrap_or(0);
                 n.segments += 1;
             }
+            n.bytes = i.shard_store_bytes(s.id, &snap);
             n.merging = s.merging_now() as u64;
             n
         })
         .collect()
 }
 
-fn numbers(srv: &Server, i: &Index) -> IndexNumbers {
+fn numbers(_srv: &Server, i: &Index) -> IndexNumbers {
     let mut n = IndexNumbers::ZERO;
-    shard_numbers(srv, i).iter().for_each(|s| n.add(s));
+    shard_numbers(i).iter().for_each(|s| n.add(s));
     n
 }
 
 /// (store bytes, largest primary shard in bytes, most documents of a primary shard) of an index.
-pub(crate) fn rollover_numbers(srv: &Server, i: &Index) -> (u64, u64, u64) {
-    let shards = shard_numbers(srv, i);
+pub(crate) fn rollover_numbers(_srv: &Server, i: &Index) -> (u64, u64, u64) {
+    let shards = shard_numbers(i);
     let total = shards.iter().map(|s| s.bytes).sum();
     let size = shards.iter().map(|s| s.bytes).max().unwrap_or(0);
     let docs = shards.iter().map(|s| s.docs).max().unwrap_or(0);
@@ -254,7 +255,7 @@ pub fn stats(srv: &Server, req: &Request, expr: Option<&str>, metric: Option<&st
     let mut indices = Map::new();
     let mut shard_total = 0u64;
     for i in &list {
-        let per_shard = shard_numbers(srv, i);
+        let per_shard = shard_numbers(i);
         let mut n = IndexNumbers::ZERO;
         per_shard.iter().for_each(|s| n.add(s));
         let shards = i.shard_count() as u64;
@@ -302,7 +303,7 @@ pub fn segments(srv: &Server, expr: Option<&str>) -> EsResult<Response> {
                     json!({
                         "generation": n, "num_docs": st.live_count(),
                         "deleted_docs": st.deletes.as_ref().map_or(0, |d| d.len()),
-                        "size_in_bytes": srv.storage.size(st.seg.reader.path()).unwrap_or(0),
+                        "size_in_bytes": st.seg.store_bytes(None),
                         "committed": true, "search": true, "version": "10.5.2", "compound": false,
                         "attributes": {}
                     }),
@@ -1196,11 +1197,7 @@ pub fn cat(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> {
             for i in &list {
                 for s in &i.shards {
                     let snap = s.snapshot();
-                    let bytes: u64 = snap
-                        .segs
-                        .iter()
-                        .map(|st| srv.storage.size(st.seg.reader.path()).unwrap_or(0))
-                        .sum();
+                    let bytes = i.shard_store_bytes(s.id, &snap);
                     rows.push(vec![
                         i.name.clone(),
                         s.id.to_string(),
@@ -1250,7 +1247,7 @@ pub fn cat(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> {
                             n.to_string(),
                             st.live_count().to_string(),
                             st.deletes.as_ref().map_or(0, |d| d.len()).to_string(),
-                            format_bytes(srv.storage.size(st.seg.reader.path()).unwrap_or(0)),
+                            format_bytes(st.seg.store_bytes(None)),
                             "0".into(),
                             "true".into(),
                             "true".into(),
