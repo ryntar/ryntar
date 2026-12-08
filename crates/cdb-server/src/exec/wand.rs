@@ -92,6 +92,8 @@ pub(crate) enum Node {
         min_should: usize,
         boost: f32,
     },
+    /// `dis_max` (or a `multi_match` of type `best_fields`) whose queries all have constant scores
+    DisMax { parts: Vec<Q>, tie: f32, boost: f32 },
 }
 
 /// Dictionary entries of a term looked up for the shard statistics, sorted by segment file id (empty when the
@@ -315,6 +317,58 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
                 boost: *boost,
             }
         }
+        Q::DisMax { queries, tie, boost } => {
+            if queries.is_empty() || queries.len() > MAX_PARTS || !queries.iter().all(|q| const_shape(ctx, q)) {
+                return Ok(None);
+            }
+            Node::DisMax {
+                parts: queries.clone(),
+                tie: *tie,
+                boost: *boost,
+            }
+        }
+        // `query_string` / `simple_query_string`: the query they expand to (once per shard and request)
+        Q::QueryString { ast, opts } => {
+            let q = ctx.query_string(ast, opts)?;
+            return plan_with(ctx, &q, scored);
+        }
+        // `best_fields` (the default type): a `dis_max` of a `match` per field (`ShardCtx::eval`)
+        Q::MultiMatch {
+            fields,
+            query,
+            typ,
+            and,
+            fuzz,
+            prefix_length,
+            tie,
+            boost,
+            more,
+        } if typ == "best_fields" => {
+            let resolved = ctx.multi_match_fields(fields, query);
+            if resolved.is_empty() {
+                return Ok(Some(Node::Nothing));
+            }
+            let parts: Vec<Q> = resolved
+                .iter()
+                .map(|(f, b)| Q::Match {
+                    field: f.clone(),
+                    query: query.clone(),
+                    and: *and,
+                    fuzz: fuzz.clone(),
+                    prefix_length: *prefix_length,
+                    max_expansions: more.max_expansions,
+                    msm: more.msm.clone(),
+                    boost: *b,
+                    analyzer: more.analyzer.clone(),
+                })
+                .collect();
+            let q = Q::DisMax {
+                queries: parts,
+                tie: *tie,
+                boost: *boost,
+            };
+            return plan_with(ctx, &q, scored);
+        }
         _ => return Ok(None),
     }))
 }
@@ -352,6 +406,12 @@ pub(crate) enum Bound {
         min_should: usize,
         boost: f32,
         rows: u32,
+    },
+    /// constant-score queries with their scores (`Node::DisMax`)
+    DisMax {
+        parts: Vec<(Box<dyn Clause>, f32)>,
+        tie: f32,
+        boost: f32,
     },
 }
 
@@ -477,6 +537,21 @@ pub(crate) fn bind(ctx: &ShardCtx, st: &SegState, n: &Node) -> EsResult<Option<B
                 rows: st.seg.rows,
             }
         }
+        Node::DisMax { parts, tie, boost } => {
+            let mut b = Vec::with_capacity(parts.len());
+            for q in parts {
+                let c = compile(ctx, q, st, true)?;
+                match c.const_score().filter(|v| !v.is_nan()) {
+                    Some(v) => b.push((c, v)),
+                    None => return Ok(None),
+                }
+            }
+            Bound::DisMax {
+                parts: b,
+                tie: *tie,
+                boost: *boost,
+            }
+        }
     }))
 }
 
@@ -509,6 +584,7 @@ pub(crate) fn scorer(b: &Bound) -> EsResult<Box<dyn DocScorer + '_>> {
             boost,
             rows,
         } => Box::new(BoolScorer::new(must, should, filter, must_not, *min_should, *boost, *rows)?),
+        Bound::DisMax { parts, tie, boost } => Box::new(DisMaxScorer::new(parts, *tie, *boost)?),
     })
 }
 
@@ -652,6 +728,140 @@ impl DocScorer for CodeScorer<'_> {
         if thr >= self.max {
             self.done = true;
         }
+    }
+    fn cost(&self) -> u64 {
+        self.cost
+    }
+    fn status(&self) -> EsResult<()> {
+        Ok(())
+    }
+}
+
+/// `dis_max` over constant-score queries: rows of any query in row order, scored as the legacy evaluation
+/// does (`(max + (sum − max) × tie) × boost` in `f32`, the maximum from 0 and the sum in query order). MaxScore
+/// pruning: the queries are ranked by score; the longest run of the lowest ones whose best combined score
+/// cannot beat the threshold is only checked on the rows of the others (it leads no iteration), and once
+/// every query is in that run nothing is competitive any more.
+struct DisMaxScorer {
+    ps: Vec<ConstScorer>,
+    scores: Vec<f32>,
+    tie: f32,
+    boost: f32,
+    /// queries by score ascending (ties by position)
+    order: Vec<usize>,
+    /// `order[..lead_from]` lead no iteration
+    lead_from: usize,
+    doc: u32,
+    cost: u64,
+    max: f32,
+}
+
+impl DisMaxScorer {
+    fn new(parts: &[(Box<dyn Clause>, f32)], tie: f32, boost: f32) -> EsResult<DisMaxScorer> {
+        let mut ps = Vec::with_capacity(parts.len());
+        for (c, v) in parts {
+            ps.push(ConstScorer::new(c.bitmap(None)?, *v));
+        }
+        let scores: Vec<f32> = parts.iter().map(|p| p.1).collect();
+        let mut order: Vec<usize> = (0..parts.len()).collect();
+        order.sort_by(|&a, &b| scores[a].total_cmp(&scores[b]).then(a.cmp(&b)));
+        let cost = ps.iter().map(|p| p.cost()).sum();
+        let mut s = DisMaxScorer {
+            ps,
+            scores,
+            tie,
+            boost,
+            order,
+            lead_from: 0,
+            doc: NO_MORE,
+            cost,
+            max: 0.0,
+        };
+        let all = vec![true; parts.len()];
+        s.max = s.bound(&all);
+        s.doc = s.lead_min();
+        Ok(s)
+    }
+
+    /// The legacy score of a row matching the queries marked in `on`.
+    #[inline]
+    fn combine(&self, on: &[bool]) -> f32 {
+        let (mut m, mut sum) = (0f32, 0f32);
+        for (i, &o) in on.iter().enumerate() {
+            if o {
+                let v = self.scores[i];
+                m = m.max(v);
+                sum += v;
+            }
+        }
+        (m + (sum - m) * self.tie) * self.boost
+    }
+
+    /// An upper bound of the score of a row matching any subset of the queries marked in `on`.
+    fn bound(&self, on: &[bool]) -> f32 {
+        // (the combination grows with the set; the slack covers the rounding of the arithmetic)
+        loose(self.combine(on).max(0.0) as f64)
+    }
+
+    /// The smallest current row of the leading queries.
+    fn lead_min(&self) -> u32 {
+        self.order[self.lead_from..].iter().map(|&i| self.ps[i].doc()).min().unwrap_or(NO_MORE)
+    }
+}
+
+impl DocScorer for DisMaxScorer {
+    fn doc(&self) -> u32 {
+        self.doc
+    }
+    fn next(&mut self) -> u32 {
+        if self.doc == NO_MORE {
+            return NO_MORE;
+        }
+        let d = self.doc;
+        for k in self.lead_from..self.order.len() {
+            let i = self.order[k];
+            if self.ps[i].doc() == d {
+                self.ps[i].next();
+            }
+        }
+        self.doc = self.lead_min();
+        self.doc
+    }
+    fn advance(&mut self, target: u32) -> u32 {
+        if self.doc >= target {
+            return self.doc;
+        }
+        for k in self.lead_from..self.order.len() {
+            let i = self.order[k];
+            self.ps[i].advance(target);
+        }
+        self.doc = self.lead_min();
+        self.doc
+    }
+    fn score(&mut self) -> f32 {
+        let d = self.doc;
+        let mut on = vec![false; self.ps.len()];
+        for (i, p) in self.ps.iter_mut().enumerate() {
+            on[i] = p.advance(d) == d;
+        }
+        self.combine(&on)
+    }
+    fn max_score(&self) -> f32 {
+        self.max
+    }
+    /// (the current row stays: the caller may still read its score)
+    fn set_min_competitive(&mut self, thr: f32) {
+        let mut on = vec![false; self.ps.len()];
+        let mut k = 0;
+        while k < self.order.len() {
+            on[self.order[k]] = true;
+            if self.bound(&on) > thr {
+                break;
+            }
+            k += 1;
+        }
+        // (every query in the run: no query leads, and no row after this one is competitive)
+        self.lead_from = self.lead_from.max(k);
     }
     fn cost(&self) -> u64 {
         self.cost
@@ -1220,7 +1430,7 @@ fn estimate(b: &Bound, rows: u32) -> super::clause::Est {
             }
         }
         Bound::Codes { docs, .. } => Est::exact(docs.len()),
-        Bound::Bool { .. } => Est::bound(rows as u64),
+        Bound::Bool { .. } | Bound::DisMax { .. } => Est::bound(rows as u64),
     }
 }
 
@@ -1360,6 +1570,17 @@ fn live_df(t: &TermDocs, dels: Option<&RoaringBitmap>) -> EsResult<u64> {
 /// scorer need not visit every match to count it (and may stop at its score bound); `None` for any other
 /// shape (several required `should` clauses among them).
 fn const_bool_count(b: &Bound, dels: Option<&RoaringBitmap>) -> EsResult<Option<u64>> {
+    if let Bound::DisMax { parts, .. } = b {
+        // the rows of any of the queries
+        let mut any = RoaringBitmap::new();
+        for (c, _) in parts {
+            any |= c.bitmap(None)?;
+        }
+        if let Some(d) = dels {
+            any -= d;
+        }
+        return Ok(Some(any.len()));
+    }
     let Bound::Bool {
         must,
         should,

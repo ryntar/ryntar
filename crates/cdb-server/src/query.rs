@@ -2532,23 +2532,7 @@ impl<'a> ShardCtx<'a> {
                 boost,
                 more,
             } => {
-                let mut resolved: Vec<(String, f32)> = Vec::new();
-                for (f, b) in fields {
-                    for d in self.mapping.matching(f) {
-                        if d.shingle == 0
-                            && (d.ty.is_text()
-                                || d.ty.is_keyword_column()
-                                || (matches!(d.ty, FType::Range(_)) && self.range_in_fields(d, f, query))
-                                // (a vector field that is named is searched, and refuses)
-                                || (matches!(d.ty, FType::DenseVector(_)) && !f.contains('*')))
-                        {
-                            resolved.push((d.path.clone(), *b));
-                        } else if d.shingle != 0 && !f.contains('*') {
-                            // an internal subfield is searched only when it is named
-                            resolved.push((d.path.clone(), *b));
-                        }
-                    }
-                }
+                let resolved = self.multi_match_fields(fields, query);
                 if resolved.is_empty() {
                     return Ok(Res {
                         docs: RoaringBitmap::new(),
@@ -2970,6 +2954,30 @@ impl<'a> ShardCtx<'a> {
     /// when it is named, and by a pattern when the query text is a value of its type.
     #[cold]
     #[inline(never)]
+    /// The fields a `multi_match` searches, with their boosts: the mapped fields each pattern names that
+    /// can take the text (text, keyword columns, range fields holding it, named vector fields, named internal
+    /// subfields).
+    pub(crate) fn multi_match_fields(&self, fields: &[(String, f32)], query: &str) -> Vec<(String, f32)> {
+        let mut resolved: Vec<(String, f32)> = Vec::new();
+        for (f, b) in fields {
+            for d in self.mapping.matching(f) {
+                if d.shingle == 0
+                    && (d.ty.is_text()
+                        || d.ty.is_keyword_column()
+                        || (matches!(d.ty, FType::Range(_)) && self.range_in_fields(d, f, query))
+                        // (a vector field that is named is searched, and refuses)
+                        || (matches!(d.ty, FType::DenseVector(_)) && !f.contains('*')))
+                {
+                    resolved.push((d.path.clone(), *b));
+                } else if d.shingle != 0 && !f.contains('*') {
+                    // an internal subfield is searched only when it is named
+                    resolved.push((d.path.clone(), *b));
+                }
+            }
+        }
+        resolved
+    }
+
     fn range_in_fields(&self, f: &FieldDef, pattern: &str, text: &str) -> bool {
         let FType::Range(kind) = &f.ty else { return false };
         !pattern.contains('*')
