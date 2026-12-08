@@ -373,7 +373,8 @@ impl ColLeaf {
                 let plan_a = matches!(*pred, Pred::Range { .. })
                     && mv.is_none()
                     && ivs.len() == 1
-                    && partial_rows(&col, ivs[0]) < n;
+                    && n > 0
+                    && partial_rows_below(&col, ivs[0], n);
                 (est, plan_a)
             }
             None => {
@@ -435,7 +436,8 @@ impl ColLeaf {
         if let Some(f) = self.full.get() {
             return Ok(f.clone());
         }
-        if self.col.is_none() || self.ivs.is_empty() {
+        // (an exact estimate of none: nothing to read)
+        if self.col.is_none() || self.ivs.is_empty() || (self.est.exact && self.est.rows == 0) {
             return Ok(RoaringBitmap::new());
         }
         if let (Some(vx), false) = (&self.vix, self.plan_a) {
@@ -568,8 +570,9 @@ fn scan(sink: &mut BitSink, base: u32, valid: &[u64], i0: usize, i1: usize, test
     sink.put_word(base + 64 * k as u32, w & valid[k]);
 }
 
-/// Rows of the blocks a scan of `lo..=hi` has to decode: blocks that overlap the range without lying inside it.
-fn partial_rows(col: &Col, (lo, hi): (i64, i64)) -> u64 {
+/// Whether the blocks a scan of `lo..=hi` has to decode (blocks that overlap the range without lying inside
+/// it) hold fewer than `limit` rows; stops at the block where the sum reaches `limit`.
+fn partial_rows_below(col: &Col, (lo, hi): (i64, i64), limit: u64) -> bool {
     let mut n = 0u64;
     for b in 0..col.blocks() {
         let m = col.block_meta(b);
@@ -581,8 +584,11 @@ fn partial_rows(col: &Col, (lo, hi): (i64, i64)) -> u64 {
             continue;
         }
         n += col.rows_in_block(b) as u64;
+        if n >= limit {
+            return false;
+        }
     }
-    n
+    n < limit
 }
 
 struct RunVerifier<'a>(RunView<'a>);
@@ -590,6 +596,14 @@ struct RunVerifier<'a>(RunView<'a>);
 impl Verifier for RunVerifier<'_> {
     fn matches(&mut self, row: u32) -> EsResult<bool> {
         Ok(self.0.contains(row))
+    }
+
+    /// The run intersected with `acc` (lookups for a small `acc`, else container-wise): far cheaper than a
+    /// lookup per row of a large `acc`.
+    fn matches_of(&mut self, acc: &RoaringBitmap) -> EsResult<Option<RoaringBitmap>> {
+        let mut out = acc.clone();
+        self.0.and_into(&mut out).map_err(|e| EsError::new(500, "exception", e))?;
+        Ok(Some(out))
     }
 }
 
@@ -625,7 +639,7 @@ impl Clause for ColLeaf {
     }
 
     fn bitmap(&self, within: Option<&Within>) -> EsResult<RoaringBitmap> {
-        if self.col.is_none() || self.ivs.is_empty() {
+        if self.col.is_none() || self.ivs.is_empty() || (self.est.exact && self.est.rows == 0) {
             return Ok(RoaringBitmap::new());
         }
         match within {

@@ -265,7 +265,7 @@ pub fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<B
             if matches!(f.ty, FType::Range(_) | FType::DenseVector(_)) {
                 return legacy();
             }
-            let pred = range_pred(f, gt, gte, lt, lte, date)?.map(Arc::new);
+            let pred = range_pred_cached(ctx, f, [gt, gte, lt, lte], date)?;
             match ColLeaf::new(st, pred, score_of(need, *boost), "range")? {
                 Some(c) => Box::new(c),
                 None => return fallback(score_of(need, *boost)),
@@ -402,6 +402,29 @@ fn terms_pred_cached(ctx: &ShardCtx, f: &FieldDef, values: &[J]) -> EsResult<Opt
     });
     if let Ok(mut m) = ctx.term_lists.lock() {
         m.insert(key, (probe, pred.clone()));
+    }
+    Ok(pred)
+}
+
+/// The core predicate of a `range` over `f`, converted once per request (date math, formats) and shared by the
+/// segments. Errors are not kept: a failing conversion fails again the same way.
+fn range_pred_cached(
+    ctx: &ShardCtx,
+    f: &FieldDef,
+    [gt, gte, lt, lte]: [&Option<J>; 4],
+    date: &crate::datemath::DateOpts,
+) -> EsResult<Option<Arc<Pred>>> {
+    let same = |e: &(u32, [Option<J>; 4], crate::datemath::DateOpts, Option<Arc<Pred>>)| {
+        e.0 == f.col && e.1[0] == *gt && e.1[1] == *gte && e.1[2] == *lt && e.1[3] == *lte && e.2 == *date
+    };
+    if let Some(p) = ctx.range_preds.lock().ok().and_then(|v| v.iter().find(|e| same(e)).map(|e| e.3.clone())) {
+        return Ok(p);
+    }
+    let pred = range_pred(f, gt, gte, lt, lte, date)?.map(Arc::new);
+    if let Ok(mut v) = ctx.range_preds.lock() {
+        if v.len() < 64 {
+            v.push((f.col, [gt.clone(), gte.clone(), lt.clone(), lte.clone()], date.clone(), pred.clone()));
+        }
     }
     Ok(pred)
 }
