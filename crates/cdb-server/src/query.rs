@@ -4301,7 +4301,6 @@ impl<'a> ShardCtx<'a> {
         boost: f32,
         need: bool,
     ) -> EsResult<Res> {
-        use crate::index::Dv;
         let rows = st.seg.rows;
         let none = || Res {
             docs: RoaringBitmap::new(),
@@ -4325,6 +4324,46 @@ impl<'a> ShardCtx<'a> {
                 ),
             ));
         }
+        let Some((docs, table)) =
+            self.keyword_fuzzy(st, f, value, fuzz, prefix_length, max_exp, transpositions, boost, need)?
+        else {
+            return Ok(none());
+        };
+        let dv = st.seg.dv(f.col)?;
+        let scores = need.then(|| {
+            let mut s = vec![0f32; rows as usize];
+            let score = |c: u32| table.binary_search_by_key(&c, |w| w.0).ok().map_or(0.0, |i| table[i].1);
+            let multi = st.seg.multi.get(&f.col);
+            for d in &docs {
+                let mut v = dv.code(d as usize).map_or(0.0, score);
+                if let Some(crate::index::MvVals::K(mv)) = multi.map(|m| m.vals()) {
+                    v += mv.slice(multi.map_or(0..0, |m| m.range(d))).map(&score).sum::<f32>();
+                }
+                s[d as usize] = v;
+            }
+            s
+        });
+        Ok(Res { docs, scores })
+    }
+
+    /// A `fuzzy` query over a keyword field in one segment: the matching rows, and the score of a match by each
+    /// expanded term present in the segment (by dictionary code, ascending; 0 when `need` is false). The expansion
+    /// and its blended statistics are built once per request and shard. `None`: the column holds no keywords.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn keyword_fuzzy(
+        &self,
+        st: &SegState,
+        f: &FieldDef,
+        value: &str,
+        fuzz: &Fuzz,
+        prefix_length: usize,
+        max_exp: usize,
+        transpositions: bool,
+        boost: f32,
+        need: bool,
+    ) -> EsResult<Option<(RoaringBitmap, Vec<(u32, f32)>)>> {
+        use crate::index::Dv;
+        let edits = fuzz_edits(fuzz, value);
         let key = format!(
             "fk\u{1}{}\u{1}{value}\u{1}{edits}\u{1}{prefix_length}\u{1}{max_exp}\u{1}{transpositions}\u{1}{need}",
             f.col
@@ -4356,7 +4395,7 @@ impl<'a> ShardCtx<'a> {
         })?;
         // code → weight of the expanded terms present in this segment
         let dv = st.seg.dv(f.col)?;
-        let Dv::K { dict, .. } = &*dv else { return Ok(none()) };
+        let Dv::K { dict, .. } = &*dv else { return Ok(None) };
         let mut weights: Vec<(u32, f32)> = exp
             .terms
             .iter()
@@ -4368,30 +4407,15 @@ impl<'a> ShardCtx<'a> {
             .collect();
         weights.sort_unstable_by_key(|w| w.0);
         let docs = self.keyword_rows(st, f, |_| weights.iter().map(|w| w.0).collect())?;
-        let scores = need.then(|| {
-            let mut s = vec![0f32; rows as usize];
-            let score = |c: u32| {
-                weights.binary_search_by_key(&c, |w| w.0).ok().map_or(0.0, |i| {
-                    self.bm25(
-                        boost * weights[i].1,
-                        idf(exp.df, exp.doc_count),
-                        exp.doc_count,
-                        exp.doc_count,
-                    )
-                    .score(1.0, 1)
-                })
-            };
-            let multi = st.seg.multi.get(&f.col);
-            for d in &docs {
-                let mut v = dv.code(d as usize).map_or(0.0, score);
-                if let Some(crate::index::MvVals::K(mv)) = multi.map(|m| m.vals()) {
-                    v += mv.slice(multi.map_or(0..0, |m| m.range(d))).map(&score).sum::<f32>();
-                }
-                s[d as usize] = v;
+        if need {
+            let idf = idf(exp.df, exp.doc_count);
+            for w in weights.iter_mut() {
+                w.1 = self.bm25(boost * w.1, idf, exp.doc_count, exp.doc_count).score(1.0, 1);
             }
-            s
-        });
-        Ok(Res { docs, scores })
+        } else {
+            weights.iter_mut().for_each(|w| w.1 = 0.0);
+        }
+        Ok(Some((docs, weights)))
     }
 
     /// `match_phrase_prefix`: the analyzed terms form a phrase whose last term is a prefix, expanded to the

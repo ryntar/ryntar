@@ -225,3 +225,46 @@ fn bool_of_constant_parts_counts_from_rows() {
         }
     }
 }
+
+#[test]
+fn fuzzy_on_keyword_scores_by_expanded_term() {
+    let mut d = docs(3000);
+    d.push(json!({"model": "claude-haiku-4-7", "status": "ok"}));
+    d.push(json!({"model": "claude-haikv-4-6", "status": "ok"}));
+    let s = setup(&d);
+    for fuzzy in [
+        json!({"model": {"value": "claude-haiku-4-6", "fuzziness": 1}}),
+        json!({"model": {"value": "claude-haiku-4-6", "fuzziness": 2, "boost": 1.5}}),
+        json!({"model": {"value": "claude-haiku-4-6", "fuzziness": "AUTO", "prefix_length": 14}}),
+        json!({"model": {"value": "claude-haiku-4-6", "fuzziness": 2, "max_expansions": 1}}),
+        json!({"model": {"value": "gpt-4", "fuzziness": 1, "transpositions": false}}),
+        json!({"model": {"value": "nothing-like-it", "fuzziness": 1}}),
+        json!({"status": "ko"}),
+    ] {
+        for (size, track) in [(10, json!(true)), (3, json!(5)), (2000, json!(false))] {
+            let body = json!({"query": {"fuzzy": fuzzy}, "size": size, "track_total_hits": track});
+            search(&s, &body);
+            let body = json!({"query": {"bool": {"must": [{"fuzzy": fuzzy}], "should": [{"term": {"top_doc": "faq/x"}}]}},
+                "size": size, "track_total_hits": track});
+            search(&s, &body);
+        }
+    }
+    let r = search(
+        &s,
+        &json!({"query": {"fuzzy": {"model": {"value": "claude-haiku-4-6", "fuzziness": 1}}}}),
+    );
+    // "claude-haiku-4-5", "claude-haiku-4-6", "claude-haiku-4-7", "claude-haikv-4-6" (not "claude-haiku-4": two edits)
+    assert_eq!(total(&r), (1..3000).filter(|i| i % 5 < 2).count() as u64 + 2);
+}
+
+#[test]
+fn fuzzy_on_multi_valued_keyword_keeps_the_legacy_scores() {
+    let mut d = docs(40);
+    d.push(json!({"model": ["claude-haiku-4-6", "claude-haiku-4-5"]}));
+    let s = setup(&d);
+    let r = search(
+        &s,
+        &json!({"query": {"fuzzy": {"model": {"value": "claude-haiku-4-6", "fuzziness": 1}}}}),
+    );
+    assert_eq!(ids(&r)[0], "40", "two expanded terms of one row add up");
+}
