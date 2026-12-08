@@ -239,6 +239,9 @@ fn run(
                 bump!(VIX_TERMS);
                 return t.write(d, s);
             }
+            if bitmap_counts(&mut t, docs) {
+                return t.write(d, s);
+            }
             run_table(t, d, s, ctx, st, docs, &geo)
         }
         Plan::Tree(mut t) => {
@@ -585,6 +588,10 @@ enum Keyer {
         ranges: Arc<Vec<(Option<f64>, Option<f64>)>>,
     },
     Filters { docs: Arc<Vec<RoaringBitmap>>, single: bool },
+    /// `global`: every selected row (the caller selects every live row of the segment)
+    All,
+    /// `missing`: the rows without a value in the column
+    Missing { r: Reader },
 }
 
 impl Keyer {
@@ -730,6 +737,13 @@ impl Keyer {
                 ),
                 single: false,
             })),
+            Kind::Global => Ok(Some(Keyer::All)),
+            Kind::Missing { field: name, never: false } => {
+                let Some((_, col)) = field(ctx, st, name)? else { return Ok(None) };
+                Ok(Some(Keyer::Missing {
+                    r: Reader::new(col, &st.seg, As::V),
+                }))
+            }
             _ => Ok(None),
         }
     }
@@ -805,6 +819,8 @@ impl Keyer {
                 docs: docs.clone(),
                 single: *single,
             },
+            Keyer::All => Keyer::All,
+            Keyer::Missing { r } => Keyer::Missing { r: r.fresh()? },
         }))
     }
 
@@ -818,6 +834,7 @@ impl Keyer {
             Keyer::Pieces { p, .. } => p.keys.len(),
             Keyer::Range { ranges, .. } => ranges.len(),
             Keyer::Filters { docs, .. } => docs.len(),
+            Keyer::All | Keyer::Missing { .. } => 1,
         }
     }
 
@@ -847,7 +864,7 @@ impl Keyer {
                 GKey::H(f2key(q as f64 * interval + offset))
             }
             Keyer::Pieces { p, .. } => GKey::H(p.keys[o as usize]),
-            Keyer::Range { .. } | Keyer::Filters { .. } => GKey::I(o as usize),
+            Keyer::Range { .. } | Keyer::Filters { .. } | Keyer::All | Keyer::Missing { .. } => GKey::I(o as usize),
         })
     }
 
@@ -1086,6 +1103,19 @@ impl Keyer {
                     }
                 }
                 Ok(Assign::Groups)
+            }
+            Keyer::All => Ok(Assign::One(0)),
+            Keyer::Missing { r } => {
+                if r.empty(b) {
+                    return Ok(Assign::One(0));
+                }
+                if r.meta(b).null_count == 0 {
+                    return Ok(Assign::Nothing);
+                }
+                r.load(b)?;
+                sc.ords.clear();
+                sc.ords.extend(sel.rows.iter().map(|&i| if r.ok(i) { NONE } else { 0 }));
+                Ok(Assign::Rows)
             }
         }
     }
@@ -1949,6 +1979,28 @@ fn bucket_mut<'s>(d: &AggDef, s: &'s mut St, k: GKey) -> EsResult<&'s mut Bucket
         (St::Many(bs), GKey::I(i)) => bs.get_mut(i).ok_or_else(|| internal("bucket index")),
         (St::One(b), GKey::I(0)) => Ok(b),
         _ => Err(internal("bucket key and state differ")),
+    }
+}
+
+/// The counts of a table without accumulators whose buckets are row sets (`filter`, `filters`) or every
+/// selected row (`global`), taken from the bitmaps at once instead of a walk over the blocks. `false`: not
+/// applicable here.
+fn bitmap_counts(t: &mut Table, docs: &RoaringBitmap) -> bool {
+    if !t.accs.is_empty() {
+        return false;
+    }
+    match &t.keyer {
+        Some(Keyer::Filters { docs: fs, .. }) => {
+            for (o, f) in fs.iter().enumerate() {
+                t.cnt[o] = docs.intersection_len(f);
+            }
+            true
+        }
+        Some(Keyer::All) => {
+            t.cnt[0] = docs.len();
+            true
+        }
+        _ => false,
     }
 }
 

@@ -57,6 +57,8 @@ mod objstore;
 mod obs;
 #[cfg(test)]
 mod oracle;
+#[cfg(test)]
+mod xerj_tests;
 mod painless;
 mod percolate;
 mod phrase;

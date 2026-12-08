@@ -31,8 +31,8 @@ use super::clause::{compile, const_shape, Clause, Verifier};
 use super::leaf_phrase::PhraseScorer;
 use super::leaf_text::{CursorVerifier, TermDocs, TermScorer};
 use crate::error::{EsError, EsResult};
-use crate::index::SegState;
-use crate::mapping::FieldDef;
+use crate::index::{Dv, SegState};
+use crate::mapping::{FType, FieldDef};
 use crate::query::{parse_msm, value_text, Fuzz, ShardCtx, Q};
 use crate::search::{Cand, SearchReq, SK};
 use crate::text::{idf, Bm25, TextField};
@@ -82,6 +82,8 @@ pub(crate) enum Node {
     },
     /// `match` of several terms: at least `min` of the parts
     Sum { parts: Vec<Node>, min: usize },
+    /// `fuzzy` over a keyword field (`ShardCtx::keyword_fuzzy`): one score per expanded term
+    KwFuzzy { q: Q, f: FieldDef, scored: bool },
     Bool {
         must: Vec<Part>,
         should: Vec<Part>,
@@ -120,6 +122,16 @@ fn text_field<'c>(ctx: &'c ShardCtx, field: &str) -> Option<&'c FieldDef> {
     ctx.mapping
         .get(field)
         .filter(|f| f.ty.is_text() && f.declared.as_deref() != Some("histogram"))
+}
+
+/// A keyword field the scorers read: mapped as keyword, not shadowed by a runtime field.
+fn keyword_field<'c>(ctx: &'c ShardCtx, field: &str) -> Option<&'c FieldDef> {
+    if field.starts_with('_') || ctx.runtime_field(field).is_some() {
+        return None;
+    }
+    ctx.mapping
+        .get(field)
+        .filter(|f| matches!(f.ty, FType::Keyword { .. }) && f.declared.as_deref() != Some("histogram"))
 }
 
 fn term_node(ctx: &ShardCtx, f: &FieldDef, term: String, boost: f32, scored: bool) -> EsResult<Node> {
@@ -249,6 +261,14 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
                 pre,
             }
         }
+        Q::Fuzzy { field, .. } => {
+            let Some(f) = keyword_field(ctx, field) else { return Ok(None) };
+            Node::KwFuzzy {
+                q: q.clone(),
+                f: f.clone(),
+                scored,
+            }
+        }
         Q::Bool {
             must,
             filter,
@@ -318,6 +338,12 @@ pub(crate) enum Bound {
         parts: Vec<Bound>,
         min: usize,
     },
+    /// rows of a keyword column whose code has a score in `table` (ascending codes)
+    Codes {
+        docs: RoaringBitmap,
+        table: Vec<(u32, f32)>,
+        dv: Arc<Dv>,
+    },
     Bool {
         must: Vec<BPart>,
         should: Vec<BPart>,
@@ -368,6 +394,42 @@ pub(crate) fn bind(ctx: &ShardCtx, st: &SegState, n: &Node) -> EsResult<Option<B
                 offs: offs.clone(),
                 slop: *slop,
                 sim: sim.clone(),
+            }
+        }
+        Node::KwFuzzy { q, f, scored } => {
+            let Q::Fuzzy {
+                value,
+                fuzz,
+                prefix_length,
+                max_expansions,
+                transpositions,
+                boost,
+                ..
+            } = q
+            else {
+                return Ok(None);
+            };
+            // (several values of a row: their scores are summed in the legacy order, left to it)
+            if st.seg.multi.contains_key(&f.col) {
+                return Ok(None);
+            }
+            match ctx.keyword_fuzzy(
+                st,
+                f,
+                value,
+                fuzz,
+                *prefix_length,
+                *max_expansions,
+                *transpositions,
+                *boost,
+                *scored,
+            )? {
+                Some((docs, table)) => Bound::Codes {
+                    docs,
+                    table,
+                    dv: st.seg.dv(f.col)?,
+                },
+                None => Bound::Nothing,
             }
         }
         Node::Sum { parts, min } => {
@@ -423,6 +485,7 @@ pub(crate) fn scorer(b: &Bound) -> EsResult<Box<dyn DocScorer + '_>> {
     Ok(match b {
         Bound::Nothing | Bound::Term { t: None, .. } | Bound::Phrase { terms: None, .. } => Box::new(Empty),
         Bound::Term { t: Some(t), sim } => Box::new(TermScorer::new(t, sim)?),
+        Bound::Codes { docs, table, dv } => Box::new(CodeScorer::new(docs, table, dv)),
         Bound::Phrase {
             terms: Some(ts),
             offs,
@@ -519,6 +582,79 @@ impl DocScorer for ConstScorer {
     }
     fn cost(&self) -> u64 {
         self.rows.len()
+    }
+    fn status(&self) -> EsResult<()> {
+        Ok(())
+    }
+}
+
+/// The rows of a bitmap scored by their keyword code (`Bound::Codes`).
+struct CodeScorer<'a> {
+    it: roaring::bitmap::Iter<'a>,
+    doc: u32,
+    table: &'a [(u32, f32)],
+    dv: &'a Dv,
+    cost: u64,
+    max: f32,
+    /// no later row is competitive
+    done: bool,
+}
+
+impl<'a> CodeScorer<'a> {
+    fn new(docs: &'a RoaringBitmap, table: &'a [(u32, f32)], dv: &'a Dv) -> CodeScorer<'a> {
+        let mut it = docs.iter();
+        let doc = it.next().unwrap_or(NO_MORE);
+        let max = table.iter().map(|w| w.1).fold(0f32, f32::max);
+        CodeScorer {
+            it,
+            doc,
+            table,
+            dv,
+            cost: docs.len(),
+            max,
+            done: false,
+        }
+    }
+}
+
+impl DocScorer for CodeScorer<'_> {
+    fn doc(&self) -> u32 {
+        self.doc
+    }
+    fn next(&mut self) -> u32 {
+        if self.done {
+            self.doc = NO_MORE;
+        } else if self.doc != NO_MORE {
+            self.doc = self.it.next().unwrap_or(NO_MORE);
+        }
+        self.doc
+    }
+    fn advance(&mut self, target: u32) -> u32 {
+        if self.done && self.doc < target {
+            self.doc = NO_MORE;
+        } else if self.doc < target {
+            self.it.advance_to(target);
+            self.doc = self.it.next().unwrap_or(NO_MORE);
+        }
+        self.doc
+    }
+    fn score(&mut self) -> f32 {
+        // (as `eval_fuzzy`: the score of the row's code, 0 when it has none)
+        self.dv.code(self.doc as usize).map_or(0.0, |c| {
+            self.table.binary_search_by_key(&c, |w| w.0).ok().map_or(0.0, |i| self.table[i].1)
+        })
+    }
+    fn max_score(&self) -> f32 {
+        self.max
+    }
+    /// (the current row stays: the caller may still read its score)
+    fn set_min_competitive(&mut self, thr: f32) {
+        if thr >= self.max {
+            self.done = true;
+        }
+    }
+    fn cost(&self) -> u64 {
+        self.cost
     }
     fn status(&self) -> EsResult<()> {
         Ok(())
@@ -815,6 +951,10 @@ struct BoolScorer<'a> {
     score: f32,
     should_on: Vec<bool>,
     err: Option<EsError>,
+    /// an upper bound of every score (`f32::INFINITY` when the parts give none)
+    bound: f32,
+    /// no later row is competitive
+    done: bool,
 }
 
 fn part_scorer(p: &BPart) -> EsResult<Box<dyn DocScorer + '_>> {
@@ -864,6 +1004,23 @@ impl<'a> BoolScorer<'a> {
         };
         let must_not = must_not.iter().map(|c| Check::of(&**c)).collect::<EsResult<_>>()?;
         let n = should.len();
+        // the score's own arithmetic over the parts' maxima (an optional part that does not match adds 0): rounding
+        // is monotone, so no row scores above it
+        let bound = {
+            let mut acc = 0f64;
+            for p in &must {
+                acc += p.max_score() as f64;
+            }
+            for p in &should {
+                acc += p.max_score().max(0.0) as f64;
+            }
+            let b = (acc as f32) * boost;
+            if b.is_nan() || boost < 0.0 {
+                f32::INFINITY
+            } else {
+                b
+            }
+        };
         let mut s = BoolScorer {
             must,
             should,
@@ -876,6 +1033,8 @@ impl<'a> BoolScorer<'a> {
             score: 0.0,
             should_on: vec![false; n],
             err: None,
+            bound,
+            done: false,
         };
         s.doc = s.find(0);
         Ok(s)
@@ -984,13 +1143,17 @@ impl DocScorer for BoolScorer<'_> {
         self.doc
     }
     fn next(&mut self) -> u32 {
-        if self.doc != NO_MORE {
+        if self.done {
+            self.doc = NO_MORE;
+        } else if self.doc != NO_MORE {
             self.doc = self.find(self.doc + 1);
         }
         self.doc
     }
     fn advance(&mut self, target: u32) -> u32 {
-        if self.doc < target {
+        if self.done && self.doc < target {
+            self.doc = NO_MORE;
+        } else if self.doc < target {
             self.doc = self.find(target);
         }
         self.doc
@@ -999,7 +1162,14 @@ impl DocScorer for BoolScorer<'_> {
         self.score
     }
     fn max_score(&self) -> f32 {
-        f32::INFINITY
+        self.bound
+    }
+    /// Nothing can score above the bound: once it is not competitive, the iteration ends after the current row
+    /// (a later row with an equal score loses the tie).
+    fn set_min_competitive(&mut self, thr: f32) {
+        if thr >= self.bound {
+            self.done = true;
+        }
     }
     fn cost(&self) -> u64 {
         match &self.lead {
@@ -1049,6 +1219,7 @@ fn estimate(b: &Bound, rows: u32) -> super::clause::Est {
                 Est::bound(es.iter().sum::<u64>().min(rows as u64))
             }
         }
+        Bound::Codes { docs, .. } => Est::exact(docs.len()),
         Bound::Bool { .. } => Est::bound(rows as u64),
     }
 }
@@ -1184,6 +1355,86 @@ fn live_df(t: &TermDocs, dels: Option<&RoaringBitmap>) -> EsResult<u64> {
     Ok(df - dead)
 }
 
+/// The live matches of a `bool` whose scoring clauses are all constant-score, counted from the clauses' rows
+/// (`must` and filters intersected, at least one `should` when one is required, no `must_not`), so that the
+/// scorer need not visit every match to count it (and may stop at its score bound); `None` for any other
+/// shape (several required `should` clauses among them).
+fn const_bool_count(b: &Bound, dels: Option<&RoaringBitmap>) -> EsResult<Option<u64>> {
+    let Bound::Bool {
+        must,
+        should,
+        filter,
+        must_not,
+        min_should,
+        rows,
+        ..
+    } = b
+    else {
+        return Ok(None);
+    };
+    let mut req: Vec<&dyn Clause> = Vec::with_capacity(must.len() + filter.len());
+    for p in must {
+        match p {
+            BPart::Const(c, _) => req.push(&**c),
+            BPart::Scored(_) => return Ok(None),
+        }
+    }
+    let mut opt: Vec<&dyn Clause> = Vec::with_capacity(should.len());
+    for p in should {
+        match p {
+            BPart::Const(c, _) => opt.push(&**c),
+            BPart::Scored(_) => return Ok(None),
+        }
+    }
+    if *min_should > 1 || (*min_should == 1 && opt.is_empty()) {
+        return Ok(None);
+    }
+    req.extend(filter.iter().map(|c| &**c));
+    let mut base: Option<RoaringBitmap> = None;
+    for c in req {
+        let r = c.bitmap(None)?;
+        let x = match base.take() {
+            None => r,
+            Some(mut x) => {
+                x &= &r;
+                x
+            }
+        };
+        if x.is_empty() {
+            return Ok(Some(0));
+        }
+        base = Some(x);
+    }
+    if *min_should == 1 {
+        let mut any = RoaringBitmap::new();
+        for c in opt {
+            any |= c.bitmap(None)?;
+        }
+        base = Some(match base.take() {
+            None => any,
+            Some(mut x) => {
+                x &= &any;
+                x
+            }
+        });
+    }
+    let mut base = base.unwrap_or_else(|| {
+        let mut all = RoaringBitmap::new();
+        all.insert_range(0..*rows);
+        all
+    });
+    for c in must_not {
+        if base.is_empty() {
+            break;
+        }
+        base -= c.bitmap(None)?;
+    }
+    if let Some(d) = dels {
+        base -= d;
+    }
+    Ok(Some(base.len()))
+}
+
 /// The `k` best hits of a shard by `_score` (then doc) for a query the shard plan covers, with the total
 /// counted up to `track_total_hits` and the best score; `None`: the query is not covered (legacy path).
 /// A failing request also takes the other path: the plan compiles and scores the clauses of a `bool` in its
@@ -1231,6 +1482,14 @@ fn scored_topk_run(
                     Some(t) => live_df(t, dels)?,
                     None => 0,
                 };
+                counting = false;
+            } else if let Some(n) = match cap {
+                // only when the cap leaves every row of the segment to count: else the scorer counts up to the
+                // cap and then stops at its score bound, without the clauses' whole row sets
+                Some(c) if c.saturating_sub(total) >= st.seg.rows as u64 => const_bool_count(b, dels)?,
+                _ => None,
+            } {
+                total += n;
                 counting = false;
             }
         }
