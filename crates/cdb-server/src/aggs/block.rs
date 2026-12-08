@@ -1595,22 +1595,6 @@ impl Acc {
                 init,
             } => {
                 r.load(b)?;
-                if r.meta(b).null_count == 0 {
-                    // every row has a value: `met_add` without the option, per bucket in row order
-                    for (k, &i) in rows.iter().enumerate() {
-                        let o = ords[k];
-                        if o == NONE {
-                            continue;
-                        }
-                        let oi = o as usize;
-                        if !init[oi] {
-                            mets[oi] = carry(o)?;
-                            init[oi] = true;
-                        }
-                        met_add_run(&mut mets[oi], *kind, &r.f, std::slice::from_ref(&i));
-                    }
-                    return Ok(());
-                }
                 for (k, &i) in rows.iter().enumerate() {
                     let o = ords[k];
                     if o == NONE {
