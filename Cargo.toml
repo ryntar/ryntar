@@ -5,6 +5,7 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
+license = "AGPL-3.0-only"
 
 [workspace.dependencies]
 cdb-common = { path = "crates/cdb-common" }

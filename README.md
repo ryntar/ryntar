@@ -66,3 +66,17 @@ cargo build --release -p cdb-cli && target/release/ryntar help
 | `cdb-engine` | expressions, scanning, top-N, aggregations, tables, sharding, replication |
 | `cdb-cli` | the `ryntar` binary: `config`, `serve`, `gen`, `compact`, `bench` |
 | `cdb-server` | the `ryntar-server` binary: Elasticsearch REST API on top of the core |
+
+## License
+
+ryntar is licensed under the [GNU Affero General Public License v3.0](LICENSE) (`AGPL-3.0-only`). You may use,
+modify and redistribute it; if you distribute a modified version or run it as a network service, you must make
+your changes available under the same license. Commercial licenses under other terms are available from the
+author.
+
+Third-party material and its terms: [NOTICE](NOTICE), [THIRD-PARTY.md](THIRD-PARTY.md).
+
+**Name.** "ryntar" is the name of this project. Forks and modified versions must use a different name and must
+not suggest that they are the original project or endorsed by it.
+
+Elasticsearch is a trademark of Elasticsearch B.V.; ryntar is not affiliated with or endorsed by Elastic.

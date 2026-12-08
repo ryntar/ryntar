@@ -1,0 +1,47 @@
+ryntar
+Copyright (C) 2026 Daniiar Nurmanbetov
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU Affero General Public License as published by the Free
+Software Foundation, version 3 (see LICENSE).
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+PARTICULAR PURPOSE. See the GNU Affero General Public License for more details.
+
+Commercial licences under other terms are available from the copyright holder.
+
+"ryntar" is the name of this project. Modified versions that are distributed or
+offered as a service must not use the name "ryntar" in a way that suggests they
+are the original project or endorsed by it.
+
+---------------------------------------------------------------------------
+Third-party material
+---------------------------------------------------------------------------
+
+This product includes material from other projects. The full list with files,
+origins and terms, and the notices those projects require, is in
+THIRD-PARTY.md. In short:
+
+- Apache Lucene 10.5.2 (Apache License 2.0): ports of SloppyMath,
+  GreekStemmer, BrazilianStemmer; kuromoji, nori and smartcn dictionaries;
+  stop word lists.
+  Apache Lucene, Copyright 2001-2025 The Apache Software Foundation.
+  This product includes software developed at The Apache Software Foundation
+  (http://www.apache.org/).
+  The SmartChineseAnalyzer source code (smartcn) was provided by Xiaoping Gao
+  and copyright 2009 by www.imdict.net.
+- mecab-ipadic-2.7.0-20070801 (NAIST / ICOT notice in THIRD-PARTY.md) and
+  mecab-ko-dic-2.1.1-20180720 (Apache License 2.0), via Lucene.
+- Snowball 2.2.0 generated stemmers (BSD 3-Clause), Copyright (c) 2001
+  Dr Martin Porter, (c) 2004-2005 Richard Boulton, (c) 2013 Yoshiki
+  Shibukawa, (c) 2006-2019 Olly Betts.
+- Stop word lists by Jacques Savoy (BSD).
+- HyperLogLog++ tables as shipped in Elasticsearch 9.5.7 (Apache License 2.0).
+- Unicode Character Database and ICU4X data (Unicode License).
+- OpenJDK break-iterator data files under crates/cdb-server/data/jdk/
+  (GNU General Public License version 2 with the Classpath Exception),
+  shipped unmodified; source: the OpenJDK repository.
+
+Elasticsearch is a trademark of Elasticsearch B.V. ryntar is not affiliated
+with or endorsed by Elastic.

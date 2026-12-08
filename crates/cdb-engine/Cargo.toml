@@ -1,4 +1,5 @@
 [package]
+license.workspace = true
 name = "cdb-engine"
 version.workspace = true
 edition.workspace = true
