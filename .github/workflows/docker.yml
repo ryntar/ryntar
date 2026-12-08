@@ -1,14 +1,30 @@
 name: docker
 
 # Publishes the Alpine image to Docker Hub (ryntar/ryntar):
-#   * main, after the `ci` workflow passed  -> :latest, :sha-<short>
-#   * tag vX.Y.Z                           -> :X.Y.Z, :X.Y
-#   * manual run (workflow_dispatch)       -> :sha-<short>
-# Requires repository secrets DOCKERHUB_USERNAME and DOCKERHUB_TOKEN (Docker Hub access token).
-# Runs only when started by hand: the automatic triggers (after ci on main, on version tags) are off together with
-# ci.yml's, to save the Actions allowance.
+#   * tag vX.Y.Z pushed                     -> :X.Y.Z, :X.Y, :latest
+#   * manual run with input `version`       -> :<version>, :<major.minor>, :latest (when `latest` is on), :sha-<short>
+#   * manual run without `version`          -> :sha-<short>
+# A manual run builds the branch picked in "Use workflow from", or input `ref` when given. To publish a released
+# version: run from main with ref = v0.1.0 and version = 0.1.0.
+# Requires repository secrets DOCKERHUB_USERNAME and DOCKERHUB_TOKEN (Docker Hub access token with write access).
+# No run after every push to main: that is off together with ci.yml's triggers, to save the Actions allowance.
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Version tag to publish, X.Y.Z without the leading v (empty: only sha-<short>)"
+        required: false
+        default: ""
+      ref:
+        description: "Branch, tag or commit to build (empty: the one picked in 'Use workflow from'); for a release: v0.1.0"
+        required: false
+        default: ""
+      latest:
+        description: "Also move :latest to this image"
+        type: boolean
+        default: true
+  push:
+    tags: ["v*.*.*"]
 
 concurrency:
   group: docker-${{ github.ref }}
@@ -16,28 +32,41 @@ concurrency:
 
 jobs:
   image:
-    if: github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@v4
         with:
-          # for workflow_run, build exactly the commit that passed CI
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          ref: ${{ inputs.ref || github.ref }}
 
       - id: sha
         run: echo "short=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Check the version input
+        if: inputs.version != ''
+        run: |
+          echo "${{ inputs.version }}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "version must look like 0.1.0"; exit 1; }
+
+      - name: Check the Docker Hub secrets
+        env:
+          U: ${{ secrets.DOCKERHUB_USERNAME }}
+          T: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          [ -n "$U" ] && [ -n "$T" ] || { echo "::error::Set repository secrets DOCKERHUB_USERNAME and DOCKERHUB_TOKEN (Settings > Secrets and variables > Actions)"; exit 1; }
 
       - id: meta
         uses: docker/metadata-action@v5
         with:
           images: ryntar/ryntar
+          flavor: latest=false
           tags: |
-            type=raw,value=latest,enable=${{ github.event_name == 'workflow_run' }}
-            type=raw,value=sha-${{ steps.sha.outputs.short }},enable=${{ github.event_name != 'push' }}
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=sha-${{ steps.sha.outputs.short }},enable=${{ github.event_name == 'workflow_dispatch' }}
+            type=semver,pattern={{version}},enable=${{ github.event_name == 'push' }}
+            type=semver,pattern={{major}}.{{minor}},enable=${{ github.event_name == 'push' }}
+            type=semver,pattern={{version}},value=${{ inputs.version }},enable=${{ inputs.version != '' }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ inputs.version }},enable=${{ inputs.version != '' }}
+            type=raw,value=latest,enable=${{ github.event_name == 'push' || (inputs.version != '' && inputs.latest) }}
 
       - uses: docker/setup-buildx-action@v3
 
