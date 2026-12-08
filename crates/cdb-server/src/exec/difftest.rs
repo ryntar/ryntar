@@ -249,6 +249,37 @@ fn check_seg(
         }
         assert_eq!(live_matches(&*c, st, Some(&Within::Rows(a..b))).expect("live"), lw, "live window\n{}", ctx());
     }
+    // row-window scans (`window::Matches`, whose small leads are materialized lazily): the first live rows at or
+    // after a start row and the count, twice over one `Matches` (the second scan reads what the first kept)
+    {
+        use super::window::{Count, Matches};
+        let n = res.docs.len();
+        let m = Matches::new(vec![&*c], st).expect("matches");
+        for _ in 0..2 {
+            let from = r.below(rows as u64 + 1) as u32;
+            let need = r.below(20) as usize;
+            let count = match r.below(3) {
+                0 => Count::Skip,
+                1 => Count::Upto(r.below(n + 2)),
+                _ => Count::Exact,
+            };
+            let sc = m.scan(from, need, count).expect("scan");
+            let want: Vec<u32> = res.docs.range(from..).take(need).collect();
+            assert_eq!(sc.rows, want, "scan from {from} need {need} {count:?}\n{}", ctx());
+            match count {
+                Count::Exact => assert_eq!(sc.counted, n, "scan count\n{}", ctx()),
+                Count::Upto(l) => {
+                    assert_eq!(sc.over, n > l, "scan over {l}\n{}", ctx());
+                    if !sc.over {
+                        assert_eq!(sc.counted, n, "scan count up to {l}\n{}", ctx());
+                    }
+                }
+                Count::Skip => {}
+            }
+        }
+        assert_eq!(m.any().expect("any"), n > 0, "any\n{}", ctx());
+        assert_eq!(m.all().expect("all"), res.docs, "all\n{}", ctx());
+    }
     // candidate sets
     for _ in 0..3 {
         let s = random_set(r, rows, &full, st.deletes.as_deref());

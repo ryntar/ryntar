@@ -75,8 +75,17 @@ impl<'a> PhraseScorer<'a> {
                     return NO_MORE;
                 }
             }
-            let refs: Vec<&[u32]> = self.pos.iter().map(|p| p.as_slice()).collect();
-            let fr = crate::query::phrase_freq(&refs, self.offs, self.slop);
+            let fr = if self.pos.len() <= 8 {
+                // (no allocation per candidate for the usual short phrase)
+                let mut refs: [&[u32]; 8] = [&[]; 8];
+                for (r, p) in refs.iter_mut().zip(&self.pos) {
+                    *r = p.as_slice();
+                }
+                crate::query::phrase_freq(&refs[..self.pos.len()], self.offs, self.slop)
+            } else {
+                let refs: Vec<&[u32]> = self.pos.iter().map(|p| p.as_slice()).collect();
+                crate::query::phrase_freq(&refs, self.offs, self.slop)
+            };
             if fr > 0.0 {
                 self.freq = fr;
                 return target;

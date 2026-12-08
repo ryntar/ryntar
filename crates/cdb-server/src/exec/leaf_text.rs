@@ -232,26 +232,36 @@ impl<'a> TermScorer<'a> {
     /// Moves from the current document past the blocks whose bound is not above the threshold.
     #[inline]
     fn skip_blocks(&mut self) -> u32 {
-        let Some(thr) = self.thr else { return self.c.doc() };
-        loop {
-            let d = self.c.doc();
-            if d == NO_MORE {
-                return d;
-            }
-            let b = self.c.block();
-            if b == self.checked_block {
-                return d;
-            }
-            let (last, mf, mn) = self.c.block_info(b);
-            if self.sim.score(mf as f32, mn) > thr {
-                self.checked_block = b;
-                return d;
-            }
-            if last >= NO_MORE - 1 {
-                return self.c.advance(NO_MORE);
-            }
-            self.c.advance(last + 1);
+        let d = self.c.doc();
+        if self.thr.is_none() || d == NO_MORE || self.c.block() == self.checked_block {
+            return d;
         }
+        self.jump_from(self.c.block())
+    }
+
+    /// Moves to the first document of the first block `>= k` whose bound is above the threshold (the bounds
+    /// are read from the skip table: the blocks passed over are not decoded); `k` is the cursor's block or a
+    /// later one.
+    fn jump_from(&mut self, mut k: usize) -> u32 {
+        let Some(thr) = self.thr else { return self.c.doc() };
+        let nb = self.c.blocks();
+        while k < nb {
+            let (_, mf, mn) = self.c.block_info(k);
+            if self.sim.score(mf as f32, mn) > thr {
+                break;
+            }
+            k += 1;
+        }
+        if k >= nb {
+            return self.c.advance(NO_MORE);
+        }
+        if k > self.c.block() {
+            // the first document of block `k` is the one after the last of block `k - 1`
+            let (prev_last, _, _) = self.c.block_info(k - 1);
+            self.c.advance(prev_last + 1);
+        }
+        self.checked_block = k;
+        self.c.doc()
     }
 }
 
@@ -263,6 +273,10 @@ impl DocScorer for TermScorer<'_> {
 
     #[inline]
     fn next(&mut self) -> u32 {
+        if self.thr.is_some() && self.c.last_in_block() {
+            // (the next block is not decoded unless its bound is above the threshold)
+            return self.jump_from(self.c.block() + 1);
+        }
         self.c.next();
         self.skip_blocks()
     }
@@ -300,6 +314,89 @@ impl DocScorer for TermScorer<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A term in every row of 5000 (40 blocks) with frequencies and lengths that vary in runs, so that some
+    /// blocks are below a threshold and others above.
+    fn field() -> Arc<TextField> {
+        let reg = crate::analysis::Registry::from_settings(&serde_json::json!({})).unwrap();
+        let m =
+            crate::mapping::Mapping::from_json(&serde_json::json!({"properties": {"t": {"type": "text"}}})).unwrap();
+        let f = m.get("t").unwrap().clone();
+        let n = 5000u32;
+        let rows: Vec<Option<Vec<String>>> = (0..n)
+            .map(|r| {
+                let run = r / 300;
+                let freq = if run % 3 == 0 { 1 } else { 1 + (r * 7 + run) % 6 };
+                let filler = (r * 13 + run * 5) % 40;
+                let mut words: Vec<String> = (0..freq).map(|_| "zq".to_string()).collect();
+                words.extend((0..filler).map(|i| format!("w{}", i % 9)));
+                Some(vec![words.join(" ")])
+            })
+            .collect();
+        let st: Arc<dyn cdb_format::storage::Storage> = Arc::new(cdb_format::storage::MemStorage::new());
+        let get = |r: u32| -> EsResult<Option<Vec<String>>> { Ok(rows[r as usize].clone()) };
+        TextField::build_to(&f, &reg, n, &get, &st, "t").unwrap();
+        Arc::new(TextField::open(st, "t").unwrap())
+    }
+
+    #[test]
+    fn block_skipping_keeps_every_competitive_document() {
+        let tf = field();
+        let t = TermDocs::open(tf.clone(), "zq").unwrap().unwrap();
+        assert!(t.cursor().unwrap().blocks() > 30);
+        let sim = Bm25::new(1.0, 1.3, tf.doc_count, tf.sum_ttf);
+        let mut all = Vec::new();
+        let mut s = TermScorer::new(&t, &sim).unwrap();
+        while s.doc() != NO_MORE {
+            all.push((s.doc(), s.score()));
+            s.next();
+        }
+        s.status().unwrap();
+        assert_eq!(all.len(), 5000);
+        let mut scores: Vec<f32> = all.iter().map(|x| x.1).collect();
+        scores.sort_by(f32::total_cmp);
+        for q in [0usize, 100, 2500, 4000, 4990, 4999] {
+            let thr = scores[q];
+            let want: Vec<(u32, f32)> = all.iter().copied().filter(|x| x.1 > thr).collect();
+            // by `next`, the threshold known from the start
+            let mut s = TermScorer::new(&t, &sim).unwrap();
+            s.set_min_competitive(thr);
+            let mut got = Vec::new();
+            let mut d = s.advance(0);
+            let mut visited = 0;
+            while d != NO_MORE {
+                visited += 1;
+                let sc = s.score();
+                if sc > thr {
+                    got.push((d, sc));
+                }
+                d = s.next();
+            }
+            s.status().unwrap();
+            assert_eq!(got, want, "threshold {thr}");
+            if q >= 4000 {
+                assert!(visited < 5000, "nothing skipped at {thr}");
+            }
+            // by `advance` in steps
+            for step in [1u32, 7, 129, 1000] {
+                let mut s = TermScorer::new(&t, &sim).unwrap();
+                s.set_min_competitive(thr);
+                let mut target = 0u32;
+                loop {
+                    let d = s.advance(target);
+                    // no competitive document is passed over
+                    let first = want.iter().find(|x| x.0 >= target).map_or(NO_MORE, |x| x.0);
+                    assert!(d <= first, "threshold {thr} step {step} target {target}: {d} past {first}");
+                    if d == NO_MORE {
+                        break;
+                    }
+                    assert_eq!(s.score().to_bits(), all[d as usize].1.to_bits());
+                    target = d + step;
+                }
+                s.status().unwrap();
+            }
+        }
+    }
 
     #[test]
     fn sorted_bitmaps_agree_with_the_rows() {

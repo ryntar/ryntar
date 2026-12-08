@@ -5606,21 +5606,32 @@ mod tests {
 
 /// Cache of built segment structures (decoded columns, text indices): own memory quota,
 /// LRU eviction, one build per key — other threads wait for the finished result (ADR-0030).
+///
+/// A hit takes the map's lock shared and stamps the entry with a tick of its own atomic counter, so the
+/// lookups of the parallel shard tasks of one request (several per segment and field) do not queue on one
+/// mutex; inserting, growing, evicting and purging take it exclusively.
 pub struct StructCache {
-    map: Mutex<(
-        HashMap<(u64, u8, u32), (Arc<dyn std::any::Any + Send + Sync>, usize, u64)>,
-        usize,
-        u64,
-    )>,
-    building: Mutex<HashMap<(u64, u8, u32), Arc<Mutex<()>>>>,
+    map: RwLock<(HashMap<StructKey, StructEntry>, usize)>,
+    tick: AtomicU64,
+    building: Mutex<HashMap<StructKey, Arc<Mutex<()>>>>,
     pub cap: std::sync::atomic::AtomicUsize,
     pub hits: AtomicU64,
     pub misses: AtomicU64,
     pub evictions: AtomicU64,
 }
 
+type StructKey = (u64, u8, u32);
+
+/// A cached structure, its size in bytes and the tick of its last use.
+struct StructEntry {
+    v: Arc<dyn std::any::Any + Send + Sync>,
+    w: usize,
+    used: AtomicU64,
+}
+
 pub static STRUCTS: std::sync::LazyLock<StructCache> = std::sync::LazyLock::new(|| StructCache {
-    map: Mutex::new((HashMap::new(), 0, 0)),
+    map: RwLock::new((HashMap::new(), 0)),
+    tick: AtomicU64::new(0),
     building: Mutex::new(HashMap::new()),
     cap: std::sync::atomic::AtomicUsize::new(1 << 30),
     hits: AtomicU64::new(0),
@@ -5629,18 +5640,21 @@ pub static STRUCTS: std::sync::LazyLock<StructCache> = std::sync::LazyLock::new(
 });
 
 impl StructCache {
-    pub fn get<T: std::any::Any + Send + Sync>(&self, k: (u64, u8, u32)) -> Option<Arc<T>> {
-        let mut g = self.map.lock().unwrap_or_else(|p| p.into_inner());
-        g.2 += 1;
-        let t = g.2;
-        let e = g.0.get_mut(&k)?;
-        e.2 = t;
-        e.0.clone().downcast::<T>().ok()
+    #[inline]
+    fn next_tick(&self) -> u64 {
+        self.tick.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    pub fn get<T: std::any::Any + Send + Sync>(&self, k: StructKey) -> Option<Arc<T>> {
+        let g = self.map.read().unwrap_or_else(|p| p.into_inner());
+        let e = g.0.get(&k)?;
+        e.used.store(self.next_tick(), Ordering::Relaxed);
+        e.v.clone().downcast::<T>().ok()
     }
 
     pub fn get_or_build<T: std::any::Any + Send + Sync>(
         &self,
-        k: (u64, u8, u32),
+        k: StructKey,
         f: impl FnOnce() -> EsResult<(T, usize)>,
     ) -> EsResult<Arc<T>> {
         if let Some(v) = self.get::<T>(k) {
@@ -5667,12 +5681,11 @@ impl StructCache {
         let (v, w) = built?;
         let v = Arc::new(v);
         {
-            let mut g = self.map.lock().unwrap_or_else(|p| p.into_inner());
-            g.2 += 1;
-            let t = g.2;
+            let mut g = self.map.write().unwrap_or_else(|p| p.into_inner());
+            let used = AtomicU64::new(self.next_tick());
             g.1 += w;
-            if let Some(old) = g.0.insert(k, (v.clone(), w, t)) {
-                g.1 -= old.1;
+            if let Some(old) = g.0.insert(k, StructEntry { v: v.clone(), w, used }) {
+                g.1 -= old.w;
             }
             let cap = self.cap.load(Ordering::Relaxed);
             self.evict(&mut g, cap, k);
@@ -5682,33 +5695,29 @@ impl StructCache {
     }
 
     /// Evicts the least recently used entries but `keep` while the cache holds more than `cap` bytes.
-    #[allow(clippy::type_complexity)]
-    fn evict(
-        &self,
-        g: &mut (
-            HashMap<(u64, u8, u32), (Arc<dyn std::any::Any + Send + Sync>, usize, u64)>,
-            usize,
-            u64,
-        ),
-        cap: usize,
-        keep: (u64, u8, u32),
-    ) {
+    fn evict(&self, g: &mut (HashMap<StructKey, StructEntry>, usize), cap: usize, keep: StructKey) {
         while g.1 > cap && g.0.len() > 1 {
-            let Some(victim) = g.0.iter().filter(|e| *e.0 != keep).min_by_key(|e| e.1 .2).map(|e| *e.0) else {
+            let Some(victim) = g
+                .0
+                .iter()
+                .filter(|e| *e.0 != keep)
+                .min_by_key(|e| e.1.used.load(Ordering::Relaxed))
+                .map(|e| *e.0)
+            else {
                 break;
             };
             if let Some(old) = g.0.remove(&victim) {
-                g.1 -= old.1;
+                g.1 -= old.w;
                 self.evictions.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
 
     /// An entry has grown by `n` bytes since it was built (a lazy index loaded more of itself).
-    pub fn grow(&self, k: (u64, u8, u32), n: usize) {
-        let mut g = self.map.lock().unwrap_or_else(|p| p.into_inner());
+    pub fn grow(&self, k: StructKey, n: usize) {
+        let mut g = self.map.write().unwrap_or_else(|p| p.into_inner());
         let Some(e) = g.0.get_mut(&k) else { return };
-        e.1 += n;
+        e.w += n;
         g.1 += n;
         let cap = self.cap.load(Ordering::Relaxed);
         self.evict(&mut g, cap, k);
@@ -5723,17 +5732,17 @@ impl StructCache {
     }
 
     pub fn purge(&self, file: u64) {
-        let mut g = self.map.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self.map.write().unwrap_or_else(|p| p.into_inner());
         let keys: Vec<_> = g.0.keys().filter(|k| k.0 == file).copied().collect();
         for k in keys {
             if let Some(old) = g.0.remove(&k) {
-                g.1 -= old.1;
+                g.1 -= old.w;
             }
         }
     }
 
     pub fn stats(&self) -> (usize, usize, u64, u64, u64) {
-        let g = self.map.lock().unwrap_or_else(|p| p.into_inner());
+        let g = self.map.read().unwrap_or_else(|p| p.into_inner());
         (
             g.0.len(),
             g.1,

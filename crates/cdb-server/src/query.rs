@@ -1841,6 +1841,10 @@ pub struct ShardCtx<'a> {
     /// (column, value) → (doc frequency, docs with the field, values of the field) of a keyword term over
     /// the whole shard: computed once per request, not once per segment
     kw_stats: std::sync::Mutex<HashMap<(u32, Box<str>), (u64, u64, u64)>>,
+    /// (segment file id, column) → the segment's text index of the field, as the structure cache gave it:
+    /// the BM25 statistics and the scorers of one request ask for it several times per segment, and the
+    /// structure cache is shared by every thread of the server
+    text_fields: std::sync::Mutex<HashMap<(u64, u32), Arc<TextField>>>,
     /// Expansions of fuzzy and prefix terms over the shard dictionary, by a key describing the expansion:
     /// (term, weight) list and the blended document frequency. Built once per request — every segment of the
     /// shard reuses it.
@@ -2155,6 +2159,7 @@ impl<'a> ShardCtx<'a> {
             mapping,
             scores,
             kw_stats: std::sync::Mutex::new(HashMap::new()),
+            text_fields: std::sync::Mutex::new(HashMap::new()),
             expansions: std::sync::Mutex::new(HashMap::new()),
             expanded: std::sync::Mutex::new(HashMap::new()),
             knn: Default::default(),
@@ -3294,8 +3299,8 @@ impl<'a> ShardCtx<'a> {
         };
         // a keyword has no norms (every document counts as one term long), but the average length is that
         // of the field: its values per document
-        let sim = self.bm25(boost, idf(df, dc), dc, values);
-        Ok(sim.score(1.0, 1))
+        let plain = self.index.name.starts_with(crate::percolate::TEMP_PREFIX);
+        Ok(Bm25::score_once(boost, idf(df, dc), dc, values, plain, 1.0, 1))
     }
 
     fn keyword_term_stats(
@@ -3385,10 +3390,23 @@ impl<'a> ShardCtx<'a> {
         Ok(v)
     }
 
+    /// `st.seg.text_field(f, ..)`, kept for the rest of the request.
+    pub(crate) fn seg_text_field(&self, st: &SegState, f: &FieldDef) -> EsResult<Arc<TextField>> {
+        let key = (st.seg.reader.file_id(), f.col);
+        if let Some(tf) = self.text_fields.lock().ok().and_then(|m| m.get(&key).cloned()) {
+            return Ok(tf);
+        }
+        let tf = st.seg.text_field(f, &self.index.analyzers)?;
+        if let Ok(mut m) = self.text_fields.lock() {
+            m.insert(key, tf.clone());
+        }
+        Ok(tf)
+    }
+
     fn local_field_stats(&self, f: &FieldDef) -> EsResult<(u64, u64)> {
         let (mut dc, mut ttf) = (0, 0);
         for st in self.stat_segments_of(f).iter() {
-            let tf = st.seg.text_field(f, &self.index.analyzers)?;
+            let tf = self.seg_text_field(st, f)?;
             dc += tf.doc_count;
             ttf += tf.sum_ttf;
         }
@@ -3396,10 +3414,22 @@ impl<'a> ShardCtx<'a> {
     }
 
     pub(crate) fn doc_freq(&self, f: &FieldDef, term: &str) -> EsResult<u64> {
+        self.doc_freq_keep(f, term, None)
+    }
+
+    /// [`ShardCtx::doc_freq`]; when the frequency is counted from the segments here, `keep` receives each
+    /// statistics segment's dictionary entry of the term by the segment's file id (the scorers bind to the same
+    /// entries instead of looking the term up again).
+    pub(crate) fn doc_freq_keep(
+        &self,
+        f: &FieldDef,
+        term: &str,
+        keep: Option<&mut Vec<(u64, Option<crate::textfmt::TermInfo>)>>,
+    ) -> EsResult<u64> {
         if let Some(v) = self.dfs_stats.as_ref().and_then(|d| d.terms.get(&f.path)?.get(term)) {
             return Ok(*v);
         }
-        let v = self.local_doc_freq(f, term)?;
+        let v = self.local_doc_freq(f, term, keep)?;
         if let Some(c) = &self.dfs_collect {
             if let Ok(mut c) = c.lock() {
                 c.terms.entry(f.path.clone()).or_default().insert(term.to_string(), v);
@@ -3408,11 +3438,20 @@ impl<'a> ShardCtx<'a> {
         Ok(v)
     }
 
-    fn local_doc_freq(&self, f: &FieldDef, term: &str) -> EsResult<u64> {
+    fn local_doc_freq(
+        &self,
+        f: &FieldDef,
+        term: &str,
+        mut keep: Option<&mut Vec<(u64, Option<crate::textfmt::TermInfo>)>>,
+    ) -> EsResult<u64> {
         let mut df = 0;
         for st in self.stat_segments_of(f).iter() {
-            let tf = st.seg.text_field(f, &self.index.analyzers)?;
-            df += tf.find_df(term)?.map_or(0, |x| x.1);
+            let tf = self.seg_text_field(st, f)?;
+            let ti = tf.term_info(term)?;
+            df += ti.map_or(0, |x| x.df as u64);
+            if let Some(k) = keep.as_deref_mut() {
+                k.push((st.seg.reader.file_id(), ti));
+            }
         }
         Ok(df)
     }
