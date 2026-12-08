@@ -1502,6 +1502,10 @@ impl Acc {
                 }
                 r.load(b)?;
                 let m = &mut mets[oi];
+                if r.meta(b).null_count == 0 {
+                    met_add_run(m, *kind, &r.f, rows);
+                    return Ok(());
+                }
                 for &i in rows {
                     let v = if r.ok(i) { Some(r.f[i as usize]) } else { *missing };
                     met_add(m, *kind, v);
@@ -2490,6 +2494,10 @@ fn leaf_into(acc: &mut Acc, s: &mut St, b: usize, sel: Sel) -> EsResult<()> {
                 return Ok(());
             }
             r.load(b)?;
+            if r.meta(b).null_count == 0 {
+                met_add_run(m, *kind, &r.f, sel.rows);
+                return Ok(());
+            }
             for &i in sel.rows {
                 let v = if r.ok(i) { Some(r.f[i as usize]) } else { *missing };
                 met_add(m, *kind, v);

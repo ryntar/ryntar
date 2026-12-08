@@ -3567,6 +3567,89 @@ fn met_add(m: &mut Met, kind: MetricKind, v: Option<f64>) {
     }
 }
 
+/// `met_add` of the values `vals[i]` for `i` in `rows`, in that order (every row has a value): the same
+/// arithmetic with the compensated sum kept in locals.
+#[inline]
+pub(crate) fn met_add_run(m: &mut Met, kind: MetricKind, vals: &[f64], rows: &[u32]) {
+    m.count += rows.len() as u64;
+    if kind == MetricKind::ValueCount {
+        return;
+    }
+    let (mut value, mut delta) = (m.sum.value, m.sum.delta);
+    let (mut lo, mut hi) = (m.min, m.max);
+    for &i in rows {
+        let v = vals[i as usize];
+        // `Kahan::add`
+        if !v.is_finite() {
+            value += v;
+        }
+        if value.is_finite() {
+            let corrected = v + delta;
+            let updated = value + corrected;
+            delta = corrected - (updated - value);
+            value = updated;
+        }
+        lo = lo.min(v);
+        hi = hi.max(v);
+    }
+    m.sum.value = value;
+    m.sum.delta = delta;
+    m.min = lo;
+    m.max = hi;
+}
+
+/// `extended_stats` over the integers `vals` (rows of `rows` with a value in `valid`): the same state as
+/// `ExtMet::add` row by row with each value as a double. While every partial sum and sum of squares stays
+/// within ±2^53 (and every square is exact), each compensated addition of the row-by-row path is exact and
+/// its compensation stays 0; the exact totals added once are then the same numbers. Otherwise row by row.
+fn ext_add_ints(
+    m: &mut crate::aggmath::ExtMet,
+    vals: &[i64],
+    valid: Option<&cdb_codec::Bitmap>,
+    rows: impl Iterator<Item = u32> + Clone,
+) {
+    /// Below this magnitude every integer is a double, and sums of such integers are exact.
+    const EXACT: f64 = 9_007_199_254_740_992.0;
+    /// The largest magnitude whose square is at most 2^53.
+    const SQ_EXACT: i64 = 94_906_265;
+    let rows = rows.filter(|&r| (r as usize) < vals.len() && valid.is_none_or(|b| b.get(r as usize)));
+    let (mut cnt, mut sum, mut abs, mut sq) = (0u64, 0i128, 0i128, 0i128);
+    let (mut lo, mut hi) = (i64::MAX, i64::MIN);
+    let mut squares_exact = true;
+    for r in rows.clone() {
+        let v = vals[r as usize];
+        cnt += 1;
+        sum += v as i128;
+        abs += v.unsigned_abs() as i128;
+        squares_exact &= v.unsigned_abs() <= SQ_EXACT as u64;
+        sq += (v as i128) * (v as i128);
+        lo = lo.min(v);
+        hi = hi.max(v);
+    }
+    if cnt == 0 {
+        return;
+    }
+    let exact = squares_exact
+        && m.sum.delta == 0.0
+        && m.sum_sq.delta == 0.0
+        && m.sum.value.fract() == 0.0
+        && m.sum_sq.value.fract() == 0.0
+        && m.sum.value.abs() + abs as f64 <= EXACT
+        && m.sum_sq.value >= 0.0
+        && m.sum_sq.value + sq as f64 <= EXACT;
+    if !exact {
+        for r in rows {
+            m.add(vals[r as usize] as f64);
+        }
+        return;
+    }
+    m.count += cnt;
+    m.sum.add(sum as f64);
+    m.sum_sq.add(sq as f64);
+    m.min = m.min.min(lo as f64);
+    m.max = m.max.max(hi as f64);
+}
+
 /// Dense loop for a root aggregation if its shape is supported; otherwise false (general row-by-row path).
 fn fast_collect(d: &AggDef, p: &mut Prep, s: &mut St, docs: &RoaringBitmap, rows: u32) -> bool {
     // the dense loops read one value per row; a multi-valued column goes through the general path
@@ -3582,7 +3665,8 @@ fn fast_collect(d: &AggDef, p: &mut Prep, s: &mut St, docs: &RoaringBitmap, rows
     }
 }
 
-fn fast_inner<I: Iterator<Item = u32>>(d: &AggDef, p: &mut Prep, s: &mut St, it: I) -> bool {
+fn fast_inner<I: Iterator<Item = u32> + Clone>(d: &AggDef, p: &mut Prep, s: &mut St, it: I) -> bool {
+    let all_rows = it.clone();
     let mut it = Some(it);
     let mut rows_of = || it.take().into_iter().flatten();
     match (&d.kind, s) {
@@ -3598,6 +3682,35 @@ fn fast_inner<I: Iterator<Item = u32>>(d: &AggDef, p: &mut Prep, s: &mut St, it:
             }
             for row in rows_of() {
                 met_add(m, *kind, col.get(row as usize));
+            }
+            true
+        }
+        (Kind::ExtStats { missing: None, .. }, St::Ext(m)) if d.subs.is_empty() => {
+            match NumCol::of(p.dv.as_deref()) {
+                NumCol::None => false,
+                NumCol::I(vals, valid) => {
+                    ext_add_ints(m, vals, valid, all_rows);
+                    true
+                }
+                col @ NumCol::F(..) => {
+                    for row in rows_of() {
+                        if let Some(v) = col.get(row as usize) {
+                            m.add(v);
+                        }
+                    }
+                    true
+                }
+            }
+        }
+        (Kind::Percentiles { missing: None, .. }, St::Pct(dg)) if d.subs.is_empty() => {
+            let col = NumCol::of(p.dv.as_deref());
+            if matches!(col, NumCol::None) {
+                return false;
+            }
+            for row in rows_of() {
+                if let Some(v) = col.get(row as usize) {
+                    dg.add(v);
+                }
             }
             true
         }

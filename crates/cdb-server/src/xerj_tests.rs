@@ -434,6 +434,65 @@ fn multi_term_queries_on_keyword_are_native_and_equal_legacy() {
     }
 }
 
+/// The value of aggregation `name` in a response, under `filter` bucket `f` when given.
+fn agg_val<'a>(r: &'a J, f: Option<&str>, name: &str) -> &'a J {
+    match f {
+        Some(f) => &r["aggregations"][f][name],
+        None => &r["aggregations"][name],
+    }
+}
+
+#[test]
+fn stats_percentiles_and_cardinality_equal_the_row_by_row_collectors() {
+    // values whose squares (and sums) stay exact, then some that leave the exact range: both paths
+    for big in [false, true] {
+        let mut d = docs(400);
+        if big {
+            for (i, x) in d.iter_mut().enumerate() {
+                if i % 3 == 0 {
+                    x["latency_ms"] = json!(300_000_000i64 + i as i64 * 7919);
+                }
+                if i % 5 == 0 {
+                    x["latency_ms"] = json!(-(1i64 << 40) - i as i64);
+                }
+            }
+        }
+        d.push(json!({"status": "ok"}));
+        let s = setup(&d);
+        let metrics = json!({
+            "es": {"extended_stats": {"field": "latency_ms"}},
+            "esd": {"extended_stats": {"field": "cost_usd", "sigma": 1.5}},
+            "p": {"percentiles": {"field": "latency_ms", "percents": [1, 50, 95, 99.9]}},
+            "pd": {"percentiles": {"field": "cost_usd"}},
+            "pr": {"percentile_ranks": {"field": "latency_ms", "values": [200, 500, 1900]}},
+            "mad": {"median_absolute_deviation": {"field": "latency_ms"}},
+            "madd": {"median_absolute_deviation": {"field": "cost_usd", "compression": 50}},
+            "c": {"cardinality": {"field": "top_doc"}},
+            "cm": {"cardinality": {"field": "model"}},
+            "sum": {"sum": {"field": "cost_usd"}},
+            "st": {"stats": {"field": "cost_usd"}},
+        });
+        for q in [
+            json!({"match_all": {}}),
+            json!({"term": {"status": "ok"}}),
+            json!({"range": {"latency_ms": {"gte": 100}}}),
+        ] {
+            let mut aggs = metrics.clone();
+            // the same metrics below a filter that takes every row: collected row by row
+            aggs["all"] = json!({"filter": {"match_all": {}}, "aggs": metrics.clone()});
+            let r = search(&s, &json!({"size": 0, "query": q, "aggs": aggs}));
+            for name in metrics.as_object().unwrap().keys() {
+                assert_eq!(agg_val(&r, None, name), agg_val(&r, Some("all"), name), "{name} under {q}");
+            }
+            if q == json!({"match_all": {}}) {
+                let n = (1..d.len()).filter(|&i| d[i].get("latency_ms").is_some()).count();
+                assert_eq!(r["aggregations"]["es"]["count"], json!(n));
+                assert_eq!(r["aggregations"]["c"]["value"], json!(5));
+            }
+        }
+    }
+}
+
 #[test]
 fn dis_max_and_best_fields_over_constant_queries_equal_legacy() {
     let mut d = docs(300);
