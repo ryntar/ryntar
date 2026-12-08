@@ -300,3 +300,68 @@ fn global_aggregation_over_every_live_row() {
     assert_eq!(r["aggregations"]["all"]["doc_count"], json!(live(&|_| true)));
 }
 
+#[test]
+fn missing_and_filters_aggregations() {
+    let mut d = docs(3000);
+    d.push(json!({"status": "error"}));
+    d.push(json!({"cost_usd": 1.5}));
+    let s = setup(&d);
+    let live = |f: &dyn Fn(&J) -> bool| (1..d.len()).filter(|&i| f(&d[i])).count() as u64;
+    // missing: keyword, double, with sub-aggregations, under a query
+    for (field, q) in [
+        ("cost_usd", json!({"match_all": {}})),
+        ("model", json!({"match_all": {}})),
+        ("cost_usd", json!({"term": {"status": "ok"}})),
+        ("latency_ms", json!({"range": {"latency_ms": {"gte": 0}}})),
+        ("no_such_field", json!({"match_all": {}})),
+    ] {
+        let r = search(
+            &s,
+            &json!({"size": 0, "query": q, "aggs": {
+                "m": {"missing": {"field": field}},
+                "ms": {"missing": {"field": field}, "aggs": {"a": {"avg": {"field": "latency_ms"}}, "t": {"terms": {"field": "status"}}}},
+                "mv": {"missing": {"field": field, "missing": "x"}}
+            }}),
+        );
+        if q == json!({"match_all": {}}) {
+            let want = live(&|x| x.get(field).is_none());
+            assert_eq!(r["aggregations"]["m"]["doc_count"], json!(want), "{field}");
+            assert_eq!(r["aggregations"]["ms"]["doc_count"], json!(want), "{field}");
+        }
+        assert_eq!(r["aggregations"]["mv"]["doc_count"], json!(0));
+    }
+    // filters: counts only, with a sub-aggregation, anonymous, under a query
+    for q in [json!({"match_all": {}}), json!({"range": {"latency_ms": {"lte": 900}}})] {
+        let r = search(
+            &s,
+            &json!({"size": 0, "query": q, "aggs": {
+                "f": {"filters": {"filters": {"ok": {"term": {"status": "ok"}}, "err": {"term": {"status": "error"}},
+                    "none": {"term": {"status": "nope"}}}}},
+                "fs": {"filters": {"filters": [{"term": {"status": "ok"}}, {"range": {"latency_ms": {"lt": 300}}}]},
+                    "aggs": {"c": {"sum": {"field": "latency_ms"}}}},
+                "one": {"filter": {"term": {"model": "gpt-4o"}}}
+            }}),
+        );
+        if q == json!({"match_all": {}}) {
+            assert_eq!(r["aggregations"]["f"]["buckets"]["ok"]["doc_count"], json!(live(&|x| x["status"] == "ok")));
+            assert_eq!(r["aggregations"]["f"]["buckets"]["err"]["doc_count"], json!(live(&|x| x["status"] == "error")));
+            assert_eq!(r["aggregations"]["f"]["buckets"]["none"]["doc_count"], json!(0));
+            assert_eq!(r["aggregations"]["one"]["doc_count"], json!(live(&|x| x["model"] == "gpt-4o")));
+        }
+    }
+}
+
+#[test]
+fn missing_aggregation_on_multi_valued_and_partly_mapped_fields() {
+    let mut d = docs(50);
+    d.push(json!({"model": ["a", "b"], "status": "ok"}));
+    d.push(json!({"model": [], "status": "ok"}));
+    let s = setup(&d);
+    let r = search(&s, &json!({"size": 0, "aggs": {"m": {"missing": {"field": "model"}}}}));
+    assert_eq!(r["aggregations"]["m"]["doc_count"], json!(1));
+    let r = search(&s, &json!({"size": 0, "aggs": {"m": {"missing": {"field": "cost_usd"}}}}));
+    assert_eq!(
+        r["aggregations"]["m"]["doc_count"],
+        json!((1..d.len()).filter(|&i| d[i].get("cost_usd").is_none()).count())
+    );
+}
