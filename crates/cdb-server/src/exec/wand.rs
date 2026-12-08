@@ -339,7 +339,7 @@ pub(crate) fn bind(ctx: &ShardCtx, st: &SegState, n: &Node) -> EsResult<Option<B
     Ok(Some(match n {
         Node::Nothing => Bound::Nothing,
         Node::Term { f, term, sim, pre } => {
-            let tf = st.seg.text_field(f, &ctx.index.analyzers)?;
+            let tf = ctx.seg_text_field(st, f)?;
             Bound::Term {
                 t: term_docs(tf, term, pre, st.seg.reader.file_id())?,
                 sim: sim.clone(),
@@ -353,7 +353,7 @@ pub(crate) fn bind(ctx: &ShardCtx, st: &SegState, n: &Node) -> EsResult<Option<B
             sim,
             pre,
         } => {
-            let tf = st.seg.text_field(f, &ctx.index.analyzers)?;
+            let tf = ctx.seg_text_field(st, f)?;
             let file = st.seg.reader.file_id();
             let mut ts = Vec::with_capacity(terms.len());
             for (i, t) in terms.iter().enumerate() {

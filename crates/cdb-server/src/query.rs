@@ -1837,6 +1837,10 @@ pub struct ShardCtx<'a> {
     /// (column, value) → (doc frequency, docs with the field, values of the field) of a keyword term over
     /// the whole shard: computed once per request, not once per segment
     kw_stats: std::sync::Mutex<HashMap<(u32, Box<str>), (u64, u64, u64)>>,
+    /// (segment file id, column) → the segment's text index of the field, as the structure cache gave it:
+    /// the BM25 statistics and the scorers of one request ask for it several times per segment, and the
+    /// structure cache is shared by every thread of the server
+    text_fields: std::sync::Mutex<HashMap<(u64, u32), Arc<TextField>>>,
     /// Expansions of fuzzy and prefix terms over the shard dictionary, by a key describing the expansion:
     /// (term, weight) list and the blended document frequency. Built once per request — every segment of the
     /// shard reuses it.
@@ -2148,6 +2152,7 @@ impl<'a> ShardCtx<'a> {
             mapping,
             scores,
             kw_stats: std::sync::Mutex::new(HashMap::new()),
+            text_fields: std::sync::Mutex::new(HashMap::new()),
             expansions: std::sync::Mutex::new(HashMap::new()),
             expanded: std::sync::Mutex::new(HashMap::new()),
             knn: Default::default(),
@@ -3377,10 +3382,23 @@ impl<'a> ShardCtx<'a> {
         Ok(v)
     }
 
+    /// `st.seg.text_field(f, ..)`, kept for the rest of the request.
+    pub(crate) fn seg_text_field(&self, st: &SegState, f: &FieldDef) -> EsResult<Arc<TextField>> {
+        let key = (st.seg.reader.file_id(), f.col);
+        if let Some(tf) = self.text_fields.lock().ok().and_then(|m| m.get(&key).cloned()) {
+            return Ok(tf);
+        }
+        let tf = st.seg.text_field(f, &self.index.analyzers)?;
+        if let Ok(mut m) = self.text_fields.lock() {
+            m.insert(key, tf.clone());
+        }
+        Ok(tf)
+    }
+
     fn local_field_stats(&self, f: &FieldDef) -> EsResult<(u64, u64)> {
         let (mut dc, mut ttf) = (0, 0);
         for st in self.stat_segments_of(f).iter() {
-            let tf = st.seg.text_field(f, &self.index.analyzers)?;
+            let tf = self.seg_text_field(st, f)?;
             dc += tf.doc_count;
             ttf += tf.sum_ttf;
         }
@@ -3420,7 +3438,7 @@ impl<'a> ShardCtx<'a> {
     ) -> EsResult<u64> {
         let mut df = 0;
         for st in self.stat_segments_of(f).iter() {
-            let tf = st.seg.text_field(f, &self.index.analyzers)?;
+            let tf = self.seg_text_field(st, f)?;
             let ti = tf.term_info(term)?;
             df += ti.map_or(0, |x| x.df as u64);
             if let Some(k) = keep.as_deref_mut() {

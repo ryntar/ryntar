@@ -631,6 +631,16 @@ impl Clause for ColLeaf {
         match within {
             None => self.all(),
             Some(Within::Rows(w)) => {
+                // one key with a run of its own: the run inside the window, container-wise (a scan that
+                // stops after a window does not read the whole run)
+                if self.full.get().is_none() {
+                    if let Some(run) = self.run() {
+                        let mut b = RoaringBitmap::new();
+                        b.insert_range(w.start.min(self.rows)..w.end.min(self.rows));
+                        run.and_into(&mut b).map_err(|e| EsError::new(500, "exception", e))?;
+                        return Ok(b);
+                    }
+                }
                 // a rare value: its rows once, sliced per window
                 // (also a long set of keys: a column scan would search the set for every row)
                 let index_plan = self.vix.is_some() && !self.plan_a;
