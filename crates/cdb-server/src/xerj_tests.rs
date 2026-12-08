@@ -365,3 +365,71 @@ fn missing_aggregation_on_multi_valued_and_partly_mapped_fields() {
         json!((1..d.len()).filter(|&i| d[i].get("cost_usd").is_none()).count())
     );
 }
+
+#[test]
+fn multi_term_queries_on_keyword_are_native_and_equal_legacy() {
+    let mut d = docs(300);
+    d.push(json!({"model": ["claude-x", "gpt-5"], "status": "ok", "top_doc": "runbook/z"}));
+    d.push(json!({"model": ["gpt-5", "zeta\u{ff}"], "status": "ok"}));
+    let s = setup(&d);
+    let n = d.len();
+    let models = |i: usize| -> Vec<String> {
+        match &d[i]["model"] {
+            J::String(m) => vec![m.clone()],
+            J::Array(a) => a.iter().map(|m| m.as_str().unwrap().to_string()).collect(),
+            _ => vec![],
+        }
+    };
+    let count = |f: &dyn Fn(&str) -> bool| (1..n).filter(|&i| models(i).iter().any(|m| f(m))).count() as u64;
+    let cases: Vec<(J, u64)> = vec![
+        (json!({"prefix": {"model": "claude-"}}), count(&|m| m.starts_with("claude-"))),
+        (json!({"prefix": {"model": "claude-haiku-4"}}), count(&|m| m.starts_with("claude-haiku-4"))),
+        (json!({"prefix": {"model": ""}}), count(&|_| true)),
+        (json!({"prefix": {"model": "zeta\u{ff}"}}), 1),
+        (json!({"prefix": {"model": "nothing"}}), 0),
+        (json!({"prefix": {"model": {"value": "CLAUDE-H", "case_insensitive": true}}}), count(&|m| m.starts_with("claude-h"))),
+        (json!({"wildcard": {"model": "claude-*-4-5"}}), count(&|m| m.starts_with("claude-") && m.ends_with("-4-5"))),
+        (json!({"wildcard": {"model": {"value": "*5"}}}), count(&|m| m.ends_with('5'))),
+        (json!({"wildcard": {"model": "g?t-*"}}), count(&|m| m.starts_with("gpt-"))),
+        (json!({"regexp": {"model": "claude-[a-z]+.*"}}), count(&|m| m.starts_with("claude-") && m.len() > 7)),
+        (json!({"regexp": {"model": "(gpt|zeta).*"}}), count(&|m| m.starts_with("gpt") || m.starts_with("zeta"))),
+        (json!({"match_bool_prefix": {"model": "claude-s"}}), count(&|m| m.starts_with("claude-s"))),
+    ];
+    for (q, want) in cases {
+        for extra in [json!({}), json!({"track_total_hits": true}), json!({"track_total_hits": 7})] {
+            let mut body = json!({"query": q.clone(), "size": 5});
+            for (k, v) in extra.as_object().unwrap() {
+                body[k] = v.clone();
+            }
+            let r = search(&s, &body);
+            let tth = extra.get("track_total_hits");
+            if tth == Some(&json!(7)) && want > 7 {
+                assert_eq!(r["hits"]["total"], json!({"value": 7, "relation": "gte"}), "{body}");
+            } else {
+                assert_eq!(total(&r), want, "{body}");
+            }
+            if want > 0 {
+                assert_eq!(r["hits"]["max_score"], json!(1.0), "{body}");
+            }
+        }
+        // scored inside a bool, as a filter, with a boost, sorted, with aggregations
+        let mut boosted = q.clone();
+        let (kind, inner) = boosted.as_object_mut().unwrap().iter_mut().next().unwrap();
+        let kind = kind.clone();
+        let (_, v) = inner.as_object_mut().unwrap().iter_mut().next().unwrap();
+        if !v.is_object() {
+            *v = json!({if kind == "match_bool_prefix" { "query" } else { "value" }: v.clone()});
+        }
+        v["boost"] = json!(2.5);
+        for body in [
+            json!({"query": boosted, "size": 3}),
+            json!({"query": {"bool": {"must": [q.clone()], "should": [{"term": {"status": "ok"}}]}}, "size": 4}),
+            json!({"query": {"bool": {"filter": [q.clone()], "must_not": [{"term": {"status": "error"}}]}}, "track_total_hits": true}),
+            json!({"query": q.clone(), "sort": [{"latency_ms": "desc"}], "size": 3}),
+            json!({"query": q.clone(), "size": 0, "aggs": {"m": {"terms": {"field": "model"}}, "s": {"sum": {"field": "latency_ms"}}}}),
+            json!({"query": {"constant_score": {"filter": q.clone(), "boost": 3}}, "size": 2}),
+        ] {
+            search(&s, &body);
+        }
+    }
+}
