@@ -4779,6 +4779,9 @@ impl Index {
                 self.refresh_shard(shard)?;
             }
         }
+        // merged segments to warm once all shards are merged: warmed at once, one shard's would sit in the cache
+        // while the next shard merges
+        let mut merged_segs: Vec<(&Shard, u64)> = Vec::new();
         for shard in &self.shards {
             if !only(shard.id) {
                 continue;
@@ -4804,16 +4807,19 @@ impl Index {
                 drop(w);
                 crate::segparts::shared_listing(|| drop(sources));
                 if done? {
-                    Self::warm_merged(shard, seg_id);
+                    merged_segs.push((shard, seg_id));
                     break;
                 }
             }
+        }
+        for (shard, seg_id) in merged_segs {
+            Self::warm_merged(shard, seg_id);
         }
         Ok(())
     }
 
     /// After a merge is published (its sources and their cached structures are gone): the vectors and graphs of
-    /// the merged segment are read into the structure cache while the merge still counts as under way.
+    /// the merged segment are read into the structure cache while the merge (or force-merge) is still under way.
     fn warm_merged(shard: &Shard, seg_id: u64) {
         let snap = shard.snapshot();
         if let Some(st) = snap.segs.iter().find(|s| s.seg.id == seg_id) {
