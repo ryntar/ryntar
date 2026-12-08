@@ -894,9 +894,16 @@ pub struct Seg {
     pub child: Option<Box<ChildOf>>,
     /// the value indexes opened so far (`Seg::vix`)
     pub(crate) vix_cache: crate::vixpart::VixCache,
+    /// bytes on disk of all files of the segment (its tables included), with the [`STORE_EPOCH`] they were
+    /// counted at (`Seg::store_bytes`)
+    store_bytes: Mutex<Option<(u64, u64)>>,
     storage: Arc<dyn Storage>,
     cache: Arc<BlockCache>,
 }
+
+/// Raised when a file is added to a segment that is already published (a text index built on first use), so
+/// that the cached store sizes of the segments are counted again.
+static STORE_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 /// What a table of nested objects is a table of.
 #[derive(Clone, Debug)]
@@ -984,6 +991,48 @@ impl Drop for Seg {
 }
 
 impl Seg {
+    /// Bytes on disk of all files of the segment: core files, part files (ids, text, value and geo indexes,
+    /// vectors, ...) and the files of its tables of nested objects, i.e. every `{base}.*` file. Counted once
+    /// and cached until a file is added to a published segment ([`STORE_EPOCH`]). `listing`: the files of the
+    /// segment's directory, when the caller has listed it already.
+    pub fn store_bytes(&self, listing: Option<&[String]>) -> u64 {
+        let epoch = STORE_EPOCH.load(Ordering::Relaxed);
+        let mut c = self.store_bytes.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((e, n)) = *c {
+            if e == epoch {
+                return n;
+            }
+        }
+        let Some((dir, name)) = self.base.rsplit_once('/') else {
+            return 0;
+        };
+        let own;
+        let list = match listing {
+            Some(l) => l,
+            None => {
+                own = self.storage.list(dir).unwrap_or_default();
+                &own
+            }
+        };
+        let lead = format!("{name}.");
+        let n = list
+            .iter()
+            .filter(|f| f.rsplit('/').next().is_some_and(|x| x.starts_with(&lead)))
+            .map(|f| {
+                let p = if f.contains('/') { f.clone() } else { format!("{dir}/{f}") };
+                self.storage.size(&p).unwrap_or(0)
+            })
+            .sum();
+        *c = Some((epoch, n));
+        n
+    }
+
+    /// Whether [`Seg::store_bytes`] has a valid cached count.
+    fn store_bytes_cached(&self) -> bool {
+        let epoch = STORE_EPOCH.load(Ordering::Relaxed);
+        matches!(*self.store_bytes.lock().unwrap_or_else(|p| p.into_inner()), Some((e, _)) if e == epoch)
+    }
+
     pub fn view(&self, deletes: &Option<Arc<RoaringBitmap>>) -> SegmentView {
         SegmentView {
             reader: self.reader.clone(),
@@ -1365,7 +1414,9 @@ impl Seg {
         let path = self.text_path(f.col);
         if (f.nested.is_some() || self.child.is_some()) && !f.in_scope(self.child.as_deref().map(|c| c.path.as_str())) {
             // the field belongs to another level (a nested object, or the document): no row here has it
-            return TextField::build_to(f, reg, self.rows, &|_| Ok(None), &self.storage, &path);
+            let r = TextField::build_to(f, reg, self.rows, &|_| Ok(None), &self.storage, &path);
+            STORE_EPOCH.fetch_add(1, Ordering::Relaxed);
+            return r;
         }
         let get = |r: u32| -> EsResult<Option<Vec<String>>> {
             let mut values = self.text_values(&f.source_path, r)?;
@@ -1377,7 +1428,9 @@ impl Seg {
             }
             Ok(values)
         };
-        TextField::build_to(f, reg, self.rows, &get, &self.storage, &path)
+        let r = TextField::build_to(f, reg, self.rows, &get, &self.storage, &path);
+        STORE_EPOCH.fetch_add(1, Ordering::Relaxed);
+        r
     }
 
     /// Build and save field text indices ahead of time (without putting them into the cache).
@@ -4435,6 +4488,7 @@ impl Index {
             nested,
             child: child.map(Box::new),
             vix_cache: Default::default(),
+            store_bytes: Default::default(),
             storage: self.storage.clone(),
             cache: self.cache.clone(),
         })
@@ -4712,6 +4766,7 @@ impl Index {
             nested,
             child: child.map(Box::new),
             vix_cache: Default::default(),
+            store_bytes: Default::default(),
             storage: self.storage.clone(),
             cache: self.cache.clone(),
         };
@@ -5834,6 +5889,7 @@ impl Index {
             nested,
             child: child.map(Box::new),
             vix_cache: Default::default(),
+            store_bytes: Default::default(),
             storage: self.storage.clone(),
             cache: self.cache.clone(),
         };
@@ -6129,6 +6185,25 @@ impl Index {
 }
 
 impl Index {
+    /// Bytes on disk of the store of a shard (ES `store.size_in_bytes`): all files of the segments of the
+    /// snapshot plus the shard manifest (which holds the deletes). Segment sizes are cached in the segments, so
+    /// this lists the shard directory only when a segment is new or a file was added to one.
+    pub fn shard_store_bytes(&self, shard: u32, snap: &ShardSnapshot) -> u64 {
+        let manifest = format!("{}/{shard}/manifest.json", self.uuid);
+        let mut total = self.storage.size(&manifest).unwrap_or(0);
+        let dir = format!("{}/{shard}", self.uuid);
+        let listing = if snap.segs.iter().all(|st| st.seg.store_bytes_cached()) {
+            None
+        } else {
+            self.storage.list(&dir).ok()
+        };
+        for st in &snap.segs {
+            let here = st.seg.base.rsplit_once('/').is_some_and(|(d, _)| d == dir);
+            total += st.seg.store_bytes(listing.as_deref().filter(|_| here));
+        }
+        total
+    }
+
     /// Local shard manifest (`{uuid}/{shard}/manifest.json`): the node uses it to open segments after a restart.
     pub fn write_local_manifest(&self, shard: u32, segs: &[SegState], seq: u64) -> EsResult<()> {
         let mut list = Vec::new();
