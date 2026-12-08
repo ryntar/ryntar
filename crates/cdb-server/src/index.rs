@@ -977,6 +977,9 @@ impl Drop for Seg {
         self.cache.purge_file(self.reader.file_id());
         self.cache.purge_file(self.reader.file_id() ^ 0x5352_4300);
         STRUCTS.purge(self.reader.file_id());
+        if !self.vectors.is_empty() {
+            crate::vectors::drop_fresh(&self.base);
+        }
     }
 }
 
@@ -1177,6 +1180,11 @@ impl Seg {
             .map(Some)
     }
 
+    /// Whether the vectors of a column are in the structure cache (a segment without them: `true`).
+    pub fn vector_col_cached(&self, col: u32) -> bool {
+        !self.vectors.iter().any(|d| d.col == col) || STRUCTS.get::<VecCol>((self.reader.file_id(), 12, col)).is_some()
+    }
+
     /// The HNSW graph of a `dense_vector` column (`None` inside — the segment has none for it), read once and
     /// kept in the structure cache.
     pub fn vector_graph(&self, col: u32) -> EsResult<Option<Arc<crate::vectors::VecGraph>>> {
@@ -1188,17 +1196,37 @@ impl Seg {
             return Ok(Some(g));
         }
         // a graph built after the segment (flush) is cached once its file is there
-        if !crate::vectors::graph_expected(dir) || !self.storage.exists(&format!("{}.vgr", self.base))? {
+        if !crate::vectors::graph_expected(dir) {
             return Ok(None);
+        }
+        if !self.storage.exists(&format!("{}.vgr", self.base))? {
+            // meanwhile the segment is scanned on the int8 form of its float vectors (no graph inside)
+            return STRUCTS
+                .get_or_build((self.reader.file_id(), 15, col), || {
+                    let vecs = self.vector_col(col)?;
+                    let g = crate::vectors::scan_form(vecs.as_deref());
+                    let w = g.bytes();
+                    Ok((g, w))
+                })
+                .map(Some);
         }
         STRUCTS
             .get_or_build(key, || {
+                // (built after the flush and still in memory: neither the file nor the vectors are read again)
+                if let Some(g) = crate::vectors::take_fresh(&self.base, col) {
+                    let w = g.bytes();
+                    return Ok((g, w));
+                }
                 let vecs = self.vector_col(col)?;
                 let g = crate::vectors::read_graph(&*self.storage, &self.base, col, vecs.as_deref())?;
                 let w = g.bytes();
                 Ok((g, w))
             })
-            .map(Some)
+            .map(|g| {
+                // the int8 form the segment was scanned on meanwhile is in the graph's entry now
+                STRUCTS.remove((self.reader.file_id(), 15, col));
+                Some(g)
+            })
     }
 
     /// The same without putting the vectors into the cache (merge: each field is needed once).
@@ -4751,6 +4779,9 @@ impl Index {
                 self.refresh_shard(shard)?;
             }
         }
+        // merged segments to warm once all shards are merged: warmed at once, one shard's would sit in the cache
+        // while the next shard merges
+        let mut merged_segs: Vec<(&Shard, u64)> = Vec::new();
         for shard in &self.shards {
             if !only(shard.id) {
                 continue;
@@ -4776,11 +4807,24 @@ impl Index {
                 drop(w);
                 crate::segparts::shared_listing(|| drop(sources));
                 if done? {
+                    merged_segs.push((shard, seg_id));
                     break;
                 }
             }
         }
+        for (shard, seg_id) in merged_segs {
+            Self::warm_merged(shard, seg_id);
+        }
         Ok(())
+    }
+
+    /// After a merge is published (its sources and their cached structures are gone): the vectors and graphs of
+    /// the merged segment are read into the structure cache while the merge (or force-merge) is still under way.
+    fn warm_merged(shard: &Shard, seg_id: u64) {
+        let snap = shard.snapshot();
+        if let Some(st) = snap.segs.iter().find(|s| s.seg.id == seg_id) {
+            crate::vectors::warm(&st.seg);
+        }
     }
 
     /// Merges segments into a new one that is ready to be searched; `None` — they have no live rows.
@@ -4989,7 +5033,10 @@ impl Index {
             drop(w);
             // (the replaced sources are deleted here, with one listing of the shard directory for all of them)
             crate::segparts::shared_listing(|| drop(sources));
-            any |= done?;
+            if done? {
+                Self::warm_merged(shard, seg_id);
+                any = true;
+            }
         }
         match first_err {
             Some(e) => Err(e),
@@ -5665,6 +5712,14 @@ impl StructCache {
         g.1 += n;
         let cap = self.cap.load(Ordering::Relaxed);
         self.evict(&mut g, cap, k);
+    }
+
+    /// Drops one entry (a structure replaced by another).
+    pub fn remove(&self, k: (u64, u8, u32)) {
+        let mut g = self.map.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(old) = g.0.remove(&k) {
+            g.1 -= old.1;
+        }
     }
 
     pub fn purge(&self, file: u64) {

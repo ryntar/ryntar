@@ -1383,7 +1383,8 @@ impl<'a> VecWriter<'a> {
             w.finish()?;
         }
         if !self.graphs.is_empty() {
-            write_graphs(self.storage, &self.path.replace(".vec", ".vgr"), &self.graphs)?;
+            let graphs: Vec<(u32, &[u8])> = self.graphs.iter().map(|(c, g)| (*c, &g[..])).collect();
+            write_graphs(self.storage, &self.path.replace(".vec", ".vgr"), &graphs)?;
         }
         Ok(self.dirs)
     }
@@ -1392,6 +1393,17 @@ impl<'a> VecWriter<'a> {
 /// The encoded graph of a field (`None` — no graph type, or few vectors): the scale of the int8 form of float
 /// vectors (0 for others), then the graph.
 fn graph_bytes(buf: &FieldBuf, params: Option<hnsw::Params>, sim: Option<Sim>, threads: usize) -> Option<Vec<u8>> {
+    graph_built(buf, params, sim, threads).map(|(bytes, _)| bytes)
+}
+
+/// [`graph_bytes`] with the int8 form of float vectors the graph was built on: (scale, values).
+#[allow(clippy::type_complexity)]
+fn graph_built(
+    buf: &FieldBuf,
+    params: Option<hnsw::Params>,
+    sim: Option<Sim>,
+    threads: usize,
+) -> Option<(Vec<u8>, Option<(f32, Vec<i8>)>)> {
     let (Some(params), Some(sim)) = (params, sim) else { return None };
     if buf.rows.len() < GRAPH_MIN {
         return None;
@@ -1413,7 +1425,8 @@ fn graph_bytes(buf: &FieldBuf, params: Option<hnsw::Params>, sim: Option<Sim>, t
     let graph = hnsw::build(&space, params, threads);
     let mut bytes = scale.to_le_bytes().to_vec();
     graph.encode(&mut bytes);
-    Some(bytes)
+    let quant = (buf.elem == Elem::Float).then_some((scale, i8s));
+    Some((bytes, quant))
 }
 
 /// The graphs of a new segment, built after it: (storage, base path, per field its vectors, graph parameters
@@ -1431,6 +1444,9 @@ static GRAPH_JOBS: std::sync::LazyLock<Mutex<std::sync::mpsc::Sender<GraphJob>>>
     let (tx, rx) = std::sync::mpsc::channel::<GraphJob>();
     let _ = std::thread::Builder::new().name("vector-graphs".into()).spawn(move || {
         for (storage, base, fields) in rx {
+            // while kNN searches run, graphs of new segments are built behind them (the searches scan those
+            // segments meanwhile); otherwise (a load) at the thread's own class, keeping pace with the writes
+            hnsw::set_utility_qos(searched_lately());
             build_later(&*storage, &base, &fields);
             GRAPHS_PENDING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -1452,21 +1468,100 @@ fn build_later(storage: &dyn Storage, base: &str, fields: &[(FieldBuf, Option<hn
     if !storage.exists(&vec).unwrap_or(false) {
         return;
     }
-    let graphs: Vec<(u32, Vec<u8>)> = fields
+    let built: Vec<(u32, Vec<u8>, Option<(f32, Vec<i8>)>)> = fields
         .iter()
-        .filter_map(|(buf, params, sim)| graph_bytes(buf, *params, *sim, FLUSH_THREADS).map(|g| (buf.col, g)))
+        .filter_map(|(buf, params, sim)| graph_built(buf, *params, *sim, FLUSH_THREADS).map(|(g, q)| (buf.col, g, q)))
         .collect();
-    if graphs.is_empty() {
+    if built.is_empty() {
         return;
     }
+    let graphs: Vec<(u32, &[u8])> = built.iter().map(|(col, g, _)| (*col, &g[..])).collect();
     let (tmp, path) = (format!("{base}.vgr.tmp"), format!("{base}.vgr"));
     if write_graphs(storage, &tmp, &graphs).is_err() || storage.rename(&tmp, &path).is_err() {
         let _ = storage.delete(&tmp);
         return;
     }
+    drop(graphs);
     // (the segment went while its graph was built: the file goes too)
     if !storage.exists(&vec).unwrap_or(true) {
         let _ = storage.delete(&path);
+        return;
+    }
+    // the graphs as a search reads them from the file, and the int8 form they were built on, are handed to the
+    // segment's first search (which would otherwise decode the file and quantise the vectors again)
+    if !searched_lately() {
+        return;
+    }
+    for (col, bytes, quant) in built {
+        if let Some(graph) = bytes.get(4..).and_then(hnsw::Graph::decode) {
+            stage_fresh(base, col, VecGraph { graph: Some(graph), quant });
+        }
+    }
+}
+
+/// Graphs of flushed segments just built, with their int8 forms, waiting for the first search of their
+/// segment (see [`take_fresh`]): (base path, column, graph). A few only, the oldest go first; an entry of a
+/// segment merged away before any search is dropped with the next one.
+static FRESH: Mutex<Vec<(String, u32, VecGraph)>> = Mutex::new(Vec::new());
+
+/// At most this many bytes of graphs wait in [`FRESH`].
+const FRESH_BYTES: usize = 128 << 20;
+
+fn stage_fresh(base: &str, col: u32, g: VecGraph) {
+    if !searched_lately() {
+        return;
+    }
+    let Ok(mut fresh) = FRESH.lock() else { return };
+    fresh.push((base.to_string(), col, g));
+    let mut total: usize = fresh.iter().map(|e| e.2.bytes()).sum();
+    while total > FRESH_BYTES && !fresh.is_empty() {
+        total -= fresh.remove(0).2.bytes();
+    }
+}
+
+/// The graph of a segment's column built after its flush, if it still waits in memory (taken out: the caller
+/// caches it).
+pub fn take_fresh(base: &str, col: u32) -> Option<VecGraph> {
+    let mut fresh = FRESH.lock().ok()?;
+    let at = fresh.iter().position(|e| e.0 == base && e.1 == col)?;
+    Some(fresh.remove(at).2)
+}
+
+/// Drops the waiting graphs of a segment that goes away.
+pub fn drop_fresh(base: &str) {
+    if let Ok(mut fresh) = FRESH.lock() {
+        fresh.retain(|e| e.0 != base);
+    }
+}
+
+/// When the last kNN search ran (seconds since the epoch).
+static LAST_KNN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Whether kNN searches ran in the last five minutes: only then are new segments' vectors and graphs held
+/// in memory ahead of a search ([`warm`], [`stage_fresh`]); an index that is only written to (a load) does
+/// not fill the cache with them.
+fn searched_lately() -> bool {
+    now_secs() < LAST_KNN.load(std::sync::atomic::Ordering::Relaxed) + 300
+}
+
+/// Reads the vectors and graphs of a segment into the structure cache ahead of its first search: a merged
+/// segment is warmed before its merge counts as finished, so that no search pays the read (hundreds of
+/// milliseconds for a segment of a million vectors). Only while kNN searches run (see [`searched_lately`]).
+/// Errors are left to the search that meets them.
+pub fn warm(seg: &crate::index::Seg) {
+    if !searched_lately() {
+        return;
+    }
+    for d in &seg.vectors {
+        if graph_expected(d) {
+            let _ = seg.vector_graph(d.col);
+        }
     }
 }
 
@@ -1578,7 +1673,14 @@ pub fn write_merged(
 /// Reads the vectors of one field of a segment.
 pub fn read_col(storage: &dyn Storage, base: &str, d: &VecDir) -> EsResult<VecCol> {
     let corrupt = || EsError::new(500, "corrupt_index_exception", format!("vector file [{base}.vec]"));
-    let raw = storage.read_at(&format!("{base}.vec"), d.off, d.len as usize)?;
+    // (read through a mapping of the file: the vectors are decoded straight from it, without a second copy of
+    // their bytes on the heap next to the decoded ones)
+    let file = storage.map(&format!("{base}.vec"))?;
+    let raw = usize::try_from(d.off)
+        .ok()
+        .zip(usize::try_from(d.len).ok())
+        .and_then(|(off, len)| file.bytes().get(off..off.checked_add(len)?))
+        .ok_or_else(corrupt)?;
     let (count, width) = (d.count as usize, d.width as usize);
     let elem_bytes = if d.elem == Elem::Float { 4 } else { 1 };
     let head = (if d.dense { 0 } else { count * 4 }) + (if d.mags { count * 4 } else { 0 });
@@ -1701,7 +1803,7 @@ fn fetch_lines(p: *const u8, len: usize) {
 const GRAPH_MAGIC: &[u8; 4] = b"VGR1";
 
 /// Writes `{base}.vgr`: magic, number of graphs, per graph its column, offset and length, then the graphs.
-fn write_graphs(storage: &dyn Storage, path: &str, graphs: &[(u32, Vec<u8>)]) -> EsResult<()> {
+fn write_graphs(storage: &dyn Storage, path: &str, graphs: &[(u32, &[u8])]) -> EsResult<()> {
     let mut head = Vec::with_capacity(8 + graphs.len() * 20);
     head.extend_from_slice(GRAPH_MAGIC);
     head.extend_from_slice(&(graphs.len() as u32).to_le_bytes());
@@ -1780,6 +1882,17 @@ fn quantized_sim(sim: Sim) -> Sim {
     }
 }
 
+/// The int8 form of a segment's float vectors while their graph is not built yet (see [`GRAPH_JOBS`]): the
+/// segment is scanned on it, as a small segment with a graph is. The same form as the graph will have (the
+/// scale is derived from the same vectors in the same way). `None` inside — vectors of another element type.
+pub fn scan_form(vecs: Option<&VecCol>) -> VecGraph {
+    let quant = match vecs {
+        Some(VecCol { data: VecData::F32(f), width, .. }) => Some(quantize(f, *width)),
+        _ => None,
+    };
+    VecGraph { graph: None, quant }
+}
+
 /// Reads the graph of a column (segments written before graphs, and fields of few vectors, have none); `col`
 /// — the field's vectors (the int8 form of float vectors is derived from them).
 pub fn read_graph(storage: &dyn Storage, base: &str, col: u32, vecs: Option<&VecCol>) -> EsResult<VecGraph> {
@@ -1792,19 +1905,22 @@ pub fn read_graph(storage: &dyn Storage, base: &str, col: u32, vecs: Option<&Vec
         return Ok(none);
     }
     let corrupt = || EsError::new(500, "corrupt_index_exception", format!("vector graph file [{path}]"));
-    let head = storage.read_at(&path, 0, 8)?;
-    if head.len() != 8 || &head[..4] != GRAPH_MAGIC {
+    // (decoded straight from a mapping of the file)
+    let file = storage.map(&path)?;
+    let all = file.bytes();
+    if all.len() < 8 || &all[..4] != GRAPH_MAGIC {
         return Err(corrupt());
     }
-    let count = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
-    let dir = storage.read_at(&path, 8, count * 20)?;
-    if dir.len() != count * 20 {
-        return Err(corrupt());
-    }
+    let count = u32::from_le_bytes([all[4], all[5], all[6], all[7]]) as usize;
+    let dir = all.get(8..8 + count * 20).ok_or_else(corrupt)?;
     for e in dir.chunks_exact(20) {
         let word = |i: usize| u64::from_le_bytes(e[i..i + 8].try_into().unwrap_or_default());
         if u32::from_le_bytes([e[0], e[1], e[2], e[3]]) == col {
-            let bytes = storage.read_at(&path, word(4), word(12) as usize)?;
+            let bytes = usize::try_from(word(4))
+                .ok()
+                .zip(usize::try_from(word(12)).ok())
+                .and_then(|(off, len)| all.get(off..off.checked_add(len)?))
+                .ok_or_else(corrupt)?;
             if bytes.len() < 4 {
                 return Err(corrupt());
             }
@@ -2028,6 +2144,8 @@ fn score_threshold(spec: &VecSpec, sim: Sim, s: f32) -> f32 {
 struct TopK {
     k: usize,
     heap: std::collections::BinaryHeap<Worst>,
+    /// the score of the worst kept once `k` are kept (a lower score is turned away without touching the heap)
+    worst: f32,
 }
 
 struct Worst {
@@ -2058,12 +2176,20 @@ impl Ord for Worst {
 impl TopK {
     #[inline]
     fn offer(&mut self, score: f32, doc: i64, seg: usize, row: u32) {
+        if self.heap.len() >= self.k && score.total_cmp(&self.worst).is_lt() {
+            return;
+        }
         let cand = Worst { score, doc, seg, row };
         if self.heap.len() < self.k {
             self.heap.push(cand);
         } else if let Some(mut top) = self.heap.peek_mut() {
             if cand < *top {
                 *top = cand;
+            }
+        }
+        if self.heap.len() >= self.k {
+            if let Some(w) = self.heap.peek() {
+                self.worst = w.score;
             }
         }
     }
@@ -2238,12 +2364,15 @@ fn graph_scores(
     cands: &mut Vec<(f32, u32)>,
     mut emit: impl FnMut(u32, f32),
 ) -> Option<(u64, bool)> {
-    let graph = vg.graph.as_ref()?;
+    let graph = vg.graph.as_ref();
     // a small segment is scanned: on its int8 form when there is one (cheaper than the walk of its graph),
-    // else exactly (by the caller)
-    let scan = col.count <= ef.saturating_mul(QUANT_SCAN);
-    if graph.len() != col.count || (ef * 2 >= col.count && vg.quant.is_none()) {
-        return None;
+    // else exactly (by the caller); so is a segment whose graph is not built yet, on the int8 form only
+    let scan = graph.is_none() || col.count <= ef.saturating_mul(QUANT_SCAN);
+    match graph {
+        Some(g) if g.len() != col.count => return None,
+        None if vg.quant.is_none() => return None,
+        _ if ef * 2 >= col.count && vg.quant.is_none() => return None,
+        _ => {}
     }
     let limit = match allowed {
         None => usize::MAX,
@@ -2301,7 +2430,7 @@ fn graph_scores(
             out.sort_unstable_by(|a, b| b.cmp(a));
             out
         }
-        false => graph.search(
+        false => graph?.search(
             &*qsim,
             &*fetch,
             ef,
@@ -2525,6 +2654,10 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
         return Ok(out);
     }
     let qv = QueryVec::new(spec, &q.vector).map_err(query_error)?;
+    let now = now_secs();
+    if LAST_KNN.load(std::sync::atomic::Ordering::Relaxed) != now {
+        LAST_KNN.store(now, std::sync::atomic::Ordering::Relaxed);
+    }
     let k = match (q.k, q.num_candidates) {
         _ if spec.flat => usize::MAX,
         (Some(k), _) => k,
@@ -2554,11 +2687,33 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
         })
         .collect();
     let floor = hnsw::Floor::default();
+    // the vectors and graphs of the segments, taken from the structure cache once per search and one after
+    // another (the segments' searches side by side would contend for the cache's lock, and a segment searched
+    // twice would take them twice)
+    let load = |st: &SegState| -> EsResult<(Option<Arc<VecCol>>, Option<Arc<VecGraph>>)> {
+        let Some(col) = st.seg.vector_col(f.col)? else {
+            return Ok((None, None));
+        };
+        let graph = match spec.flat {
+            true => None,
+            false => st.seg.vector_graph(f.col)?,
+        };
+        Ok((Some(col), graph))
+    };
+    // (vectors still to be read from their files — the first search of the segments — are read side by side)
+    let loaded: Vec<(Option<Arc<VecCol>>, Option<Arc<VecGraph>>)> =
+        match segs.len() > 1 && !segs.iter().all(|st| st.seg.vector_col_cached(f.col)) {
+            true => {
+                use rayon::prelude::*;
+                segs.par_iter().map(load).collect::<EsResult<_>>()?
+            }
+            false => segs.iter().map(load).collect::<EsResult<_>>()?,
+        };
     // one segment searched for `ef` candidates: its best scored exactly, or — searched on int8 vectors — its
     // candidates by their approximate similarities (comparable across segments), scored after all segments
     let one = |si: usize, ef: usize, floor: Option<&hnsw::Floor>| -> EsResult<Part> {
         let st = &segs[si];
-        let Some(col) = st.seg.vector_col(f.col)? else {
+        let Some(col) = loaded[si].0.clone() else {
             return Ok(Part { best: Vec::new(), cands: None, col: None });
         };
         let mut allowed: Option<RoaringBitmap> = None;
@@ -2582,6 +2737,7 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
         let mut top = TopK {
             k,
             heap: std::collections::BinaryHeap::with_capacity(k.min(1 << 16) + 1),
+            worst: f32::NEG_INFINITY,
         };
         let base = bases[si];
         let mut scored = 0u64;
@@ -2590,10 +2746,7 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
                 top.offer(score, base + row as i64, si, row);
             }
         };
-        let graph = match spec.flat {
-            true => None,
-            false => st.seg.vector_graph(f.col)?,
-        };
+        let graph = &loaded[si].1;
         let mut cands = Vec::new();
         let searched = graph.as_ref().and_then(|g| {
             graph_scores(&col, g, spec, sim, &qv, ef, allowed.as_ref(), floor, 0, &mut cands, &mut offer)
@@ -2639,7 +2792,10 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
     };
     let mut order: Vec<usize> = (0..segs.len()).collect();
     order.sort_by_key(|&i| std::cmp::Reverse(segs[i].seg.rows));
-    let first: Vec<(usize, usize)> = order.iter().map(|&i| (i, share(i))).collect();
+    // (a segment scanned on its int8 form because its graph is not built yet costs the same for any number
+    // of candidates: it is scanned for all of them at once)
+    let unbuilt = |i: usize| loaded[i].1.as_ref().is_some_and(|g| g.graph.is_none());
+    let first: Vec<(usize, usize)> = order.iter().map(|&i| (i, if unbuilt(i) { ef } else { share(i) })).collect();
     let mut parts = run(&first, &floor);
     let mut approx: Vec<f32> = Vec::new();
     for (_, p) in &parts {
@@ -2672,6 +2828,7 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
     let mut top = TopK {
         k,
         heap: std::collections::BinaryHeap::with_capacity(k.min(1 << 16) + 1),
+        worst: f32::NEG_INFINITY,
     };
     // the candidates found on int8 vectors: the shard's best `rescore` of them are scored exactly
     let mut approx: Vec<(f32, usize, u32)> = Vec::new();
@@ -3605,6 +3762,67 @@ mod tests {
         }
     }
 
+    /// A segment whose graph is not built yet is scanned on the int8 form of its vectors: its best are what an
+    /// exact scan finds, scored exactly; vectors of another element type are left to the exact scan.
+    #[test]
+    fn a_segment_without_its_graph_yet_is_scanned_on_its_int8_form() {
+        let (n, w) = (5000usize, 16usize);
+        let mut x = 11u64;
+        let mut r = || {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((x >> 33) as f32) / (1u64 << 31) as f32 - 0.5
+        };
+        let floats: Vec<f32> = (0..n * w).map(|_| r()).collect();
+        let col = VecCol {
+            width: w,
+            count: n,
+            data: VecData::F32(floats.clone()),
+            rows: None,
+            mags: None,
+        };
+        let form = scan_form(Some(&col));
+        assert!(form.graph.is_none());
+        assert_eq!(form.quant.as_ref().map(|q| q.clone()), Some(quantize(&floats, w)), "the form the graph will have");
+        for sim in [Sim::DotProduct, Sim::L2Norm] {
+            let s = spec(w as u32, Elem::Float, Some(sim));
+            let (mut hits, mut total) = (0, 0);
+            for _ in 0..20 {
+                let q = QueryVec::F32((0..w).map(|_| r()).collect());
+                let mut exact = Vec::new();
+                scan_scores(&col, &s, sim, &q, None, |row, sc| exact.push((sc, row)));
+                exact.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+                let (mut found, mut cands) = (Vec::new(), Vec::new());
+                let (scored, quantized) =
+                    graph_scores(&col, &form, &s, sim, &q, 100, None, None, 100, &mut cands, |row, sc| {
+                        found.push((sc, row))
+                    })
+                    .unwrap();
+                assert!(quantized);
+                assert_eq!(scored, n as u64, "every vector is scanned");
+                assert_eq!(cands.len(), 100);
+                for (sc, row) in &found {
+                    let e = exact.iter().find(|e| e.1 == *row).unwrap();
+                    assert_eq!(e.0, *sc, "scored exactly");
+                }
+                hits += exact[..10].iter().filter(|e| found.iter().any(|f| f.1 == e.1)).count();
+                total += 10;
+            }
+            assert!(hits * 100 >= total * 99, "{sim:?}: recall {hits}/{total}");
+        }
+        let bytes = VecCol {
+            width: w,
+            count: n,
+            data: VecData::I8(vec![1; n * w]),
+            rows: None,
+            mags: None,
+        };
+        let form = scan_form(Some(&bytes));
+        let s = spec(w as u32, Elem::Byte, Some(Sim::DotProduct));
+        let q = QueryVec::new(&s, &json!(vec![1; w])).unwrap();
+        assert!(graph_scores(&bytes, &form, &s, Sim::DotProduct, &q, 10, None, None, 10, &mut Vec::new(), |_, _| {})
+            .is_none());
+    }
+
     #[test]
     fn vectors_leave_the_source_and_come_back() {
         let src = br#"{"a": "x\"}", "v" : [1.5, -2, 3e-1], "n": {"v": [1]}, "z": null}"#;
@@ -3844,6 +4062,7 @@ mod tests {
         let mut top = TopK {
             k: 2,
             heap: Default::default(),
+            worst: f32::NEG_INFINITY,
         };
         for (score, doc) in [(0.5, 0), (0.9, 1), (0.9, 2), (0.7, 3), (0.9, 4)] {
             top.offer(score, doc, 0, doc as u32);
