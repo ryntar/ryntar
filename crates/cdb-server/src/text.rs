@@ -802,11 +802,6 @@ impl TextField {
         Ok(self.term_info(t)?.map(|ti| ti.ord as usize))
     }
 
-    /// The number of a term and its document frequency, if the dictionary has it.
-    pub fn find_df(&self, t: &str) -> EsResult<Option<(usize, u64)>> {
-        Ok(self.term_info(t)?.map(|ti| (ti.ord as usize, ti.df as u64)))
-    }
-
     /// All terms in dictionary order, for queries that look at the whole dictionary (fuzzy, wildcard, regexp,
     /// statistics). Read on first use and kept in the cache next to the index, under its own key, so the
     /// cache can drop it alone.
@@ -1021,19 +1016,37 @@ impl Bm25 {
 
     /// Lucene's own BM25 (no `k1 + 1` multiplier), as its memory index scores.
     pub fn plain(boost: f32, idf: f32, doc_count: u64, sum_ttf: u64) -> Bm25 {
-        let avgdl = if doc_count == 0 {
-            1.0
-        } else {
-            (sum_ttf as f64 / doc_count as f64) as f32
-        };
+        let avgdl = Self::avgdl(doc_count, sum_ttf);
         let mut cache = [0f32; 256];
         for (i, c) in cache.iter_mut().enumerate() {
-            *c = 1.0 / (K1 * ((1.0 - B) + B * byte4_to_int(i as u8) as f32 / avgdl));
+            *c = Self::inv_norm(avgdl, i as u8);
         }
         Bm25 {
             weight: boost * idf,
             cache,
         }
+    }
+
+    #[inline]
+    fn avgdl(doc_count: u64, sum_ttf: u64) -> f32 {
+        if doc_count == 0 {
+            1.0
+        } else {
+            (sum_ttf as f64 / doc_count as f64) as f32
+        }
+    }
+
+    #[inline]
+    fn inv_norm(avgdl: f32, norm: u8) -> f32 {
+        1.0 / (K1 * ((1.0 - B) + B * byte4_to_int(norm) as f32 / avgdl))
+    }
+
+    /// `new(..).score(freq, norm)` (`plain(..)` with `plain`), bit for bit, without building the norm table:
+    /// for a caller that scores one (frequency, norm) pair, such as a term over a keyword.
+    pub fn score_once(boost: f32, idf: f32, doc_count: u64, sum_ttf: u64, plain: bool, freq: f32, norm: u8) -> f32 {
+        let weight = if plain { boost * idf } else { boost * idf * (K1 + 1.0) };
+        let ni = Self::inv_norm(Self::avgdl(doc_count, sum_ttf), norm);
+        weight - weight / (1.0 + freq * ni)
     }
     /// An upper bound of every score (the limit for an unbounded frequency).
     pub fn max(&self) -> f32 {
@@ -1051,6 +1064,22 @@ impl Bm25 {
 mod tests {
     use super::*;
     use crate::textfmt::NO_MORE;
+    #[test]
+    fn score_once_is_the_table_score() {
+        for (boost, idf, dc, ttf) in [(1.0f32, 0.7f32, 1000u64, 5000u64), (2.5, 3.1, 0, 0), (0.3, 11.0, 7, 7)] {
+            for norm in [0u8, 1, 2, 17, 120, 255] {
+                for freq in [1.0f32, 2.0, 7.0] {
+                    let a = Bm25::new(boost, idf, dc, ttf).score(freq, norm);
+                    let b = Bm25::score_once(boost, idf, dc, ttf, false, freq, norm);
+                    assert_eq!(a.to_bits(), b.to_bits());
+                    let a = Bm25::plain(boost, idf, dc, ttf).score(freq, norm);
+                    let b = Bm25::score_once(boost, idf, dc, ttf, true, freq, norm);
+                    assert_eq!(a.to_bits(), b.to_bits());
+                }
+            }
+        }
+    }
+
     #[test]
     fn small_float_roundtrip() {
         for i in 0..24 {

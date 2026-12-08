@@ -3286,8 +3286,8 @@ impl<'a> ShardCtx<'a> {
         };
         // a keyword has no norms (every document counts as one term long), but the average length is that
         // of the field: its values per document
-        let sim = self.bm25(boost, idf(df, dc), dc, values);
-        Ok(sim.score(1.0, 1))
+        let plain = self.index.name.starts_with(crate::percolate::TEMP_PREFIX);
+        Ok(Bm25::score_once(boost, idf(df, dc), dc, values, plain, 1.0, 1))
     }
 
     fn keyword_term_stats(
@@ -3388,10 +3388,22 @@ impl<'a> ShardCtx<'a> {
     }
 
     pub(crate) fn doc_freq(&self, f: &FieldDef, term: &str) -> EsResult<u64> {
+        self.doc_freq_keep(f, term, None)
+    }
+
+    /// [`ShardCtx::doc_freq`]; when the frequency is counted from the segments here, `keep` receives each
+    /// statistics segment's dictionary entry of the term by the segment's file id (the scorers bind to the same
+    /// entries instead of looking the term up again).
+    pub(crate) fn doc_freq_keep(
+        &self,
+        f: &FieldDef,
+        term: &str,
+        keep: Option<&mut Vec<(u64, Option<crate::textfmt::TermInfo>)>>,
+    ) -> EsResult<u64> {
         if let Some(v) = self.dfs_stats.as_ref().and_then(|d| d.terms.get(&f.path)?.get(term)) {
             return Ok(*v);
         }
-        let v = self.local_doc_freq(f, term)?;
+        let v = self.local_doc_freq(f, term, keep)?;
         if let Some(c) = &self.dfs_collect {
             if let Ok(mut c) = c.lock() {
                 c.terms.entry(f.path.clone()).or_default().insert(term.to_string(), v);
@@ -3400,11 +3412,20 @@ impl<'a> ShardCtx<'a> {
         Ok(v)
     }
 
-    fn local_doc_freq(&self, f: &FieldDef, term: &str) -> EsResult<u64> {
+    fn local_doc_freq(
+        &self,
+        f: &FieldDef,
+        term: &str,
+        mut keep: Option<&mut Vec<(u64, Option<crate::textfmt::TermInfo>)>>,
+    ) -> EsResult<u64> {
         let mut df = 0;
         for st in self.stat_segments_of(f).iter() {
             let tf = st.seg.text_field(f, &self.index.analyzers)?;
-            df += tf.find_df(term)?.map_or(0, |x| x.1);
+            let ti = tf.term_info(term)?;
+            df += ti.map_or(0, |x| x.df as u64);
+            if let Some(k) = keep.as_deref_mut() {
+                k.push((st.seg.reader.file_id(), ti));
+            }
         }
         Ok(df)
     }

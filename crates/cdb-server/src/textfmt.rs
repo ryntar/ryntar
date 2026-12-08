@@ -1140,6 +1140,13 @@ impl<'a> PostingsCursor<'a> {
         self.blk
     }
 
+    /// Whether the cursor is on the last document of its block (or exhausted): the next one, if any, is in a
+    /// later block.
+    #[inline]
+    pub fn last_in_block(&self) -> bool {
+        self.doc == NO_MORE || self.i + 1 >= self.n
+    }
+
     /// (last doc, maximum frequency, minimum norm) of block `k`.
     #[inline]
     pub fn block_info(&self, k: usize) -> (u32, u32, u8) {

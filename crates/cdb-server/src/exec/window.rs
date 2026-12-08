@@ -6,7 +6,8 @@
 //! window by window, in row order: each window of [`WINDOW`] rows (one Roaring container) asks every clause for
 //! its matches inside the window only (the lead inside the window, the others inside the lead's rows), so a scan
 //! that stops early has read only the columns of the windows it visited. A lead clause with fewer than
-//! `rows / 64` matches is materialized once and sliced instead.
+//! `rows / 64` matches is materialized once and sliced instead, from the second window asked on (a scan that
+//! needs one window, or a count the estimate gives, does not read the whole segment).
 
 use super::clause::{Clause, Within};
 use super::{exact_live_count, live_matches};
@@ -46,20 +47,36 @@ pub struct Matches<'a> {
     /// ascending by estimate: the first one leads
     cs: Vec<&'a dyn Clause>,
     st: &'a SegState,
-    /// all live matches, when the lead is small enough to be materialized
-    all: Option<RoaringBitmap>,
+    /// the lead is small enough to be materialized
+    small: bool,
+    /// all live matches, once materialized (only when `small`)
+    all: std::cell::OnceCell<RoaringBitmap>,
+    /// windows computed on their own before the materialization
+    windows: std::cell::Cell<u32>,
 }
 
 impl<'a> Matches<'a> {
     /// `cs`: at least one clause.
     pub fn new(mut cs: Vec<&'a dyn Clause>, st: &'a SegState) -> EsResult<Matches<'a>> {
         cs.sort_by_key(|c| c.est().rows);
-        let mut m = Matches { cs, st, all: None };
         let rows = st.seg.rows as u64;
-        if m.cs.first().is_none_or(|c| c.est().rows < rows / 64) {
-            m.all = Some(m.compute(None)?);
+        let small = cs.first().is_none_or(|c| c.est().rows < rows / 64);
+        Ok(Matches {
+            cs,
+            st,
+            small,
+            all: std::cell::OnceCell::new(),
+            windows: std::cell::Cell::new(0),
+        })
+    }
+
+    /// All live matches of a small lead, materialized on first use.
+    fn materialized(&self) -> EsResult<&RoaringBitmap> {
+        if let Some(a) = self.all.get() {
+            return Ok(a);
         }
-        Ok(m)
+        let a = self.compute(None)?;
+        Ok(self.all.get_or_init(|| a))
     }
 
     fn compute(&self, within: Option<&Within>) -> EsResult<RoaringBitmap> {
@@ -78,34 +95,38 @@ impl<'a> Matches<'a> {
 
     /// Live matches in the rows `w`.
     pub fn window(&self, w: std::ops::Range<u32>) -> EsResult<RoaringBitmap> {
-        match &self.all {
-            Some(a) => {
-                let mut b = RoaringBitmap::new();
-                b.insert_range(w);
-                b &= a;
-                Ok(b)
-            }
-            None => self.compute(Some(&Within::Rows(w))),
+        if self.small && (self.all.get().is_some() || self.windows.get() >= 1) {
+            let a = self.materialized()?;
+            let mut b = RoaringBitmap::new();
+            b.insert_range(w);
+            b &= a;
+            return Ok(b);
         }
+        self.windows.set(self.windows.get() + 1);
+        self.compute(Some(&Within::Rows(w)))
     }
 
     /// All live matches.
     pub fn all(&self) -> EsResult<RoaringBitmap> {
-        match &self.all {
-            Some(a) => Ok(a.clone()),
-            None => self.compute(None),
+        if self.small {
+            return Ok(self.materialized()?.clone());
         }
+        self.compute(None)
     }
 
     /// The exact number of live matches when it costs no bitmap: one clause with an exact estimate (minus the
     /// deleted rows it matches), or the materialized matches.
     pub fn free_count(&self) -> EsResult<Option<u64>> {
-        if let Some(a) = &self.all {
+        if let Some(a) = self.all.get() {
             return Ok(Some(a.len()));
         }
-        match self.cs[..] {
-            [c] => exact_live_count(c, self.st),
-            _ => Ok(None),
+        let exact = match self.cs[..] {
+            [c] => exact_live_count(c, self.st)?,
+            _ => None,
+        };
+        match exact {
+            None if self.small => Ok(Some(self.materialized()?.len())),
+            n => Ok(n),
         }
     }
 

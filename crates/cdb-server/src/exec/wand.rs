@@ -35,8 +35,8 @@ use crate::index::SegState;
 use crate::mapping::FieldDef;
 use crate::query::{parse_msm, value_text, Fuzz, ShardCtx, Q};
 use crate::search::{Cand, SearchReq, SK};
-use crate::text::{idf, Bm25};
-use crate::textfmt::NO_MORE;
+use crate::text::{idf, Bm25, TextField};
+use crate::textfmt::{TermInfo, NO_MORE};
 use roaring::RoaringBitmap;
 use std::sync::Arc;
 
@@ -68,6 +68,8 @@ pub(crate) enum Node {
         f: FieldDef,
         term: String,
         sim: Arc<Bm25>,
+        /// the term's dictionary entries the statistics were counted from, by segment file id
+        pre: Pre,
     },
     Phrase {
         f: FieldDef,
@@ -75,6 +77,8 @@ pub(crate) enum Node {
         offs: Vec<u32>,
         slop: u32,
         sim: Arc<Bm25>,
+        /// per term: as `Term::pre`
+        pre: Vec<Pre>,
     },
     /// `match` of several terms: at least `min` of the parts
     Sum { parts: Vec<Node>, min: usize },
@@ -86,6 +90,19 @@ pub(crate) enum Node {
         min_should: usize,
         boost: f32,
     },
+}
+
+/// Dictionary entries of a term looked up for the shard statistics, sorted by segment file id (empty when the
+/// statistics came from elsewhere: DFS, or an unscored plan).
+pub(crate) type Pre = Vec<(u64, Option<TermInfo>)>;
+
+/// The entry of `term` in a segment's text index: the one the plan looked up when it has it, else from the
+/// dictionary.
+fn term_docs(tf: Arc<TextField>, term: &str, pre: &Pre, file: u64) -> EsResult<Option<TermDocs>> {
+    match pre.binary_search_by_key(&file, |p| p.0) {
+        Ok(i) => Ok(pre[i].1.map(|ti| TermDocs { tf, ti })),
+        Err(_) => TermDocs::open(tf, term),
+    }
 }
 
 /// A scoring clause of a `bool`: scored by a scorer, or a constant-score query (its score from the clause
@@ -106,9 +123,12 @@ fn text_field<'c>(ctx: &'c ShardCtx, field: &str) -> Option<&'c FieldDef> {
 }
 
 fn term_node(ctx: &ShardCtx, f: &FieldDef, term: String, boost: f32, scored: bool) -> EsResult<Node> {
+    let mut pre = Vec::new();
     let sim = if scored {
         let (dc, ttf) = ctx.field_stats(f)?;
-        ctx.bm25(boost, idf(ctx.doc_freq(f, &term)?, dc), dc, ttf)
+        let sim = ctx.bm25(boost, idf(ctx.doc_freq_keep(f, &term, Some(&mut pre))?, dc), dc, ttf);
+        pre.sort_unstable_by_key(|p| p.0);
+        sim
     } else {
         Bm25::new(0.0, 0.0, 0, 0)
     };
@@ -116,6 +136,7 @@ fn term_node(ctx: &ShardCtx, f: &FieldDef, term: String, boost: f32, scored: boo
         f: f.clone(),
         term,
         sim: Arc::new(sim),
+        pre,
     })
 }
 
@@ -205,11 +226,15 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
             let base = toks[0].pos;
             let terms: Vec<String> = toks.iter().map(|t| t.term.clone()).collect();
             let offs: Vec<u32> = toks.iter().map(|t| t.pos - base).collect();
+            let mut pre: Vec<Pre> = Vec::new();
             let sim = if scored {
                 let (dc, ttf) = ctx.field_stats(f)?;
                 let mut sum_idf = 0f64;
                 for t in &terms {
-                    sum_idf += idf(ctx.doc_freq(f, t)?, dc) as f64;
+                    let mut p = Vec::new();
+                    sum_idf += idf(ctx.doc_freq_keep(f, t, Some(&mut p))?, dc) as f64;
+                    p.sort_unstable_by_key(|p| p.0);
+                    pre.push(p);
                 }
                 ctx.bm25(*boost, sum_idf as f32, dc, ttf)
             } else {
@@ -221,6 +246,7 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
                 offs,
                 slop: *slop,
                 sim: Arc::new(sim),
+                pre,
             }
         }
         Q::Bool {
@@ -312,10 +338,10 @@ pub(crate) enum BPart {
 pub(crate) fn bind(ctx: &ShardCtx, st: &SegState, n: &Node) -> EsResult<Option<Bound>> {
     Ok(Some(match n {
         Node::Nothing => Bound::Nothing,
-        Node::Term { f, term, sim } => {
+        Node::Term { f, term, sim, pre } => {
             let tf = st.seg.text_field(f, &ctx.index.analyzers)?;
             Bound::Term {
-                t: TermDocs::open(tf, term)?,
+                t: term_docs(tf, term, pre, st.seg.reader.file_id())?,
                 sim: sim.clone(),
             }
         }
@@ -325,11 +351,14 @@ pub(crate) fn bind(ctx: &ShardCtx, st: &SegState, n: &Node) -> EsResult<Option<B
             offs,
             slop,
             sim,
+            pre,
         } => {
             let tf = st.seg.text_field(f, &ctx.index.analyzers)?;
+            let file = st.seg.reader.file_id();
             let mut ts = Vec::with_capacity(terms.len());
-            for t in terms {
-                match TermDocs::open(tf.clone(), t)? {
+            for (i, t) in terms.iter().enumerate() {
+                let none = Vec::new();
+                match term_docs(tf.clone(), t, pre.get(i).unwrap_or(&none), file)? {
                     Some(t) => ts.push(t),
                     None => break,
                 }
