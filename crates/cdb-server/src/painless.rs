@@ -474,11 +474,18 @@ impl Parser {
     }
 
     fn declaration(&mut self) -> EsResult<Stmt> {
+        // a `double` or `float` local holds a double whatever its initializer (`double t = 0` is 0.0)
+        let floating = matches!(self.peek(), Some(T::Id(t)) if matches!(t.as_str(), "double" | "float" | "Double" | "Float"))
+            && !matches!(self.t.get(self.i + 1), Some(T::Op("[")));
         self.skip_type();
         let mut vars = Vec::new();
         loop {
             let name = self.ident()?;
             let init = if self.eat("=") { Some(self.expr()?) } else { None };
+            let init = match init {
+                Some(e) if floating => Some(Expr::Cast("double".into(), Box::new(e))),
+                other => other,
+            };
             vars.push((name, init));
             if !self.eat(",") {
                 break;

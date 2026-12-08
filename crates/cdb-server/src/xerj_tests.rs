@@ -581,6 +581,8 @@ fn scripted_metric_runs_init_map_combine_and_reduce() {
         }}}}),
     );
     assert_eq!(r["aggregations"]["p"]["value"].as_f64(), Some(want_ok), "{r}");
+    // `double s = 0` holds a double, so the value is rendered as one (as Elasticsearch: 1234.0)
+    assert!(r["aggregations"]["p"]["value"].is_f64(), "{r}");
     // under a query, without init script, `doc.field` access, as a sub-aggregation
     let r = search(
         &s,
