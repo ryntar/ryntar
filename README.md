@@ -34,10 +34,8 @@ Switching a Go application only requires changing the address:
 es, _ := elasticsearch.NewClient(elasticsearch.Config{Addresses: []string{"http://ryntar-host:9200"}})
 ```
 
-Example: [examples/go-client](https://github.com/ryntar/main/blob/main/examples/go-client/main.go) in the parent repository [ryntar/main](https://github.com/ryntar/main) (`ES_URL=http://localhost:9200 go run ./examples/go-client` from there).
-Check on the test bench: `ES_URL=http://localhost:9201 make seed compare` → 462/498 (92.8%), the rest are dictionary-based
-CJK/Thai analyzers. What is supported and how it differs: [docs/compatibility.md](docs/compatibility.md);
-report and speed comparison with ES: [docs/server-report.md](https://github.com/ryntar/main/blob/main/docs/server-report.md).
+Any Elasticsearch client works the same way (Python, Java, JavaScript, curl).
+What is supported and how it differs from Elasticsearch: [docs/compatibility.md](docs/compatibility.md).
 
 ## Security
 
@@ -45,29 +43,18 @@ The server binds to `127.0.0.1` by default. Cluster nodes authenticate each othe
 (`RYNTAR_CLUSTER_SECRET_FILE`, mandatory in cluster mode); client authentication with roles is optional
 (`RYNTAR_AUTH_FILE`, `RYNTAR_PASSWORD`). Details and limits: [docs/security.md](docs/security.md).
 
-## Local production-like stand (Kubernetes)
+## Deployment
 
-Everything runs locally: kind (1 control-plane + 3 workers), fake-gcs-server instead of GCS, no cloud access.
-
-```bash
-make -C ../es-compat-stand prod-up          # kind cluster + image + Helm chart + stand data, waits for green (http://localhost:30920)
-make -C ../es-compat-stand prod-test        # 12 failure / upgrade / restore scenarios under load, summary in bench/prodtest-results/
-deploy/monitoring/install.sh   # Prometheus :30900, Grafana :30300 (dashboard "ryntar — cluster"), Jaeger
-../scripts/prodtest/soak.sh     # SOAK_HOURS=3: memory / files / segments / disk must plateau
-../scripts/prodtest/loadcmp.sh ryntar  # p50/p95/p99 and QPS at 8/16/64 threads
-make -C ../es-compat-stand prod-down
-```
-
-Chart: [deploy/helm/ryntar](deploy/helm/ryntar), image: [deploy/docker](deploy/docker), dashboards:
-[deploy/grafana](deploy/grafana), alerts: [deploy/alerts](deploy/alerts). Results, what could not be verified
-locally, risks and the staging checklist: [docs/prod-readiness.md](https://github.com/ryntar/main/blob/main/docs/prod-readiness.md).
+* Docker image: [deploy/docker](deploy/docker) (`ryntar/ryntar` on Docker Hub);
+* Kubernetes: Helm chart [deploy/helm/ryntar](deploy/helm/ryntar), local kind setup [deploy/kind](deploy/kind);
+* monitoring: Prometheus/Grafana/Jaeger install [deploy/monitoring](deploy/monitoring), dashboards
+  [deploy/grafana](deploy/grafana), alerts [deploy/alerts](deploy/alerts).
 
 ## Core
 
-* [docs/hardening-report.md](https://github.com/ryntar/main/blob/main/docs/hardening-report.md) — report of the "hardening" stage: before → after, limits, comparison with ClickHouse / DuckDB / Elasticsearch, errors, risks;
-* [docs/report.md](https://github.com/ryntar/main/blob/main/docs/report.md) — report of the first stage;
-* [docs/bench.md](https://github.com/ryntar/main/blob/main/docs/bench.md) — all benchmarks; [docs/adr/](docs/adr/) — decisions; [docs/assumptions.md](https://github.com/ryntar/main/blob/main/docs/assumptions.md) — assumptions;
-* [docs/plan.md](https://github.com/ryntar/main/blob/main/docs/plan.md), [docs/progress.md](https://github.com/ryntar/main/blob/main/docs/progress.md) — plan and progress.
+Design decisions are recorded in [docs/adr/](docs/adr/): segment format, codecs, caches, the query executor, text,
+spatial and vector indexes, sharding and replication. Benchmark scripts and raw Rally results:
+[ryntar/bench](https://github.com/ryntar/bench).
 
 ```bash
 cargo test --workspace
