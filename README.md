@@ -15,6 +15,8 @@ Images for linux/amd64 and linux/arm64, about 31 MB to download.
 
 ## Speed against Elasticsearch
 
+![Elasticsearch vs Ryntar: median search p50 by query group, ms](docs/img/ryntar-vs-es.png)
+
 Rally, seven tracks (geonames, pmc, http_logs, nested, geopoint, dense_vector, nyc_taxis), both engines on the same
 machine on the same day with a 4 GB memory limit, Elasticsearch 9.5.7: of 157 operations 143 have p50, p90 and
 throughput not worse than Elasticsearch, 3 are worse; median search p50 1.84 ms against 5.08 ms. Details and the
