@@ -1,4 +1,4 @@
-//! End-to-end checks of query and aggregation shapes from the XERJ benchmark (flat documents with keyword,
+//! End-to-end checks of query and aggregation shapes of an agent-log workload (flat documents with keyword,
 //! numeric, date and boolean fields): results as ES gives them, and the same through the legacy executor and
 //! the clause executor.
 
