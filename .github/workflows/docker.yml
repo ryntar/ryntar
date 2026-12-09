@@ -5,7 +5,7 @@ name: docker
 #   * manual run with input `version`       -> :<version>, :<major.minor>, :latest (when `latest` is on), :sha-<short>
 #   * manual run without `version`          -> :sha-<short>
 # A manual run builds the branch picked in "Use workflow from", or input `ref` when given. To publish a released
-# version: run from main with ref = v0.1.0 and version = 0.1.0.
+# version: run from main with ref = v1.0.0 and version = 1.0.0.
 # Requires repository secrets DOCKERHUB_USERNAME and DOCKERHUB_TOKEN (Docker Hub access token with write access).
 # No run after every push to main: that is off together with ci.yml's triggers, to save the Actions allowance.
 on:

@@ -140,7 +140,7 @@ dependencies = [
 
 [[package]]
 name = "cdb-cli"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "cdb-codec",
  "cdb-common",
@@ -154,7 +154,7 @@ dependencies = [
 
 [[package]]
 name = "cdb-codec"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "cdb-common",
  "criterion",
@@ -165,7 +165,7 @@ dependencies = [
 
 [[package]]
 name = "cdb-common"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "criterion",
  "libc",
@@ -174,7 +174,7 @@ dependencies = [
 
 [[package]]
 name = "cdb-engine"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "cdb-codec",
  "cdb-common",
@@ -193,7 +193,7 @@ dependencies = [
 
 [[package]]
 name = "cdb-format"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "cdb-codec",
  "cdb-common",
@@ -208,7 +208,7 @@ dependencies = [
 
 [[package]]
 name = "cdb-server"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "base64",
  "bincode",
