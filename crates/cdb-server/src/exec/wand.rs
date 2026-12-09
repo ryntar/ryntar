@@ -315,6 +315,11 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
                 boost: *boost,
             }
         }
+        // `query_string` / `simple_query_string`: the query they expand to (once per shard and request)
+        Q::QueryString { ast, opts } => {
+            let q = ctx.query_string(ast, opts)?;
+            return plan_with(ctx, &q, scored);
+        }
         _ => return Ok(None),
     }))
 }

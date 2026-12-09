@@ -15,6 +15,93 @@ pub enum SDef {
         mode: Mode,
     },
     Rate(RateDef),
+    Scripted(ScriptDef),
+}
+
+/// `scripted_metric`: painless scripts over a `state` map (init once per shard, map per document, combine
+/// at the end of the shard), reduced over the shards' results.
+#[derive(Debug)]
+pub struct ScriptDef {
+    init: Option<J>,
+    map: J,
+    combine: J,
+    reduce: J,
+    /// `params` of the aggregation, given to every script as `params`
+    params: J,
+    /// the fields the map script reads through `doc`
+    fields: Vec<String>,
+}
+
+thread_local! {
+    /// Compiled scripts by their definition (a compiled script stays on its thread).
+    static SCRIPTS: std::cell::RefCell<HashMap<String, std::rc::Rc<(crate::painless::Program, J)>>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// Runs the script `def` with the variables `vars` (its own `params` over the aggregation's).
+fn run_script(def: &J, agg_params: &J, vars: Vec<(&str, crate::painless::V)>) -> EsResult<crate::painless::V> {
+    use crate::painless::V;
+    let key = def.to_string();
+    let compiled = SCRIPTS.with(|c| c.borrow().get(&key).cloned());
+    let compiled = match compiled {
+        Some(p) => p,
+        None => {
+            let p = std::rc::Rc::new(crate::painless::parse(def)?);
+            SCRIPTS.with(|c| {
+                let mut c = c.borrow_mut();
+                if c.len() > 256 {
+                    c.clear();
+                }
+                c.insert(key, p.clone());
+            });
+            p
+        }
+    };
+    let mut params = agg_params.clone();
+    if let (Some(o), Some(own)) = (params.as_object_mut(), compiled.1.as_object()) {
+        for (k, v) in own {
+            o.insert(k.clone(), v.clone());
+        }
+    }
+    let mut all = vars;
+    all.push(("params", V::from_json(&params)));
+    compiled.0.run(all)
+}
+
+/// The fields a script reads as `doc['f']`, `doc["f"]` or `doc.f` (with every dotted prefix of `doc.a.b`).
+fn doc_fields(src: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let b = src.as_bytes();
+    let mut i = 0;
+    while let Some(off) = src[i..].find("doc") {
+        let at = i + off;
+        i = at + 3;
+        if at > 0 && (b[at - 1].is_ascii_alphanumeric() || b[at - 1] == b'_' || b[at - 1] == b'.') {
+            continue;
+        }
+        let rest = src[i..].trim_start();
+        if let Some(r) = rest.strip_prefix('[') {
+            let r = r.trim_start();
+            if let Some(q) = r.chars().next().filter(|c| *c == '\'' || *c == '"') {
+                if let Some(end) = r[1..].find(q) {
+                    out.push(r[1..1 + end].to_string());
+                }
+            }
+        } else if let Some(r) = rest.strip_prefix('.') {
+            let name: String = r.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.').collect();
+            let mut acc = String::new();
+            for part in name.split('.').filter(|p| !p.is_empty()) {
+                if !acc.is_empty() {
+                    acc.push('.');
+                }
+                acc.push_str(part);
+                out.push(acc.clone());
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// `mode` of a `matrix_stats`: how a field of several values counts.
@@ -109,6 +196,13 @@ pub enum SSt {
     Str(StrSt),
     Matrix(Running),
     Rate { sum: Kahan },
+    /// `scripted_metric`: the shard's state while it is collected, then the shards' combined results
+    Scripted {
+        state: J,
+        init: bool,
+        parts: Vec<J>,
+        error: Option<String>,
+    },
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
@@ -255,6 +349,47 @@ pub(super) fn parse(kind: &str, name: &str, v: &J, subs: &[AggDef]) -> EsResult<
                 ctx: None,
             })
         }
+        "scripted_metric" => {
+            ext::known_fields(
+                kind,
+                v,
+                &["init_script", "map_script", "combine_script", "reduce_script", "params"],
+            )?;
+            no_subs()?;
+            let script = |key: &str, java: &str| -> EsResult<J> {
+                match v.get(key) {
+                    Some(x) if !x.is_null() => {
+                        crate::painless::parse(x)?;
+                        Ok(x.clone())
+                    }
+                    _ => Err(EsError::illegal(format!("[{java}] must not be null: [{name}]"))),
+                }
+            };
+            let init = match v.get("init_script") {
+                Some(x) if !x.is_null() => Some(script("init_script", "initScript")?),
+                _ => None,
+            };
+            let map = script("map_script", "mapScript")?;
+            let combine = script("combine_script", "combineScript")?;
+            let reduce = script("reduce_script", "reduceScript")?;
+            let params = match v.get("params") {
+                None | Some(J::Null) => J::Object(Map::new()),
+                Some(p @ J::Object(_)) => p.clone(),
+                Some(_) => return Err(EsError::parsing(format!("[{name}] params must be an object"))),
+            };
+            let src = match &map {
+                J::String(s) => s.clone(),
+                o => o.get("source").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            };
+            SDef::Scripted(ScriptDef {
+                init,
+                map,
+                combine,
+                reduce,
+                params,
+                fields: doc_fields(&src),
+            })
+        }
         _ => return Ok(None),
     }))
 }
@@ -265,6 +400,7 @@ impl SDef {
             SDef::Str { field, .. } => vec![field],
             SDef::Matrix { fields, .. } => fields.iter().map(String::as_str).collect(),
             SDef::Rate(r) => r.field.iter().map(String::as_str).collect(),
+            SDef::Scripted(def) => def.fields.iter().map(String::as_str).collect(),
         }
     }
     pub(super) fn format_field(&self) -> Option<&str> {
@@ -278,6 +414,7 @@ impl SDef {
             SDef::Str { .. } => "string_stats",
             SDef::Matrix { .. } => "matrix_stats",
             SDef::Rate(_) => "rate",
+            SDef::Scripted(_) => "scripted_metric",
         }
     }
 }
@@ -294,7 +431,55 @@ pub(super) fn new_state(x: &SDef) -> SSt {
         }),
         SDef::Matrix { .. } => SSt::Matrix(Running::default()),
         SDef::Rate(_) => SSt::Rate { sum: Kahan::default() },
+        SDef::Scripted(_) => SSt::Scripted {
+            state: J::Object(Map::new()),
+            init: false,
+            parts: Vec::new(),
+            error: None,
+        },
     }
+}
+
+/// `scripted_metric`: the init script on a state not initialized yet.
+fn script_init(def: &ScriptDef, state: &mut J, init: &mut bool) -> EsResult<()> {
+    if *init {
+        return Ok(());
+    }
+    *init = true;
+    if let Some(i) = &def.init {
+        let sv = crate::painless::V::from_json(state);
+        run_script(i, &def.params, vec![("state", sv.clone())])?;
+        *state = sv.checked_json()?;
+    }
+    Ok(())
+}
+
+/// `scripted_metric` at the end of a shard: the combine script's result is what the shard sends.
+pub(super) fn finish_shard(x: &SDef, s: &mut SSt) {
+    let (SDef::Scripted(def), SSt::Scripted { state, init, parts, error }) = (x, s) else { return };
+    if error.is_some() || !parts.is_empty() {
+        return;
+    }
+    let out = script_init(def, state, init).and_then(|_| {
+        let sv = crate::painless::V::from_json(state);
+        run_script(&def.combine, &def.params, vec![("state", sv)])?.checked_json()
+    });
+    match out {
+        Ok(v) => parts.push(v),
+        Err(e) => *error = Some(e.reason.clone()),
+    }
+    *state = J::Null;
+}
+
+/// `scripted_metric`: the reduce script over the shards' results, as `{"value": ...}`.
+pub(super) fn render_scripted(x: &SDef, s: SSt) -> EsResult<J> {
+    let (SDef::Scripted(def), SSt::Scripted { parts, error, .. }) = (x, s) else { return Ok(J::Null) };
+    if let Some(e) = error {
+        return Err(EsError::new(400, "script_exception", e));
+    }
+    let states = crate::painless::V::from_json(&J::Array(parts));
+    let v = run_script(&def.reduce, &def.params, vec![("states", states)])?.checked_json()?;
+    Ok(json!({ "value": v }))
 }
 
 /// Gives every `rate` the date histogram it is under.
@@ -327,6 +512,7 @@ pub(super) fn mark_rates(defs: &mut [AggDef], parent: Option<RateCtx>) {
 /// Checks done when a shard starts collecting: what the reference refuses there.
 pub(super) fn check(x: &SDef, agg: &str, ctx: &ShardCtx<'_>) -> EsResult<()> {
     match x {
+        SDef::Scripted(_) => {}
         SDef::Str { field, .. } => {
             if let Some(f) = ctx.mapping.get(field) {
                 if f.ty.is_text() {
@@ -403,7 +589,46 @@ fn numbers(dv: &Dv, multi: Option<&crate::index::MultiCol>, row: u32) -> Vec<f64
 type Col = (Arc<Dv>, Option<Arc<crate::index::MultiCol>>);
 
 /// One row.
-pub(super) fn collect(x: &SDef, s: &mut SSt, cols: &[Option<Col>], row: u32) {
+pub(super) fn collect(x: &SDef, s: &mut SSt, cols: &[Option<Col>], bools: &[bool], row: u32, score: f32) -> EsResult<()> {
+    if let (SDef::Scripted(def), SSt::Scripted { state, init, error, .. }) = (x, &mut *s) {
+        use crate::painless::V;
+        if error.is_some() {
+            return Ok(());
+        }
+        script_init(def, state, init)?;
+        // the doc values of the fields the script reads (booleans as booleans, dates as epoch milliseconds)
+        let mut doc = indexmap::IndexMap::new();
+        for (i, (name, col)) in def.fields.iter().zip(cols).enumerate() {
+            let Some((dv, multi)) = col else { continue };
+            let vals: Vec<V> = ext::row_terms(dv, multi.as_deref(), row)
+                .into_iter()
+                .map(|k| match k {
+                    TKey::I(n) if bools.get(i).copied().unwrap_or(false) => V::Bool(n != 0),
+                    TKey::I(n) => V::Int(n),
+                    TKey::F(b) => V::Num(f64::from_bits(b)),
+                    TKey::S(s) => V::Str(std::rc::Rc::from(&*s)),
+                })
+                .collect();
+            doc.insert(name.clone(), V::list(vals));
+        }
+        let sv = V::from_json(state);
+        run_script(
+            &def.map,
+            &def.params,
+            vec![
+                ("state", sv.clone()),
+                ("doc", V::Map(std::rc::Rc::new(std::cell::RefCell::new(doc)))),
+                ("_score", V::Num(score as f64)),
+            ],
+        )?;
+        *state = sv.checked_json()?;
+        return Ok(());
+    }
+    collect_plain(x, s, cols, row);
+    Ok(())
+}
+
+fn collect_plain(x: &SDef, s: &mut SSt, cols: &[Option<Col>], row: u32) {
     match (x, s) {
         (SDef::Str { missing, .. }, SSt::Str(st)) => {
             let mut values: Vec<Arc<str>> = match &cols[0] {
@@ -695,6 +920,15 @@ pub(super) fn merge(into: &mut SSt, from: SSt) {
         (SSt::Matrix(a), SSt::Matrix(b)) => a.merge(b),
         (SSt::Rate { sum: a }, SSt::Rate { sum: b }) => {
             a.add(b.value);
+        }
+        (
+            SSt::Scripted { parts: a, error: ea, .. },
+            SSt::Scripted { parts: b, error: eb, .. },
+        ) => {
+            a.extend(b);
+            if ea.is_none() {
+                *ea = eb;
+            }
         }
         _ => {}
     }

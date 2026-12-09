@@ -188,6 +188,9 @@ pub(crate) struct GeoLeaf {
     rough: OnceLock<u64>,
     /// see [`GeoLeaf::any_bytes`]
     any_bytes: OnceLock<Vec<u8>>,
+    /// the rows with some point in the region, for the modes whose full bitmap is another set (see
+    /// [`GeoLeaf::any_set`])
+    any: OnceLock<RoaringBitmap>,
     full: OnceLock<RoaringBitmap>,
     /// row windows asked for so far
     windows: AtomicU32,
@@ -286,6 +289,7 @@ impl GeoLeaf {
             found: OnceLock::new(),
             rough: OnceLock::new(),
             any_bytes: OnceLock::new(),
+            any: OnceLock::new(),
             full: OnceLock::new(),
             windows: AtomicU32::new(0),
         })
@@ -396,7 +400,7 @@ impl GeoLeaf {
             Mode::Any => self.any_rows(vx)?,
             Mode::NotAny => {
                 let mut b = self.point_rows(vx)?;
-                b -= self.any_rows(vx)?;
+                b -= self.any_set(vx)?;
                 b
             }
             Mode::All => {
@@ -415,6 +419,19 @@ impl GeoLeaf {
                 b
             }
         })
+    }
+
+    /// The rows with some point in the region (by the index), kept: the full bitmap for `Mode::Any`, a set of
+    /// its own for the other modes.
+    fn any_set(&self, vx: &ValueIndex) -> EsResult<&RoaringBitmap> {
+        if self.mode == Mode::Any {
+            return self.full();
+        }
+        if let Some(b) = self.any.get() {
+            return Ok(b);
+        }
+        let b = self.any_rows(vx)?;
+        Ok(self.any.get_or_init(|| b))
     }
 
     /// The rows with a point in the region as a dense bitset (by the index), for verifiers that answer many
@@ -646,13 +663,21 @@ impl Verifier for GeoVerifier<'_> {
         // as many rows as would switch to the region's rows, dense enough over their span (a search's window, or
         // the segment): bitmap operations answer
         let (Some(lo), Some(hi)) = (acc.min(), acc.max()) else { return Ok(None) };
-        if acc.len() < self.switch || ((hi - lo) as u64) > acc.len() * 64 {
+        if acc.len() < self.switch {
             return Ok(None);
         }
         let l = self.leaf;
         let every = l.vx.as_deref().is_some_and(|vx| vx.row_count() == l.rows as u64);
         if !(self.mode == Mode::Any || (self.mode == Mode::NotAny && every)) {
             return Ok(None);
+        }
+        if ((hi - lo) as u64) > acc.len() * 64 {
+            // rows spread thin over the segment: the region's rows as a set (its cost is that of the rows the
+            // verifier would switch to after `switch` tests; set operations then answer instead of a test per row)
+            let Some(vx) = l.vx.as_deref() else { return Ok(None) };
+            bump!(BULK);
+            let region = l.any_set(vx)?;
+            return Ok(Some(if self.mode == Mode::Any { acc & region } else { acc - region }));
         }
         let Some(d) = l.any_bytes()? else { return Ok(None) };
         bump!(BULK);

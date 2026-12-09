@@ -374,8 +374,102 @@ pub fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<B
                 None => return legacy(),
             }
         }
+        // `prefix`, `wildcard`, `regexp` and `match_bool_prefix` over a keyword field: constant score, the rows
+        // whose value is one of the dictionary values the pattern matches (`ShardCtx::multi_term`)
+        Q::Prefix { field, boost, .. } | Q::MultiTerm { field, boost, .. } | Q::BoolPrefix { field, boost, .. }
+            if keyword_plain(ctx, field) =>
+        {
+            match keyword_multi_term(ctx, q, st, need)? {
+                Some(c) => c,
+                None => return fallback(score_of(need, *boost)),
+            }
+        }
         _ => return legacy(),
     })
+}
+
+/// A field mapped as `keyword` (a column of dictionary codes) that the multi-term leaf reads.
+fn keyword_plain(ctx: &ShardCtx, field: &str) -> bool {
+    !field.starts_with('_') && ctx.mapping.get(field).is_some_and(|f| matches!(f.ty, FType::Keyword { .. }))
+}
+
+/// Dictionary runs above which a pattern stays on the legacy evaluation (one interval per run).
+const MAX_PATTERN_RUNS: usize = 256;
+
+/// The leaf of a multi-term query over a keyword field (see [`keyword_plain`]): a prefix is the byte range
+/// `[p, p + 1)`; a pattern is the runs of consecutive dictionary codes it matches in this segment, each the
+/// range between its first and last value. The rows are those `ShardCtx::keyword_rows` gives (the values of
+/// the segment's dictionary the matcher accepts, the further values of multi-valued rows included).
+/// `Ok(None)`: not covered here (too many runs, a column of another type).
+fn keyword_multi_term(ctx: &ShardCtx, q: &Q, st: &SegState, need: bool) -> EsResult<Option<Box<dyn Clause>>> {
+    let (field, boost) = match q {
+        Q::Prefix { field, boost, .. } | Q::MultiTerm { field, boost, .. } | Q::BoolPrefix { field, boost, .. } => {
+            (field, *boost)
+        }
+        _ => return Ok(None),
+    };
+    let Some(f) = ctx.mapping.get(field) else { return Ok(None) };
+    let score = score_of(need, boost);
+    let leaf = |pred: Option<Pred>| -> EsResult<Option<Box<dyn Clause>>> {
+        Ok(ColLeaf::new(st, pred.map(Arc::new), score, "multi_term")?.map(|c| Box::new(c) as Box<dyn Clause>))
+    };
+    let str_value = |s: &[u8]| cdb_engine::schema::Value::Str(s.to_vec());
+    let prefix = |p: &[u8]| -> Pred {
+        // the byte strings starting with `p`: from `p` up to (excluding) `p` with its last byte below 0xff raised
+        let mut up = p.to_vec();
+        while up.last() == Some(&0xff) {
+            up.pop();
+        }
+        let hi = match up.last_mut() {
+            Some(b) => {
+                *b += 1;
+                Some((str_value(&up), false))
+            }
+            None => None,
+        };
+        Pred::range(f.col, Some((str_value(p), true)), hi)
+    };
+    match q {
+        Q::Prefix { value, .. } => leaf(Some(prefix(value.as_bytes()))),
+        // the keyword analyzer (and the field's normalizer) gives one token: a prefix query (`eval_bool_prefix`)
+        Q::BoolPrefix { query, .. } => leaf(Some(prefix(f.normalize(query).as_bytes()))),
+        Q::MultiTerm { matcher, .. } => {
+            let dv = st.seg.dv(f.col)?;
+            let dict = match &*dv {
+                crate::index::Dv::K { dict, .. } => dict,
+                crate::index::Dv::Missing => return leaf(None),
+                _ => return Ok(None),
+            };
+            let mut runs: Vec<(usize, usize)> = Vec::new();
+            for c in matcher.matches(dict) {
+                match runs.last_mut() {
+                    Some(r) if r.1 + 1 == c => r.1 = c,
+                    _ => {
+                        if runs.len() == MAX_PATTERN_RUNS {
+                            return Ok(None);
+                        }
+                        runs.push((c, c));
+                    }
+                }
+            }
+            let mut preds: Vec<Pred> = runs
+                .iter()
+                .map(|&(a, b)| {
+                    Pred::range(
+                        f.col,
+                        Some((str_value(dict[a].as_bytes()), true)),
+                        Some((str_value(dict[b].as_bytes()), true)),
+                    )
+                })
+                .collect();
+            match preds.len() {
+                0 => leaf(None),
+                1 => leaf(preds.pop()),
+                _ => leaf(Some(Pred::Or(preds))),
+            }
+        }
+        _ => Ok(None),
+    }
 }
 
 /// The core predicate of a `terms` list: converted once per request and shard for a long list (the same
@@ -473,6 +567,9 @@ pub fn const_shape(ctx: &ShardCtx, q: &Q) -> bool {
                     }))
         }
         Q::Bool { must, should, .. } => should.is_empty() && must.iter().all(|q| const_shape(ctx, q)),
+        // multi-term queries over a keyword field (`keyword_multi_term`, or the legacy evaluation with the same
+        // constant score)
+        Q::Prefix { field, .. } | Q::MultiTerm { field, .. } | Q::BoolPrefix { field, .. } => keyword_plain(ctx, field),
         // the geo queries `leaf_geo` runs natively: constant scores
         Q::GeoBox { field, .. }
         | Q::GeoDistance {

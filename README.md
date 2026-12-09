@@ -35,7 +35,7 @@ Everything runs locally: kind (1 control-plane + 3 workers), fake-gcs-server ins
 
 ```bash
 make -C ../es-compat-stand prod-up          # kind cluster + image + Helm chart + stand data, waits for green (http://localhost:30920)
-make -C ../es-compat-stand prod-test        # 12 failure / upgrade / restore scenarios under load, summary in ryntar-bench/prodtest-results/
+make -C ../es-compat-stand prod-test        # 12 failure / upgrade / restore scenarios under load, summary in bench/prodtest-results/
 deploy/monitoring/install.sh   # Prometheus :30900, Grafana :30300 (dashboard "ryntar — cluster"), Jaeger
 ../scripts/prodtest/soak.sh     # SOAK_HOURS=3: memory / files / segments / disk must plateau
 ../scripts/prodtest/loadcmp.sh ryntar  # p50/p95/p99 and QPS at 8/16/64 threads
