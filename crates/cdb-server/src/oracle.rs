@@ -766,7 +766,14 @@ impl Gen {
                 8 => {
                     let Some(f) = self.field_of(nested, &[Kind::Keyword]) else { continue };
                     let p = format!("k{}", self.r.below(10));
-                    return json!({"prefix": {f.name: p}});
+                    return match self.r.below(6) {
+                        0 => json!({"wildcard": {f.name: format!("{p}*{}", self.r.below(10))}}),
+                        1 => json!({"wildcard": {f.name: {"value": format!("K?{}*", self.r.below(10)), "case_insensitive": true}}}),
+                        2 => json!({"regexp": {f.name: format!("k[0-9]*{}", self.r.below(10))}}),
+                        3 => json!({"match_bool_prefix": {f.name: p}}),
+                        4 => json!({"prefix": {f.name: {"value": p.to_uppercase(), "case_insensitive": true}}}),
+                        _ => json!({"prefix": {f.name: p}}),
+                    };
                 }
                 9 | 10 => {
                     let Some(f) = self.field_of(nested, &[Kind::Text, Kind::Keyword]) else { continue };

@@ -5,6 +5,19 @@ use crate::aggs::Kahan;
 /// Default `tdigest.compression`.
 pub const DEFAULT_COMPRESSION: f64 = 100.0;
 
+/// A double's key in the order of `f64::total_cmp` (the same transform), as a signed integer.
+#[inline]
+fn total_key(v: f64) -> i64 {
+    let b = v.to_bits() as i64;
+    b ^ ((((b >> 63) as u64) >> 1) as i64)
+}
+
+/// The double of a [`total_key`].
+#[inline]
+fn from_total_key(k: i64) -> f64 {
+    f64::from_bits((k ^ ((((k >> 63) as u64) >> 1) as i64)) as u64)
+}
+
 /// Quantile sketch with the behaviour of Elasticsearch's default (`HybridDigest`): while it holds at most
 /// `20 × compression` values they are all kept and quantiles are exact (linear interpolation between the two
 /// closest ranks); beyond that the values are folded into a t-digest of bounded size.
@@ -88,12 +101,32 @@ impl Digest {
     /// Folds everything into centroids of bounded number: small near the tails (precise extreme quantiles),
     /// larger in the middle.
     fn compress(&mut self) {
-        let mut all: Vec<(f64, f64)> = std::mem::take(&mut self.centroids);
-        all.extend(self.vals.drain(..).map(|v| (v, 1.0)));
+        let cents: Vec<(f64, f64)> = std::mem::take(&mut self.centroids);
+        let all = if cents.is_sorted_by(|a, b| a.0.total_cmp(&b.0).is_le()) {
+            // the centroids of the last compression are in order: the values sorted apart and merged in, a
+            // centroid before a value with the same mean — the order the stable sort of the centroids followed
+            // by the values gives (values with equal keys are the same bits and weigh 1 each)
+            let mut keys: Vec<i64> = self.vals.drain(..).map(total_key).collect();
+            keys.sort_unstable();
+            let mut all: Vec<(f64, f64)> = Vec::with_capacity(cents.len() + keys.len());
+            let mut ci = cents.into_iter().peekable();
+            for k in keys {
+                while let Some(c) = ci.next_if(|c| total_key(c.0) <= k) {
+                    all.push(c);
+                }
+                all.push((from_total_key(k), 1.0));
+            }
+            all.extend(ci);
+            all
+        } else {
+            let mut all = cents;
+            all.extend(self.vals.drain(..).map(|v| (v, 1.0)));
+            all.sort_by(|a, b| a.0.total_cmp(&b.0));
+            all
+        };
         if all.is_empty() {
             return;
         }
-        all.sort_by(|a, b| a.0.total_cmp(&b.0));
         let total: f64 = all.iter().map(|c| c.1).sum();
         // Scale function k2 (the default of the Elasticsearch digest): the size of a centroid is proportional
         // to q(1 − q), so the tails — where percentiles such as 99.9 live — are kept almost value by value.
@@ -327,6 +360,106 @@ impl ExtMet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The compression as it was before the merge of sorted values: one stable sort of everything.
+    fn compress_reference(d: &mut Digest) {
+        let mut all: Vec<(f64, f64)> = std::mem::take(&mut d.centroids);
+        all.extend(d.vals.drain(..).map(|v| (v, 1.0)));
+        if all.is_empty() {
+            return;
+        }
+        all.sort_by(|a, b| a.0.total_cmp(&b.0));
+        d.vals = Vec::new();
+        // the same fold as `compress`, on the sorted list
+        let total: f64 = all.iter().map(|c| c.1).sum();
+        let delta = 2.0 * d.compression;
+        let z = 4.0 * (total / delta).max(1.0).ln() + 24.0;
+        let k = |q: f64| {
+            let q = q.clamp(1e-15, 1.0 - 1e-15);
+            delta / z * (q / (1.0 - q)).ln()
+        };
+        let mut out: Vec<(f64, f64)> = Vec::new();
+        let mut done = 0.0;
+        let (mut mean, mut weight) = all[0];
+        let mut k_start = k(0.0);
+        for &(m, w) in &all[1..] {
+            if k((done + weight + w) / total) - k_start <= 1.0 {
+                mean += (m - mean) * w / (weight + w);
+                weight += w;
+            } else {
+                out.push((mean, weight));
+                done += weight;
+                k_start = k(done / total);
+                mean = m;
+                weight = w;
+            }
+        }
+        out.push((mean, weight));
+        d.centroids = out;
+    }
+
+    fn bits(d: &Digest) -> Vec<(u64, u64)> {
+        d.centroids.iter().map(|c| (c.0.to_bits(), c.1.to_bits())).collect()
+    }
+
+    #[test]
+    fn merged_compression_equals_the_stable_sort() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let specials = [0.0, -0.0, 1e300, -1e300, -1e-300, 5.0];
+        for case in 0..40 {
+            let compression = [10.0, 20.0, 100.0, 333.0][case % 4];
+            let mut a = Digest::new(compression);
+            let mut b = Digest::new(compression);
+            let n = 500 + (next() % 30_000) as usize;
+            for i in 0..n {
+                let r = next();
+                let v = match r % 10 {
+                    0 => specials[(r >> 8) as usize % specials.len()],
+                    1..=4 => ((r >> 8) % 50) as f64,
+                    _ => ((r >> 11) as f64 / (1u64 << 53) as f64 - 0.3) * 1e4,
+                };
+                a.add(v);
+                // `b`: the same values, every compression done by the reference
+                b.vals.push(v);
+                b.min = b.min.min(v);
+                b.max = b.max.max(v);
+                if b.vals.len() > b.exact_limit() {
+                    compress_reference(&mut b);
+                }
+                assert_eq!(bits(&a), bits(&b), "case {case}, value {i}");
+                if i % 7919 == 7918 {
+                    // a weighted value and a merge (centroids out of order) now and then
+                    a.add_weighted(v, 70_000);
+                    b.centroids.push((v, 70_000.0));
+                    compress_reference(&mut b);
+                    assert_eq!(bits(&a), bits(&b), "case {case}, weighted at {i}");
+                }
+            }
+            let mut other = Digest::new(compression);
+            for i in 0..5000 {
+                other.add((i * 37 % 1000) as f64);
+            }
+            let other2 = other.clone();
+            a.merge(other);
+            b.min = b.min.min(other2.min);
+            b.max = b.max.max(other2.max);
+            b.vals.extend(other2.vals);
+            let had = !other2.centroids.is_empty();
+            b.centroids.extend(other2.centroids);
+            if had || b.vals.len() > b.exact_limit() || !b.centroids.is_empty() {
+                compress_reference(&mut b);
+            }
+            assert_eq!(bits(&a), bits(&b), "case {case}, merged");
+            assert_eq!(a.quantile(0.5).map(f64::to_bits), b.quantile(0.5).map(f64::to_bits));
+            assert_eq!(a.mad().map(f64::to_bits), b.mad().map(f64::to_bits));
+        }
+    }
 
     fn digest(vals: impl IntoIterator<Item = f64>) -> Digest {
         let mut d = Digest::new(DEFAULT_COMPRESSION);
