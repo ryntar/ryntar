@@ -82,4 +82,4 @@ Third-party material and its terms: [NOTICE](NOTICE), [THIRD-PARTY.md](THIRD-PAR
 **Name.** "ryntar" is the name of this project. Forks and modified versions must use a different name and must
 not suggest that they are the original project or endorsed by it.
 
-Elasticsearch is a trademark of Elasticsearch B.V.; ryntar is not affiliated with or endorsed by Elastic.
+Elasticsearch is a trademark of Elasticsearch B.V., registered in the U.S. and in other countries. ryntar is not affiliated with or endorsed by Elastic.
