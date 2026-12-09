@@ -1822,13 +1822,39 @@ fn apply_rescore(ctx: &ShardCtx<'_>, t: &Target, req: &SearchReq, cands: &mut [C
     Ok(())
 }
 
-/// Estimated work of the remaining segments above which they run in parallel (see [`seg_map`]). The estimate
-/// extrapolates the largest segment's time per row, which falls short for work that does not shrink with a
-/// segment's rows (an index search across a region's border costs about the same in a small segment as in a
-/// large one), and a query's work may be split between the compile and the match pass, each judged on its own:
-/// 2 ms left a shard's 1-2 ms of remaining segments on one thread, depending on how the rows happened to be
-/// spread over segments after the load.
-const PAR_MIN: std::time::Duration = std::time::Duration::from_millis(1);
+/// Estimated work of the remaining segments above which they run in parallel (see [`seg_map`]).
+const PAR_MIN: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// [`PAR_MIN`] for a query with a geo region search (see [`Work::Region`]).
+const PAR_MIN_REGION: std::time::Duration = std::time::Duration::from_millis(1);
+
+/// How a query's work per segment grows with the segment's rows, for the estimate of [`seg_map`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Work {
+    /// mostly with the rows
+    Rows,
+    /// a geo index search: its cost follows the region's border, about the same in a small segment as in a large
+    /// one, and it is split between the compile pass (clause estimates run the search) and the match pass, each
+    /// judged on its own. With the per-row estimate alone a shard's 1-2 ms of remaining segments ran on one
+    /// thread or in parallel depending on how a load had spread the rows over segments.
+    Region,
+}
+
+impl Work {
+    /// The kind of work of a query: `Region` when it holds a geo query on a field (a region search).
+    pub(crate) fn of(q: &query::Q) -> Work {
+        use query::Q;
+        fn region(q: &Q) -> bool {
+            matches!(q, Q::GeoBox { .. } | Q::GeoDistance { .. } | Q::GeoCircle { .. } | Q::GeoShape { .. } | Q::GeoGrid { .. })
+                || q.children().into_iter().any(region)
+        }
+        if region(q) {
+            Work::Region
+        } else {
+            Work::Rows
+        }
+    }
+}
 
 /// The time the segments `rest` would take on one thread, from one segment of `rows` rows that took `took`: the
 /// smaller of the per-row and the per-segment extrapolations (a query whose cost is mostly per segment, such as
@@ -1841,6 +1867,16 @@ fn par_estimate(took: std::time::Duration, rows: u64, rest: &[SegState]) -> std:
     std::time::Duration::from_nanos(by_rows.min(by_segs) as u64)
 }
 
+/// The time of the segments `rest` for [`Work::Region`]: between the per-row extrapolation (smaller: `rows` is the
+/// largest segment's) and the per-segment one, their geometric mean.
+fn region_estimate(took: std::time::Duration, rows: u64, rest: &[SegState]) -> std::time::Duration {
+    let t = took.as_nanos() as f64;
+    let rest_rows: u64 = rest.iter().map(|s| s.seg.rows as u64).sum();
+    let by_rows = t / rows.max(1) as f64 * rest_rows as f64;
+    let by_segs = t * rest.len() as f64;
+    std::time::Duration::from_nanos((by_rows * by_segs).sqrt().min(by_segs) as u64)
+}
+
 /// `f` over the segments of a shard in parallel when that pays (plan task 3.6); `None` for the segments left to
 /// the caller (who then runs them in order, one at a time: their results are not all held at once). Two
 /// segments run first on this thread: the smallest (it pays the request's one-time work: shard statistics,
@@ -1848,6 +1884,16 @@ fn par_estimate(took: std::time::Duration, rows: u64, rest: &[SegState]) -> std:
 /// run as tasks of the current pool when that time per row, times their rows, is above [`PAR_MIN`]; for a cheap
 /// query (a term over postings, a phrase) tasks would cost more than they save.
 pub(crate) fn seg_map<T: Send>(segs: &[SegState], f: impl Fn(usize, &SegState) -> T + Sync) -> Vec<Option<T>> {
+    seg_map_for(segs, Work::Rows, f)
+}
+
+/// [`seg_map`] for work of the given kind: for [`Work::Region`] the remaining segments' time is the geometric
+/// mean of the per-row and the per-segment extrapolations, against [`PAR_MIN_REGION`].
+pub(crate) fn seg_map_for<T: Send>(
+    segs: &[SegState],
+    work: Work,
+    f: impl Fn(usize, &SegState) -> T + Sync,
+) -> Vec<Option<T>> {
     let mut out: Vec<Option<T>> = (0..segs.len()).map(|_| None).collect();
     let rows = |i: usize| segs[i].seg.rows as u64;
     let small = (0..segs.len()).min_by_key(|&i| rows(i));
@@ -1860,7 +1906,11 @@ pub(crate) fn seg_map<T: Send>(segs: &[SegState], f: impl Fn(usize, &SegState) -
     }
     let rest: Vec<usize> = (0..segs.len()).filter(|&i| out[i].is_none()).collect();
     let rest_segs: Vec<SegState> = rest.iter().map(|&i| segs[i].clone()).collect();
-    if rest.len() > 1 && large.is_some_and(|l| par_estimate(took, rows(l), &rest_segs) > PAR_MIN) {
+    let worth = |l: usize| match work {
+        Work::Rows => par_estimate(took, rows(l), &rest_segs) > PAR_MIN,
+        Work::Region => region_estimate(took, rows(l), &rest_segs) > PAR_MIN_REGION,
+    };
+    if rest.len() > 1 && large.is_some_and(worth) {
         use rayon::prelude::*;
         let done: Vec<(usize, T)> = rest.par_iter().map(|&i| (i, f(i, &segs[i]))).collect();
         for (i, r) in done {
@@ -2030,10 +2080,12 @@ pub fn run_shard(
     // the query compiled per segment: all segments at once (in parallel) when the whole shard is read, else
     // the first one here and the others as the loop reaches them
     let compile_seg = |st: &SegState| Some(exec::compile(&ctx, &req.query, st, true));
+    let work = Work::of(&req.query);
     let mut clauses: Vec<Option<EsResult<Box<dyn exec::Clause>>>> = match (on_clauses, plain) {
         (false, _) => Vec::new(),
         (true, true) => {
-            let mut v: Vec<_> = seg_map(segs, |_, st| compile_seg(st)).into_iter().map(Option::flatten).collect();
+            let mut v: Vec<_> =
+                seg_map_for(segs, work, |_, st| compile_seg(st)).into_iter().map(Option::flatten).collect();
             // (the first segment's clause gives the constant score below)
             if v[0].is_none() {
                 v[0] = compile_seg(&segs[0]);
@@ -2257,12 +2309,12 @@ pub fn run_shard(
             let left: Vec<usize> = (0..segs.len()).filter(|&i| !counted[i]).collect();
             let left_segs: Vec<SegState> = left.iter().map(|&i| segs[i].clone()).collect();
             let mut pre: Vec<Option<EsResult<query::Res>>> = (0..segs.len()).map(|_| None).collect();
-            for (j, r) in seg_map(&left_segs, |j, st| match_seg(take(left[j], st), st)).into_iter().enumerate() {
+            for (j, r) in seg_map_for(&left_segs, work, |j, st| match_seg(take(left[j], st), st)).into_iter().enumerate() {
                 pre[left[j]] = r;
             }
             pre
         } else {
-            seg_map(segs, |i, st| match_seg(take(i, st), st))
+            seg_map_for(segs, work, |i, st| match_seg(take(i, st), st))
         };
         // the clauses of the segments left for the loop
         clauses = cs.into_iter().map(|c| c.into_inner().ok().flatten()).collect();
