@@ -324,7 +324,10 @@ mod tests {
         // a shard within its budget: nothing
         assert!(pick_many(&segs[..5], 3).is_empty());
         // a next merge that would take the result of a picked one is not run beside it
-        let tier: Vec<SegSize> = (0..11).map(|_| full(100_000)).chain((0..9).map(|_| full(1_000_000))).collect();
+        let tier: Vec<SegSize> = (0..11)
+            .map(|_| full(100_000))
+            .chain((0..9).map(|_| full(1_000_000)))
+            .collect();
         for p in pick_many(&tier, 3) {
             assert!(p.iter().all(|i| *i < tier.len()));
         }

@@ -757,7 +757,10 @@ impl TileRows {
     const EDGE: f64 = 1e-9;
 
     pub fn new(tiles: u32) -> TileRows {
-        TileRows { tiles, rows: Vec::new() }
+        TileRows {
+            tiles,
+            rows: Vec::new(),
+        }
     }
 
     /// The north edge of row `y` (its south edge is the north edge of row `y + 1`).
@@ -989,7 +992,11 @@ mod grid_tests {
         let mut rows: Vec<TileRows> = (0..=29).map(|z| TileRows::new(1u32 << z)).collect();
         for _ in 0..200_000 {
             let (lat, lon) = (next() * 180.0 - 90.0, next() * 360.0 - 180.0);
-            let (lat, lon) = if next() < 0.3 { (48.8 + next() * 0.2, 2.2 + next() * 0.2) } else { (lat, lon) };
+            let (lat, lon) = if next() < 0.3 {
+                (48.8 + next() * 0.2, 2.2 + next() * 0.2)
+            } else {
+                (lat, lon)
+            };
             let la = (enc_lat(lat) as i32 as u32) ^ 0x8000_0000;
             let lo = (enc_lon(lon) as i32 as u32) ^ 0x8000_0000;
             let mut m = 0u64;

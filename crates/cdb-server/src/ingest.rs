@@ -685,7 +685,9 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             };
             let bytes = n * mult;
             if !bytes.is_finite() || bytes < 0.0 || bytes >= i64::MAX as f64 {
-                return Err(failed(format!("failed to parse setting [{s}] with value [{s}] as a size in bytes")));
+                return Err(failed(format!(
+                    "failed to parse setting [{s}] with value [{s}] as a size in bytes"
+                )));
             }
             Ok(J::from(bytes as i64))
         })?,
@@ -1243,7 +1245,8 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                 None if ignore => return Ok(Step::Next),
                 None => return Err(failed("unable to construct flow from document")),
                 Some(bytes) => {
-                    let seed = cfg.get("seed")
+                    let seed = cfg
+                        .get("seed")
                         .and_then(|x| x.as_i64().or_else(|| x.as_str().and_then(|t| t.parse().ok())))
                         .unwrap_or(0) as u16;
                     let mut data = seed.to_be_bytes().to_vec();
@@ -2213,11 +2216,16 @@ fn new_doc(index: &str, id: Option<&str>, source: J) -> J {
 /// the write index of a data stream, or — for an index the write will create — what its templates give it.
 fn pipeline_settings(srv: &Server, name: &str) -> (Option<String>, Option<String>) {
     fn pick(v: Option<&J>) -> Option<String> {
-        v.and_then(|x| x.as_str()).filter(|p| !p.is_empty() && *p != "_none").map(String::from)
+        v.and_then(|x| x.as_str())
+            .filter(|p| !p.is_empty() && *p != "_none")
+            .map(String::from)
     }
     let from_index = |i: &crate::index::Index| {
         i.settings.read().map_or((None, None), |s| {
-            (pick(s.raw.get("index.default_pipeline")), pick(s.raw.get("index.final_pipeline")))
+            (
+                pick(s.raw.get("index.default_pipeline")),
+                pick(s.raw.get("index.final_pipeline")),
+            )
         })
     };
     let direct = srv.cat().write_index(name).ok().flatten();
@@ -2231,7 +2239,10 @@ fn pipeline_settings(srv: &Server, name: &str) -> (Option<String>, Option<String
     // not there yet: the write creates it from the matching templates
     let body = srv.templates().apply(name, &J::Null);
     let settings = &body["settings"];
-    (pick(settings.get("index.default_pipeline")), pick(settings.get("index.final_pipeline")))
+    (
+        pick(settings.get("index.default_pipeline")),
+        pick(settings.get("index.final_pipeline")),
+    )
 }
 
 /// The pipelines that apply to a document written to `index`: the one named in the request (or the index's

@@ -230,7 +230,9 @@ impl RuntimeField {
     fn compare(&self, a: &J, b: &J) -> Option<Ordering> {
         // a long compares with the bound as written: `lt 1.5` keeps 1 and `term 1.5` matches nothing
         if self.typ == "long" {
-            let bound = b.as_f64().or_else(|| b.as_str().and_then(|s| s.trim().parse::<f64>().ok()))?;
+            let bound = b
+                .as_f64()
+                .or_else(|| b.as_str().and_then(|s| s.trim().parse::<f64>().ok()))?;
             return a.as_f64()?.partial_cmp(&bound);
         }
         let b = self.convert(b).ok()?;
@@ -329,13 +331,19 @@ impl Pred {
             "prefix" => {
                 check(&["value", "boost", "_name"])?;
                 let v = value("value");
-                let m = crate::multiterm::TermMatcher::prefix(&v.as_str().map(String::from).unwrap_or_else(|| v.to_string()), false);
+                let m = crate::multiterm::TermMatcher::prefix(
+                    &v.as_str().map(String::from).unwrap_or_else(|| v.to_string()),
+                    false,
+                );
                 (Pred::Pattern(Box::new(m)), boost(&p))
             }
             _ => {
                 check(&["value", "boost", "_name"])?;
                 let v = value("value");
-                let m = crate::multiterm::TermMatcher::wildcard(&v.as_str().map(String::from).unwrap_or_else(|| v.to_string()), false);
+                let m = crate::multiterm::TermMatcher::wildcard(
+                    &v.as_str().map(String::from).unwrap_or_else(|| v.to_string()),
+                    false,
+                );
                 (Pred::Pattern(Box::new(m)), boost(&p))
             }
         })

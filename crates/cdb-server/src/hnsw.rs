@@ -198,7 +198,13 @@ fn search_level(
     let (mut buf, mut fresh) = (Vec::with_capacity(64), Vec::with_capacity(64));
     // the floor of other searches counts only once this one holds `ef` results of its own: before that the
     // search would stop where it entered the graph, far from the query
-    let bar = |full: bool| if full { floor.map_or(f32::NEG_INFINITY, |f| f.get()) } else { f32::NEG_INFINITY };
+    let bar = |full: bool| {
+        if full {
+            floor.map_or(f32::NEG_INFINITY, |f| f.get())
+        } else {
+            f32::NEG_INFINITY
+        }
+    };
     while let Some(c) = cand.pop() {
         if res.len() >= ef && res.peek().is_some_and(|w| c.score < w.0.score) {
             break;
@@ -332,8 +338,18 @@ impl Building {
                 }
             };
             let nbrs = Nbrs::Copy(&mut nb);
-            let Some(found) = search_level(&sim, &fetch, nbrs, &ep, self.ef, None, usize::MAX, None, vis, &mut scored)
-            else {
+            let Some(found) = search_level(
+                &sim,
+                &fetch,
+                nbrs,
+                &ep,
+                self.ef,
+                None,
+                usize::MAX,
+                None,
+                vis,
+                &mut scored,
+            ) else {
                 continue;
             };
             let max = self.max_conn(l);
@@ -669,15 +685,36 @@ impl Graph {
             for l in (1..self.levels.len()).rev() {
                 vis.reset(n);
                 let lv = &self.levels[l];
-                let best =
-                    search_level(sim, fetch, Nbrs::Level(lv), &ep, 1, None, usize::MAX, None, &mut vis, scored)?;
+                let best = search_level(
+                    sim,
+                    fetch,
+                    Nbrs::Level(lv),
+                    &ep,
+                    1,
+                    None,
+                    usize::MAX,
+                    None,
+                    &mut vis,
+                    scored,
+                )?;
                 if !best.is_empty() {
                     ep = best;
                 }
             }
             vis.reset(n);
             let l0 = &self.levels[0];
-            search_level(sim, fetch, Nbrs::Level(l0), &ep, ef.max(1), accept, limit, floor, &mut vis, scored)
+            search_level(
+                sim,
+                fetch,
+                Nbrs::Level(l0),
+                &ep,
+                ef.max(1),
+                accept,
+                limit,
+                floor,
+                &mut vis,
+                scored,
+            )
         })
     }
 
@@ -808,7 +845,14 @@ mod tests {
     #[test]
     fn finds_the_nearest_and_round_trips() {
         let p = points(3000);
-        let g = build(&p, Params { m: 8, ef_construction: 64 }, 1);
+        let g = build(
+            &p,
+            Params {
+                m: 8,
+                ef_construction: 64,
+            },
+            1,
+        );
         let mut bytes = Vec::new();
         g.encode(&mut bytes);
         let g = Graph::decode(&bytes).unwrap();
@@ -816,11 +860,19 @@ mod tests {
         let mut hits = 0;
         for q in 0..100u32 {
             let target = [0.01 * q as f32, 0.5, 0.3, 0.9];
-            let sim = |x: u32| -p.0[x as usize].iter().zip(&target).map(|(a, b)| (a - b) * (a - b)).sum::<f32>();
+            let sim = |x: u32| {
+                -p.0[x as usize]
+                    .iter()
+                    .zip(&target)
+                    .map(|(a, b)| (a - b) * (a - b))
+                    .sum::<f32>()
+            };
             let mut exact: Vec<Scored> = (0..3000).map(|x| Scored { score: sim(x), node: x }).collect();
             exact.sort_unstable_by(|a, b| b.cmp(a));
             let mut scored = 0;
-            let found = g.search(&sim, &|_| {}, 20, None, usize::MAX, None, &mut scored).unwrap();
+            let found = g
+                .search(&sim, &|_| {}, 20, None, usize::MAX, None, &mut scored)
+                .unwrap();
             assert!(scored < 3000);
             let top: Vec<u32> = found.iter().take(10).map(|s| s.node).collect();
             hits += exact[..10].iter().filter(|e| top.contains(&e.node)).count();
@@ -830,7 +882,9 @@ mod tests {
         let sim = |x: u32| -(x as f32);
         let even = |x: u32| x.is_multiple_of(2);
         let mut scored = 0;
-        let found = g.search(&sim, &|_| {}, 5, Some(&even), usize::MAX, None, &mut scored).unwrap();
+        let found = g
+            .search(&sim, &|_| {}, 5, Some(&even), usize::MAX, None, &mut scored)
+            .unwrap();
         assert!(found.iter().all(|s| s.node % 2 == 0));
         assert!(g.search(&sim, &|_| {}, 5, None, 3, None, &mut scored).is_none());
         assert!(Graph::decode(&bytes[..bytes.len() - 1]).is_none());
@@ -853,13 +907,28 @@ mod tests {
     #[test]
     fn parallel_build_has_the_same_quality() {
         let p = points(30_000);
-        let g = build(&p, Params { m: 8, ef_construction: 48 }, 4);
+        let g = build(
+            &p,
+            Params {
+                m: 8,
+                ef_construction: 48,
+            },
+            4,
+        );
         let mut hits = 0;
         for q in 0..50u32 {
             let target = p.0[(q * 597) as usize];
-            let sim = |x: u32| -p.0[x as usize].iter().zip(&target).map(|(a, b)| (a - b) * (a - b)).sum::<f32>();
+            let sim = |x: u32| {
+                -p.0[x as usize]
+                    .iter()
+                    .zip(&target)
+                    .map(|(a, b)| (a - b) * (a - b))
+                    .sum::<f32>()
+            };
             let mut scored = 0;
-            let found = g.search(&sim, &|_| {}, 32, None, usize::MAX, None, &mut scored).unwrap();
+            let found = g
+                .search(&sim, &|_| {}, 32, None, usize::MAX, None, &mut scored)
+                .unwrap();
             hits += found.first().is_some_and(|s| s.node == q * 597) as usize;
         }
         assert!(hits >= 49, "{hits}/50");

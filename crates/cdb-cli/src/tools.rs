@@ -103,7 +103,9 @@ pub fn gen(cfg: &Config, f: &Flags) -> Result<()> {
     let name = f.get("table").unwrap_or("bench");
     let rows = f.num("rows", 1_000_000)?;
     let doubles = f.num("doubles", 30)? as u32;
-    let batch_rows = f.num("batch-rows", if doubles > 500 { 20_000 } else { 500_000 })?.max(1);
+    let batch_rows = f
+        .num("batch-rows", if doubles > 500 { 20_000 } else { 500_000 })?
+        .max(1);
     let loaders = f.num("loaders", 2)?.max(1) as usize;
     let spec = GenSpec {
         seed: 20_251_201,
@@ -646,7 +648,9 @@ pub fn e2e(cfg: &Config, f: &Flags) -> Result<()> {
     let name = f.get("table").unwrap_or("e2e");
     let rows = f.num("rows", 2_000_000)?;
     let doubles = f.num("doubles", 30)? as u32;
-    let batch_rows = f.num("batch-rows", if doubles > 500 { 20_000 } else { 500_000 })?.max(1);
+    let batch_rows = f
+        .num("batch-rows", if doubles > 500 { 20_000 } else { 500_000 })?
+        .max(1);
     let spec = GenSpec {
         seed: 20_251_201,
         doubles,

@@ -2229,7 +2229,11 @@ fn hex(b: &[u8]) -> String {
 fn unhex(s: &str) -> Vec<u8> {
     let b = s.as_bytes();
     (0..b.len() / 2)
-        .filter_map(|i| std::str::from_utf8(&b[i * 2..i * 2 + 2]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()))
+        .filter_map(|i| {
+            std::str::from_utf8(&b[i * 2..i * 2 + 2])
+                .ok()
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+        })
         .collect()
 }
 

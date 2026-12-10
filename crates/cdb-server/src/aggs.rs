@@ -124,7 +124,9 @@ impl TermFilter {
                     o.get(k)
                         .and_then(|x| x.as_u64())
                         .ok_or_else(|| EsError::parsing(format!("[include] partitioning requires [{k}]")))
-                        .and_then(|x| u32::try_from(x).map_err(|_| EsError::illegal(format!("[{k}] is out of range: {x}"))))
+                        .and_then(|x| {
+                            u32::try_from(x).map_err(|_| EsError::illegal(format!("[{k}] is out of range: {x}")))
+                        })
                 };
                 let (part, of) = (n("partition")?, n("num_partitions")?);
                 if of == 0 || part >= of {
@@ -922,27 +924,33 @@ fn sort_multi(
     order: &[(OrderKey, bool)],
     subs: &[AggDef],
 ) {
-    sort_by_cached(list, order, subs, |t| &t.1, |a, ka, b, kb| {
-        let by_key = cmp_comp(sources, &a.0, &b.0);
-        for (i, (k, desc)) in order.iter().enumerate() {
-            let o = match k {
-                OrderKey::Count => a.1.count.cmp(&b.1.count),
-                OrderKey::Key => by_key,
-                OrderKey::Path(_) => {
-                    let o = cmp_opt(ka[i], kb[i], *desc);
-                    if o.is_ne() {
-                        return o;
+    sort_by_cached(
+        list,
+        order,
+        subs,
+        |t| &t.1,
+        |a, ka, b, kb| {
+            let by_key = cmp_comp(sources, &a.0, &b.0);
+            for (i, (k, desc)) in order.iter().enumerate() {
+                let o = match k {
+                    OrderKey::Count => a.1.count.cmp(&b.1.count),
+                    OrderKey::Key => by_key,
+                    OrderKey::Path(_) => {
+                        let o = cmp_opt(ka[i], kb[i], *desc);
+                        if o.is_ne() {
+                            return o;
+                        }
+                        continue;
                     }
-                    continue;
+                };
+                let o = if *desc { o.reverse() } else { o };
+                if o.is_ne() {
+                    return o;
                 }
-            };
-            let o = if *desc { o.reverse() } else { o };
-            if o.is_ne() {
-                return o;
             }
-        }
-        by_key
-    });
+            by_key
+        },
+    );
 }
 
 /// Order of composite keys: source by source, each in its own direction; a missing value sorts first
@@ -1677,7 +1685,10 @@ fn ip_row_keys<'a>(p: &'a Prep, row: u32, missing: &'a Option<J>) -> (Option<&'a
     let mut rest = Vec::new();
     if let (Some(m), Some(Dv::K { dict, .. })) = (&p.multi, dv) {
         if let crate::index::MvVals::K(codes) = m.vals() {
-            rest.extend(m.range(row).filter_map(|i| dict.get(codes.get(i) as usize).map(|s| &**s)));
+            rest.extend(
+                m.range(row)
+                    .filter_map(|i| dict.get(codes.get(i) as usize).map(|s| &**s)),
+            );
         }
     }
     (Some(first), rest)
@@ -3730,23 +3741,21 @@ fn fast_inner<I: Iterator<Item = u32> + Clone>(d: &AggDef, p: &mut Prep, s: &mut
             }
             true
         }
-        (Kind::ExtStats { missing: None, .. }, St::Ext(m)) if d.subs.is_empty() => {
-            match NumCol::of(p.dv.as_deref()) {
-                NumCol::None => false,
-                NumCol::I(vals, valid) => {
-                    ext_add_ints(m, vals, valid, all_rows);
-                    true
-                }
-                col @ NumCol::F(..) => {
-                    for row in rows_of() {
-                        if let Some(v) = col.get(row as usize) {
-                            m.add(v);
-                        }
-                    }
-                    true
-                }
+        (Kind::ExtStats { missing: None, .. }, St::Ext(m)) if d.subs.is_empty() => match NumCol::of(p.dv.as_deref()) {
+            NumCol::None => false,
+            NumCol::I(vals, valid) => {
+                ext_add_ints(m, vals, valid, all_rows);
+                true
             }
-        }
+            col @ NumCol::F(..) => {
+                for row in rows_of() {
+                    if let Some(v) = col.get(row as usize) {
+                        m.add(v);
+                    }
+                }
+                true
+            }
+        },
         (Kind::Percentiles { missing: None, .. }, St::Pct(dg)) if d.subs.is_empty() => {
             let col = NumCol::of(p.dv.as_deref());
             if matches!(col, NumCol::None) {
@@ -4083,7 +4092,9 @@ fn collect_special(
                     let k = match (m.vals(), p.dv.as_deref()) {
                         (MvVals::I(v), _) => Some(TKey::I(v.get(i))),
                         (MvVals::F(v), _) => Some(TKey::F(v.get(i).to_bits())),
-                        (MvVals::K(c), Some(Dv::K { dict, .. })) => dict.get(c.get(i) as usize).map(|s| TKey::S(s.clone())),
+                        (MvVals::K(c), Some(Dv::K { dict, .. })) => {
+                            dict.get(c.get(i) as usize).map(|s| TKey::S(s.clone()))
+                        }
                         _ => None,
                     };
                     set.extend(k);
@@ -5126,7 +5137,9 @@ impl ShardAggs {
             if matches!(d.kind, Kind::Global) {
                 return Ok(false);
             }
-            let Some(p) = block::plan_root(d, ctx, st)? else { return Ok(false) };
+            let Some(p) = block::plan_root(d, ctx, st)? else {
+                return Ok(false);
+            };
             match block::count_key_range(p, st, kr, n)? {
                 Some(c) => counted.push(c),
                 None => return Ok(false),
@@ -5175,7 +5188,13 @@ impl ShardAggs {
             .defs
             .iter()
             .zip(plans.iter().zip(&geo))
-            .map(|(d, (b, g))| if b.is_some() || g.is_some() { Ok(Prep::idle()) } else { prep(d, ctx, st) })
+            .map(|(d, (b, g))| {
+                if b.is_some() || g.is_some() {
+                    Ok(Prep::idle())
+                } else {
+                    prep(d, ctx, st)
+                }
+            })
             .collect::<EsResult<_>>()?;
         for p in preps.iter_mut() {
             p.root = true;
@@ -5527,7 +5546,13 @@ fn cut_buckets<K>(list: &mut Vec<(K, Bucket)>, size: usize, min_doc_count: u64, 
 }
 
 fn sort_buckets(list: &mut [(TKey, Bucket)], order: &[(OrderKey, bool)], subs: &[AggDef]) {
-    sort_by_cached(list, order, subs, |t| &t.1, |a, ka, b, kb| bucket_cmp(a, ka, b, kb, order));
+    sort_by_cached(
+        list,
+        order,
+        subs,
+        |t| &t.1,
+        |a, ka, b, kb| bucket_cmp(a, ka, b, kb, order),
+    );
 }
 
 /// Whether an order needs the value of a sub-aggregation (costly to compute: see [`sort_by_cached`]).
@@ -6336,7 +6361,14 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
             render_subs(&d.subs, b.subs, cx, &mut o)?;
             J::Object(o)
         }
-        (Kind::Filters { named, adjacency: Some(_), .. }, St::Many(bs)) => {
+        (
+            Kind::Filters {
+                named,
+                adjacency: Some(_),
+                ..
+            },
+            St::Many(bs),
+        ) => {
             // the buckets with documents, by key
             let mut out: Vec<(String, J)> = Vec::new();
             for ((n, _), b) in named.iter().zip(bs) {
@@ -6575,26 +6607,32 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
             if let Some(order) = order {
                 // (a stable sort: buckets that compare equal stay in key order)
                 entries.retain(|(_, b)| b.count >= *min_doc_count);
-                sort_by_cached(&mut entries[..], order, &d.subs, |t| &t.1, |a, ka, b, kb| {
-                    for (i, (k, desc)) in order.iter().enumerate() {
-                        let o = match k {
-                            OrderKey::Count => a.1.count.cmp(&b.1.count),
-                            OrderKey::Key => a.0.total_cmp(&b.0),
-                            OrderKey::Path(_) => {
-                                let o = cmp_opt(ka[i], kb[i], *desc);
-                                if o.is_ne() {
-                                    return o;
+                sort_by_cached(
+                    &mut entries[..],
+                    order,
+                    &d.subs,
+                    |t| &t.1,
+                    |a, ka, b, kb| {
+                        for (i, (k, desc)) in order.iter().enumerate() {
+                            let o = match k {
+                                OrderKey::Count => a.1.count.cmp(&b.1.count),
+                                OrderKey::Key => a.0.total_cmp(&b.0),
+                                OrderKey::Path(_) => {
+                                    let o = cmp_opt(ka[i], kb[i], *desc);
+                                    if o.is_ne() {
+                                        return o;
+                                    }
+                                    continue;
                                 }
-                                continue;
+                            };
+                            let o = if *desc { o.reverse() } else { o };
+                            if o.is_ne() {
+                                return o;
                             }
-                        };
-                        let o = if *desc { o.reverse() } else { o };
-                        if o.is_ne() {
-                            return o;
                         }
-                    }
-                    std::cmp::Ordering::Equal
-                });
+                        std::cmp::Ordering::Equal
+                    },
+                );
             }
             let _ = is_date(d, None);
             // a date range field prints keys as dates too, by the format of its mapping

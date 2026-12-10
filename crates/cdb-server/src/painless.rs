@@ -931,7 +931,8 @@ fn equal_in(a: &V, b: &V, depth: usize, budget: &mut usize) -> bool {
         (V::Map(x), V::Map(y)) => {
             let (x, y) = (x.borrow(), y.borrow());
             x.len() == y.len()
-                && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| equal_in(v, w, depth + 1, budget)))
+                && x.iter()
+                    .all(|(k, v)| y.get(k).is_some_and(|w| equal_in(v, w, depth + 1, budget)))
         }
         _ => match (as_f64(a), as_f64(b)) {
             (Some(x), Some(y)) => x == y,
@@ -943,7 +944,9 @@ fn equal_in(a: &V, b: &V, depth: usize, budget: &mut usize) -> bool {
 /// Refuses a string longer than [`MAX_STRING_LEN`] bytes.
 fn check_len(len: usize) -> EsResult<()> {
     if len > MAX_STRING_LEN {
-        return Err(err(format!("string is larger than the limit of [{MAX_STRING_LEN}] bytes")));
+        return Err(err(format!(
+            "string is larger than the limit of [{MAX_STRING_LEN}] bytes"
+        )));
     }
     Ok(())
 }
@@ -1408,7 +1411,9 @@ impl Run {
                 }
                 "add" => {
                     if l.borrow().len() >= MAX_COLLECTION_LEN {
-                        return Err(err(format!("list is larger than the limit of [{MAX_COLLECTION_LEN}] elements")));
+                        return Err(err(format!(
+                            "list is larger than the limit of [{MAX_COLLECTION_LEN}] elements"
+                        )));
                     }
                     l.borrow_mut().push(arg(0)?.clone());
                     V::Bool(true)
@@ -1417,7 +1422,9 @@ impl Run {
                     V::List(other) => {
                         let items = other.borrow().clone();
                         if l.borrow().len() + items.len() > MAX_COLLECTION_LEN {
-                            return Err(err(format!("list is larger than the limit of [{MAX_COLLECTION_LEN}] elements")));
+                            return Err(err(format!(
+                                "list is larger than the limit of [{MAX_COLLECTION_LEN}] elements"
+                            )));
                         }
                         l.borrow_mut().extend(items);
                         V::Bool(true)
@@ -1593,14 +1600,22 @@ impl Run {
                     "charAt" => {
                         let c = chars();
                         if matches!(arg(0)?, V::Int(i) if *i < 0) {
-                            return Err(err(format!("index {} out of bounds for length {}", arg(0)?.text(), c.len())));
+                            return Err(err(format!(
+                                "index {} out of bounds for length {}",
+                                arg(0)?.text(),
+                                c.len()
+                            )));
                         }
                         V::str(c[as_index(arg(0)?, c.len())?].to_string())
                     }
                     "replace" => {
                         let (needle, with) = (text(0)?, text(1)?);
                         // the result size is known before building it: an empty needle matches between every char
-                        let hits = if needle.is_empty() { s.chars().count() + 1 } else { s.matches(needle.as_str()).count() };
+                        let hits = if needle.is_empty() {
+                            s.chars().count() + 1
+                        } else {
+                            s.matches(needle.as_str()).count()
+                        };
                         check_len((s.len() - hits * needle.len()).saturating_add(hits.saturating_mul(with.len())))?;
                         V::str(s.replace(needle.as_str(), with.as_str()))
                     }
@@ -1611,9 +1626,15 @@ impl Run {
                     }
                     "split" | "splitOnToken" => {
                         let sep = text(0)?;
-                        let n = if sep.is_empty() { s.chars().count() + 2 } else { s.matches(sep.as_str()).count() + 1 };
+                        let n = if sep.is_empty() {
+                            s.chars().count() + 2
+                        } else {
+                            s.matches(sep.as_str()).count() + 1
+                        };
                         if n > MAX_COLLECTION_LEN {
-                            return Err(err(format!("list is larger than the limit of [{MAX_COLLECTION_LEN}] elements")));
+                            return Err(err(format!(
+                                "list is larger than the limit of [{MAX_COLLECTION_LEN}] elements"
+                            )));
                         }
                         V::list(s.split(sep.as_str()).map(V::str).collect())
                     }
@@ -1837,7 +1858,10 @@ mod tests {
         assert!(p.run(vec![]).is_err());
         let p = compile("def l = [1]; for (int i = 0; i < 40; i++) { l.addAll(l); } return l.size()").unwrap();
         assert!(p.run(vec![]).is_err());
-        assert!(compile("def l = [1]; return l.contains()").unwrap().run(vec![]).is_err());
+        assert!(compile("def l = [1]; return l.contains()")
+            .unwrap()
+            .run(vec![])
+            .is_err());
     }
 
     fn value(src: &str) -> J {

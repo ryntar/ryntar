@@ -39,7 +39,6 @@ mod idtable;
 mod ilm;
 mod ilmrun;
 mod index;
-mod multival;
 mod ingest;
 mod ip;
 mod join;
@@ -51,14 +50,13 @@ mod mapping;
 mod merge_policy;
 mod mlt;
 mod multiterm;
+mod multival;
 mod nested;
 mod nori;
 mod objstore;
 mod obs;
 #[cfg(test)]
 mod oracle;
-#[cfg(test)]
-mod shape_tests;
 mod painless;
 mod percolate;
 mod phrase;
@@ -75,6 +73,8 @@ mod scorefn;
 mod script;
 mod search;
 mod segparts;
+#[cfg(test)]
+mod shape_tests;
 mod sloppy;
 mod smartcn;
 mod snapshot;
@@ -213,7 +213,10 @@ fn tune_allocator() {
 /// processes with a soft limit of 256. Returns the limit in force.
 #[cfg(unix)]
 fn raise_open_files_limit() -> u64 {
-    let mut rl = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    let mut rl = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
     // SAFETY: getrlimit writes into the struct passed by pointer
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } != 0 {
         return 0;
@@ -238,7 +241,10 @@ fn raise_open_files_limit() -> u64 {
         }
     }
     if want > rl.rlim_cur {
-        let new = libc::rlimit { rlim_cur: want, rlim_max: rl.rlim_max };
+        let new = libc::rlimit {
+            rlim_cur: want,
+            rlim_max: rl.rlim_max,
+        };
         // SAFETY: setrlimit reads the struct passed by pointer; raising the soft limit up to the hard one is allowed
         if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &new) } == 0 {
             return want as u64;

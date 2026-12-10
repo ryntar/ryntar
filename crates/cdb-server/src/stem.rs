@@ -35,7 +35,13 @@ impl P {
             j -= 1;
         }
         let before = !matches!(self.b[j], 'a' | 'e' | 'i' | 'o' | 'u');
-        if ys == 0 { before } else if ys % 2 == 1 { !before } else { before }
+        if ys == 0 {
+            before
+        } else if ys % 2 == 1 {
+            !before
+        } else {
+            before
+        }
     }
     /// Consonant flags of b[0..=j] in one pass (cons() at every position would be quadratic in a run of 'y').
     fn cons_upto(&self, j: usize) -> Vec<bool> {
@@ -646,7 +652,11 @@ mod porter_y_tests {
             }
         }
         for w in ["yyy", "ayyy", "byyyy", "syzygy", "yay", "toy", "y", "boyy"] {
-            let p = super::P { b: w.chars().collect(), k: 0, j: 0 };
+            let p = super::P {
+                b: w.chars().collect(),
+                k: 0,
+                j: 0,
+            };
             for i in 0..p.b.len() {
                 assert_eq!(p.cons(i), rec(&p.b, i), "{w} at {i}");
             }

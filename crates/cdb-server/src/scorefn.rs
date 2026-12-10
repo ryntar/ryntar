@@ -402,7 +402,9 @@ impl Curve {
     /// A curve for a user's `scale`: it must be a finite number above 0, or every score would be NaN.
     fn checked(shape: Shape, scale: f64, decay: f64) -> EsResult<Curve> {
         if !(scale.is_finite() && scale > 0.0) {
-            return Err(EsError::illegal(format!("[scale] must be greater than 0, got [{scale}]")));
+            return Err(EsError::illegal(format!(
+                "[scale] must be greater than 0, got [{scale}]"
+            )));
         }
         Ok(Curve::new(shape, scale, decay))
     }
@@ -419,7 +421,9 @@ impl Curve {
 /// A decay `offset` must be a finite number of at least 0.
 fn offset_ok(offset: f64) -> EsResult<f64> {
     if !(offset.is_finite() && offset >= 0.0) {
-        return Err(EsError::illegal(format!("[offset] must be greater than or equal to 0, got [{offset}]")));
+        return Err(EsError::illegal(format!(
+            "[offset] must be greater than or equal to 0, got [{offset}]"
+        )));
     }
     Ok(offset)
 }
@@ -775,14 +779,18 @@ fn geo_decay_only(
     rows: usize,
 ) -> Option<Vec<f32>> {
     use rayon::prelude::*;
-    let [(None, weight, Bound::DecayGeo {
-        pts,
-        origin,
-        offset,
-        curve,
-        single: true,
-        ..
-    })] = bound
+    let [(
+        None,
+        weight,
+        Bound::DecayGeo {
+            pts,
+            origin,
+            offset,
+            curve,
+            single: true,
+            ..
+        },
+    )] = bound
     else {
         return None;
     };

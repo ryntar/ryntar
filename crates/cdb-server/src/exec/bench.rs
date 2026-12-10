@@ -82,7 +82,10 @@ fn median(mut v: Vec<f64>) -> f64 {
 #[test]
 #[ignore]
 fn exec_bench() {
-    let docs: u64 = std::env::var("EXEC_BENCH_DOCS").ok().and_then(|v| v.parse().ok()).unwrap_or(2_000_000);
+    let docs: u64 = std::env::var("EXEC_BENCH_DOCS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2_000_000);
     let s = oracle::server();
     let t = Instant::now();
     load(&s, docs);
@@ -98,10 +101,22 @@ fn exec_bench() {
         ("term high-card (~10 rows)", json!({"term": {"kw_high": "h012345"}})),
         ("term integer (status 404, 10%)", json!({"term": {"status": 404}})),
         ("terms 100 values", json!({"terms": {"kw_high": terms100}})),
-        ("range clustered 1%", json!({"range": {"ts": {"gte": ts(0.40), "lt": ts(0.41)}}})),
-        ("range clustered 50%", json!({"range": {"ts": {"gte": ts(0.25), "lt": ts(0.75)}}})),
-        ("range unclustered 1%", json!({"range": {"n_rand": {"gte": 400_000_000, "lt": 410_000_000}}})),
-        ("range unclustered 50%", json!({"range": {"n_rand": {"gte": 250_000_000, "lt": 750_000_000}}})),
+        (
+            "range clustered 1%",
+            json!({"range": {"ts": {"gte": ts(0.40), "lt": ts(0.41)}}}),
+        ),
+        (
+            "range clustered 50%",
+            json!({"range": {"ts": {"gte": ts(0.25), "lt": ts(0.75)}}}),
+        ),
+        (
+            "range unclustered 1%",
+            json!({"range": {"n_rand": {"gte": 400_000_000, "lt": 410_000_000}}}),
+        ),
+        (
+            "range unclustered 50%",
+            json!({"range": {"n_rand": {"gte": 250_000_000, "lt": 750_000_000}}}),
+        ),
         (
             "bool term AND range",
             json!({"bool": {"filter": [{"term": {"kw_low": "c"}}, {"range": {"n_rand": {"gte": 250_000_000, "lt": 750_000_000}}}]}}),

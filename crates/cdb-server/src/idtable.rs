@@ -462,7 +462,11 @@ impl MappedIds {
     fn packed(&self, dir: usize, row: usize) -> u64 {
         let bytes = self.bytes();
         let e = dir + (row / VER_BLOCK) * 24;
-        let (off, min, bits) = (u64_at(bytes, e) as usize, u64_at(bytes, e + 8), u64_at(bytes, e + 16) as usize);
+        let (off, min, bits) = (
+            u64_at(bytes, e) as usize,
+            u64_at(bytes, e + 8),
+            u64_at(bytes, e + 16) as usize,
+        );
         if bits == 0 {
             return min;
         }
@@ -668,7 +672,9 @@ impl IdTable {
         let IdTable::File(f) = self else {
             return rows.iter().map(|&r| self.id(r)).collect();
         };
-        let (Some(&lo), Some(&hi)) = (rows.first(), rows.last()) else { return Vec::new() };
+        let (Some(&lo), Some(&hi)) = (rows.first(), rows.last()) else {
+            return Vec::new();
+        };
         if rows.len() < 4 || !dense_run(rows, f.rows) {
             return rows.iter().map(|&r| self.id(r)).collect();
         }
@@ -694,7 +700,9 @@ impl IdTable {
         let IdTable::File(f) = self else {
             return rows.iter().map(|&r| self.ver(r)).collect();
         };
-        let (Some(&lo), Some(&hi)) = (rows.first(), rows.last()) else { return Vec::new() };
+        let (Some(&lo), Some(&hi)) = (rows.first(), rows.last()) else {
+            return Vec::new();
+        };
         if rows.len() < 4 || !dense_run(rows, f.rows) {
             return rows.iter().map(|&r| self.ver(r)).collect();
         }
@@ -793,7 +801,9 @@ impl IdTable {
             IdTable::Mapped(m) => Ok((0..m.rows).map(|r| m.ver(r)).collect()),
             IdTable::File(f) => {
                 let b = f.read(f.vers_at(), f.rows * 16)?;
-                Ok((0..f.rows).map(|r| (u64_at(&b, r * 16), u64_at(&b, r * 16 + 8))).collect())
+                Ok((0..f.rows)
+                    .map(|r| (u64_at(&b, r * 16), u64_at(&b, r * 16 + 8)))
+                    .collect())
             }
         }
     }
@@ -806,7 +816,11 @@ mod tests {
     fn check(t: &IdTable, ids: &[Box<str>], vers: &[(u64, u64)]) {
         let n = ids.len();
         assert_eq!(t.len(), n);
-        for i in (0..n).step_by(7).chain([0, 1, 63, 64, n.saturating_sub(1)]).filter(|&i| i < n) {
+        for i in (0..n)
+            .step_by(7)
+            .chain([0, 1, 63, 64, n.saturating_sub(1)])
+            .filter(|&i| i < n)
+        {
             assert_eq!(t.id(i as u32), ids[i]);
             assert_eq!(t.ver(i as u32), vers[i], "{i}");
             assert_eq!(t.row_of(&ids[i]), Some(i as u32));

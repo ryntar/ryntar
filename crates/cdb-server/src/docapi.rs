@@ -652,7 +652,9 @@ fn terms_enum_dict(
     if srv.cat().alias_filters(index).values().any(Option::is_some) {
         return Ok(None);
     }
-    let Ok(targets) = srv.targets(index, req) else { return Ok(None) };
+    let Ok(targets) = srv.targets(index, req) else {
+        return Ok(None);
+    };
     if targets.is_empty() {
         return Ok(None);
     }
@@ -679,7 +681,9 @@ fn terms_enum_dict(
             if st.deletes.as_ref().is_some_and(|d| !d.is_empty()) {
                 return Ok(None);
             }
-            let Some(col) = crate::col::Col::open(&st.seg, f.col)? else { continue };
+            let Some(col) = crate::col::Col::open(&st.seg, f.col)? else {
+                continue;
+            };
             let dict = col.dict();
             let mut code = dict.rank(prefix.as_bytes(), false)?;
             if let Some(a) = after {

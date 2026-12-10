@@ -371,7 +371,12 @@ impl<'a> TextWriter<'a> {
         let dw = width(s.iter().copied().max().unwrap_or(0));
         let max_f = c.freqs.iter().copied().max().unwrap_or(1);
         let fw = width(max_f - 1);
-        let min_norm = c.docs.iter().map(|&d| self.norms.get(d as usize).copied().unwrap_or(0)).min().unwrap_or(0);
+        let min_norm = c
+            .docs
+            .iter()
+            .map(|&d| self.norms.get(d as usize).copied().unwrap_or(0))
+            .min()
+            .unwrap_or(0);
         let last = c.docs[n - 1];
         c.skips.extend_from_slice(&last.to_le_bytes());
         c.skips.extend_from_slice(&(c.blocks.len() as u32).to_le_bytes());
@@ -435,7 +440,11 @@ impl<'a> TextWriter<'a> {
         let shared = if first {
             0
         } else {
-            self.last_term.iter().zip(&self.term).take_while(|(a, b)| a == b).count()
+            self.last_term
+                .iter()
+                .zip(&self.term)
+                .take_while(|(a, b)| a == b)
+                .count()
         };
         let d = &mut self.dict_buf;
         let at = d.len();
@@ -492,7 +501,10 @@ impl<'a> TextWriter<'a> {
             w.finish()?;
         }
         let pos_off = self.main_len;
-        for (src, len) in [(self.pos_tmp.clone(), self.pos_len), (self.dict_tmp.clone(), self.dict_len)] {
+        for (src, len) in [
+            (self.pos_tmp.clone(), self.pos_len),
+            (self.dict_tmp.clone(), self.dict_len),
+        ] {
             let mut off = 0u64;
             while off < len {
                 let n = (len - off).min(8 << 20) as usize;
@@ -750,7 +762,6 @@ impl TextFile {
     pub fn postings(&self, ti: &TermInfo) -> EsResult<PostingsCursor<'_>> {
         PostingsCursor::new(self, ti)
     }
-
 }
 
 /// Dictionary terms in order (from [`TextFile::terms_from`] / [`TextFile::all_terms`]).
@@ -947,8 +958,16 @@ impl<'a> PostingsCursor<'a> {
         let e = self.skip_at + k * SKIP_BYTES;
         let doc_off = rd_u32(b, e + 4) as usize;
         let pos_off = rd_u64(b, e + 8) as usize;
-        let n = if k + 1 == self.nb { self.df as usize - k * BLOCK } else { BLOCK };
-        let base = if k == 0 { 0 } else { rd_u32(b, e - SKIP_BYTES).wrapping_add(1) };
+        let n = if k + 1 == self.nb {
+            self.df as usize - k * BLOCK
+        } else {
+            BLOCK
+        };
+        let base = if k == 0 {
+            0
+        } else {
+            rd_u32(b, e - SKIP_BYTES).wrapping_add(1)
+        };
         let at = self.blocks_at + doc_off;
         let ok = at + 2 <= b.len() && {
             let (dw, fw) = (b[at] as u32, b[at + 1] as u32);

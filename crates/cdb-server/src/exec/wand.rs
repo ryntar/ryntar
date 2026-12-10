@@ -81,9 +81,16 @@ pub(crate) enum Node {
         pre: Vec<Pre>,
     },
     /// `match` of several terms: at least `min` of the parts
-    Sum { parts: Vec<Node>, min: usize },
+    Sum {
+        parts: Vec<Node>,
+        min: usize,
+    },
     /// `fuzzy` over a keyword field (`ShardCtx::keyword_fuzzy`): one score per expanded term
-    KwFuzzy { q: Q, f: FieldDef, scored: bool },
+    KwFuzzy {
+        q: Q,
+        f: FieldDef,
+        scored: bool,
+    },
     Bool {
         must: Vec<Part>,
         should: Vec<Part>,
@@ -168,7 +175,9 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
     Ok(Some(match q {
         Q::Named { query, .. } => return plan_with(ctx, query, scored),
         Q::Term { field, value, boost } => {
-            let Some(f) = text_field(ctx, field) else { return Ok(None) };
+            let Some(f) = text_field(ctx, field) else {
+                return Ok(None);
+            };
             term_node(ctx, f, value_text(value), *boost, scored)?
         }
         Q::Match {
@@ -184,7 +193,9 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
             if !matches!(fuzz, Fuzz::None | Fuzz::Fixed(0)) {
                 return Ok(None);
             }
-            let Some(f) = text_field(ctx, field) else { return Ok(None) };
+            let Some(f) = text_field(ctx, field) else {
+                return Ok(None);
+            };
             let an = ctx.search_analyzer(f, analyzer.as_deref())?;
             let graph = ctx.query_graph(&an, query);
             if graph.is_empty() {
@@ -211,10 +222,7 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
                 // (a single part is the result as it is)
                 return Ok(parts.pop());
             }
-            Node::Sum {
-                parts,
-                min: min.min(n),
-            }
+            Node::Sum { parts, min: min.min(n) }
         }
         Q::MatchPhrase {
             field,
@@ -223,7 +231,9 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
             boost,
             analyzer,
         } => {
-            let Some(f) = text_field(ctx, field) else { return Ok(None) };
+            let Some(f) = text_field(ctx, field) else {
+                return Ok(None);
+            };
             let an = ctx.search_analyzer(f, analyzer.as_deref())?;
             let toks = an.analyze(query);
             if toks.is_empty() {
@@ -262,7 +272,9 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
             }
         }
         Q::Fuzzy { field, .. } => {
-            let Some(f) = keyword_field(ctx, field) else { return Ok(None) };
+            let Some(f) = keyword_field(ctx, field) else {
+                return Ok(None);
+            };
             Node::KwFuzzy {
                 q: q.clone(),
                 f: f.clone(),
@@ -475,8 +487,14 @@ pub(crate) fn bind(ctx: &ShardCtx, st: &SegState, n: &Node) -> EsResult<Option<B
             Bound::Bool {
                 must: m,
                 should: s,
-                filter: filter.iter().map(|q| compile(ctx, q, st, false)).collect::<EsResult<_>>()?,
-                must_not: must_not.iter().map(|q| compile(ctx, q, st, false)).collect::<EsResult<_>>()?,
+                filter: filter
+                    .iter()
+                    .map(|q| compile(ctx, q, st, false))
+                    .collect::<EsResult<_>>()?,
+                must_not: must_not
+                    .iter()
+                    .map(|q| compile(ctx, q, st, false))
+                    .collect::<EsResult<_>>()?,
                 min_should: *min_should,
                 boost: *boost,
                 rows: st.seg.rows,
@@ -513,7 +531,15 @@ pub(crate) fn scorer(b: &Bound) -> EsResult<Box<dyn DocScorer + '_>> {
             min_should,
             boost,
             rows,
-        } => Box::new(BoolScorer::new(must, should, filter, must_not, *min_should, *boost, *rows)?),
+        } => Box::new(BoolScorer::new(
+            must,
+            should,
+            filter,
+            must_not,
+            *min_should,
+            *boost,
+            *rows,
+        )?),
     })
 }
 
@@ -646,7 +672,10 @@ impl DocScorer for CodeScorer<'_> {
     fn score(&mut self) -> f32 {
         // (as `eval_fuzzy`: the score of the row's code, 0 when it has none)
         self.dv.code(self.doc as usize).map_or(0.0, |c| {
-            self.table.binary_search_by_key(&c, |w| w.0).ok().map_or(0.0, |i| self.table[i].1)
+            self.table
+                .binary_search_by_key(&c, |w| w.0)
+                .ok()
+                .map_or(0.0, |i| self.table[i].1)
         })
     }
     fn max_score(&self) -> f32 {
@@ -1200,8 +1229,12 @@ pub(crate) fn text_clause(ctx: &ShardCtx, q: &Q, st: &SegState) -> EsResult<Opti
     if !matches!(q, Q::Match { .. } | Q::MatchPhrase { .. }) {
         return Ok(None);
     }
-    let Some(node) = plan_with(ctx, q, false)? else { return Ok(None) };
-    let Some(b) = bind(ctx, st, &node)? else { return Ok(None) };
+    let Some(node) = plan_with(ctx, q, false)? else {
+        return Ok(None);
+    };
+    let Some(b) = bind(ctx, st, &node)? else {
+        return Ok(None);
+    };
     let est = estimate(&b, st.seg.rows);
     Ok(Some(Box::new(TextClause {
         b,
@@ -1342,7 +1375,9 @@ impl Ord for Entry {
 /// The exact live rows of one term's postings: its document frequency less the deleted rows holding it.
 fn live_df(t: &TermDocs, dels: Option<&RoaringBitmap>) -> EsResult<u64> {
     let df = t.df();
-    let Some(d) = dels.filter(|d| !d.is_empty()) else { return Ok(df) };
+    let Some(d) = dels.filter(|d| !d.is_empty()) else {
+        return Ok(df);
+    };
     let mut dead = 0u64;
     if d.len() < df {
         let mut v = CursorVerifier::new(t)?;
@@ -1464,7 +1499,9 @@ fn scored_topk_run(
     if k == 0 || req.knn.is_some() || req.dfs_collect.is_some() {
         return Ok(None);
     }
-    let Some(node) = plan(ctx, &req.query)? else { return Ok(None) };
+    let Some(node) = plan(ctx, &req.query)? else {
+        return Ok(None);
+    };
     let mut bound = Vec::with_capacity(segs.len());
     for st in segs {
         match bind(ctx, st, &node)? {

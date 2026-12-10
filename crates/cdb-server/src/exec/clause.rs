@@ -28,12 +28,12 @@ use super::leaf_text::TextTermLeaf;
 use crate::error::EsResult;
 use crate::index::SegState;
 use crate::mapping::{FType, FieldDef};
-use cdb_engine::scan::Pred;
-use std::sync::Arc;
 use crate::query::{parse_msm, range_pred, term_pred, terms_pred, value_text, Fuzz, ShardCtx, Q};
 use crate::vix::VxKind;
+use cdb_engine::scan::Pred;
 use roaring::RoaringBitmap;
 use serde_json::Value as J;
+use std::sync::Arc;
 
 /// Estimated matches of a clause: an upper bound of `|M|`, exact when `exact` (see the module documentation).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,10 +175,18 @@ pub fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<B
     const ID: &str = "_id";
     match q {
         Q::Term { field, value, boost } if field == ID => {
-            return Ok(Box::new(IdsLeaf::new(st, std::iter::once(value_text(value)), score_of(need, *boost))));
+            return Ok(Box::new(IdsLeaf::new(
+                st,
+                std::iter::once(value_text(value)),
+                score_of(need, *boost),
+            )));
         }
         Q::Terms { field, values, boost } if field == ID => {
-            return Ok(Box::new(IdsLeaf::new(st, values.iter().map(value_text), score_of(need, *boost))));
+            return Ok(Box::new(IdsLeaf::new(
+                st,
+                values.iter().map(value_text),
+                score_of(need, *boost),
+            )));
         }
         Q::Match {
             field, query, boost, ..
@@ -186,7 +194,11 @@ pub fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<B
         | Q::MatchPhrase {
             field, query, boost, ..
         } if field == ID => {
-            return Ok(Box::new(IdsLeaf::new(st, std::iter::once(query.clone()), score_of(need, *boost))));
+            return Ok(Box::new(IdsLeaf::new(
+                st,
+                std::iter::once(query.clone()),
+                score_of(need, *boost),
+            )));
         }
         Q::Exists { field, boost } if field == ID => return Ok(Box::new(MatchAll::new(rows, score_of(need, *boost)))),
         Q::Prefix { field, .. } | Q::Range { field, .. } if field == ID => return legacy(),
@@ -342,7 +354,9 @@ pub fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<B
             && matches!(fuzz, Fuzz::None | Fuzz::Fixed(0))
             && ctx.mapping.get(field).is_some_and(|f| f.ty.is_text()) =>
         {
-            let Some(f) = ctx.mapping.get(field) else { return legacy() };
+            let Some(f) = ctx.mapping.get(field) else {
+                return legacy();
+            };
             let an = ctx.search_analyzer(f, analyzer.as_deref())?;
             let graph = ctx.query_graph(&an, query);
             if graph.is_empty() {
@@ -390,7 +404,11 @@ pub fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<B
 
 /// A field mapped as `keyword` (a column of dictionary codes) that the multi-term leaf reads.
 fn keyword_plain(ctx: &ShardCtx, field: &str) -> bool {
-    !field.starts_with('_') && ctx.mapping.get(field).is_some_and(|f| matches!(f.ty, FType::Keyword { .. }))
+    !field.starts_with('_')
+        && ctx
+            .mapping
+            .get(field)
+            .is_some_and(|f| matches!(f.ty, FType::Keyword { .. }))
 }
 
 /// Dictionary runs above which a pattern stays on the legacy evaluation (one interval per run).
@@ -408,7 +426,9 @@ fn keyword_multi_term(ctx: &ShardCtx, q: &Q, st: &SegState, need: bool) -> EsRes
         }
         _ => return Ok(None),
     };
-    let Some(f) = ctx.mapping.get(field) else { return Ok(None) };
+    let Some(f) = ctx.mapping.get(field) else {
+        return Ok(None);
+    };
     let score = score_of(need, boost);
     let leaf = |pred: Option<Pred>| -> EsResult<Option<Box<dyn Clause>>> {
         Ok(ColLeaf::new(st, pred.map(Arc::new), score, "multi_term")?.map(|c| Box::new(c) as Box<dyn Clause>))
@@ -516,13 +536,23 @@ fn range_pred_cached(
     let same = |e: &(u32, [Option<J>; 4], crate::datemath::DateOpts, Option<Arc<Pred>>)| {
         e.0 == f.col && e.1[0] == *gt && e.1[1] == *gte && e.1[2] == *lt && e.1[3] == *lte && e.2 == *date
     };
-    if let Some(p) = ctx.range_preds.lock().ok().and_then(|v| v.iter().find(|e| same(e)).map(|e| e.3.clone())) {
+    if let Some(p) = ctx
+        .range_preds
+        .lock()
+        .ok()
+        .and_then(|v| v.iter().find(|e| same(e)).map(|e| e.3.clone()))
+    {
         return Ok(p);
     }
     let pred = range_pred(f, gt, gte, lt, lte, date)?.map(Arc::new);
     if let Ok(mut v) = ctx.range_preds.lock() {
         if v.len() < 64 {
-            v.push((f.col, [gt.clone(), gte.clone(), lt.clone(), lte.clone()], date.clone(), pred.clone()));
+            v.push((
+                f.col,
+                [gt.clone(), gte.clone(), lt.clone(), lte.clone()],
+                date.clone(),
+                pred.clone(),
+            ));
         }
     }
     Ok(pred)
@@ -563,7 +593,9 @@ pub fn const_shape(ctx: &ShardCtx, q: &Q) -> bool {
                 || (matches!(fuzz, Fuzz::None | Fuzz::Fixed(0))
                     && native(field)
                     && ctx.mapping.get(field).is_some_and(|f| {
-                        f.ty.is_keyword_column() || f.ty.is_numeric() || matches!(f.ty, FType::Date { .. } | FType::Boolean)
+                        f.ty.is_keyword_column()
+                            || f.ty.is_numeric()
+                            || matches!(f.ty, FType::Date { .. } | FType::Boolean)
                     }))
         }
         Q::Bool { must, should, .. } => should.is_empty() && must.iter().all(|q| const_shape(ctx, q)),
@@ -663,7 +695,9 @@ impl BitSink {
         let b = if n == 4096 {
             let words = &self.words;
             RoaringBitmap::from_sorted_iter(words.iter().enumerate().flat_map(|(i, &w)| {
-                (0..64u32).filter(move |b| w >> b & 1 == 1).map(move |b| base | (i as u32 * 64 + b))
+                (0..64u32)
+                    .filter(move |b| w >> b & 1 == 1)
+                    .map(move |b| base | (i as u32 * 64 + b))
             }))
             .unwrap_or_default()
         } else {

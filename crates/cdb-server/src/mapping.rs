@@ -1190,7 +1190,8 @@ impl Mapping {
             }
             for f in &list {
                 for p in f.split("||") {
-                    crate::datemath::check_format(p.trim()).map_err(|e| EsError::new(400, "mapper_parsing_exception", e))?;
+                    crate::datemath::check_format(p.trim())
+                        .map_err(|e| EsError::new(400, "mapper_parsing_exception", e))?;
                 }
             }
             self.dynamic_date_formats = Some(list);
@@ -1243,12 +1244,18 @@ impl Mapping {
                         "date"
                     }
                     None if self.numeric_detection == Some(true) && s.trim().parse::<i64>().is_ok() => "long",
-                    None if self.numeric_detection == Some(true) && s.trim().parse::<f64>().is_ok_and(f64::is_finite) => "double",
+                    None if self.numeric_detection == Some(true)
+                        && s.trim().parse::<f64>().is_ok_and(f64::is_finite) =>
+                    {
+                        "double"
+                    }
                     None => "string",
                 }
             }
             J::String(s) if self.numeric_detection == Some(true) && s.trim().parse::<i64>().is_ok() => "long",
-            J::String(s) if self.numeric_detection == Some(true) && s.trim().parse::<f64>().is_ok_and(f64::is_finite) => {
+            J::String(s)
+                if self.numeric_detection == Some(true) && s.trim().parse::<f64>().is_ok_and(f64::is_finite) =>
+            {
                 "double"
             }
             J::String(_) => "string",
@@ -1728,7 +1735,10 @@ mod dynamic_tests {
         m.dynamic_field("d", &json!("2015-01-01")).unwrap();
         assert!(matches!(m.get("d").unwrap().ty, FType::Date { .. }));
         m.dynamic_field("s", &json!("hello")).unwrap();
-        assert!(!matches!(m.get("s").unwrap().ty, FType::Keyword { .. } | FType::Date { .. }));
+        assert!(!matches!(
+            m.get("s").unwrap().ty,
+            FType::Keyword { .. } | FType::Date { .. }
+        ));
         m.dynamic_field("y1", &json!("hello")).unwrap();
         m.update(&json!({"dynamic_templates": [{"a": {"match": "z*", "mapping": {"type": "keyword"}}}]}))
             .unwrap();

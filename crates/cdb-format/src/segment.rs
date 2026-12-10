@@ -271,20 +271,32 @@ impl SegmentWriter {
     pub fn prepare_f64(opts: &WriteOpts, values: &[f64], validity: Option<&Bitmap>) -> PreparedCol {
         let rows = values.len();
         if Self::all_null(validity, rows) {
-            return PreparedCol { rows, body: Prepared::Empty };
+            return PreparedCol {
+                rows,
+                body: Prepared::Empty,
+            };
         }
         let blocks = Self::encode_blocks(opts, values, validity, encode_block_f64);
-        PreparedCol { rows, body: Prepared::Num(ColType::F64, blocks) }
+        PreparedCol {
+            rows,
+            body: Prepared::Num(ColType::F64, blocks),
+        }
     }
 
     /// An integer column encoded without writing it (see [`Self::prepare_f64`]).
     pub fn prepare_i64(opts: &WriteOpts, values: &[i64], validity: Option<&Bitmap>) -> PreparedCol {
         let rows = values.len();
         if Self::all_null(validity, rows) {
-            return PreparedCol { rows, body: Prepared::Empty };
+            return PreparedCol {
+                rows,
+                body: Prepared::Empty,
+            };
         }
         let blocks = Self::encode_blocks(opts, values, validity, encode_block_i64);
-        PreparedCol { rows, body: Prepared::Num(ColType::I64, blocks) }
+        PreparedCol {
+            rows,
+            body: Prepared::Num(ColType::I64, blocks),
+        }
     }
 
     /// A keyword column encoded without writing it (see [`Self::prepare_f64`] and
@@ -298,7 +310,10 @@ impl SegmentWriter {
     ) -> Result<PreparedCol> {
         let n = values.len();
         if Self::all_null(validity, n) {
-            return Ok(PreparedCol { rows: n, body: Prepared::Empty });
+            return Ok(PreparedCol {
+                rows: n,
+                body: Prepared::Empty,
+            });
         }
         let is_valid = |i: usize| validity.is_none_or(|v| v.get(i));
         let mut uniq: HashMap<&[u8], u32> = HashMap::new();
@@ -763,7 +778,13 @@ impl SegmentReader {
                 meta_crc: r.u32()?,
                 ty: ColType::from_u8(r.u8()?)?,
             };
-            if prev.is_some_and(|p| p >= ent.id) || ent.meta_off < 8 || ent.meta_off.checked_add(ent.meta_len as u64).is_none_or(|e| e > dir_off) {
+            if prev.is_some_and(|p| p >= ent.id)
+                || ent.meta_off < 8
+                || ent
+                    .meta_off
+                    .checked_add(ent.meta_len as u64)
+                    .is_none_or(|e| e > dir_off)
+            {
                 return Err(Error::corrupt(format!("{path}: column directory entry invalid")));
             }
             prev = Some(ent.id);

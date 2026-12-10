@@ -36,7 +36,12 @@ type Rings = Vec<Vec<Vec<(f64, f64)>>>;
 /// The legacy per-point predicate of a geo query.
 pub(crate) enum Pred {
     /// `geo::point_in_box(.., top, left, bottom, right)`
-    Box { top: f64, left: f64, bottom: f64, right: f64 },
+    Box {
+        top: f64,
+        left: f64,
+        bottom: f64,
+        right: f64,
+    },
     /// arc distance at most `meters` and latitude within `band` of the center (`lon_band`: points farther in
     /// longitude are out too, a bound of ours that only saves the distance)
     Circle {
@@ -47,7 +52,10 @@ pub(crate) enum Pred {
         lon_band: f64,
     },
     /// inside the shape's bounding box and `geo::point_in_shape`
-    Shape { rings: Arc<Rings>, bbox: (f64, f64, f64, f64) },
+    Shape {
+        rings: Arc<Rings>,
+        bbox: (f64, f64, f64, f64),
+    },
     /// `GridCell::holds(rect, ..)`
     Rect((i64, i64, i64, i64)),
     /// the H3 cell of the doc-value coordinates at the cell's resolution
@@ -84,7 +92,12 @@ impl Pred {
     #[inline]
     fn test(&self, y: f64, x: f64) -> bool {
         match self {
-            Pred::Box { top, left, bottom, right } => geo::point_in_box(y, x, *top, *left, *bottom, *right),
+            Pred::Box {
+                top,
+                left,
+                bottom,
+                right,
+            } => geo::point_in_box(y, x, *top, *left, *bottom, *right),
             Pred::Circle {
                 lat,
                 lon,
@@ -99,9 +112,10 @@ impl Pred {
                     })
                     && geo::haversine_m(*lat, *lon, y, x) <= *meters
             }
-            Pred::Shape { rings, bbox: (a, b, c, d) } => {
-                y >= *a && y <= *b && x >= *c && x <= *d && geo::point_in_shape(y, x, rings)
-            }
+            Pred::Shape {
+                rings,
+                bbox: (a, b, c, d),
+            } => y >= *a && y <= *b && x >= *c && x <= *d && geo::point_in_shape(y, x, rings),
             Pred::Rect(r) => geo::GridCell::holds(r, y, x),
             Pred::Hex(cell) => {
                 let (y, x) = geo::quantize(y, x);
@@ -112,7 +126,12 @@ impl Pred {
 
     fn region(&self) -> Box<dyn Region + '_> {
         match self {
-            Pred::Box { top, left, bottom, right } => Box::new(BoxRegion::bbox(*top, *left, *bottom, *right)),
+            Pred::Box {
+                top,
+                left,
+                bottom,
+                right,
+            } => Box::new(BoxRegion::bbox(*top, *left, *bottom, *right)),
             Pred::Circle {
                 lat, lon, meters, band, ..
             } => Box::new(CircleRegion::new(*lat, *lon, *meters, *band)),
@@ -662,7 +681,9 @@ impl Verifier for GeoVerifier<'_> {
     fn matches_of(&mut self, acc: &RoaringBitmap) -> EsResult<Option<RoaringBitmap>> {
         // as many rows as would switch to the region's rows, dense enough over their span (a search's window, or
         // the segment): bitmap operations answer
-        let (Some(lo), Some(hi)) = (acc.min(), acc.max()) else { return Ok(None) };
+        let (Some(lo), Some(hi)) = (acc.min(), acc.max()) else {
+            return Ok(None);
+        };
         if acc.len() < self.switch {
             return Ok(None);
         }
@@ -677,7 +698,11 @@ impl Verifier for GeoVerifier<'_> {
             let Some(vx) = l.vx.as_deref() else { return Ok(None) };
             bump!(BULK);
             let region = l.any_set(vx)?;
-            return Ok(Some(if self.mode == Mode::Any { acc & region } else { acc - region }));
+            return Ok(Some(if self.mode == Mode::Any {
+                acc & region
+            } else {
+                acc - region
+            }));
         }
         let Some(d) = l.any_bytes()? else { return Ok(None) };
         bump!(BULK);
@@ -685,7 +710,11 @@ impl Verifier for GeoVerifier<'_> {
         let start = lo & !0xffff;
         let end = ((hi as usize >> 3) + 1).min(d.len());
         let region = RoaringBitmap::from_lsb0_bytes(start, &d[(start as usize >> 3).min(end)..end]);
-        Ok(Some(if self.mode == Mode::Any { acc & region } else { acc - region }))
+        Ok(Some(if self.mode == Mode::Any {
+            acc & region
+        } else {
+            acc - region
+        }))
     }
 }
 
@@ -695,9 +724,16 @@ pub(crate) fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, need: bool) -> EsRes
     use crate::mapping::FType;
     let point_field = |field: &str| ctx.mapping.get(field).filter(|f| matches!(f.ty, FType::GeoPoint));
     let leaf = |col: u32, pred: Pred, mode: Mode, boost: f32| -> EsResult<Option<Box<dyn Clause>>> {
-        Ok(Some(Box::new(GeoLeaf::new(st, col, pred, mode, score_of(need, boost))?)))
+        Ok(Some(Box::new(GeoLeaf::new(
+            st,
+            col,
+            pred,
+            mode,
+            score_of(need, boost),
+        )?)))
     };
-    let none = |boost: f32| -> EsResult<Option<Box<dyn Clause>>> { Ok(Some(Box::new(MatchNone::new(score_of(need, boost))))) };
+    let none =
+        |boost: f32| -> EsResult<Option<Box<dyn Clause>>> { Ok(Some(Box::new(MatchNone::new(score_of(need, boost))))) };
     match q {
         Q::GeoBox {
             field,

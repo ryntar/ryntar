@@ -616,7 +616,11 @@ fn deflate_part(data: &[u8], last: bool) -> Option<(Vec<u8>, flate2::Crc)> {
     crc.update(data);
     with_deflater(|c| {
         let mut out = Vec::with_capacity(data.len() / 3 + 1024);
-        let flush = if last { FlushCompress::Finish } else { FlushCompress::Sync };
+        let flush = if last {
+            FlushCompress::Finish
+        } else {
+            FlushCompress::Sync
+        };
         loop {
             if out.len() == out.capacity() {
                 out.reserve(out.capacity().max(4096));
@@ -651,7 +655,10 @@ fn gzip_parts(body: &[u8], pool: Option<&rayon::ThreadPool>) -> Option<Vec<u8>> 
     if let Some(pool) = pool {
         // one part per pool thread (at least GZIP_PART_MIN bytes each); the calling thread compresses the
         // first part while the pool does the others
-        let size = body.len().div_ceil(pool.current_num_threads().max(1)).max(GZIP_PART_MIN);
+        let size = body
+            .len()
+            .div_ceil(pool.current_num_threads().max(1))
+            .max(GZIP_PART_MIN);
         let mut parts: Vec<&[u8]> = body.chunks(size).collect();
         if parts.is_empty() {
             parts.push(body);
@@ -667,8 +674,10 @@ fn gzip_parts(body: &[u8], pool: Option<&rayon::ThreadPool>) -> Option<Vec<u8>> 
                 *done[0].lock().unwrap_or_else(|e| e.into_inner()) = part(p, n == 1);
             }
         });
-        let done: Option<Vec<(Vec<u8>, Crc)>> =
-            done.into_iter().map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner())).collect();
+        let done: Option<Vec<(Vec<u8>, Crc)>> = done
+            .into_iter()
+            .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
+            .collect();
         return Some(gzip_member(done?, body.len()));
     }
     let mut parts: Vec<&[u8]> = body.chunks(GZIP_PART).collect();
@@ -676,14 +685,23 @@ fn gzip_parts(body: &[u8], pool: Option<&rayon::ThreadPool>) -> Option<Vec<u8>> 
         parts.push(body);
     }
     let n = parts.len();
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8).min(parts.len());
+    let threads = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .clamp(1, 8)
+        .min(parts.len());
     let per = parts.len().div_ceil(threads);
     let done: Vec<Option<Vec<(Vec<u8>, Crc)>>> = std::thread::scope(|sc| {
         let hs: Vec<_> = parts
             .chunks(per)
             .enumerate()
             .map(|(g, group)| {
-                sc.spawn(move || group.iter().enumerate().map(|(i, p)| part(p, g * per + i + 1 == n)).collect())
+                sc.spawn(move || {
+                    group
+                        .iter()
+                        .enumerate()
+                        .map(|(i, p)| part(p, g * per + i + 1 == n))
+                        .collect()
+                })
             })
             .collect();
         hs.into_iter().map(|h| h.join().ok().flatten()).collect()
@@ -1146,7 +1164,17 @@ mod gzip_tests {
     fn parallel_gzip_decompresses_to_the_body() {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().expect("pool");
         let wide = rayon::ThreadPoolBuilder::new().num_threads(12).build().expect("pool");
-        for len in [0usize, 1, 1000, 32 << 10, (32 << 10) + 1, 64 << 10, (64 << 10) + 1, 200_000, 1_000_003] {
+        for len in [
+            0usize,
+            1,
+            1000,
+            32 << 10,
+            (32 << 10) + 1,
+            64 << 10,
+            (64 << 10) + 1,
+            200_000,
+            1_000_003,
+        ] {
             let body: Vec<u8> = (0..len).map(|i| (i * 7 % 251) as u8 ^ (i / 997) as u8).collect();
             for p in [None, Some(&pool), Some(&wide)] {
                 let gz = gzip_parts(&body, p).expect("compressed");
@@ -1170,7 +1198,9 @@ mod gzip_tests {
             let par = gzip_parts(&body, Some(&pool)).expect("compressed");
             for gz in [one, par] {
                 let mut back = Vec::new();
-                flate2::read::GzDecoder::new(&gz[..]).read_to_end(&mut back).expect("valid gzip");
+                flate2::read::GzDecoder::new(&gz[..])
+                    .read_to_end(&mut back)
+                    .expect("valid gzip");
                 assert_eq!(back, body, "round {round}");
             }
         }

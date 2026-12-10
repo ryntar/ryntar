@@ -587,11 +587,13 @@ impl SegmentView {
                             } else if is_lo {
                                 let c = x.ceil();
                                 let c = if c == *x && !b.inclusive { c + 1.0 } else { c };
-                                (c < 9.223_372_036_854_775_808e18).then_some(c as i64) // `as` saturates below i64::MIN
+                                (c < 9.223_372_036_854_775_808e18).then_some(c as i64)
+                            // `as` saturates below i64::MIN
                             } else {
                                 let f = x.floor();
                                 let f = if f == *x && !b.inclusive { f - 1.0 } else { f };
-                                (f >= -9.223_372_036_854_775_808e18).then_some(f as i64) // `as` saturates above i64::MAX
+                                (f >= -9.223_372_036_854_775_808e18).then_some(f as i64)
+                                // `as` saturates above i64::MAX
                             }
                         }
                         _ => return Err(Error::invalid("numeric range bound must be a number")),

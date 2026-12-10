@@ -146,7 +146,11 @@ pub fn required_role(method: &str, parts: &[&str]) -> Role {
     // The endpoint is the first `_`-prefixed segment (index names cannot start with `_`; `_all` is an
     // index expression). Later segments are user-chosen ids and names, so they never decide the role.
     let Some(endpoint) = parts.iter().copied().find(|p| p.starts_with('_') && *p != "_all") else {
-        return if matches!(method, "GET" | "HEAD") { Role::Read } else { Role::Admin };
+        return if matches!(method, "GET" | "HEAD") {
+            Role::Read
+        } else {
+            Role::Admin
+        };
     };
     // The router reads `/<x>/_<endpoint>` with `<x>` in the index position even when `<x>` itself starts with
     // `_` (`POST /_search/_bulk` is a bulk into "index" `_search`). Such a path needs the stronger of both
@@ -192,7 +196,11 @@ fn required_role_of(method: &str, parts: &[&str], endpoint: &str) -> Role {
     ];
     if matches!(method, "GET" | "HEAD") {
         // refresh and flush change what searches see and what is on disk, so they are writes on every method
-        return if matches!(endpoint, "_refresh" | "_flush") { Role::Write } else { Role::Read };
+        return if matches!(endpoint, "_refresh" | "_flush") {
+            Role::Write
+        } else {
+            Role::Read
+        };
     }
     if method == "DELETE" {
         // DELETE closes a scroll or a point in time; deleting a document is a write

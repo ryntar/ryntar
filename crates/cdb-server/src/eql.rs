@@ -917,7 +917,10 @@ fn sequence(
             _ => return Err(p.fail("mismatched input")),
         };
         p.bump();
-        maxspan = Some(n.checked_mul(ms).ok_or_else(|| EsError::parsing(format!("maxspan [{n}] is out of range")))?);
+        maxspan = Some(
+            n.checked_mul(ms)
+                .ok_or_else(|| EsError::parsing(format!("maxspan [{n}] is out of range")))?,
+        );
     }
     type Stage = ((J, Cond), Vec<(String, bool)>);
     let mut stages: Vec<Stage> = Vec::new();

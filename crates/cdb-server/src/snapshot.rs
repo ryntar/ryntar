@@ -609,7 +609,11 @@ fn plan_index(target: &str, v: &J) -> EsResult<RestoreIndex> {
             }
             // the restored index gets its own copies of every segment file, under its new uuid: objects of a
             // live index (the snapshot's source, or any other) are never shared, overwritten or deleted
-            let rest = f.base.split_once('/').map(|(_, r)| r.to_string()).unwrap_or_else(|| f.base.clone());
+            let rest = f
+                .base
+                .split_once('/')
+                .map(|(_, r)| r.to_string())
+                .unwrap_or_else(|| f.base.clone());
             let new_base = format!("{}/{rest}", meta.uuid);
             for (ext, _, _) in &f.files {
                 validate_seg_file(&new_base, ext).map_err(|e| bad(format!("shard {sh}: {}", e.reason)))?;
@@ -737,18 +741,18 @@ fn restore(n: &Node, repo: &str, snap: &str, b: &J) -> EsResult<Response> {
     // every blob must be present in the repository with the recorded size before the first byte is copied
     let mut files: HashMap<String, (String, u64, u32)> = HashMap::new();
     for p in &plan {
-      for f in p.shards.iter().flat_map(|(_, segs)| segs) {
-        let src = p.sources.get(&f.base).unwrap_or(&f.base);
-        for (ext, size, crc) in &f.files {
-            let blob = blob_name(src, ext);
-            let prev = files.insert(format!("idx/{}.{ext}", f.base), (blob.clone(), *size, *crc));
-            if prev.is_some_and(|p| p != (blob.clone(), *size, *crc)) {
-                return Err(restore_err(format!(
-                    "[{repo}:{snap}] conflicting metadata for blob {blob}"
-                )));
+        for f in p.shards.iter().flat_map(|(_, segs)| segs) {
+            let src = p.sources.get(&f.base).unwrap_or(&f.base);
+            for (ext, size, crc) in &f.files {
+                let blob = blob_name(src, ext);
+                let prev = files.insert(format!("idx/{}.{ext}", f.base), (blob.clone(), *size, *crc));
+                if prev.is_some_and(|p| p != (blob.clone(), *size, *crc)) {
+                    return Err(restore_err(format!(
+                        "[{repo}:{snap}] conflicting metadata for blob {blob}"
+                    )));
+                }
             }
         }
-      }
     }
     for (blob, size, _) in files.values() {
         match st.head(blob)? {

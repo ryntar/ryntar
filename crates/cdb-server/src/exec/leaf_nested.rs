@@ -163,7 +163,9 @@ pub(crate) fn compile_nested(
     let Some(ti) = root.seg.nested.iter().position(|t| t.dir.path == n.path) else {
         return none();
     };
-    let Some(cctx) = ctx.child_ctx(&n.path) else { return none() };
+    let Some(cctx) = ctx.child_ctx(&n.path) else {
+        return none();
+    };
     let table = SegState {
         seg: root.seg.nested[ti].seg.clone(),
         deletes: None,

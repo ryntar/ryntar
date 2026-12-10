@@ -533,7 +533,10 @@ impl MultiCol {
         if len != Some(b.len()) {
             return Err(corrupt(
                 what,
-                format!("length {} does not match {n} rows and {nv} values of {width} bits", b.len()),
+                format!(
+                    "length {} does not match {n} rows and {nv} values of {width} bits",
+                    b.len()
+                ),
             ));
         }
         let rows = view::slice(b, HDR, 4 * n).map_err(c)?;
@@ -743,7 +746,12 @@ mod tests {
     }
 
     /// Random (rows, offs, values) for `n` rows of up to `per` further values each, values from `gen`.
-    fn random_parts<T>(r: &mut Rng, n: usize, per: u64, mut gen: impl FnMut(&mut Rng) -> T) -> (Vec<u32>, Vec<u32>, Vec<T>) {
+    fn random_parts<T>(
+        r: &mut Rng,
+        n: usize,
+        per: u64,
+        mut gen: impl FnMut(&mut Rng) -> T,
+    ) -> (Vec<u32>, Vec<u32>, Vec<T>) {
         let (mut rows, mut offs, mut vals) = (Vec::new(), Vec::new(), Vec::new());
         let mut row = 0u32;
         for _ in 0..n {
@@ -930,7 +938,7 @@ mod tests {
         corrupt_err(patch(HDR + 4 * 3, &1u32.to_le_bytes())); // offs[0] != 0
         corrupt_err(patch(HDR + 4 * 5, &1u32.to_le_bytes())); // offs descending (0, 2, 1, 4)
         corrupt_err(patch(HDR + 4 * 6, &3u32.to_le_bytes())); // last offset != number of values
-        // the kind of the meta marker, an old structure that does not hold together
+                                                              // the kind of the meta marker, an old structure that does not hold together
         let bad = LegacyMultiCol {
             rows: vec![2, 1],
             offs: vec![0, 1, 2],
@@ -1041,7 +1049,11 @@ mod server_tests {
     }
 
     fn ok(s: &Server, method: &str, path: &str, body: &J) -> J {
-        let raw = if body.is_null() { String::new() } else { body.to_string() };
+        let raw = if body.is_null() {
+            String::new()
+        } else {
+            body.to_string()
+        };
         let (st, r) = http(s, method, path, raw.as_bytes());
         assert!(st == 200 || st == 201, "{method} {path} {body}: {st} {r}");
         r
@@ -1113,7 +1125,9 @@ mod server_tests {
             let g = pick(&mut r, 3, &mut |r| {
                 json!([r.below(160) as f64 - 80.0 + 0.25, r.below(340) as f64 - 170.0 + 0.5])
             });
-            let date = pick(&mut r, 4, &mut |r| json!(1_600_000_000_000i64 + r.below(1000) as i64 * 86_400_000));
+            let date = pick(&mut r, 4, &mut |r| {
+                json!(1_600_000_000_000i64 + r.below(1000) as i64 * 86_400_000)
+            });
             let n: Vec<Vec<String>> = (0..r.below(3))
                 .map(|_| {
                     let t = pick(&mut r, 4, &mut |r| json!(format!("t{}", r.below(8))));
@@ -1128,7 +1142,9 @@ mod server_tests {
                 d: d.iter().map(|x| x.as_f64().unwrap()).collect(),
                 k: k.iter().map(|x| x.as_str().unwrap().to_string()).collect(),
                 ip: ip.iter().map(|x| x.as_str().unwrap().to_string()).collect(),
-                g: g.iter().map(|x| [x[0].as_f64().unwrap(), x[1].as_f64().unwrap()]).collect(),
+                g: g.iter()
+                    .map(|x| [x[0].as_f64().unwrap(), x[1].as_f64().unwrap()])
+                    .collect(),
                 date: i64s(date),
                 n,
             });
@@ -1170,12 +1186,16 @@ mod server_tests {
                    "query": {"range": {"d": {"gt": 10.0, "lte": 40.5}}}}),
         ];
         for k in ["k00", "k07", "k13", "k29"] {
-            out.push(json!({"size": 100, "_source": false, "sort": sort_id, "track_total_hits": true,
-                            "query": {"bool": {"filter": [{"term": {"k": k}}]}}}));
+            out.push(
+                json!({"size": 100, "_source": false, "sort": sort_id, "track_total_hits": true,
+                            "query": {"bool": {"filter": [{"term": {"k": k}}]}}}),
+            );
         }
         for ip in ["10.0.1.3", "10.0.2.0"] {
-            out.push(json!({"size": 100, "_source": false, "sort": sort_id, "track_total_hits": true,
-                            "query": {"term": {"ip": ip}}}));
+            out.push(
+                json!({"size": 100, "_source": false, "sort": sort_id, "track_total_hits": true,
+                            "query": {"term": {"ip": ip}}}),
+            );
         }
         out
     }
@@ -1239,7 +1259,10 @@ mod server_tests {
         assert_eq!(st["max"].as_f64().unwrap(), *all_l.iter().max().unwrap() as f64);
         let all_d: Vec<f64> = docs.iter().flat_map(|d| d.d.iter().copied()).collect();
         assert_eq!(res[1]["aggregations"]["d"]["count"], json!(all_d.len()));
-        assert_eq!(res[1]["aggregations"]["d"]["sum"].as_f64().unwrap(), all_d.iter().sum::<f64>());
+        assert_eq!(
+            res[1]["aggregations"]["d"]["sum"].as_f64().unwrap(),
+            all_d.iter().sum::<f64>()
+        );
         // sorts by the largest / smallest value of a row (rows without one last)
         let order = |key: &dyn Fn(&Doc) -> Option<i64>, desc: bool| -> Vec<u64> {
             let mut v: Vec<&&Doc> = docs.iter().collect();
@@ -1262,11 +1285,19 @@ mod server_tests {
         // a term on any value of a row
         let base = requests().len() - 6;
         for (i, k) in ["k00", "k07", "k13", "k29"].iter().enumerate() {
-            let want: Vec<u64> = docs.iter().filter(|d| d.k.iter().any(|x| x == k)).map(|d| d.id as u64).collect();
+            let want: Vec<u64> = docs
+                .iter()
+                .filter(|d| d.k.iter().any(|x| x == k))
+                .map(|d| d.id as u64)
+                .collect();
             assert_eq!(ids(&res[base + i]), want, "term k {k}");
         }
         for (i, ip) in ["10.0.1.3", "10.0.2.0"].iter().enumerate() {
-            let want: Vec<u64> = docs.iter().filter(|d| d.ip.iter().any(|x| x == ip)).map(|d| d.id as u64).collect();
+            let want: Vec<u64> = docs
+                .iter()
+                .filter(|d| d.ip.iter().any(|x| x == ip))
+                .map(|d| d.id as u64)
+                .collect();
             assert_eq!(ids(&res[base + 4 + i]), want, "term ip {ip}");
         }
         let want: Vec<u64> = docs
@@ -1325,8 +1356,14 @@ mod server_tests {
                 assert!(storage.exists(&format!("{}.mv{c}", seg.base)).unwrap());
                 mv_files.insert(format!("{}.mv{c}", seg.base));
             }
-            let nested: Vec<&String> = suffixes.iter().filter(|x| x.starts_with('n') && x.contains("mv")).collect();
-            assert!(!nested.is_empty(), "nested tables have multi-valued rows too: {suffixes:?}");
+            let nested: Vec<&String> = suffixes
+                .iter()
+                .filter(|x| x.starts_with('n') && x.contains("mv"))
+                .collect();
+            assert!(
+                !nested.is_empty(),
+                "nested tables have multi-valued rows too: {suffixes:?}"
+            );
         }
         drop(segs);
         let before = run(&s);
@@ -1360,7 +1397,11 @@ mod server_tests {
         assert_eq!(reopened.len(), 1);
         let r = &reopened[0].0;
         assert!(!r.multi.is_empty() && r.multi.values().all(|m| !m.in_file()));
-        assert!(!r.file_suffixes().iter().any(|x| x.contains("mv")), "{:?}", r.file_suffixes());
+        assert!(
+            !r.file_suffixes().iter().any(|x| x.contains("mv")),
+            "{:?}",
+            r.file_suffixes()
+        );
         let legacy = run(&old);
         for (i, (a, b)) in before.iter().zip(&legacy).enumerate() {
             assert_eq!(a, b, "request {i} differs on the old segment format: {}", requests()[i]);
@@ -1376,7 +1417,12 @@ mod server_tests {
         ok(&old, "POST", "/mv/_refresh", &J::Null);
         let again = run(&old);
         for (i, (a, b)) in before.iter().zip(&again).enumerate() {
-            assert_eq!(a, b, "request {i} differs after merging an old segment: {}", requests()[i]);
+            assert_eq!(
+                a,
+                b,
+                "request {i} differs after merging an old segment: {}",
+                requests()[i]
+            );
         }
         drop(reopened);
         drop(old);

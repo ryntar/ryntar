@@ -273,7 +273,11 @@ impl<'a> AutoRun<'a> {
         }
         self.one(lo);
         if self.st.key_now(self.def, lo) != self.st.key_now(self.def, hi) {
-            return Err(EsError::new(500, "exception", "auto_date_histogram: a unit split by a coarser one"));
+            return Err(EsError::new(
+                500,
+                "exception",
+                "auto_date_histogram: a unit split by a coarser one",
+            ));
         }
         self.pending += n - 1;
         Ok(true)

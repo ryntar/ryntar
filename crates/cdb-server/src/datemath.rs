@@ -367,10 +367,10 @@ fn parse_with(format: &str, s: &str) -> Result<Option<Parsed>, String> {
 
 /// Dynamic mapping's `date_detection`: the first of `formats` (each may be `a||b`) that parses `s`.
 pub fn detect_date_format<'a>(formats: &'a [String], s: &str) -> Option<&'a str> {
-    formats.iter().map(String::as_str).find(|f| {
-        f.split("||")
-            .any(|p| matches!(parse_with(p.trim(), s), Ok(Some(_))))
-    })
+    formats
+        .iter()
+        .map(String::as_str)
+        .find(|f| f.split("||").any(|p| matches!(parse_with(p.trim(), s), Ok(Some(_)))))
 }
 
 fn parse_absolute(s: &str, o: &DateOpts) -> Result<Parsed, String> {
@@ -669,9 +669,8 @@ pub fn format_date(format: Option<&str>, utc: i64, zone: &crate::tz::Zone) -> St
 pub fn mentions_now(body: &str) -> bool {
     let b = body.as_bytes();
     let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-    body.match_indices("now").any(|(i, _)| {
-        (i == 0 || !word(b[i - 1])) && b.get(i + 3).is_none_or(|c| !word(*c))
-    })
+    body.match_indices("now")
+        .any(|(i, _)| (i == 0 || !word(b[i - 1])) && b.get(i + 3).is_none_or(|c| !word(*c)))
 }
 
 #[cfg(test)]

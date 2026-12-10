@@ -1279,9 +1279,7 @@ fn metric_values(xp: &XPrep, row: u32) -> Vec<TmVal> {
                         Some((m, range)) => {
                             let n = range.len() as f64 + 1.0;
                             let total: i64 = match m.vals() {
-                                MvVals::I(v) => {
-                                    first.wrapping_add(v.slice(range).fold(0i64, |a, b| a.wrapping_add(b)))
-                                }
+                                MvVals::I(v) => first.wrapping_add(v.slice(range).fold(0i64, |a, b| a.wrapping_add(b))),
                                 MvVals::F(v) => first + v.slice(range).sum::<f64>() as i64,
                                 MvVals::K(_) => first,
                             };

@@ -217,7 +217,11 @@ pub fn rewrite(srv: &Server, target: &str, body: &J, slots: &mut Slots) -> EsRes
             let id = id.as_str().map(String::from).unwrap_or_else(|| id.to_string());
             let (status, v) = srv.call(
                 "GET",
-                &format!("/{}/_doc/{}", crate::util::url_encode(index), crate::util::url_encode(&id)),
+                &format!(
+                    "/{}/_doc/{}",
+                    crate::util::url_encode(index),
+                    crate::util::url_encode(&id)
+                ),
                 vec![],
                 &J::Null,
             );
@@ -269,7 +273,10 @@ pub fn rewrite(srv: &Server, target: &str, body: &J, slots: &mut Slots) -> EsRes
         create["settings"]["index"]["analysis"] = analysis;
     }
     srv.create_index_inner(&temp, &create)?;
-    let guard = TempIndex { srv, name: temp.clone() };
+    let guard = TempIndex {
+        srv,
+        name: temp.clone(),
+    };
     let result = (|| -> EsResult<J> {
         for (slot, d) in docs.iter().enumerate() {
             let (status, v) = srv.call("PUT", &format!("/{temp}/_doc/{slot}"), vec![], d);

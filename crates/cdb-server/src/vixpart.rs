@@ -127,7 +127,10 @@ static DISABLED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// loads with and without it.
 #[cfg(test)]
 pub(crate) fn disable_for(prefix: &str) {
-    DISABLED.lock().unwrap_or_else(|e| e.into_inner()).push(prefix.to_string());
+    DISABLED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(prefix.to_string());
 }
 
 #[cfg(test)]
@@ -463,13 +466,7 @@ fn pairs_from_col(col: &Col, mv: Option<&MultiCol>, kind: VxKind, s: &mut Sorter
 }
 
 /// Writes the value index of a column of an existing segment (or table) from its column to `path`.
-fn derive(
-    storage: &Arc<dyn Storage>,
-    path: &str,
-    col: &Col,
-    mv: Option<&MultiCol>,
-    kind: VxKind,
-) -> EsResult<()> {
+fn derive(storage: &Arc<dyn Storage>, path: &str, col: &Col, mv: Option<&MultiCol>, kind: VxKind) -> EsResult<()> {
     let mut s = Sorter::new(storage, path);
     pairs_from_col(col, mv, kind, &mut s)?;
     let mut w = VxWriter::new(storage, path, kind)?;
@@ -901,7 +898,11 @@ impl SegPart for VixPart {
             if !file.starts_with(&lead) {
                 continue;
             }
-            let p = if f.contains('/') { f.clone() } else { format!("{dir}/{f}") };
+            let p = if f.contains('/') {
+                f.clone()
+            } else {
+                format!("{dir}/{f}")
+            };
             let _ = seg.storage().delete(&p);
         }
     }
@@ -1010,8 +1011,17 @@ mod tests {
         put(&mut m, r, "hf", &mut |r| json!(r.below(100) as f64 / 8.0));
         put(&mut m, r, "sf", &mut |r| json!(r.below(10000) as f64 / 1000.0));
         put(&mut m, r, "ul", &mut |r| json!(r.next() >> 2));
-        put(&mut m, r, "dt", &mut |r| json!(1_600_000_000_000i64 + r.below(1 << 30) as i64));
-        put(&mut m, r, "dn", &mut |r| json!(format!("2021-0{}-1{}T00:00:00.{:09}Z", 1 + r.below(9), r.below(10), r.below(1_000_000_000))));
+        put(&mut m, r, "dt", &mut |r| {
+            json!(1_600_000_000_000i64 + r.below(1 << 30) as i64)
+        });
+        put(&mut m, r, "dn", &mut |r| {
+            json!(format!(
+                "2021-0{}-1{}T00:00:00.{:09}Z",
+                1 + r.below(9),
+                r.below(10),
+                r.below(1_000_000_000)
+            ))
+        });
         put(&mut m, r, "b", &mut |r| json!(r.pct(50)));
         put(&mut m, r, "k", &mut |r| json!(format!("k{}", r.below(40))));
         put(&mut m, r, "ip", &mut |r| {
@@ -1021,7 +1031,9 @@ mod tests {
                 json!(format!("10.0.{}.{}", r.below(4), r.below(20)))
             }
         });
-        put(&mut m, r, "v", &mut |r| json!(format!("{}.{}.{}", r.below(3), r.below(12), r.below(5))));
+        put(&mut m, r, "v", &mut |r| {
+            json!(format!("{}.{}.{}", r.below(3), r.below(12), r.below(5)))
+        });
         put(&mut m, r, "ir", &mut |r| {
             let a = r.below(100) as i64;
             json!({"gte": a, "lte": a + r.below(50) as i64})
@@ -1037,7 +1049,12 @@ mod tests {
         });
         put(&mut m, r, "noidx", &mut |r| json!(r.below(10)));
         put(&mut m, r, "none", &mut |r| json!(r.below(10)));
-        put(&mut m, r, "g", &mut |r| json!({"lat": r.below(80) as f64, "lon": r.below(170) as f64}));
+        put(
+            &mut m,
+            r,
+            "g",
+            &mut |r| json!({"lat": r.below(80) as f64, "lon": r.below(170) as f64}),
+        );
         m.insert("t".into(), json!(format!("doc {i}")));
         if !r.pct(30) {
             let n = r.below(4);
@@ -1075,16 +1092,10 @@ mod tests {
         if let Some(m) = seg.multi.get(&col) {
             for (row, rg) in m.iter() {
                 match m.vals() {
-                    MvVals::I(p) => out.extend(p.slice(rg).map(|x| {
-                        (
-                            if kind == VxKind::F64 {
-                                f64_key(x as f64)
-                            } else {
-                                x
-                            },
-                            row,
-                        )
-                    })),
+                    MvVals::I(p) => out.extend(
+                        p.slice(rg)
+                            .map(|x| (if kind == VxKind::F64 { f64_key(x as f64) } else { x }, row)),
+                    ),
                     MvVals::F(p) => out.extend(p.slice(rg).map(|x| (f64_key(x), row))),
                     MvVals::K(p) => out.extend(p.slice(rg).map(|x| (x as i64, row))),
                 }
@@ -1331,7 +1342,11 @@ mod tests {
             let v = ValueIndex::open(&storage, &path).expect("open");
             assert_eq!(all_entries(&v), want, "{cap}");
             let files = storage.list("d").expect("list");
-            assert_eq!(files.iter().filter(|f| f.contains(&format!("vx{cap}"))).count(), 1, "{files:?}");
+            assert_eq!(
+                files.iter().filter(|f| f.contains(&format!("vx{cap}"))).count(),
+                1,
+                "{files:?}"
+            );
         }
     }
 
@@ -1403,7 +1418,11 @@ mod tests {
             let dir = format!("{}/0", index.uuid);
             let (mut vx, mut all) = (0u64, 0u64);
             for f in storage.list(&dir).expect("list") {
-                let p = if f.contains('/') { f.clone() } else { format!("{dir}/{f}") };
+                let p = if f.contains('/') {
+                    f.clone()
+                } else {
+                    format!("{dir}/{f}")
+                };
                 let sz = storage.size(&p).unwrap_or(0);
                 all += sz;
                 if f.contains(".vx") {
@@ -1434,5 +1453,4 @@ mod tests {
             drop(s);
         }
     }
-
 }

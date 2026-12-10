@@ -152,7 +152,10 @@ pub(super) fn prepare(srv: &Server, p: &Plan, expr: &str, fields: &[(String, Ty)
     let mut shards = Vec::new();
     for i in &indices {
         let m = i.mapping().clone();
-        if m.declared.get("_source").is_some_and(|s| s != &json!({"enabled": true})) {
+        if m.declared
+            .get("_source")
+            .is_some_and(|s| s != &json!({"enabled": true}))
+        {
             return None;
         }
         let mut cols = Vec::with_capacity(fields.len());
@@ -181,7 +184,11 @@ pub(super) fn prepare(srv: &Server, p: &Plan, expr: &str, fields: &[(String, Ty)
             let mut bases = Vec::with_capacity(snap.segs.len());
             let mut base = 0u64;
             for st in &snap.segs {
-                if cols.iter().flatten().any(|c| st.seg.multi.contains_key(c) || st.seg.multi.contains_key(&(c + 1))) {
+                if cols
+                    .iter()
+                    .flatten()
+                    .any(|c| st.seg.multi.contains_key(c) || st.seg.multi.contains_key(&(c + 1)))
+                {
                     return None;
                 }
                 bases.push(base);
@@ -240,7 +247,12 @@ pub(super) fn run(src: &Src, p: &Plan, ex: &mut Exec) -> EsResult<Out> {
 /// A literal shape as the `geo_shape` clause takes it.
 #[derive(Clone)]
 enum GeoShape {
-    Box { top: f64, left: f64, bottom: f64, right: f64 },
+    Box {
+        top: f64,
+        left: f64,
+        bottom: f64,
+        right: f64,
+    },
     Rings(Arc<Vec<super::Rings>>),
 }
 
@@ -324,9 +336,11 @@ fn exact_of(e: &E, geo: &[bool], names: &[String]) -> Option<Vec<Exact>> {
                 _ => return None,
             };
             // the clause of what `push` sends for the relation (none for `contains`, `within` the other way)
-            let pushed = (field_first || matches!(rel, Rel::Intersects | Rel::Disjoint)) && !matches!(rel, Rel::Contains);
+            let pushed =
+                (field_first || matches!(rel, Rel::Intersects | Rel::Disjoint)) && !matches!(rel, Rel::Contains);
             let query_rings = if pushed {
-                let q = json!({"geo_shape": {names[field].clone(): {"shape": shape.geojson(), "relation": "intersects"}}});
+                let q =
+                    json!({"geo_shape": {names[field].clone(): {"shape": shape.geojson(), "relation": "intersects"}}});
                 match crate::query::parse(&q).ok()? {
                     Q::GeoShape { rings, relation, .. } if relation == "intersects" => Some(rings),
                     _ => return None,
@@ -414,7 +428,9 @@ fn quiet(e: &E) -> bool {
         E::Fun(f, a) => {
             a.iter().all(quiet)
                 && match f {
-                    Fun::StDistance | Fun::StRel(_) | Fun::StX | Fun::StY | Fun::StEnvelope | Fun::CellString(_) => true,
+                    Fun::StDistance | Fun::StRel(_) | Fun::StX | Fun::StY | Fun::StEnvelope | Fun::CellString(_) => {
+                        true
+                    }
                     // (a string literal would be folded; a column is a point or null)
                     Fun::ToString | Fun::ToGeopoint | Fun::ToGeoshape => !matches!(a.first(), Some(E::Lit(V::S(_)))),
                     Fun::StGeohash => matches!(a.get(1), Some(E::Lit(V::I(p))) if (1..=12).contains(p)),
@@ -595,7 +611,9 @@ impl Pts {
         let br = la.block_rows() as u32;
         let (mut lav, mut lov, mut va, mut vo) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let (mut ca, mut co) = (la.cursor(), lo.cursor());
-        let (Some(first), Some(last)) = (docs.min(), docs.max()) else { return Ok(()) };
+        let (Some(first), Some(last)) = (docs.min(), docs.max()) else {
+            return Ok(());
+        };
         for b in first / br..=(last / br).min(la.blocks().saturating_sub(1) as u32) {
             let start = b * br;
             let n = la.rows_in_block(b as usize) as u32;
@@ -646,7 +664,12 @@ fn subtract_deletes(b: &mut RoaringBitmap, st: &SegState) {
 /// The geo `leaf` of an exact spatial condition in a segment.
 fn geo_leaf(st: &SegState, col: u32, shape: &GeoShape, mode: Mode) -> EsResult<GeoLeaf> {
     let pred = match shape {
-        GeoShape::Box { top, left, bottom, right } => Pred::Box {
+        GeoShape::Box {
+            top,
+            left,
+            bottom,
+            right,
+        } => Pred::Box {
             top: *top,
             left: *left,
             bottom: *bottom,
@@ -691,7 +714,9 @@ fn select(sh: &Shard, st: &SegState, exacts: &[Exact]) -> EsResult<RoaringBitmap
         let b = match x {
             Exact::Never => RoaringBitmap::new(),
             Exact::Geo { field, shape, mode } => {
-                let Some(col) = sh.cols[*field] else { return Ok(RoaringBitmap::new()) };
+                let Some(col) = sh.cols[*field] else {
+                    return Ok(RoaringBitmap::new());
+                };
                 let leaf = geo_leaf(st, col, shape, *mode)?;
                 match &sel {
                     Some(s) => {
@@ -709,7 +734,9 @@ fn select(sh: &Shard, st: &SegState, exacts: &[Exact]) -> EsResult<RoaringBitmap
                 }
             }
             Exact::Dist(d) => {
-                let Some(col) = sh.cols[d.field] else { return Ok(RoaringBitmap::new()) };
+                let Some(col) = sh.cols[d.field] else {
+                    return Ok(RoaringBitmap::new());
+                };
                 dist_rows(st, col, d)?
             }
         };
@@ -868,10 +895,15 @@ fn sums(st: &SegState, col: u32, docs: &RoaringBitmap) -> EsResult<Sums> {
 /// `STATS` without groups of `COUNT(*)`, `COUNT(field)`, `ST_CENTROID_AGG(field)`, and `STATS COUNT(*) BY`
 /// a grid cell of a field, after exact conditions.
 fn stats(src: &Src, p: &Plan, an: &Analysis) -> EsResult<Option<Out>> {
-    let Some((aggs, groups)) = &p.native.stats else { return Ok(None) };
-    if !p.steps.iter().take_while(|s| !matches!(s, Step::Stats(..) | Step::Sort(..))).all(|s| {
-        matches!(s, Step::Eval(_) | Step::Where(_) | Step::Project(_))
-    }) {
+    let Some((aggs, groups)) = &p.native.stats else {
+        return Ok(None);
+    };
+    if !p
+        .steps
+        .iter()
+        .take_while(|s| !matches!(s, Step::Stats(..) | Step::Sort(..)))
+        .all(|s| matches!(s, Step::Eval(_) | Step::Where(_) | Step::Project(_)))
+    {
         return Ok(None);
     }
     if !groups.is_empty() {
@@ -988,11 +1020,15 @@ impl std::hash::Hasher for CellHasher {
 
 /// `STATS COUNT(*), ... BY ST_GEOHASH|ST_GEOTILE|ST_GEOHEX(field, precision[, bounds])`.
 fn grid_stats(src: &Src, aggs: &[(AggKind, Option<E>)], groups: &[E], an: &Analysis) -> EsResult<Option<Out>> {
-    let [E::Fun(f @ (Fun::StGeohash | Fun::StGeotile | Fun::StGeohex), args)] = groups else { return Ok(None) };
+    let [E::Fun(f @ (Fun::StGeohash | Fun::StGeotile | Fun::StGeohex), args)] = groups else {
+        return Ok(None);
+    };
     if !aggs.iter().all(|(k, _)| matches!(k, AggKind::CountStar)) || !(2..=3).contains(&args.len()) {
         return Ok(None);
     }
-    let (E::Col(field), E::Lit(V::I(prec))) = (&args[0], &args[1]) else { return Ok(None) };
+    let (E::Col(field), E::Lit(V::I(prec))) = (&args[0], &args[1]) else {
+        return Ok(None);
+    };
     let (field, prec) = (*field, *prec);
     let valid = match f {
         Fun::StGeohash => (1..=12).contains(&prec),
@@ -1022,7 +1058,9 @@ fn grid_stats(src: &Src, aggs: &[(AggKind, Option<E>)], groups: &[E], an: &Analy
         // geo conditions on the grouped field after the first are tested on the points read for the cells
         let later = exacts.len() > 1
             && sh.cols[field].is_some()
-            && exacts[1..].iter().all(|x| matches!(x, Exact::Geo { field: f, .. } if *f == field));
+            && exacts[1..]
+                .iter()
+                .all(|x| matches!(x, Exact::Geo { field: f, .. } if *f == field));
         let (sel, tests) = if later {
             let col = sh.cols[field].unwrap_or_default();
             let tests = exacts[1..]
@@ -1081,10 +1119,14 @@ fn grid_stats(src: &Src, aggs: &[(AggKind, Option<E>)], groups: &[E], an: &Analy
     }
     // the group value of every cell, as the row's evaluation gives it (the bounds may turn it into null)
     let mut w = Warnings::default();
-    let third: Vec<V> = args.get(2).map(|a| match a {
-        E::Lit(v) => v.clone(),
-        _ => V::Null,
-    }).into_iter().collect();
+    let third: Vec<V> = args
+        .get(2)
+        .map(|a| match a {
+            E::Lit(v) => v.clone(),
+            _ => V::Null,
+        })
+        .into_iter()
+        .collect();
     let mut groups_out: Vec<(String, V, u64, (u64, usize))> = Vec::new();
     let mut by_key: HashMap<String, usize> = HashMap::new();
     for (k, (n, pos, (la, lo))) in cells {
@@ -1246,12 +1288,20 @@ impl Ord for OrdF64 {
 /// can reach the page go through the steps (see the module documentation).
 fn nearest_sort(src: &Src, p: &Plan, an: &Analysis, ex: &mut Exec) -> EsResult<Option<Out>> {
     let Some(keys) = &p.native.sort else { return Ok(None) };
-    let Some(stop) = p.steps.iter().position(|s| matches!(s, Step::Stats(..) | Step::Sort(..))) else {
+    let Some(stop) = p
+        .steps
+        .iter()
+        .position(|s| matches!(s, Step::Stats(..) | Step::Sort(..)))
+    else {
         return Ok(None);
     };
-    let Some(Step::Limit(k)) = p.steps.get(stop + 1) else { return Ok(None) };
+    let Some(Step::Limit(k)) = p.steps.get(stop + 1) else {
+        return Ok(None);
+    };
     let k = *k;
-    let (E::Fun(Fun::StDistance, a), false, false) = &keys[0] else { return Ok(None) };
+    let (E::Fun(Fun::StDistance, a), false, false) = &keys[0] else {
+        return Ok(None);
+    };
     let mut key = match (&a[0], &a[1]) {
         (E::Col(i), E::Lit(V::P(la, lo))) if src.geo[*i] => Dist {
             field: *i,
@@ -1288,8 +1338,12 @@ fn nearest_sort(src: &Src, p: &Plan, an: &Analysis, ex: &mut Exec) -> EsResult<O
     }
     let key = &key;
     let parts = per_segment(src, |sh, _, st| -> EsResult<Option<Vec<(f64, u32)>>> {
-        let Some(col) = sh.cols[key.field] else { return Ok(Some(Vec::new())) };
-        let Some(vx) = gix::open(&st.seg, col)? else { return Ok(None) };
+        let Some(col) = sh.cols[key.field] else {
+            return Ok(Some(Vec::new()));
+        };
+        let Some(vx) = gix::open(&st.seg, col)? else {
+            return Ok(None);
+        };
         Ok(Some(nearest(&vx, &DistRegion::new(key), k, st.deletes.as_deref())))
     })?;
     // (distance, doc, shard, segment, row)
@@ -1451,7 +1505,11 @@ impl<'a> ShardRows<'a> {
             if !self.started {
                 self.started = true;
                 self.next = 0;
-                self.window = if self.exacts.is_some() { FIRST_EXACT_WINDOW } else { FIRST_WINDOW };
+                self.window = if self.exacts.is_some() {
+                    FIRST_EXACT_WINDOW
+                } else {
+                    FIRST_WINDOW
+                };
                 self.tested = 0;
                 self.cols = self
                     .sh
@@ -1614,7 +1672,11 @@ fn stream(
     upfront: Option<&(dyn Fn(&Shard, &SegState) -> EsResult<Option<RoaringBitmap>> + Sync)>,
     exacts: Option<&[Exact]>,
 ) -> EsResult<Out> {
-    let mut shards: Vec<ShardRows> = src.shards.iter().map(|sh| ShardRows::new(src, sh, upfront, exacts)).collect();
+    let mut shards: Vec<ShardRows> = src
+        .shards
+        .iter()
+        .map(|sh| ShardRows::new(src, sh, upfront, exacts))
+        .collect();
     let (mut documents, mut values) = (0u64, 0u64);
     while !ex.done {
         let mut best: Option<(u64, usize)> = None;
@@ -1658,8 +1720,12 @@ fn sparse_stream(src: &Src, an: &Analysis, ex: &mut Exec) -> EsResult<Option<Out
     let upfront = |sh: &Shard, st: &SegState| -> EsResult<Option<RoaringBitmap>> {
         let mut sel: Option<RoaringBitmap> = None;
         for d in &dists {
-            let Some(col) = sh.cols[d.field] else { return Ok(Some(RoaringBitmap::new())) };
-            let Some(vx) = gix::open(&st.seg, col)? else { return Ok(None) };
+            let Some(col) = sh.cols[d.field] else {
+                return Ok(Some(RoaringBitmap::new()));
+            };
+            let Some(vx) = gix::open(&st.seg, col)? else {
+                return Ok(None);
+            };
             let reg = DistRegion::new(d);
             let (sure, across) = gix::estimate(&vx, &reg, 64);
             if (sure + across) * SPARSE > st.seg.rows as u64 {
@@ -1681,7 +1747,11 @@ fn sparse_stream(src: &Src, an: &Analysis, ex: &mut Exec) -> EsResult<Option<Out
     };
     // (the biggest segment decides whether the condition is selective: estimates of every segment cost more
     // than the first windows of a stream that is not)
-    let biggest = src.shards.iter().flat_map(|sh| sh.snap.segs.iter().map(move |st| (sh, st))).max_by_key(|(_, st)| st.seg.rows);
+    let biggest = src
+        .shards
+        .iter()
+        .flat_map(|sh| sh.snap.segs.iter().map(move |st| (sh, st)))
+        .max_by_key(|(_, st)| st.seg.rows);
     if let Some((sh, st)) = biggest {
         for d in &dists {
             let Some(col) = sh.cols[d.field] else { continue };
@@ -1744,7 +1814,12 @@ mod tests {
             headers: vec![("content-type".into(), "application/json".into())],
             body: body.to_vec(),
         });
-        let warnings = r.headers.iter().filter(|(k, _)| k == "Warning").map(|(_, v)| v.clone()).collect();
+        let warnings = r
+            .headers
+            .iter()
+            .filter(|(k, _)| k == "Warning")
+            .map(|(_, v)| v.clone())
+            .collect();
         (r.status, serde_json::from_slice(&r.body).unwrap_or(J::Null), warnings)
     }
 
@@ -1824,21 +1899,35 @@ mod tests {
                 q.push(format!("{w} | LIMIT 10"));
                 q.push(format!("{w} | LIMIT 777"));
                 q.push(format!("{w} | STATS count=COUNT(*)"));
-                q.push(format!("{w} | STATS c=ST_CENTROID_AGG(location), n = COUNT(location), m = COUNT(*)"));
+                q.push(format!(
+                    "{w} | STATS c=ST_CENTROID_AGG(location), n = COUNT(location), m = COUNT(*)"
+                ));
             }
         }
-        q.push(format!("FROM gx | WHERE ST_Intersects(TO_GEOSHAPE(\"{poly}\"), location) | STATS count=COUNT(*)"));
-        q.push(format!("FROM gx | WHERE ST_Contains(TO_GEOSHAPE(\"{poly}\"), location) | STATS count=COUNT(*)"));
+        q.push(format!(
+            "FROM gx | WHERE ST_Intersects(TO_GEOSHAPE(\"{poly}\"), location) | STATS count=COUNT(*)"
+        ));
+        q.push(format!(
+            "FROM gx | WHERE ST_Contains(TO_GEOSHAPE(\"{poly}\"), location) | STATS count=COUNT(*)"
+        ));
         q.push("FROM gx | STATS centroid=ST_CENTROID_AGG(location)".into());
         q.push("FROM gx | STATS centroid=ST_CENTROID_AGG(TO_GEOPOINT(location))".into());
         q.push("FROM gx | STATS c = COUNT(*), d = COUNT(location)".into());
         q.push("FROM gx | STATS c = COUNT(*) | EVAL d = c * 2".into());
-        for (op, d) in [("<=", "100000"), ("<", "260000"), (">=", "400000"), (">", "1"), ("<=", "0")] {
+        for (op, d) in [
+            ("<=", "100000"),
+            ("<", "260000"),
+            (">=", "400000"),
+            (">", "1"),
+            ("<=", "0"),
+        ] {
             let w = format!("FROM gx | WHERE ST_Distance(location, {pt}) {op} {d}");
             q.push(format!("{w} | LIMIT 10"));
             q.push(format!("{w} | LIMIT 2000"));
             q.push(format!("{w} | STATS count=COUNT(*)"));
-            q.push(format!("FROM gx | WHERE {d} {op} ST_Distance({pt}, location) | STATS count=COUNT(*)"));
+            q.push(format!(
+                "FROM gx | WHERE {d} {op} ST_Distance({pt}, location) | STATS count=COUNT(*)"
+            ));
         }
         for (a, b) in [("100000", "200000"), ("200000", "300000"), ("41000", "41160")] {
             q.push(format!("FROM gx | WHERE ST_Distance(location, {pt}) >= {a} AND ST_Distance(location, {pt}) <= {b} | STATS count=COUNT(*)"));
@@ -1854,7 +1943,12 @@ mod tests {
                 .to_string()
                 .as_bytes(),
         );
-        let mut ds: Vec<String> = v["values"].as_array().unwrap().iter().map(|r| r[0].to_string()).collect();
+        let mut ds: Vec<String> = v["values"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r[0].to_string())
+            .collect();
         let (_, v, _) = req(
             s,
             "POST",
@@ -1863,34 +1957,69 @@ mod tests {
                 .to_string()
                 .as_bytes(),
         );
-        ds.extend(v["values"].as_array().unwrap().iter().step_by(7).map(|r| r[0].to_string()));
+        ds.extend(
+            v["values"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .step_by(7)
+                .map(|r| r[0].to_string()),
+        );
         ds.push("73204.77053637545".into());
         for d in ds {
             q.push(format!("FROM gx | WHERE ST_Distance(location, {pt}) == {d} | LIMIT 10"));
-            q.push(format!("FROM gx | WHERE ST_Distance(location, {pt}) == {d} | STATS count=COUNT(*)"));
+            q.push(format!(
+                "FROM gx | WHERE ST_Distance(location, {pt}) == {d} | STATS count=COUNT(*)"
+            ));
         }
         for n in [1, 3, 10, 25] {
-            q.push(format!("FROM gx | EVAL distance = ST_Distance(location, {pt}) | SORT distance ASC | LIMIT {n}"));
+            q.push(format!(
+                "FROM gx | EVAL distance = ST_Distance(location, {pt}) | SORT distance ASC | LIMIT {n}"
+            ));
             q.push(format!("FROM gx | EVAL distance = ST_Distance(location, {pt}), loc = location::string | SORT distance ASC, loc ASC | LIMIT {n}"));
             q.push(format!("FROM gx  | EVAL distance = ST_Distance(location, {pt}) | WHERE distance <= 400000 | SORT distance ASC | LIMIT {n}"));
             q.push(format!("FROM gx  | EVAL distance = ST_Distance(location, {pt}), loc = location::string | WHERE distance <= 400000 | SORT distance ASC, loc ASC | LIMIT {n}"));
             q.push(format!("FROM gx  | EVAL distance = ST_Distance({pt}, location) | WHERE distance > 150000 | SORT distance, location::string DESC | LIMIT {n}"));
-            q.push(format!("FROM gx | EVAL distance = ST_Distance(location, {pt}) | SORT distance DESC | LIMIT {n}"));
+            q.push(format!(
+                "FROM gx | EVAL distance = ST_Distance(location, {pt}) | SORT distance DESC | LIMIT {n}"
+            ));
         }
-        q.push(format!("FROM gx | EVAL distance = ST_Distance(location, {pt}) | WHERE distance <= 1 | SORT distance | LIMIT 5"));
-        q.push(format!("FROM gx | EVAL distance = ST_Distance(location, {pt}) | SORT distance NULLS FIRST | LIMIT 5"));
-        q.push(format!("FROM gx | EVAL distance = ST_Distance(location, {pt}) | SORT distance | LIMIT 5000"));
-        for (f, p, cell) in [("ST_GEOHASH", 2, "TO_GEOHASH(\"u1\")"), ("ST_GEOTILE", 6, "TO_GEOTILE(\"6/32/20\")")] {
+        q.push(format!(
+            "FROM gx | EVAL distance = ST_Distance(location, {pt}) | WHERE distance <= 1 | SORT distance | LIMIT 5"
+        ));
+        q.push(format!(
+            "FROM gx | EVAL distance = ST_Distance(location, {pt}) | SORT distance NULLS FIRST | LIMIT 5"
+        ));
+        q.push(format!(
+            "FROM gx | EVAL distance = ST_Distance(location, {pt}) | SORT distance | LIMIT 5000"
+        ));
+        for (f, p, cell) in [
+            ("ST_GEOHASH", 2, "TO_GEOHASH(\"u1\")"),
+            ("ST_GEOTILE", 6, "TO_GEOTILE(\"6/32/20\")"),
+        ] {
             q.push(format!("FROM gx | WHERE {f}(location, {p}) == {cell} | LIMIT 10"));
-            q.push(format!("FROM gx | WHERE {f}(location, {p}) == {cell} | STATS count=COUNT(*)"));
+            q.push(format!(
+                "FROM gx | WHERE {f}(location, {p}) == {cell} | STATS count=COUNT(*)"
+            ));
         }
-        for (f, p) in [("ST_GEOHASH", 5), ("ST_GEOHASH", 3), ("ST_GEOTILE", 13), ("ST_GEOTILE", 9), ("ST_GEOHEX", 6), ("ST_GEOHEX", 2)] {
+        for (f, p) in [
+            ("ST_GEOHASH", 5),
+            ("ST_GEOHASH", 3),
+            ("ST_GEOTILE", 13),
+            ("ST_GEOTILE", 9),
+            ("ST_GEOHEX", 6),
+            ("ST_GEOHEX", 2),
+        ] {
             q.push(format!("FROM gx | WHERE ST_Intersects(location, TO_GEOSHAPE(\"{bbox}\")) | EVAL g = {f}(location, {p}, TO_GEOSHAPE(\"{bbox}\")) | STATS count = COUNT(*) BY g"));
             q.push(format!("FROM gx | WHERE ST_Intersects(location, TO_GEOSHAPE(\"{bbox}\")) | EVAL g = {f}(location, {p}, TO_GEOSHAPE(\"BBOX(2.25, 2.30, 48.90, 48.80)\")) | STATS count = COUNT(*), c2 = COUNT(*) BY g"));
-            q.push(format!("FROM gx | EVAL g = {f}(location, {p}) | STATS count = COUNT(*) BY g"));
+            q.push(format!(
+                "FROM gx | EVAL g = {f}(location, {p}) | STATS count = COUNT(*) BY g"
+            ));
         }
         q.push("FROM gx | WHERE ST_GEOHEX(location, 1) == TO_GEOHEX(\"811fbffffffffff\") | LIMIT 10".into());
-        q.push(format!("FROM gx | LIMIT 5 | WHERE ST_Distance(location, {pt}) <= 400000 | STATS count=COUNT(*)"));
+        q.push(format!(
+            "FROM gx | LIMIT 5 | WHERE ST_Distance(location, {pt}) <= 400000 | STATS count=COUNT(*)"
+        ));
         q.push("FROM gx | KEEP location | SORT location | LIMIT 1".into());
         q.push("FROM gx | LIMIT 3000".into());
         q.push("FROM gx | WHERE note IS NULL | LIMIT 20".into());
@@ -1923,7 +2052,11 @@ mod tests {
             let qs = queries(&s);
             let n = compare(&s, &qs, None);
             assert!(n > 100);
-            compare(&s, &qs[..8], Some(json!({"geo_distance": {"distance": "300km", "location": {"lat": 55, "lon": 7}}})));
+            compare(
+                &s,
+                &qs[..8],
+                Some(json!({"geo_distance": {"distance": "300km", "location": {"lat": 55, "lon": 7}}})),
+            );
         }
     }
 }

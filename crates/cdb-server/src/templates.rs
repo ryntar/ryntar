@@ -384,7 +384,11 @@ impl Templates {
             let t = b.to_string();
             t.contains("default_pipeline") || t.contains("final_pipeline")
         };
-        self.index.values().chain(self.component.values()).chain(self.legacy.values()).any(has)
+        self.index
+            .values()
+            .chain(self.component.values())
+            .chain(self.legacy.values())
+            .any(has)
     }
 
     /// The body an index of this name is created with: the templates, then the request on top.

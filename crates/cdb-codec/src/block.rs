@@ -1018,7 +1018,12 @@ mod access_tests {
         if p != P_NONE {
             match fvalues {
                 None => int::encode_with(&block_values(values, validity, p, &pos, 0), int_s, &mut raw),
-                Some(f) => double::encode(&block_values(f, validity, p, &pos, 0.0), f_s, Compression::None, &mut raw),
+                Some(f) => double::encode(
+                    &block_values(f, validity, p, &pos, 0.0),
+                    f_s,
+                    Compression::None,
+                    &mut raw,
+                ),
             }
         }
         let mut out = Vec::new();
@@ -1045,7 +1050,11 @@ mod access_tests {
             pts_f.push(blk.get_f64(r).unwrap());
         }
         let slow = blk.fast.heap().1 && !blk.all_null();
-        assert_eq!(blk.decoded.get().is_some(), slow && valid.iter().any(|v| *v), "{what}: unpacked only if slow");
+        assert_eq!(
+            blk.decoded.get().is_some(),
+            slow && valid.iter().any(|v| *v),
+            "{what}: unpacked only if slow"
+        );
         // validity words
         let mut w = vec![7u64; 3];
         blk.validity_into(&mut w);
@@ -1062,7 +1071,11 @@ mod access_tests {
             "{what} decode_f64"
         );
         for r in 0..rows {
-            assert_eq!(pts_f[r].map(f64::to_bits), valid[r].then_some(a[r].to_bits()), "{what} get_f64 {r}");
+            assert_eq!(
+                pts_f[r].map(f64::to_bits),
+                valid[r].then_some(a[r].to_bits()),
+                "{what} get_f64 {r}"
+            );
         }
         if kind == Kind::I64 {
             let (mut a, mut b, mut c) = (vec![9i64; 3], Vec::new(), vec![5u32; 7]);
@@ -1108,7 +1121,9 @@ mod access_tests {
                 .collect(),
             (0..rows).map(|_| rng.below(1000) as i64 - 500).collect(),
             // sorted (delta)
-            (0..rows).map(|i| 1_600_000_000_000 + i as i64 * 1000 + rng.below(10) as i64).collect(),
+            (0..rows)
+                .map(|i| 1_600_000_000_000 + i as i64 * 1000 + rng.below(10) as i64)
+                .collect(),
             vec![42; rows],
         ];
         // runs (RLE), including extremes as run values
@@ -1166,7 +1181,13 @@ mod access_tests {
             vec![1.5; rows],
             // arbitrary bits with extremes
             (0..rows)
-                .map(|i| if i % 5 == 0 { specials[i % specials.len()] } else { f64::from_bits(rng.next()) })
+                .map(|i| {
+                    if i % 5 == 0 {
+                        specials[i % specials.len()]
+                    } else {
+                        f64::from_bits(rng.next())
+                    }
+                })
                 .collect(),
         ]
     }
@@ -1279,17 +1300,61 @@ mod access_tests {
         let ints = int_data(N, &mut rng);
         let fls = f64_data(N, &mut rng);
         let cases: Vec<(&str, Kind, Vec<u8>)> = vec![
-            ("i64 const", Kind::I64, build(&ints[3], None, &all, IntScheme::Auto, F64Scheme::Auto)),
-            ("i64 for", Kind::I64, build(&ints[1], None, &all, IntScheme::For, F64Scheme::Auto)),
-            ("i64 delta", Kind::I64, build(&ints[2], None, &all, IntScheme::Delta, F64Scheme::Auto)),
-            ("i64 rle", Kind::I64, build(&ints[4], None, &all, IntScheme::Rle, F64Scheme::Auto)),
-            ("f64 alp(for)", Kind::F64, build(&[], Some(&fls[0]), &all, IntScheme::Auto, F64Scheme::Alp)),
-            ("f64 alp(delta)", Kind::F64, build(&[], Some(&fls[1]), &all, IntScheme::Auto, F64Scheme::Alp)),
-            ("f64 alp(rle)", Kind::F64, build(&[], Some(&fls[2]), &all, IntScheme::Auto, F64Scheme::Alp)),
-            ("f64 bits(rle)", Kind::F64, build(&[], Some(&fls[3]), &all, IntScheme::Auto, F64Scheme::IntBits)),
-            ("f64 bss", Kind::F64, build(&[], Some(&fls[5]), &all, IntScheme::Auto, F64Scheme::Bss)),
-            ("f64 xor", Kind::F64, build(&[], Some(&fls[5]), &all, IntScheme::Auto, F64Scheme::Xor)),
-            ("f64 raw", Kind::F64, build(&[], Some(&fls[5]), &all, IntScheme::Auto, F64Scheme::Raw)),
+            (
+                "i64 const",
+                Kind::I64,
+                build(&ints[3], None, &all, IntScheme::Auto, F64Scheme::Auto),
+            ),
+            (
+                "i64 for",
+                Kind::I64,
+                build(&ints[1], None, &all, IntScheme::For, F64Scheme::Auto),
+            ),
+            (
+                "i64 delta",
+                Kind::I64,
+                build(&ints[2], None, &all, IntScheme::Delta, F64Scheme::Auto),
+            ),
+            (
+                "i64 rle",
+                Kind::I64,
+                build(&ints[4], None, &all, IntScheme::Rle, F64Scheme::Auto),
+            ),
+            (
+                "f64 alp(for)",
+                Kind::F64,
+                build(&[], Some(&fls[0]), &all, IntScheme::Auto, F64Scheme::Alp),
+            ),
+            (
+                "f64 alp(delta)",
+                Kind::F64,
+                build(&[], Some(&fls[1]), &all, IntScheme::Auto, F64Scheme::Alp),
+            ),
+            (
+                "f64 alp(rle)",
+                Kind::F64,
+                build(&[], Some(&fls[2]), &all, IntScheme::Auto, F64Scheme::Alp),
+            ),
+            (
+                "f64 bits(rle)",
+                Kind::F64,
+                build(&[], Some(&fls[3]), &all, IntScheme::Auto, F64Scheme::IntBits),
+            ),
+            (
+                "f64 bss",
+                Kind::F64,
+                build(&[], Some(&fls[5]), &all, IntScheme::Auto, F64Scheme::Bss),
+            ),
+            (
+                "f64 xor",
+                Kind::F64,
+                build(&[], Some(&fls[5]), &all, IntScheme::Auto, F64Scheme::Xor),
+            ),
+            (
+                "f64 raw",
+                Kind::F64,
+                build(&[], Some(&fls[5]), &all, IntScheme::Auto, F64Scheme::Raw),
+            ),
         ];
         println!(
             "{:<16} {:>10} {:>10} {:>12} {:>12} {:>10} {:>10}",
@@ -1299,7 +1364,10 @@ mod access_tests {
             let new = EncodedBlock::parse(*kind, N, stored).unwrap();
             let mut old = EncodedBlock::parse(*kind, N, stored).unwrap();
             old.force_slow();
-            let _ = (time_reads(&new, &idx[..1000], *kind), time_reads(&old, &idx[..1000], *kind));
+            let _ = (
+                time_reads(&new, &idx[..1000], *kind),
+                time_reads(&old, &idx[..1000], *kind),
+            );
             let (wn, wo) = (time_reads(&new, &idx, *kind), time_reads(&old, &idx, *kind));
             // first read of a fresh block (parsing excluded)
             let first = |slow: bool| {

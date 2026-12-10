@@ -2188,7 +2188,11 @@ fn inline(e: &E, origins: &[Origin]) -> E {
 /// source's fields (`src`), so that the expression evaluates on a row as the source produces it. `None` when a
 /// column is a field the source does not read.
 fn inline_src(e: &E, origins: &[Origin], src: &[(String, Ty)]) -> Option<E> {
-    let all = |a: &[E]| a.iter().map(|x| inline_src(x, origins, src)).collect::<Option<Vec<E>>>();
+    let all = |a: &[E]| {
+        a.iter()
+            .map(|x| inline_src(x, origins, src))
+            .collect::<Option<Vec<E>>>()
+    };
     let one = |a: &E| inline_src(a, origins, src).map(Box::new);
     Some(match e {
         E::Col(i) => match &origins[*i] {
@@ -3475,10 +3479,24 @@ mod tests {
     #[test]
     fn deep_nesting_is_a_parse_error() {
         let q = format!("ROW x = {}1{}", "(".repeat(5000), ")".repeat(5000));
-        let e = Parser { src: &q, toks: lex(&q).unwrap(), i: 0, depth: 0 }.query().unwrap_err();
+        let e = Parser {
+            src: &q,
+            toks: lex(&q).unwrap(),
+            i: 0,
+            depth: 0,
+        }
+        .query()
+        .unwrap_err();
         assert_eq!(e.status, 400);
         let q = format!("ROW x = {}1", "- ".repeat(5000));
-        assert!(Parser { src: &q, toks: lex(&q).unwrap(), i: 0, depth: 0 }.query().is_err());
+        assert!(Parser {
+            src: &q,
+            toks: lex(&q).unwrap(),
+            i: 0,
+            depth: 0
+        }
+        .query()
+        .is_err());
     }
 
     #[test]

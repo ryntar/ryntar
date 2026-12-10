@@ -88,7 +88,10 @@ fn doc_fields(src: &str) -> Vec<String> {
                 }
             }
         } else if let Some(r) = rest.strip_prefix('.') {
-            let name: String = r.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.').collect();
+            let name: String = r
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.')
+                .collect();
             let mut acc = String::new();
             for part in name.split('.').filter(|p| !p.is_empty()) {
                 if !acc.is_empty() {
@@ -195,7 +198,9 @@ impl Unit {
 pub enum SSt {
     Str(StrSt),
     Matrix(Running),
-    Rate { sum: Kahan },
+    Rate {
+        sum: Kahan,
+    },
     /// `scripted_metric`: the shard's state while it is collected, then the shards' combined results
     Scripted {
         state: J,
@@ -456,7 +461,18 @@ fn script_init(def: &ScriptDef, state: &mut J, init: &mut bool) -> EsResult<()> 
 
 /// `scripted_metric` at the end of a shard: the combine script's result is what the shard sends.
 pub(super) fn finish_shard(x: &SDef, s: &mut SSt) {
-    let (SDef::Scripted(def), SSt::Scripted { state, init, parts, error }) = (x, s) else { return };
+    let (
+        SDef::Scripted(def),
+        SSt::Scripted {
+            state,
+            init,
+            parts,
+            error,
+        },
+    ) = (x, s)
+    else {
+        return;
+    };
     if error.is_some() || !parts.is_empty() {
         return;
     }
@@ -473,7 +489,9 @@ pub(super) fn finish_shard(x: &SDef, s: &mut SSt) {
 
 /// `scripted_metric`: the reduce script over the shards' results, as `{"value": ...}`.
 pub(super) fn render_scripted(x: &SDef, s: SSt) -> EsResult<J> {
-    let (SDef::Scripted(def), SSt::Scripted { parts, error, .. }) = (x, s) else { return Ok(J::Null) };
+    let (SDef::Scripted(def), SSt::Scripted { parts, error, .. }) = (x, s) else {
+        return Ok(J::Null);
+    };
     if let Some(e) = error {
         return Err(EsError::new(400, "script_exception", e));
     }
@@ -589,7 +607,14 @@ fn numbers(dv: &Dv, multi: Option<&crate::index::MultiCol>, row: u32) -> Vec<f64
 type Col = (Arc<Dv>, Option<Arc<crate::index::MultiCol>>);
 
 /// One row.
-pub(super) fn collect(x: &SDef, s: &mut SSt, cols: &[Option<Col>], bools: &[bool], row: u32, score: f32) -> EsResult<()> {
+pub(super) fn collect(
+    x: &SDef,
+    s: &mut SSt,
+    cols: &[Option<Col>],
+    bools: &[bool],
+    row: u32,
+    score: f32,
+) -> EsResult<()> {
     if let (SDef::Scripted(def), SSt::Scripted { state, init, error, .. }) = (x, &mut *s) {
         use crate::painless::V;
         if error.is_some() {
@@ -922,8 +947,12 @@ pub(super) fn merge(into: &mut SSt, from: SSt) {
             a.add(b.value);
         }
         (
-            SSt::Scripted { parts: a, error: ea, .. },
-            SSt::Scripted { parts: b, error: eb, .. },
+            SSt::Scripted {
+                parts: a, error: ea, ..
+            },
+            SSt::Scripted {
+                parts: b, error: eb, ..
+            },
         ) => {
             a.extend(b);
             if ea.is_none() {

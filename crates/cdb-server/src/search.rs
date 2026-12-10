@@ -378,7 +378,12 @@ fn parse_sort_item(v: &J) -> EsResult<SortSpec> {
         let default_desc = matches!(field, SortField::Score);
         let (mut desc, mut missing_first, mut missing_value, mut mode) = (default_desc, false, None, None);
         match opts {
-            Some(J::String(o)) => desc = parse_order(&Map::from_iter([("order".to_string(), J::String(o.clone()))]), default_desc)?,
+            Some(J::String(o)) => {
+                desc = parse_order(
+                    &Map::from_iter([("order".to_string(), J::String(o.clone()))]),
+                    default_desc,
+                )?
+            }
             Some(J::Object(m)) => {
                 desc = parse_order(m, default_desc)?;
                 match m.get("missing") {
@@ -752,7 +757,11 @@ impl SearchReq {
             Some(J::Number(n)) => match n.as_i64() {
                 Some(-1) => None,
                 Some(x) if x >= 0 => Some(x as u64),
-                _ => return Err(EsError::illegal("[track_total_hits] parameter must be positive or equals to -1")),
+                _ => {
+                    return Err(EsError::illegal(
+                        "[track_total_hits] parameter must be positive or equals to -1",
+                    ))
+                }
             },
             _ => Some(10_000),
         };
@@ -1346,146 +1355,170 @@ impl ColPlan {
 /// The source of the key of sort `s` on a segment (errors: the sort is not possible on the field).
 pub(crate) fn key_plan(s: &SortSpec, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<KeyPlan> {
     Ok(KeyPlan::Src(match &s.field {
-            SortField::Score => KeySrc::Score,
-            SortField::Doc => KeySrc::Doc,
-            SortField::ShardDoc => KeySrc::ShardDoc,
-            SortField::Geo(g) => match ctx.mapping.get(&g.field) {
-                Some(f) if matches!(f.ty, FType::GeoPoint) => {
-                    // an ascending sort takes the nearest of several query points, a descending one the farthest
-                    let far = matches!(s.mode, Some(SortMode::Max)) || (s.mode.is_none() && s.desc);
-                    KeySrc::Geo(Arc::new(crate::index::GeoPts::open(&st.seg, f.col)?), g.clone(), s.mode, far)
-                }
-                Some(f) => {
+        SortField::Score => KeySrc::Score,
+        SortField::Doc => KeySrc::Doc,
+        SortField::ShardDoc => KeySrc::ShardDoc,
+        SortField::Geo(g) => match ctx.mapping.get(&g.field) {
+            Some(f) if matches!(f.ty, FType::GeoPoint) => {
+                // an ascending sort takes the nearest of several query points, a descending one the farthest
+                let far = matches!(s.mode, Some(SortMode::Max)) || (s.mode.is_none() && s.desc);
+                KeySrc::Geo(
+                    Arc::new(crate::index::GeoPts::open(&st.seg, f.col)?),
+                    g.clone(),
+                    s.mode,
+                    far,
+                )
+            }
+            Some(f) => {
+                return Err(EsError::illegal(format!(
+                    "unable to apply geo distance sort to field [{}] of type [{}]",
+                    g.field,
+                    f.ty.name()
+                )))
+            }
+            None if g.ignore_unmapped => KeySrc::Missing(SK::F(f64::INFINITY)),
+            None => {
+                return Err(EsError::new(
+                    400,
+                    "query_shard_exception",
+                    format!("failed to find mapper for [{}] for geo distance based sort", g.field),
+                ))
+            }
+        },
+        SortField::Script(sc) => KeySrc::Script(
+            crate::hitfields::SegBinding::new(&sc.prog.fields(), ctx, st)?,
+            sc.clone(),
+            std::sync::Mutex::new(None),
+        ),
+        SortField::Nested(ns) => {
+            let (keys, like, missing) = crate::nested::sort_keys(ctx, st, s, ns)?;
+            KeySrc::Nested(keys, like, missing)
+        }
+        SortField::Field(name) if name == "_id" => return Err(id_fielddata()),
+        SortField::Field(name) if name == "_index" => KeySrc::Missing(SK::S(Some(Arc::from(ctx.index.name.as_str())))),
+        SortField::Field(name) if ctx.runtime_field(name).is_some() => {
+            let rf = ctx.runtime_field(name).cloned().unwrap_or_else(|| unreachable!());
+            let (dv, mv) = rf.column(st, ctx.mapping)?;
+            let largest = match s.mode {
+                Some(SortMode::Max) => true,
+                Some(_) => false,
+                None => s.desc,
+            };
+            let int = rf.typ == "long";
+            match (rf.typ.as_str(), s.mode) {
+                ("keyword", Some(SortMode::Sum | SortMode::Avg | SortMode::Median)) => {
                     return Err(EsError::illegal(format!(
-                        "unable to apply geo distance sort to field [{}] of type [{}]",
-                        g.field,
-                        f.ty.name()
+                        "sort mode is not supported for runtime field [{name}] of type [keyword]: use [min] or [max]"
                     )))
                 }
-                None if g.ignore_unmapped => KeySrc::Missing(SK::F(f64::INFINITY)),
-                None => {
-                    return Err(EsError::new(
-                        400,
-                        "query_shard_exception",
-                        format!("failed to find mapper for [{}] for geo distance based sort", g.field),
-                    ))
+                (_, Some(mode @ (SortMode::Sum | SortMode::Avg | SortMode::Median))) => {
+                    KeySrc::Agg(dv, mv, mode, int, missing_num(s, int)?)
                 }
-            },
-            SortField::Script(sc) => KeySrc::Script(
-                crate::hitfields::SegBinding::new(&sc.prog.fields(), ctx, st)?,
-                sc.clone(),
-                std::sync::Mutex::new(None),
-            ),
-            SortField::Nested(ns) => {
-                let (keys, like, missing) = crate::nested::sort_keys(ctx, st, s, ns)?;
-                KeySrc::Nested(keys, like, missing)
+                ("keyword", _) => {
+                    let m = s
+                        .missing_value
+                        .as_ref()
+                        .map(|v| Arc::from(v.as_str().map(String::from).unwrap_or_else(|| v.to_string())));
+                    if largest {
+                        KeySrc::SMax(dv, mv, m)
+                    } else {
+                        KeySrc::S(dv, m)
+                    }
+                }
+                ("double", _) if largest => KeySrc::FMax(dv, mv, missing_num(s, false)?),
+                ("double", _) => KeySrc::F(dv, missing_num(s, false)?),
+                (_, _) if largest => KeySrc::IMax(dv, mv, missing_num(s, true)?),
+                _ => KeySrc::I(dv, missing_num(s, true)?),
             }
-            SortField::Field(name) if name == "_id" => return Err(id_fielddata()),
-            SortField::Field(name) if name == "_index" => {
-                KeySrc::Missing(SK::S(Some(Arc::from(ctx.index.name.as_str()))))
+        }
+        SortField::Field(name) => match ctx.mapping.get(name) {
+            None => KeySrc::Missing(missing_num(s, false).unwrap_or(SK::S(None))),
+            Some(f) if f.nested.is_some() && crate::nested::sort_needs_context(ctx, f) => {
+                return Err(EsError::new(
+                    400,
+                    "query_shard_exception",
+                    format!("it is mandatory to set the [nested] context on the nested sort field: [{name}]."),
+                ))
             }
-            SortField::Field(name) if ctx.runtime_field(name).is_some() => {
-                let rf = ctx.runtime_field(name).cloned().unwrap_or_else(|| unreachable!());
-                let (dv, mv) = rf.column(st, ctx.mapping)?;
+            Some(f) if f.ty.is_text() => {
+                return Err(EsError::illegal(format!(
+                        "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [{name}] in order to load field data by uninverting the inverted index. Note that this can use significant memory."
+                    )));
+            }
+            Some(f) if matches!(f.ty, FType::Range(_)) => return Err(crate::ranges::no_sort(name)),
+            Some(f) if matches!(f.ty, FType::DenseVector(_)) => return Err(crate::vectors::no_sort(name)),
+            Some(f) => {
+                let multi = st.seg.multi.get(&f.col);
+                if let (Some(mode @ (SortMode::Sum | SortMode::Avg | SortMode::Median)), true) =
+                    (s.mode, f.ty.is_keyword_column())
+                {
+                    return Err(EsError::illegal(format!(
+                        "sort mode [{}] is not supported for field [{name}] of type [{}]: use [min] or [max]",
+                        format!("{mode:?}").to_lowercase(),
+                        f.ty.name()
+                    )));
+                }
+                if let (Some(mode @ (SortMode::Sum | SortMode::Avg | SortMode::Median)), Some(mv)) = (s.mode, multi) {
+                    let int = !f.ty.is_float();
+                    let dv = st.seg.dv(f.col)?;
+                    return Ok(KeyPlan::Src(KeySrc::Agg(
+                        dv,
+                        mv.clone(),
+                        mode,
+                        int,
+                        missing_num(s, int)?,
+                    )));
+                }
+                // the column holds the smallest value; the largest one needs the further values
                 let largest = match s.mode {
                     Some(SortMode::Max) => true,
                     Some(_) => false,
                     None => s.desc,
                 };
-                let int = rf.typ == "long";
-                match (rf.typ.as_str(), s.mode) {
-                    ("keyword", Some(SortMode::Sum | SortMode::Avg | SortMode::Median)) => {
+                let mv = if largest { multi.cloned() } else { None };
+                if let Some(t @ ("rank_feature" | "rank_features" | "histogram")) = f.declared.as_deref() {
+                    return Err(rank_feature_no_values(t));
+                }
+                let plan = match (&f.ty, mv) {
+                    (FType::Ip | FType::Version, _) if s.missing_value.is_some() => {
                         return Err(EsError::illegal(format!(
-                            "sort mode is not supported for runtime field [{name}] of type [keyword]: use [min] or [max]"
+                            "not supported by this server: a custom [missing] value of a sort on field \
+                                 [{name}] of type [{}]; use [_first] or [_last]",
+                            f.ty.name()
                         )))
                     }
-                    (_, Some(mode @ (SortMode::Sum | SortMode::Avg | SortMode::Median))) => {
-                        KeySrc::Agg(dv, mv, mode, int, missing_num(s, int)?)
-                    }
-                    ("keyword", _) => {
-                        let m = s.missing_value.as_ref().map(|v| {
-                            Arc::from(v.as_str().map(String::from).unwrap_or_else(|| v.to_string()))
-                        });
-                        if largest {
-                            KeySrc::SMax(dv, mv, m)
-                        } else {
-                            KeySrc::S(dv, m)
+                    (FType::Keyword { .. } | FType::Ip | FType::Version, mv) => {
+                        if matches!(f.ty, FType::Ip) {
+                            crate::ip::check_doc_values(f)?;
+                        }
+                        let m = s
+                            .missing_value
+                            .as_ref()
+                            .map(|v| Arc::from(v.as_str().map(String::from).unwrap_or_else(|| v.to_string())));
+                        // the segment dictionary already stores Arc<str>: the key is a pointer clone, no per-request copies
+                        ColPlan {
+                            col: f.col,
+                            kind: ColKind::S,
+                            largest: mv,
+                            missing: SK::S(m),
                         }
                     }
-                    ("double", _) if largest => KeySrc::FMax(dv, mv, missing_num(s, false)?),
-                    ("double", _) => KeySrc::F(dv, missing_num(s, false)?),
-                    (_, _) if largest => KeySrc::IMax(dv, mv, missing_num(s, true)?),
-                    _ => KeySrc::I(dv, missing_num(s, true)?),
-                }
+                    (t, mv) if t.is_float() => ColPlan {
+                        col: f.col,
+                        kind: ColKind::F,
+                        largest: mv,
+                        missing: missing_num(s, false)?,
+                    },
+                    (_, mv) => ColPlan {
+                        col: f.col,
+                        kind: ColKind::I,
+                        largest: mv,
+                        missing: missing_num(s, true)?,
+                    },
+                };
+                return Ok(KeyPlan::Col(plan));
             }
-            SortField::Field(name) => match ctx.mapping.get(name) {
-                None => KeySrc::Missing(missing_num(s, false).unwrap_or(SK::S(None))),
-                Some(f) if f.nested.is_some() && crate::nested::sort_needs_context(ctx, f) => {
-                    return Err(EsError::new(
-                        400,
-                        "query_shard_exception",
-                        format!("it is mandatory to set the [nested] context on the nested sort field: [{name}]."),
-                    ))
-                }
-                Some(f) if f.ty.is_text() => {
-                    return Err(EsError::illegal(format!(
-                        "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [{name}] in order to load field data by uninverting the inverted index. Note that this can use significant memory."
-                    )));
-                }
-                Some(f) if matches!(f.ty, FType::Range(_)) => return Err(crate::ranges::no_sort(name)),
-                Some(f) if matches!(f.ty, FType::DenseVector(_)) => return Err(crate::vectors::no_sort(name)),
-                Some(f) => {
-                    let multi = st.seg.multi.get(&f.col);
-                    if let (Some(mode @ (SortMode::Sum | SortMode::Avg | SortMode::Median)), true) =
-                        (s.mode, f.ty.is_keyword_column())
-                    {
-                        return Err(EsError::illegal(format!(
-                            "sort mode [{}] is not supported for field [{name}] of type [{}]: use [min] or [max]",
-                            format!("{mode:?}").to_lowercase(),
-                            f.ty.name()
-                        )));
-                    }
-                    if let (Some(mode @ (SortMode::Sum | SortMode::Avg | SortMode::Median)), Some(mv)) =
-                        (s.mode, multi)
-                    {
-                        let int = !f.ty.is_float();
-                        let dv = st.seg.dv(f.col)?;
-                        return Ok(KeyPlan::Src(KeySrc::Agg(dv, mv.clone(), mode, int, missing_num(s, int)?)));
-                    }
-                    // the column holds the smallest value; the largest one needs the further values
-                    let largest = match s.mode {
-                        Some(SortMode::Max) => true,
-                        Some(_) => false,
-                        None => s.desc,
-                    };
-                    let mv = if largest { multi.cloned() } else { None };
-                    if let Some(t @ ("rank_feature" | "rank_features" | "histogram")) = f.declared.as_deref() {
-                        return Err(rank_feature_no_values(t));
-                    }
-                    let plan = match (&f.ty, mv) {
-                        (FType::Ip | FType::Version, _) if s.missing_value.is_some() => {
-                            return Err(EsError::illegal(format!(
-                                "not supported by this server: a custom [missing] value of a sort on field \
-                                 [{name}] of type [{}]; use [_first] or [_last]",
-                                f.ty.name()
-                            )))
-                        }
-                        (FType::Keyword { .. } | FType::Ip | FType::Version, mv) => {
-                            if matches!(f.ty, FType::Ip) {
-                                crate::ip::check_doc_values(f)?;
-                            }
-                            let m = s.missing_value.as_ref().map(|v| Arc::from(v.as_str().map(String::from).unwrap_or_else(|| v.to_string())));
-                            // the segment dictionary already stores Arc<str>: the key is a pointer clone, no per-request copies
-                            ColPlan { col: f.col, kind: ColKind::S, largest: mv, missing: SK::S(m) }
-                        }
-                        (t, mv) if t.is_float() => {
-                            ColPlan { col: f.col, kind: ColKind::F, largest: mv, missing: missing_num(s, false)? }
-                        }
-                        (_, mv) => ColPlan { col: f.col, kind: ColKind::I, largest: mv, missing: missing_num(s, true)? },
-                    };
-                    return Ok(KeyPlan::Col(plan));
-                }
-            },
+        },
     }))
 }
 
@@ -1845,8 +1878,10 @@ impl Work {
     pub(crate) fn of(q: &query::Q) -> Work {
         use query::Q;
         fn region(q: &Q) -> bool {
-            matches!(q, Q::GeoBox { .. } | Q::GeoDistance { .. } | Q::GeoCircle { .. } | Q::GeoShape { .. } | Q::GeoGrid { .. })
-                || q.children().into_iter().any(region)
+            matches!(
+                q,
+                Q::GeoBox { .. } | Q::GeoDistance { .. } | Q::GeoCircle { .. } | Q::GeoShape { .. } | Q::GeoGrid { .. }
+            ) || q.children().into_iter().any(region)
         }
         if region(q) {
             Work::Region
@@ -2084,8 +2119,10 @@ pub fn run_shard(
     let mut clauses: Vec<Option<EsResult<Box<dyn exec::Clause>>>> = match (on_clauses, plain) {
         (false, _) => Vec::new(),
         (true, true) => {
-            let mut v: Vec<_> =
-                seg_map_for(segs, work, |_, st| compile_seg(st)).into_iter().map(Option::flatten).collect();
+            let mut v: Vec<_> = seg_map_for(segs, work, |_, st| compile_seg(st))
+                .into_iter()
+                .map(Option::flatten)
+                .collect();
             // (the first segment's clause gives the constant score below)
             if v[0].is_none() {
                 v[0] = compile_seg(&segs[0]);
@@ -2119,9 +2156,9 @@ pub fn run_shard(
     // so do sorts whose keys are the same on every row of the shard (a `_geo_distance` on a field the index
     // does not map, with `ignore_unmapped`: the keys are equal and ties go by doc)
     let same_keys = !specs.is_empty()
-        && specs.iter().all(|s| {
-            matches!(&s.field, SortField::Geo(g) if g.ignore_unmapped && ctx.mapping.get(&g.field).is_none())
-        });
+        && specs
+            .iter()
+            .all(|s| matches!(&s.field, SortField::Geo(g) if g.ignore_unmapped && ctx.mapping.get(&g.field).is_none()));
     let doc_order = k > 0
         && !need_scores
         && req.collapse.is_none()
@@ -2132,7 +2169,9 @@ pub fn run_shard(
     let aggs_scoreless = agg.is_none()
         || req.aggs.as_ref().is_some_and(|a| {
             let text = a.to_string();
-            !["top_hits", "sampler", "top_metrics", "_score", "script"].iter().any(|k| text.contains(k))
+            !["top_hits", "sampler", "top_metrics", "_score", "script"]
+                .iter()
+                .any(|k| text.contains(k))
         });
     let uni_score = match uniform_v {
         Some(v) if uniform && req.cursor.is_none() && after.is_none() && req.min_score.is_none() && aggs_scoreless => {
@@ -2179,7 +2218,11 @@ pub fn run_shard(
                 Some(_) => Count::Skip,
             };
             let need = k.saturating_sub(cands.len());
-            let srcs = if k > 0 { Some(key_sources(specs, &ctx, st)?) } else { None };
+            let srcs = if k > 0 {
+                Some(key_sources(specs, &ctx, st)?)
+            } else {
+                None
+            };
             if need > 0 || count != Count::Skip || (v.is_some() && !seen_any) {
                 let mut cs: Vec<&dyn exec::Clause> = vec![&*c];
                 if let Some(p) = &pf {
@@ -2290,7 +2333,9 @@ pub fn run_shard(
                 }
                 let Some(Ok(c)) = &clauses[si] else { continue };
                 let Some(kr) = c.as_key_range() else { continue };
-                let Some(n) = exec::exact_live_count(&**c, st)? else { continue };
+                let Some(n) = exec::exact_live_count(&**c, st)? else {
+                    continue;
+                };
                 if a.collect_key_range(&ctx, st, kr, n)? {
                     total += n;
                     counted[si] = true;
@@ -2300,8 +2345,10 @@ pub fn run_shard(
         }
     }
     let mut pre: Vec<Option<EsResult<query::Res>>> = if !windowed && on_clauses && plain && segs.len() > 1 {
-        let cs: Vec<std::sync::Mutex<Option<EsResult<Box<dyn exec::Clause>>>>> =
-            std::mem::take(&mut clauses).into_iter().map(std::sync::Mutex::new).collect();
+        let cs: Vec<std::sync::Mutex<Option<EsResult<Box<dyn exec::Clause>>>>> = std::mem::take(&mut clauses)
+            .into_iter()
+            .map(std::sync::Mutex::new)
+            .collect();
         // (a segment whose clause the parallel compile above left out compiles here)
         let take = |i: usize, st: &SegState| cs[i].lock().ok().and_then(|mut c| c.take()).or_else(|| compile_seg(st));
         let pre = if counted.contains(&true) {
@@ -2309,7 +2356,10 @@ pub fn run_shard(
             let left: Vec<usize> = (0..segs.len()).filter(|&i| !counted[i]).collect();
             let left_segs: Vec<SegState> = left.iter().map(|&i| segs[i].clone()).collect();
             let mut pre: Vec<Option<EsResult<query::Res>>> = (0..segs.len()).map(|_| None).collect();
-            for (j, r) in seg_map_for(&left_segs, work, |j, st| match_seg(take(left[j], st), st)).into_iter().enumerate() {
+            for (j, r) in seg_map_for(&left_segs, work, |j, st| match_seg(take(left[j], st), st))
+                .into_iter()
+                .enumerate()
+            {
                 pre[left[j]] = r;
             }
             pre
@@ -2371,8 +2421,10 @@ pub fn run_shard(
                         use rayon::prelude::*;
                         adapt = false;
                         pre = (0..segs.len()).map(|_| None).collect();
-                        let done: Vec<(usize, EsResult<query::Res>)> =
-                            (si + 1..segs.len()).into_par_iter().map(|i| (i, match_seg(None, &segs[i]))).collect();
+                        let done: Vec<(usize, EsResult<query::Res>)> = (si + 1..segs.len())
+                            .into_par_iter()
+                            .map(|i| (i, match_seg(None, &segs[i])))
+                            .collect();
                         for (i, r) in done {
                             pre[i] = Some(r);
                         }
@@ -2484,7 +2536,17 @@ pub fn run_shard(
                 if ctx.new_exec {
                     exec::topk::cov::bump(&exec::topk::cov::LOOP_LEGACY);
                 }
-                legacy_rank(&mut lr, &ctx, st, si, doc_base, &docs, res.scores.as_deref(), &mut cands, &mut max_score)?;
+                legacy_rank(
+                    &mut lr,
+                    &ctx,
+                    st,
+                    si,
+                    doc_base,
+                    &docs,
+                    res.scores.as_deref(),
+                    &mut cands,
+                    &mut max_score,
+                )?;
             }
         } else if need_scores {
             if let Some(s) = &res.scores {
@@ -4003,7 +4065,8 @@ fn fetch_part(
             if !st.seg.vectors.is_empty()
                 && (extras
                     || req.highlight.is_some()
-                    || (source_wanted && crate::vectors::source_wants_vectors(t.index, &req.source, req.exclude_vectors)))
+                    || (source_wanted
+                        && crate::vectors::source_wants_vectors(t.index, &req.source, req.exclude_vectors)))
             {
                 if let Some(full) = crate::vectors::restore_source(&st.seg, c.row, raw)? {
                     restored = full;
@@ -4353,7 +4416,8 @@ fn highlight_field(
                         match toks[i..]
                             .iter()
                             .take_while(|x| x.pos <= t.pos + k as u32)
-                            .find(|x| x.pos == t.pos + k as u32 && x.term == *w) {
+                            .find(|x| x.pos == t.pos + k as u32 && x.term == *w)
+                        {
                             Some(x) => last = x,
                             None => {
                                 ok = false;
@@ -5055,7 +5119,10 @@ mod shard_claim_tests {
     #[test]
     fn each_shard_runs_once() {
         for threads in [1, 2, 8] {
-            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().expect("pool");
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .expect("pool");
             for n in [2usize, 3, 5, 17] {
                 let runs: Vec<AtomicUsize> = (0..n).map(|_| AtomicUsize::new(0)).collect();
                 let run = |i: usize| {
@@ -5072,7 +5139,10 @@ mod shard_claim_tests {
                     run: &run,
                 };
                 pool.scope_fifo(|sc| claim.work(sc));
-                assert!(runs.iter().all(|r| r.load(Ordering::Relaxed) == 1), "threads {threads}, n {n}");
+                assert!(
+                    runs.iter().all(|r| r.load(Ordering::Relaxed) == 1),
+                    "threads {threads}, n {n}"
+                );
                 // (a failed attempt counts too: at most one per shard, and one per thread that tried)
                 assert!(claim.helpers.load(Ordering::Relaxed) <= 2 * n);
             }

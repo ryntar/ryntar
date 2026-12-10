@@ -248,7 +248,9 @@ fn run(
         Plan::Tree(mut t) => {
             bump!(TREES);
             let mut sc = Scratch::default();
-            walk(docs, &geo, 0..geo.blocks, &mut |b, sel| t.collect(d, s, b, sel, &geo, &mut sc))
+            walk(docs, &geo, 0..geo.blocks, &mut |b, sel| {
+                t.collect(d, s, b, sel, &geo, &mut sc)
+            })
         }
         Plan::Nested(n) => n.run(d, s, docs, st.seg.rows),
         Plan::Auto(a) => a.run(d, s, docs, &geo),
@@ -270,11 +272,15 @@ fn plan<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState, root: bool) -> EsResu
             _ => Ok(None),
         },
         _ if is_leaf(d) => {
-            let Some(acc) = Acc::compile(d, ctx, st)? else { return Ok(None) };
+            let Some(acc) = Acc::compile(d, ctx, st)? else {
+                return Ok(None);
+            };
             Ok(Some(Plan::Table(Table::new(None, vec![acc], 1))))
         }
         _ => {
-            let Some(keyer) = Keyer::compile(d, ctx, st)? else { return Ok(None) };
+            let Some(keyer) = Keyer::compile(d, ctx, st)? else {
+                return Ok(None);
+            };
             if d.subs.iter().all(is_leaf) {
                 let mut accs = Vec::with_capacity(d.subs.len());
                 for sd in &d.subs {
@@ -319,9 +325,14 @@ fn field<'a>(ctx: &'a ShardCtx<'_>, st: &SegState, name: &str) -> EsResult<Optio
     {
         return Ok(None);
     }
-    let Some(f) = ctx.mapping.get(name) else { return Ok(None) };
+    let Some(f) = ctx.mapping.get(name) else {
+        return Ok(None);
+    };
     if f.ty.is_text()
-        || matches!(f.declared.as_deref(), Some("histogram" | "rank_feature" | "rank_features"))
+        || matches!(
+            f.declared.as_deref(),
+            Some("histogram" | "rank_feature" | "rank_features")
+        )
         || matches!(
             f.ty,
             FType::Ip | FType::Version | FType::Range(_) | FType::DenseVector(_) | FType::GeoPoint | FType::GeoShape
@@ -330,12 +341,12 @@ fn field<'a>(ctx: &'a ShardCtx<'_>, st: &SegState, name: &str) -> EsResult<Optio
     {
         return Ok(None);
     }
-    let Some(col) = Col::open(&st.seg, f.col)? else { return Ok(None) };
+    let Some(col) = Col::open(&st.seg, f.col)? else {
+        return Ok(None);
+    };
     let ok = match col.ty() {
         ColType::Keyword => matches!(f.ty, FType::Keyword { .. }),
-        ColType::I64 | ColType::F64 => {
-            f.ty.is_numeric() || matches!(f.ty, FType::Date { .. } | FType::Boolean)
-        }
+        ColType::I64 | ColType::F64 => f.ty.is_numeric() || matches!(f.ty, FType::Date { .. } | FType::Boolean),
         #[allow(unreachable_patterns)]
         _ => false,
     };
@@ -397,10 +408,13 @@ fn walk(
             continue;
         }
         if n == (hi - lo) as u64 {
-            f(b, Sel {
-                rows: &iota[..(hi - lo) as usize],
-                all: true,
-            })?;
+            f(
+                b,
+                Sel {
+                    rows: &iota[..(hi - lo) as usize],
+                    all: true,
+                },
+            )?;
         } else {
             buf.clear();
             // (internal iteration: the bitmap's `fold`, much cheaper per row than `next`)
@@ -588,7 +602,10 @@ enum Keyer {
         r: Reader,
         ranges: Arc<Vec<(Option<f64>, Option<f64>)>>,
     },
-    Filters { docs: Arc<Vec<RoaringBitmap>>, single: bool },
+    Filters {
+        docs: Arc<Vec<RoaringBitmap>>,
+        single: bool,
+    },
     /// `global`: every selected row (the caller selects every live row of the segment)
     All,
     /// `missing`: the rows without a value in the column
@@ -598,8 +615,12 @@ enum Keyer {
 impl Keyer {
     fn compile(d: &AggDef, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Option<Keyer>> {
         match &d.kind {
-            Kind::Terms { field: name, missing, .. } => {
-                let Some((f, col)) = field(ctx, st, name)? else { return Ok(None) };
+            Kind::Terms {
+                field: name, missing, ..
+            } => {
+                let Some((f, col)) = field(ctx, st, name)? else {
+                    return Ok(None);
+                };
                 // the key of the documents without a value, as the legacy collector makes it
                 let mkey = missing.as_ref().map(|m| match (m, &f.ty) {
                     (J::String(s), _) => TKey::S(Arc::from(s.as_str())),
@@ -660,7 +681,9 @@ impl Keyer {
                 if *hard_bounds != (None, None) {
                     return Ok(None);
                 }
-                let Some((_, col)) = field(ctx, st, name)? else { return Ok(None) };
+                let Some((_, col)) = field(ctx, st, name)? else {
+                    return Ok(None);
+                };
                 if col.ty() == ColType::Keyword {
                     return Ok(None);
                 }
@@ -707,7 +730,9 @@ impl Keyer {
                     zone: zone.clone(),
                 };
                 let cap = (MAX_ORDS as usize).min(st.seg.rows as usize * 4 + 1024);
-                let Some(p) = Pieces::build(&key, lo, hi, cap) else { return Ok(None) };
+                let Some(p) = Pieces::build(&key, lo, hi, cap) else {
+                    return Ok(None);
+                };
                 bump!(PIECES);
                 Ok(Some(Keyer::Pieces {
                     r,
@@ -715,8 +740,12 @@ impl Keyer {
                     last: 0,
                 }))
             }
-            Kind::Range { field: name, ranges, .. } => {
-                let Some((_, col)) = field(ctx, st, name)? else { return Ok(None) };
+            Kind::Range {
+                field: name, ranges, ..
+            } => {
+                let Some((_, col)) = field(ctx, st, name)? else {
+                    return Ok(None);
+                };
                 if col.ty() == ColType::Keyword {
                     return Ok(None);
                 }
@@ -739,8 +768,13 @@ impl Keyer {
                 single: false,
             })),
             Kind::Global => Ok(Some(Keyer::All)),
-            Kind::Missing { field: name, never: false } => {
-                let Some((_, col)) = field(ctx, st, name)? else { return Ok(None) };
+            Kind::Missing {
+                field: name,
+                never: false,
+            } => {
+                let Some((_, col)) = field(ctx, st, name)? else {
+                    return Ok(None);
+                };
                 Ok(Some(Keyer::Missing {
                     r: Reader::new(col, &st.seg, As::V),
                 }))
@@ -783,12 +817,15 @@ impl Keyer {
         })
     }
 
-
     /// The same keys with buffers of its own (for a part collected on another thread); `None` for keys
     /// given in the order values are met, whose ordinals would differ between parts.
     fn fresh(&self) -> EsResult<Option<Keyer>> {
         Ok(Some(match self {
-            Keyer::Code { r, missing, missing_key } => Keyer::Code {
+            Keyer::Code {
+                r,
+                missing,
+                missing_key,
+            } => Keyer::Code {
                 r: r.fresh()?,
                 missing: *missing,
                 missing_key: missing_key.clone(),
@@ -880,7 +917,11 @@ impl Keyer {
                     return Ok(Assign::One(m.min as u32));
                 }
                 if r.empty(b) {
-                    return Ok(if *missing == NONE { Assign::Nothing } else { Assign::One(*missing) });
+                    return Ok(if *missing == NONE {
+                        Assign::Nothing
+                    } else {
+                        Assign::One(*missing)
+                    });
                 }
                 r.load(b)?;
                 sc.ords.clear();
@@ -888,7 +929,8 @@ impl Keyer {
                     sc.ords.extend(sel.rows.iter().map(|&i| r.c[i as usize]));
                 } else {
                     let miss = *missing;
-                    sc.ords.extend(sel.rows.iter().map(|&i| if r.ok(i) { r.c[i as usize] } else { miss }));
+                    sc.ords
+                        .extend(sel.rows.iter().map(|&i| if r.ok(i) { r.c[i as usize] } else { miss }));
                 }
                 Ok(Assign::Rows)
             }
@@ -907,7 +949,11 @@ impl Keyer {
                         sc.ords.push(*missing);
                         continue;
                     }
-                    let bits = if *float { r.f[i as usize].to_bits() } else { r.i[i as usize] as u64 };
+                    let bits = if *float {
+                        r.f[i as usize].to_bits()
+                    } else {
+                        r.i[i as usize] as u64
+                    };
                     if last.1 != NONE && last.0 == bits {
                         sc.ords.push(last.1);
                         continue;
@@ -915,11 +961,7 @@ impl Keyer {
                     let next = keys.len() as u32;
                     let o = *map.entry(bits).or_insert(next);
                     if o == next {
-                        keys.push(if *float {
-                            TKey::F(bits)
-                        } else {
-                            TKey::I(bits as i64)
-                        });
+                        keys.push(if *float { TKey::F(bits) } else { TKey::I(bits as i64) });
                     }
                     *last = (bits, o);
                     sc.ords.push(o);
@@ -951,7 +993,8 @@ impl Keyer {
                     }
                     r.load(b)?;
                     sc.ords.clear();
-                    sc.ords.extend(sel.rows.iter().map(|&i| if r.ok(i) { o as u32 } else { NONE }));
+                    sc.ords
+                        .extend(sel.rows.iter().map(|&i| if r.ok(i) { o as u32 } else { NONE }));
                     return Ok(Assign::Rows);
                 }
                 r.load(b)?;
@@ -1293,8 +1336,14 @@ impl Acc {
             return Ok(Some(Acc::Skip));
         }
         match &d.kind {
-            Kind::Metric { kind, field: name, missing } => {
-                let Some((_, col)) = field(ctx, st, name)? else { return Ok(None) };
+            Kind::Metric {
+                kind,
+                field: name,
+                missing,
+            } => {
+                let Some((_, col)) = field(ctx, st, name)? else {
+                    return Ok(None);
+                };
                 let missing = match missing {
                     None => None,
                     Some(m) => match m.as_f64() {
@@ -1317,7 +1366,10 @@ impl Acc {
                     ColType::I64 if !no_int && missing.is_none_or(|m| m.fract() == 0.0 && m.abs() < EXACT) => {
                         let r = Reader::new(col, &st.seg, As::I);
                         let (lo, hi) = r.range_i64().unwrap_or((0, 0));
-                        let maxabs = (lo as f64).abs().max((hi as f64).abs()).max(missing.map_or(0.0, f64::abs));
+                        let maxabs = (lo as f64)
+                            .abs()
+                            .max((hi as f64).abs())
+                            .max(missing.map_or(0.0, f64::abs));
                         if maxabs * st.seg.rows as f64 > EXACT {
                             return Self::compile_with(d, ctx, st, true);
                         }
@@ -1341,8 +1393,14 @@ impl Acc {
                     })),
                 }
             }
-            Kind::Cardinality { field: name, missing: None, .. } => {
-                let Some((_, col)) = field(ctx, st, name)? else { return Ok(None) };
+            Kind::Cardinality {
+                field: name,
+                missing: None,
+                ..
+            } => {
+                let Some((_, col)) = field(ctx, st, name)? else {
+                    return Ok(None);
+                };
                 let (kw, float) = (col.ty() == ColType::Keyword, col.ty() == ColType::F64);
                 let want = if kw {
                     As::C
@@ -1371,7 +1429,11 @@ impl Acc {
         Ok(match self {
             Acc::Skip => Acc::Skip,
             Acc::Int {
-                r, kind, missing, maxabs, ..
+                r,
+                kind,
+                missing,
+                maxabs,
+                ..
             } => Acc::Int {
                 r: r.fresh()?,
                 kind: *kind,
@@ -1669,14 +1731,14 @@ impl Acc {
 
     /// Whether writing ordinal `o` back into `into` keeps the integer sum exact (see the module docs).
     fn fits(&self, o: usize, into: &St) -> bool {
-        let Acc::Int { kind, maxabs, cnt, .. } = self else { return true };
+        let Acc::Int { kind, maxabs, cnt, .. } = self else {
+            return true;
+        };
         if *kind == MetricKind::ValueCount || cnt.get(o).is_none_or(|c| *c == 0) {
             return true;
         }
         let St::Met(m) = into else { return false };
-        m.sum.delta == 0.0
-            && m.sum.value.fract() == 0.0
-            && m.sum.value.abs() + cnt[o] as f64 * maxabs <= EXACT
+        m.sum.delta == 0.0 && m.sum.value.fract() == 0.0 && m.sum.value.abs() + cnt[o] as f64 * maxabs <= EXACT
     }
 
     /// Writes ordinal `o` back into its state (cardinality sets: [`Table::write`]).
@@ -1771,7 +1833,6 @@ impl Table {
             cnt: vec![0; n],
         }
     }
-
 
     fn order_free(&self) -> bool {
         self.accs.iter().all(Acc::order_free)
@@ -1869,7 +1930,9 @@ impl Table {
             if c == 0 {
                 continue;
             }
-            let Some(b) = bucket_of(s, &k.key(o as u32)?) else { continue };
+            let Some(b) = bucket_of(s, &k.key(o as u32)?) else {
+                continue;
+            };
             for (j, a) in self.accs.iter().enumerate() {
                 if !a.fits(o, &b.subs[j]) {
                     return Ok(false);
@@ -1943,7 +2006,9 @@ impl Table {
 /// The state a double accumulator of sub-aggregation `j` (`keyer` some) or of the root continues from for
 /// ordinal `o`: the bucket's as it stands before the segment, a new one for a bucket not made yet.
 fn carry_met(d: &AggDef, j: usize, keyer: Option<&Keyer>, o: u32, base: Option<&St>) -> EsResult<Met> {
-    let Some(base) = base else { return Err(internal("a double sum without its state")) };
+    let Some(base) = base else {
+        return Err(internal("a double sum without its state"));
+    };
     let st = match keyer {
         None => Some(base),
         Some(k) => bucket_of(base, &k.key(o)?).map(|b| &b.subs[j]),
@@ -2022,12 +2087,7 @@ fn bitmap_counts(t: &mut Table, docs: &RoaringBitmap) -> bool {
 /// span without values one. `sel`: the number of selected rows. Deleted rows are read and taken out of
 /// their bucket. The counts must add up to the selection (the rows with a value, for every live row):
 /// otherwise nothing is kept and the block walk runs. `false`: not applicable here.
-fn vix_counts(
-    t: &mut Table,
-    st: &SegState,
-    sel: u64,
-    kr: Option<crate::exec::KeyRange>,
-) -> EsResult<bool> {
+fn vix_counts(t: &mut Table, st: &SegState, sel: u64, kr: Option<crate::exec::KeyRange>) -> EsResult<bool> {
     use crate::vix::VxKind;
     if !t.accs.is_empty() {
         return Ok(false);
@@ -2053,11 +2113,15 @@ fn vix_counts(
     if dels > 4096 && dels * 8 > sel {
         return Ok(false);
     }
-    let Some(vx) = st.seg.vix(r.col.id())? else { return Ok(false) };
+    let Some(vx) = st.seg.vix(r.col.id())? else {
+        return Ok(false);
+    };
     if vx.kind() != VxKind::I64 || vx.multi() {
         return Ok(false);
     }
-    let Some((lo, hi)) = r.range_i64() else { return Ok(false) };
+    let Some((lo, hi)) = r.range_i64() else {
+        return Ok(false);
+    };
     if !((lo as f64).abs() < EXACT && (hi as f64).abs() < EXACT) {
         return Ok(false);
     }
@@ -2133,7 +2197,8 @@ fn vix_counts(
     let piece_of = |v: i64| -> usize {
         match (fixed, &pieces) {
             (Some((interval, offset, qmin, n)), _) => {
-                let mut i = ((((v as f64 - offset) / interval).floor() as i64 - qmin).max(0) as usize).min(n as usize - 1);
+                let mut i =
+                    ((((v as f64 - offset) / interval).floor() as i64 - qmin).max(0) as usize).min(n as usize - 1);
                 // the expression of the keys is monotone; `first` decides at the edges
                 while i > 0 && first(i) > v {
                     i -= 1;
@@ -2202,7 +2267,11 @@ fn vix_counts(
             continue;
         }
         let j = cuts.partition_point(|c| c.0 <= v);
-        match j.checked_sub(1).map(|j| cuts[j].1 as usize).and_then(|o| ords.get_mut(o)) {
+        match j
+            .checked_sub(1)
+            .map(|j| cuts[j].1 as usize)
+            .and_then(|o| ords.get_mut(o))
+        {
             Some(c) if *c > 0 => *c -= 1,
             _ => {
                 ok = false;
@@ -2231,7 +2300,9 @@ fn vix_counts(
 /// The codes `[lo, hi)` of a keyword `terms` aggregation that its `include` can accept: the dictionary is
 /// sorted, so the terms with the pattern's literal start are one run of codes. `None`: all codes.
 fn code_range(d: &AggDef, r: &Reader) -> EsResult<Option<(u32, u32)>> {
-    let Kind::Terms { filter: Some(f), .. } = &d.kind else { return Ok(None) };
+    let Kind::Terms { filter: Some(f), .. } = &d.kind else {
+        return Ok(None);
+    };
     let Some(p) = f.required_prefix() else { return Ok(None) };
     let dict = r.col.dict();
     let lo = dict.rank(p.as_bytes(), false)?;
@@ -2255,14 +2326,18 @@ fn vix_terms(t: &mut Table, d: &AggDef, st: &SegState, sel: u64) -> EsResult<boo
     if !t.accs.is_empty() {
         return Ok(false);
     }
-    let Some(Keyer::Code { r, missing, .. }) = t.keyer.as_mut() else { return Ok(false) };
+    let Some(Keyer::Code { r, missing, .. }) = t.keyer.as_mut() else {
+        return Ok(false);
+    };
     let rows = st.seg.rows as u64;
     let deletes = st.deletes.as_ref().filter(|x| !x.is_empty());
     let dels = deletes.map_or(0, |x| x.len());
     if sel + dels != rows || (dels > 4096 && dels * 8 > sel) {
         return Ok(false);
     }
-    let Some(vx) = st.seg.vix(r.col.id())? else { return Ok(false) };
+    let Some(vx) = st.seg.vix(r.col.id())? else {
+        return Ok(false);
+    };
     if vx.kind() != VxKind::Code || vx.multi() {
         return Ok(false);
     }
@@ -2332,15 +2407,12 @@ fn vix_terms(t: &mut Table, d: &AggDef, st: &SegState, sel: u64) -> EsResult<boo
 /// A root `cardinality` over a single-valued keyword column: the dictionary values of the selected rows,
 /// marked by code in a bitset (the table's set of `(ordinal, code)` pairs holds the same codes). When every
 /// row of the segment is selected they are the codes some row holds, from the segment's code counts.
-fn root_keyword_cardinality(
-    col: u32,
-    set: &mut FxHashSet<TKey>,
-    st: &SegState,
-    docs: &RoaringBitmap,
-) -> EsResult<()> {
+fn root_keyword_cardinality(col: u32, set: &mut FxHashSet<TKey>, st: &SegState, docs: &RoaringBitmap) -> EsResult<()> {
     bump!(ROOT_CARD);
     let dv = st.seg.dv(col)?;
-    let Dv::K { codes, valid, dict } = &*dv else { return Ok(()) };
+    let Dv::K { codes, valid, dict } = &*dv else {
+        return Ok(());
+    };
     let mut bits = vec![0u64; dict.len().div_ceil(64)];
     let counts = match docs.len() == st.seg.rows as u64 {
         true => st.seg.code_counts(col)?,
@@ -2479,7 +2551,9 @@ impl Tree {
             if !sd.subs.iter().all(leaf_or_bucket) {
                 return Ok(None);
             }
-            let Some(k) = Keyer::compile(sd, ctx, st)? else { return Ok(None) };
+            let Some(k) = Keyer::compile(sd, ctx, st)? else {
+                return Ok(None);
+            };
             match Tree::compile_with(sd, k, ctx, st)? {
                 Some(t) => subs.push(Node::Tree(t)),
                 None => return Ok(None),
@@ -2604,7 +2678,10 @@ struct NestedPlan<'a> {
 
 impl<'a> NestedPlan<'a> {
     fn compile(d: &AggDef, path: &str, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Option<Plan<'a>>> {
-        if d.subs.iter().any(|s| !matches!(s.kind, Kind::Nested { .. }) && !leaf_or_bucket(s)) {
+        if d.subs
+            .iter()
+            .any(|s| !matches!(s.kind, Kind::Nested { .. }) && !leaf_or_bucket(s))
+        {
             return Ok(None);
         }
         let Some(level) = crate::nested::agg_down(ctx, st, path)? else {
@@ -2628,7 +2705,9 @@ impl<'a> NestedPlan<'a> {
 
     /// `parents`: the rows of the segment the documents are in.
     fn run(self, d: &AggDef, s: &mut St, docs: &RoaringBitmap, parents: u32) -> EsResult<()> {
-        let St::One(b) = s else { return Err(internal("nested state")) };
+        let St::One(b) = s else {
+            return Err(internal("nested state"));
+        };
         let Some(level) = self.level else { return Ok(()) };
         bump!(NESTED);
         // every object of a selected document (the objects of a document are consecutive)
@@ -2670,11 +2749,15 @@ impl AutoPlan {
         if def.target() > autodate::MAX_TARGET {
             return Ok(None);
         }
-        let Some(f) = ctx.mapping.get(&def.field) else { return Ok(None) };
+        let Some(f) = ctx.mapping.get(&def.field) else {
+            return Ok(None);
+        };
         if !(f.ty.is_numeric() || matches!(f.ty, FType::Date { .. })) || st.seg.multi.contains_key(&f.col) {
             return Ok(None);
         }
-        let Some(col) = Col::open(&st.seg, f.col)? else { return Ok(None) };
+        let Some(col) = Col::open(&st.seg, f.col)? else {
+            return Ok(None);
+        };
         let missing = def.missing_value(Some(&f.ty))?;
         let float = col.ty() == ColType::F64;
         if !float && col.ty() != ColType::I64 {
@@ -2692,10 +2775,18 @@ impl AutoPlan {
     /// same order, so the same state.
     fn run_range(mut self, d: &AggDef, s: &mut St, st: &SegState, lo: i64, hi: i64) -> EsResult<()> {
         bump!(AUTO);
-        let St::X(x) = s else { return Err(internal("auto_date_histogram state")) };
-        let ext::XSt::Auto(auto) = &mut **x else { return Err(internal("auto_date_histogram state")) };
-        let Kind::X(xd) = &d.kind else { return Err(internal("auto_date_histogram definition")) };
-        let ext::XDef::AutoDate(def) = &**xd else { return Err(internal("auto_date_histogram definition")) };
+        let St::X(x) = s else {
+            return Err(internal("auto_date_histogram state"));
+        };
+        let ext::XSt::Auto(auto) = &mut **x else {
+            return Err(internal("auto_date_histogram state"));
+        };
+        let Kind::X(xd) = &d.kind else {
+            return Err(internal("auto_date_histogram definition"));
+        };
+        let ext::XDef::AutoDate(def) = &**xd else {
+            return Err(internal("auto_date_histogram definition"));
+        };
         let monotone = matches!(def.zone(), crate::tz::Zone::Fixed(_));
         let mut run = autodate::AutoRun::new(auto, def);
         let r = &mut self.r;
@@ -2737,10 +2828,18 @@ impl AutoPlan {
 
     fn run(mut self, d: &AggDef, s: &mut St, docs: &RoaringBitmap, geo: &Geo) -> EsResult<()> {
         bump!(AUTO);
-        let St::X(x) = s else { return Err(internal("auto_date_histogram state")) };
-        let ext::XSt::Auto(auto) = &mut **x else { return Err(internal("auto_date_histogram state")) };
-        let Kind::X(xd) = &d.kind else { return Err(internal("auto_date_histogram definition")) };
-        let ext::XDef::AutoDate(def) = &**xd else { return Err(internal("auto_date_histogram definition")) };
+        let St::X(x) = s else {
+            return Err(internal("auto_date_histogram state"));
+        };
+        let ext::XSt::Auto(auto) = &mut **x else {
+            return Err(internal("auto_date_histogram state"));
+        };
+        let Kind::X(xd) = &d.kind else {
+            return Err(internal("auto_date_histogram definition"));
+        };
+        let ext::XDef::AutoDate(def) = &**xd else {
+            return Err(internal("auto_date_histogram definition"));
+        };
         let monotone = matches!(def.zone(), crate::tz::Zone::Fixed(_));
         let mut run = autodate::AutoRun::new(auto, def);
         let (r, missing, float) = (&mut self.r, self.missing, self.float);

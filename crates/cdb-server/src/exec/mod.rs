@@ -66,25 +66,25 @@
 //! computed for them alone ([`nested_sort`]); a nested key elsewhere, or with `search_after`/scroll, keeps the
 //! legacy key source.
 
+#[cfg(test)]
+mod bench;
 mod clause;
 mod conj;
-pub mod window;
-pub(crate) mod sortkey;
-pub mod topk;
-pub(crate) mod reduce;
+#[cfg(test)]
+mod difftest;
 mod leaf_basic;
 mod leaf_col;
 mod leaf_exists;
 pub(crate) mod leaf_geo;
 mod leaf_nested;
-pub(crate) mod nested_sort;
 mod leaf_phrase;
 mod leaf_text;
+pub(crate) mod nested_sort;
+pub(crate) mod reduce;
+pub(crate) mod sortkey;
+pub mod topk;
 pub(crate) mod wand;
-#[cfg(test)]
-mod bench;
-#[cfg(test)]
-mod difftest;
+pub mod window;
 
 #[allow(unused_imports)]
 pub use clause::{compile, const_shape, Clause, Est, KeyRange, Verifier, Within};

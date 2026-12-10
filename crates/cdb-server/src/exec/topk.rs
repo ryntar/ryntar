@@ -113,7 +113,11 @@ impl SharedBound {
     fn offer(&self, spec: &SortSpec, k: &SK) {
         if let Ok(mut g) = self.first.lock() {
             let better = g.as_ref().is_none_or(|b| {
-                cmp_keys(std::slice::from_ref(spec), std::slice::from_ref(k), std::slice::from_ref(b)) == Ordering::Less
+                cmp_keys(
+                    std::slice::from_ref(spec),
+                    std::slice::from_ref(k),
+                    std::slice::from_ref(b),
+                ) == Ordering::Less
             });
             if better {
                 *g = Some(k.clone());
@@ -142,7 +146,11 @@ fn current_bound() -> Option<Arc<SharedBound>> {
 fn better(spec: &SortSpec, a: Option<SK>, b: Option<SK>) -> Option<SK> {
     match (a, b) {
         (Some(a), Some(b)) => {
-            let o = cmp_keys(std::slice::from_ref(spec), std::slice::from_ref(&a), std::slice::from_ref(&b));
+            let o = cmp_keys(
+                std::slice::from_ref(spec),
+                std::slice::from_ref(&a),
+                std::slice::from_ref(&b),
+            );
             Some(if o == Ordering::Greater { b } else { a })
         }
         (a, b) => a.or(b),
@@ -335,7 +343,12 @@ impl<'a> SegRank<'a> {
             keyed.push((x, self.keys.keys_from(1, x.1)?));
         }
         let rest = &self.specs[1..];
-        keyed.sort_by(|a, b| a.0 .0.cmp(&b.0 .0).then_with(|| cmp_keys(rest, &a.1, &b.1)).then(a.0 .1.cmp(&b.0 .1)));
+        keyed.sort_by(|a, b| {
+            a.0 .0
+                .cmp(&b.0 .0)
+                .then_with(|| cmp_keys(rest, &a.1, &b.1))
+                .then(a.0 .1.cmp(&b.0 .1))
+        });
         for (slot, (x, _)) in rows.iter_mut().zip(keyed) {
             *slot = x;
         }
@@ -485,7 +498,15 @@ impl<'a> SegRank<'a> {
 
     /// One row of a walk's current group of rank `r`.
     #[inline]
-    fn feed(&mut self, w: &mut Walk, ck: &ColKey, kc: &mut Option<ColCursor<'_>>, test: &mut Test<'_>, r: u64, row: u32) -> EsResult<Flow> {
+    fn feed(
+        &mut self,
+        w: &mut Walk,
+        ck: &ColKey,
+        kc: &mut Option<ColCursor<'_>>,
+        test: &mut Test<'_>,
+        r: u64,
+        row: u32,
+    ) -> EsResult<Flow> {
         w.visited += 1;
         if w.visited > w.budget {
             return Ok(Flow::Abandon);
@@ -630,7 +651,11 @@ impl<'a> SegRank<'a> {
         while let Some((key, rows)) = cur.next_group() {
             let r = ck.rank_of_vix_key(key);
             if let Some((lo, hi)) = range {
-                let (before, beyond) = if ck.desc { (key > hi, key < lo) } else { (key < lo, key > hi) };
+                let (before, beyond) = if ck.desc {
+                    (key > hi, key < lo)
+                } else {
+                    (key < lo, key > hi)
+                };
                 if beyond {
                     break;
                 }
@@ -823,8 +848,12 @@ pub(crate) fn sorted_shard(
         (None, None) => a.0.cmp(&b.0),
         (None, Some(_)) => Ordering::Less,
         (Some(_), None) => Ordering::Greater,
-        (Some(x), Some(y)) => cmp_keys(std::slice::from_ref(spec0), std::slice::from_ref(x), std::slice::from_ref(y))
-            .then(a.0.cmp(&b.0)),
+        (Some(x), Some(y)) => cmp_keys(
+            std::slice::from_ref(spec0),
+            std::slice::from_ref(x),
+            std::slice::from_ref(y),
+        )
+        .then(a.0.cmp(&b.0)),
     });
     let shared = current_bound();
     let mut total = 0u64;
@@ -838,8 +867,11 @@ pub(crate) fn sorted_shard(
         let bound = better(spec0, local.clone(), shared.as_ref().and_then(|s| s.get()));
         let skip = match (&bound, &*best) {
             (Some(b), Some(x)) => {
-                cmp_keys(std::slice::from_ref(spec0), std::slice::from_ref(x), std::slice::from_ref(b))
-                    == Ordering::Greater
+                cmp_keys(
+                    std::slice::from_ref(spec0),
+                    std::slice::from_ref(x),
+                    std::slice::from_ref(b),
+                ) == Ordering::Greater
             }
             _ => false,
         } || (specs.len() == 1
@@ -847,8 +879,11 @@ pub(crate) fn sorted_shard(
             && match (&local, &*best) {
                 // (a key equal to this shard's k-th loses on doc: every row of the segment comes after it)
                 (Some(l), Some(x)) => {
-                    cmp_keys(std::slice::from_ref(spec0), std::slice::from_ref(x), std::slice::from_ref(l))
-                        != Ordering::Less
+                    cmp_keys(
+                        std::slice::from_ref(spec0),
+                        std::slice::from_ref(x),
+                        std::slice::from_ref(l),
+                    ) != Ordering::Less
                 }
                 _ => false,
             });
@@ -977,7 +1012,9 @@ pub(crate) fn rank_segment(
     cands: &mut Vec<Cand>,
     max_score: &mut f32,
 ) -> EsResult<bool> {
-    let Ok(first) = KeyIx::of(&specs[0], ctx, st) else { return Ok(false) };
+    let Ok(first) = KeyIx::of(&specs[0], ctx, st) else {
+        return Ok(false);
+    };
     // `_score` first stays with the legacy ranking until stage 6: the scores come dense from the legacy
     // evaluator, and its one pass over them beats a selection over the match bitmap (geonames scored ops)
     if !matches!(first, KeyIx::Col(_)) {

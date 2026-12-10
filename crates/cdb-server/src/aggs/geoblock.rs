@@ -377,7 +377,9 @@ pub(super) fn run(mut p: Planned, d: &AggDef, s: &mut St, docs: &RoaringBitmap) 
             cov(3);
             p.dense_for(docs)?;
             let mut cells: Vec<i64> = Vec::new();
-            let mut rows = def.tile.then(|| crate::geo::TileRows::new(1u32 << def.precision.min(31)));
+            let mut rows = def
+                .tile
+                .then(|| crate::geo::TileRows::new(1u32 << def.precision.min(31)));
             each_row(&p, docs, |row, first| {
                 cells.clear();
                 let mut push = |a: f64, b: f64| {
@@ -486,7 +488,10 @@ fn centroid_dense(acc: &mut [f64], la: &[f64], lo: &[f64], docs: &RoaringBitmap)
             let (sa, so) = (&la[a as usize..b as usize], &lo[a as usize..b as usize]);
             q.extend(sa.iter().zip(so).map(|(&y, &x)| crate::geo::quantize(y, x)));
         } else if n > 0 {
-            q.extend(docs.range(a..b).map(|r| crate::geo::quantize(la[r as usize], lo[r as usize])));
+            q.extend(
+                docs.range(a..b)
+                    .map(|r| crate::geo::quantize(la[r as usize], lo[r as usize])),
+            );
         }
         centroid_sums(acc, &q);
         a = b;
@@ -514,7 +519,12 @@ impl Near {
             lon0: 0.0,
             lon1: 0.0,
         };
-        let Some(max) = def.ranges.iter().map(|r| r.2).try_fold(0.0f64, |m, t| t.map(|t| m.max(t))) else {
+        let Some(max) = def
+            .ranges
+            .iter()
+            .map(|r| r.2)
+            .try_fold(0.0f64, |m, t| t.map(|t| m.max(t)))
+        else {
             return off;
         };
         if def.plane || !max.is_finite() || !def.lat.is_finite() || !def.lon.is_finite() {
@@ -524,7 +534,10 @@ impl Near {
         let r = meters / crate::geo::EARTH_MEAN_RADIUS_M * 1.005 + 0.01f64.to_radians();
         let lat = def.lat.to_radians();
         let (lat0, lat1) = (lat - r, lat + r);
-        if r >= std::f64::consts::FRAC_PI_4 || lat0 <= -std::f64::consts::FRAC_PI_2 || lat1 >= std::f64::consts::FRAC_PI_2 {
+        if r >= std::f64::consts::FRAC_PI_4
+            || lat0 <= -std::f64::consts::FRAC_PI_2
+            || lat1 >= std::f64::consts::FRAC_PI_2
+        {
             return off;
         }
         let dlon = (r.sin() / lat.cos()).min(1.0).asin();
@@ -560,7 +573,16 @@ impl Near {
 #[cfg(test)]
 fn cov(i: usize) {
     use crate::exec::leaf_geo::cov;
-    cov::bump([&cov::AGG_NUMS, &cov::AGG_COUNT, &cov::AGG_DIST, &cov::AGG_GRID, &cov::AGG_SLICES][i], 1);
+    cov::bump(
+        [
+            &cov::AGG_NUMS,
+            &cov::AGG_COUNT,
+            &cov::AGG_DIST,
+            &cov::AGG_GRID,
+            &cov::AGG_SLICES,
+        ][i],
+        1,
+    );
 }
 #[cfg(not(test))]
 #[inline(always)]
@@ -606,7 +628,11 @@ mod tests {
                 }
                 centroid_sums(&mut bulk, &pts);
                 for i in 0..4 {
-                    assert_eq!(one[i].to_bits(), bulk[i].to_bits(), "case {case} slot {i}: {one:?} {bulk:?}");
+                    assert_eq!(
+                        one[i].to_bits(),
+                        bulk[i].to_bits(),
+                        "case {case} slot {i}: {one:?} {bulk:?}"
+                    );
                 }
             }
         }

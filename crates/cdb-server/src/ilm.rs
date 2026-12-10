@@ -120,7 +120,9 @@ fn check_min_age(v: &J) -> EsResult<()> {
     Err(EsError::new(
         400,
         "illegal_argument_exception",
-        format!("failed to parse setting [min_age] with value [{text}] as a time value: unit is missing or unrecognized"),
+        format!(
+            "failed to parse setting [min_age] with value [{text}] as a time value: unit is missing or unrecognized"
+        ),
     ))
 }
 

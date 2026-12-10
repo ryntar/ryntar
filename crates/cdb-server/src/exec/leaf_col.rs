@@ -471,7 +471,9 @@ impl ColLeaf {
 
     /// Matches in the rows `w`, from the column blocks of the window and the `.mv` rows in it.
     fn window(&self, w: std::ops::Range<u32>) -> EsResult<RoaringBitmap> {
-        let Some(col) = &self.col else { return Ok(RoaringBitmap::new()) };
+        let Some(col) = &self.col else {
+            return Ok(RoaringBitmap::new());
+        };
         let (s, e) = (w.start, w.end.min(self.rows));
         if s >= e || self.ivs.is_empty() {
             return Ok(RoaringBitmap::new());
@@ -576,7 +578,9 @@ fn partial_rows_below(col: &Col, (lo, hi): (i64, i64), limit: u64) -> bool {
     let mut n = 0u64;
     for b in 0..col.blocks() {
         let m = col.block_meta(b);
-        let Some((a, z)) = block_keys(col.ty(), m) else { continue };
+        let Some((a, z)) = block_keys(col.ty(), m) else {
+            continue;
+        };
         if z < lo || a > hi {
             continue;
         }
@@ -602,7 +606,9 @@ impl Verifier for RunVerifier<'_> {
     /// lookup per row of a large `acc`.
     fn matches_of(&mut self, acc: &RoaringBitmap) -> EsResult<Option<RoaringBitmap>> {
         let mut out = acc.clone();
-        self.0.and_into(&mut out).map_err(|e| EsError::new(500, "exception", e))?;
+        self.0
+            .and_into(&mut out)
+            .map_err(|e| EsError::new(500, "exception", e))?;
         Ok(Some(out))
     }
 }
@@ -764,7 +770,9 @@ fn kw_stats(ctx: &ShardCtx, f: &FieldDef, v: &str) -> EsResult<(u64, u64, u64)> 
     let segs = ctx.stat_segments_of(f);
     let (mut df, mut dc, mut values) = (0u64, 0u64, 0u64);
     for st in segs.iter() {
-        let Some(col) = Col::open(&st.seg, f.col)? else { continue };
+        let Some(col) = Col::open(&st.seg, f.col)? else {
+            continue;
+        };
         if col.ty() != ColType::Keyword {
             continue;
         }

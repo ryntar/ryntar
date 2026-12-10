@@ -17,7 +17,10 @@ use std::cmp::Ordering;
 /// The first `limit` candidates of the sorted lists `lists` in `cand_cmp` order.
 pub(crate) fn merge(lists: Vec<Vec<Cand>>, specs: &[SortSpec], limit: usize) -> Vec<Cand> {
     // (a NaN score equals every score: the order is then the one the full sort happens to give)
-    let nan = lists.iter().flatten().any(|c| c.keys.iter().any(|k| matches!(k, SK::Score(s) if s.is_nan())));
+    let nan = lists
+        .iter()
+        .flatten()
+        .any(|c| c.keys.iter().any(|k| matches!(k, SK::Score(s) if s.is_nan())));
     let sorted = !nan
         && lists
             .iter()
@@ -97,7 +100,10 @@ mod tests {
             all.truncate(limit);
             let got = merge(lists, &specs, limit);
             let key = |c: &Cand| (c.shard_idx, c.doc);
-            assert_eq!(got.iter().map(key).collect::<Vec<_>>(), all.iter().map(key).collect::<Vec<_>>());
+            assert_eq!(
+                got.iter().map(key).collect::<Vec<_>>(),
+                all.iter().map(key).collect::<Vec<_>>()
+            );
         }
     }
 }

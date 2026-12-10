@@ -381,7 +381,9 @@ fn scan_with(text: &str, max_len: usize, quick: bool, mut emit: impl FnMut(usize
         // the scan looks at most a little past `max_len` characters ahead (4 bytes hold at least one character):
         // a longer token is cut to the buffer below anyway, and an unbounded scan of a long run of letters, redone
         // after every cut, would cost its length squared
-        let mut lim = text.len().min(i.saturating_add(max_len.saturating_add(16).saturating_mul(4)));
+        let mut lim = text
+            .len()
+            .min(i.saturating_add(max_len.saturating_add(16).saturating_mul(4)));
         while !text.is_char_boundary(lim) {
             lim -= 1;
         }
@@ -434,7 +436,10 @@ mod tests {
     fn long_run_is_cut_by_max_len() {
         let mut out = Vec::new();
         tokenize(&"a".repeat(1000), 255, &mut out);
-        assert_eq!(out.iter().map(|t| t.term.len()).collect::<Vec<_>>(), vec![255, 255, 255, 235]);
+        assert_eq!(
+            out.iter().map(|t| t.term.len()).collect::<Vec<_>>(),
+            vec![255, 255, 255, 235]
+        );
     }
 
     fn terms(s: &str) -> Vec<String> {
@@ -500,7 +505,9 @@ mod tests {
         };
         for round in 0..20_000 {
             let n = 1 + (next() % 12) as usize;
-            let text: String = (0..n).map(|_| pieces[(next() % pieces.len() as u64) as usize]).collect();
+            let text: String = (0..n)
+                .map(|_| pieces[(next() % pieces.len() as u64) as usize])
+                .collect();
             for max_len in [1, 2, 3, 255] {
                 let (mut a, mut b) = (Vec::new(), Vec::new());
                 scan_with(&text, max_len, true, |s, e, p| a.push((s, e, p)));

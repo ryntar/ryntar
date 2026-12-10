@@ -128,7 +128,6 @@ impl Kind {
             _ => json!({"type": self.es_type()}),
         }
     }
-
 }
 
 #[derive(Clone, Debug)]
@@ -208,9 +207,9 @@ impl Schema {
 
 const WORDS: &[&str] = &[
     "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet", "kilo", "lima",
-    "mike", "november", "oscar", "papa", "quebec", "romeo", "sierra", "tango", "uniform", "victor", "whiskey",
-    "xray", "yankee", "zulu", "red", "green", "blue", "black", "white", "river", "stone", "cloud", "night", "storm",
-    "the", "of", "and", "quick",
+    "mike", "november", "oscar", "papa", "quebec", "romeo", "sierra", "tango", "uniform", "victor", "whiskey", "xray",
+    "yankee", "zulu", "red", "green", "blue", "black", "white", "river", "stone", "cloud", "night", "storm", "the",
+    "of", "and", "quick",
 ];
 
 /// 2020-01-01T00:00:00Z in epoch milliseconds.
@@ -601,7 +600,11 @@ impl Gen {
     }
 
     fn field_of(&mut self, nested: bool, kinds: &[Kind]) -> Option<Field> {
-        let fs: Vec<Field> = self.fields(nested).into_iter().filter(|f| kinds.contains(&f.kind)).collect();
+        let fs: Vec<Field> = self
+            .fields(nested)
+            .into_iter()
+            .filter(|f| kinds.contains(&f.kind))
+            .collect();
         (!fs.is_empty()).then(|| self.r.pick(&fs).clone())
     }
 
@@ -611,7 +614,9 @@ impl Gen {
 
     /// Query text for `match`: words from the vocabulary, skewed like the documents.
     fn words(&mut self, n: u64) -> String {
-        let w: Vec<&str> = (0..n).map(|_| WORDS[self.r.skewed(WORDS.len() as u64) as usize]).collect();
+        let w: Vec<&str> = (0..n)
+            .map(|_| WORDS[self.r.skewed(WORDS.len() as u64) as usize])
+            .collect();
         w.join(" ")
     }
 
@@ -641,7 +646,11 @@ impl Gen {
         let (lo, hi) = match (&a, &b) {
             (J::Number(x), J::Number(y)) if x.as_f64() > y.as_f64() => (b, a),
             (J::String(x), J::String(y)) if f.kind == Kind::Ip => {
-                let key = |s: &str| s.split('.').map(|p| p.parse::<u32>().unwrap_or(0)).fold(0u64, |k, p| k * 256 + p as u64);
+                let key = |s: &str| {
+                    s.split('.')
+                        .map(|p| p.parse::<u32>().unwrap_or(0))
+                        .fold(0u64, |k, p| k * 256 + p as u64)
+                };
                 if key(x) > key(y) {
                     (b, a)
                 } else {
@@ -718,7 +727,11 @@ impl Gen {
                 }
                 1 | 2 => {
                     let Some(f) = self.field_of(nested, ALL) else { continue };
-                    let v = if f.kind == Kind::Text { json!(self.words(1)) } else { self.value(&f) };
+                    let v = if f.kind == Kind::Text {
+                        json!(self.words(1))
+                    } else {
+                        self.value(&f)
+                    };
                     return match self.boost() {
                         Some(b) => json!({"term": {f.name: {"value": v, "boost": b}}}),
                         None => json!({"term": {f.name: v}}),
@@ -728,7 +741,13 @@ impl Gen {
                     let Some(f) = self.field_of(nested, ALL) else { continue };
                     let n = self.r.range(1, 4);
                     let vs: Vec<J> = (0..n)
-                        .map(|_| if f.kind == Kind::Text { json!(self.words(1)) } else { self.value(&f) })
+                        .map(|_| {
+                            if f.kind == Kind::Text {
+                                json!(self.words(1))
+                            } else {
+                                self.value(&f)
+                            }
+                        })
                         .collect();
                     return json!({"terms": {f.name: vs}});
                 }
@@ -749,7 +768,9 @@ impl Gen {
                         Kind::ULong,
                         Kind::KwNorm,
                     ];
-                    let Some(f) = self.field_of(nested, &kinds) else { continue };
+                    let Some(f) = self.field_of(nested, &kinds) else {
+                        continue;
+                    };
                     let b = self.range_bounds(&f);
                     return json!({"range": {f.name: b}});
                 }
@@ -759,16 +780,21 @@ impl Gen {
                 }
                 7 if !nested => {
                     let n = self.r.range(1, 6);
-                    let ids: Vec<String> =
-                        (0..n).map(|_| format!("d{}", self.r.below(self.next_id + 10))).collect();
+                    let ids: Vec<String> = (0..n)
+                        .map(|_| format!("d{}", self.r.below(self.next_id + 10)))
+                        .collect();
                     return json!({"ids": {"values": ids}});
                 }
                 8 => {
-                    let Some(f) = self.field_of(nested, &[Kind::Keyword]) else { continue };
+                    let Some(f) = self.field_of(nested, &[Kind::Keyword]) else {
+                        continue;
+                    };
                     let p = format!("k{}", self.r.below(10));
                     return match self.r.below(6) {
                         0 => json!({"wildcard": {f.name: format!("{p}*{}", self.r.below(10))}}),
-                        1 => json!({"wildcard": {f.name: {"value": format!("K?{}*", self.r.below(10)), "case_insensitive": true}}}),
+                        1 => {
+                            json!({"wildcard": {f.name: {"value": format!("K?{}*", self.r.below(10)), "case_insensitive": true}}})
+                        }
                         2 => json!({"regexp": {f.name: format!("k[0-9]*{}", self.r.below(10))}}),
                         3 => json!({"match_bool_prefix": {f.name: p}}),
                         4 => json!({"prefix": {f.name: {"value": p.to_uppercase(), "case_insensitive": true}}}),
@@ -776,7 +802,9 @@ impl Gen {
                     };
                 }
                 9 | 10 => {
-                    let Some(f) = self.field_of(nested, &[Kind::Text, Kind::Keyword]) else { continue };
+                    let Some(f) = self.field_of(nested, &[Kind::Text, Kind::Keyword]) else {
+                        continue;
+                    };
                     let text = if f.kind == Kind::Text {
                         let n = self.r.range(1, 3) as u64;
                         self.words(n)
@@ -791,7 +819,9 @@ impl Gen {
                     };
                 }
                 11 => {
-                    let Some(f) = self.field_of(nested, &[Kind::Text]) else { continue };
+                    let Some(f) = self.field_of(nested, &[Kind::Text]) else {
+                        continue;
+                    };
                     let p = self.phrase();
                     return if self.r.chance(0.3) {
                         json!({"match_phrase": {f.name: {"query": p, "slop": self.r.range(1, 2)}}})
@@ -801,7 +831,9 @@ impl Gen {
                 }
                 12 => {
                     // a term on a columnar field with a value that may not exist
-                    let Some(f) = self.field_of(nested, COLUMNAR) else { continue };
+                    let Some(f) = self.field_of(nested, COLUMNAR) else {
+                        continue;
+                    };
                     let v = self.value(&f);
                     return json!({"term": {f.name: v}});
                 }
@@ -859,12 +891,20 @@ impl Gen {
                                 _ => json!(n.as_f64().unwrap_or(0.0) + 0.001),
                             }
                         }
-                        (Kind::Bool, J::Bool(b)) => json!(if self.r.chance(0.5) { b.to_string() } else { "false".into() }),
+                        (Kind::Bool, J::Bool(b)) => json!(if self.r.chance(0.5) {
+                            b.to_string()
+                        } else {
+                            "false".into()
+                        }),
                         (Kind::Ip, J::String(s)) => {
                             let p = s.rsplit_once('.').map(|x| x.0).unwrap_or("10.0.0");
                             json!(format!("{p}.0/{}", *self.r.pick(&[24, 26, 28, 30, 16])))
                         }
-                        (Kind::Date, J::String(s)) => json!(if self.r.chance(0.5) { s[..10].to_string() } else { s.clone() }),
+                        (Kind::Date, J::String(s)) => json!(if self.r.chance(0.5) {
+                            s[..10].to_string()
+                        } else {
+                            s.clone()
+                        }),
                         (Kind::KwNorm, J::String(s)) => json!(s.to_uppercase()),
                         (Kind::Keyword, _) if self.r.chance(0.3) => json!(self.r.below(5)),
                         _ => v,
@@ -914,7 +954,9 @@ impl Gen {
                 }
                 6 => {
                     // dates: math, rounding, formats, time zones
-                    let Some(f) = self.field_of(nested, &[Kind::Date]) else { continue };
+                    let Some(f) = self.field_of(nested, &[Kind::Date]) else {
+                        continue;
+                    };
                     let day = format!("202{}-0{}-1{}", self.r.below(3), 1 + self.r.below(9), self.r.below(9));
                     let mut o = Map::new();
                     match self.r.below(4) {
@@ -925,7 +967,10 @@ impl Gen {
                         1 => {
                             o.insert("gt".into(), json!(day.replace('-', "/")));
                             o.insert("format".into(), json!("yyyy/MM/dd"));
-                            o.insert("time_zone".into(), json!(*self.r.pick(&["+05:00", "-08:00", "Europe/Paris"])));
+                            o.insert(
+                                "time_zone".into(),
+                                json!(*self.r.pick(&["+05:00", "-08:00", "Europe/Paris"])),
+                            );
                         }
                         2 => {
                             o.insert("lte".into(), json!(format!("{day}||/y")));
@@ -938,7 +983,9 @@ impl Gen {
                     return json!({"range": {f.name: o}});
                 }
                 7 => {
-                    let Some(f) = self.field_of(nested, &[Kind::Bool]) else { continue };
+                    let Some(f) = self.field_of(nested, &[Kind::Bool]) else {
+                        continue;
+                    };
                     let (a, b) = (self.r.chance(0.5), self.r.chance(0.5));
                     return json!({"range": {f.name: {"gte": a, "lte": b}}});
                 }
@@ -987,7 +1034,9 @@ impl Gen {
                     return json!({"bool": {"filter": [a], "_name": "n"}});
                 }
                 _ => {
-                    let Some(f) = self.field_of(nested, &[Kind::Long, Kind::Integer, Kind::Short]) else { continue };
+                    let Some(f) = self.field_of(nested, &[Kind::Long, Kind::Integer, Kind::Short]) else {
+                        continue;
+                    };
                     // integer bounds at the extremes of the type
                     let v = *self.r.pick(&[i64::MAX, i64::MIN, 1 << 53, -(1 << 53) - 1]);
                     let op = *self.r.pick(&["gt", "gte", "lt", "lte"]);
@@ -1291,7 +1340,10 @@ impl Gen {
                     // a field no document has
                     let mut o = Map::new();
                     o.insert("order".into(), json!(order));
-                    o.insert("unmapped_type".into(), json!(*self.r.pick(&["long", "keyword", "date"])));
+                    o.insert(
+                        "unmapped_type".into(),
+                        json!(*self.r.pick(&["long", "keyword", "date"])),
+                    );
                     if self.r.chance(0.3) {
                         o.insert("missing".into(), json!(*self.r.pick(&["_first", "_last"])));
                     }
@@ -1300,8 +1352,13 @@ impl Gen {
                 _ => {
                     // low-cardinality fields more often: many ties for the next keys
                     let f = if self.r.chance(0.3) {
-                        let low: Vec<Field> =
-                            self.s.fields.iter().filter(|f| matches!(f.name.as_str(), "kw_low" | "flag" | "n_byte")).cloned().collect();
+                        let low: Vec<Field> = self
+                            .s
+                            .fields
+                            .iter()
+                            .filter(|f| matches!(f.name.as_str(), "kw_low" | "flag" | "n_byte"))
+                            .cloned()
+                            .collect();
                         if low.is_empty() {
                             None
                         } else {
@@ -1348,7 +1405,10 @@ impl Gen {
                                 if self.r.chance(0.5) {
                                     o.insert("format".into(), json!("strict_date_optional_time"));
                                 } else {
-                                    o.insert("numeric_type".into(), json!(*self.r.pick(&["date", "date_nanos", "long"])));
+                                    o.insert(
+                                        "numeric_type".into(),
+                                        json!(*self.r.pick(&["date", "date_nanos", "long"])),
+                                    );
                                 }
                             }
                             json!({name: o})
@@ -1356,7 +1416,10 @@ impl Gen {
                     }
                 }
             };
-            let name = key.as_object().and_then(|o| o.keys().next().cloned()).or_else(|| key.as_str().map(String::from));
+            let name = key
+                .as_object()
+                .and_then(|o| o.keys().next().cloned())
+                .or_else(|| key.as_str().map(String::from));
             let name = name.unwrap_or_default();
             if used.contains(&name) {
                 continue;
@@ -1369,20 +1432,44 @@ impl Gen {
 
     fn metric_agg(&mut self, nested: bool) -> Option<J> {
         let num = [Kind::Long, Kind::Integer, Kind::Double, Kind::Date];
-        let any = [Kind::Keyword, Kind::Long, Kind::Integer, Kind::Double, Kind::Date, Kind::Bool, Kind::Ip];
-        let typ = *self.r.pick(&["stats", "min", "max", "sum", "avg", "value_count", "cardinality"]);
-        let kinds: &[Kind] = if matches!(typ, "value_count" | "cardinality") { &any } else { &num };
+        let any = [
+            Kind::Keyword,
+            Kind::Long,
+            Kind::Integer,
+            Kind::Double,
+            Kind::Date,
+            Kind::Bool,
+            Kind::Ip,
+        ];
+        let typ = *self
+            .r
+            .pick(&["stats", "min", "max", "sum", "avg", "value_count", "cardinality"]);
+        let kinds: &[Kind] = if matches!(typ, "value_count" | "cardinality") {
+            &any
+        } else {
+            &num
+        };
         let f = self.field_of(nested, kinds)?;
         Some(json!({typ: {"field": f.name}}))
     }
 
     /// One aggregation; bucket aggregations get one level of sub-aggregations when `sub` is set.
     fn gen_agg(&mut self, nested: bool, sub: bool) -> J {
-        let term_kinds = [Kind::Keyword, Kind::Long, Kind::Integer, Kind::Double, Kind::Bool, Kind::Ip, Kind::Date];
+        let term_kinds = [
+            Kind::Keyword,
+            Kind::Long,
+            Kind::Integer,
+            Kind::Double,
+            Kind::Bool,
+            Kind::Ip,
+            Kind::Date,
+        ];
         for _ in 0..20 {
             let mut agg = match self.r.below(10) {
                 0 | 1 => {
-                    let Some(f) = self.field_of(nested, &term_kinds) else { continue };
+                    let Some(f) = self.field_of(nested, &term_kinds) else {
+                        continue;
+                    };
                     let mut t = Map::new();
                     t.insert("field".into(), json!(f.name));
                     if self.r.chance(0.6) {
@@ -1402,7 +1489,9 @@ impl Gen {
                     }
                     // patterns with a literal start narrow the dictionary codes block mode counts
                     if f.kind == Kind::Keyword && self.r.chance(0.2) {
-                        let p = *self.r.pick(&["k1.*", "k1[0-4]?", "k2.*", "k.*", "k3|k4", "zz.*", "k1", "k\\.*"]);
+                        let p = *self
+                            .r
+                            .pick(&["k1.*", "k1[0-4]?", "k2.*", "k.*", "k3|k4", "zz.*", "k1", "k\\.*"]);
                         t.insert("include".into(), json!(p));
                         if self.r.chance(0.3) {
                             t.insert("exclude".into(), json!(*self.r.pick(&["k1", "k12.*"])));
@@ -1411,11 +1500,16 @@ impl Gen {
                     json!({"terms": t})
                 }
                 2 => {
-                    let Some(f) = self.field_of(nested, &[Kind::Date]) else { continue };
+                    let Some(f) = self.field_of(nested, &[Kind::Date]) else {
+                        continue;
+                    };
                     let mut h = Map::new();
                     h.insert("field".into(), json!(f.name));
                     if self.r.chance(0.5) {
-                        h.insert("fixed_interval".into(), json!(*self.r.pick(&["7d", "30d", "90d", "720h"])));
+                        h.insert(
+                            "fixed_interval".into(),
+                            json!(*self.r.pick(&["7d", "30d", "90d", "720h"])),
+                        );
                     } else {
                         h.insert(
                             "calendar_interval".into(),
@@ -1428,7 +1522,9 @@ impl Gen {
                     json!({"date_histogram": h})
                 }
                 3 => {
-                    let Some(f) = self.field_of(nested, &[Kind::Long, Kind::Integer, Kind::Double]) else { continue };
+                    let Some(f) = self.field_of(nested, &[Kind::Long, Kind::Integer, Kind::Double]) else {
+                        continue;
+                    };
                     let interval = match f.name.as_str() {
                         "n_big" => json!(250_000_000_000i64),
                         "price" => json!(*self.r.pick(&[10.0, 25.5, 50.0])),
@@ -1444,7 +1540,9 @@ impl Gen {
                 }
                 4 => {
                     let kinds = [Kind::Long, Kind::Integer, Kind::Double, Kind::Date];
-                    let Some(f) = self.field_of(nested, &kinds) else { continue };
+                    let Some(f) = self.field_of(nested, &kinds) else {
+                        continue;
+                    };
                     let b = self.range_bounds(&f);
                     let (lo, hi) = (
                         b.get("gte").or(b.get("gt")).cloned(),
@@ -1513,27 +1611,48 @@ impl Gen {
     /// counts block mode takes from the value index (plan task 5.2).
     fn gen_range_histo(&mut self) -> (Option<J>, J) {
         let day = 86_400_000i64;
-        let (field, date) = *self.r.pick(&[("seq", true), ("seq", true), ("ts", true), ("seq_n", false), ("n_int", false)]);
+        let (field, date) = *self.r.pick(&[
+            ("seq", true),
+            ("seq", true),
+            ("ts", true),
+            ("seq_n", false),
+            ("n_int", false),
+        ]);
         let mut h = Map::new();
         h.insert("field".into(), json!(field));
         let range = if date {
-            let (from, span) = if field == "seq" { (BASE_MS + 39 * day, 18) } else { (BASE_MS, 3 * 365) };
+            let (from, span) = if field == "seq" {
+                (BASE_MS + 39 * day, 18)
+            } else {
+                (BASE_MS, 3 * 365)
+            };
             let a = from + self.r.below(span) as i64 * day + self.r.below(24) as i64 * 3_600_000;
             let z = a + self.r.range(1, span as i64 / 2 + 2) * day;
             // `ts` spans years: no hourly buckets there
             let hourly = field == "seq";
             if self.r.chance(0.5) {
-                let units: &[&str] = if hourly { &["hour", "day", "week"] } else { &["day", "week", "month"] };
+                let units: &[&str] = if hourly {
+                    &["hour", "day", "week"]
+                } else {
+                    &["day", "week", "month"]
+                };
                 h.insert("calendar_interval".into(), json!(*self.r.pick(units)));
             } else {
-                let units: &[&str] = if hourly { &["1h", "90m", "1d"] } else { &["1d", "3d", "30d"] };
+                let units: &[&str] = if hourly {
+                    &["1h", "90m", "1d"]
+                } else {
+                    &["1d", "3d", "30d"]
+                };
                 h.insert("fixed_interval".into(), json!(*self.r.pick(units)));
                 if self.r.chance(0.3) {
                     h.insert("offset".into(), json!("+1h"));
                 }
             }
             if self.r.chance(0.3) {
-                h.insert("time_zone".into(), json!(*self.r.pick(&["+05:30", "America/New_York", "Australia/Lord_Howe"])));
+                h.insert(
+                    "time_zone".into(),
+                    json!(*self.r.pick(&["+05:30", "America/New_York", "Australia/Lord_Howe"])),
+                );
             }
             let bound = if self.r.chance(0.5) { "lt" } else { "lte" };
             json!({"range": {field: {"gte": iso(a), bound: iso(z)}}})
@@ -1580,10 +1699,19 @@ impl Gen {
         if self.r.chance(0.15) {
             h.insert("buckets".into(), json!(self.r.range(1, 40)));
             if self.r.chance(0.3) {
-                h.insert("minimum_interval".into(), json!(*self.r.pick(&["minute", "hour", "day", "month"])));
+                h.insert(
+                    "minimum_interval".into(),
+                    json!(*self.r.pick(&["minute", "hour", "day", "month"])),
+                );
             }
             if self.r.chance(0.4) {
-                let z = *self.r.pick(&["+05:30", "-08:00", "Europe/Berlin", "America/New_York", "Australia/Lord_Howe"]);
+                let z = *self.r.pick(&[
+                    "+05:30",
+                    "-08:00",
+                    "Europe/Berlin",
+                    "America/New_York",
+                    "Australia/Lord_Howe",
+                ]);
                 h.insert("time_zone".into(), json!(z));
             }
             if self.r.chance(0.2) {
@@ -1591,7 +1719,11 @@ impl Gen {
             }
             return json!({"auto_date_histogram": h});
         }
-        let fixed: &[&str] = if narrow { &["1h", "90m", "6h", "1d", "7d"] } else { &["7d", "30d", "90d", "720h", "1d"] };
+        let fixed: &[&str] = if narrow {
+            &["1h", "90m", "6h", "1d", "7d"]
+        } else {
+            &["7d", "30d", "90d", "720h", "1d"]
+        };
         let calendar: &[&str] = if narrow {
             &["hour", "day", "week", "month", "1h", "1d"]
         } else {
@@ -1606,7 +1738,14 @@ impl Gen {
             h.insert("calendar_interval".into(), json!(*self.r.pick(calendar)));
         }
         if self.r.chance(0.4) {
-            let z = *self.r.pick(&["+05:30", "-08:00", "Europe/Berlin", "America/New_York", "Australia/Lord_Howe", "UTC"]);
+            let z = *self.r.pick(&[
+                "+05:30",
+                "-08:00",
+                "Europe/Berlin",
+                "America/New_York",
+                "Australia/Lord_Howe",
+                "UTC",
+            ]);
             h.insert("time_zone".into(), json!(z));
         }
         if self.r.chance(0.2) {
@@ -1617,9 +1756,27 @@ impl Gen {
 
     /// A leaf of the block-mode shapes: the metrics (some with `missing`), cardinality, value_count.
     fn block_metric(&mut self, nested: bool) -> Option<J> {
-        let nums = [Kind::Long, Kind::Integer, Kind::Double, Kind::Date, Kind::Float, Kind::Short, Kind::Scaled];
-        let any = [Kind::Keyword, Kind::Long, Kind::Integer, Kind::Double, Kind::Date, Kind::Bool, Kind::Ip];
-        let typ = *self.r.pick(&["stats", "min", "max", "sum", "sum", "avg", "value_count", "cardinality"]);
+        let nums = [
+            Kind::Long,
+            Kind::Integer,
+            Kind::Double,
+            Kind::Date,
+            Kind::Float,
+            Kind::Short,
+            Kind::Scaled,
+        ];
+        let any = [
+            Kind::Keyword,
+            Kind::Long,
+            Kind::Integer,
+            Kind::Double,
+            Kind::Date,
+            Kind::Bool,
+            Kind::Ip,
+        ];
+        let typ = *self
+            .r
+            .pick(&["stats", "min", "max", "sum", "sum", "avg", "value_count", "cardinality"]);
         let f = if matches!(typ, "value_count" | "cardinality") {
             self.field_of(nested, &any)?
         } else {
@@ -1638,13 +1795,24 @@ impl Gen {
         for _ in 0..20 {
             let mut agg = match self.r.below(9) {
                 0..=2 => {
-                    let Some(f) = self.field_of(nested, &[Kind::Date]) else { continue };
+                    let Some(f) = self.field_of(nested, &[Kind::Date]) else {
+                        continue;
+                    };
                     self.date_histo(&f)
                 }
                 3 | 4 => {
-                    let kinds =
-                        [Kind::Keyword, Kind::Long, Kind::Integer, Kind::Double, Kind::Bool, Kind::Date, Kind::Short];
-                    let Some(f) = self.field_of(nested, &kinds) else { continue };
+                    let kinds = [
+                        Kind::Keyword,
+                        Kind::Long,
+                        Kind::Integer,
+                        Kind::Double,
+                        Kind::Bool,
+                        Kind::Date,
+                        Kind::Short,
+                    ];
+                    let Some(f) = self.field_of(nested, &kinds) else {
+                        continue;
+                    };
                     let mut t = Map::new();
                     t.insert("field".into(), json!(f.name));
                     t.insert("size".into(), json!(self.r.range(1, 30)));
@@ -1670,8 +1838,7 @@ impl Gen {
                     json!({"terms": t})
                 }
                 5 => {
-                    let Some(f) = self.field_of(nested, &[Kind::Long, Kind::Integer, Kind::Double, Kind::Float])
-                    else {
+                    let Some(f) = self.field_of(nested, &[Kind::Long, Kind::Integer, Kind::Double, Kind::Float]) else {
                         continue;
                     };
                     let interval = match f.name.as_str() {
@@ -1691,7 +1858,9 @@ impl Gen {
                 }
                 6 => {
                     let kinds = [Kind::Long, Kind::Integer, Kind::Double, Kind::Date];
-                    let Some(f) = self.field_of(nested, &kinds) else { continue };
+                    let Some(f) = self.field_of(nested, &kinds) else {
+                        continue;
+                    };
                     let b = self.range_bounds(&f);
                     let lo = b.get("gte").or(b.get("gt")).cloned();
                     let hi = b.get("lte").or(b.get("lt")).cloned();
@@ -1806,7 +1975,11 @@ impl Gen {
             b.insert("docvalue_fields".into(), J::Array(dv));
         }
         if !all.is_empty() && self.r.chance(0.4) {
-            let f = if self.r.chance(0.3) { json!("*") } else { json!(self.r.pick(&all).clone()) };
+            let f = if self.r.chance(0.3) {
+                json!("*")
+            } else {
+                json!(self.r.pick(&all).clone())
+            };
             b.insert("fields".into(), json!([f]));
         }
         match self.r.below(6) {
@@ -1840,7 +2013,9 @@ impl Gen {
 
     /// A text leaf in query context.
     fn gen_text_leaf(&mut self) -> J {
-        let Some(f) = self.field_of(false, &[Kind::Text]) else { return json!({"match_all": {}}) };
+        let Some(f) = self.field_of(false, &[Kind::Text]) else {
+            return json!({"match_all": {}});
+        };
         let name = f.name.clone();
         let boost = self.boost();
         let mut q = match self.r.below(12) {
@@ -1866,7 +2041,12 @@ impl Gen {
             }
             9 => {
                 let ty = *self.r.pick(&["best_fields", "most_fields", "phrase"]);
-                let fields: Vec<String> = self.fields(false).into_iter().filter(|f| f.kind == Kind::Text).map(|f| f.name).collect();
+                let fields: Vec<String> = self
+                    .fields(false)
+                    .into_iter()
+                    .filter(|f| f.kind == Kind::Text)
+                    .map(|f| f.name)
+                    .collect();
                 json!({"multi_match": {"query": self.words(2), "fields": fields, "type": ty}})
             }
             10 => json!({"match": {name.clone(): self.words(1)}}),
@@ -1876,7 +2056,11 @@ impl Gen {
             }
         };
         if let Some(b) = boost {
-            if let Some(o) = q.as_object_mut().and_then(|o| o.values_mut().next()).and_then(|v| v.as_object_mut()) {
+            if let Some(o) = q
+                .as_object_mut()
+                .and_then(|o| o.values_mut().next())
+                .and_then(|v| v.as_object_mut())
+            {
                 if let Some(inner) = o.values_mut().next().and_then(|v| v.as_object_mut()) {
                     inner.insert("boost".into(), b);
                 } else if o.contains_key("query") {
@@ -1964,7 +2148,10 @@ impl Gen {
                 b.insert("track_total_hits".into(), json!(false));
             }
             2 | 3 => {
-                b.insert("track_total_hits".into(), json!(*self.r.pick(&[1, 5, 10, 50, 100, 500])));
+                b.insert(
+                    "track_total_hits".into(),
+                    json!(*self.r.pick(&[1, 5, 10, 50, 100, 500])),
+                );
             }
             _ => {}
         }
@@ -2196,7 +2383,12 @@ pub(crate) fn http(s: &Server, method: &str, path_q: &str, body: &[u8]) -> (u16,
 
 /// Creates the index of the schema and runs the load.
 pub(crate) fn load(s: &Server, schema: &Schema, steps: &[Step]) {
-    let (st, r) = http(s, "PUT", &format!("/{INDEX}"), schema.create_body().to_string().as_bytes());
+    let (st, r) = http(
+        s,
+        "PUT",
+        &format!("/{INDEX}"),
+        schema.create_body().to_string().as_bytes(),
+    );
     assert_eq!(st, 200, "create index: {r}");
     for step in steps {
         let (st, r) = match step {
@@ -2236,9 +2428,19 @@ fn scroll_pages(s: &Server, legacy: bool, path: &str, body: &J, pages: usize) ->
             let done = r.0 != 200 || r.1["hits"]["hits"].as_array().is_none_or(|h| h.is_empty());
             out.push(r);
             let Some(id) = id.filter(|_| !done) else { break };
-            r = http(s, "POST", "/_search/scroll", json!({"scroll": "1m", "scroll_id": id}).to_string().as_bytes());
+            r = http(
+                s,
+                "POST",
+                "/_search/scroll",
+                json!({"scroll": "1m", "scroll_id": id}).to_string().as_bytes(),
+            );
             if out.len() == pages {
-                let _ = http(s, "DELETE", "/_search/scroll", json!({"scroll_id": id}).to_string().as_bytes());
+                let _ = http(
+                    s,
+                    "DELETE",
+                    "/_search/scroll",
+                    json!({"scroll_id": id}).to_string().as_bytes(),
+                );
             }
         }
         out
@@ -2254,7 +2456,13 @@ fn by_query(s: &Server, legacy: bool, path: &str, body: &J) -> (u16, J) {
 /// The first difference between two JSON values as `path: left != right`; numbers are compared by their exact
 /// textual form (bit-exact for floats, `-0.0` differs from `0.0`), object keys including their order.
 pub(crate) fn first_diff(a: &J, b: &J, path: &str) -> Option<String> {
-    let here = || if path.is_empty() { "$".to_string() } else { path.to_string() };
+    let here = || {
+        if path.is_empty() {
+            "$".to_string()
+        } else {
+            path.to_string()
+        }
+    };
     let short = |v: &J| {
         let s = v.to_string();
         if s.chars().count() > 300 {
@@ -2442,14 +2650,21 @@ fn run_gen(mut g: Gen, seed: u64, requests: u64, max_docs: u64, stats: &mut Stat
     let s = server_on(storage.clone());
     // extended seeds: small column blocks (block statistics, several blocks per segment) on some, and some
     // segments without their value indexes (the fallbacks)
-    let block = if ext { [0u32, 0, 16, 64, 256][(seed % 5) as usize] } else { 0 };
+    let block = if ext {
+        [0u32, 0, 16, 64, 256][(seed % 5) as usize]
+    } else {
+        0
+    };
     let key = Arc::as_ptr(&storage) as *const () as usize;
     if block > 0 {
         crate::index::TEST_BLOCK_ROWS.lock().expect("lock").push((key, block));
     }
     load(&s, &schema, &steps);
     if block > 0 {
-        crate::index::TEST_BLOCK_ROWS.lock().expect("lock").retain(|(k, _)| *k != key);
+        crate::index::TEST_BLOCK_ROWS
+            .lock()
+            .expect("lock")
+            .retain(|(k, _)| *k != key);
     }
     let stripped = if ext && seed % 3 == 1 { strip_vix(&s, seed) } else { 0 };
     // an alias whose filter every search through it applies
@@ -2477,7 +2692,11 @@ fn run_gen(mut g: Gen, seed: u64, requests: u64, max_docs: u64, stats: &mut Stat
     };
     for _ in 0..requests {
         let req = g.gen_request();
-        let target = if alias_filter.is_some() && g.r.chance(0.3) { "fa" } else { INDEX };
+        let target = if alias_filter.is_some() && g.r.chance(0.3) {
+            "fa"
+        } else {
+            INDEX
+        };
         let (a, b) = run_both_at(&s, &format!("/{target}/_search"), &req.body);
         if let Err(d) = assert_same(&a, &b) {
             panic!("{}", fail(&req.body, format!("{target}: {d}")));
@@ -2502,7 +2721,14 @@ fn run_gen(mut g: Gen, seed: u64, requests: u64, max_docs: u64, stats: &mut Stat
                 body["query"] = q.clone();
             }
             // the fetch options of the request, and some pages large enough for a parallel fetch
-            for k in ["docvalue_fields", "fields", "_source", "stored_fields", "version", "seq_no_primary_term"] {
+            for k in [
+                "docvalue_fields",
+                "fields",
+                "_source",
+                "stored_fields",
+                "version",
+                "seq_no_primary_term",
+            ] {
                 if let Some(v) = req.body.get(k) {
                     body[k] = v.clone();
                 }
@@ -2540,8 +2766,12 @@ fn run_gen(mut g: Gen, seed: u64, requests: u64, max_docs: u64, stats: &mut Stat
             continue;
         }
         // the next page of the same request, after the last hit of this one
-        let Some(last) = a.1["hits"]["hits"].as_array().and_then(|h| h.last()) else { continue };
-        let Some(mut after) = last.get("sort").cloned() else { continue };
+        let Some(last) = a.1["hits"]["hits"].as_array().and_then(|h| h.last()) else {
+            continue;
+        };
+        let Some(mut after) = last.get("sort").cloned() else {
+            continue;
+        };
         if ext && g.r.chance(0.3) {
             // values of other JSON types than the hits print: numbers as strings, strings of digits as numbers
             if let Some(a) = after.as_array_mut() {
@@ -2586,8 +2816,24 @@ const GEO_LATS: &[f64] = &[
     90.0, -90.0, 0.0, 45.0, -45.0, 22.5, 48.0, 49.0, 55.0, 60.0, 61.0, 48.75, 48.95, 89.999999, -89.5, 11.25,
 ];
 const GEO_LONS: &[f64] = &[
-    180.0, -180.0, 0.0, 179.999999, -179.999999, 7.0, -0.1, 5.0, 15.0, 14.0, 2.2, 2.4, 11.25, 22.5, 90.0, -90.0,
-    -7.0, 45.0,
+    180.0,
+    -180.0,
+    0.0,
+    179.999999,
+    -179.999999,
+    7.0,
+    -0.1,
+    5.0,
+    15.0,
+    14.0,
+    2.2,
+    2.4,
+    11.25,
+    22.5,
+    90.0,
+    -90.0,
+    -7.0,
+    45.0,
 ];
 
 impl GeoGen {
@@ -2619,7 +2865,10 @@ impl GeoGen {
                 ((lat * 1e6).round() / 1e6, (lon * 1e6).round() / 1e6)
             }
             4 | 5 => (*self.r.pick(GEO_LATS), *self.r.pick(GEO_LONS)),
-            6 => (self.r.range(-360, 360) as f64 / 4.0, self.r.range(-720, 720) as f64 / 4.0),
+            6 => (
+                self.r.range(-360, 360) as f64 / 4.0,
+                self.r.range(-720, 720) as f64 / 4.0,
+            ),
             7 if !self.pts.is_empty() => *self.r.pick(&self.pts.clone()),
             _ => (
                 ((self.unit() * 180.0 - 90.0) * 1e7).round() / 1e7,
@@ -2669,10 +2918,14 @@ impl GeoGen {
             let v = if self.r.chance(0.3) {
                 // (an empty array is rejected by the server: see the progress notes)
                 let n = self.r.range(1, 3);
-                J::Array((0..n).map(|_| {
-                    let p = self.point();
-                    self.point_json(p)
-                }).collect())
+                J::Array(
+                    (0..n)
+                        .map(|_| {
+                            let p = self.point();
+                            self.point_json(p)
+                        })
+                        .collect(),
+                )
             } else {
                 let p = self.point();
                 self.point_json(p)
@@ -2742,7 +2995,10 @@ impl GeoGen {
             .iter()
             .map(|a| {
                 let r = rad * (0.4 + 0.6 * self.unit());
-                ((c.0 + r * a.cos()).clamp(-180.0, 180.0), (c.1 + r * a.sin()).clamp(-90.0, 90.0))
+                (
+                    (c.0 + r * a.cos()).clamp(-180.0, 180.0),
+                    (c.1 + r * a.sin()).clamp(-90.0, 90.0),
+                )
             })
             .collect();
         // vertices on document points or on special values
@@ -2766,13 +3022,17 @@ impl GeoGen {
         let c = (c.1, c.0);
         let rad = *self.r.pick(&[0.001, 0.5, 5.0, 20.0, 60.0]);
         match self.r.below(9) {
-            0 => json!({"type": "multipolygon", "coordinates": [[self.ring(c, rad)], [self.ring((c.0 / 2.0, c.1 / 2.0), rad)]]}),
+            0 => {
+                json!({"type": "multipolygon", "coordinates": [[self.ring(c, rad)], [self.ring((c.0 / 2.0, c.1 / 2.0), rad)]]})
+            }
             1 => {
                 let outer = self.ring(c, rad);
                 let hole = self.ring(c, rad * 0.3);
                 json!({"type": "polygon", "coordinates": [outer, hole]})
             }
-            2 => json!({"type": "envelope", "coordinates": [[c.0 - rad, c.1 + rad / 2.0], [c.0 + rad, c.1 - rad / 2.0]]}),
+            2 => {
+                json!({"type": "envelope", "coordinates": [[c.0 - rad, c.1 + rad / 2.0], [c.0 + rad, c.1 - rad / 2.0]]})
+            }
             3 => json!({"type": "point", "coordinates": [c.0, c.1]}),
             4 => {
                 let to = self.some_point();
@@ -2782,7 +3042,17 @@ impl GeoGen {
                 let from = (c.1, c.0);
                 json!({"type": "circle", "radius": self.distance(from), "coordinates": [c.0, c.1]})
             }
-            6 => json!(format!("POLYGON (({} {}, {} {}, {} {}, {} {}))", c.0, c.1, c.0 + rad, c.1, c.0, c.1 + rad / 2.0, c.0, c.1)),
+            6 => json!(format!(
+                "POLYGON (({} {}, {} {}, {} {}, {} {}))",
+                c.0,
+                c.1,
+                c.0 + rad,
+                c.1,
+                c.0,
+                c.1 + rad / 2.0,
+                c.0,
+                c.1
+            )),
             _ => json!({"type": "polygon", "coordinates": [self.ring(c, rad)]}),
         }
     }
@@ -2793,7 +3063,11 @@ impl GeoGen {
             0 => {
                 let (a, b) = (self.some_point(), self.some_point());
                 let (top, bottom) = (a.0.max(b.0), a.0.min(b.0));
-                let (left, right) = if self.r.chance(0.7) { (a.1.min(b.1), a.1.max(b.1)) } else { (a.1.max(b.1), a.1.min(b.1)) };
+                let (left, right) = if self.r.chance(0.7) {
+                    (a.1.min(b.1), a.1.max(b.1))
+                } else {
+                    (a.1.max(b.1), a.1.min(b.1))
+                };
                 json!({"geo_bounding_box": {f: {"top_left": {"lat": top, "lon": left}, "bottom_right": {"lat": bottom, "lon": right}}}})
             }
             1 | 2 => {
@@ -2807,7 +3081,9 @@ impl GeoGen {
                 json!({"geo_distance": q})
             }
             3 | 4 => {
-                let rel = *self.r.pick(&["intersects", "intersects", "within", "disjoint", "contains"]);
+                let rel = *self
+                    .r
+                    .pick(&["intersects", "intersects", "within", "disjoint", "contains"]);
                 json!({"geo_shape": {f: {"shape": self.shape(), "relation": rel}}})
             }
             _ => {
@@ -2884,7 +3160,11 @@ impl GeoGen {
             }
             _ => json!({"geohex_grid": {"field": f, "precision": self.r.range(0, 3)}}),
         };
-        if self.r.chance(0.2) && a.get("geo_centroid").is_none() && a.get("value_count").is_none() && a.get("geo_bounds").is_none() {
+        if self.r.chance(0.2)
+            && a.get("geo_centroid").is_none()
+            && a.get("value_count").is_none()
+            && a.get("geo_bounds").is_none()
+        {
             a["aggs"] = json!({"c": {"geo_centroid": {"field": "loc"}}, "v": {"value_count": {"field": "loc2"}}});
         }
         a
@@ -2957,7 +3237,9 @@ impl GeoGen {
 
 /// Deletes the geo indexes of every other segment (by `seed`): those segments read the columns.
 fn strip_gix(s: &Server, seed: u64) -> u64 {
-    let Ok(Some(index)) = s.cat().write_index(INDEX) else { return 0 };
+    let Ok(Some(index)) = s.cat().write_index(INDEX) else {
+        return 0;
+    };
     let mut n = 0;
     let mut i = seed;
     for sh in &index.shards {
@@ -3006,16 +3288,24 @@ pub(crate) fn run_seed_geo(seed: u64, requests: u64, stats: &mut Stats) {
         assert_ne!(r["errors"], json!(true), "bulk errors: {r}");
     }
     if block > 0 {
-        crate::index::TEST_BLOCK_ROWS.lock().expect("lock").retain(|(k, _)| *k != key);
+        crate::index::TEST_BLOCK_ROWS
+            .lock()
+            .expect("lock")
+            .retain(|(k, _)| *k != key);
     }
     let stripped = if seed % 3 == 1 { strip_gix(&s, seed) } else { 0 };
     let (_, c) = http(&s, "GET", &format!("/{INDEX}/_count"), b"");
-    eprintln!("oracle geo seed {seed}: {} live docs, {stripped} segments without geo indexes", c["count"]);
+    eprintln!(
+        "oracle geo seed {seed}: {} live docs, {stripped} segments without geo indexes",
+        c["count"]
+    );
     for _ in 0..requests {
         let body = g.request();
         let (a, b) = run_both(&s, &body);
         if let Err(d) = assert_same(&a, &b) {
-            panic!("oracle mismatch\n  geo seed: {seed}\n  mapping: {mapping}\n  request: {body}\n  first difference: {d}");
+            panic!(
+                "oracle mismatch\n  geo seed: {seed}\n  mapping: {mapping}\n  request: {body}\n  first difference: {d}"
+            );
         }
         stats.record(&body, false, &a);
     }
@@ -3024,7 +3314,9 @@ pub(crate) fn run_seed_geo(seed: u64, requests: u64, stats: &mut Stats) {
 /// Deletes the value indexes of every other segment of the index (by `seed`): those segments run on the
 /// fallbacks. The number of segments stripped.
 fn strip_vix(s: &Server, seed: u64) -> u64 {
-    let Ok(Some(index)) = s.cat().write_index(INDEX) else { return 0 };
+    let Ok(Some(index)) = s.cat().write_index(INDEX) else {
+        return 0;
+    };
     let mut n = 0;
     let mut i = seed;
     for sh in &index.shards {
@@ -3054,7 +3346,9 @@ fn strip_vix(s: &Server, seed: u64) -> u64 {
 /// after it by `search_after`, both executors on the same point in time.
 fn pit_round(s: &Server, g: &mut Gen, req: &J, fail: &dyn Fn(&J, String) -> String, stats: &mut Stats) {
     let (st, r) = http(s, "POST", &format!("/{INDEX}/_pit?keep_alive=1m"), b"");
-    let Some(id) = r["id"].as_str().map(String::from).filter(|_| st == 200) else { return };
+    let Some(id) = r["id"].as_str().map(String::from).filter(|_| st == 200) else {
+        return;
+    };
     let mut body = json!({"size": g.r.range(1, 40), "pit": {"id": id}});
     if let Some(q) = req.get("query") {
         body["query"] = q.clone();
@@ -3076,7 +3370,11 @@ fn pit_round(s: &Server, g: &mut Gen, req: &J, fail: &dyn Fn(&J, String) -> Stri
             panic!("{}", fail(&body, format!("pit: {d}")));
         }
         stats.pits += 1;
-        let Some(after) = a.1["hits"]["hits"].as_array().and_then(|h| h.last()).and_then(|h| h.get("sort")).cloned()
+        let Some(after) = a.1["hits"]["hits"]
+            .as_array()
+            .and_then(|h| h.last())
+            .and_then(|h| h.get("sort"))
+            .cloned()
         else {
             break;
         };
@@ -3087,7 +3385,13 @@ fn pit_round(s: &Server, g: &mut Gen, req: &J, fail: &dyn Fn(&J, String) -> Stri
 
 /// `_delete_by_query` and `_update_by_query` on two servers loaded alike, one per executor: the responses must
 /// be equal, and so must the indexes after them (searched both ways on each server).
-fn by_query_round(g: &mut Gen, schema: &Schema, steps: &[Step], fail: &dyn Fn(&J, String) -> String, stats: &mut Stats) {
+fn by_query_round(
+    g: &mut Gen,
+    schema: &Schema,
+    steps: &[Step],
+    fail: &dyn Fn(&J, String) -> String,
+    stats: &mut Stats,
+) {
     let (a, b) = (server(), server());
     load(&a, schema, steps);
     load(&b, schema, steps);
@@ -3158,9 +3462,18 @@ mod tests {
         eprintln!("{}", crate::exec::topk::cov::report());
         eprintln!("{}", crate::aggs::block_cov_report());
         eprintln!("{}", crate::exec::leaf_geo::cov::report());
-        assert!(stats.ok * 100 >= stats.requests * 95, "too many failing requests\n{report}");
-        assert!(stats.nonempty_hits * 100 >= stats.want_hits * 50, "too few hits\n{report}");
-        assert!(stats.nonzero_total * 100 >= stats.ok * 40, "too many zero totals\n{report}");
+        assert!(
+            stats.ok * 100 >= stats.requests * 95,
+            "too many failing requests\n{report}"
+        );
+        assert!(
+            stats.nonempty_hits * 100 >= stats.want_hits * 50,
+            "too few hits\n{report}"
+        );
+        assert!(
+            stats.nonzero_total * 100 >= stats.ok * 40,
+            "too many zero totals\n{report}"
+        );
         let unexpected: Vec<&String> = stats.errors.keys().filter(|k| k.starts_with('5')).collect();
         assert!(unexpected.is_empty(), "server errors\n{report}");
     }
@@ -3202,7 +3515,10 @@ mod tests {
     fn oracle_geo() {
         let (a, b) = std::env::var("ORACLE_GEO_SEEDS")
             .ok()
-            .and_then(|v| v.split_once("..").and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))))
+            .and_then(|v| {
+                v.split_once("..")
+                    .and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))
+            })
             .unwrap_or((20u64, 26u64));
         let mut stats = Stats::default();
         for seed in a..b {
@@ -3228,7 +3544,10 @@ mod tests {
             }
         };
         assert!(!seeds.is_empty(), "ORACLE_SEEDS has no seed");
-        let total: u64 = std::env::var("ORACLE_REQUESTS").ok().and_then(|v| v.parse().ok()).unwrap_or(10_000);
+        let total: u64 = std::env::var("ORACLE_REQUESTS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(10_000);
         eprintln!("oracle_long: seeds {seeds:?}, {total} requests");
         let mut stats = Stats::default();
         for (i, &seed) in seeds.iter().enumerate() {
@@ -3285,7 +3604,9 @@ mod tests {
         let mut doc = |rng: &mut Rng, i: u64| {
             let items: Vec<J> = (0..rng.below(4))
                 .map(|j| {
-                    let sub: Vec<J> = (0..rng.below(3)).map(|x| json!({"w": format!("w{}", (x + j) % 3)})).collect();
+                    let sub: Vec<J> = (0..rng.below(3))
+                        .map(|x| json!({"w": format!("w{}", (x + j) % 3)}))
+                        .collect();
                     json!({"name": format!("i{}", rng.below(5)), "v": rng.range(0, 50), "sub": sub})
                 })
                 .collect();
@@ -3376,7 +3697,11 @@ mod tests {
                 );
                 let hits = r.1["hits"]["hits"].as_array().cloned().unwrap_or_default();
                 assert!(!hits.is_empty(), "{stage}: {q}: {}", r.1);
-                assert!(!nested || hits.iter().all(|h| h.get("inner_hits").is_some()), "{stage}: {}", r.1);
+                assert!(
+                    !nested || hits.iter().all(|h| h.get("inner_hits").is_some()),
+                    "{stage}: {}",
+                    r.1
+                );
             }
             check(
                 "POST",
@@ -3386,8 +3711,22 @@ mod tests {
                         "sort": [{"items.v": "desc"}]}}}}}}),
             );
             // a scroll over everything, page by page
-            let a = http(old, "POST", "/t/_search?scroll=1m", json!({"size": 97, "sort": ["_doc"], "version": true}).to_string().as_bytes());
-            let c = http(new, "POST", "/t/_search?scroll=1m", json!({"size": 97, "sort": ["_doc"], "version": true}).to_string().as_bytes());
+            let a = http(
+                old,
+                "POST",
+                "/t/_search?scroll=1m",
+                json!({"size": 97, "sort": ["_doc"], "version": true})
+                    .to_string()
+                    .as_bytes(),
+            );
+            let c = http(
+                new,
+                "POST",
+                "/t/_search?scroll=1m",
+                json!({"size": 97, "sort": ["_doc"], "version": true})
+                    .to_string()
+                    .as_bytes(),
+            );
             let (mut ia, mut ic) = (a.1["_scroll_id"].clone(), c.1["_scroll_id"].clone());
             let (mut ha, mut hc) = (a.1["hits"]["hits"].clone(), c.1["hits"]["hits"].clone());
             let mut pages = 0;
@@ -3397,8 +3736,18 @@ mod tests {
                     break;
                 }
                 pages += 1;
-                let a = http(old, "POST", "/_search/scroll", json!({"scroll": "1m", "scroll_id": ia}).to_string().as_bytes());
-                let c = http(new, "POST", "/_search/scroll", json!({"scroll": "1m", "scroll_id": ic}).to_string().as_bytes());
+                let a = http(
+                    old,
+                    "POST",
+                    "/_search/scroll",
+                    json!({"scroll": "1m", "scroll_id": ia}).to_string().as_bytes(),
+                );
+                let c = http(
+                    new,
+                    "POST",
+                    "/_search/scroll",
+                    json!({"scroll": "1m", "scroll_id": ic}).to_string().as_bytes(),
+                );
                 (ia, ic) = (a.1["_scroll_id"].clone(), c.1["_scroll_id"].clone());
                 (ha, hc) = (a.1["hits"]["hits"].clone(), c.1["hits"]["hits"].clone());
             }
@@ -3418,14 +3767,30 @@ mod tests {
             let b = bulk(&mut r1, &mut doc, ids, del);
             both(&old, &new, "POST", "/t/_bulk?refresh=true", b.as_bytes());
         }
-        both(&old, &new, "PUT", &format!("/t/_doc/{}?version=9&version_type=external&refresh=true", id(3)), b"{\"k\":\"ext\",\"n\":1}");
-        both(&old, &new, "POST", "/t/_doc/doc8?if_seq_no=999&if_primary_term=1", b"{\"n\":2}");
+        both(
+            &old,
+            &new,
+            "PUT",
+            &format!("/t/_doc/{}?version=9&version_type=external&refresh=true", id(3)),
+            b"{\"k\":\"ext\",\"n\":1}",
+        );
+        both(
+            &old,
+            &new,
+            "POST",
+            "/t/_doc/doc8?if_seq_no=999&if_primary_term=1",
+            b"{\"n\":2}",
+        );
         compare(&old, &new, &mut rng, "old segments");
         let index = old.cat().write_index("t").expect("index").expect("index");
         let mut v1 = 0;
         for sh in &index.shards {
             for st in sh.snapshot().segs.iter() {
-                assert!(matches!(st.seg.idt, crate::idtable::IdTable::File(_)), "{}", st.seg.base);
+                assert!(
+                    matches!(st.seg.idt, crate::idtable::IdTable::File(_)),
+                    "{}",
+                    st.seg.base
+                );
                 assert!(st.seg.reader.column(0).expect("column").is_some(), "{}", st.seg.base);
                 v1 += 1;
             }
@@ -3440,15 +3805,26 @@ mod tests {
         let mut r2 = Rng::new(2000);
         let b = bulk(&mut r2, &mut doc, 100..300, 19);
         both(&old, &new, "POST", "/t/_bulk?refresh=true", b.as_bytes());
-        let ubq = json!({"query": {"term": {"k": "k3"}}, "script": {"source": "ctx._source.n = 7", "lang": "painless"}});
-        both(&old, &new, "POST", "/t/_update_by_query?refresh=true", ubq.to_string().as_bytes());
+        let ubq =
+            json!({"query": {"term": {"k": "k3"}}, "script": {"source": "ctx._source.n = 7", "lang": "painless"}});
+        both(
+            &old,
+            &new,
+            "POST",
+            "/t/_update_by_query?refresh=true",
+            ubq.to_string().as_bytes(),
+        );
         compare(&old, &new, &mut rng, "old and new segments");
         both(&old, &new, "POST", "/t/_forcemerge?max_num_segments=1", b"");
         compare(&old, &new, &mut rng, "merged");
         let index = old.cat().write_index("t").expect("index").expect("index");
         for sh in &index.shards {
             for st in sh.snapshot().segs.iter() {
-                assert!(matches!(st.seg.idt, crate::idtable::IdTable::Mapped(_)), "{}", st.seg.base);
+                assert!(
+                    matches!(st.seg.idt, crate::idtable::IdTable::Mapped(_)),
+                    "{}",
+                    st.seg.base
+                );
                 assert!(st.seg.reader.column(0).expect("column").is_none(), "{}", st.seg.base);
             }
         }

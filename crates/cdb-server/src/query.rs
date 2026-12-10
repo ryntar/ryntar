@@ -2053,37 +2053,29 @@ pub(crate) fn range_pred(
         match x {
             None => Ok(None),
             Some(v) => match &f.ty {
-                FType::Keyword { .. } => {
-                    Ok(Some(Value::Str(f.normalize(&value_text(v)).into_owned().into_bytes())))
-                }
+                FType::Keyword { .. } => Ok(Some(Value::Str(f.normalize(&value_text(v)).into_owned().into_bytes()))),
                 FType::Ip => ip_bound(f, v),
-                FType::Version => {
-                    Ok(Some(Value::Str(crate::version::key(&value_text(v)).into_bytes())))
-                }
+                FType::Version => Ok(Some(Value::Str(crate::version::key(&value_text(v)).into_bytes()))),
                 FType::Date { format } => {
                     // without a `format` of its own the query reads dates as the field does
                     let own;
-                    let opts: &crate::datemath::DateOpts = if date.format.is_none()
-                        && format != "strict_date_optional_time||epoch_millis"
-                    {
-                        own = crate::datemath::DateOpts {
-                            format: Some(format.clone()),
-                            zone: date.zone.clone(),
-                            now: date.now,
+                    let opts: &crate::datemath::DateOpts =
+                        if date.format.is_none() && format != "strict_date_optional_time||epoch_millis" {
+                            own = crate::datemath::DateOpts {
+                                format: Some(format.clone()),
+                                zone: date.zone.clone(),
+                                now: date.now,
+                            };
+                            &own
+                        } else {
+                            date
                         };
-                        &own
-                    } else {
-                        date
-                    };
                     Ok(Some(Value::I64(
-                        crate::datemath::resolve(v, up, opts)
-                            .map_err(|e| EsError::new(400, "parse_exception", e))?,
+                        crate::datemath::resolve(v, up, opts).map_err(|e| EsError::new(400, "parse_exception", e))?,
                     )))
                 }
                 // exact integer bounds of integer fields: through f64 they would round
-                t if t.is_integer()
-                    && matches!(v, J::Number(n) if n.as_i64().is_some()) =>
-                {
+                t if t.is_integer() && matches!(v, J::Number(n) if n.as_i64().is_some()) => {
                     Ok(v.as_i64().map(Value::I64))
                 }
                 t if t.is_numeric() => Ok(Some(Value::F64(num_value(v).ok_or_else(|| {
@@ -3888,7 +3880,9 @@ impl<'a> ShardCtx<'a> {
 
     /// Documents of the shard that hold a keyword value.
     pub(crate) fn keyword_doc_freq(&self, f: &FieldDef, value: &str) -> EsResult<u64> {
-        Ok(self.keyword_term_stats(f, value, &|f, v| self.local_keyword_term_stats(f, v))?.0)
+        Ok(self
+            .keyword_term_stats(f, value, &|f, v| self.local_keyword_term_stats(f, v))?
+            .0)
     }
     /// Builds what a shard builds before it reads any row: the expansion of `query_string` queries, whose
     /// errors (a value a field cannot hold) fail a shard even when it has no documents, as in Elasticsearch.

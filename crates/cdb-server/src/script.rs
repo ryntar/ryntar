@@ -215,7 +215,11 @@ fn lex(s: &str) -> EsResult<(Vec<T>, Vec<bool>)> {
                 i += 1;
             }
             if i >= c.len() {
-                return Err(EsError::new(400, "script_exception", "compile error: unterminated string literal"));
+                return Err(EsError::new(
+                    400,
+                    "script_exception",
+                    "compile error: unterminated string literal",
+                ));
             }
             out.push(T::Str(c[st..i].iter().collect()));
             i += 1;
@@ -484,7 +488,11 @@ impl Parser {
                     self.i += 2;
                     let (x, h) = self.unary()?;
                     // a cast to an integer type truncates toward zero
-                    return if int { node(E::Call("__trunc".to_string(), vec![x]), h + 1) } else { Ok((x, h)) };
+                    return if int {
+                        node(E::Call("__trunc".to_string(), vec![x]), h + 1)
+                    } else {
+                        Ok((x, h))
+                    };
                 }
             }
             let e = self.expr()?;
@@ -1375,7 +1383,10 @@ mod tests {
         assert_eq!(ev("7.0 / 2"), Val::Num(3.5));
         assert_eq!(ev("(int) 2.7"), Val::Num(2.0));
         assert_eq!(ev("(1 + 2 * 3) / 2 + 0.5"), Val::Num(3.5));
-        assert_eq!(compile_lang("7 / 2", true).unwrap().eval(&p, &none).unwrap(), Val::Num(3.5));
+        assert_eq!(
+            compile_lang("7 / 2", true).unwrap().eval(&p, &none).unwrap(),
+            Val::Num(3.5)
+        );
         assert!(compile("doc['f").is_err());
     }
 

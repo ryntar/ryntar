@@ -215,7 +215,6 @@ struct Parser<'a> {
 
 const MAX_EXPRESSION_DEPTH: usize = 200;
 
-
 const RESERVED: [&str; 26] = [
     "SELECT", "FROM", "WHERE", "GROUP", "BY", "HAVING", "ORDER", "LIMIT", "AND", "OR", "NOT", "IS", "NULL", "LIKE",
     "IN", "BETWEEN", "AS", "ASC", "DESC", "DISTINCT", "TRUE", "FALSE", "WHEN", "THEN", "ELSE", "END",
@@ -2607,10 +2606,20 @@ mod tests {
     fn deep_nesting_and_huge_repeat_are_errors() {
         use super::{lex, repeat_count, Parser};
         let q = format!("SELECT {}1{} FROM t", "(".repeat(100_000), ")".repeat(100_000));
-        let mut p = Parser { toks: lex(&q).unwrap(), pos: 0, text: &q, depth: 0 };
+        let mut p = Parser {
+            toks: lex(&q).unwrap(),
+            pos: 0,
+            text: &q,
+            depth: 0,
+        };
         assert!(p.select().is_err());
         let q = format!("SELECT {}1 FROM t", "NOT ".repeat(100_000));
-        let mut p = Parser { toks: lex(&q).unwrap(), pos: 0, text: &q, depth: 0 };
+        let mut p = Parser {
+            toks: lex(&q).unwrap(),
+            pos: 0,
+            text: &q,
+            depth: 0,
+        };
         assert!(p.select().is_err());
         assert!(repeat_count(8, 1e11).is_err());
         assert_eq!(repeat_count(1, 3.0).unwrap(), 3);

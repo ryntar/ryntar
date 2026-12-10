@@ -77,7 +77,11 @@ impl ExistsLeaf {
                 for k in i0 / 64..=(i1 - 1) / 64 {
                     let lo = (k * 64).max(i0) - k * 64;
                     let hi = ((k + 1) * 64).min(i1) - k * 64;
-                    let mask = if hi - lo == 64 { u64::MAX } else { ((1u64 << (hi - lo)) - 1) << lo };
+                    let mask = if hi - lo == 64 {
+                        u64::MAX
+                    } else {
+                        ((1u64 << (hi - lo)) - 1) << lo
+                    };
                     sink.put_word(base + 64 * k as u32, valid[k] & mask);
                 }
             }

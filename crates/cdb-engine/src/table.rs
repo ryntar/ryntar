@@ -63,7 +63,10 @@ impl TableOptions {
         let compression = Compression::parse(&self.compression)
             .ok_or_else(|| Error::invalid(format!("unknown compression '{}'", self.compression)))?;
         if !(16..=1 << 20).contains(&self.block_rows) {
-            return Err(Error::invalid(format!("block_rows {} out of range 16..=1048576", self.block_rows)));
+            return Err(Error::invalid(format!(
+                "block_rows {} out of range 16..=1048576",
+                self.block_rows
+            )));
         }
         Ok(WriteOpts {
             block_rows: self.block_rows,

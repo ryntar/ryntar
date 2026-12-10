@@ -1056,7 +1056,11 @@ fn top_members(b: &[u8], keys: &[&str]) -> Option<Vec<(usize, std::ops::Range<us
 /// that need it put it back ([`restore_source`]) as the index holds it, which is also how Elasticsearch
 /// returns it. Only top-level members are replaced (other sources are kept whole). `None` — no document
 /// changes; otherwise per row the changed source, if any.
-pub fn stored_sources(index: &Index, docs: &[&crate::index::PendingDoc], order: &[usize]) -> Option<Vec<Option<Vec<u8>>>> {
+pub fn stored_sources(
+    index: &Index,
+    docs: &[&crate::index::PendingDoc],
+    order: &[usize],
+) -> Option<Vec<Option<Vec<u8>>>> {
     if !index.has_vectors.load(std::sync::atomic::Ordering::Relaxed) {
         return None;
     }
@@ -1127,7 +1131,10 @@ fn vector_json(col: &VecCol, ord: usize) -> J {
     J::Array(match &col.data {
         VecData::F32(v) => {
             let mag = col.mag(ord);
-            v[at].iter().map(|x| f32_json(if mag == 1.0 { *x } else { x * mag })).collect()
+            v[at]
+                .iter()
+                .map(|x| f32_json(if mag == 1.0 { *x } else { x * mag }))
+                .collect()
         }
         VecData::I8(v) => v[at].iter().map(|x| json!(*x)).collect(),
         VecData::Bits(v) => v[at].iter().map(|x| json!(*x as i8)).collect(),
@@ -1136,13 +1143,21 @@ fn vector_json(col: &VecCol, ord: usize) -> J {
 
 /// `_source` of a row with the vectors [`stored_sources`] left out put back; `None` — it has none left out.
 pub fn restore_source(seg: &crate::index::Seg, row: u32, raw: &[u8]) -> EsResult<Option<Vec<u8>>> {
-    let find = |from: usize| raw.get(from..)?.windows(SRC_MARK.len()).position(|w| w == SRC_MARK).map(|p| p + from);
+    let find = |from: usize| {
+        raw.get(from..)?
+            .windows(SRC_MARK.len())
+            .position(|w| w == SRC_MARK)
+            .map(|p| p + from)
+    };
     let Some(mut at) = find(0) else { return Ok(None) };
     let mut out = Vec::with_capacity(raw.len() + 2048);
     let mut last = 0;
     loop {
         let digits = at + SRC_MARK.len();
-        let end = raw[digits..].iter().position(|b| !b.is_ascii_digit()).map_or(raw.len(), |p| p + digits);
+        let end = raw[digits..]
+            .iter()
+            .position(|b| !b.is_ascii_digit())
+            .map_or(raw.len(), |p| p + digits);
         let col: Option<u32> = std::str::from_utf8(&raw[digits..end]).ok().and_then(|d| d.parse().ok());
         if raw.get(end) == Some(&b'"') {
             if let Some(col) = col {
@@ -1404,7 +1419,9 @@ fn graph_built(
     sim: Option<Sim>,
     threads: usize,
 ) -> Option<(Vec<u8>, Option<(f32, Vec<i8>)>)> {
-    let (Some(params), Some(sim)) = (params, sim) else { return None };
+    let (Some(params), Some(sim)) = (params, sim) else {
+        return None;
+    };
     if buf.rows.len() < GRAPH_MIN {
         return None;
     }
@@ -1494,7 +1511,14 @@ fn build_later(storage: &dyn Storage, base: &str, fields: &[(FieldBuf, Option<hn
     }
     for (col, bytes, quant) in built {
         if let Some(graph) = bytes.get(4..).and_then(hnsw::Graph::decode) {
-            stage_fresh(base, col, VecGraph { graph: Some(graph), quant });
+            stage_fresh(
+                base,
+                col,
+                VecGraph {
+                    graph: Some(graph),
+                    quant,
+                },
+            );
         }
     }
 }
@@ -1720,7 +1744,11 @@ fn graph_params(def: &FieldDef) -> Option<hnsw::Params> {
         return None;
     }
     let o = def.extra.get("index_options");
-    let get = |k: &str, d: usize| o.and_then(|o| o.get(k)).and_then(|v| v.as_u64()).map_or(d, |v| v as usize);
+    let get = |k: &str, d: usize| {
+        o.and_then(|o| o.get(k))
+            .and_then(|v| v.as_u64())
+            .map_or(d, |v| v as usize)
+    };
     Some(hnsw::Params {
         m: get("m", 16).clamp(2, 512),
         ef_construction: get("ef_construction", 100).clamp(1, 3200),
@@ -1864,7 +1892,10 @@ fn quant_scale(floats: &[f32], width: usize) -> f32 {
 
 #[inline]
 fn quantize_with(floats: &[f32], scale: f32) -> Vec<i8> {
-    floats.iter().map(|x| (x * scale).round().clamp(-127.0, 127.0) as i8).collect()
+    floats
+        .iter()
+        .map(|x| (x * scale).round().clamp(-127.0, 127.0) as i8)
+        .collect()
 }
 
 /// The int8 form of float vectors: (scale, values).
@@ -1887,7 +1918,11 @@ fn quantized_sim(sim: Sim) -> Sim {
 /// scale is derived from the same vectors in the same way). `None` inside — vectors of another element type.
 pub fn scan_form(vecs: Option<&VecCol>) -> VecGraph {
     let quant = match vecs {
-        Some(VecCol { data: VecData::F32(f), width, .. }) => Some(quantize(f, *width)),
+        Some(VecCol {
+            data: VecData::F32(f),
+            width,
+            ..
+        }) => Some(quantize(f, *width)),
         _ => None,
     };
     VecGraph { graph: None, quant }
@@ -2031,7 +2066,11 @@ pub fn dot_i8(a: &[i8], b: &[i8]) -> i32 {
         }
         acc.iter().sum::<i32>()
     };
-    sum + a[done..n].iter().zip(&b[done..n]).map(|(x, y)| *x as i32 * *y as i32).sum::<i32>()
+    sum + a[done..n]
+        .iter()
+        .zip(&b[done..n])
+        .map(|(x, y)| *x as i32 * *y as i32)
+        .sum::<i32>()
 }
 
 /// Squared euclidean distance of byte vectors (exact integer arithmetic).
@@ -2303,7 +2342,12 @@ fn scan_scores(
 
 /// The exact `_score` of one stored vector: the same arithmetic as [`scan_scores`] (a document found through
 /// a graph scores what an exact scan gives it).
-fn exact_scorer<'a>(col: &'a VecCol, spec: &VecSpec, sim: Sim, q: &'a QueryVec) -> Option<Box<dyn Fn(usize) -> f32 + 'a>> {
+fn exact_scorer<'a>(
+    col: &'a VecCol,
+    spec: &VecSpec,
+    sim: Sim,
+    q: &'a QueryVec,
+) -> Option<Box<dyn Fn(usize) -> f32 + 'a>> {
     let w = col.width;
     Some(match (&col.data, q) {
         (VecData::F32(data), QueryVec::F32(q)) if q.len() == w => {
@@ -2344,7 +2388,9 @@ fn exact_scores(col: &VecCol, spec: &VecSpec, sim: Sim, q: &QueryVec, cands: &[(
         return Vec::new();
     };
     let ahead = |j: usize| {
-        let (Some(&(_, ord)), VecData::F32(d)) = (cands.get(j), &col.data) else { return };
+        let (Some(&(_, ord)), VecData::F32(d)) = (cands.get(j), &col.data) else {
+            return;
+        };
         if let Some(v) = d.get(ord as usize * col.width..(ord as usize + 1) * col.width) {
             for i in (0..v.len() * 4).step_by(64) {
                 hnsw::prefetch((v.as_ptr() as *const u8).wrapping_add(i));
@@ -2505,7 +2551,14 @@ fn graph_scores(
             let ok = |o: u32| accept.as_ref().is_none_or(|a| a(o));
             let n = col.count;
             match l2 {
-                true => quant_scan(n, |o| -(square_distance_i8(qq, v(o)) as f32) * inv, ok, ef, floor, &mut scored),
+                true => quant_scan(
+                    n,
+                    |o| -(square_distance_i8(qq, v(o)) as f32) * inv,
+                    ok,
+                    ef,
+                    floor,
+                    &mut scored,
+                ),
                 false => quant_scan(n, |o| dot_i8(qq, v(o)) as f32 * inv, ok, ef, floor, &mut scored),
             }
         }
@@ -2794,7 +2847,11 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
     let one = |si: usize, ef: usize, floor: Option<&hnsw::Floor>| -> EsResult<Part> {
         let st = &segs[si];
         let Some(col) = loaded[si].0.clone() else {
-            return Ok(Part { best: Vec::new(), cands: None, exact: Vec::new() });
+            return Ok(Part {
+                best: Vec::new(),
+                cands: None,
+                exact: Vec::new(),
+            });
         };
         let mut allowed: Option<RoaringBitmap> = None;
         for fq in &q.filter {
@@ -2829,7 +2886,19 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
         let graph = &loaded[si].1;
         let mut cands = Vec::new();
         let searched = graph.as_ref().and_then(|g| {
-            graph_scores(&col, g, spec, sim, &qv, ef, allowed.as_ref(), floor, 0, &mut cands, &mut offer)
+            graph_scores(
+                &col,
+                g,
+                spec,
+                sim,
+                &qv,
+                ef,
+                allowed.as_ref(),
+                floor,
+                0,
+                &mut cands,
+                &mut offer,
+            )
         });
         let (cands, quantized) = match searched {
             Some((n, quantized)) => {
@@ -2851,7 +2920,11 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
             (Some(c), true) => exact_scores(&col, spec, sim, &qv, c),
             _ => Vec::new(),
         };
-        Ok(Part { best: top.heap.into_vec(), cands, exact })
+        Ok(Part {
+            best: top.heap.into_vec(),
+            cands,
+            exact,
+        })
     };
     let run = |jobs: &[(usize, usize)], floor: &hnsw::Floor| -> Vec<(usize, EsResult<Part>)> {
         // (only a search for all `ef` candidates may raise the floor: its `ef`-th best bounds the shard's)
@@ -2882,7 +2955,12 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
             .into_iter()
             .zip(jobs)
             .map(|(slot, &(i, _))| {
-                let lost = || (i, Err(EsError::new(500, "exception", "a kNN segment search did not finish")));
+                let lost = || {
+                    (
+                        i,
+                        Err(EsError::new(500, "exception", "a kNN segment search did not finish")),
+                    )
+                };
                 slot.into_inner().ok().flatten().unwrap_or_else(lost)
             })
             .collect()
@@ -2902,7 +2980,10 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
     // (a segment scanned on its int8 form because its graph is not built yet costs the same for any number
     // of candidates: it is scanned for all of them at once)
     let unbuilt = |i: usize| loaded[i].1.as_ref().is_some_and(|g| g.graph.is_none());
-    let first: Vec<(usize, usize)> = order.iter().map(|&i| (i, if unbuilt(i) { ef } else { share(i) })).collect();
+    let first: Vec<(usize, usize)> = order
+        .iter()
+        .map(|&i| (i, if unbuilt(i) { ef } else { share(i) }))
+        .collect();
     let mut parts = run(&first, &floor);
     let mut approx: Vec<f32> = Vec::new();
     for (_, p) in &parts {
@@ -3042,7 +3123,11 @@ pub(crate) fn knn_topk(
         Q::KnnDocs(d) => {
             per_seg = segs
                 .iter()
-                .map(|st| d.segs.get(&(Arc::as_ptr(&st.seg) as usize)).map(|(r, s)| (&r[..], &s[..])))
+                .map(|st| {
+                    d.segs
+                        .get(&(Arc::as_ptr(&st.seg) as usize))
+                        .map(|(r, s)| (&r[..], &s[..]))
+                })
                 .collect();
             1.0
         }
@@ -3810,7 +3895,14 @@ mod tests {
             let (scale, q8) = quantize(&floats, w);
             let space = FieldSpace::new(SpaceData::I8(&q8), w, n, quantized_sim(sim));
             let graph = VecGraph {
-                graph: Some(hnsw::build(&space, hnsw::Params { m: 16, ef_construction: 100 }, 1)),
+                graph: Some(hnsw::build(
+                    &space,
+                    hnsw::Params {
+                        m: 16,
+                        ef_construction: 100,
+                    },
+                    1,
+                )),
                 quant: Some((scale, q8.clone())),
             };
             let (mut hits, mut total) = (0, 0);
@@ -3825,11 +3917,26 @@ mod tests {
                 let filter = (qi % 2 == 1).then_some(&allowed);
                 // (a search of 300 candidates scans these 6000 vectors on their int8 form)
                 let ef = if qi % 4 < 2 { 50 } else { 300 };
-                graph_scores(&col, &graph, &s, sim, &q, ef, filter, None, 30, &mut Vec::new(), |row, sc| found.push((sc, row)))
-                    .unwrap();
+                graph_scores(
+                    &col,
+                    &graph,
+                    &s,
+                    sim,
+                    &q,
+                    ef,
+                    filter,
+                    None,
+                    30,
+                    &mut Vec::new(),
+                    |row, sc| found.push((sc, row)),
+                )
+                .unwrap();
                 assert!(found.len() <= 30);
-                let want: Vec<(f32, u32)> =
-                    exact.into_iter().filter(|(_, row)| filter.is_none_or(|a| a.contains(*row))).take(10).collect();
+                let want: Vec<(f32, u32)> = exact
+                    .into_iter()
+                    .filter(|(_, row)| filter.is_none_or(|a| a.contains(*row)))
+                    .take(10)
+                    .collect();
                 for (sc, row) in &found {
                     // a document found through the graph scores what the scan gives it
                     if let Some(e) = want.iter().find(|e| e.1 == *row) {
@@ -3868,7 +3975,11 @@ mod tests {
         };
         let form = scan_form(Some(&col));
         assert!(form.graph.is_none());
-        assert_eq!(form.quant.as_ref().map(|q| q.clone()), Some(quantize(&floats, w)), "the form the graph will have");
+        assert_eq!(
+            form.quant.as_ref().map(|q| q.clone()),
+            Some(quantize(&floats, w)),
+            "the form the graph will have"
+        );
         for sim in [Sim::DotProduct, Sim::L2Norm] {
             let s = spec(w as u32, Elem::Float, Some(sim));
             let (mut hits, mut total) = (0, 0);
@@ -3905,8 +4016,20 @@ mod tests {
         let form = scan_form(Some(&bytes));
         let s = spec(w as u32, Elem::Byte, Some(Sim::DotProduct));
         let q = QueryVec::new(&s, &json!(vec![1; w])).unwrap();
-        assert!(graph_scores(&bytes, &form, &s, Sim::DotProduct, &q, 10, None, None, 10, &mut Vec::new(), |_, _| {})
-            .is_none());
+        assert!(graph_scores(
+            &bytes,
+            &form,
+            &s,
+            Sim::DotProduct,
+            &q,
+            10,
+            None,
+            None,
+            10,
+            &mut Vec::new(),
+            |_, _| {}
+        )
+        .is_none());
     }
 
     #[test]

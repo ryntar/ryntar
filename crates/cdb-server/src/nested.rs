@@ -910,12 +910,23 @@ pub(crate) fn inner_hits(
                 rows.insert_range(mine);
                 rows &= &res.docs;
                 let scores = res.scores.as_deref();
-                crate::search::nested_page(&t, shard, &rows, &|r| scores.map_or(f32::NAN, |s| s[r as usize]), &ih.req, cache)?
+                crate::search::nested_page(
+                    &t,
+                    shard,
+                    &rows,
+                    &|r| scores.map_or(f32::NAN, |s| s[r as usize]),
+                    &ih.req,
+                    cache,
+                )?
             }
             Inner::Clause(c) => {
                 let rows = c.bitmap(Some(&crate::exec::Within::Rows(mine)))?;
                 // (the legacy evaluation has no scores when the context computes none)
-                let v = if t.ctx.scores { c.const_score().unwrap_or(f32::NAN) } else { f32::NAN };
+                let v = if t.ctx.scores {
+                    c.const_score().unwrap_or(f32::NAN)
+                } else {
+                    f32::NAN
+                };
                 crate::search::nested_page(&t, shard, &rows, &|_| v, &ih.req, cache)?
             }
         };

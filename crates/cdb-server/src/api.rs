@@ -654,8 +654,7 @@ impl Server {
                 // missing names are skipped; `-name` exclusions are kept as they are, so they still apply to the
                 // wildcards that remain
                 let resolvable = |n: &str| cat.resolve(n, true).is_ok_and(|l| !l.is_empty());
-                let kept: Vec<&str> =
-                    idx.split(',').filter(|n| n.starts_with('-') || resolvable(n)).collect();
+                let kept: Vec<&str> = idx.split(',').filter(|n| n.starts_with('-') || resolvable(n)).collect();
                 drop(cat);
                 if kept.iter().all(|n| n.starts_with('-')) {
                     util::check_destructive(idx)?;
@@ -2112,7 +2111,11 @@ impl Server {
             };
             let resolve = || {
                 self.write_target_op(idx, false, None).map(|i| {
-                    let join = i.mapping().fields.values().any(|f| f.declared.as_deref() == Some("join"));
+                    let join = i
+                        .mapping()
+                        .fields
+                        .values()
+                        .any(|f| f.declared.as_deref() == Some("join"));
                     (i, join)
                 })
             };
@@ -2208,10 +2211,13 @@ impl Server {
         for (i, ((action, idx, id, src, retry, cas), prep)) in ops.iter().zip(prepared).enumerate() {
             if dropped.get(i) == Some(&true) {
                 // a `drop` processor: the item is acknowledged and nothing is written
-                push_item(&mut items, &json!({ action.as_str(): {
-                    "_index": idx, "_id": id.as_deref().unwrap_or("auto-generated"), "_version": -3, "result": "noop",
-                    "_shards": {"total": 0, "successful": 0, "failed": 0}, "status": 200
-                }}));
+                push_item(
+                    &mut items,
+                    &json!({ action.as_str(): {
+                        "_index": idx, "_id": id.as_deref().unwrap_or("auto-generated"), "_version": -3, "result": "noop",
+                        "_shards": {"total": 0, "successful": 0, "failed": 0}, "status": 200
+                    }}),
+                );
                 continue;
             }
             let res: Applied = (|| {
@@ -2289,14 +2295,21 @@ impl Server {
                 }
                 Err(e) => {
                     errors = true;
-                    push_item(&mut items, &json!({ action.as_str(): Self::item_err(idx, id.as_deref().unwrap_or(""), &e) }));
+                    push_item(
+                        &mut items,
+                        &json!({ action.as_str(): Self::item_err(idx, id.as_deref().unwrap_or(""), &e) }),
+                    );
                 }
             }
         }
         self.after_write(req, &touched)?;
         use std::io::Write;
         let mut out = Vec::with_capacity(items.len() + 64);
-        let _ = write!(out, "{{\"errors\":{errors},\"took\":{},\"items\":[", t0.elapsed().as_millis() as u64);
+        let _ = write!(
+            out,
+            "{{\"errors\":{errors},\"took\":{},\"items\":[",
+            t0.elapsed().as_millis() as u64
+        );
         out.extend_from_slice(&items);
         out.push(b']');
         if let Some(t) = ingest_took {
@@ -2539,7 +2552,9 @@ impl Server {
                     let val = match v.as_str() {
                         "true" | "" => J::Bool(true),
                         "false" => J::Bool(false),
-                        n => json!(n.parse::<u64>().map_err(|_| EsError::illegal(format!("Failed to parse int parameter [track_total_hits] with value [{n}]")))?),
+                        n => json!(n.parse::<u64>().map_err(|_| EsError::illegal(format!(
+                            "Failed to parse int parameter [track_total_hits] with value [{n}]"
+                        )))?),
                     };
                     if body.is_null() {
                         body = json!({});
@@ -3428,7 +3443,10 @@ mod server_tests {
         let ver = |s: &Server| call(s, "GET", "/vv/_doc/x", "").1["_version"].clone();
         assert_eq!(call(&s, "PUT", "/vv/_doc/x", r#"{"n":1}"#).1["_version"], json!(1));
         assert_eq!(call(&s, "POST", "/vv/_refresh", "").0, 200);
-        assert_eq!(call(&s, "PUT", "/vv/_doc/x", r#"{"n":2}"#).1["result"], json!("updated"));
+        assert_eq!(
+            call(&s, "PUT", "/vv/_doc/x", r#"{"n":2}"#).1["result"],
+            json!("updated")
+        );
         assert_eq!(call(&s, "POST", "/vv/_refresh", "").0, 200);
         assert_eq!(call(&s, "PUT", "/vv/_doc/x", r#"{"n":3}"#).1["_version"], json!(3));
         assert_eq!(call(&s, "POST", "/vv/_forcemerge?max_num_segments=1", "").0, 200);
@@ -3447,7 +3465,10 @@ mod server_tests {
         let (_, r) = call(&s, "POST", "/vv/_doc", r#"{"n":7}"#);
         let auto = r["_id"].as_str().unwrap().to_string();
         assert_eq!(call(&s, "POST", "/vv/_refresh", "").0, 200);
-        assert_eq!(call(&s, "GET", &format!("/vv/_doc/{auto}"), "").1["_source"]["n"], json!(7));
+        assert_eq!(
+            call(&s, "GET", &format!("/vv/_doc/{auto}"), "").1["_source"]["n"],
+            json!(7)
+        );
         let r = call(&s, "POST", "/vv/_search", r#"{"query":{"ids":{"values":["x"]}}}"#).1;
         assert_eq!(r["hits"]["total"]["value"], json!(1), "{r}");
         let r = call(&s, "POST", "/vv/_search", r#"{"query":{"term":{"_id":"x"}}}"#).1;
@@ -3470,7 +3491,10 @@ mod server_tests {
         s.load_catalog().expect("load");
         assert_eq!(ver(&s), json!(5));
         assert_eq!(call(&s, "PUT", "/vv/_doc/x", r#"{"n":8}"#).1["_version"], json!(6));
-        assert_eq!(call(&s, "GET", &format!("/vv/_doc/{auto}"), "").1["_source"]["n"], json!(7));
+        assert_eq!(
+            call(&s, "GET", &format!("/vv/_doc/{auto}"), "").1["_source"]["n"],
+            json!(7)
+        );
         drop(first);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3543,17 +3567,31 @@ mod server_tests {
         assert_eq!(e["root_cause"][0]["durability"], json!("TRANSIENT"), "{r}");
         assert!(e["root_cause"][0]["bytes_wanted"].as_u64().unwrap() > 128 << 10, "{r}");
         let reason = e["root_cause"][0]["reason"].as_str().unwrap();
-        assert!(reason.starts_with("[request] Data too large, data for [<top_k>] would be ["), "{reason}");
-        assert!(reason.ends_with("which is larger than the limit of [131072/128kb]"), "{reason}");
+        assert!(
+            reason.starts_with("[request] Data too large, data for [<top_k>] would be ["),
+            "{reason}"
+        );
+        assert!(
+            reason.ends_with("which is larger than the limit of [131072/128kb]"),
+            "{reason}"
+        );
         assert_eq!(e["caused_by"]["type"], json!("circuit_breaking_exception"), "{r}");
-        assert_eq!(e["failed_shards"][0]["reason"]["type"], json!("circuit_breaking_exception"), "{r}");
+        assert_eq!(
+            e["failed_shards"][0]["reason"]["type"],
+            json!("circuit_breaking_exception"),
+            "{r}"
+        );
         assert_eq!(used(), base, "a failed request holds nothing");
         // per-row scores of the legacy evaluation (4 bytes a row) do not fit either
         let q = r#"{"size":1,"query":{"script_score":{"query":{"match_all":{}},"script":{"source":"1.0"}}},
             "aggs":{"m":{"max":{"field":"n"}}}}"#;
         let (st, r) = call(&s, "POST", "/cb/_search", q);
         assert_eq!(st, 429, "{r}");
-        assert_eq!(r["error"]["root_cause"][0]["type"], json!("circuit_breaking_exception"), "{r}");
+        assert_eq!(
+            r["error"]["root_cause"][0]["type"],
+            json!("circuit_breaking_exception"),
+            "{r}"
+        );
         assert_eq!(used(), base);
         // and the server goes on answering
         let (st, r) = call(&s, "POST", "/cb/_search", r#"{"size":1,"query":{"term":{"k":"v2"}}}"#);
@@ -3600,7 +3638,12 @@ mod server_tests {
     #[test]
     fn bulk_items_written_out_are_the_items_of_item_ok() {
         let (s, dir) = server();
-        call(&s, "PUT", "/bi", r#"{"settings":{"number_of_shards":2,"number_of_replicas":1}}"#);
+        call(
+            &s,
+            "PUT",
+            "/bi",
+            r#"{"settings":{"number_of_shards":2,"number_of_replicas":1}}"#,
+        );
         let body = "{\"index\":{\"_index\":\"bi\",\"_id\":\"a\\\"1\"}}\n{\"k\":1}\n\
                     {\"create\":{\"_index\":\"bi\",\"_id\":\"a\\\"1\"}}\n{\"k\":2}\n\
                     {\"index\":{\"_index\":\"bi\"}}\n{\"k\":3}\n\
@@ -3633,8 +3676,13 @@ mod server_tests {
             let st = v["status"].as_u64().unwrap() as u16;
             let mut out = Vec::new();
             Server::write_item_ok(&mut out, action, &index, id, &o, st, true);
-            let want = serde_json::to_vec(&json!({ action.as_str(): Server::item_ok(&index, id, &o, st, true) })).unwrap();
-            assert_eq!(String::from_utf8(out).unwrap(), String::from_utf8(want).unwrap(), "item {i}");
+            let want =
+                serde_json::to_vec(&json!({ action.as_str(): Server::item_ok(&index, id, &o, st, true) })).unwrap();
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                String::from_utf8(want).unwrap(),
+                "item {i}"
+            );
         }
         assert_eq!(items[1]["create"]["status"], json!(409));
         let _ = std::fs::remove_dir_all(dir);
@@ -3738,7 +3786,12 @@ mod server_tests {
         for round in 0..3 {
             for n in 0..30 {
                 let id = 1000 + round * 100 + n;
-                call(&s, "PUT", &format!("/bm/_doc/{id}?refresh=true"), &format!(r#"{{"n":{id},"v":0}}"#));
+                call(
+                    &s,
+                    "PUT",
+                    &format!("/bm/_doc/{id}?refresh=true"),
+                    &format!(r#"{{"n":{id},"v":0}}"#),
+                );
             }
             let bg = {
                 let index = index.clone();
@@ -3790,7 +3843,10 @@ mod server_tests {
         call(&s, "PUT", "/pa/_alias/fa", r#"{"filter":{"term":{"k":"x"}}}"#);
         let pit = call(&s, "POST", "/fa/_pit?keep_alive=1m", "").1["id"].clone();
         let body = json!({"size": 0, "track_total_hits": true, "pit": {"id": pit}}).to_string();
-        assert_eq!(call(&s, "POST", "/_search", &body).1["hits"]["total"]["value"], json!(1));
+        assert_eq!(
+            call(&s, "POST", "/_search", &body).1["hits"]["total"]["value"],
+            json!(1)
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -6040,7 +6096,10 @@ mod server_tests {
                 i % 7, i % 5, (i % 80) as f64, (i % 170) as f64
             ));
             if i % 100 == 99 {
-                assert_eq!(call(&s, "POST", "/st/_bulk?refresh=true", &bulk).1["errors"], json!(false));
+                assert_eq!(
+                    call(&s, "POST", "/st/_bulk?refresh=true", &bulk).1["errors"],
+                    json!(false)
+                );
                 bulk.clear();
             }
         }
@@ -6052,7 +6111,11 @@ mod server_tests {
                         rd.flatten()
                             .map(|e| {
                                 let m = e.metadata().unwrap();
-                                if m.is_dir() { walk(&e.path()) } else { m.len() }
+                                if m.is_dir() {
+                                    walk(&e.path())
+                                } else {
+                                    m.len()
+                                }
                             })
                             .sum()
                     })
@@ -6061,7 +6124,9 @@ mod server_tests {
             (0..2).map(|sh| walk(&dir.join(&uuid).join(sh.to_string()))).sum()
         };
         let api = |s: &Server| -> u64 {
-            call(s, "GET", "/st/_stats/store", "").1["_all"]["primaries"]["store"]["size_in_bytes"].as_u64().unwrap()
+            call(s, "GET", "/st/_stats/store", "").1["_all"]["primaries"]["store"]["size_in_bytes"]
+                .as_u64()
+                .unwrap()
         };
         let check = |s: &Server| {
             let want = on_disk();
@@ -6077,18 +6142,39 @@ mod server_tests {
                 headers: vec![],
                 body: vec![],
             };
-            assert_eq!(String::from_utf8(s.handle(&req).body).unwrap().trim(), format_bytes(want));
+            assert_eq!(
+                String::from_utf8(s.handle(&req).body).unwrap().trim(),
+                format_bytes(want)
+            );
         };
         check(&s);
         // a text index built on first use is a file added to a published segment
-        assert_eq!(call(&s, "GET", "/st/_search", r#"{"query":{"match":{"t":"word3"}}}"#).0, 200);
         assert_eq!(
-            call(&s, "GET", "/st/_search", r#"{"query":{"nested":{"path":"o","query":{"match":{"o.b":"words"}}}}}"#).0,
+            call(&s, "GET", "/st/_search", r#"{"query":{"match":{"t":"word3"}}}"#).0,
+            200
+        );
+        assert_eq!(
+            call(
+                &s,
+                "GET",
+                "/st/_search",
+                r#"{"query":{"nested":{"path":"o","query":{"match":{"o.b":"words"}}}}}"#
+            )
+            .0,
             200
         );
         check(&s);
         // deletes (kept in the shard manifests) and a merge that replaces the segments
-        assert_eq!(call(&s, "POST", "/st/_delete_by_query?refresh=true", r#"{"query":{"range":{"n":{"lt":50}}}}"#).0, 200);
+        assert_eq!(
+            call(
+                &s,
+                "POST",
+                "/st/_delete_by_query?refresh=true",
+                r#"{"query":{"range":{"n":{"lt":50}}}}"#
+            )
+            .0,
+            200
+        );
         check(&s);
         assert_eq!(call(&s, "POST", "/st/_forcemerge?max_num_segments=1", "").0, 200);
         check(&s);

@@ -159,7 +159,9 @@ impl Clause for TextTermLeaf {
                 let (Some(lo), Some(hi)) = (s.min(), s.max()) else {
                     return Ok(RoaringBitmap::new());
                 };
-                let Some(t) = &self.term else { return Ok(RoaringBitmap::new()) };
+                let Some(t) = &self.term else {
+                    return Ok(RoaringBitmap::new());
+                };
                 if s.len() <= t.df() / 4 {
                     // few candidates: each looked up
                     let mut v = CursorVerifier::new(t)?;
@@ -386,7 +388,10 @@ mod tests {
                     let d = s.advance(target);
                     // no competitive document is passed over
                     let first = want.iter().find(|x| x.0 >= target).map_or(NO_MORE, |x| x.0);
-                    assert!(d <= first, "threshold {thr} step {step} target {target}: {d} past {first}");
+                    assert!(
+                        d <= first,
+                        "threshold {thr} step {step} target {target}: {d} past {first}"
+                    );
                     if d == NO_MORE {
                         break;
                     }
