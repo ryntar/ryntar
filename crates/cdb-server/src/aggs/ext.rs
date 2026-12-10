@@ -2086,6 +2086,9 @@ pub(super) fn render(d: &AggDef, x: &XDef, s: XSt, cx: &RenderCx<'_>) -> EsResul
             let fty = ty(&def.field);
             let format = date_format(d.format.as_deref(), fty);
             let zone = def.zone();
+            if auto.too_many {
+                return Err(crate::query::limits::too_many_buckets(cx.budget.max));
+            }
             let (buckets, interval) = auto.take(def);
             cx.budget.add(buckets.len())?;
             let mut out = Vec::with_capacity(buckets.len());

@@ -143,6 +143,25 @@ pub(crate) fn base64_decode(s: &str) -> Option<Vec<u8>> {
 /// The role a client request needs. Unknown write-method endpoints fall to `Admin`: a new management API
 /// must be opened to lower roles deliberately, not by omission.
 pub fn required_role(method: &str, parts: &[&str]) -> Role {
+    // The endpoint is the first `_`-prefixed segment (index names cannot start with `_`; `_all` is an
+    // index expression). Later segments are user-chosen ids and names, so they never decide the role.
+    let Some(endpoint) = parts.iter().copied().find(|p| p.starts_with('_') && *p != "_all") else {
+        return if matches!(method, "GET" | "HEAD") { Role::Read } else { Role::Admin };
+    };
+    // The router reads `/<x>/_<endpoint>` with `<x>` in the index position even when `<x>` itself starts with
+    // `_` (`POST /_search/_bulk` is a bulk into "index" `_search`). Such a path needs the stronger of both
+    // readings, so a read endpoint name in front cannot carry a write through.
+    if let [first, second, ..] = parts {
+        if first.starts_with('_') && *first != "_all" && second.starts_with('_') && *second != "_all" {
+            let as_index = required_role(method, &parts[1..]);
+            let as_endpoint = required_role_of(method, parts, first);
+            return as_index.max(as_endpoint);
+        }
+    }
+    required_role_of(method, parts, endpoint)
+}
+
+fn required_role_of(method: &str, parts: &[&str], endpoint: &str) -> Role {
     const READ_POST: &[&str] = &[
         "_search",
         "_msearch",
@@ -172,13 +191,9 @@ pub fn required_role(method: &str, parts: &[&str]) -> Role {
         "_flush",
     ];
     if matches!(method, "GET" | "HEAD") {
-        return Role::Read;
+        // refresh and flush change what searches see and what is on disk, so they are writes on every method
+        return if matches!(endpoint, "_refresh" | "_flush") { Role::Write } else { Role::Read };
     }
-    // The endpoint is the first `_`-prefixed segment (index names cannot start with `_`; `_all` is an
-    // index expression). Later segments are user-chosen ids and names, so they never decide the role.
-    let Some(endpoint) = parts.iter().copied().find(|p| p.starts_with('_') && *p != "_all") else {
-        return Role::Admin;
-    };
     if method == "DELETE" {
         // DELETE closes a scroll or a point in time; deleting a document is a write
         return match endpoint {
@@ -305,6 +320,14 @@ mod tests {
         assert_eq!(required_role("DELETE", &["_index_template", "_search"]), Role::Admin);
         assert_eq!(required_role("PUT", &["i", "_alias", "_search"]), Role::Admin);
         assert_eq!(required_role("DELETE", &["i", "_search"]), Role::Admin);
+        // a read endpoint name in the index position does not carry a write through
+        assert_eq!(required_role("POST", &["_search", "_bulk"]), Role::Write);
+        assert_eq!(required_role("PUT", &["_count", "_doc", "1"]), Role::Write);
+        assert_eq!(required_role("POST", &["_query", "_delete_by_query"]), Role::Write);
+        // refresh and flush are writes on GET too
+        assert_eq!(required_role("GET", &["_refresh"]), Role::Write);
+        assert_eq!(required_role("GET", &["i", "_flush"]), Role::Write);
+        assert_eq!(required_role("GET", &["i"]), Role::Read);
     }
 
     #[test]

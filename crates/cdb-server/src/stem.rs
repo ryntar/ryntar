@@ -23,52 +23,63 @@ struct P {
 
 impl P {
     fn cons(&self, i: usize) -> bool {
-        match self.b[i] {
-            'a' | 'e' | 'i' | 'o' | 'u' => false,
-            'y' => i == 0 || !self.cons(i - 1),
-            _ => true,
+        // a 'y' is a consonant at the start or after a vowel, so in a run of 'y's the answer alternates: counted
+        // backwards instead of recursing, which a long run of 'y' would overflow the stack with
+        let mut ys = 0;
+        let mut j = i;
+        while self.b[j] == 'y' {
+            if j == 0 {
+                return ys % 2 == 0;
+            }
+            ys += 1;
+            j -= 1;
         }
+        let before = !matches!(self.b[j], 'a' | 'e' | 'i' | 'o' | 'u');
+        if ys == 0 { before } else if ys % 2 == 1 { !before } else { before }
+    }
+    /// Consonant flags of b[0..=j] in one pass (cons() at every position would be quadratic in a run of 'y').
+    fn cons_upto(&self, j: usize) -> Vec<bool> {
+        let mut out: Vec<bool> = Vec::with_capacity(j + 1);
+        for i in 0..=j {
+            let c = match self.b[i] {
+                'a' | 'e' | 'i' | 'o' | 'u' => false,
+                'y' => i == 0 || !out[i - 1],
+                _ => true,
+            };
+            out.push(c);
+        }
+        out
     }
     /// m() — number of VC sequences in b[0..=j]
     fn m(&self) -> usize {
+        if self.j == usize::MAX {
+            return 0;
+        }
+        let c = self.cons_upto(self.j);
         let mut n = 0;
         let mut i = 0;
-        loop {
-            if i > self.j {
-                return n;
-            }
-            if !self.cons(i) {
-                break;
-            }
+        while i < c.len() && c[i] {
             i += 1;
         }
-        i += 1;
         loop {
-            loop {
-                if i > self.j {
-                    return n;
-                }
-                if self.cons(i) {
-                    break;
-                }
+            // past the leading C: count each V..C boundary
+            while i < c.len() && !c[i] {
                 i += 1;
             }
-            i += 1;
+            if i >= c.len() {
+                return n;
+            }
             n += 1;
-            loop {
-                if i > self.j {
-                    return n;
-                }
-                if !self.cons(i) {
-                    break;
-                }
+            while i < c.len() && c[i] {
                 i += 1;
             }
-            i += 1;
+            if i >= c.len() {
+                return n;
+            }
         }
     }
     fn vowel_in_stem(&self) -> bool {
-        (0..=self.j).any(|i| !self.cons(i))
+        self.j != usize::MAX && self.cons_upto(self.j).iter().any(|c| !c)
     }
     fn doublec(&self, j: usize) -> bool {
         j >= 1 && self.b[j] == self.b[j - 1] && self.cons(j)
@@ -614,5 +625,31 @@ mod tests {
         }
         assert_eq!(german_light(&german_normalize("größe")), "gross");
         assert_eq!(spanish_light("clínica"), "clinic");
+    }
+}
+
+#[cfg(test)]
+mod porter_y_tests {
+    #[test]
+    fn long_run_of_y_does_not_overflow() {
+        let w = "y".repeat(2_000_000);
+        let _ = super::porter(&w);
+    }
+
+    #[test]
+    fn y_consonant_rule_matches_recursive_definition() {
+        fn rec(b: &[char], i: usize) -> bool {
+            match b[i] {
+                'a' | 'e' | 'i' | 'o' | 'u' => false,
+                'y' => i == 0 || !rec(b, i - 1),
+                _ => true,
+            }
+        }
+        for w in ["yyy", "ayyy", "byyyy", "syzygy", "yay", "toy", "y", "boyy"] {
+            let p = super::P { b: w.chars().collect(), k: 0, j: 0 };
+            for i in 0..p.b.len() {
+                assert_eq!(p.cons(i), rec(&p.b, i), "{w} at {i}");
+            }
+        }
     }
 }

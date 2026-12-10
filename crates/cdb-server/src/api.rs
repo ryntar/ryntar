@@ -539,10 +539,16 @@ impl Server {
             ("GET", [idx, "_recovery"]) => crate::admin::recovery(self, Some(idx)),
             ("GET" | "POST", ["_search_shards"]) => crate::admin::search_shards(self, None),
             ("GET" | "POST", [idx, "_search_shards"]) => crate::admin::search_shards(self, Some(idx)),
-            ("GET" | "POST", ["_flush"] | ["_cache", "clear"]) => crate::admin::acknowledge_shards(self, None),
-            ("GET" | "POST", [idx, "_flush"] | [idx, "_cache", "clear"]) => {
+            ("GET" | "POST", ["_flush"]) => {
+                self.refresh(None)?;
+                crate::admin::acknowledge_shards(self, None)
+            }
+            ("GET" | "POST", [idx, "_flush"]) => {
+                self.refresh(Some(idx))?;
                 crate::admin::acknowledge_shards(self, Some(idx))
             }
+            ("GET" | "POST", ["_cache", "clear"]) => crate::admin::acknowledge_shards(self, None),
+            ("GET" | "POST", [idx, "_cache", "clear"]) => crate::admin::acknowledge_shards(self, Some(idx)),
             (_, ["_mget"]) => crate::docapi::mget(self, req, None),
             (_, [idx, "_mget"]) => crate::docapi::mget(self, req, Some(idx)),
             (_, [idx, "_explain", id]) => crate::docapi::explain(self, req, idx, id),
@@ -645,12 +651,13 @@ impl Server {
             ("PUT", [idx]) => self.create_index(req, idx),
             ("DELETE", [idx]) if req.flag("ignore_unavailable") => {
                 let cat = self.cat();
-                let kept: Vec<&str> = idx
-                    .split(',')
-                    .filter(|n| cat.resolve(n, true).is_ok_and(|l| !l.is_empty()))
-                    .collect();
+                // missing names are skipped; `-name` exclusions are kept as they are, so they still apply to the
+                // wildcards that remain
+                let resolvable = |n: &str| cat.resolve(n, true).is_ok_and(|l| !l.is_empty());
+                let kept: Vec<&str> =
+                    idx.split(',').filter(|n| n.starts_with('-') || resolvable(n)).collect();
                 drop(cat);
-                if kept.is_empty() {
+                if kept.iter().all(|n| n.starts_with('-')) {
                     util::check_destructive(idx)?;
                     return ok(json!({"acknowledged": true}));
                 }
@@ -3291,6 +3298,10 @@ fn fp_step(paths: &[Vec<String>], key: &str) -> (bool, Vec<Vec<String>>) {
             }
         }
     }
+    // the same suffix reached through different `**` choices is one state: without this, repeated `**` grow
+    // the set exponentially with depth
+    rest.sort_unstable();
+    rest.dedup();
     (full, rest)
 }
 
@@ -3378,6 +3389,34 @@ mod server_tests {
             node_name: "n".into(),
         };
         (Server::new(conf, storage, cache, pool, budget), dir)
+    }
+
+    /// A default pipeline applies however the write names its index: directly, through an alias, or as a new
+    /// index whose template sets the pipeline.
+    #[test]
+    fn default_pipeline_through_alias_and_template() {
+        let (s, dir) = server();
+        let p = r#"{"processors":[{"set":{"field":"tagged","value":true}}]}"#;
+        assert_eq!(call(&s, "PUT", "/_ingest/pipeline/tag", p).0, 200);
+        let t = r#"{"index_patterns":["tpl-*"],"template":{"settings":{"index.default_pipeline":"tag"}}}"#;
+        assert_eq!(call(&s, "PUT", "/_index_template/t", t).0, 200);
+        assert_eq!(call(&s, "PUT", "/tpl-1/_doc/a?refresh=true", r#"{"n":1}"#).0, 201);
+        assert_eq!(call(&s, "GET", "/tpl-1/_doc/a", "").1["_source"]["tagged"], json!(true));
+        let body = r#"{"settings":{"index.default_pipeline":"tag"},"aliases":{"w":{"is_write_index":true}}}"#;
+        assert_eq!(call(&s, "PUT", "/real", body).0, 200);
+        assert_eq!(call(&s, "PUT", "/w/_doc/b?refresh=true", r#"{"n":2}"#).0, 201);
+        assert_eq!(call(&s, "GET", "/real/_doc/b", "").1["_source"]["tagged"], json!(true));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn filter_path_repeated_double_star_stays_small() {
+        let paths = vec![vec!["**".to_string(); 30]];
+        let mut cur = paths;
+        for _ in 0..30 {
+            cur = fp_step(&cur, "k").1;
+            assert!(cur.len() <= 31);
+        }
     }
 
     /// The shard keeps no record of written-out documents: versions, conflicts and realtime GETs come from the

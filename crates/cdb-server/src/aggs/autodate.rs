@@ -357,6 +357,8 @@ pub struct AutoSt {
     parts: Vec<(usize, Vec<(i64, Bucket)>)>,
     /// after the reduce: the rounding, the multiple of its unit a bucket spans, and the buckets
     out: Option<(usize, i64, Vec<(i64, Bucket)>)>,
+    /// the reduce stopped filling gaps at `search.max_buckets`: the response is a too_many_buckets error
+    pub too_many: bool,
 }
 
 impl AutoSt {
@@ -520,6 +522,7 @@ impl AutoSt {
         if let Some((idx, _, buckets)) = self.out.take() {
             self.parts.push((idx, buckets));
         }
+        self.too_many |= from.too_many;
         self.parts.extend(from.parts);
         if let Some((idx, _, buckets)) = from.out {
             self.parts.push((idx, buckets));
@@ -609,6 +612,11 @@ impl AutoSt {
                 if let Some(&(last_key, _)) = list.last() {
                     let mut gap = next(idx, last_key);
                     while gap < k {
+                        // a wide span at a coarse rounding would otherwise fill without end
+                        if list.len() >= crate::query::limits::max_buckets() {
+                            self.too_many = true;
+                            break;
+                        }
                         let mut empty = Bucket {
                             count: 0,
                             subs: d.subs.iter().map(new_state).collect(),

@@ -378,6 +378,15 @@ impl Templates {
         (settings, mappings, aliases, None)
     }
 
+    /// Whether any template sets a default or final pipeline (a cheap pre-check for the write paths).
+    pub fn mentions_pipeline(&self) -> bool {
+        let has = |b: &J| {
+            let t = b.to_string();
+            t.contains("default_pipeline") || t.contains("final_pipeline")
+        };
+        self.index.values().chain(self.component.values()).chain(self.legacy.values()).any(has)
+    }
+
     /// The body an index of this name is created with: the templates, then the request on top.
     /// A request to an index no template matches is returned unchanged.
     pub fn apply(&self, index: &str, request: &J) -> J {

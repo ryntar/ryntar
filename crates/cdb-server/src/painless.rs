@@ -1598,16 +1598,25 @@ impl Run {
                         V::str(c[as_index(arg(0)?, c.len())?].to_string())
                     }
                     "replace" => {
-                        let r = s.replace(text(0)?.as_str(), text(1)?.as_str());
-                        check_len(r.len())?;
-                        V::str(r)
+                        let (needle, with) = (text(0)?, text(1)?);
+                        // the result size is known before building it: an empty needle matches between every char
+                        let hits = if needle.is_empty() { s.chars().count() + 1 } else { s.matches(needle.as_str()).count() };
+                        check_len((s.len() - hits * needle.len()).saturating_add(hits.saturating_mul(with.len())))?;
+                        V::str(s.replace(needle.as_str(), with.as_str()))
                     }
                     "concat" => {
                         let t = text(0)?;
                         check_len(s.len() + t.len())?;
                         V::str(s.to_string() + &t)
                     }
-                    "split" | "splitOnToken" => V::list(s.split(text(0)?.as_str()).map(V::str).collect()),
+                    "split" | "splitOnToken" => {
+                        let sep = text(0)?;
+                        let n = if sep.is_empty() { s.chars().count() + 2 } else { s.matches(sep.as_str()).count() + 1 };
+                        if n > MAX_COLLECTION_LEN {
+                            return Err(err(format!("list is larger than the limit of [{MAX_COLLECTION_LEN}] elements")));
+                        }
+                        V::list(s.split(sep.as_str()).map(V::str).collect())
+                    }
                     "toString" => target.clone(),
                     "hashCode" => V::Int(s.chars().fold(0i32, |h, c| h.wrapping_mul(31).wrapping_add(c as i32)) as i64),
                     _ => return Err(unknown()),
