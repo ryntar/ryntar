@@ -3943,32 +3943,30 @@ impl<'a> ShardCtx<'a> {
         let q: Vec<char> = term.chars().collect();
         let pre: String = q.iter().take(prefix).collect();
         let mut found: HashMap<String, f32> = HashMap::new();
-        let mut c: Vec<char> = Vec::new();
-        let mut rows = EditRows::default();
+        let mut walk = EditWalk::new(&q, edits, transpositions);
         for dict in dicts {
             let from = dict.partition_point(|t| t.as_ref().as_bytes() < pre.as_bytes());
-            for t in dict[from..]
-                .iter()
-                .map(|t| t.as_ref())
-                .take_while(|t| t.starts_with(pre.as_str()))
-            {
-                // a cheap bound first: the lengths alone may already differ by more than the budget
-                if (t.len() as i64 - term.len() as i64).unsigned_abs() > 4 * edits as u64 + 3 || found.contains_key(t) {
-                    continue;
-                }
-                c.clear();
-                c.extend(t.chars());
-                if (c.len() as i64 - q.len() as i64).unsigned_abs() as u32 > edits {
-                    continue;
-                }
-                let ed = rows.distance(&q, &c, edits, transpositions);
-                if ed <= edits {
-                    let b = if ed == 0 {
-                        1.0
-                    } else {
-                        1.0 - ed as f32 / c.len().min(q.len()) as f32
-                    };
-                    found.insert(t.to_string(), b);
+            let len = dict[from..].partition_point(|t| t.as_ref().as_bytes().starts_with(pre.as_bytes()));
+            let terms = &dict[from..from + len];
+            walk.reset();
+            let mut i = 0;
+            while i < terms.len() {
+                let t = terms[i].as_ref();
+                i += 1;
+                match walk.feed(t) {
+                    Step::Match(ed, chars) => {
+                        if !found.contains_key(t) {
+                            let b = if ed == 0 {
+                                1.0
+                            } else {
+                                1.0 - ed as f32 / chars.min(q.len()) as f32
+                            };
+                            found.insert(t.to_string(), b);
+                        }
+                    }
+                    Step::Miss => {}
+                    // no term starting with these bytes is within the budget: skip them all
+                    Step::Dead(end) => i += run_len(&terms[i..], &t.as_bytes()[..end]),
                 }
             }
         }
@@ -4876,8 +4874,136 @@ fn fuzz_edits(fuzz: &Fuzz, term: &str) -> u32 {
     }
 }
 
-/// Edit distance with a budget, over three rolling rows kept between calls (a dictionary scan computes
-/// thousands of distances: no allocation per term).
+/// What [`EditWalk::feed`] learned about a term.
+#[derive(Debug, PartialEq)]
+enum Step {
+    /// within the budget: (the distance, the number of characters of the term)
+    Match(u32, usize),
+    /// over the budget
+    Miss,
+    /// over the budget, and so is every term that starts with the first `n` bytes of this one
+    Dead(usize),
+}
+
+/// Edit distances from one query term to the terms of a sorted dictionary, fed in order. The dynamic
+/// programming matrix runs over the characters of the dictionary term (one row per character), so the rows of
+/// the prefix a term shares with the previous one are kept, and a prefix whose row is already over the budget
+/// rules out every term that starts with it (the minimum of a row never decreases further down). The
+/// distance is optimal string alignment, like [`EditRows::distance`], which is the same matrix transposed:
+/// the distance is exact whenever it is within the budget.
+struct EditWalk<'q> {
+    q: &'q [char],
+    max: u32,
+    transpositions: bool,
+    /// rows of `q.len() + 1` cells: row `i` holds the distances of the first `i` characters of `chars`
+    rows: Vec<u32>,
+    /// the minimum of each row
+    mins: Vec<u32>,
+    /// characters of the previous term the rows were computed for
+    chars: Vec<char>,
+    /// byte end of each of `chars` in that term
+    ends: Vec<usize>,
+}
+
+impl<'q> EditWalk<'q> {
+    fn new(q: &'q [char], max: u32, transpositions: bool) -> EditWalk<'q> {
+        let mut w = EditWalk {
+            q,
+            max,
+            transpositions,
+            rows: Vec::new(),
+            mins: Vec::new(),
+            chars: Vec::new(),
+            ends: Vec::new(),
+        };
+        w.reset();
+        w
+    }
+
+    /// Forgets the previous term (a new dictionary starts).
+    fn reset(&mut self) {
+        self.rows.clear();
+        self.rows.extend(0..=self.q.len() as u32);
+        self.mins.clear();
+        self.mins.push(0);
+        self.chars.clear();
+        self.ends.clear();
+    }
+
+    fn feed(&mut self, t: &str) -> Step {
+        let w = self.q.len() + 1;
+        let mut it = t.char_indices().peekable();
+        // the rows of the prefix shared with the previous term stay
+        let mut k = 0;
+        while k < self.chars.len() {
+            match it.peek() {
+                Some(&(_, c)) if c == self.chars[k] => {
+                    it.next();
+                    k += 1;
+                }
+                _ => break,
+            }
+        }
+        self.chars.truncate(k);
+        self.ends.truncate(k);
+        self.rows.truncate((k + 1) * w);
+        self.mins.truncate(k + 1);
+        if self.mins[k] > self.max {
+            return Step::Dead(if k == 0 { 0 } else { self.ends[k - 1] });
+        }
+        for (b, c) in it {
+            let i = self.chars.len() + 1;
+            self.chars.push(c);
+            self.ends.push(b + c.len_utf8());
+            self.rows.resize((i + 1) * w, 0);
+            let (before, cur) = self.rows.split_at_mut(i * w);
+            let prev = &before[(i - 1) * w..];
+            let prev2 = if i > 1 {
+                &before[(i - 2) * w..(i - 1) * w]
+            } else {
+                &[][..]
+            };
+            cur[0] = i as u32;
+            let mut min = cur[0];
+            for j in 1..w {
+                let cost = (c != self.q[j - 1]) as u32;
+                let mut v = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
+                if self.transpositions && i > 1 && j > 1 && c == self.q[j - 2] && self.chars[i - 2] == self.q[j - 1] {
+                    v = v.min(prev2[j - 2] + 1);
+                }
+                cur[j] = v;
+                min = min.min(v);
+            }
+            self.mins.push(min);
+            if min > self.max {
+                return Step::Dead(b + c.len_utf8());
+            }
+        }
+        let ed = self.rows[self.rows.len() - 1];
+        if ed <= self.max {
+            Step::Match(ed, self.chars.len())
+        } else {
+            Step::Miss
+        }
+    }
+}
+
+/// The number of leading terms of a sorted slice that start with `p` (an exponential search: the run is
+/// usually short).
+fn run_len<S: AsRef<str>>(s: &[S], p: &[u8]) -> usize {
+    let starts = |t: &S| t.as_ref().as_bytes().starts_with(p);
+    let mut hi = 1;
+    while hi <= s.len() && starts(&s[hi - 1]) {
+        hi *= 2;
+    }
+    let lo = hi / 2;
+    let hi = hi.min(s.len());
+    lo + s[lo..hi].partition_point(starts)
+}
+
+/// Edit distance with a budget, over three rolling rows kept between calls: the reference the dictionary walk
+/// ([`EditWalk`]) is tested against.
+#[cfg(test)]
 #[derive(Default)]
 struct EditRows {
     prev2: Vec<u32>,
@@ -4885,6 +5011,7 @@ struct EditRows {
     cur: Vec<u32>,
 }
 
+#[cfg(test)]
 impl EditRows {
     /// Levenshtein distance between `a` and `b`, with adjacent transpositions as one edit when
     /// `transpositions` (optimal string alignment — Lucene's fuzzy automaton). Returns `max + 1` as soon as
@@ -5261,5 +5388,101 @@ mod limit_tests {
         let f = c.finish(false, None).unwrap();
         assert_eq!(f.docs.len(), 2);
         assert!(f.scores.is_none());
+    }
+}
+
+#[cfg(test)]
+mod fuzzy_walk_tests {
+    use super::*;
+
+    /// The expansion as it was computed before the dictionary walk: every term on its own.
+    fn reference(dicts: &[Vec<String>], term: &str, edits: u32, prefix: usize, trans: bool) -> Vec<(String, f32)> {
+        let q: Vec<char> = term.chars().collect();
+        let pre: String = q.iter().take(prefix).collect();
+        let mut found: HashMap<String, f32> = HashMap::new();
+        let mut rows = EditRows::default();
+        for dict in dicts {
+            for t in dict.iter().filter(|t| t.starts_with(pre.as_str())) {
+                let c: Vec<char> = t.chars().collect();
+                let ed = rows.distance(&q, &c, edits, trans);
+                if ed <= edits {
+                    let b = if ed == 0 {
+                        1.0
+                    } else {
+                        1.0 - ed as f32 / c.len().min(q.len()) as f32
+                    };
+                    found.insert(t.clone(), b);
+                }
+            }
+        }
+        let mut v: Vec<(String, f32)> = found.into_iter().collect();
+        v.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.0.as_bytes().cmp(b.0.as_bytes()))
+        });
+        v
+    }
+
+    #[test]
+    fn walk_finds_what_every_term_on_its_own_finds() {
+        // a small alphabet with multi-byte characters, so that terms share prefixes and are near each other
+        let alphabet = ['a', 'b', 'c', 'é', 'ж', '😀'];
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let word = |next: &mut dyn FnMut(usize) -> usize| -> String {
+            let len = next(8);
+            (0..len).map(|_| alphabet[next(alphabet.len())]).collect()
+        };
+        for round in 0..300 {
+            let dicts: Vec<Vec<String>> = (0..1 + round % 3)
+                .map(|_| {
+                    let mut d: Vec<String> = (0..next(400)).map(|_| word(&mut next)).collect();
+                    d.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+                    d.dedup();
+                    d
+                })
+                .collect();
+            let term = word(&mut next);
+            for edits in 0..=3 {
+                for prefix in [0, 1, 2] {
+                    for trans in [true, false] {
+                        let got = ShardCtx::fuzzy_terms(
+                            dicts.iter().map(|d| d.as_slice()),
+                            &term,
+                            edits,
+                            prefix,
+                            usize::MAX,
+                            trans,
+                        );
+                        let want = reference(&dicts, &term, edits, prefix, trans);
+                        assert_eq!(
+                            got.len(),
+                            want.len(),
+                            "{term:?} edits {edits} prefix {prefix} trans {trans}"
+                        );
+                        for (g, w) in got.iter().zip(&want) {
+                            assert_eq!(g.0, w.0);
+                            assert_eq!(g.1.to_bits(), w.1.to_bits());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn run_len_counts_the_leading_run() {
+        let d = ["a", "ab", "abc", "abd", "b", "ba"];
+        assert_eq!(run_len(&d, b"a"), 4);
+        assert_eq!(run_len(&d[1..], b"ab"), 3);
+        assert_eq!(run_len(&d, b"b"), 0);
+        assert_eq!(run_len(&d[4..], b"b"), 2);
+        assert_eq!(run_len(&d[..0], b"a"), 0);
     }
 }
