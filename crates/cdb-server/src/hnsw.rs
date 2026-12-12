@@ -169,6 +169,7 @@ enum Nbrs<'a> {
     Copy(&'a mut dyn FnMut(u32, &mut Vec<u32>)),
 }
 
+#[allow(clippy::too_many_arguments)]
 fn search_level(
     sim: &dyn Fn(u32) -> f32,
     fetch: &dyn Fn(u32),

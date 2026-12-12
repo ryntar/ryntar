@@ -3,6 +3,7 @@
 use super::*;
 
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)] // one per aggregation of a request: boxing buys nothing
 pub enum SDef {
     Str {
         field: String,

@@ -221,9 +221,9 @@ fn raise_open_files_limit() -> u64 {
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } != 0 {
         return 0;
     }
-    let mut want = rl.rlim_max;
+    let want = rl.rlim_max;
     #[cfg(target_os = "macos")]
-    {
+    let want = {
         let mut per_proc: libc::c_int = 0;
         let mut len = std::mem::size_of::<libc::c_int>();
         // SAFETY: reads one int sysctl into a buffer of its size
@@ -237,9 +237,11 @@ fn raise_open_files_limit() -> u64 {
             )
         } == 0;
         if ok && per_proc > 0 {
-            want = want.min(per_proc as libc::rlim_t);
+            want.min(per_proc as libc::rlim_t)
+        } else {
+            want
         }
-    }
+    };
     if want > rl.rlim_cur {
         let new = libc::rlimit {
             rlim_cur: want,
@@ -247,10 +249,10 @@ fn raise_open_files_limit() -> u64 {
         };
         // SAFETY: setrlimit reads the struct passed by pointer; raising the soft limit up to the hard one is allowed
         if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &new) } == 0 {
-            return want as u64;
+            return want;
         }
     }
-    rl.rlim_cur as u64
+    rl.rlim_cur
 }
 
 #[cfg(not(unix))]

@@ -288,7 +288,8 @@ impl IdWriter {
     }
 }
 
-/// Writes the id table of a segment (version 2) from whole lists.
+/// Writes the id table of a segment (version 2) from whole lists (tests).
+#[cfg(test)]
 pub fn write(storage: &dyn Storage, path: &str, ids: &[Box<str>], vers: &[(u64, u64)]) -> EsResult<()> {
     let mut w = IdWriter::create(storage, path, ids.len())?;
     for (r, id) in ids.iter().enumerate() {

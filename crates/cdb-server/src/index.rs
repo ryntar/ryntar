@@ -384,7 +384,7 @@ fn unsigned_long(v: &str) -> EsResult<i64> {
             let t = f.trunc();
             if t < 0.0 || t >= 1.8446744073709552e19 {
                 Err(out())
-            } else if t >= 9.223372036854775807e18 {
+            } else if t >= -(i64::MIN as f64) {
                 unsigned_long(&format!("{t:.0}"))
             } else {
                 Ok(t as i64)
@@ -3216,7 +3216,7 @@ impl Index {
                             };
                             let unsigned = def.declared.as_deref() == Some("unsigned_long");
                             let n = match x {
-                                J::Number(n) if unsigned => Some(unsigned_long(&n.to_string()).map_err(|e| fail(e))?),
+                                J::Number(n) if unsigned => Some(unsigned_long(&n.to_string()).map_err(&fail)?),
                                 J::Number(n) => {
                                     let f = n.as_i64().map(|i| i as f64).or_else(|| n.as_f64()).unwrap_or(f64::NAN);
                                     let exact_long = n.as_i64().is_some();
@@ -3263,7 +3263,7 @@ impl Index {
                                             .or_else(|| v.parse::<f64>().ok().map(|f| f.trunc() as i64)),
                                     }
                                 }
-                                J::String(s) => Some(unsigned_long(s.trim()).map_err(|e| fail(e))?),
+                                J::String(s) => Some(unsigned_long(s.trim()).map_err(&fail)?),
                                 _ => None,
                             };
                             Val::I(n.ok_or_else(|| bad(t.name()))?)

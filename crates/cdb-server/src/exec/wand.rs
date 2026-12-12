@@ -62,6 +62,7 @@ pub(crate) trait DocScorer {
 // ------------------------------------------------------------------------------------------ shard plan
 
 /// A query analyzed for a shard, statistics resolved.
+#[allow(clippy::large_enum_variant)] // built once per shard and query; kept unboxed (no behaviour or layout change)
 pub(crate) enum Node {
     Nothing,
     Term {
@@ -116,6 +117,7 @@ fn term_docs(tf: Arc<TextField>, term: &str, pre: &Pre, file: u64) -> EsResult<O
 
 /// A scoring clause of a `bool`: scored by a scorer, or a constant-score query (its score from the clause
 /// executor).
+#[allow(clippy::large_enum_variant)] // built once per shard and query; kept unboxed
 pub(crate) enum Part {
     Scored(Node),
     Const(Q),
