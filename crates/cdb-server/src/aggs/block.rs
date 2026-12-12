@@ -2441,10 +2441,8 @@ fn root_keyword_cardinality(col: u32, set: &mut FxHashSet<TKey>, st: &SegState, 
         while b != 0 {
             let c = w * 64 + b.trailing_zeros() as usize;
             b &= b - 1;
-            let k = TKey::S(dict[c].clone());
-            if !set.contains(&k) {
-                set.insert(k);
-            }
+            // one lookup: a value already in the set only drops the new handle
+            set.insert(TKey::S(dict[c].clone()));
         }
     }
     Ok(())
