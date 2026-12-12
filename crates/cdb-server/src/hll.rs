@@ -142,10 +142,15 @@ fn estimate_bias(e: f64, p: u32) -> f64 {
 /// beyond it the registers give the estimate, with the bias correction of HyperLogLog++.
 pub fn estimate(hashes: &[u64], p: u32) -> u64 {
     let lc_threshold = (((1usize << p) / 4) as f64 * 0.75) as usize;
-    let mut enc: Vec<u32> = hashes.iter().map(|h| encode(*h, p)).collect();
-    enc.sort_unstable();
-    enc.dedup();
-    if enc.len() <= lc_threshold {
+    // The distinct encoded hashes are counted only up to the threshold: the set grows with every hash, so
+    // once it holds more than the threshold the final count does too and the registers decide.
+    let mut enc: rustc_hash::FxHashSet<u32> = rustc_hash::FxHashSet::default();
+    enc.reserve(hashes.len().min(lc_threshold + 1));
+    let small = hashes.iter().all(|h| {
+        enc.insert(encode(*h, p));
+        enc.len() <= lc_threshold
+    });
+    if small {
         let slots = (1u64 << P2) as f64;
         return linear_counting(slots, slots - enc.len() as f64);
     }
@@ -218,6 +223,34 @@ mod tests {
         (17, "1:1 2:2 3:3 4:4 5:5 6:6 8:8 10:10 13:13 17:17 23:23 31:31 42:42 57:57 78:78 106:106 145:145 198:198 271:271 371:371 508:508 695:695 952:952 1304:1304 1786:1786 2446:2446 3351:3351 4590:4590 6288:6288 8614:8614 11801:11802 16167:16168 22148:22146 30342:30406 41568:41665 56948:57099"),
         (18, "1:1 2:2 3:3 4:4 5:5 6:6 8:8 10:10 13:13 17:17 23:23 31:31 42:42 57:57 78:78 106:106 145:145 198:198 271:271 371:371 508:508 695:695 952:952 1304:1304 1786:1786 2446:2446 3351:3351 4590:4590 6288:6288 8614:8614 11801:11802 16167:16168 22148:22146 30342:30343 41568:41569 56948:57005"),
     ];
+
+    /// The estimate as it was computed before the linear-counting phase stopped counting at the threshold.
+    fn estimate_reference(hashes: &[u64], p: u32) -> u64 {
+        let lc_threshold = (((1usize << p) / 4) as f64 * 0.75) as usize;
+        let mut enc: Vec<u32> = hashes.iter().map(|h| encode(*h, p)).collect();
+        enc.sort_unstable();
+        enc.dedup();
+        if enc.len() <= lc_threshold {
+            let slots = (1u64 << P2) as f64;
+            return linear_counting(slots, slots - enc.len() as f64);
+        }
+        estimate(hashes, p)
+    }
+
+    #[test]
+    fn repeated_hashes_and_the_threshold_do_not_change_the_estimate() {
+        for p in [4, 10, 14, 18] {
+            let lc = (((1usize << p) / 4) as f64 * 0.75) as usize;
+            for n in [0, 1, lc - 1, lc, lc + 1, lc + 2, 3 * lc] {
+                let hs: Vec<u64> = (1..=n as u64).map(mix64).collect();
+                let mut twice = hs.clone();
+                twice.extend(hs.iter().rev());
+                let want = estimate_reference(&hs, p);
+                assert_eq!(estimate(&hs, p), want, "precision {p}, {n} values");
+                assert_eq!(estimate(&twice, p), want, "precision {p}, {n} values twice");
+            }
+        }
+    }
 
     #[test]
     fn estimates_match_the_reference_at_every_precision() {

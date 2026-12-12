@@ -5753,19 +5753,38 @@ fn merge_state(d: &AggDef, into: &mut St, from: St, plain: bool) {
 
 /// Cardinality value as ES estimates it (HyperLogLog++), from the exact key set.
 fn card_estimate(set: &rustc_hash::FxHashSet<TKey>, precision: u32, ip: bool) -> u64 {
-    let hashes: Vec<u64> = set
-        .iter()
-        .map(|k| match k {
-            // an address is hashed as its 16 bytes
-            TKey::S(s) if ip => match crate::ip::key_addr(s) {
-                Some(a) => crate::hll::murmur3_128_h1(&a),
-                None => crate::hll::murmur3_128_h1(s.as_bytes()),
-            },
-            TKey::S(s) => crate::hll::murmur3_128_h1(s.as_bytes()),
-            TKey::I(i) => crate::hll::mix64(*i as u64),
-            TKey::F(bits) => crate::hll::mix64(*bits),
-        })
-        .collect();
+    card_estimate_parts(std::slice::from_ref(set), precision, ip)
+}
+
+/// The value of [`card_estimate`] for the union of `parts`, without building the union: the estimate is a
+/// function of the set of value hashes, and a value in several parts only repeats its hash (the encoded
+/// hashes are counted distinct, a register keeps the maximum). Large inputs are hashed in parallel.
+fn card_estimate_parts(parts: &[rustc_hash::FxHashSet<TKey>], precision: u32, ip: bool) -> u64 {
+    let hash = |k: &TKey| match k {
+        // an address is hashed as its 16 bytes
+        TKey::S(s) if ip => match crate::ip::key_addr(s) {
+            Some(a) => crate::hll::murmur3_128_h1(&a),
+            None => crate::hll::murmur3_128_h1(s.as_bytes()),
+        },
+        TKey::S(s) => crate::hll::murmur3_128_h1(s.as_bytes()),
+        TKey::I(i) => crate::hll::mix64(*i as u64),
+        TKey::F(bits) => crate::hll::mix64(*bits),
+    };
+    let n: usize = parts.iter().map(|p| p.len()).sum();
+    let hashes: Vec<u64> = if n >= 1 << 16 {
+        use rayon::prelude::*;
+        let lists: Vec<Vec<u64>> = parts
+            .par_iter()
+            .flat_map_iter(|p| {
+                let keys: Vec<&TKey> = p.iter().collect();
+                keys.chunks(1 << 15).map(|c| c.to_vec()).collect::<Vec<_>>()
+            })
+            .map(|c| c.into_iter().map(hash).collect())
+            .collect();
+        lists.concat()
+    } else {
+        parts.iter().flat_map(|p| p.iter().map(hash)).collect()
+    };
     crate::hll::estimate(&hashes, precision)
 }
 
@@ -6021,7 +6040,15 @@ fn gap_keys(first: f64, last: f64, interval: f64, months: u32, budget: &BucketBu
 }
 
 fn render(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
-    let mut j = render_kind(d, s, cx)?;
+    render_with(d, s, cx, None)
+}
+
+/// [`render`]; `card`: the value of a cardinality estimated already (its state is then empty).
+fn render_with(d: &AggDef, s: St, cx: &RenderCx<'_>, card: Option<u64>) -> EsResult<J> {
+    let mut j = match (&d.kind, card) {
+        (Kind::Cardinality { .. }, Some(v)) => json!({ "value": v }),
+        _ => render_kind(d, s, cx)?,
+    };
     if !matches!(d.kind, Kind::Range { .. }) {
         if let Some(f) = number_format(d, &|f: &str| cx.types.get(f).cloned()) {
             add_number_strings(&mut j, &f);
@@ -6909,11 +6936,19 @@ pub fn reduce(spec: &J, mut shards: Vec<ShardAggs>) -> EsResult<J> {
         s.finish_shard(n);
     }
     let mut states: Vec<St> = defs.iter().map(new_state).collect();
+    // the sets of a top-level cardinality are not merged: its value is estimated from the shard sets
+    let mut card_parts: Vec<Option<Vec<rustc_hash::FxHashSet<TKey>>>> = defs
+        .iter()
+        .map(|d| matches!(d.kind, Kind::Cardinality { .. }).then(Vec::new))
+        .collect();
     let mut types: HashMap<String, FType> = HashMap::new();
     for (si, s) in shards.into_iter().enumerate() {
         let _ = si;
         for (i, st) in s.states.into_iter().enumerate() {
-            merge_state(&defs[i], &mut states[i], st, false);
+            match (&mut card_parts[i], st) {
+                (Some(parts), St::Card(set)) => parts.push(set),
+                (_, st) => merge_state(&defs[i], &mut states[i], st, false),
+            }
         }
         for (k, v) in s.types {
             types.insert(k, v);
@@ -6927,7 +6962,12 @@ pub fn reduce(spec: &J, mut shards: Vec<ShardAggs>) -> EsResult<J> {
         span: Default::default(),
     };
     let mut out = Map::new();
-    for (d, s) in defs.iter().zip(states) {
+    for ((d, s), parts) in defs.iter().zip(states).zip(card_parts) {
+        if let (Kind::Cardinality { precision, ip, .. }, Some(parts)) = (&d.kind, parts) {
+            let card = card_estimate_parts(&parts, *precision, *ip);
+            out.insert(d.name.clone(), render_with(d, s, &cx, Some(card))?);
+            continue;
+        }
         if is_parent_pipeline(&d.kind) {
             return Err(EsError::new(400, "action_request_validation_exception", format!("Validation Failed: 1: bucket_script aggregation [{}] must be declared inside of another aggregation;", d.name)));
         }
@@ -7032,6 +7072,43 @@ impl ShardAggs {
 #[cfg(test)]
 mod limit_tests {
     use super::*;
+
+    #[test]
+    fn cardinality_of_shard_sets_equals_that_of_their_union() {
+        let key = |i: u64, kind: u64| match kind {
+            0 => TKey::S(format!("v{}", i * 7919 % 1_000_003).into()),
+            1 => TKey::I((i * 31) as i64 - 5000),
+            _ => TKey::F(((i as f64) * 0.25).to_bits()),
+        };
+        // sizes around the linear-counting threshold of precision 14 (3072) and the parallel path (65536)
+        for (n, kind, precision) in [
+            (10, 0, 14),
+            (3000, 0, 14),
+            (4000, 1, 14),
+            (90_000, 0, 14),
+            (200_000, 2, 16),
+            (70_000, 1, 4),
+        ] {
+            let mut parts: Vec<rustc_hash::FxHashSet<TKey>> = (0..5).map(|_| Default::default()).collect();
+            let mut union: rustc_hash::FxHashSet<TKey> = Default::default();
+            for i in 0..n {
+                // overlapping parts: a value lands in one or two of them
+                let k = key(i, kind);
+                parts[(i % 5) as usize].insert(k.clone());
+                if i % 3 == 0 {
+                    parts[((i / 3) % 5) as usize].insert(k.clone());
+                }
+                union.insert(k);
+            }
+            for ip in [false, true] {
+                assert_eq!(
+                    card_estimate_parts(&parts, precision, ip),
+                    card_estimate(&union, precision, ip),
+                    "n {n}, kind {kind}, precision {precision}, ip {ip}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn bucket_budget_counts_the_whole_response() {
