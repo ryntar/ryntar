@@ -233,6 +233,7 @@ dependencies = [
  "mimalloc",
  "rayon",
  "regex",
+ "regex-automata",
  "roaring",
  "rustc-hash",
  "serde",

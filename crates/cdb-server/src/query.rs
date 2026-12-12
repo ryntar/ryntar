@@ -3966,7 +3966,7 @@ impl<'a> ShardCtx<'a> {
                     }
                     Step::Miss => {}
                     // no term starting with these bytes is within the budget: skip them all
-                    Step::Dead(end) => i += run_len(&terms[i..], &t.as_bytes()[..end]),
+                    Step::Dead(end) => i += crate::multiterm::run_len(&terms[i..], &t.as_bytes()[..end]),
                 }
             }
         }
@@ -4988,19 +4988,6 @@ impl<'q> EditWalk<'q> {
     }
 }
 
-/// The number of leading terms of a sorted slice that start with `p` (an exponential search: the run is
-/// usually short).
-fn run_len<S: AsRef<str>>(s: &[S], p: &[u8]) -> usize {
-    let starts = |t: &S| t.as_ref().as_bytes().starts_with(p);
-    let mut hi = 1;
-    while hi <= s.len() && starts(&s[hi - 1]) {
-        hi *= 2;
-    }
-    let lo = hi / 2;
-    let hi = hi.min(s.len());
-    lo + s[lo..hi].partition_point(starts)
-}
-
 /// Edit distance with a budget, over three rolling rows kept between calls: the reference the dictionary walk
 /// ([`EditWalk`]) is tested against.
 #[cfg(test)]
@@ -5394,6 +5381,7 @@ mod limit_tests {
 #[cfg(test)]
 mod fuzzy_walk_tests {
     use super::*;
+    use crate::multiterm::run_len;
 
     /// The expansion as it was computed before the dictionary walk: every term on its own.
     fn reference(dicts: &[Vec<String>], term: &str, edits: u32, prefix: usize, trans: bool) -> Vec<(String, f32)> {

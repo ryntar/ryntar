@@ -32,8 +32,12 @@ enum Kind {
     /// every term in the prefix range matches
     Prefix,
     Glob(Vec<Tok>),
-    Regex(regex::Regex),
+    /// the regular expression, and the same as a lazy DFA for the dictionary walk (`None`: it could not be
+    /// built, every term is tested with the regular expression)
+    Regex(regex::Regex, Option<Box<LazyDfa>>),
 }
+
+type LazyDfa = regex_automata::hybrid::dfa::DFA;
 
 #[derive(Clone, Debug)]
 pub struct TermMatcher {
@@ -202,9 +206,19 @@ impl TermMatcher {
         } else {
             ast.literal_prefix().0
         };
+        let dfa = LazyDfa::builder()
+            .syntax(
+                regex_automata::util::syntax::Config::new()
+                    .case_insensitive(case_insensitive)
+                    .dot_matches_new_line(true),
+            )
+            .thompson(regex_automata::nfa::thompson::Config::new().nfa_size_limit(Some(REGEX_SIZE_LIMIT)))
+            .build(&source)
+            .ok()
+            .map(Box::new);
         Ok(TermMatcher {
             prefix,
-            kind: Kind::Regex(re),
+            kind: Kind::Regex(re, dfa),
             fold: false,
         })
     }
@@ -231,7 +245,7 @@ impl TermMatcher {
                 }
             }
             Kind::Glob(toks) => glob(toks, term.as_bytes()),
-            Kind::Regex(re) => re.is_match(term),
+            Kind::Regex(re, _) => re.is_match(term),
         }
     }
 
@@ -241,8 +255,120 @@ impl TermMatcher {
         let from = sorted.partition_point(|t| t.as_ref().as_bytes() < p);
         let len = sorted[from..].partition_point(|t| t.as_ref().as_bytes().starts_with(p));
         let all = matches!(self.kind, Kind::Prefix);
-        (from..from + len).filter(move |i| all || self.is_match(sorted[*i].as_ref()))
+        let mut walk = match &self.kind {
+            Kind::Regex(_, Some(dfa)) => Some(DfaWalk::new(dfa)),
+            _ => None,
+        };
+        let terms = &sorted[from..from + len];
+        let mut i = 0;
+        std::iter::from_fn(move || {
+            while i < terms.len() {
+                let t = terms[i].as_ref();
+                i += 1;
+                let hit = match walk.as_mut().map(|w| w.feed(t.as_bytes())) {
+                    None => all || self.is_match(t),
+                    Some(Walked::Match) => true,
+                    Some(Walked::Miss) => false,
+                    Some(Walked::Dead(end)) => {
+                        i += run_len(&terms[i..], &t.as_bytes()[..end]);
+                        false
+                    }
+                    Some(Walked::Unknown) => self.is_match(t),
+                };
+                if hit {
+                    return Some(from + i - 1);
+                }
+            }
+            None
+        })
     }
+}
+
+/// What [`DfaWalk::feed`] learned about a term.
+enum Walked {
+    Match,
+    Miss,
+    /// no match, nor for any term that starts with the first `n` bytes of this one
+    Dead(usize),
+    /// the automaton gave up: ask the regular expression
+    Unknown,
+}
+
+/// Runs the terms of a sorted dictionary, in order, through the lazy DFA of an anchored regular expression.
+/// The states after each byte of the previous term are kept, so only the bytes after the prefix a term shares
+/// with it are stepped, and a prefix that leads to the dead state rules out every term that starts with it.
+struct DfaWalk<'d> {
+    dfa: &'d LazyDfa,
+    cache: regex_automata::hybrid::dfa::Cache,
+    /// `states[k]`: the state after the first `k` bytes of `bytes` (`states[0]` the start state)
+    states: Vec<regex_automata::hybrid::LazyStateID>,
+    bytes: Vec<u8>,
+}
+
+impl<'d> DfaWalk<'d> {
+    fn new(dfa: &'d LazyDfa) -> DfaWalk<'d> {
+        DfaWalk {
+            dfa,
+            cache: dfa.create_cache(),
+            states: Vec::new(),
+            bytes: Vec::new(),
+        }
+    }
+
+    fn feed(&mut self, t: &[u8]) -> Walked {
+        let clears = self.cache.clear_count();
+        let r = self.step(t);
+        if r.is_none() || self.cache.clear_count() != clears {
+            // the cache was cleared: the kept states are no longer valid
+            self.states.clear();
+            self.bytes.clear();
+        }
+        r.unwrap_or(Walked::Unknown)
+    }
+
+    fn step(&mut self, t: &[u8]) -> Option<Walked> {
+        if self.states.is_empty() {
+            let cfg = regex_automata::util::start::Config::new().anchored(regex_automata::Anchored::Yes);
+            self.states.push(self.dfa.start_state(&mut self.cache, &cfg).ok()?);
+            self.bytes.clear();
+        }
+        let shared = self.bytes.iter().zip(t).take_while(|(a, b)| a == b).count();
+        self.bytes.truncate(shared);
+        self.states.truncate(shared + 1);
+        let mut sid = self.states[shared];
+        if sid.is_dead() {
+            return Some(Walked::Dead(shared));
+        }
+        for (k, &b) in t.iter().enumerate().skip(shared) {
+            sid = self.dfa.next_state(&mut self.cache, sid, b).ok()?;
+            if sid.is_quit() {
+                return None;
+            }
+            self.bytes.push(b);
+            self.states.push(sid);
+            if sid.is_dead() {
+                return Some(Walked::Dead(k + 1));
+            }
+        }
+        let end = self.dfa.next_eoi_state(&mut self.cache, sid).ok()?;
+        if end.is_quit() {
+            return None;
+        }
+        Some(if end.is_match() { Walked::Match } else { Walked::Miss })
+    }
+}
+
+/// The number of leading terms of a sorted slice that start with `p` (an exponential search: the run is
+/// usually short).
+pub(crate) fn run_len<S: AsRef<str>>(s: &[S], p: &[u8]) -> usize {
+    let starts = |t: &S| t.as_ref().as_bytes().starts_with(p);
+    let mut hi = 1;
+    while hi <= s.len() && starts(&s[hi - 1]) {
+        hi *= 2;
+    }
+    let lo = hi / 2;
+    let hi = hi.min(s.len());
+    lo + s[lo..hi].partition_point(starts)
 }
 
 // ------------------------------------------------------------------ Lucene regular expressions
@@ -602,6 +728,56 @@ mod tests {
                     si = next;
                 }
                 _ => return false,
+            }
+        }
+    }
+
+    #[test]
+    fn dictionary_walk_of_a_regexp_finds_what_the_regexp_matches() {
+        let alphabet = ['a', 'b', 'c', 'é', 'A', '\n'];
+        let mut seed = 0x1234_5678_9abc_def1u64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let patterns = [
+            "a.*",
+            ".*b",
+            "[a-b]+c",
+            "(ab|ba)*",
+            "a?b?c?",
+            ".*é.*",
+            "[^a]*",
+            "ab{1,3}c?",
+            "a|bc|cab",
+            "#",
+            "@",
+            ".",
+            "(a|é)(b|c)*a",
+            "[abc]{2}",
+            ".*(aa|bb).*",
+            "c[a-c]*é",
+        ];
+        for p in patterns {
+            for ci in [false, true] {
+                let m = TermMatcher::regexp(p, ci).unwrap();
+                let Kind::Regex(re, Some(_)) = &m.kind else {
+                    panic!("no automaton for {p}")
+                };
+                for _ in 0..40 {
+                    let mut dict: Vec<String> = (0..next(300))
+                        .map(|_| (0..next(7)).map(|_| alphabet[next(alphabet.len())]).collect())
+                        .collect();
+                    dict.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+                    dict.dedup();
+                    let got: Vec<usize> = m.matches(&dict).collect();
+                    let want: Vec<usize> = (0..dict.len())
+                        .filter(|i| dict[*i].starts_with(m.literal_prefix()) && re.is_match(&dict[*i]))
+                        .collect();
+                    assert_eq!(got, want, "{p} ci {ci}");
+                }
             }
         }
     }
