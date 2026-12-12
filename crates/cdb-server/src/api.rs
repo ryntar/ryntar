@@ -906,9 +906,15 @@ impl Server {
 
     /// The index templates in force: from the cluster state in a cluster, from the catalog on a single node.
     pub(crate) fn templates(&self) -> crate::templates::Templates {
+        self.with_templates(Clone::clone)
+    }
+
+    /// Reads the index templates in place, without the copy [`Server::templates`] makes. On a single node the
+    /// catalog is locked meanwhile: `f` must not go back to the server.
+    pub(crate) fn with_templates<T>(&self, f: impl FnOnce(&crate::templates::Templates) -> T) -> T {
         match self.node.get() {
-            Some(n) => n.sm.get().templates.clone(),
-            None => self.cat().templates.clone(),
+            Some(n) => f(&n.sm.get().templates),
+            None => f(&self.cat().templates),
         }
     }
 
@@ -3421,6 +3427,17 @@ mod server_tests {
         assert_eq!(call(&s, "PUT", "/real", body).0, 200);
         assert_eq!(call(&s, "PUT", "/w/_doc/b?refresh=true", r#"{"n":2}"#).0, 201);
         assert_eq!(call(&s, "GET", "/real/_doc/b", "").1["_source"]["tagged"], json!(true));
+        // an alias without a write index takes the pipelines of the templates matching its name, as in
+        // Elasticsearch (IngestService.resolvePipelines); the write itself is still refused
+        for i in ["m1", "m2"] {
+            assert_eq!(
+                call(&s, "PUT", &format!("/{i}"), r#"{"aliases":{"tpl-alias":{}}}"#).0,
+                200
+            );
+        }
+        let got = crate::ingest::apply(&s, None, "tpl-alias", None, br#"{"n":3}"#).unwrap();
+        assert!(!matches!(got, crate::ingest::Ingested::Unchanged));
+        assert_eq!(call(&s, "POST", "/tpl-alias/_doc", r#"{"n":3}"#).0, 400);
         let _ = std::fs::remove_dir_all(dir);
     }
 

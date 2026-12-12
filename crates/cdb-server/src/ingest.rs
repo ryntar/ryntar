@@ -2236,8 +2236,9 @@ fn pipeline_settings(srv: &Server, name: &str) -> (Option<String>, Option<String
     if let Some(i) = target {
         return from_index(&i);
     }
-    // not there yet: the write creates it from the matching templates
-    let body = srv.templates().apply(name, &J::Null);
+    // not there yet: the write creates it from the matching templates. An alias without a write index lands
+    // here too, as in Elasticsearch (IngestService.resolvePipelines); the write is refused afterwards.
+    let body = srv.with_templates(|t| t.apply(name, &J::Null));
     let settings = &body["settings"];
     (
         pick(settings.get("index.default_pipeline")),
@@ -2268,7 +2269,7 @@ pub fn any_index_pipeline(srv: &Server) -> bool {
             .read()
             .is_ok_and(|s| s.raw.get("index.default_pipeline").is_some() || s.raw.get("index.final_pipeline").is_some())
     });
-    in_indices || srv.templates().mentions_pipeline()
+    in_indices || srv.with_templates(|t| t.mentions_pipeline())
 }
 
 /// Runs the pipelines that apply to one document.

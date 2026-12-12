@@ -378,12 +378,17 @@ impl Templates {
         (settings, mappings, aliases, None)
     }
 
-    /// Whether any template sets a default or final pipeline (a cheap pre-check for the write paths).
+    /// Whether any template sets a default or final pipeline (a pre-check the write paths run per request, so
+    /// it only looks at keys and allocates nothing). May say yes for a field of that name, never a wrong no.
     pub fn mentions_pipeline(&self) -> bool {
-        let has = |b: &J| {
-            let t = b.to_string();
-            t.contains("default_pipeline") || t.contains("final_pipeline")
-        };
+        fn has(v: &J) -> bool {
+            match v {
+                J::Object(o) => o
+                    .iter()
+                    .any(|(k, x)| k.ends_with("default_pipeline") || k.ends_with("final_pipeline") || has(x)),
+                _ => false,
+            }
+        }
         self.index
             .values()
             .chain(self.component.values())
@@ -458,6 +463,25 @@ mod tests {
         .unwrap();
         t.put(Kind::Index, "logs-app", json!({"index_patterns": "logs-app-*", "priority": 20, "template": {"settings": {"index.number_of_shards": 1}}}), false).unwrap();
         t
+    }
+
+    #[test]
+    fn mentions_pipeline_finds_every_spelling() {
+        let with = |b: J| {
+            Templates {
+                index: [("t".to_string(), b)].into(),
+                ..Default::default()
+            }
+            .mentions_pipeline()
+        };
+        assert!(with(json!({"template": {"settings": {"index.default_pipeline": "p"}}})));
+        assert!(with(
+            json!({"template": {"settings": {"index": {"final_pipeline": "p"}}}})
+        ));
+        assert!(with(json!({"template": {"settings": {"default_pipeline": "p"}}})));
+        assert!(!with(
+            json!({"_meta": {"note": "no default_pipeline here"}, "template": {"settings": {"a": 1}}})
+        ));
     }
 
     #[test]
