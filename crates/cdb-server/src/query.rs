@@ -4155,14 +4155,11 @@ impl<'a> ShardCtx<'a> {
         };
         if f.ty.is_text() {
             let tf = st.seg.text_field(f, &self.index.analyzers)?;
-            let mut docs = RoaringBitmap::new();
             let terms = tf.terms()?;
-            for ti in m.matches(&terms) {
-                for d in &tf.posting(ti).docs {
-                    if st.live(*d) {
-                        docs.insert(*d);
-                    }
-                }
+            let lists: Vec<&[u32]> = m.matches(&terms).map(|ti| tf.posting(ti).docs.as_slice()).collect();
+            let mut docs = union_of_postings(&lists, st.seg.rows);
+            if let Some(d) = &st.deletes {
+                docs -= &**d;
             }
             return Ok(docs);
         }
@@ -5231,9 +5228,59 @@ fn postings_bitmap(docs: &[u32], rows: u32) -> RoaringBitmap {
     RoaringBitmap::from_lsb0_bytes(0, &bytes)
 }
 
+/// The rows of any of several sorted postings lists (the terms a multi-term query expands to). Rows are laid
+/// out as bits when there are many of them, else sorted once: inserting them list by list into a bitmap
+/// shifted its containers again and again.
+fn union_of_postings(lists: &[&[u32]], rows: u32) -> RoaringBitmap {
+    match lists {
+        [] => RoaringBitmap::new(),
+        [one] => postings_bitmap(one, rows),
+        _ => {
+            let n: u64 = lists.iter().map(|l| l.len() as u64).sum();
+            if n * 64 < rows as u64 {
+                let mut all: Vec<u32> = Vec::with_capacity(n as usize);
+                lists.iter().for_each(|l| all.extend_from_slice(l));
+                all.sort_unstable();
+                all.dedup();
+                return RoaringBitmap::from_sorted_iter(all).unwrap_or_default();
+            }
+            let mut bytes = vec![0u8; (rows as usize).div_ceil(8)];
+            for l in lists {
+                for &d in *l {
+                    bytes[d as usize / 8] |= 1 << (d % 8);
+                }
+            }
+            RoaringBitmap::from_lsb0_bytes(0, &bytes)
+        }
+    }
+}
+
 #[cfg(test)]
 mod postings_bitmap_tests {
-    use super::postings_bitmap;
+    use super::{postings_bitmap, union_of_postings};
+
+    #[test]
+    fn union_of_lists_holds_every_row_once() {
+        for rows in [1u32, 64, 1000, 70_000, 200_003] {
+            for (steps, offset) in [
+                (vec![], 0u32),
+                (vec![3u32], 1),
+                (vec![2, 3, 7], 0),
+                (vec![5000, 7001], 3),
+            ] {
+                let lists: Vec<Vec<u32>> = steps
+                    .iter()
+                    .map(|s| (offset.min(rows - 1)..rows).step_by(*s as usize).collect())
+                    .collect();
+                let refs: Vec<&[u32]> = lists.iter().map(|l| l.as_slice()).collect();
+                let mut want: Vec<u32> = lists.concat();
+                want.sort_unstable();
+                want.dedup();
+                let got: Vec<u32> = union_of_postings(&refs, rows).iter().collect();
+                assert_eq!(got, want, "rows {rows} steps {steps:?}");
+            }
+        }
+    }
 
     #[test]
     fn dense_and_sparse_lists_give_the_same_rows() {
