@@ -3761,11 +3761,7 @@ fn fast_inner<I: Iterator<Item = u32> + Clone>(d: &AggDef, p: &mut Prep, s: &mut
             if matches!(col, NumCol::None) {
                 return false;
             }
-            for row in rows_of() {
-                if let Some(v) = col.get(row as usize) {
-                    dg.add(v);
-                }
-            }
+            dg.add_all(rows_of().filter_map(|row| col.get(row as usize)));
             true
         }
         (Kind::Cardinality { .. }, St::Card(_)) => {
@@ -4634,7 +4630,7 @@ fn collect_extra(
             }
         }
         (Kind::ExtStats { .. }, St::Ext(m)) => range.filter_map(num).for_each(|v| m.add(v)),
-        (Kind::Percentiles { .. }, St::Pct(dg)) => range.filter_map(num).for_each(|v| dg.add(v)),
+        (Kind::Percentiles { .. }, St::Pct(dg)) => dg.add_all(range.filter_map(num)),
         (Kind::Cardinality { .. }, St::Card(set)) => {
             if let (true, MvVals::K(codes), Some(Dv::K { dict, .. })) = (p.root, m.vals(), p.dv.as_deref()) {
                 if p.seen.is_empty() {

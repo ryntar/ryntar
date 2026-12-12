@@ -62,6 +62,27 @@ impl Digest {
         }
     }
 
+    /// [`Digest::add`] of every value, in order, with the bounds kept in locals (the per-value stores of
+    /// `add` through `&mut self` cannot stay in registers beside the pushes): the same operations in the
+    /// same order, so the same digest.
+    pub fn add_all(&mut self, vals: impl Iterator<Item = f64>) {
+        let limit = self.exact_limit();
+        let (mut min, mut max) = (self.min, self.max);
+        for v in vals {
+            if v.is_nan() {
+                continue;
+            }
+            min = min.min(v);
+            max = max.max(v);
+            self.vals.push(v);
+            if self.vals.len() > limit {
+                (self.min, self.max) = (min, max);
+                self.compress();
+            }
+        }
+        (self.min, self.max) = (min, max);
+    }
+
     /// Adds `v` `count` times in O(1) amortised work: small counts are kept exactly, a large count becomes
     /// one weighted centroid (a histogram field's bucket can carry billions).
     pub fn add_weighted(&mut self, v: f64, count: u64) {
@@ -458,6 +479,40 @@ mod tests {
             assert_eq!(bits(&a), bits(&b), "case {case}, merged");
             assert_eq!(a.quantile(0.5).map(f64::to_bits), b.quantile(0.5).map(f64::to_bits));
             assert_eq!(a.mad().map(f64::to_bits), b.mad().map(f64::to_bits));
+        }
+    }
+
+    #[test]
+    fn adding_all_at_once_equals_adding_one_by_one() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        for case in 0..30 {
+            let compression = [10.0, 100.0, 333.0][case % 3];
+            let mut a = Digest::new(compression);
+            let mut b = Digest::new(compression);
+            let mut vals = Vec::new();
+            for _ in 0..(case * 1777) % 25_000 {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                vals.push(match seed % 8 {
+                    0 => 0.0,
+                    1 => -0.0,
+                    2 => f64::NAN,
+                    _ => ((seed >> 11) % 5000) as f64 - 1000.0,
+                });
+            }
+            for chunk in vals.chunks(3001) {
+                chunk.iter().for_each(|v| a.add(*v));
+                b.add_all(chunk.iter().copied());
+                a.add_weighted(chunk[0], 5);
+                b.add_weighted(chunk[0], 5);
+            }
+            assert_eq!(bits(&a), bits(&b), "case {case}");
+            assert_eq!(
+                a.vals.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                b.vals.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+            assert_eq!((a.min.to_bits(), a.max.to_bits()), (b.min.to_bits(), b.max.to_bits()));
         }
     }
 
