@@ -251,32 +251,88 @@ pub fn slowlog(
     log_line(line.to_string());
 }
 
+/// A message to the slow log writer thread: a line, or a flush request answered once every line queued before
+/// it is written.
+enum LogMsg {
+    Line(String),
+    Flush(std::sync::mpsc::Sender<()>),
+}
+
+static LOG_TX: OnceLock<Option<std::sync::mpsc::SyncSender<LogMsg>>> = OnceLock::new();
+
+/// Starts a writer thread that writes the queued lines to `out`, one per line, in order; `None` if the thread could
+/// not be started.
+fn log_writer<W: std::io::Write + Send + 'static>(
+    mut out: W,
+    cap: usize,
+) -> Option<std::sync::mpsc::SyncSender<LogMsg>> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<LogMsg>(cap);
+    std::thread::Builder::new()
+        .name("slowlog".into())
+        .spawn(move || {
+            for m in rx {
+                match m {
+                    LogMsg::Line(l) => {
+                        let _ = writeln!(out, "{l}");
+                    }
+                    LogMsg::Flush(done) => {
+                        let _ = out.flush();
+                        let _ = done.send(());
+                    }
+                }
+            }
+        })
+        .ok()
+        .map(|_| tx)
+}
+
+/// Waits until every line queued to `tx` before the call is written, at most `timeout`. True if drained.
+fn log_drain(tx: &std::sync::mpsc::SyncSender<LogMsg>, timeout: Duration) -> bool {
+    use std::sync::mpsc::TrySendError;
+    let deadline = Instant::now() + timeout;
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let mut msg = LogMsg::Flush(done_tx);
+    loop {
+        match tx.try_send(msg) {
+            Ok(()) => break,
+            Err(TrySendError::Disconnected(_)) => return false,
+            Err(TrySendError::Full(m)) => {
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                msg = m;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+    done_rx
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .is_ok()
+}
+
 /// Writes a slow log line to stderr on a background thread: the connection thread does not wait for the write
 /// (stderr may be a file on a slow disk, and the next request of a kept-alive connection would wait behind it).
-/// A full queue (4,096 lines) makes the caller wait rather than drop lines.
+/// A full queue (4,096 lines) makes the caller wait rather than drop lines. Lines still queued when the process
+/// exits are lost unless [`flush_slowlog`] ran first (the server calls it on an orderly shutdown).
 fn log_line(line: String) {
-    use std::sync::mpsc::{sync_channel, SyncSender};
-    static TX: OnceLock<Option<SyncSender<String>>> = OnceLock::new();
-    let tx = TX.get_or_init(|| {
-        let (tx, rx) = sync_channel::<String>(4096);
-        std::thread::Builder::new()
-            .name("slowlog".into())
-            .spawn(move || {
-                use std::io::Write as _;
-                for l in rx {
-                    let _ = writeln!(std::io::stderr().lock(), "{l}");
-                }
-            })
-            .ok()
-            .map(|_| tx)
-    });
-    match tx {
+    match LOG_TX.get_or_init(|| log_writer(std::io::stderr(), 4096)) {
         Some(tx) => {
-            if let Err(e) = tx.send(line) {
-                eprintln!("{}", e.0);
+            if let Err(e) = tx.send(LogMsg::Line(line)) {
+                if let LogMsg::Line(l) = e.0 {
+                    eprintln!("{l}");
+                }
             }
         }
         None => eprintln!("{line}"),
+    }
+}
+
+/// Waits until the slow log lines queued so far are written to stderr, at most `timeout`; true if they are.
+/// Returns at once when no line was ever logged.
+pub fn flush_slowlog(timeout: Duration) -> bool {
+    match LOG_TX.get() {
+        Some(Some(tx)) => log_drain(tx, timeout),
+        _ => true,
     }
 }
 
@@ -600,6 +656,65 @@ pub fn set_node_id(id: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A sink that writes slowly into a shared buffer (a slow disk behind stderr).
+    struct Slow(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Slow {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            std::thread::sleep(Duration::from_millis(2));
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A sink whose writes wait until the sender of `0` is dropped.
+    struct Stuck(std::sync::mpsc::Receiver<()>);
+
+    impl std::io::Write for Stuck {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            let _ = self.0.recv();
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The drain waits until every line queued before it is written (in order), and gives up after its timeout
+    /// when the writer cannot keep up.
+    #[test]
+    fn slowlog_queue_drains() {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let tx = log_writer(Slow(buf.clone()), 8).unwrap();
+        for i in 0..40 {
+            tx.send(LogMsg::Line(format!("line {i}"))).unwrap();
+        }
+        assert!(log_drain(&tx, Duration::from_secs(30)));
+        let text = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        let want: String = (0..40).map(|i| format!("line {i}\n")).collect();
+        assert_eq!(text, want);
+
+        // a writer that is stuck (until `release` drops): the drain returns false after its timeout instead of
+        // hanging, also when the queue is full
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let tx = log_writer(Stuck(held), 2).unwrap();
+        for i in 0..3 {
+            tx.send(LogMsg::Line(format!("{i}"))).unwrap();
+        }
+        let t = Instant::now();
+        assert!(!log_drain(&tx, Duration::from_millis(50)));
+        assert!(t.elapsed() >= Duration::from_millis(50) && t.elapsed() < Duration::from_secs(5));
+        drop(release);
+        assert!(log_drain(&tx, Duration::from_secs(30)));
+        // nothing was ever logged through the global queue in a fresh state, or it drains: never a hang
+        let t = Instant::now();
+        let _ = flush_slowlog(Duration::from_millis(200));
+        assert!(t.elapsed() < Duration::from_secs(5));
+    }
     #[test]
     fn labeled_metrics_render() {
         count("t_requests_total", &[("endpoint", "search"), ("status", "200")], 2);

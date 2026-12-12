@@ -724,4 +724,7 @@ fn main() {
         eprintln!("error: listen {addr}: {e}");
         std::process::exit(1);
     }
+    // orderly shutdown (SIGTERM/SIGINT): the slow log lines still queued to its writer thread are written before
+    // the process exits; a stuck stderr delays the exit by at most the timeout
+    obs::flush_slowlog(Duration::from_secs(2));
 }
