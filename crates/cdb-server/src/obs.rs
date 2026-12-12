@@ -208,7 +208,19 @@ pub fn set_slowlog_ms(ms: u64) {
 }
 
 /// Write to the slow log if the request is slower than the threshold: a JSON line to stderr with a per-stage breakdown.
-pub fn slowlog(endpoint: &str, path: &str, body: &[u8], took: Duration, status: u16, trace: Option<&Trace>) {
+/// `took` — the handler's time (the threshold applies to it); `total` — from the first byte of the request read to
+/// the last byte of the response written, when known. Every stage carries its `level`: the stages of level 0 follow
+/// each other and add up to `total_ms` (less what no stage covers); deeper ones run inside them, possibly in
+/// parallel (shards, segments).
+pub fn slowlog(
+    endpoint: &str,
+    path: &str,
+    body: &[u8],
+    took: Duration,
+    total: Option<Duration>,
+    status: u16,
+    trace: Option<&Trace>,
+) {
     let thr = SLOW_MS.load(Ordering::Relaxed);
     if thr == u64::MAX || (took.as_millis() as u64) < thr {
         return;
@@ -217,11 +229,24 @@ pub fn slowlog(endpoint: &str, path: &str, body: &[u8], took: Duration, status: 
     count("slow_requests_total", &[("endpoint", endpoint)], 1);
     let src = String::from_utf8_lossy(&body[..body.len().min(4096)]).to_string();
     let stages: Vec<J> = trace
-        .map(|t| t.spans.lock().map(|s| s.iter().map(|x| json!({"name": x.name, "ms": (x.end_ns.saturating_sub(x.start_ns)) as f64 / 1e6, "attrs": x.attrs})).collect()).unwrap_or_default())
+        .map(|t| {
+            t.spans
+                .lock()
+                .map(|s| {
+                    s.iter()
+                        .map(|x| {
+                            json!({"name": x.name, "level": x.level, "ms": (x.end_ns.saturating_sub(x.start_ns)) as f64 / 1e6,
+                                   "at_ms": x.start_ns.saturating_sub(t.base_ns) as f64 / 1e6, "attrs": x.attrs})
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
         .unwrap_or_default();
     let line = json!({
         "type": "slowlog", "ts": now_ns() / 1_000_000, "endpoint": endpoint, "path": path, "status": status,
-        "took_ms": took.as_secs_f64() * 1e3, "trace_id": trace.map(|t| t.trace_id.clone()), "source": src, "stages": stages,
+        "took_ms": took.as_secs_f64() * 1e3, "total_ms": total.map(|d| d.as_secs_f64() * 1e3),
+        "trace_id": trace.map(|t| t.trace_id.clone()), "source": src, "stages": stages,
     });
     eprintln!("{line}");
 }
@@ -230,6 +255,9 @@ pub fn slowlog(endpoint: &str, path: &str, body: &[u8], took: Duration, status: 
 
 pub struct Span {
     pub name: String,
+    /// 0: a stage of the request (stages of level 0 do not overlap); 1, 2: a part of an enclosing stage
+    /// (a shard, a segment; parts may run in parallel)
+    pub level: u8,
     pub span_id: String,
     pub parent: Option<String>,
     pub start_ns: u64,
@@ -244,6 +272,9 @@ pub struct Trace {
     pub parent: Option<String>,
     pub sampled: bool,
     pub spans: Mutex<Vec<Span>>,
+    /// The trace's clock origin: span times are `base_ns` + the monotonic time since `base`.
+    base: Instant,
+    base_ns: u64,
 }
 
 fn now_ns() -> u64 {
@@ -329,21 +360,49 @@ impl Trace {
             root: rand_hex(8),
             parent,
             sampled,
-            spans: Mutex::new(Vec::new()),
+            spans: Mutex::new(Vec::with_capacity(32)),
+            base: Instant::now(),
+            base_ns: now_ns(),
         }))
     }
 
-    /// Record a finished span (a child of the root).
+    /// Wall-clock nanoseconds of the monotonic instant `t` (before or after the trace's start).
+    fn ns_of(&self, t: Instant) -> u64 {
+        match t.checked_duration_since(self.base) {
+            Some(d) => self.base_ns + d.as_nanos() as u64,
+            None => self
+                .base_ns
+                .saturating_sub(self.base.duration_since(t).as_nanos() as u64),
+        }
+    }
+
+    /// Record a finished stage of level 0 (a child of the root) that started at `start` and ends now.
     pub fn span(&self, name: &str, start: Instant, attrs: J) {
-        let dur = start.elapsed().as_nanos() as u64;
-        let end = now_ns();
+        self.span_at(0, name, start, Instant::now(), attrs);
+    }
+
+    /// Record a finished span of `level` from `start` to `end`.
+    pub fn span_at(&self, level: u8, name: &str, start: Instant, end: Instant, attrs: J) {
+        let (start_ns, end_ns) = (self.ns_of(start), self.ns_of(end));
+        self.push(level, name, start_ns, end_ns, attrs);
+    }
+
+    /// Record a span of `level` that ends now and lasted `dur` in all (a time summed over pieces, e.g. over the
+    /// hits of a page).
+    pub fn span_dur(&self, level: u8, name: &str, dur: Duration, attrs: J) {
+        let end_ns = self.ns_of(Instant::now());
+        self.push(level, name, end_ns.saturating_sub(dur.as_nanos() as u64), end_ns, attrs);
+    }
+
+    fn push(&self, level: u8, name: &str, start_ns: u64, end_ns: u64, attrs: J) {
         if let Ok(mut s) = self.spans.lock() {
             s.push(Span {
                 name: name.to_string(),
+                level,
                 span_id: rand_hex(8),
                 parent: Some(self.root.clone()),
-                start_ns: end.saturating_sub(dur),
-                end_ns: end,
+                start_ns,
+                end_ns,
                 attrs,
             });
         }
@@ -401,6 +460,100 @@ pub fn current() -> Option<Arc<Trace>> {
 
 pub fn set_current(t: Option<Arc<Trace>>) {
     CURRENT.with(|c| *c.borrow_mut() = t);
+}
+
+/// `f` with `trace` as the current trace of this thread (a pool thread working for a request), the previous one
+/// restored after.
+pub fn with_current<R>(trace: &Option<Arc<Trace>>, f: impl FnOnce() -> R) -> R {
+    if trace.is_none() && CURRENT.with(|c| c.borrow().is_none()) {
+        return f();
+    }
+    let prev = CURRENT.with(|c| c.replace(trace.clone()));
+    let r = f();
+    CURRENT.with(|c| *c.borrow_mut() = prev);
+    r
+}
+
+// ------------------------------------------------------------------ stage timers
+//
+// Everything below reads the clock only when the request is traced: an untraced request (the default) pays a
+// branch on `None`, no clock read and no allocation.
+
+/// The clock now when `trace` is on, else `None`.
+#[inline]
+pub fn clock(trace: &Option<Arc<Trace>>) -> Option<Instant> {
+    trace.as_ref().map(|_| Instant::now())
+}
+
+/// Records the stage `name` of `level` from `start` (taken by [`clock`]) to now; `attrs` are built only when
+/// the request is traced.
+#[inline]
+pub fn stage(trace: &Option<Arc<Trace>>, level: u8, name: &str, start: Option<Instant>, attrs: impl FnOnce() -> J) {
+    if let (Some(t), Some(s)) = (trace, start) {
+        t.span_at(level, name, s, Instant::now(), attrs());
+    }
+}
+
+/// A stage recorded when dropped (every exit of a scope counts): see [`timer`].
+pub struct Timer<'a> {
+    on: Option<(&'a Trace, Instant)>,
+    level: u8,
+    name: &'static str,
+    attrs: J,
+}
+
+/// A timer of the stage `name` of `level` that ends when the returned guard is dropped; `attrs` are built only
+/// when the request is traced.
+#[inline]
+pub fn timer<'a>(trace: &'a Option<Arc<Trace>>, level: u8, name: &'static str, attrs: impl FnOnce() -> J) -> Timer<'a> {
+    match trace {
+        None => Timer {
+            on: None,
+            level,
+            name,
+            attrs: J::Null,
+        },
+        Some(t) => Timer {
+            on: Some((t, Instant::now())),
+            level,
+            name,
+            attrs: attrs(),
+        },
+    }
+}
+
+impl Drop for Timer<'_> {
+    fn drop(&mut self) {
+        if let Some((t, s)) = self.on {
+            t.span_at(
+                self.level,
+                self.name,
+                s,
+                Instant::now(),
+                std::mem::take(&mut self.attrs),
+            );
+        }
+    }
+}
+
+/// Time summed over many short pieces (the hits of a page): one clock read per boundary, only when traced.
+#[derive(Default)]
+pub struct Acc {
+    pub sum: Duration,
+    pub n: u64,
+}
+
+impl Acc {
+    /// Adds the time from `*at` to now and moves `*at` to now (no-op when `at` is `None`: not traced).
+    #[inline]
+    pub fn lap(&mut self, at: &mut Option<Instant>) {
+        if let Some(a) = at {
+            let now = Instant::now();
+            self.sum += now - *a;
+            self.n += 1;
+            *a = now;
+        }
+    }
 }
 
 static NODE_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();

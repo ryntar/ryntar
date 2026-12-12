@@ -60,6 +60,31 @@ pub struct Response {
     pub body: Vec<u8>,
     pub content_type: &'static str,
     pub headers: Vec<(String, String)>,
+    /// Called once the response is written (traced requests only: `None` costs nothing), with its timing.
+    pub on_sent: Option<OnSent>,
+}
+
+/// See [`Response::on_sent`].
+pub type OnSent = Box<dyn FnOnce(Sent) + Send>;
+
+/// Timing of a written response: `start` — the writer took it, `encoded` — compressed (gzip) and framed,
+/// `done` — the last byte handed to the socket.
+pub struct Sent {
+    pub start: Instant,
+    pub encoded: Instant,
+    pub done: Instant,
+    pub gzip: bool,
+    pub bytes: usize,
+}
+
+thread_local! {
+    /// When the first byte of the request this connection thread is handling arrived.
+    static READ_START: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// When the first byte of the request being handled on this thread arrived (`None` outside the HTTP server).
+pub fn read_start() -> Option<Instant> {
+    READ_START.with(|c| c.get())
 }
 
 impl Response {
@@ -69,6 +94,7 @@ impl Response {
             body,
             content_type: "application/json",
             headers: Vec::new(),
+            on_sent: None,
         }
     }
     pub fn text(status: u16, body: impl Into<Vec<u8>>) -> Self {
@@ -77,6 +103,7 @@ impl Response {
             body: body.into(),
             content_type: "text/plain; charset=UTF-8",
             headers: Vec::new(),
+            on_sent: None,
         }
     }
 }
@@ -374,7 +401,8 @@ fn chunk_size(line: &[u8]) -> Option<usize> {
 /// (RFC 9112 §6): a header name with whitespace, obsolete line folding, Transfer-Encoding other than `chunked`,
 /// Transfer-Encoding together with Content-Length, and conflicting Content-Length values are all rejected.
 /// Returns the request and whether the client speaks HTTP/1.0.
-fn read_request(r: &mut Reader, limits: &Limits) -> Result<(Request, bool), ReadErr> {
+/// The request, whether it is HTTP/1.0, and when its first byte arrived.
+fn read_request(r: &mut Reader, limits: &Limits) -> Result<(Request, bool, Instant), ReadErr> {
     // idle phase: wait (up to idle_timeout) for the first byte of the next request
     {
         let t = r.get_mut();
@@ -544,6 +572,7 @@ fn read_request(r: &mut Reader, limits: &Limits) -> Result<(Request, bool), Read
             body,
         },
         http10,
+        started,
     ))
 }
 
@@ -736,6 +765,8 @@ fn write_response(
     keep_alive: bool,
 ) -> std::io::Result<()> {
     let mut body = std::mem::take(&mut resp.body);
+    let on_sent = resp.on_sent.take();
+    let start = on_sent.as_ref().map(|_| Instant::now());
     let mut gz = false;
     if accept_gzip && body.len() > 256 {
         if body.len() >= GZIP_PAR_MIN {
@@ -776,8 +807,19 @@ fn write_response(
     if req_method != "HEAD" {
         out.extend_from_slice(&body);
     }
+    let encoded = start.map(|_| Instant::now());
     w.write_all(&out)?;
-    w.flush()
+    w.flush()?;
+    if let (Some(f), Some(start), Some(encoded)) = (on_sent, start, encoded) {
+        f(Sent {
+            start,
+            encoded,
+            done: Instant::now(),
+            gzip: gz,
+            bytes: out.len(),
+        });
+    }
+    Ok(())
 }
 
 pub fn error_body(status: u16, typ: &str, reason: &str) -> Vec<u8> {
@@ -816,7 +858,10 @@ fn handle_conn(stream: TcpStream, handler: Handler, gate: Arc<Gate>, limits: Lim
     );
     loop {
         let (req, http10) = match read_request(&mut r, &limits) {
-            Ok(q) => q,
+            Ok((q, http10, started)) => {
+                READ_START.with(|c| c.set(Some(started)));
+                (q, http10)
+            }
             Err(ReadErr::Closed) => return,
             Err(e) => {
                 let (code, typ, msg) = match e {
@@ -1004,6 +1049,40 @@ mod tests {
 
     fn status(resp: &str) -> &str {
         resp.split(' ').nth(1).unwrap_or("")
+    }
+
+    /// `on_sent` is called after the write, with ordered times; the handler sees when the request's first
+    /// byte arrived.
+    #[test]
+    fn on_sent_after_write() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<(bool, bool, usize, bool)>();
+        let handler: Handler = Arc::new(move |_req: &Request| {
+            let started = read_start();
+            let mut r = Response::json(200, vec![b' '; 1000]);
+            let tx = tx.clone();
+            r.on_sent = Some(Box::new(move |s: Sent| {
+                let ordered = started.is_some_and(|b| b <= s.start) && s.start <= s.encoded && s.encoded <= s.done;
+                let _ = tx.send((ordered, s.gzip, s.bytes, true));
+            }));
+            r
+        });
+        let limits = fast();
+        let gate = Gate::new(limits.clone());
+        std::thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            handle_conn(s, handler, gate, limits);
+        });
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        c.write_all(b"GET /a HTTP/1.1\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut out = Vec::new();
+        let _ = c.read_to_end(&mut out);
+        let (ordered, gzip, bytes, called) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(called && ordered && gzip);
+        assert_eq!(bytes, out.len());
     }
 
     #[test]

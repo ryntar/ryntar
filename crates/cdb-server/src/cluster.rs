@@ -2461,6 +2461,7 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
                 body: bincode::serialize(&r).unwrap_or_default(),
                 content_type: "application/octet-stream",
                 headers: vec![],
+                on_sent: None,
             }),
             Err(e) => Err(e),
         },

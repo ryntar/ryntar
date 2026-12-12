@@ -666,8 +666,13 @@ fn main() {
         let t0 = std::time::Instant::now();
         let ep = obs::endpoint(&req.method, &req.path);
         let trace = obs::Trace::start(req.header("traceparent"));
+        // (the read of the request: from its first byte to here, the admission queue included)
+        let read_start = trace.as_ref().and_then(|_| http::read_start());
+        if let (Some(t), Some(r)) = (&trace, read_start) {
+            t.span_at(0, "http.read", r, t0, serde_json::json!({"bytes": req.body.len()}));
+        }
         obs::set_current(trace.clone());
-        let resp = s2.handle(req);
+        let mut resp = s2.handle(req);
         obs::set_current(None);
         let took = t0.elapsed();
         obs::count(
@@ -676,16 +681,40 @@ fn main() {
             1,
         );
         obs::observe("http_request_seconds", &[("endpoint", ep)], took);
-        if !ep.starts_with("internal") {
-            obs::slowlog(ep, &req.path, &req.body, took, resp.status, trace.as_deref());
-        }
-        if let Some(t) = &trace {
-            let name = if ep.starts_with("internal") {
-                format!("internal {}", req.path)
-            } else {
-                format!("{} {ep}", req.method)
-            };
-            t.finish(&name, t0, serde_json::json!({"http.method": req.method, "http.target": req.path, "http.status_code": resp.status, "ryntar.endpoint": ep}));
+        if let Some(t) = trace {
+            // the slow log line and the trace are finished once the response is written: compression and the
+            // socket write are stages too, and the total runs to the last byte
+            let (method, path, status) = (req.method.clone(), req.path.clone(), resp.status);
+            let body = req.body[..req.body.len().min(4096)].to_vec();
+            let first = read_start.unwrap_or(t0);
+            resp.on_sent = Some(Box::new(move |sent: http::Sent| {
+                t.span_at(
+                    0,
+                    "http.encode",
+                    sent.start,
+                    sent.encoded,
+                    serde_json::json!({"gzip": sent.gzip}),
+                );
+                t.span_at(
+                    0,
+                    "http.write",
+                    sent.encoded,
+                    sent.done,
+                    serde_json::json!({"bytes": sent.bytes}),
+                );
+                let total = sent.done.saturating_duration_since(first);
+                if !ep.starts_with("internal") {
+                    obs::slowlog(ep, &path, &body, took, Some(total), status, Some(&t));
+                }
+                let name = if ep.starts_with("internal") {
+                    format!("internal {path}")
+                } else {
+                    format!("{method} {ep}")
+                };
+                t.finish(&name, t0, serde_json::json!({"http.method": method, "http.target": path, "http.status_code": status, "ryntar.endpoint": ep}));
+            }));
+        } else if !ep.starts_with("internal") {
+            obs::slowlog(ep, &req.path, &req.body, took, None, resp.status, None);
         }
         resp
     });
