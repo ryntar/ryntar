@@ -1964,6 +1964,10 @@ pub fn run_shard(
     k: usize,
     after: Option<&Vec<SK>>,
 ) -> EsResult<ShardResult> {
+    // spans of level 2 (obs): the parts of this shard's work, per segment where the work is per segment
+    let trace = crate::obs::current();
+    let t_setup = crate::obs::clock(&trace);
+    let seg_attrs = |st: &SegState| json!({"shard": t.shard, "seg": st.seg.id, "rows": st.seg.rows});
     let mapping = t.index.mapping();
     let need_scores = req.needs_scores();
     let mut ctx = ShardCtx::new(&t.index, &t.snap, &mapping, need_scores);
@@ -2005,6 +2009,7 @@ pub fn run_shard(
     let (mut seen, mut terminated, mut timed_out) = (0u64, false, false);
     // collapse: the best candidate of every group seen so far
     let mut groups: std::collections::HashMap<GroupKey, Cand> = std::collections::HashMap::new();
+    crate::obs::stage(&trace, 2, "shard.setup", t_setup, || json!({"shard": t.shard}));
     // `_score` first and alone over full-text queries the scorers cover (exec::wand): top-k from sparse
     // scores with pruning, no dense score vectors
     if ctx.new_exec
@@ -2022,7 +2027,11 @@ pub fn run_shard(
         // (constant-score queries: the clause executor below)
         && !exec::const_shape(&ctx, &req.query)
     {
-        let ranked = match crate::vectors::knn_topk(&ctx, &t.snap.segs, shard_idx, req)? {
+        let knn = {
+            let _t = crate::obs::timer(&trace, 2, "shard.knn", || json!({"shard": t.shard}));
+            crate::vectors::knn_topk(&ctx, &t.snap.segs, shard_idx, req)?
+        };
+        let ranked = match knn {
             Some(r) => Some(r),
             None => exec::wand::scored_topk(&ctx, &t.snap.segs, shard_idx, req, k)?,
         };
@@ -2114,7 +2123,10 @@ pub fn run_shard(
     let on_clauses = ctx.new_exec && !segs.is_empty() && (!need_scores || exec::const_shape(&ctx, &req.query));
     // the query compiled per segment: all segments at once (in parallel) when the whole shard is read, else
     // the first one here and the others as the loop reaches them
-    let compile_seg = |st: &SegState| Some(exec::compile(&ctx, &req.query, st, true));
+    let compile_seg = |st: &SegState| {
+        let _t = crate::obs::timer(&trace, 2, "seg.compile", || seg_attrs(st));
+        Some(exec::compile(&ctx, &req.query, st, true))
+    };
     let work = Work::of(&req.query);
     let mut clauses: Vec<Option<EsResult<Box<dyn exec::Clause>>>> = match (on_clauses, plain) {
         (false, _) => Vec::new(),
@@ -2203,6 +2215,7 @@ pub fn run_shard(
         let v = uniform_v.filter(|_| uniform);
         let mut seen_any = false;
         for (si, st) in segs.iter().enumerate() {
+            let _t = crate::obs::timer(&trace, 2, "seg.window", || seg_attrs(st));
             let c = match clauses[si].take() {
                 Some(c) => c?,
                 None => exec::compile(&ctx, &req.query, st, true)?,
@@ -2284,6 +2297,7 @@ pub fn run_shard(
     // the matches (and scores) of every segment, in parallel when the whole shard is read
     let scored = uni_score.is_none();
     let match_seg = |c: Option<EsResult<Box<dyn exec::Clause>>>, st: &SegState| -> EsResult<query::Res> {
+        let _t = crate::obs::timer(&trace, 2, "seg.match", || seg_attrs(st));
         let Some(c) = c else {
             let mut res = ctx.eval(&req.query, st, scored)?;
             if let Some(d) = &st.deletes {
@@ -2333,6 +2347,7 @@ pub fn run_shard(
                 }
                 let Some(Ok(c)) = &clauses[si] else { continue };
                 let Some(kr) = c.as_key_range() else { continue };
+                let _t = crate::obs::timer(&trace, 2, "seg.aggs", || seg_attrs(st));
                 let Some(n) = exec::exact_live_count(&**c, st)? else {
                     continue;
                 };
@@ -2463,12 +2478,16 @@ pub fn run_shard(
                 true => compile_seg(st).and_then(Result::ok).and_then(|c| c.as_key_range()),
                 false => None,
             };
+            let _t = crate::obs::timer(&trace, 2, "seg.aggs", || seg_attrs(st));
             a.collect(&ctx, st, &docs, res.scores.as_deref(), kr)?;
         }
         if let Some(pf) = &req.post_filter {
+            let _t = crate::obs::timer(&trace, 2, "seg.post_filter", || seg_attrs(st));
             docs = exec::filter_within(&ctx, pf, st, &docs)?;
         }
         total += docs.len();
+        // ranking of the segment's matches (collapse groups or top k)
+        let _t_rank = crate::obs::timer(&trace, 2, "seg.topk", || seg_attrs(st));
         if let (Some(col), true) = (&req.collapse, k > 0) {
             let srcs = key_sources(specs, &ctx, st)?;
             let group_src = collapse_source(col, &ctx, st)?;
@@ -2558,13 +2577,17 @@ pub fn run_shard(
         doc_base += st.seg.rows as i64;
     }
     if let Some(a) = agg.as_mut() {
+        let _t = crate::obs::timer(&trace, 2, "shard.aggs.finish", || json!({"shard": t.shard}));
         a.finish_collect(&ctx)?;
     }
+    let t_trim = crate::obs::clock(&trace);
     if req.collapse.is_some() {
         cands = groups.into_values().collect();
     }
     trim(&mut cands, specs, k);
+    crate::obs::stage(&trace, 2, "shard.trim", t_trim, || json!({"shard": t.shard}));
     if !req.rescore.is_empty() {
+        let _t = crate::obs::timer(&trace, 2, "shard.rescore", || json!({"shard": t.shard}));
         apply_rescore(&ctx, t, req, &mut cands)?;
         max_score = cands.iter().map(|c| c.score).fold(f32::NEG_INFINITY, f32::max);
     }
@@ -3499,6 +3522,8 @@ pub fn search_with(
     let slots: Vec<std::sync::Mutex<Option<EsResult<ShardResult>>>> =
         (0..n).map(|_| std::sync::Mutex::new(None)).collect();
     let trace = crate::obs::current();
+    // stage `query`: all shards, until the last one is done (a span of level 1 per shard)
+    let t_query = crate::obs::clock(&trace);
     // query stage per shard: index/shard metric and a trace span
     // the executor choice travels with the shard tasks
     let mode = crate::exec::Mode::current();
@@ -3518,9 +3543,11 @@ pub fn search_with(
         );
         shard_nanos[i].store(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         if let Some(t) = &trace {
-            t.span(
+            t.span_at(
+                1,
                 "shard.query",
                 t0,
+                Instant::now(),
                 json!({"index": index, "shard": shard, "node": node, "ok": r.is_ok()}),
             );
         }
@@ -3558,6 +3585,9 @@ pub fn search_with(
                 .unwrap_or_else(|| Err(EsError::new(500, "exception", "shard task lost")))
         })
         .collect();
+    crate::obs::stage(&trace, 0, "query", t_query, || json!({"shards": n}));
+    // stage `merge`: the shard results into one ranked page
+    let t_merge = crate::obs::clock(&trace);
     let mut total = 0u64;
     let mut lists: Vec<Vec<Cand>> = Vec::new();
     let mut shard_aggs = Vec::new();
@@ -3633,11 +3663,12 @@ pub fn search_with(
             return Err(err);
         }
     }
+    crate::obs::stage(&trace, 0, "merge", t_merge, || json!({"page": page.len()}));
     let t_fetch = Instant::now();
     // a large page on the pool, where it is fetched in parallel parts (a small one stays on this thread: the
     // hand-over to the pool costs more than its fetch)
     let mut hits = if page.len() >= PAR_FETCH {
-        pool.install(|| mode.run(|| exec.fetch(&page, req, &specs)))?
+        pool.install(|| crate::obs::with_current(&trace, || mode.run(|| exec.fetch(&page, req, &specs))))?
     } else {
         exec.fetch(&page, req, &specs)?
     };
@@ -3654,6 +3685,8 @@ pub fn search_with(
     if let Some(t) = &trace {
         t.span("fetch", t_fetch, json!({"hits": page.len()}));
     }
+    // stage `response`: the response tree around the hits (the aggregations' reduce is a stage of its own)
+    let t_resp = crate::obs::clock(&trace);
     let mut hits_obj = Map::new();
     if let Some(cap) = req.track_total {
         let (v, rel) = if total > cap { (cap, "gte") } else { (total, "eq") };
@@ -3684,6 +3717,7 @@ pub fn search_with(
         },
     );
     out.insert("hits".into(), J::Object(hits_obj));
+    crate::obs::stage(&trace, 0, "response", t_resp, || J::Null);
     if let Some(a) = &req.aggs {
         let t_red = Instant::now();
         out.insert("aggregations".into(), aggs::reduce(a, shard_aggs)?);
@@ -3883,7 +3917,11 @@ pub(crate) fn fetch_in(
     let (ids, vers) = match nest {
         _ if legacy => (Vec::new(), Vec::new()),
         Some(_) => (Vec::new(), Vec::new()),
-        None => id_reads(targets, page, req.stored != Stored::Nothing, req.version || req.seq_no),
+        None => {
+            let trace = crate::obs::current();
+            let _t = crate::obs::timer(&trace, 1, "fetch.ids", || json!({"hits": page.len()}));
+            id_reads(targets, page, req.stored != Stored::Nothing, req.version || req.seq_no)
+        }
     };
     let reads = IdReads { ids: &ids, vers: &vers };
     if legacy || page.len() < PAR_FETCH || nest.is_some() || !no_named || !req.inner.is_empty() {
@@ -3893,12 +3931,16 @@ pub(crate) fn fetch_in(
     let parts = rayon::current_num_threads().max(1);
     let size = page.len().div_ceil(parts).max(PAR_FETCH / 2);
     let mode = crate::exec::Mode::current();
+    // (the parts run on pool threads: the request's trace goes with them)
+    let trace = crate::obs::current();
     let done: Vec<EsResult<Vec<J>>> = page
         .par_chunks(size)
         .enumerate()
         .map(|(i, part)| {
             let reads = reads.slice(i * size, part.len());
-            mode.run(|| fetch_part(targets, part, req, specs, None, &Default::default(), false, reads))
+            crate::obs::with_current(&trace, || {
+                mode.run(|| fetch_part(targets, part, req, specs, None, &Default::default(), false, reads))
+            })
         })
         .collect();
     let mut hits = Vec::with_capacity(page.len());
@@ -4007,6 +4049,11 @@ fn fetch_part(
     // by a field can)
     let field_sorts = req.explicit_sort && specs.iter().any(|s| matches!(s.field, SortField::Field(_)));
     let mut ip_sorts: Vec<Option<u128>> = vec![None; if field_sorts { targets.len() } else { 0 }];
+    // spans of level 1 (obs), summed over the hits of this part: the clock is read between the parts of a hit
+    // only when the request is traced (and not for the hits of `inner_hits`, fetched per hit)
+    let trace = if nest.is_none() { crate::obs::current() } else { None };
+    let mut lap_at = crate::obs::clock(&trace);
+    let mut acc: [crate::obs::Acc; 5] = Default::default();
     for (hi, c) in page.iter().enumerate() {
         let t = &targets[c.shard_idx];
         let st = &t.snap.segs[c.seg];
@@ -4053,6 +4100,7 @@ fn fetch_part(
         if let Some(ig) = st.seg.ignored.get(&c.row) {
             h.insert("_ignored".into(), json!(ig));
         }
+        acc[0].lap(&mut lap_at);
         // parsed `_source`, when something other than the verbatim copy needs it
         let mut parsed: Option<J> = None;
         if source_wanted || req.highlight.is_some() || extras {
@@ -4125,6 +4173,7 @@ fn fetch_part(
                 }
             }
         }
+        acc[1].lap(&mut lap_at);
         let mut fields = Map::new();
         // values of requested fields that cannot be presented
         let mut ignored = Map::new();
@@ -4232,6 +4281,7 @@ fn fetch_part(
                 h.insert("matched_queries".into(), J::Array(matched));
             }
         }
+        acc[2].lap(&mut lap_at);
         if let Some(hl) = &req.highlight {
             let mapping = t.index.mapping();
             let mut hm = Map::new();
@@ -4253,6 +4303,7 @@ fn fetch_part(
                 h.insert("highlight".into(), J::Object(hm));
             }
         }
+        acc[3].lap(&mut lap_at);
         if req.explicit_sort {
             // a collapsed candidate carries its group value after the sort keys
             let ip_mask = match ip_sorts.get_mut(c.shard_idx) {
@@ -4284,6 +4335,21 @@ fn fetch_part(
             h.insert("inner_hits".into(), J::Object(inner));
         }
         hits.push(J::Object(h));
+        acc[4].lap(&mut lap_at);
+    }
+    if let Some(tr) = &trace {
+        let names = [
+            "fetch.meta",
+            "fetch.source",
+            "fetch.fields",
+            "fetch.highlight",
+            "fetch.sort_inner",
+        ];
+        for (a, name) in acc.iter().zip(names) {
+            if a.n > 0 {
+                tr.span_dur(1, name, a.sum, json!({"hits": a.n}));
+            }
+        }
     }
     Ok(hits)
 }

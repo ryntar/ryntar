@@ -1499,6 +1499,9 @@ fn scored_topk_run(
     if k == 0 || req.knn.is_some() || req.dfs_collect.is_some() {
         return Ok(None);
     }
+    // spans of level 2 (obs): the plan and binding of the shard, then each segment's scoring
+    let trace = crate::obs::current();
+    let t_bind = crate::obs::clock(&trace);
     let Some(node) = plan(ctx, &req.query)? else {
         return Ok(None);
     };
@@ -1509,6 +1512,13 @@ fn scored_topk_run(
             None => return Ok(None),
         }
     }
+    crate::obs::stage(
+        &trace,
+        2,
+        "shard.wand.bind",
+        t_bind,
+        || serde_json::json!({"segs": segs.len()}),
+    );
     // count while the total is at most the cap (one more row tells that it is above)
     let cap = req.track_total;
     let mut total = 0u64;
@@ -1516,6 +1526,12 @@ fn scored_topk_run(
     let mut max_score = f32::NEG_INFINITY;
     let mut doc_base = 0i64;
     for (si, (st, b)) in segs.iter().zip(&bound).enumerate() {
+        let _t = crate::obs::timer(
+            &trace,
+            2,
+            "seg.wand",
+            || serde_json::json!({"shard": shard_idx, "seg": st.seg.id, "rows": st.seg.rows}),
+        );
         let dels = st.deletes.as_deref().filter(|d| !d.is_empty());
         let mut counting = cap.is_some_and(|c| total <= c);
         if counting {

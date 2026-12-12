@@ -48,7 +48,11 @@ pub struct Server {
 }
 
 pub(crate) fn ok(v: J) -> EsResult<Response> {
-    Ok(Response::json(200, util::to_json_bytes(&v)))
+    let trace = crate::obs::current();
+    let c = crate::obs::clock(&trace);
+    let body = util::to_json_bytes(&v);
+    crate::obs::stage(&trace, 0, "serialize", c, || json!({"bytes": body.len()}));
+    Ok(Response::json(200, body))
 }
 
 pub(crate) fn body_json(req: &Request) -> EsResult<J> {
@@ -258,6 +262,8 @@ impl Server {
             }
         };
         if let Some(fp) = req.param("filter_path").filter(|f| !f.is_empty()) {
+            let trace = crate::obs::current();
+            let _t = crate::obs::timer(&trace, 0, "filter_path", || J::Null);
             if let Ok(v) = serde_json::from_slice::<J>(&resp.body) {
                 resp.body = serde_json::to_vec(&filter_path(v, fp)).unwrap_or_default();
             }
@@ -2598,7 +2604,20 @@ impl Server {
 
     fn search(&self, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
         let t0 = Instant::now();
+        // stages of the request (obs): parse — the body into JSON and into the request; plan — rewrites, targets,
+        // cache keys; the query, merge and fetch stages are those of `search::search_with`; post — what is filled
+        // into the hits after the search; serialize — `ok`
+        let trace = crate::obs::current();
+        let c = crate::obs::clock(&trace);
         let mut body = self.search_body(req)?;
+        crate::obs::stage(
+            &trace,
+            0,
+            "parse",
+            c,
+            || json!({"part": "json", "bytes": req.body.len()}),
+        );
+        let c = crate::obs::clock(&trace);
         // (the inner hits of join queries this rewrite asks for; those of enclosing searches are kept aside)
         let saved_inner = crate::join::take_inner();
         let rewritten = crate::rewrite::rewrite(self, &mut body, idx.copied());
@@ -2666,7 +2685,11 @@ impl Server {
         if let Some(o) = body.as_object_mut() {
             o.remove("pit");
         }
+        crate::obs::stage(&trace, 0, "plan", c, || json!({"part": "rewrite"}));
+        let c = crate::obs::clock(&trace);
         let sreq = SearchReq::parse(&body, &req.query).map_err(|e| crate::vectors::request_error(e, idx.copied()));
+        crate::obs::stage(&trace, 0, "parse", c, || json!({"part": "request"}));
+        let c = crate::obs::clock(&trace);
         let targets = match &pit {
             Some(p) => {
                 if idx.is_some() {
@@ -2757,11 +2780,26 @@ impl Server {
             if let Some(b) = search::REQ_CACHE.lock().ok().and_then(|mut c| c.get(rk)) {
                 let mut body = format!("{{\"took\":{},", t0.elapsed().as_millis()).into_bytes();
                 body.extend_from_slice(&b[1..]);
+                crate::obs::stage(
+                    &trace,
+                    0,
+                    "plan",
+                    c,
+                    || json!({"part": "targets", "response_cache": "hit"}),
+                );
                 return Ok(Response::json(200, body));
             }
         }
+        crate::obs::stage(
+            &trace,
+            0,
+            "plan",
+            c,
+            || json!({"part": "targets", "shards": targets.len()}),
+        );
         let (mut out, page) =
             search::search_cached(&targets, &sreq, &self.pool, cache_key).map_err(|e| shard_error(e, &targets))?;
+        let c = crate::obs::clock(&trace);
         let mapping_of = |name: &str| {
             targets
                 .iter()
@@ -2812,6 +2850,7 @@ impl Server {
                 }
             }
         }
+        crate::obs::stage(&trace, 0, "post", c, || J::Null);
         ok(with_took_first(out, t0))
     }
 
@@ -2836,7 +2875,17 @@ impl Server {
 
     fn scroll(&self, req: &Request, path_id: Option<&&str>) -> EsResult<Response> {
         let t0 = Instant::now();
+        let trace = crate::obs::current();
+        let c = crate::obs::clock(&trace);
         let body = body_json(req)?;
+        crate::obs::stage(
+            &trace,
+            0,
+            "parse",
+            c,
+            || json!({"part": "json", "bytes": req.body.len()}),
+        );
+        let c = crate::obs::clock(&trace);
         let raw_id = body
             .get("scroll_id")
             .and_then(|x| x.as_str())
@@ -2878,6 +2927,7 @@ impl Server {
             (s.targets.clone(), r)
         };
         sreq.track_total = sreq.track_total.or(Some(10_000));
+        crate::obs::stage(&trace, 0, "plan", c, || json!({"part": "scroll context"}));
         let (mut out, page) = search::search(&targets, &sreq, &self.pool)?;
         if let Some(last) = page.last() {
             // a scroll is consumed by one client at a time; if the context expired meanwhile, there is nothing to advance
@@ -3650,6 +3700,114 @@ mod server_tests {
             ));
         }
         b
+    }
+
+    /// A traced search records its stages (level 0 one after the other, shards and segments below) and answers
+    /// byte for byte what an untraced one answers.
+    #[test]
+    fn traced_search_stages_and_same_response() {
+        let (s, dir) = server();
+        call(&s, "PUT", "/tr", r#"{"settings":{"number_of_shards":2}}"#);
+        call(&s, "POST", "/_bulk?refresh=true", &bulk_body("tr", 120));
+        call(&s, "POST", "/_bulk?refresh=true", &bulk_body("tr", 60));
+        let raw = |path: &str, body: &str, trace: Option<Arc<crate::obs::Trace>>| -> Vec<u8> {
+            let (path, q) = path.split_once('?').unwrap_or((path, ""));
+            let req = Request {
+                method: "POST".into(),
+                path: path.into(),
+                query: q
+                    .split('&')
+                    .filter(|x| !x.is_empty())
+                    .map(|kv| {
+                        let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+                        (k.to_string(), v.to_string())
+                    })
+                    .collect(),
+                headers: vec![],
+                body: body.as_bytes().to_vec(),
+            };
+            crate::obs::set_current(trace);
+            let r = s.handle(&req);
+            crate::obs::set_current(None);
+            assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+            assert!(r.on_sent.is_none());
+            // (`took` is the one field allowed to differ)
+            r.body
+                .split(|b| *b == b',')
+                .filter(|p| !p.starts_with(b"{\"took\":"))
+                .flat_map(|p| p.iter().copied().chain(*b","))
+                .collect()
+        };
+        let cases: [(&str, &str, &[&str]); 6] = [
+            (
+                "/tr/_search",
+                r#"{"query":{"match_all":{}},"size":3}"#,
+                &[
+                    "parse",
+                    "plan",
+                    "query",
+                    "merge",
+                    "fetch",
+                    "response",
+                    "serialize",
+                    "shard.query",
+                    "fetch.source",
+                ],
+            ),
+            (
+                "/tr/_search",
+                r#"{"query":{"match":{"t":"word1"}},"size":3}"#,
+                &["query", "seg.wand"],
+            ),
+            (
+                "/tr/_search",
+                r#"{"query":{"match_all":{}},"sort":[{"v":"desc"}],"size":4}"#,
+                &["query", "seg.sorted"],
+            ),
+            (
+                "/tr/_search?request_cache=false",
+                r#"{"size":0,"aggs":{"k":{"terms":{"field":"k.keyword"},"aggs":{"s":{"sum":{"field":"v"}}}}}}"#,
+                &["query", "aggs.reduce"],
+            ),
+            (
+                "/tr/_search",
+                r#"{"query":{"match":{"t":"common"}},"highlight":{"fields":{"t":{}}},"size":2}"#,
+                &["fetch", "fetch.highlight"],
+            ),
+            (
+                "/tr/_search?filter_path=hits.hits._id",
+                r#"{"query":{"term":{"k.keyword":"g1"}}}"#,
+                &["filter_path", "serialize"],
+            ),
+        ];
+        for (path, body, want) in cases {
+            let plain = raw(path, body, None);
+            let t = crate::obs::Trace::start(Some("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01")).unwrap();
+            let traced = raw(path, body, Some(t.clone()));
+            assert_eq!(
+                String::from_utf8_lossy(&plain),
+                String::from_utf8_lossy(&traced),
+                "{body}"
+            );
+            let spans = t.spans.lock().unwrap();
+            let names: Vec<(&str, u8)> = spans.iter().map(|x| (x.name.as_str(), x.level)).collect();
+            for w in want {
+                assert!(names.iter().any(|(n, _)| n == w), "{body}: no span {w} in {names:?}");
+            }
+            // the stages of level 0 follow each other
+            let mut top: Vec<&crate::obs::Span> = spans.iter().filter(|x| x.level == 0).collect();
+            top.sort_by_key(|x| x.start_ns);
+            for w in top.windows(2) {
+                assert!(
+                    w[1].start_ns + 1000 >= w[0].end_ns,
+                    "{body}: {} overlaps {}",
+                    w[0].name,
+                    w[1].name
+                );
+            }
+            assert!(names.iter().filter(|(n, _)| *n == "shard.query").all(|(_, l)| *l == 1));
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

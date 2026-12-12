@@ -813,6 +813,9 @@ pub(crate) fn sorted_shard(
     after: Option<&Vec<SK>>,
 ) -> EsResult<Option<Sorted>> {
     let spec0 = &specs[0];
+    // spans of level 2 (obs): the plan of the shard, then each segment's walk or selection
+    let trace = crate::obs::current();
+    let t_plan = crate::obs::clock(&trace);
     let mut doc_bases = Vec::with_capacity(segs.len());
     let mut acc = 0i64;
     for st in segs {
@@ -855,6 +858,13 @@ pub(crate) fn sorted_shard(
         )
         .then(a.0.cmp(&b.0)),
     });
+    crate::obs::stage(
+        &trace,
+        2,
+        "shard.sorted.plan",
+        t_plan,
+        || serde_json::json!({"segs": segs.len()}),
+    );
     let shared = current_bound();
     let mut total = 0u64;
     let mut cands: Vec<Cand> = Vec::new();
@@ -864,6 +874,12 @@ pub(crate) fn sorted_shard(
     for (si, ck, best) in plan.iter_mut() {
         let si = *si;
         let st = &segs[si];
+        let _t = crate::obs::timer(
+            &trace,
+            2,
+            "seg.sorted",
+            || serde_json::json!({"shard": shard_idx, "seg": st.seg.id, "rows": st.seg.rows}),
+        );
         let bound = better(spec0, local.clone(), shared.as_ref().and_then(|s| s.get()));
         let skip = match (&bound, &*best) {
             (Some(b), Some(x)) => {

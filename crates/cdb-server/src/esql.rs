@@ -3267,6 +3267,9 @@ pub fn handle(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http:
             )));
         }
     }
+    // stages (obs): parse — the body and the query text; plan; execute — up to the response tree; serialize
+    let trace = crate::obs::current();
+    let c = crate::obs::clock(&trace);
     let body: J = if req.body.is_empty() {
         J::Null
     } else {
@@ -3308,7 +3311,11 @@ pub fn handle(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http:
         depth: 0,
     }
     .query()?;
+    crate::obs::stage(&trace, 0, "parse", c, || json!({"part": "esql"}));
+    let c = crate::obs::clock(&trace);
     let p = plan(srv, query, cmds, o.get("filter").cloned())?;
+    crate::obs::stage(&trace, 0, "plan", c, || J::Null);
+    let c_exec = crate::obs::clock(&trace);
     let mut ex = Exec::new(&p.steps);
     let mut documents = 0u64;
     let mut values = 0u64;
@@ -3408,7 +3415,10 @@ pub fn handle(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http:
     out.insert("expiration_time_in_millis".into(), json!(start + 432_000_000));
     out.insert("columns".into(), J::Array(columns));
     out.insert("values".into(), J::Array(values_json));
+    crate::obs::stage(&trace, 0, "execute", c_exec, || json!({"documents": documents}));
+    let c = crate::obs::clock(&trace);
     let mut resp = crate::http::Response::json(200, serde_json::to_vec(&J::Object(out)).unwrap_or_default());
+    crate::obs::stage(&trace, 0, "serialize", c, || json!({"bytes": resp.body.len()}));
     if !warnings.0.is_empty() {
         let (l, c) = (1, 1);
         resp.headers.push((
