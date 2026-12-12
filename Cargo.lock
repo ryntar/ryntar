@@ -229,6 +229,7 @@ dependencies = [
  "libc",
  "libm",
  "md-5",
+ "memchr",
  "mimalloc",
  "rayon",
  "regex",

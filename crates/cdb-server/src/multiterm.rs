@@ -19,7 +19,8 @@ const REGEX_SIZE_LIMIT: usize = 8 << 20;
 
 #[derive(Clone, Debug)]
 enum Tok {
-    Lit(Vec<u8>),
+    /// literal bytes, and a searcher for them (where a `*` before them may resume)
+    Lit(Vec<u8>, memchr::memmem::Finder<'static>),
     /// `?` — exactly one character
     One,
     /// `*` — any sequence
@@ -53,6 +54,21 @@ fn utf8_len(first: u8) -> usize {
     }
 }
 
+fn lit(l: Vec<u8>) -> Tok {
+    let f = memchr::memmem::Finder::new(&l).into_owned();
+    Tok::Lit(l, f)
+}
+
+/// The position of the next try of the token after a `*` at or after `from`: a literal can only match where it
+/// occurs (`None`: nowhere), any other token anywhere.
+#[inline]
+fn resume(next: Option<&Tok>, s: &[u8], from: usize) -> Option<usize> {
+    match next {
+        Some(Tok::Lit(_, f)) => f.find(&s[from..]).map(|o| from + o),
+        _ => Some(from),
+    }
+}
+
 fn glob(toks: &[Tok], s: &[u8]) -> bool {
     let (mut ti, mut si) = (0usize, 0usize);
     // where to resume after the last `*`: (token after it, position it has consumed up to)
@@ -60,12 +76,17 @@ fn glob(toks: &[Tok], s: &[u8]) -> bool {
     loop {
         let step = match toks.get(ti) {
             Some(Tok::Many) => {
+                // the positions before the next occurrence of the literal after the star would all fail
+                let Some(at) = resume(toks.get(ti + 1), s, si) else {
+                    return false;
+                };
+                si = at;
                 star = Some((ti + 1, si));
                 ti += 1;
                 continue;
             }
             Some(Tok::One) if si < s.len() => Some(utf8_len(s[si])),
-            Some(Tok::Lit(l)) if s[si..].starts_with(l) => Some(l.len()),
+            Some(Tok::Lit(l, _)) if s[si..].starts_with(l) => Some(l.len()),
             None if si == s.len() => return true,
             _ => None,
         };
@@ -75,7 +96,9 @@ fn glob(toks: &[Tok], s: &[u8]) -> bool {
                 ti += 1;
             }
             (None, Some((t, p))) if p < s.len() => {
-                let next = p + utf8_len(s[p]);
+                let Some(next) = resume(toks.get(t), s, p + utf8_len(s[p])) else {
+                    return false;
+                };
                 star = Some((t, next));
                 ti = t;
                 si = next;
@@ -88,7 +111,7 @@ fn glob(toks: &[Tok], s: &[u8]) -> bool {
 impl TermMatcher {
     pub fn prefix(value: &str, case_insensitive: bool) -> TermMatcher {
         if case_insensitive {
-            let mut toks = vec![Tok::Lit(value.to_lowercase().into_bytes())];
+            let mut toks = vec![lit(value.to_lowercase().into_bytes())];
             toks.push(Tok::Many);
             return TermMatcher {
                 prefix: String::new(),
@@ -111,7 +134,7 @@ impl TermMatcher {
             pattern.to_string()
         };
         let mut toks: Vec<Tok> = Vec::new();
-        let mut lit = Vec::new();
+        let mut lits = Vec::new();
         let mut chars = pattern.chars();
         let mut buf = [0u8; 4];
         while let Some(c) = chars.next() {
@@ -119,27 +142,27 @@ impl TermMatcher {
                 '*' => Tok::Many,
                 '?' => Tok::One,
                 '\\' => {
-                    lit.extend_from_slice(chars.next().unwrap_or('\\').encode_utf8(&mut buf).as_bytes());
+                    lits.extend_from_slice(chars.next().unwrap_or('\\').encode_utf8(&mut buf).as_bytes());
                     continue;
                 }
                 c => {
-                    lit.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                    lits.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
                     continue;
                 }
             };
-            if !lit.is_empty() {
-                toks.push(Tok::Lit(std::mem::take(&mut lit)));
+            if !lits.is_empty() {
+                toks.push(lit(std::mem::take(&mut lits)));
             }
             // `**` is `*`
             if !(matches!(tok, Tok::Many) && matches!(toks.last(), Some(Tok::Many))) {
                 toks.push(tok);
             }
         }
-        if !lit.is_empty() {
-            toks.push(Tok::Lit(lit));
+        if !lits.is_empty() {
+            toks.push(lit(lits));
         }
         let prefix = match toks.first() {
-            Some(Tok::Lit(l)) if !case_insensitive => String::from_utf8_lossy(l).into_owned(),
+            Some(Tok::Lit(l, _)) if !case_insensitive => String::from_utf8_lossy(l).into_owned(),
             _ => String::new(),
         };
         TermMatcher {
@@ -195,7 +218,18 @@ impl TermMatcher {
     pub fn is_match(&self, term: &str) -> bool {
         match &self.kind {
             Kind::Prefix => term.starts_with(self.prefix.as_str()),
-            Kind::Glob(toks) if self.fold => glob(toks, term.to_lowercase().as_bytes()),
+            Kind::Glob(toks) if self.fold => {
+                // an ASCII term is lower-cased on the stack: `to_lowercase` of ASCII text is the ASCII mapping
+                let mut buf = [0u8; 128];
+                if term.len() <= buf.len() && term.is_ascii() {
+                    let b = &mut buf[..term.len()];
+                    b.copy_from_slice(term.as_bytes());
+                    b.make_ascii_lowercase();
+                    glob(toks, b)
+                } else {
+                    glob(toks, term.to_lowercase().as_bytes())
+                }
+            }
             Kind::Glob(toks) => glob(toks, term.as_bytes()),
             Kind::Regex(re) => re.is_match(term),
         }
@@ -539,6 +573,65 @@ impl<'a> Parser<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The matcher as it was before literals were searched for: every position after a `*` is tried.
+    fn glob_reference(toks: &[Tok], s: &[u8]) -> bool {
+        let (mut ti, mut si) = (0usize, 0usize);
+        let mut star: Option<(usize, usize)> = None;
+        loop {
+            let step = match toks.get(ti) {
+                Some(Tok::Many) => {
+                    star = Some((ti + 1, si));
+                    ti += 1;
+                    continue;
+                }
+                Some(Tok::One) if si < s.len() => Some(utf8_len(s[si])),
+                Some(Tok::Lit(l, _)) if s[si..].starts_with(l) => Some(l.len()),
+                None if si == s.len() => return true,
+                _ => None,
+            };
+            match (step, star) {
+                (Some(n), _) => {
+                    si += n;
+                    ti += 1;
+                }
+                (None, Some((t, p))) if p < s.len() => {
+                    let next = p + utf8_len(s[p]);
+                    star = Some((t, next));
+                    ti = t;
+                    si = next;
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    #[test]
+    fn literal_search_after_star_matches_like_trying_every_position() {
+        let alphabet = ['a', 'b', 'é', 'A', 'É'];
+        let pattern_chars = ['a', 'b', 'é', 'A', '*', '?', '*'];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for _ in 0..3000 {
+            let pattern: String = (0..next(7)).map(|_| pattern_chars[next(pattern_chars.len())]).collect();
+            for ci in [false, true] {
+                let m = TermMatcher::wildcard(&pattern, ci);
+                let Kind::Glob(toks) = &m.kind else { unreachable!() };
+                for _ in 0..30 {
+                    let term: String = (0..next(9)).map(|_| alphabet[next(alphabet.len())]).collect();
+                    let folded = if ci { term.to_lowercase() } else { term.clone() };
+                    let want = glob_reference(toks, folded.as_bytes());
+                    assert_eq!(glob(toks, folded.as_bytes()), want, "{pattern:?} {term:?}");
+                    assert_eq!(m.is_match(&term), want, "{pattern:?} {term:?} ci {ci}");
+                }
+            }
+        }
+    }
 
     fn hits(m: &TermMatcher, dict: &[&str]) -> Vec<String> {
         m.matches(dict).map(|i| dict[i].to_string()).collect()
