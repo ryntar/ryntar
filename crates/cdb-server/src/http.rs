@@ -60,7 +60,8 @@ pub struct Response {
     pub body: Vec<u8>,
     pub content_type: &'static str,
     pub headers: Vec<(String, String)>,
-    /// Called once the response is written (traced requests only: `None` costs nothing), with its timing.
+    /// Called once the response is written, or the write failed (traced requests only: `None` costs nothing),
+    /// with its timing. `write_response` is the only consumer: every response a handler returns goes through it.
     pub on_sent: Option<OnSent>,
 }
 
@@ -68,13 +69,47 @@ pub struct Response {
 pub type OnSent = Box<dyn FnOnce(Sent) + Send>;
 
 /// Timing of a written response: `start` — the writer took it, `encoded` — compressed (gzip) and framed,
-/// `done` — the last byte handed to the socket.
+/// `done` — the last byte handed to the socket, or the write failed (`ok` false: the client went away, a write
+/// timeout).
 pub struct Sent {
     pub start: Instant,
     pub encoded: Instant,
     pub done: Instant,
     pub gzip: bool,
+    /// Bytes of the framed response (head and body), written or not.
     pub bytes: usize,
+    /// Whether the whole response was written and flushed.
+    pub ok: bool,
+}
+
+/// Runs `on_sent` when dropped, so that every exit of `write_response` reports: a successful write, a failed
+/// one (`?`), and an early return. Not during a panic: a panic in the callback then would abort the process.
+struct SentGuard {
+    f: Option<OnSent>,
+    start: Instant,
+    encoded: Option<Instant>,
+    gzip: bool,
+    bytes: usize,
+    ok: bool,
+}
+
+impl Drop for SentGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        if let Some(f) = self.f.take() {
+            let done = Instant::now();
+            f(Sent {
+                start: self.start,
+                encoded: self.encoded.unwrap_or(done),
+                done,
+                gzip: self.gzip,
+                bytes: self.bytes,
+                ok: self.ok,
+            });
+        }
+    }
 }
 
 thread_local! {
@@ -765,8 +800,15 @@ fn write_response(
     keep_alive: bool,
 ) -> std::io::Result<()> {
     let mut body = std::mem::take(&mut resp.body);
-    let on_sent = resp.on_sent.take();
-    let start = on_sent.as_ref().map(|_| Instant::now());
+    // (traced requests only: an untraced response takes no clock reads)
+    let mut sent = resp.on_sent.take().map(|f| SentGuard {
+        f: Some(f),
+        start: Instant::now(),
+        encoded: None,
+        gzip: false,
+        bytes: 0,
+        ok: false,
+    });
     let mut gz = false;
     if accept_gzip && body.len() > 256 {
         if body.len() >= GZIP_PAR_MIN {
@@ -807,18 +849,17 @@ fn write_response(
     if req_method != "HEAD" {
         out.extend_from_slice(&body);
     }
-    let encoded = start.map(|_| Instant::now());
+    if let Some(g) = &mut sent {
+        g.encoded = Some(Instant::now());
+        g.gzip = gz;
+        g.bytes = out.len();
+    }
     w.write_all(&out)?;
     w.flush()?;
-    if let (Some(f), Some(start), Some(encoded)) = (on_sent, start, encoded) {
-        f(Sent {
-            start,
-            encoded,
-            done: Instant::now(),
-            gzip: gz,
-            bytes: out.len(),
-        });
+    if let Some(g) = &mut sent {
+        g.ok = true;
     }
+    // `sent` drops here (or at the `?` above, with `ok` false) and reports
     Ok(())
 }
 
@@ -1064,7 +1105,7 @@ mod tests {
             let tx = tx.clone();
             r.on_sent = Some(Box::new(move |s: Sent| {
                 let ordered = started.is_some_and(|b| b <= s.start) && s.start <= s.encoded && s.encoded <= s.done;
-                let _ = tx.send((ordered, s.gzip, s.bytes, true));
+                let _ = tx.send((ordered, s.gzip, s.bytes, s.ok));
             }));
             r
         });
@@ -1083,6 +1124,28 @@ mod tests {
         let (ordered, gzip, bytes, called) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(called && ordered && gzip);
         assert_eq!(bytes, out.len());
+    }
+
+    /// A write that fails (the client went away) still calls `on_sent`, with `ok` false and ordered times: the
+    /// slow log line and the trace of such a request are not lost.
+    #[test]
+    fn on_sent_after_failed_write() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut srv, _) = listener.accept().unwrap();
+        drop(client);
+        std::thread::sleep(Duration::from_millis(50));
+        let (tx, rx) = std::sync::mpsc::channel::<(bool, bool, usize)>();
+        // larger than any socket buffer: the peer's reset fails the write
+        let mut r = Response::json(200, vec![b' '; 32 << 20]);
+        r.on_sent = Some(Box::new(move |s: Sent| {
+            let _ = tx.send((s.ok, s.start <= s.encoded && s.encoded <= s.done, s.bytes));
+        }));
+        let res = write_response(&mut srv, "GET", false, None, r, false);
+        assert!(res.is_err(), "the write to a closed peer must fail");
+        let (ok, ordered, bytes) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(!ok && ordered);
+        assert!(bytes > 32 << 20);
     }
 
     #[test]

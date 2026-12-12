@@ -682,8 +682,9 @@ fn main() {
         );
         obs::observe("http_request_seconds", &[("endpoint", ep)], took);
         if let Some(t) = trace {
-            // the slow log line and the trace are finished once the response is written: compression and the
-            // socket write are stages too, and the total runs to the last byte
+            // the slow log line and the trace are finished once the response is written (or its write failed:
+            // `http.write` then has `ok` false): compression and the socket write are stages too, and the total
+            // runs to the last byte
             let (method, path, status) = (req.method.clone(), req.path.clone(), resp.status);
             let body = req.body[..req.body.len().min(4096)].to_vec();
             let first = read_start.unwrap_or(t0);
@@ -700,7 +701,7 @@ fn main() {
                     "http.write",
                     sent.encoded,
                     sent.done,
-                    serde_json::json!({"bytes": sent.bytes}),
+                    serde_json::json!({"bytes": sent.bytes, "ok": sent.ok}),
                 );
                 let total = sent.done.saturating_duration_since(first);
                 if !ep.starts_with("internal") {
