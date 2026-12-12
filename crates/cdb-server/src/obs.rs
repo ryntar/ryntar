@@ -248,7 +248,36 @@ pub fn slowlog(
         "took_ms": took.as_secs_f64() * 1e3, "total_ms": total.map(|d| d.as_secs_f64() * 1e3),
         "trace_id": trace.map(|t| t.trace_id.clone()), "source": src, "stages": stages,
     });
-    eprintln!("{line}");
+    log_line(line.to_string());
+}
+
+/// Writes a slow log line to stderr on a background thread: the connection thread does not wait for the write
+/// (stderr may be a file on a slow disk, and the next request of a kept-alive connection would wait behind it).
+/// A full queue (4,096 lines) makes the caller wait rather than drop lines.
+fn log_line(line: String) {
+    use std::sync::mpsc::{sync_channel, SyncSender};
+    static TX: OnceLock<Option<SyncSender<String>>> = OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = sync_channel::<String>(4096);
+        std::thread::Builder::new()
+            .name("slowlog".into())
+            .spawn(move || {
+                use std::io::Write as _;
+                for l in rx {
+                    let _ = writeln!(std::io::stderr().lock(), "{l}");
+                }
+            })
+            .ok()
+            .map(|_| tx)
+    });
+    match tx {
+        Some(tx) => {
+            if let Err(e) = tx.send(line) {
+                eprintln!("{}", e.0);
+            }
+        }
+        None => eprintln!("{line}"),
+    }
 }
 
 // ------------------------------------------------------------------ tracing
