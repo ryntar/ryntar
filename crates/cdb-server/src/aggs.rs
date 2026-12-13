@@ -3893,22 +3893,23 @@ fn fast_inner<I: Iterator<Item = u32> + Clone>(d: &AggDef, p: &mut Prep, s: &mut
             let Some(Dv::K { codes, valid, dict }) = p.dv.as_deref() else {
                 return false;
             };
-            // sub-aggregations: only simple metrics over numeric columns without missing
-            let mut subs: Vec<(MetricKind, NumCol<'_>)> = Vec::with_capacity(d.subs.len());
+            // sub-aggregations: only simple metrics and percentiles over numeric columns without missing
+            // (`None` for a kind: percentiles, which add the value as `collect_one` does)
+            let mut subs: Vec<(Option<MetricKind>, NumCol<'_>)> = Vec::with_capacity(d.subs.len());
             for (sd, sp) in d.subs.iter().zip(p.subs.iter()) {
-                match &sd.kind {
+                let kind = match &sd.kind {
                     Kind::Metric {
                         kind, missing: None, ..
-                    } if sd.subs.is_empty() => {
-                        let col = NumCol::of(sp.dv.as_deref());
-                        // a multi-valued metric column has values the dense loop does not see
-                        if matches!(col, NumCol::None) || sp.multi.is_some() {
-                            return false;
-                        }
-                        subs.push((*kind, col));
-                    }
+                    } if sd.subs.is_empty() => Some(*kind),
+                    Kind::Percentiles { missing: None, .. } if sd.subs.is_empty() => None,
                     _ => return false,
+                };
+                let col = NumCol::of(sp.dv.as_deref());
+                // a multi-valued metric column has values the dense loop does not see
+                if matches!(col, NumCol::None) || sp.multi.is_some() {
+                    return false;
                 }
+                subs.push((kind, col));
             }
             let mut slots = vec![u32::MAX; dict.len()];
             for row in rows_of() {
@@ -3935,8 +3936,14 @@ fn fast_inner<I: Iterator<Item = u32> + Clone>(d: &AggDef, p: &mut Prep, s: &mut
                 };
                 b.count += 1;
                 for (j, (kind, col)) in subs.iter().enumerate() {
-                    if let St::Met(m) = &mut b.subs[j] {
-                        met_add(m, *kind, col.get(r));
+                    match (&mut b.subs[j], kind) {
+                        (St::Met(m), Some(kind)) => met_add(m, *kind, col.get(r)),
+                        (St::Pct(dg), None) => {
+                            if let Some(v) = col.get(r) {
+                                dg.add(v);
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }

@@ -544,6 +544,28 @@ fn stats_percentiles_and_cardinality_equal_the_row_by_row_collectors() {
 }
 
 #[test]
+fn terms_with_percentiles_equal_the_row_by_row_collectors() {
+    // enough values per bucket for the digests to fold (compression 20 keeps 400 values exactly)
+    let mut d = docs(3000);
+    d.push(json!({"status": "ok"}));
+    let s = setup(&d);
+    let terms = json!({"terms": {"field": "model"}, "aggs": {
+        "p": {"percentiles": {"field": "latency_ms", "tdigest": {"compression": 20}}},
+        "pd": {"percentiles": {"field": "cost_usd", "percents": [5, 50, 99]}},
+        "pr": {"percentile_ranks": {"field": "cost_usd", "values": [1, 5]}},
+        "m": {"avg": {"field": "latency_ms"}}
+    }});
+    for q in [json!({"match_all": {}}), json!({"range": {"latency_ms": {"gte": 100}}})] {
+        // the same terms below a filter that takes every row: collected row by row
+        let aggs = json!({"t": terms, "all": {"filter": {"match_all": {}}, "aggs": {"t": terms}}});
+        let r = search(&s, &json!({"size": 0, "query": q, "aggs": aggs}));
+        let b = r["aggregations"]["t"]["buckets"].as_array().unwrap();
+        assert_eq!(b.len(), 5, "{r}");
+        assert_eq!(agg_val(&r, None, "t"), agg_val(&r, Some("all"), "t"), "under {q}");
+    }
+}
+
+#[test]
 fn adjacency_matrix_buckets_by_key() {
     let d = docs(120);
     let s = setup(&d);
