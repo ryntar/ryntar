@@ -3586,6 +3586,77 @@ mod server_tests {
     }
 
     #[test]
+    fn stats_sections_as_es() {
+        let (s, dir) = server();
+        assert_eq!(call(&s, "PUT", "/ss/_doc/a?refresh=true", r#"{"n":1}"#).0, 201);
+        let keys = |v: &J| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+        let (st, r) = call(&s, "GET", "/_all/_stats/_all", "");
+        assert_eq!(st, 200, "{r}");
+        let p = &r["_all"]["primaries"];
+        let common = [
+            "docs",
+            "shard_stats",
+            "store",
+            "indexing",
+            "get",
+            "search",
+            "merges",
+            "refresh",
+            "flush",
+            "warmer",
+            "query_cache",
+            "fielddata",
+            "completion",
+            "segments",
+            "translog",
+            "request_cache",
+            "recovery",
+            "bulk",
+        ];
+        let mut want: Vec<&str> = common.to_vec();
+        want.extend(["dense_vector", "sparse_vector"]);
+        assert_eq!(keys(p), want);
+        assert_eq!(
+            keys(&p["indexing"]),
+            [
+                "index_total",
+                "index_time_in_millis",
+                "index_current",
+                "index_failed",
+                "index_failed_due_to_version_conflict",
+                "delete_total",
+                "delete_time_in_millis",
+                "delete_current",
+                "noop_update_total",
+                "is_throttled",
+                "throttle_time_in_millis",
+                "write_load",
+                "recent_write_load",
+                "peak_write_load"
+            ]
+        );
+        assert_eq!(
+            keys(&p["recovery"]),
+            [
+                "current_as_source",
+                "current_as_source_queued",
+                "current_as_target",
+                "current_as_target_queued",
+                "current_from_store",
+                "current_from_store_queued",
+                "throttle_time_in_millis"
+            ]
+        );
+        assert_eq!(call(&s, "GET", "/_stats/bulk,dense_vector", "").0, 200);
+        let r = call(&s, "GET", "/_nodes/stats", "").1;
+        let node = r["nodes"].as_object().unwrap().values().next().unwrap().clone();
+        let mut want: Vec<&str> = common.to_vec();
+        want.extend(["mappings", "dense_vector", "sparse_vector"]);
+        assert_eq!(keys(&node["indices"]), want);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn filter_path_repeated_double_star_stays_small() {
         let paths = vec![vec!["**".to_string(); 30]];
         let mut cur = paths;

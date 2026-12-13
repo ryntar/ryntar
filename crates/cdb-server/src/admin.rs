@@ -102,7 +102,7 @@ fn shards_header(list: &[Arc<Index>]) -> J {
 
 /// The statistics object of `_stats` for a set of numbers. Counters this server does not keep are zero.
 fn stats_object(n: &IndexNumbers, shards: u64, metrics: &Option<Vec<&str>>) -> J {
-    let all: [(&str, J); 17] = [
+    let all: [(&str, J); 20] = [
         (
             "docs",
             json!({"count": n.docs, "deleted": n.deleted, "total_size_in_bytes": n.bytes}),
@@ -116,8 +116,9 @@ fn stats_object(n: &IndexNumbers, shards: u64, metrics: &Option<Vec<&str>>) -> J
             "indexing",
             json!({
                 "index_total": 0, "index_time_in_millis": 0, "index_current": 0, "index_failed": 0,
-                "delete_total": 0, "delete_time_in_millis": 0, "delete_current": 0, "noop_update_total": 0,
-                "is_throttled": false, "throttle_time_in_millis": 0, "write_load": 0.0
+                "index_failed_due_to_version_conflict": 0, "delete_total": 0, "delete_time_in_millis": 0,
+                "delete_current": 0, "noop_update_total": 0, "is_throttled": false, "throttle_time_in_millis": 0,
+                "write_load": 0.0, "recent_write_load": 0.0, "peak_write_load": 0.0
             }),
         ),
         (
@@ -133,7 +134,7 @@ fn stats_object(n: &IndexNumbers, shards: u64, metrics: &Option<Vec<&str>>) -> J
                 "open_contexts": 0, "query_total": 0, "query_time_in_millis": 0, "query_current": 0,
                 "query_failure": 0, "fetch_total": 0, "fetch_time_in_millis": 0, "fetch_current": 0,
                 "fetch_failure": 0, "scroll_total": 0, "scroll_time_in_millis": 0, "scroll_current": 0,
-                "suggest_total": 0, "suggest_time_in_millis": 0, "suggest_current": 0
+                "suggest_total": 0, "suggest_time_in_millis": 0, "suggest_current": 0, "recent_search_load": 0.0
             }),
         ),
         (
@@ -154,7 +155,12 @@ fn stats_object(n: &IndexNumbers, shards: u64, metrics: &Option<Vec<&str>>) -> J
                 "listeners": 0
             }),
         ),
-        ("flush", json!({"total": 0, "periodic": 0, "total_time_in_millis": 0})),
+        (
+            "flush",
+            json!({
+                "total": 0, "periodic": 0, "total_time_in_millis": 0, "total_time_excluding_waiting_on_lock_in_millis": 0
+            }),
+        ),
         ("warmer", json!({"current": 0, "total": 0, "total_time_in_millis": 0})),
         (
             "query_cache",
@@ -163,7 +169,10 @@ fn stats_object(n: &IndexNumbers, shards: u64, metrics: &Option<Vec<&str>>) -> J
                 "cache_count": 0, "evictions": 0
             }),
         ),
-        ("fielddata", json!({"memory_size_in_bytes": 0, "evictions": 0})),
+        (
+            "fielddata",
+            json!({"memory_size_in_bytes": 0, "evictions": 0, "global_ordinals": {"build_time_in_millis": 0}}),
+        ),
         ("completion", json!({"size_in_bytes": 0})),
         (
             "segments",
@@ -188,8 +197,27 @@ fn stats_object(n: &IndexNumbers, shards: u64, metrics: &Option<Vec<&str>>) -> J
         ),
         (
             "recovery",
-            json!({"current_as_source": 0, "current_as_target": 0, "throttle_time_in_millis": 0}),
+            json!({
+                "current_as_source": 0, "current_as_source_queued": 0, "current_as_target": 0,
+                "current_as_target_queued": 0, "current_from_store": 0, "current_from_store_queued": 0,
+                "throttle_time_in_millis": 0
+            }),
         ),
+        (
+            "bulk",
+            json!({
+                "total_operations": 0, "total_time_in_millis": 0, "total_size_in_bytes": 0, "avg_time_in_millis": 0,
+                "avg_size_in_bytes": 0
+            }),
+        ),
+        (
+            "dense_vector",
+            json!({"value_count": 0, "off_heap": {
+                "total_size_bytes": 0, "total_veb_size_bytes": 0, "total_vec_size_bytes": 0, "total_veq_size_bytes": 0,
+                "total_vex_size_bytes": 0, "total_cenivf_size_bytes": 0, "total_clivf_size_bytes": 0
+            }}),
+        ),
+        ("sparse_vector", json!({"value_count": 0})),
     ];
     let mut out = Map::new();
     for (name, v) in all {
@@ -205,6 +233,28 @@ fn stats_object(n: &IndexNumbers, shards: u64, metrics: &Option<Vec<&str>>) -> J
     J::Object(out)
 }
 
+/// The `indices` section of a node's stats: that of `_stats`, with the mapping counters after `bulk`.
+fn node_indices_stats(n: &IndexNumbers, shards: u64) -> J {
+    let J::Object(all) = stats_object(n, shards, &None) else {
+        return J::Null;
+    };
+    let mut out = Map::new();
+    for (k, v) in all {
+        let bulk = k == "bulk";
+        out.insert(k, v);
+        if bulk {
+            out.insert(
+                "mappings".into(),
+                json!({
+                    "total_count": 0, "total_estimated_overhead_in_bytes": 0, "total_segments": n.segments,
+                    "total_segment_fields": 0, "average_fields_per_segment": 0
+                }),
+            );
+        }
+    }
+    J::Object(out)
+}
+
 /// `GET /_stats`, `/_stats/{metric}`, `/{index}/_stats`, `/{index}/_stats/{metric}`; `level` is `cluster`,
 /// `indices` (the default) or `shards`.
 pub fn stats(srv: &Server, req: &Request, expr: Option<&str>, metric: Option<&str>) -> EsResult<Response> {
@@ -214,7 +264,7 @@ pub fn stats(srv: &Server, req: &Request, expr: Option<&str>, metric: Option<&st
             "level parameter must be one of [cluster] or [indices] or [shards] but was [{level}]"
         )));
     }
-    const KNOWN: [&str; 18] = [
+    const KNOWN: [&str; 21] = [
         "_all",
         "docs",
         "store",
@@ -233,6 +283,9 @@ pub fn stats(srv: &Server, req: &Request, expr: Option<&str>, metric: Option<&st
         "translog",
         "request_cache",
         "recovery",
+        "bulk",
+        "dense_vector",
+        "sparse_vector",
     ];
     let metrics: Option<Vec<&str>> = match metric {
         None => None,
@@ -823,7 +876,7 @@ pub fn nodes_stats(srv: &Server) -> EsResult<Response> {
             "timestamp": crate::util::now_ms() as u64, "name": srv.conf.node_name,
             "transport_address": "127.0.0.1:9300", "host": "127.0.0.1", "ip": "127.0.0.1:9300", "roles": ROLES,
             "attributes": {},
-            "indices": stats_object(&total, shards, &None),
+            "indices": node_indices_stats(&total, shards),
             "os": {"timestamp": crate::util::now_ms() as u64, "cpu": {"percent": 0}, "mem": {"total_in_bytes": 0, "free_in_bytes": 0, "used_in_bytes": rss, "free_percent": 0, "used_percent": 0}},
             "process": {"timestamp": crate::util::now_ms() as u64, "open_file_descriptors": crate::obs::open_fds().unwrap_or(0), "max_file_descriptors": 0, "cpu": {"percent": 0, "total_in_millis": 0}, "mem": {"total_virtual_in_bytes": rss}},
             "jvm": {
