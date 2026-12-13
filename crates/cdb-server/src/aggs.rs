@@ -2375,7 +2375,8 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                     };
                     if let (Some((lo, hi)), true) = (bounds, v.get("hard_bounds").is_some()) {
                         if hard_bounds.0.is_some_and(|min| lo < min) || hard_bounds.1.is_some_and(|max| hi > max) {
-                            let text = |x: Option<f64>| x.map_or("null".to_string(), |x| format!("{x:?}"));
+                            let text =
+                                |x: Option<f64>| x.map_or("null".to_string(), crate::util_fmt::java_double_string);
                             let given = |key: &str| v["extended_bounds"].get(key).filter(|x| !x.is_null()).map(|_| ());
                             return Err(EsError::illegal(format!(
                                 "Extended bounds have to be inside hard bounds, hard bounds: [{}--{}], extended bounds: \
@@ -6299,8 +6300,8 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                 let value = v.filter(|x| x.is_finite()).map_or(J::Null, num_json);
                 let text = v.filter(|_| date).map(|x| date_text(format, x as i64));
                 if *keyed {
-                    // keys are printed the way Java prints a double: 50.0, 99.9
-                    let key = format!("{p:?}");
+                    // keys are printed the way Java prints a double: 50.0, 99.9, 1.0E-4
+                    let key = crate::util_fmt::java_double_string(*p);
                     if let Some(t) = text {
                         map.insert(format!("{key}_as_string"), J::String(t));
                     }
@@ -6702,7 +6703,7 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                         Some(s) => s.to_string(),
                         None => o
                             .get("key")
-                            .map(|k| format!("{:?}", k.as_f64().unwrap_or(0.0)))
+                            .map(|k| crate::util_fmt::java_double_string(k.as_f64().unwrap_or(0.0)))
                             .unwrap_or_default(),
                     };
                     map.insert(key, J::Object(o));
@@ -6774,12 +6775,9 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
     })
 }
 
+/// A bound of a range bucket in its generated key, as `Double.toString` prints it (`0.0-100.0`, `1.0E7-*`).
 fn fmt_num(v: f64) -> String {
-    if v.fract() == 0.0 && v.abs() < 1e15 {
-        format!("{v:.1}")
-    } else {
-        format!("{v}")
-    }
+    crate::util_fmt::java_double_string(v)
 }
 
 fn render_subs(subs: &[AggDef], states: Vec<St>, cx: &RenderCx<'_>, o: &mut Map<String, J>) -> EsResult<()> {

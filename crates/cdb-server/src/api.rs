@@ -3553,6 +3553,38 @@ mod server_tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A double turned into text in an aggregation is `Double.toString` too (`String.valueOf(double)` in ES):
+    /// the generated key of a range bucket, the key of a keyed histogram bucket, a keyed percentile.
+    #[test]
+    fn double_keys_printed_as_java() {
+        let (s, dir) = server();
+        let m = r#"{"settings":{"number_of_shards":1},"mappings":{"properties":{"p":{"type":"double"}}}}"#;
+        assert_eq!(call(&s, "PUT", "/dk", m).0, 200);
+        for (id, doc) in [("a", r#"{"p":19274244}"#), ("b", r#"{"p":12.5}"#)] {
+            assert_eq!(call(&s, "PUT", &format!("/dk/_doc/{id}"), doc).0, 201);
+        }
+        assert_eq!(call(&s, "POST", "/dk/_refresh", "").0, 200);
+        let q = r#"{"size":0,"aggs":{
+            "r":{"range":{"field":"p","ranges":[{"to":0.0005},{"from":0.0005,"to":1e7},{"from":1e7}]}},
+            "h":{"histogram":{"field":"p","interval":1e7,"keyed":true}},
+            "q":{"percentiles":{"field":"p","percents":[0.0001,50,99.9]}}}}"#;
+        let (st, r) = call(&s, "POST", "/dk/_search", q);
+        assert_eq!(st, 200, "{r}");
+        let a = &r["aggregations"];
+        let keys: Vec<&str> = a["r"]["buckets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["key"].as_str().unwrap())
+            .collect();
+        assert_eq!(keys, ["*-5.0E-4", "5.0E-4-1.0E7", "1.0E7-*"]);
+        let keys: Vec<&String> = a["h"]["buckets"].as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["0.0", "1.0E7"]);
+        let keys: Vec<&String> = a["q"]["values"].as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["1.0E-4", "50.0", "99.9"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn filter_path_repeated_double_star_stays_small() {
         let paths = vec![vec!["**".to_string(); 30]];

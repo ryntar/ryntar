@@ -618,13 +618,7 @@ pub fn apply_sibling(p: &Pipe, siblings: &Map<String, J>) -> EsResult<J> {
                 let i = ((pct / 100.0) * (sorted.len() - 1) as f64).round() as usize;
                 num(sorted[i.min(sorted.len() - 1)])
             };
-            let label = |pct: f64| {
-                if pct.fract() == 0.0 {
-                    format!("{pct:.1}")
-                } else {
-                    pct.to_string()
-                }
-            };
+            let label = crate::util_fmt::java_double_string;
             if *keyed {
                 json!({"values": percents.iter().map(|p| (label(*p), at(*p))).collect::<Map<String, J>>()})
             } else {

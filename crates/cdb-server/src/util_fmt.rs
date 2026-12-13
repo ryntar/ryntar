@@ -125,6 +125,14 @@ pub fn java_double(d: f64, out: &mut String) {
 }
 
 /// `digits` (no trailing zeros) × 10^(`exp` - digits + 1), laid out as `Double.toString` does for `a`.
+/// [`java_double`] as a new string: a double turned into text by Elasticsearch (`String.valueOf(double)`), as in
+/// the keys of range buckets, of keyed histograms and of keyed percentiles.
+pub fn java_double_string(d: f64) -> String {
+    let mut s = String::with_capacity(24);
+    java_double(d, &mut s);
+    s
+}
+
 fn layout(digits: &str, exp: i32, a: f64, out: &mut String) {
     if (1e-3..1e7).contains(&a) {
         if exp >= 0 {
