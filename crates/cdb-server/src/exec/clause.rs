@@ -31,6 +31,7 @@ use crate::mapping::{FType, FieldDef};
 use crate::query::{parse_msm, range_pred, term_pred, terms_pred, value_text, Fuzz, ShardCtx, Q};
 use crate::vix::VxKind;
 use cdb_engine::scan::Pred;
+use cdb_format::segment::sort_dedup_by_bytes;
 use cdb_format::SortedKeys;
 use roaring::RoaringBitmap;
 use serde_json::Value as J;
@@ -510,10 +511,9 @@ fn terms_pred_cached(ctx: &ShardCtx, f: &FieldDef, values: &Arc<Vec<J>>) -> EsRe
     let mut keys = None;
     let pred = terms_pred(f, values)?.map(|p| match p {
         Pred::In(c, mut vs) if vs.iter().all(|v| v.as_bytes().is_some()) => {
-            vs.sort_unstable_by(|a, b| a.as_bytes().cmp(&b.as_bytes()));
-            vs.dedup_by(|a, b| a.as_bytes() == b.as_bytes());
+            sort_dedup_by_bytes(&mut vs, |v| v.as_bytes().unwrap_or_default());
             // the same values packed for the dictionary walks of the segments
-            keys = Some(Arc::new(SortedKeys::new(vs.iter().filter_map(|v| v.as_bytes()))));
+            keys = SortedKeys::from_sorted(vs.iter().filter_map(|v| v.as_bytes())).map(Arc::new);
             Arc::new(Pred::In(c, vs))
         }
         p => Arc::new(p),

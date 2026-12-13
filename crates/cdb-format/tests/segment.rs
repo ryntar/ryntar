@@ -597,3 +597,50 @@ fn sorted_lookups_match_one_lookup_per_key() {
         }
     }
 }
+
+/// `sort_dedup_by_bytes` gives what a sort by bytes and a dedup give, on random lists with long shared
+/// prefixes, zero bytes and repeats; `SortedKeys::from_sorted` takes exactly the sorted distinct lists.
+#[test]
+fn prefix_sort_equals_byte_sort() {
+    let mut s = 0x2545_F491_4F6C_DD1Du64;
+    let mut rnd = move |n: u64| {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        s % n
+    };
+    for round in 0..200 {
+        let n = rnd(300) as usize;
+        let mut v: Vec<Vec<u8>> = (0..n)
+            .map(|_| {
+                let mut w = if rnd(2) == 0 {
+                    b"Saint Martin".to_vec()
+                } else {
+                    Vec::new()
+                };
+                for _ in 0..rnd(11) {
+                    w.push([0u8, 1, b'a', b'b', 0xff][rnd(5) as usize]);
+                }
+                w
+            })
+            .collect();
+        if round % 7 == 0 {
+            v.sort();
+        }
+        let mut want = v.clone();
+        want.sort_unstable();
+        want.dedup();
+        cdb_format::segment::sort_dedup_by_bytes(&mut v, |x| x.as_slice());
+        assert_eq!(v, want, "round {round}");
+        let k = SortedKeys::from_sorted(want.iter().map(|x| x.as_slice())).expect("sorted");
+        assert_eq!(k.len(), want.len());
+        if want.len() > 1 {
+            let mut bad = want.clone();
+            bad.swap(0, 1);
+            assert!(SortedKeys::from_sorted(bad.iter().map(|x| x.as_slice())).is_none());
+            let mut dup = want.clone();
+            dup.push(want[want.len() - 1].clone());
+            assert!(SortedKeys::from_sorted(dup.iter().map(|x| x.as_slice())).is_none());
+        }
+    }
+}

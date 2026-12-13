@@ -1305,7 +1305,7 @@ impl SegmentReader {
 /// The first 8 bytes of `s` as a big-endian number, zero-padded: `prefix8(a) < prefix8(b)` implies `a < b`
 /// by bytes (and `a > b` for `>`), so equal prefixes are the only case that needs the bytes.
 #[inline]
-fn prefix8(s: &[u8]) -> u64 {
+pub fn prefix8(s: &[u8]) -> u64 {
     match s.first_chunk::<8>() {
         Some(p) => u64::from_be_bytes(*p),
         None => {
@@ -1325,6 +1325,25 @@ fn cmp_prefixed(a: &[u8], ap: u64, b: &[u8], bp: u64) -> Ordering {
     }
 }
 
+/// Sorts `v` by the bytes of its items and removes the items with equal bytes (one of each is kept): the order
+/// of `sort_unstable_by` on the bytes, compared by [`prefix8`] first (a long list of short strings sorts
+/// mostly on numbers held side by side, instead of on bytes behind as many pointers).
+pub fn sort_dedup_by_bytes<T>(v: &mut Vec<T>, bytes: impl Fn(&T) -> &[u8]) {
+    if v.windows(2).all(|w| bytes(&w[0]) < bytes(&w[1])) {
+        return;
+    }
+    let mut ord: Vec<(u64, u32)> = v
+        .iter()
+        .enumerate()
+        .map(|(i, x)| (prefix8(bytes(x)), i as u32))
+        .collect();
+    let at = |i: u32| bytes(&v[i as usize]);
+    ord.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| at(a.1).cmp(at(b.1))));
+    ord.dedup_by(|a, b| a.0 == b.0 && at(a.1) == at(b.1));
+    let mut slots: Vec<Option<T>> = std::mem::take(v).into_iter().map(Some).collect();
+    v.extend(ord.iter().filter_map(|&(_, i)| slots[i as usize].take()));
+}
+
 /// Keys sorted by bytes and distinct, packed with their [`prefix8`]: made once for the lookups of a request in
 /// the dictionaries of many segments ([`SegmentReader::dict_lookup_keys`]).
 #[derive(Debug, Default)]
@@ -1337,12 +1356,26 @@ impl SortedKeys {
     /// The keys sorted and with duplicates removed.
     pub fn new<'a>(keys: impl IntoIterator<Item = &'a [u8]>) -> Self {
         let mut v: Vec<&[u8]> = keys.into_iter().collect();
-        v.sort_unstable();
-        v.dedup();
+        sort_dedup_by_bytes(&mut v, |k| k);
         SortedKeys {
             pfx: v.iter().map(|k| prefix8(k)).collect(),
             keys: StrVec::from_iter(v),
         }
+    }
+    /// Keys already sorted and distinct (`None` when they are not).
+    pub fn from_sorted<'a>(keys: impl IntoIterator<Item = &'a [u8]>) -> Option<Self> {
+        let mut out = SortedKeys::default();
+        for k in keys {
+            let p = prefix8(k);
+            if let (Some(&lp), Some(l)) = (out.pfx.last(), out.keys.len().checked_sub(1)) {
+                if cmp_prefixed(out.keys.get(l), lp, k, p) != Ordering::Less {
+                    return None;
+                }
+            }
+            out.keys.push(k);
+            out.pfx.push(p);
+        }
+        Some(out)
     }
     pub fn len(&self) -> usize {
         self.pfx.len()
