@@ -4028,6 +4028,7 @@ impl<'a> ShardCtx<'a> {
         let pre: String = q.iter().take(prefix).collect();
         let mut found: HashMap<String, f32> = HashMap::new();
         let mut walk = EditWalk::new(&q, edits, transpositions);
+        let mut seek: Vec<u8> = Vec::new();
         for dict in dicts {
             let from = dict.partition_point(|t| t.as_ref().as_bytes() < pre.as_bytes());
             let len = dict[from..].partition_point(|t| t.as_ref().as_bytes().starts_with(pre.as_bytes()));
@@ -4049,8 +4050,21 @@ impl<'a> ShardCtx<'a> {
                         }
                     }
                     Step::Miss => {}
-                    // no term starting with these bytes is within the budget: skip them all
-                    Step::Dead(end) => i += crate::multiterm::run_len(&terms[i..], &t.as_bytes()[..end]),
+                    // no term starting with these bytes is within the budget: skip them all, and with them the
+                    // terms whose next character after the live part is no better
+                    Step::Dead(end) => {
+                        let tb = t.as_bytes();
+                        i += match walk.after_dead() {
+                            AfterDead::Run => crate::multiterm::run_len(&terms[i..], &tb[..end]),
+                            AfterDead::Past(p) => crate::multiterm::run_len(&terms[i..], &tb[..p]),
+                            AfterDead::To(p, c) => {
+                                seek.clear();
+                                seek.extend_from_slice(&tb[..p]);
+                                seek.extend_from_slice(c.encode_utf8(&mut [0u8; 4]).as_bytes());
+                                below(&terms[i..], &seek)
+                            }
+                        };
+                    }
                 }
             }
         }
@@ -4994,6 +5008,32 @@ enum Step {
     Dead(usize),
 }
 
+/// Where the next term that may still be within the budget starts, after [`EditWalk::feed`] gave `Dead`.
+#[derive(Debug, PartialEq)]
+enum AfterDead {
+    /// at the first term that does not start with the dead bytes
+    Run,
+    /// at the first term that does not start with the first `n` bytes (the live part before the dead character):
+    /// no character after them that sorts above the dead one keeps a term within the budget
+    Past(usize),
+    /// at the first term `>=` the first `n` bytes followed by this character: every character between the dead one
+    /// and it rules out the terms it continues the live part with
+    To(usize, char),
+}
+
+/// The number of leading terms of a sorted slice below `target` (an exponential search: the jump is usually
+/// short).
+fn below<S: AsRef<str>>(s: &[S], target: &[u8]) -> usize {
+    let lt = |t: &S| t.as_ref().as_bytes() < target;
+    let mut hi = 1;
+    while hi <= s.len() && lt(&s[hi - 1]) {
+        hi *= 2;
+    }
+    let lo = hi / 2;
+    let hi = hi.min(s.len());
+    lo + s[lo..hi].partition_point(lt)
+}
+
 /// Edit distances from one query term to the terms of a sorted dictionary, fed in order. The dynamic
 /// programming matrix runs over the characters of the dictionary term (one row per character), so the rows of
 /// the prefix a term shares with the previous one are kept, and a prefix whose row is already over the budget
@@ -5093,6 +5133,49 @@ impl<'q> EditWalk<'q> {
             Step::Match(ed, self.chars.len())
         } else {
             Step::Miss
+        }
+    }
+
+    /// After `feed` gave `Dead`: the first `d` characters of the term are over the budget, the first `d - 1` (the
+    /// live part `P`) are not. A row's minimum is never below the previous row's, so `P`'s row is at the budget;
+    /// then a cell of the next row stays within it only by a free substitution from a cell of `P`'s row at the
+    /// budget (the character is `q[j - 1]` where `row[j - 1] <= max`) or by a transposition (the character is
+    /// `q[j - 2]` where `P` ends with `q[j - 1]` and the row before `P`'s has `row[j - 2] < max`); deletions and
+    /// insertions add 1 to cells already at the budget. So the characters that may follow `P` are known, and the
+    /// terms that continue `P` with another character (sorting between the dead one and the next allowed one)
+    /// are all dead.
+    fn after_dead(&self) -> AfterDead {
+        let d = self.chars.len();
+        let w = self.q.len() + 1;
+        if d == 0 || self.mins.len() != d + 1 || self.mins[d - 1] != self.max {
+            return AfterDead::Run;
+        }
+        let dead = self.chars[d - 1];
+        let mut next: Option<char> = None;
+        let mut allow = |c: char| {
+            if c > dead && next.is_none_or(|n| c < n) {
+                next = Some(c);
+            }
+        };
+        let row = &self.rows[(d - 1) * w..d * w];
+        for j in 1..w {
+            if row[j - 1] <= self.max {
+                allow(self.q[j - 1]);
+            }
+        }
+        if self.transpositions && d >= 2 {
+            let before = &self.rows[(d - 2) * w..(d - 1) * w];
+            let last = self.chars[d - 2];
+            for j in 2..w {
+                if last == self.q[j - 1] && before[j - 2] < self.max {
+                    allow(self.q[j - 2]);
+                }
+            }
+        }
+        let p = if d >= 2 { self.ends[d - 2] } else { 0 };
+        match next {
+            Some(c) => AfterDead::To(p, c),
+            None => AfterDead::Past(p),
         }
     }
 }
@@ -5621,6 +5704,70 @@ mod fuzzy_walk_tests {
                 }
             }
         }
+    }
+
+    /// The same over a larger alphabet and longer dictionaries, where most terms die at their second or third
+    /// character and the walk seeks past the characters that cannot follow a live prefix.
+    #[test]
+    fn walk_with_seeks_finds_what_every_term_on_its_own_finds() {
+        let alphabet: Vec<char> = "abcdefghijklmnopqrsé😀".chars().collect();
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for _ in 0..60 {
+            let mut word = |n: usize| -> String { (0..n).map(|_| alphabet[next(alphabet.len())]).collect() };
+            let mut d: Vec<String> = (0..3000).map(|i| word(1 + i % 9)).collect();
+            let term = word(3 + d.len() % 6);
+            // near misses of the term
+            for k in 0..40 {
+                let mut c: Vec<char> = term.chars().collect();
+                let at = k % c.len();
+                c[at] = alphabet[k % alphabet.len()];
+                if k % 3 == 0 {
+                    c.remove((at + 1) % c.len());
+                }
+                d.push(c.into_iter().collect());
+            }
+            d.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+            d.dedup();
+            let dicts = vec![d];
+            for edits in 0..=2 {
+                for trans in [true, false] {
+                    let got = ShardCtx::fuzzy_terms(dicts.iter().map(|d| d.as_slice()), &term, edits, 0, usize::MAX, trans);
+                    let want = reference(&dicts, &term, edits, 0, trans);
+                    assert_eq!(got, want, "{term:?} edits {edits} trans {trans}");
+                }
+            }
+        }
+    }
+
+    /// The characters that may follow a live prefix at the budget.
+    #[test]
+    fn after_dead_names_the_next_allowed_character() {
+        let q: Vec<char> = "abc".chars().collect();
+        let mut w = EditWalk::new(&q, 1, true);
+        // "x" is at the budget (its row [1, 1, 2, 3]: cells within it at j - 1 = 0, 1, so only 'a' or 'b' may
+        // follow), "xz" is dead, and no allowed character sorts above 'z'
+        assert_eq!(w.feed("xz"), Step::Dead(2));
+        assert_eq!(w.after_dead(), AfterDead::Past(1));
+        assert_eq!(w.feed("xa"), Step::Miss);
+        assert_eq!(w.feed("xab"), Step::Miss);
+        assert_eq!(w.feed("xac"), Step::Dead(3));
+        let mut w = EditWalk::new(&q, 1, true);
+        assert_eq!(w.feed("x0"), Step::Dead(2));
+        assert_eq!(w.after_dead(), AfterDead::To(1, 'a'));
+        // exact search: the first character must be the query's
+        let mut w = EditWalk::new(&q, 0, false);
+        assert_eq!(w.feed("0"), Step::Dead(1));
+        assert_eq!(w.after_dead(), AfterDead::To(0, 'a'));
+        // a transposition: after "b" (cost 1) the next character may be 'a' ("ba" -> "ab")
+        let mut w = EditWalk::new(&q, 1, true);
+        assert_eq!(w.feed("b0"), Step::Dead(2));
+        assert_eq!(w.after_dead(), AfterDead::To(1, 'a'));
     }
 
     #[test]
