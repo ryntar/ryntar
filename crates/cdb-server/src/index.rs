@@ -4911,10 +4911,22 @@ impl Index {
     }
 
     fn merge_sizes(segs: &[SegState]) -> Vec<crate::merge_policy::SegSize> {
+        // bytes on disk (for the floor of the policy): counted once per segment and cached; the directory is
+        // listed once for the segments not counted yet
+        let listing = match segs.iter().find(|s| !s.seg.store_bytes_cached()) {
+            Some(s) => s.seg.base.rsplit_once('/').and_then(|(d, _)| Some((d.to_string(), s.seg.storage.list(d).ok()?))),
+            None => None,
+        };
         segs.iter()
-            .map(|s| crate::merge_policy::SegSize {
-                rows: s.seg.rows as u64,
-                live: s.live_count(),
+            .map(|s| {
+                let here = listing
+                    .as_ref()
+                    .filter(|(d, _)| s.seg.base.rsplit_once('/').is_some_and(|(x, _)| x == d.as_str()));
+                crate::merge_policy::SegSize {
+                    rows: s.seg.rows as u64,
+                    live: s.live_count(),
+                    bytes: s.seg.store_bytes(here.map(|(_, l)| l.as_slice())),
+                }
             })
             .collect()
     }

@@ -17,6 +17,12 @@ pub const SEGS_PER_TIER: usize = 10;
 pub const MERGE_FACTOR: usize = 10;
 /// Segments smaller than this count as this size: tiny segments (one per refresh) are merged eagerly.
 pub const FLOOR_ROWS: u64 = 10_000;
+/// The floor in bytes on disk, Elasticsearch's default `index.merge.policy.floor_segment` (16mb): in rows, the
+/// shard's average row size decides it; it raises [`FLOOR_ROWS`], never lowers it. With small rows the floor
+/// of 10,000 rows was about 2 MB, and geonames kept 92 segments after its force-merge where Elasticsearch keeps
+/// 47; with this floor the same store settles at 48, and term matching over the dictionaries of fewer
+/// segments is faster.
+pub const FLOOR_BYTES: u64 = 16 << 20;
 /// A merge does not produce a segment with more live rows than this; a segment of half this size or more is
 /// merged again only to reclaim deleted rows.
 pub const MAX_MERGED_ROWS: u64 = 10_000_000;
@@ -42,6 +48,8 @@ pub const IDLE: std::time::Duration = std::time::Duration::from_secs(1);
 pub struct SegSize {
     pub rows: u64,
     pub live: u64,
+    /// bytes on disk (0: unknown, the floor stays [`FLOOR_ROWS`])
+    pub bytes: u64,
 }
 
 impl SegSize {
@@ -54,10 +62,23 @@ impl SegSize {
     }
 }
 
+/// The floor in rows for these segments: [`FLOOR_BYTES`] at their average row size, at least [`FLOOR_ROWS`].
+fn floor_rows(segs: &[SegSize]) -> u64 {
+    let (rows, bytes) = segs
+        .iter()
+        .filter(|s| s.bytes > 0)
+        .fold((0u64, 0u64), |(r, b), s| (r + s.rows, b + s.bytes));
+    if rows == 0 || bytes == 0 {
+        return FLOOR_ROWS;
+    }
+    let at_size = (FLOOR_BYTES as u128 * rows as u128 / bytes as u128).min(u64::MAX as u128) as u64;
+    at_size.max(FLOOR_ROWS)
+}
+
 /// How many segments the policy allows for these sizes (live rows of the segments that can still be merged).
-fn budget(live: &[u64]) -> usize {
+fn budget(live: &[u64], floor: u64) -> usize {
     let Some(smallest) = live.iter().min() else { return 0 };
-    let mut level = (*smallest).max(FLOOR_ROWS) as f64;
+    let mut level = (*smallest).max(floor) as f64;
     let mut left: f64 = live.iter().map(|x| (*x).max(1) as f64).sum();
     let mut allowed = 0.0;
     loop {
@@ -77,8 +98,8 @@ fn budget(live: &[u64]) -> usize {
 /// Cost of merging the segments at `picked`: lower is better. Lucene's formula: the skew of the sizes (1/n for
 /// equal sizes, 1 when one segment dominates), slightly favouring smaller merges and strongly favouring merges
 /// that drop deleted rows.
-fn score(segs: &[SegSize], picked: &[usize]) -> f64 {
-    let floored = |i: usize| segs[i].live.max(FLOOR_ROWS) as f64;
+fn score(segs: &[SegSize], picked: &[usize], floor: u64) -> f64 {
+    let floored = |i: usize| segs[i].live.max(floor) as f64;
     let total: f64 = picked.iter().map(|i| floored(*i)).sum();
     let largest = picked.iter().map(|i| floored(*i)).fold(0.0, f64::max);
     let rows: u64 = picked.iter().map(|i| segs[*i].rows).sum();
@@ -99,7 +120,8 @@ pub fn pick(segs: &[SegSize]) -> Option<Vec<usize>> {
         .filter(|i| segs[*i].live < MAX_MERGED_ROWS / 2)
         .collect();
     let sizes: Vec<u64> = mergeable.iter().map(|i| segs[*i].live).collect();
-    if mergeable.len() > budget(&sizes) {
+    let floor = floor_rows(segs);
+    if mergeable.len() > budget(&sizes, floor) {
         let mut best: Option<(f64, Vec<usize>)> = None;
         for start in 0..mergeable.len() {
             let mut picked = Vec::with_capacity(MERGE_FACTOR);
@@ -118,7 +140,7 @@ pub fn pick(segs: &[SegSize]) -> Option<Vec<usize>> {
             if picked.len() < 2 {
                 continue;
             }
-            let s = score(segs, &picked);
+            let s = score(segs, &picked, floor);
             if best.as_ref().is_none_or(|(b, _)| s < *b) {
                 best = Some((s, picked));
             }
@@ -175,10 +197,13 @@ pub fn pick_many(segs: &[SegSize], width: usize) -> Vec<Vec<usize>> {
             break;
         };
         let live: u64 = picked.iter().map(|&i| cur[i].0.live).sum();
+        // (the merged segment's bytes: its live rows at the average row size of its sources)
+        let (rows, bytes) = picked.iter().fold((0u64, 0u64), |(r, b), &i| (r + cur[i].0.rows, b + cur[i].0.bytes));
+        let bytes = if rows == 0 { 0 } else { (bytes as u128 * live as u128 / rows as u128) as u64 };
         for &i in picked.iter().rev() {
             cur.remove(i);
         }
-        cur.push((SegSize { rows: live, live }, None));
+        cur.push((SegSize { rows: live, live, bytes }, None));
         out.push(orig);
     }
     out
@@ -189,7 +214,7 @@ mod tests {
     use super::*;
 
     fn full(rows: u64) -> SegSize {
-        SegSize { rows, live: rows }
+        SegSize { rows, live: rows, bytes: 0 }
     }
 
     /// Applies merges until the policy is satisfied; returns the number of merges.
@@ -283,6 +308,7 @@ mod tests {
             SegSize {
                 rows: 1_000_000,
                 live: 300_000,
+                bytes: 0,
             },
             full(400_000),
         ];
@@ -292,7 +318,8 @@ mod tests {
             pick(&[
                 SegSize {
                     rows: 1_000_000,
-                    live: 900_000
+                    live: 900_000,
+                    bytes: 0,
                 },
                 full(400_000)
             ]),
@@ -323,6 +350,17 @@ mod tests {
         }
         // a shard within its budget: nothing
         assert!(pick_many(&segs[..5], 3).is_empty());
+        // with sizes on disk too
+        let sized: Vec<SegSize> = (0..40)
+            .map(|i| SegSize {
+                rows: 30_000 + i,
+                live: 30_000 + i,
+                bytes: (30_000 + i) * 200,
+            })
+            .collect();
+        let picks = pick_many(&sized, 3);
+        assert_eq!(Some(&picks[0]), pick(&sized).as_ref());
+        assert!(picks.iter().flatten().all(|i| *i < sized.len()));
         // a next merge that would take the result of a picked one is not run beside it
         let tier: Vec<SegSize> = (0..11)
             .map(|_| full(100_000))
@@ -331,5 +369,57 @@ mod tests {
         for p in pick_many(&tier, 3) {
             assert!(p.iter().all(|i| *i < tier.len()));
         }
+    }
+
+    #[test]
+    fn the_floor_is_sixteen_megabytes_of_rows_but_never_below_the_row_floor() {
+        let sized = |rows: u64, row_bytes: u64| SegSize {
+            rows,
+            live: rows,
+            bytes: rows * row_bytes,
+        };
+        // unknown sizes: the row floor
+        assert_eq!(floor_rows(&[full(1_000)]), FLOOR_ROWS);
+        // 200-byte rows (geonames): 16 MB is about 84,000 rows
+        assert_eq!(floor_rows(&[sized(1_000_000, 200), sized(500, 200)]), (16 << 20) / 200);
+        // 26 KB rows (pmc): 16 MB is 645 rows, the row floor stays
+        assert_eq!(floor_rows(&[sized(100_000, 26_000)]), FLOOR_ROWS);
+        // deleted rows are on disk too: the average is over all rows
+        let half_dead = SegSize {
+            rows: 1_000_000,
+            live: 500_000,
+            bytes: 200_000_000,
+        };
+        assert_eq!(floor_rows(&[half_dead]), (16 << 20) / 200);
+    }
+
+    #[test]
+    fn small_rows_settle_at_fewer_segments_with_the_byte_floor() {
+        // geonames-like: one shard of 2.28M rows of about 210 bytes, flushed in segments of 30,000 rows
+        let settle_with = |row_bytes: u64| {
+            let mut segs = Vec::new();
+            for _ in 0..76 {
+                segs.push(SegSize {
+                    rows: 30_000,
+                    live: 30_000,
+                    bytes: 30_000 * row_bytes,
+                });
+                while let Some(picked) = pick(&segs) {
+                    let live: u64 = picked.iter().map(|i| segs[*i].live).sum();
+                    let bytes: u64 = picked.iter().map(|i| segs[*i].bytes).sum();
+                    for i in picked.iter().rev() {
+                        segs.remove(*i);
+                    }
+                    segs.push(SegSize { rows: live, live, bytes });
+                }
+            }
+            assert_eq!(segs.iter().map(|s| s.live).sum::<u64>(), 76 * 30_000);
+            segs.len()
+        };
+        let unknown = settle_with(0);
+        let small = settle_with(210);
+        assert!(small < unknown, "{small} segments with the byte floor, {unknown} without");
+        // large rows: the row floor decides, as before
+        assert_eq!(settle_with(30_000), unknown);
     }
 }
