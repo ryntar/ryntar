@@ -2797,8 +2797,15 @@ impl Server {
             c,
             || json!({"part": "targets", "shards": targets.len()}),
         );
-        let (mut out, page) =
-            search::search_cached(&targets, &sreq, &self.pool, cache_key).map_err(|e| shard_error(e, &targets))?;
+        // (nothing below looks into the hits unless it fills them: they may come back serialized)
+        let fills_hits = !runtime.fields.is_empty() || !rewritten.slots.is_empty() || !inner.is_empty();
+        let run = || search::search_cached(&targets, &sreq, &self.pool, cache_key);
+        let (mut out, page) = if fills_hits {
+            run()
+        } else {
+            search::with_serialized_hits(run)
+        }
+        .map_err(|e| shard_error(e, &targets))?;
         let c = crate::obs::clock(&trace);
         let mapping_of = |name: &str| {
             targets
@@ -2928,7 +2935,7 @@ impl Server {
         };
         sreq.track_total = sreq.track_total.or(Some(10_000));
         crate::obs::stage(&trace, 0, "plan", c, || json!({"part": "scroll context"}));
-        let (mut out, page) = search::search(&targets, &sreq, &self.pool)?;
+        let (mut out, page) = search::with_serialized_hits(|| search::search(&targets, &sreq, &self.pool))?;
         if let Some(last) = page.last() {
             // a scroll is consumed by one client at a time; if the context expired meanwhile, there is nothing to advance
             if let Some(s) = self.scrolls.lock().ok().as_mut().and_then(|sc| sc.get_mut(&id)) {

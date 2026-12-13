@@ -223,7 +223,9 @@ pub fn raw_mark() -> &'static str {
     &MARK
 }
 
-/// Response serialization: like serde_json, but `_source` carrying the [`raw_mark`] marker is inserted as the original bytes.
+/// Response serialization: like serde_json, but a string carrying the [`raw_mark`] marker under the `_source` key
+/// (a stored document) or as an element of an array (a hit serialized by `search::fetch_serialized`) is
+/// inserted as the bytes after the marker.
 pub fn to_json_bytes(v: &serde_json::Value) -> Vec<u8> {
     fn walk(v: &serde_json::Value, mark: &str, out: &mut Vec<u8>) {
         use serde_json::Value as J;
@@ -246,12 +248,21 @@ pub fn to_json_bytes(v: &serde_json::Value) -> Vec<u8> {
                 out.push(b'}');
             }
             J::Array(a) => {
+                // (an array of serialized hits: their bytes are known)
+                if a.first()
+                    .is_some_and(|x| matches!(x, J::String(s) if s.starts_with(mark)))
+                {
+                    out.reserve(a.iter().map(|x| x.as_str().map_or(0, |s| s.len() + 1)).sum());
+                }
                 out.push(b'[');
                 for (i, x) in a.iter().enumerate() {
                     if i > 0 {
                         out.push(b',');
                     }
-                    walk(x, mark, out);
+                    match x {
+                        J::String(s) if s.starts_with(mark) => out.extend_from_slice(&s.as_bytes()[mark.len()..]),
+                        other => walk(other, mark, out),
+                    }
                 }
                 out.push(b']');
             }

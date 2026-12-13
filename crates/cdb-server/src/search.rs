@@ -3315,6 +3315,11 @@ pub trait ShardExec: Sync {
     ) -> EsResult<ShardResult>;
     /// Fetch of the page documents (candidates in final order).
     fn fetch(&self, page: &[Cand], req: &SearchReq, specs: &[SortSpec]) -> EsResult<Vec<J>>;
+    /// [`ShardExec::fetch`] with the hits serialized ([`fetch_serialized`]); `None` — not available for this
+    /// executor or request, `fetch` is used.
+    fn fetch_serialized(&self, _page: &[Cand], _req: &SearchReq, _specs: &[SortSpec]) -> Option<EsResult<Vec<J>>> {
+        None
+    }
     /// (index, shard number, node) — for describing failures
     fn describe(&self, i: usize) -> (String, u32, String);
     /// Identity of a segment of a shard's snapshot that stays valid between two query phases of one
@@ -3437,6 +3442,18 @@ impl ShardExec for Local<'_> {
     fn fetch(&self, page: &[Cand], req: &SearchReq, specs: &[SortSpec]) -> EsResult<Vec<J>> {
         fetch(self.0, page, req, specs)
     }
+    fn fetch_serialized(&self, page: &[Cand], req: &SearchReq, specs: &[SortSpec]) -> Option<EsResult<Vec<J>>> {
+        let views: Vec<FetchTarget<'_>> = self
+            .0
+            .iter()
+            .map(|t| FetchTarget {
+                index: &t.index,
+                shard: t.shard,
+                snap: &t.snap,
+            })
+            .collect();
+        fetch_serialized(&views, page, req, specs)
+    }
     fn describe(&self, i: usize) -> (String, u32, String) {
         (
             self.0[i].index.name.clone(),
@@ -3552,6 +3569,7 @@ pub fn search_with(
     pool: &rayon::ThreadPool,
     allow_partial: bool,
 ) -> EsResult<(J, Vec<Cand>)> {
+    let serialized = take_serialized_hits();
     if let Some(knn) = &req.knn {
         return crate::vectors::search(exec, req, knn, pool, allow_partial);
     }
@@ -3717,10 +3735,14 @@ pub fn search_with(
     let t_fetch = Instant::now();
     // a large page on the pool, where it is fetched in parallel parts (a small one stays on this thread: the
     // hand-over to the pool costs more than its fetch)
+    let fetch = || match serialized.then(|| exec.fetch_serialized(&page, req, &specs)).flatten() {
+        Some(r) => r,
+        None => exec.fetch(&page, req, &specs),
+    };
     let mut hits = if page.len() >= PAR_FETCH {
-        pool.install(|| crate::obs::with_current(&trace, || mode.run(|| exec.fetch(&page, req, &specs))))?
+        pool.install(|| crate::obs::with_current(&trace, || mode.run(fetch)))?
     } else {
-        exec.fetch(&page, req, &specs)?
+        fetch()?
     };
     if let Some(col) = req.collapse.as_ref().filter(|c| !c.inner_hits.is_empty()) {
         for (hit, cand) in hits.iter_mut().zip(&page) {
@@ -4396,6 +4418,240 @@ fn fetch_part(
             "fetch.sort_inner",
         ];
         for (a, name) in acc.iter().zip(names) {
+            if a.n > 0 {
+                tr.span_dur(1, name, a.sum, json!({"hits": a.n}));
+            }
+        }
+    }
+    Ok(hits)
+}
+
+thread_local! {
+    /// See [`with_serialized_hits`].
+    static SERIALIZED_HITS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f`, a search handler's call of [`search`] or [`search_cached`], allowing the hits of the response to
+/// come back already serialized: each one a [`crate::util::raw_mark`] string that `util::to_json_bytes` writes
+/// as it is. Only for a caller that does nothing with the response but serialize it with `util::to_json_bytes`
+/// (no look into the hits). The first [`search_with`] inside takes the permission, so searches it runs in
+/// turn build their hits as usual.
+pub fn with_serialized_hits<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SERIALIZED_HITS.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(SERIALIZED_HITS.with(|c| c.replace(true)));
+    f()
+}
+
+/// Whether this search may return serialized hits ([`with_serialized_hits`]); clears the permission.
+fn take_serialized_hits() -> bool {
+    let allowed = SERIALIZED_HITS.with(|c| c.replace(false));
+    #[cfg(test)]
+    if serialized_hits_tests::TREE_ONLY.with(|c| c.get()) {
+        return false;
+    }
+    allowed
+}
+
+/// Whether a page is fetched by [`fetch_serialized`]: a request whose hits hold the metadata, the whole
+/// `_source` or none, and the sort values — exactly what [`fetch_part`] builds for it, with nothing read from
+/// `_source` (fields, highlight, vectors), evaluated (scripts, named queries, explain) or added later (collapse,
+/// inner hits).
+fn serialized_fetch_fits(targets: &[FetchTarget<'_>], page: &[Cand], req: &SearchReq) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    !crate::exec::legacy_enabled()
+        && matches!(req.stored, Stored::Default)
+        && matches!(req.source, SourceFilter::All | SourceFilter::None)
+        && !req.explain
+        && req.highlight.is_none()
+        && req.fields.is_empty()
+        && req.docvalue_fields.is_empty()
+        && req.script_fields.is_empty()
+        && req.collapse.is_none()
+        && req.inner.is_empty()
+        && req.query.named().is_empty()
+        && req.post_filter.as_ref().is_none_or(|q| q.named().is_empty())
+        && targets.iter().all(|t| !t.index.has_vectors.load(Relaxed))
+        && page
+            .iter()
+            .all(|c| targets[c.shard_idx].snap.segs[c.seg].seg.vectors.is_empty())
+}
+
+/// The fetch phase of a page whose hits are serialized as they are read, without a JSON tree per hit: each hit
+/// is a [`crate::util::raw_mark`] string holding the bytes `util::to_json_bytes` writes for the hit
+/// [`fetch_in`] builds (same keys in the same order, values printed by the same serializer, `_source` as the
+/// stored bytes). `None`: the request asks for more than such a hit holds ([`serialized_fetch_fits`]).
+pub(crate) fn fetch_serialized(
+    targets: &[FetchTarget<'_>],
+    page: &[Cand],
+    req: &SearchReq,
+    specs: &[SortSpec],
+) -> Option<EsResult<Vec<J>>> {
+    if !serialized_fetch_fits(targets, page, req) {
+        return None;
+    }
+    let (ids, vers) = {
+        let trace = crate::obs::current();
+        let _t = crate::obs::timer(&trace, 1, "fetch.ids", || json!({"hits": page.len()}));
+        id_reads(targets, page, true, req.version || req.seq_no)
+    };
+    let reads = IdReads { ids: &ids, vers: &vers };
+    if page.len() < PAR_FETCH {
+        return Some(serialized_part(targets, page, req, specs, reads));
+    }
+    // (in parts on the pool, as `fetch_in` does)
+    use rayon::prelude::*;
+    let parts = rayon::current_num_threads().max(1);
+    let size = page.len().div_ceil(parts).max(PAR_FETCH / 2);
+    let trace = crate::obs::current();
+    let done: Vec<EsResult<Vec<J>>> = page
+        .par_chunks(size)
+        .enumerate()
+        .map(|(i, part)| {
+            let reads = reads.slice(i * size, part.len());
+            crate::obs::with_current(&trace, || serialized_part(targets, part, req, specs, reads))
+        })
+        .collect();
+    let mut hits = Vec::with_capacity(page.len());
+    for d in done {
+        match d {
+            Ok(h) => hits.extend(h),
+            Err(e) => return Some(Err(e)),
+        }
+    }
+    Some(Ok(hits))
+}
+
+/// A `String` written through `io::Write` (what `serde_json::to_writer` takes). serde_json writes whole
+/// characters per call, so every write is valid UTF-8.
+struct StrOut<'a>(&'a mut String);
+
+impl std::io::Write for StrOut<'_> {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        let s = std::str::from_utf8(b).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        self.0.push_str(s);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `v` printed by serde_json into `out` (as `util::to_json_bytes` prints a scalar or an array of scalars).
+fn put_json<T: serde::Serialize + ?Sized>(out: &mut String, v: &T) -> EsResult<()> {
+    serde_json::to_writer(StrOut(out), v).map_err(|e| EsError::new(500, "exception", e.to_string()))
+}
+
+/// [`fetch_serialized`] for consecutive hits of a page, in order: the hit [`fetch_part`] builds, written out.
+fn serialized_part(
+    targets: &[FetchTarget<'_>],
+    page: &[Cand],
+    req: &SearchReq,
+    specs: &[SortSpec],
+    reads: IdReads<'_>,
+) -> EsResult<Vec<J>> {
+    let mark = crate::util::raw_mark();
+    let mut hits = Vec::with_capacity(page.len());
+    let IdReads { ids, vers } = reads;
+    let mut src_memo: ((usize, usize), Option<(usize, Arc<crate::index::SrcBlock>)>) = ((usize::MAX, 0), None);
+    let scored = !req.explicit_sort || req.track_scores || specs.iter().any(|s| matches!(s.field, SortField::Score));
+    let source = matches!(req.source, SourceFilter::All);
+    let field_sorts = req.explicit_sort && specs.iter().any(|s| matches!(s.field, SortField::Field(_)));
+    let mut ip_sorts: Vec<Option<u128>> = vec![None; if field_sorts { targets.len() } else { 0 }];
+    // (the level-1 spans of `fetch_part`, for the stages this hit has)
+    let trace = crate::obs::current();
+    let mut lap_at = crate::obs::clock(&trace);
+    let mut acc: [crate::obs::Acc; 3] = Default::default();
+    for (hi, c) in page.iter().enumerate() {
+        let t = &targets[c.shard_idx];
+        let st = &t.snap.segs[c.seg];
+        // (`_source` is read first, to size the hit)
+        let text = if source {
+            if src_memo.0 != (c.shard_idx, c.seg) {
+                src_memo = ((c.shard_idx, c.seg), None);
+            }
+            let raw = st.seg.source_in(c.row, &mut src_memo.1)?;
+            let text = std::str::from_utf8(raw).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
+            text.trim()
+        } else {
+            ""
+        };
+        acc[1].lap(&mut lap_at);
+        let mut h = String::with_capacity(mark.len() + 192 + text.len());
+        h.push_str(mark);
+        h.push_str("{\"_index\":");
+        put_json(&mut h, t.index.name.as_str())?;
+        h.push_str(",\"_id\":");
+        match ids.get(hi) {
+            Some(Some(id)) => put_json(&mut h, &**id)?,
+            _ => put_json(&mut h, &*st.seg.idt.id(c.row))?,
+        }
+        if req.version || req.seq_no {
+            let (version, seq) = match vers.get(hi) {
+                Some(Some(v)) => *v,
+                _ => st.seg.idt.ver(c.row),
+            };
+            if req.version {
+                h.push_str(",\"_version\":");
+                put_json(&mut h, &version)?;
+            }
+            if req.seq_no {
+                h.push_str(",\"_seq_no\":");
+                put_json(&mut h, &seq)?;
+                h.push_str(",\"_primary_term\":");
+                put_json(&mut h, &crate::index::PRIMARY_TERM)?;
+            }
+        }
+        h.push_str(",\"_score\":");
+        if scored {
+            put_json(&mut h, &score_json(c.score))?;
+        } else {
+            h.push_str("null");
+        }
+        if let Some(r) = st.seg.routing.get(&c.row) {
+            h.push_str(",\"_routing\":");
+            put_json(&mut h, &**r)?;
+        }
+        if let Some(ig) = st.seg.ignored.get(&c.row) {
+            h.push_str(",\"_ignored\":");
+            put_json(&mut h, ig)?;
+        }
+        if source {
+            h.push_str(",\"_source\":");
+            h.push_str(text);
+        }
+        acc[0].lap(&mut lap_at);
+        if req.explicit_sort {
+            let ip_mask = match ip_sorts.get_mut(c.shard_idx) {
+                Some(m) => *m.get_or_insert_with(|| ip_sort_mask(specs, &t.index.mapping())),
+                None => 0,
+            };
+            h.push_str(",\"sort\":");
+            if ip_mask == 0 {
+                h.push('[');
+                for (i, k) in c.keys.iter().take(specs.len()).enumerate() {
+                    if i > 0 {
+                        h.push(',');
+                    }
+                    put_json(&mut h, &sort_value_json(k))?;
+                }
+                h.push(']');
+            } else {
+                put_json(&mut h, &ip_sort_values(&c.keys, specs.len(), ip_mask))?;
+            }
+        }
+        h.push('}');
+        hits.push(J::String(h));
+        acc[2].lap(&mut lap_at);
+        #[cfg(test)]
+        serialized_hits_tests::SERIALIZED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    if let Some(tr) = &trace {
+        for (a, name) in acc.iter().zip(["fetch.meta", "fetch.source", "fetch.sort_inner"]) {
             if a.n > 0 {
                 tr.span_dur(1, name, a.sum, json!({"hits": a.n}));
             }
@@ -5263,5 +5519,293 @@ mod shard_claim_tests {
                 assert!(claim.helpers.load(Ordering::Relaxed) <= 2 * n);
             }
         }
+    }
+}
+
+/// The hits of [`fetch_serialized`] are the bytes of the hits [`fetch_in`] builds: every response, answered once
+/// with serialized hits and once with the JSON tree, is the same (`took` and scroll ids aside).
+#[cfg(test)]
+mod serialized_hits_tests {
+    use crate::api::Server;
+    use crate::http::Request;
+    use serde_json::{json, Value as J};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    thread_local! {
+        /// Searches on this thread build the JSON tree of the hits.
+        pub(super) static TREE_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    /// Hits serialized by `serialized_part` so far (all tests).
+    pub(super) static SERIALIZED: AtomicUsize = AtomicUsize::new(0);
+
+    fn server() -> (Server, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("cdbs-test-{}", crate::util::new_id()));
+        let storage: Arc<dyn cdb_format::storage::Storage> =
+            Arc::new(cdb_format::storage::LocalFs::new(&dir).expect("fs"));
+        let budget = cdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
+        let cache = cdb_format::cache::BlockCache::new(64 << 20, budget.clone());
+        let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(3).build().expect("pool"));
+        let conf = crate::api::ServerConf {
+            version: "9.5.7".into(),
+            cluster_name: "t".into(),
+            node_name: "n".into(),
+        };
+        (Server::new(conf, storage, cache, pool, budget), dir)
+    }
+
+    fn call(s: &Server, method: &str, path_q: &str, body: &str) -> (u16, Vec<u8>) {
+        let (path, q) = path_q.split_once('?').unwrap_or((path_q, ""));
+        let query = q
+            .split('&')
+            .filter(|x| !x.is_empty())
+            .map(|kv| match kv.split_once('=') {
+                Some((k, v)) => (k.to_string(), v.to_string()),
+                None => (kv.to_string(), String::new()),
+            })
+            .collect();
+        let req = Request {
+            method: method.into(),
+            path: path.into(),
+            query,
+            headers: vec![],
+            body: body.as_bytes().to_vec(),
+        };
+        let r = s.handle(&req);
+        (r.status, r.body)
+    }
+
+    /// The body without `took` and with the scroll id blanked (they differ between two runs by design).
+    fn comparable(body: &[u8]) -> String {
+        let s = String::from_utf8(body.to_vec()).expect("utf-8");
+        let mut s = match s.find("\"took\":") {
+            Some(at) => {
+                let end = at + s[at..].find(',').unwrap_or(s.len() - at);
+                format!("{}{}", &s[..at], &s[end..])
+            }
+            None => s,
+        };
+        if let Some(at) = s.find("\"_scroll_id\":\"") {
+            let from = at + 14;
+            let end = from + s[from..].find('"').unwrap_or(0);
+            s.replace_range(from..end, "");
+        }
+        s
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+        fn pick<'a, T>(&mut self, v: &'a [T]) -> &'a T {
+            &v[self.below(v.len() as u64) as usize]
+        }
+    }
+
+    const WORDS: &[&str] = &[
+        "alpha",
+        "beta",
+        "Ünïcödé",
+        "日本語",
+        "quote\"d",
+        "back\\slash",
+        "new\nline",
+        "tab\there",
+        "ctl\u{1}x",
+        "😀emoji",
+        "longer-than-eight",
+        "",
+        " ",
+    ];
+
+    fn doc(r: &mut Rng, i: usize) -> J {
+        let mut d = serde_json::Map::new();
+        if r.below(5) > 0 {
+            d.insert("k".into(), json!(r.pick(WORDS)));
+        }
+        if r.below(4) > 0 {
+            d.insert("n".into(), json!(r.below(50) as i64 - 10));
+        }
+        if r.below(3) > 0 {
+            d.insert("f".into(), json!((r.below(1000) as f64) / 7.0));
+        }
+        if r.below(4) > 0 {
+            d.insert("ip".into(), json!(format!("10.0.{}.{}", r.below(3), r.below(256))));
+        }
+        if r.below(4) > 0 {
+            d.insert("ver".into(), json!(format!("1.{}.{}", r.below(4), r.below(12))));
+        }
+        let words: Vec<&str> = (0..1 + r.below(4)).map(|_| *r.pick(WORDS)).collect();
+        d.insert("t".into(), json!(format!("{} common {i}", words.join(" "))));
+        if r.below(3) == 0 {
+            d.insert("arr".into(), json!([r.pick(WORDS), {"x": r.below(9)}, null, 1.5e300]));
+        }
+        J::Object(d)
+    }
+
+    #[test]
+    fn serialized_hits_are_the_tree_hits() {
+        let (s, dir) = server();
+        let mapping = r#"{"settings":{"number_of_shards":3},"mappings":{"properties":{
+            "k":{"type":"keyword","ignore_above":8},"n":{"type":"long"},"f":{"type":"double"},
+            "ip":{"type":"ip"},"ver":{"type":"version"},"t":{"type":"text"}}}}"#;
+        for name in ["sh1", "sh2"] {
+            assert_eq!(call(&s, "PUT", &format!("/{name}"), mapping).0, 200);
+        }
+        let mut r = Rng(0x9e37_79b9_7f4a_7c15);
+        let ids = ["a", "b\"q", "ü-id", "日本", "x\\y", "sp ace", "ctl\u{2}", "😀"];
+        for round in 0..4 {
+            let mut b = String::new();
+            for i in 0..120 {
+                let index = if r.below(3) == 0 { "sh2" } else { "sh1" };
+                let id = format!("{}{}", r.pick(&ids), r.below(150));
+                let routing = if r.below(6) == 0 {
+                    format!(",\"routing\":\"r{}\"", r.below(3))
+                } else {
+                    String::new()
+                };
+                b.push_str(&format!(
+                    "{{\"index\":{{\"_index\":\"{index}\",\"_id\":{}{routing}}}}}\n",
+                    serde_json::to_string(&id).unwrap()
+                ));
+                // (sources with surrounding spaces: the hit has them trimmed)
+                let pad = if r.below(4) == 0 { "  " } else { "" };
+                b.push_str(&format!("{pad}{}{pad}\n", doc(&mut r, round * 1000 + i)));
+            }
+            let (st, body) = call(&s, "POST", "/_bulk?refresh=true", &b);
+            assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
+            for _ in 0..5 {
+                let _ = call(&s, "DELETE", &format!("/sh1/_doc/a{}?refresh=true", r.below(150)), "");
+            }
+        }
+        let sorts = [
+            json!(null),
+            json!([{"n": "asc"}]),
+            json!([{"n": {"order": "desc", "missing": "_first"}}, {"f": "asc"}]),
+            json!(["_doc"]),
+            json!([{"_score": "desc"}, {"k": "asc"}]),
+            json!([{"ip": "asc"}]),
+            json!([{"ver": "desc"}, {"n": "asc"}]),
+            json!([{"k": {"order": "desc", "missing": "_last"}}]),
+            json!([{"f": "desc"}]),
+        ];
+        let queries = [
+            json!({"match_all": {}}),
+            json!({"match": {"t": "common alpha"}}),
+            json!({"term": {"k": "beta"}}),
+            json!({"bool": {"should": [{"match": {"t": "日本語"}}, {"range": {"n": {"gte": 5}}}]}}),
+        ];
+        let before = SERIALIZED.load(Ordering::Relaxed);
+        // parts of hits the cases must have produced
+        let mut seen = [
+            "\"_routing\":",
+            "\"_ignored\":",
+            "\"_version\":",
+            "\"_primary_term\":",
+            "\"sort\":[\"10.0.",
+            "\"_score\":null",
+            "\"_id\":\"b\\\"q",
+            "\\u0001",
+            "\"_index\":\"sh2\"",
+        ]
+        .map(|p| (p, false));
+        for case in 0..400 {
+            let mut body = serde_json::Map::new();
+            body.insert("query".into(), r.pick(&queries).clone());
+            body.insert("size".into(), json!(*r.pick(&[0u64, 1, 3, 10, 40, 70, 150, 400])));
+            if r.below(4) == 0 {
+                body.insert("from".into(), json!(r.below(20)));
+            }
+            let sort = r.pick(&sorts).clone();
+            if !sort.is_null() {
+                body.insert("sort".into(), sort);
+            }
+            for key in ["version", "seq_no_primary_term", "track_scores"] {
+                if r.below(3) == 0 {
+                    body.insert(key.into(), json!(r.below(2) == 0));
+                }
+            }
+            match r.below(6) {
+                0 => {
+                    body.insert("_source".into(), json!(false));
+                }
+                1 => {
+                    body.insert("_source".into(), json!(true));
+                }
+                // (requests outside the serialized path answer as before too)
+                2 => {
+                    body.insert("_source".into(), json!(["k", "n"]));
+                }
+                3 if case % 4 == 0 => {
+                    body.insert("highlight".into(), json!({"fields": {"t": {}}}));
+                }
+                _ => {}
+            }
+            let target = *r.pick(&[
+                "/sh1/_search",
+                "/sh1,sh2/_search",
+                "/_search",
+                "/sh2/_search?routing=r1",
+            ]);
+            let text = J::Object(body).to_string();
+            let fast = call(&s, "POST", target, &text);
+            TREE_ONLY.with(|c| c.set(true));
+            let tree = call(&s, "POST", target, &text);
+            TREE_ONLY.with(|c| c.set(false));
+            assert_eq!(fast.0, tree.0, "{target} {text}");
+            assert_eq!(comparable(&fast.1), comparable(&tree.1), "{target} {text}");
+            serde_json::from_slice::<J>(&fast.1).expect("valid JSON");
+            let text = String::from_utf8_lossy(&fast.1);
+            for (p, hit) in seen.iter_mut() {
+                *hit |= text.contains(*p);
+            }
+        }
+        assert!(seen.iter().all(|s| s.1), "{seen:?}");
+        assert!(
+            SERIALIZED.load(Ordering::Relaxed) > before,
+            "the serialized path was not taken"
+        );
+        // scrolls: every page
+        for case in 0..12 {
+            let sort = r.pick(&sorts).clone();
+            let mut body = json!({"size": 1 + r.below(90), "version": case % 2 == 0});
+            if !sort.is_null() {
+                body["sort"] = sort;
+            }
+            let pages = |tree: bool| -> Vec<String> {
+                TREE_ONLY.with(|c| c.set(tree));
+                let (st, mut page) = call(&s, "POST", "/sh1,sh2/_search?scroll=1m", &body.to_string());
+                assert_eq!(st, 200);
+                let mut out = Vec::new();
+                for _ in 0..50 {
+                    let v: J = serde_json::from_slice(&page).expect("valid JSON");
+                    let id = v["_scroll_id"].as_str().expect("scroll id").to_string();
+                    let empty = v["hits"]["hits"].as_array().is_none_or(|h| h.is_empty());
+                    out.push(comparable(&page));
+                    if empty {
+                        break;
+                    }
+                    page = call(
+                        &s,
+                        "POST",
+                        "/_search/scroll",
+                        &json!({"scroll": "1m", "scroll_id": id}).to_string(),
+                    )
+                    .1;
+                }
+                TREE_ONLY.with(|c| c.set(false));
+                out
+            };
+            assert_eq!(pages(false), pages(true), "{body}");
+        }
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
