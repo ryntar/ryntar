@@ -544,6 +544,25 @@ fn stats_percentiles_and_cardinality_equal_the_row_by_row_collectors() {
 }
 
 #[test]
+fn percentiles_over_a_whole_segment_equal_the_row_by_row_collectors() {
+    // the second segment: every row live and with a value (the run of longs is added at once)
+    let d = docs(3000);
+    let s = setup(&d);
+    let metrics = json!({
+        "p": {"percentiles": {"field": "latency_ms", "tdigest": {"compression": 20}}},
+        "p100": {"percentiles": {"field": "latency_ms", "percents": [0, 1, 50, 99.9, 100]}},
+        "pr": {"percentile_ranks": {"field": "latency_ms", "values": [3, 500, 1999]}},
+        "mad": {"median_absolute_deviation": {"field": "latency_ms", "compression": 15}}
+    });
+    let mut aggs = metrics.clone();
+    aggs["all"] = json!({"filter": {"match_all": {}}, "aggs": metrics.clone()});
+    let r = search(&s, &json!({"size": 0, "aggs": aggs}));
+    for name in metrics.as_object().unwrap().keys() {
+        assert_eq!(agg_val(&r, None, name), agg_val(&r, Some("all"), name), "{name}");
+    }
+}
+
+#[test]
 fn terms_with_percentiles_equal_the_row_by_row_collectors() {
     // enough values per bucket for the digests to fold (compression 20 keeps 400 values exactly)
     let mut d = docs(3000);

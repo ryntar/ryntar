@@ -83,6 +83,31 @@ impl Digest {
         (self.min, self.max) = (min, max);
     }
 
+    /// [`Digest::add_all`] of the longs `vals` in order: a run of values up to the next compression at a time,
+    /// the bounds of a run folded in order before it is appended. The same values in the same buffers, the
+    /// same compressions, so the same digest.
+    pub fn add_ints(&mut self, vals: &[i64]) {
+        let limit = self.exact_limit();
+        let mut rest = vals;
+        while !rest.is_empty() {
+            // pushes until the buffer holds more than the limit (it never does between calls)
+            let room = (limit + 1).saturating_sub(self.vals.len()).max(1);
+            let (run, tail) = rest.split_at(room.min(rest.len()));
+            let (mut min, mut max) = (self.min, self.max);
+            for &v in run {
+                let v = v as f64;
+                min = min.min(v);
+                max = max.max(v);
+            }
+            (self.min, self.max) = (min, max);
+            self.vals.extend(run.iter().map(|&v| v as f64));
+            if self.vals.len() > limit {
+                self.compress();
+            }
+            rest = tail;
+        }
+    }
+
     /// Adds `v` `count` times in O(1) amortised work: small counts are kept exactly, a large count becomes
     /// one weighted centroid (a histogram field's bucket can carry billions).
     pub fn add_weighted(&mut self, v: f64, count: u64) {
@@ -421,6 +446,46 @@ mod tests {
 
     fn bits(d: &Digest) -> Vec<(u64, u64)> {
         d.centroids.iter().map(|c| (c.0.to_bits(), c.1.to_bits())).collect()
+    }
+
+    #[test]
+    fn adding_a_run_of_longs_equals_adding_them_one_by_one() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for case in 0..30 {
+            let compression = [10.0, 20.0, 100.0, 333.0][case % 4];
+            let (mut a, mut b) = (Digest::new(compression), Digest::new(compression));
+            // runs of different lengths, around and across the buffer limit, with repeats and extremes
+            for _ in 0..(1 + case % 6) {
+                let n = match next() % 4 {
+                    0 => (next() % 5) as usize,
+                    1 => (20.0 * compression) as usize + (next() % 3) as usize - 1,
+                    _ => (next() % 60_000) as usize,
+                };
+                let vals: Vec<i64> = (0..n)
+                    .map(|_| match next() % 8 {
+                        0 => 0,
+                        1 => i64::MIN + (next() % 3) as i64,
+                        2 => i64::MAX - (next() % 3) as i64,
+                        3..=5 => (next() % 100) as i64,
+                        _ => next() as i64 >> (next() % 40),
+                    })
+                    .collect();
+                a.add_ints(&vals);
+                b.add_all(vals.iter().map(|&v| v as f64));
+                assert_eq!(bits(&a), bits(&b), "case {case}");
+                assert_eq!(a.vals.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), b.vals.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+                assert_eq!((a.min.to_bits(), a.max.to_bits()), (b.min.to_bits(), b.max.to_bits()));
+            }
+            for q in [0.0, 0.01, 0.5, 0.99, 1.0] {
+                assert_eq!(a.quantile(q).map(f64::to_bits), b.quantile(q).map(f64::to_bits), "case {case}, {q}");
+            }
+        }
     }
 
     #[test]

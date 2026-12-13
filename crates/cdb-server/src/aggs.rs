@@ -3824,13 +3824,20 @@ fn fast_collect(d: &AggDef, p: &mut Prep, s: &mut St, docs: &RoaringBitmap, rows
     // the query covers the whole segment: iterate over a row range, without a bitmap iterator
     // (two statically compiled versions of the loop, no virtual call per row)
     if docs.len() == rows as u64 {
-        fast_inner(d, p, s, 0..rows)
+        fast_inner(d, p, s, 0..rows, Some(rows))
     } else {
-        fast_inner(d, p, s, docs.iter())
+        fast_inner(d, p, s, docs.iter(), None)
     }
 }
 
-fn fast_inner<I: Iterator<Item = u32> + Clone>(d: &AggDef, p: &mut Prep, s: &mut St, it: I) -> bool {
+/// `full`: the rows are all rows of the segment, `0..full`.
+fn fast_inner<I: Iterator<Item = u32> + Clone>(
+    d: &AggDef,
+    p: &mut Prep,
+    s: &mut St,
+    it: I,
+    full: Option<u32>,
+) -> bool {
     let all_rows = it.clone();
     let mut it = Some(it);
     let mut rows_of = || it.take().into_iter().flatten();
@@ -3869,6 +3876,11 @@ fn fast_inner<I: Iterator<Item = u32> + Clone>(d: &AggDef, p: &mut Prep, s: &mut
             let col = NumCol::of(p.dv.as_deref());
             if matches!(col, NumCol::None) {
                 return false;
+            }
+            // every row of the segment over longs without gaps: one run (the same values in the same order)
+            if let (NumCol::I(vals, None), Some(n)) = (&col, full) {
+                dg.add_ints(&vals[..(n as usize).min(vals.len())]);
+                return true;
             }
             dg.add_all(rows_of().filter_map(|row| col.get(row as usize)));
             true
