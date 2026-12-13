@@ -3637,6 +3637,53 @@ mod server_tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A date histogram over a number field prints its keys by the field's format, as ES 9.5.7 does (the
+    /// reference run on geonames and read-only queries on it, `date_histogram` of the long `geonameid`): a long
+    /// key, no `key_as_string` unless a `format` gives a `DecimalFormat`, and no time zone. `key_as_string` of a
+    /// histogram comes before the key, of a terms bucket after it.
+    #[test]
+    fn date_histogram_over_a_number() {
+        let (s, dir) = server();
+        let m = r#"{"settings":{"number_of_shards":1},"mappings":{"properties":{"g":{"type":"long"}}}}"#;
+        assert_eq!(call(&s, "PUT", "/dhn", m).0, 200);
+        for (id, g) in [("a", 5), ("b", 3_600_001), ("c", 3_600_002)] {
+            assert_eq!(
+                call(&s, "PUT", &format!("/dhn/_doc/{id}"), &format!(r#"{{"g":{g}}}"#)).0,
+                201
+            );
+        }
+        assert_eq!(call(&s, "POST", "/dhn/_refresh", "").0, 200);
+        let q = r#"{"size":0,"aggs":{"a":{"date_histogram":{"field":"g","fixed_interval":"1h"}},
+            "k":{"date_histogram":{"field":"g","fixed_interval":"1h","keyed":true}},
+            "f":{"date_histogram":{"field":"g","fixed_interval":"1h","format":"0.0"}},
+            "h":{"histogram":{"field":"g","interval":10000000,"format":"0.0"}},
+            "t":{"terms":{"field":"g","size":1,"format":"0.0"}}}}"#;
+        let (st, text) = call_text(&s, "POST", "/dhn/_search", q);
+        assert_eq!(st, 200, "{text}");
+        for want in [
+            r#""a":{"buckets":[{"key":0,"doc_count":1},{"key":3600000,"doc_count":2}]}"#,
+            r#""k":{"buckets":{"0":{"key":0,"doc_count":1},"3600000":{"key":3600000,"doc_count":2}}}"#,
+            r#""f":{"buckets":[{"key_as_string":"0.0","key":0,"doc_count":1},{"key_as_string":"3600000.0","key":3600000,"doc_count":2}]}"#,
+            r#""h":{"buckets":[{"key_as_string":"0.0","key":0.0,"doc_count":3}]}"#,
+            r#""buckets":[{"key":5,"key_as_string":"5.0","doc_count":1}]"#,
+        ] {
+            assert!(text.contains(want), "{want} in {text}");
+        }
+        for zone in ["+01:00", "UTC"] {
+            let q = format!(
+                r#"{{"size":0,"aggs":{{"a":{{"date_histogram":{{"field":"g","fixed_interval":"1h","time_zone":"{zone}"}}}}}}}}"#
+            );
+            let (st, r) = call(&s, "POST", "/dhn/_search", &q);
+            assert_eq!(st, 400, "{r}");
+            assert!(
+                r.to_string()
+                    .contains("Field [g] of type [long] does not support custom time zones"),
+                "{r}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// The sections of index and node stats and their counters, in ES 9.5.7's order (its `_stats` and
     /// `_nodes/stats` on geonames).
     #[test]

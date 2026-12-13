@@ -317,6 +317,8 @@ pub enum Kind {
         /// `time_zone` of a date histogram: buckets are cut on the wall clock of the zone. Bucket keys are
         /// kept as wall-clock time until the response is rendered (`None` — UTC, the two coincide).
         zone: Option<crate::tz::Zone>,
+        /// the request gives a `time_zone` (UTC too), which a number field refuses
+        zone_given: bool,
         /// `format` of `key_as_string`
         format: Option<String>,
         /// `extended_bounds`: the range empty buckets are generated for, beyond the data (instants for a
@@ -1442,8 +1444,33 @@ fn bind_ip(defs: &mut [AggDef], ty: &dyn Fn(&str) -> Option<FType>) -> EsResult<
             }
             _ => {}
         }
+        if let Kind::Histogram {
+            field,
+            date: true,
+            zone_given,
+            ..
+        } = &d.kind
+        {
+            // a number field has no time zone, nor dates to print (`NumberFieldType.docValueFormat`)
+            match ty(field) {
+                Some(t) if is_number_type(&t) => {
+                    if *zone_given {
+                        return Err(EsError::illegal(format!(
+                            "Field [{field}] of type [{}] does not support custom time zones",
+                            t.name()
+                        )));
+                    }
+                }
+                _ => {
+                    if let Some(f) = &d.format {
+                        crate::datemath::check_format(f).map_err(EsError::illegal)?;
+                    }
+                }
+            }
+        }
         let checked = match &d.kind {
             Kind::Metric { field, .. } => Some(field.as_str()),
+            Kind::Histogram { date: true, .. } => None,
             _ => number_field(d),
         };
         if let (Some(f), Some(field)) = (&d.format, checked) {
@@ -1479,7 +1506,7 @@ fn number_field(d: &AggDef) -> Option<&str> {
         Kind::ExtStats { field, .. }
         | Kind::Percentiles { field, .. }
         | Kind::Terms { field, .. }
-        | Kind::Histogram { field, date: false, .. }
+        | Kind::Histogram { field, .. }
         | Kind::Range { field, date: None, .. } => Some(field),
         Kind::Nums {
             op: NumsOp::WeightedAvg,
@@ -1537,7 +1564,8 @@ fn format_number(f: &crate::decfmt::DecFmt, v: &J, integer: bool) -> Option<Stri
 
 /// Adds the `*_as_string` members a `format` gives to a rendered aggregation: metric values, percentiles,
 /// bucket keys. Sub-aggregations are left to themselves.
-pub(crate) fn add_number_strings(j: &mut J, f: &crate::decfmt::DecFmt) {
+/// `key_text_first`: a histogram, whose buckets print `key_as_string` before `key`.
+pub(crate) fn add_number_strings(j: &mut J, f: &crate::decfmt::DecFmt, key_text_first: bool) {
     let Some(o) = j.as_object_mut() else { return };
     if let Some(buckets) = o.get_mut("buckets") {
         let each: Vec<&mut J> = match buckets {
@@ -1553,7 +1581,17 @@ pub(crate) fn add_number_strings(j: &mut J, f: &crate::decfmt::DecFmt) {
                     continue;
                 }
                 if let Some(t) = b.get(k).and_then(|v| format_number(f, v, k == "key")) {
-                    b.insert(ks, J::String(t));
+                    if k == "key" {
+                        // where ES writes it: before the key in a histogram bucket, after it in a terms bucket
+                        // (`InternalHistogram.Bucket`, `LongTerms.Bucket` / `DoubleTerms.Bucket`)
+                        let at =
+                            b.keys()
+                                .position(|x| x == "key")
+                                .map_or(b.len(), |i| if key_text_first { i } else { i + 1 });
+                        b.shift_insert(at, ks, J::String(t));
+                    } else {
+                        b.insert(ks, J::String(t));
+                    }
                 }
             }
         }
@@ -2398,6 +2436,7 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                         date,
                         months,
                         zone,
+                        zone_given: date && v.get("time_zone").is_some_and(|z| !z.is_null()),
                         format,
                         bounds,
                         keyed: v.get("keyed").and_then(|x| x.as_bool()).unwrap_or(false),
@@ -2641,7 +2680,11 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
             }
         }
         if let (Some(f), Kind::Histogram { date: true, .. } | Kind::Range { date: Some(_), .. }) = (&format, &kind) {
-            crate::datemath::check_format(f).map_err(EsError::illegal)?;
+            // (a date histogram over a number field takes a `DecimalFormat` instead: checked by the field's type)
+            let numeric = matches!(kind, Kind::Histogram { .. }) && crate::decfmt::DecFmt::parse(f).is_ok();
+            if !numeric {
+                crate::datemath::check_format(f).map_err(EsError::illegal)?;
+            }
         }
         out.push(AggDef {
             name: name.clone(),
@@ -6076,7 +6119,7 @@ fn render_with(d: &AggDef, s: St, cx: &RenderCx<'_>, card: Option<u64>) -> EsRes
     };
     if !matches!(d.kind, Kind::Range { .. }) {
         if let Some(f) = number_format(d, &|f: &str| cx.types.get(f).cloned()) {
-            add_number_strings(&mut j, &f);
+            add_number_strings(&mut j, &f, matches!(d.kind, Kind::Histogram { .. }));
         }
     }
     Ok(j)
@@ -6704,11 +6747,16 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
             // a date range field prints keys as dates too, by the format of its mapping
             let field_type = ty(field);
             let numeric_key = !*date && matches!(field_type, Some(FType::Range(_)));
-            let as_date = *date
-                || matches!(
-                    field_type,
-                    Some(FType::Date { .. } | FType::Range(crate::ranges::RangeKind::Date { .. }))
-                );
+            // a date histogram over a number field prints its keys by the field's format, as ES does
+            // (`NumberFieldType.docValueFormat`: `DocValueFormat.RAW`, a `DecimalFormat` under `format`):
+            // a long key and no date text
+            let number_dates = *date && field_type.as_ref().is_some_and(is_number_type);
+            let as_date = !number_dates
+                && (*date
+                    || matches!(
+                        field_type,
+                        Some(FType::Date { .. } | FType::Range(crate::ranges::RangeKind::Date { .. }))
+                    ));
             let format = date_format(format.as_deref(), field_type.as_ref()).map(String::from);
             for (k, b) in entries {
                 if b.count < *min_doc_count {
@@ -6727,6 +6775,8 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                     o.insert("key_as_string".into(), J::String(text));
                     // (a numeric histogram over a date range keeps its fractional key)
                     o.insert("key".into(), if numeric_key { json!(k) } else { json!(instant) });
+                } else if number_dates {
+                    o.insert("key".into(), json!(zone.to_utc(k as i64)));
                 } else {
                     o.insert("key".into(), json!(k));
                 }
@@ -6745,7 +6795,11 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                         Some(s) => s.to_string(),
                         None => o
                             .get("key")
-                            .map(|k| crate::util_fmt::java_double_string(k.as_f64().unwrap_or(0.0)))
+                            .map(|k| match k.as_i64() {
+                                // (a long key of a date histogram over a number field: `Long.toString`)
+                                Some(i) => i.to_string(),
+                                None => crate::util_fmt::java_double_string(k.as_f64().unwrap_or(0.0)),
+                            })
                             .unwrap_or_default(),
                     };
                     map.insert(key, J::Object(o));
@@ -6909,7 +6963,7 @@ fn sibling_pipelines(defs: &[AggDef], o: &mut Map<String, J>) -> EsResult<()> {
             if p.is_sibling() {
                 let mut v = crate::pipeline::apply_sibling(p, o)?;
                 if let Some(f) = pipeline_format(d)? {
-                    add_number_strings(&mut v, &f);
+                    add_number_strings(&mut v, &f, false);
                 }
                 o.insert(d.name.clone(), v);
             }
@@ -6960,7 +7014,7 @@ fn apply_pipelines(subs: &[AggDef], buckets: &mut Vec<Map<String, J>>) -> EsResu
         if let Some(f) = pipeline_format(d)? {
             for b in buckets.iter_mut() {
                 if let Some(v) = b.get_mut(&d.name) {
-                    add_number_strings(v, &f);
+                    add_number_strings(v, &f, false);
                 }
             }
         }
