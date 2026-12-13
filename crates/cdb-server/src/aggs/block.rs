@@ -272,18 +272,9 @@ fn plan<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState, root: bool) -> EsResu
             _ => Ok(None),
         },
         _ if is_leaf(d) => {
-            let Some(mut acc) = Acc::compile(d, ctx, st)? else {
+            let Some(acc) = Acc::compile(d, ctx, st)? else {
                 return Ok(None);
             };
-            if let Acc::Card {
-                kw: false,
-                precision,
-                direct,
-                ..
-            } = &mut acc
-            {
-                *direct = Some(Box::new(crate::hll::Sketch::new(*precision)));
-            }
             Ok(Some(Plan::Table(Table::new(None, vec![acc], 1))))
         }
         _ => {
@@ -1326,15 +1317,13 @@ enum Acc {
     },
     /// `value_count` over a keyword column: rows with a value, and every row when `missing` is a number
     Valid { r: Reader, all: bool, cnt: Vec<u64> },
-    /// `cardinality`: the keyword codes or the number bits seen per ordinal; a root over numbers hashes the
-    /// bits of every row into `direct` instead (a sketch takes a repeated hash as it takes it once)
+    /// `cardinality`: the keyword codes or the number bits seen per ordinal
     Card {
         r: Reader,
         kw: bool,
         float: bool,
         precision: u32,
         seen: FxHashSet<(u32, u64)>,
-        direct: Option<Box<crate::hll::Sketch>>,
     },
 }
 
@@ -1428,7 +1417,6 @@ impl Acc {
                     float,
                     precision: *precision,
                     seen: FxHashSet::default(),
-                    direct: None,
                 }))
             }
             _ => Ok(None),
@@ -1465,19 +1453,13 @@ impl Acc {
                 cnt: Vec::new(),
             },
             Acc::Card {
-                r,
-                kw,
-                float,
-                precision,
-                direct,
-                ..
+                r, kw, float, precision, ..
             } => Acc::Card {
                 r: r.fresh()?,
                 kw: *kw,
                 float: *float,
                 precision: *precision,
                 seen: FxHashSet::default(),
-                direct: direct.as_ref().map(|_| Box::new(crate::hll::Sketch::new(*precision))),
             },
             Acc::Float { .. } => return Err(internal("a double sum split into parts")),
         })
@@ -1610,19 +1592,6 @@ impl Acc {
                 }
                 r.load(b)?;
                 cnt[oi] += rows.iter().filter(|&&i| r.ok(i)).count() as u64;
-            }
-            Acc::Card {
-                r, float, direct: Some(sk), ..
-            } => {
-                if r.empty(b) {
-                    return Ok(());
-                }
-                r.load(b)?;
-                for &i in rows {
-                    if r.ok(i) {
-                        sk.add(crate::hll::mix64(card_bits(r, false, *float, i)));
-                    }
-                }
             }
             Acc::Card { r, kw, float, seen, .. } => {
                 let m = *r.meta(b);
@@ -1761,12 +1730,7 @@ impl Acc {
                     cnt[o] += c2[o];
                 }
             }
-            (Acc::Card { seen, direct, .. }, Acc::Card { seen: s2, direct: d2, .. }) => {
-                seen.extend(s2);
-                if let (Some(a), Some(b)) = (direct, d2) {
-                    a.merge(*b);
-                }
-            }
+            (Acc::Card { seen, .. }, Acc::Card { seen: s2, .. }) => seen.extend(s2),
             _ => {}
         }
     }
@@ -1990,20 +1954,12 @@ impl Table {
         let Some(k) = &self.keyer else {
             let a = &self.accs[0];
             if let Acc::Card {
-                r,
-                kw,
-                precision,
-                seen,
-                direct,
-                ..
+                r, kw, precision, seen, ..
             } = a
             {
                 if let St::Card(card) = s {
                     for &(_, bits) in seen {
                         card_add(card, r, *kw, *precision, bits)?;
-                    }
-                    if let Some(sk) = direct {
-                        card.add_sketch(sk.clone());
                     }
                 }
                 return Ok(());
