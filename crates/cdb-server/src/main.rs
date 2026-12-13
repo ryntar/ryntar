@@ -352,9 +352,11 @@ fn main() {
         std::process::exit(2);
     }
 
+    // the cache pool holds the block cache and the structure cache (index::STRUCTS, capped below)
+    let block_cache = cfg.block_cache_size.min(cfg.memory_limit * 15 / 100);
     let budget = cdb_common::mem::MemoryBudget::new(
         cfg.memory_limit,
-        cfg.block_cache_size,
+        block_cache + cfg.memory_limit * 45 / 100,
         cfg.query_memory,
         cfg.ingest_memory,
     );
@@ -398,9 +400,10 @@ fn main() {
     index::STRUCTS
         .cap
         .store(cfg.memory_limit * 45 / 100, std::sync::atomic::Ordering::Relaxed);
+    index::STRUCTS.set_budget(budget.clone());
     // indexing buffers of all shards: 10% of the memory limit (each shard still flushes at 48 MiB)
     index::PENDING_BUDGET.store((cfg.memory_limit / 10) as usize, std::sync::atomic::Ordering::Relaxed);
-    let cache = cdb_format::BlockCache::new(cfg.block_cache_size.min(cfg.memory_limit * 15 / 100), budget.clone());
+    let cache = cdb_format::BlockCache::new(block_cache, budget.clone());
     let threads = if cfg.threads == 0 {
         std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
     } else {

@@ -5864,6 +5864,11 @@ mod tests {
 /// A hit takes the map's lock shared and stamps the entry with a tick of its own atomic counter, so the
 /// lookups of the parallel shard tasks of one request (several per segment and field) do not queue on one
 /// mutex; inserting, growing, evicting and purging take it exclusively.
+///
+/// The bytes of the entries are also charged to the cache pool of the node's memory budget once one is set
+/// ([`StructCache::set_budget`]), so the tracked memory and the limit of the budget see them next to the
+/// block cache. An entry the budget has no room for even after the other entries were evicted stays cached
+/// uncharged (it is in memory already; its user holds it).
 pub struct StructCache {
     map: RwLock<(HashMap<StructKey, StructEntry>, usize)>,
     tick: AtomicU64,
@@ -5872,28 +5877,50 @@ pub struct StructCache {
     pub hits: AtomicU64,
     pub misses: AtomicU64,
     pub evictions: AtomicU64,
+    budget: std::sync::OnceLock<Arc<cdb_common::mem::MemoryBudget>>,
 }
 
 type StructKey = (u64, u8, u32);
 
-/// A cached structure, its size in bytes and the tick of its last use.
+/// A cached structure, its size in bytes, the bytes of it charged to the budget and the tick of its last use.
 struct StructEntry {
     v: Arc<dyn std::any::Any + Send + Sync>,
     w: usize,
+    charged: usize,
     used: AtomicU64,
 }
 
-pub static STRUCTS: std::sync::LazyLock<StructCache> = std::sync::LazyLock::new(|| StructCache {
-    map: RwLock::new((HashMap::new(), 0)),
-    tick: AtomicU64::new(0),
-    building: Mutex::new(HashMap::new()),
-    cap: std::sync::atomic::AtomicUsize::new(1 << 30),
-    hits: AtomicU64::new(0),
-    misses: AtomicU64::new(0),
-    evictions: AtomicU64::new(0),
-});
+type StructMap = (HashMap<StructKey, StructEntry>, usize);
+
+pub static STRUCTS: std::sync::LazyLock<StructCache> = std::sync::LazyLock::new(StructCache::new);
 
 impl StructCache {
+    fn new() -> StructCache {
+        StructCache {
+            map: RwLock::new((HashMap::new(), 0)),
+            tick: AtomicU64::new(0),
+            building: Mutex::new(HashMap::new()),
+            cap: std::sync::atomic::AtomicUsize::new(1 << 30),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            evictions: AtomicU64::new(0),
+            budget: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Charges the entries, those cached already and those to come, to the cache pool of `budget` (once).
+    pub fn set_budget(&self, budget: Arc<cdb_common::mem::MemoryBudget>) {
+        let mut g = self.map.write().unwrap_or_else(|p| p.into_inner());
+        if self.budget.set(budget).is_err() {
+            return;
+        }
+        let keys: Vec<StructKey> = g.0.keys().copied().collect();
+        for k in keys {
+            let w = g.0.get(&k).map_or(0, |e| e.w);
+            self.charge(&mut g, k, w);
+        }
+    }
+
     #[inline]
     fn next_tick(&self) -> u64 {
         self.tick.fetch_add(1, Ordering::Relaxed) + 1
@@ -5938,30 +5965,72 @@ impl StructCache {
             let mut g = self.map.write().unwrap_or_else(|p| p.into_inner());
             let used = AtomicU64::new(self.next_tick());
             g.1 += w;
-            if let Some(old) = g.0.insert(k, StructEntry { v: v.clone(), w, used }) {
+            let entry = StructEntry {
+                v: v.clone(),
+                w,
+                charged: 0,
+                used,
+            };
+            if let Some(old) = g.0.insert(k, entry) {
                 g.1 -= old.w;
+                self.release(old.charged);
             }
             let cap = self.cap.load(Ordering::Relaxed);
             self.evict(&mut g, cap, k);
+            self.charge(&mut g, k, w);
         }
         self.building.lock().unwrap_or_else(|p| p.into_inner()).remove(&k);
         Ok(v)
     }
 
+    /// Removes the least recently used entry but `keep`; false when there is none.
+    fn evict_one(&self, g: &mut StructMap, keep: StructKey) -> bool {
+        let Some(victim) =
+            g.0.iter()
+                .filter(|e| *e.0 != keep)
+                .min_by_key(|e| e.1.used.load(Ordering::Relaxed))
+                .map(|e| *e.0)
+        else {
+            return false;
+        };
+        if let Some(old) = g.0.remove(&victim) {
+            g.1 -= old.w;
+            self.release(old.charged);
+            self.evictions.fetch_add(1, Ordering::Relaxed);
+        }
+        true
+    }
+
     /// Evicts the least recently used entries but `keep` while the cache holds more than `cap` bytes.
-    fn evict(&self, g: &mut (HashMap<StructKey, StructEntry>, usize), cap: usize, keep: StructKey) {
-        while g.1 > cap && g.0.len() > 1 {
-            let Some(victim) =
-                g.0.iter()
-                    .filter(|e| *e.0 != keep)
-                    .min_by_key(|e| e.1.used.load(Ordering::Relaxed))
-                    .map(|e| *e.0)
-            else {
-                break;
-            };
-            if let Some(old) = g.0.remove(&victim) {
-                g.1 -= old.w;
-                self.evictions.fetch_add(1, Ordering::Relaxed);
+    fn evict(&self, g: &mut StructMap, cap: usize, keep: StructKey) {
+        while g.1 > cap && self.evict_one(g, keep) {}
+    }
+
+    /// Charges `bytes` more of entry `k` to the budget, evicting other entries while the budget has no room.
+    fn charge(&self, g: &mut StructMap, k: StructKey, bytes: usize) {
+        let Some(b) = self.budget.get() else { return };
+        if bytes == 0 {
+            return;
+        }
+        loop {
+            if b.try_reserve(cdb_common::mem::Pool::Cache, bytes).is_ok() {
+                if let Some(e) = g.0.get_mut(&k) {
+                    e.charged += bytes;
+                } else {
+                    b.release(cdb_common::mem::Pool::Cache, bytes);
+                }
+                return;
+            }
+            if !self.evict_one(g, k) {
+                return;
+            }
+        }
+    }
+
+    fn release(&self, charged: usize) {
+        if charged > 0 {
+            if let Some(b) = self.budget.get() {
+                b.release(cdb_common::mem::Pool::Cache, charged);
             }
         }
     }
@@ -5974,6 +6043,7 @@ impl StructCache {
         g.1 += n;
         let cap = self.cap.load(Ordering::Relaxed);
         self.evict(&mut g, cap, k);
+        self.charge(&mut g, k, n);
     }
 
     /// Drops one entry (a structure replaced by another).
@@ -5981,6 +6051,7 @@ impl StructCache {
         let mut g = self.map.write().unwrap_or_else(|p| p.into_inner());
         if let Some(old) = g.0.remove(&k) {
             g.1 -= old.w;
+            self.release(old.charged);
         }
     }
 
@@ -5990,6 +6061,7 @@ impl StructCache {
         for k in keys {
             if let Some(old) = g.0.remove(&k) {
                 g.1 -= old.w;
+                self.release(old.charged);
             }
         }
     }
@@ -6949,5 +7021,69 @@ mod layout_size_tests {
             }
         }
         eprintln!("total rows, ids old/new, _id column, .seg, src old/new: {tot:?}");
+    }
+}
+
+#[cfg(test)]
+mod struct_cache_budget_tests {
+    use super::*;
+    use cdb_common::mem::{MemoryBudget, Pool};
+
+    fn put(c: &StructCache, k: StructKey, w: usize) -> Arc<Vec<u8>> {
+        c.get_or_build(k, || Ok((vec![0u8; 1], w))).expect("build")
+    }
+
+    #[test]
+    fn entries_are_charged_to_the_cache_pool_and_given_back() {
+        let b = MemoryBudget::new(10_000, 5_000, 5_000, 5_000);
+        let c = StructCache::new();
+        // entries cached before the budget is set are charged when it is
+        put(&c, (1, 10, 0), 300);
+        c.set_budget(b.clone());
+        assert_eq!(b.pool_used(Pool::Cache), 300);
+        put(&c, (1, 10, 1), 200);
+        put(&c, (2, 10, 0), 100);
+        assert_eq!((b.pool_used(Pool::Cache), c.stats().1), (600, 600));
+        c.grow((1, 10, 1), 50);
+        assert_eq!(b.pool_used(Pool::Cache), 650);
+        c.remove((2, 10, 0));
+        assert_eq!(b.pool_used(Pool::Cache), 550);
+        c.purge(1);
+        assert_eq!((b.pool_used(Pool::Cache), b.used(), c.stats().1), (0, 0, 0));
+    }
+
+    #[test]
+    fn a_full_budget_evicts_the_least_recently_used_entries() {
+        let b = MemoryBudget::new(10_000, 1_000, 5_000, 5_000);
+        let c = StructCache::new();
+        c.set_budget(b.clone());
+        put(&c, (1, 10, 0), 400);
+        put(&c, (1, 10, 1), 400);
+        c.get::<Vec<u8>>((1, 10, 0)).expect("cached");
+        // (1, 10, 1) is the least recently used: it makes room
+        put(&c, (1, 10, 2), 400);
+        assert!(c.get::<Vec<u8>>((1, 10, 1)).is_none());
+        assert!(c.get::<Vec<u8>>((1, 10, 0)).is_some());
+        assert_eq!(b.pool_used(Pool::Cache), 800);
+        // the block cache's part of the pool is not evicted by the structure cache: an entry that cannot be
+        // charged after every other one is gone stays cached, uncharged
+        b.try_reserve(Pool::Cache, 200).expect("other user");
+        put(&c, (1, 10, 3), 900);
+        assert_eq!(c.stats().0, 1);
+        assert_eq!(b.pool_used(Pool::Cache), 200);
+        c.purge(1);
+        assert_eq!(b.pool_used(Pool::Cache), 200);
+    }
+
+    #[test]
+    fn the_byte_cap_still_applies() {
+        let b = MemoryBudget::new(10_000, 10_000, 5_000, 5_000);
+        let c = StructCache::new();
+        c.set_budget(b.clone());
+        c.cap.store(500, Ordering::Relaxed);
+        put(&c, (1, 10, 0), 300);
+        put(&c, (1, 10, 1), 300);
+        assert_eq!((c.stats().0, c.stats().1), (1, 300));
+        assert_eq!(b.pool_used(Pool::Cache), 300);
     }
 }
