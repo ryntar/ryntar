@@ -575,16 +575,35 @@ fn bit(valid: &[u64], i: usize) -> bool {
 
 impl Pts {
     fn open(st: &SegState, col: u32, reads: u64) -> EsResult<Pts> {
+        Pts::open_with(st, col, reads * DENSE >= st.seg.rows as u64)
+    }
+
+    /// The points of a segment read once in a single pass: the decoded columns when the cache holds them, the
+    /// blocks otherwise (decoding the whole columns into the cache costs as much, and those of a large field
+    /// push each other out of it).
+    fn open_once(st: &SegState, col: u32) -> EsResult<Pts> {
+        Pts::open_with(st, col, false)
+    }
+
+    /// `build`: the decoded columns, built into the cache if missing; else only when cached.
+    fn open_with(st: &SegState, col: u32, build: bool) -> EsResult<Pts> {
         let seg = &st.seg;
         let mut p = Pts {
             lat: Col::open(seg, col)?,
             lon: Col::open(seg, col + 1)?,
             dense: None,
         };
-        if p.lat.is_some() && p.lon.is_some() && reads * DENSE >= seg.rows as u64 {
-            let (a, b) = (seg.dv(col)?, seg.dv(col + 1)?);
-            if matches!((&*a, &*b), (Dv::F { .. }, Dv::F { .. })) {
-                p.dense = Some((a, b));
+        if p.lat.is_some() && p.lon.is_some() {
+            let cached = |c: u32| crate::index::STRUCTS.get::<Dv>((seg.reader.file_id(), 10, c));
+            let pair = if build {
+                Some((seg.dv(col)?, seg.dv(col + 1)?))
+            } else {
+                cached(col).zip(cached(col + 1))
+            };
+            if let Some((a, b)) = pair {
+                if matches!((&*a, &*b), (Dv::F { .. }, Dv::F { .. })) {
+                    p.dense = Some((a, b));
+                }
             }
         }
         Ok(p)
@@ -871,7 +890,7 @@ struct Sums {
 }
 
 fn sums(st: &SegState, col: u32, docs: &RoaringBitmap) -> EsResult<Sums> {
-    let pts = Pts::open(st, col, docs.len())?;
+    let pts = Pts::open_once(st, col)?;
     let (mut a, mut b, mut n) = (0i128, 0i128, 0u64);
     let (mut pa, mut pb) = (0i64, 0i64);
     let mut k = 0u32;
