@@ -451,7 +451,7 @@ impl Node {
     /// Appends the node as wildcard tokens (literal bytes gathered in `lits` until a wildcard token comes);
     /// `false` when it has another form.
     fn glob(&self, toks: &mut Vec<Tok>, lits: &mut Vec<u8>) -> bool {
-        let mut push = |toks: &mut Vec<Tok>, lits: &mut Vec<u8>, t: Tok| {
+        let push = |toks: &mut Vec<Tok>, lits: &mut Vec<u8>, t: Tok| {
             if !lits.is_empty() {
                 toks.push(lit(std::mem::take(lits)));
             }
@@ -869,9 +869,15 @@ mod tests {
         }
         assert!(globs > 300, "{globs}");
         for p in ["a|b", "[ab].*", "a*", "(ab)+", "a.{2}"] {
-            assert!(matches!(TermMatcher::regexp(p, false).unwrap().kind, Kind::Regex(..)), "{p}");
+            assert!(
+                matches!(TermMatcher::regexp(p, false).unwrap().kind, Kind::Regex(..)),
+                "{p}"
+            );
         }
-        assert!(matches!(TermMatcher::regexp(".*b", true).unwrap().kind, Kind::Regex(..)));
+        assert!(matches!(
+            TermMatcher::regexp(".*b", true).unwrap().kind,
+            Kind::Regex(..)
+        ));
         assert!(matches!(TermMatcher::regexp(".*b", false).unwrap().kind, Kind::Glob(_)));
     }
 

@@ -5737,7 +5737,8 @@ mod fuzzy_walk_tests {
             let dicts = vec![d];
             for edits in 0..=2 {
                 for trans in [true, false] {
-                    let got = ShardCtx::fuzzy_terms(dicts.iter().map(|d| d.as_slice()), &term, edits, 0, usize::MAX, trans);
+                    let got =
+                        ShardCtx::fuzzy_terms(dicts.iter().map(|d| d.as_slice()), &term, edits, 0, usize::MAX, trans);
                     let want = reference(&dicts, &term, edits, 0, trans);
                     assert_eq!(got, want, "{term:?} edits {edits} trans {trans}");
                 }

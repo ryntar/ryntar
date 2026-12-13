@@ -319,7 +319,12 @@ mod tests {
             assert_eq!(st, 200, "{r}");
         }
         let del = json!({"query": {"range": {"n": {"gte": 100, "lt": 160}}}});
-        let (st, r) = http(&s, "POST", "/mr/_delete_by_query?refresh=true", del.to_string().as_bytes());
+        let (st, r) = http(
+            &s,
+            "POST",
+            "/mr/_delete_by_query?refresh=true",
+            del.to_string().as_bytes(),
+        );
         assert_eq!(st, 200, "{r}");
         let runs = crate::exec::clause::MANY_RUNS.load(std::sync::atomic::Ordering::Relaxed);
         for q in [

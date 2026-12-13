@@ -2154,7 +2154,9 @@ impl Gen {
             5 => json!({"wildcard": {name.clone(): format!("*{}*", &word[word.len() / 2..])}}),
             6 => json!({"regexp": {name.clone(): format!("{head}.*")}}),
             7 | 8 => {
-                let ty = *self.r.pick(&["best_fields", "best_fields", "most_fields", "bool_prefix"]);
+                let ty = *self
+                    .r
+                    .pick(&["best_fields", "best_fields", "most_fields", "bool_prefix"]);
                 let mut o = json!({"query": format!("{} {head}", self.words(1)), "fields": texts.clone(), "type": ty});
                 if ty != "bool_prefix" && self.r.chance(0.5) {
                     o["fuzziness"] = json!("AUTO");
@@ -2186,7 +2188,11 @@ impl Gen {
             _ => json!({"query_string": {"query": format!("{name}:*{}", &word[word.len() / 2..])}}),
         };
         if let Some(b) = self.boost() {
-            if let Some(o) = q.as_object_mut().and_then(|o| o.values_mut().next()).and_then(|v| v.as_object_mut()) {
+            if let Some(o) = q
+                .as_object_mut()
+                .and_then(|o| o.values_mut().next())
+                .and_then(|v| v.as_object_mut())
+            {
                 if let Some(inner) = o.get_mut(&name).and_then(|v| v.as_object_mut()) {
                     inner.insert("boost".into(), b);
                 } else if !o.contains_key(&name) {

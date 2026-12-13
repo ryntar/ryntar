@@ -1913,9 +1913,7 @@ pub(crate) static SHARDS_RANKED: std::sync::atomic::AtomicU64 = std::sync::atomi
 fn known_const(ctx: &ShardCtx, q: &Q) -> Option<f32> {
     match q {
         Q::Named { query, .. } => known_const(ctx, query),
-        Q::Prefix { field, boost, .. } | Q::MultiTerm { field, boost, .. }
-            if super::clause::text_plain(ctx, field) =>
-        {
+        Q::Prefix { field, boost, .. } | Q::MultiTerm { field, boost, .. } if super::clause::text_plain(ctx, field) => {
             Some(if ctx.scores { *boost } else { 0.0 })
         }
         _ => None,
@@ -2142,8 +2140,21 @@ mod tests {
                 "cc": {"type": "text"}, "k": {"type": "keyword"}}}});
         let (st, r) = http(&s, "PUT", "/pl", body.to_string().as_bytes());
         assert_eq!(st, 200, "{r}");
-        let heads = ["san", "sankt", "santa", "new", "newport", "york", "georg", "george", "georgen", "jose"];
-        let tails = ["jose", "georgen", "york", "yorktown", "francisco", "maria", "city", "berg", "ville", "stadt"];
+        let heads = [
+            "san", "sankt", "santa", "new", "newport", "york", "georg", "george", "georgen", "jose",
+        ];
+        let tails = [
+            "jose",
+            "georgen",
+            "york",
+            "yorktown",
+            "francisco",
+            "maria",
+            "city",
+            "berg",
+            "ville",
+            "stadt",
+        ];
         let mut x = 0x2545_F491_4F6C_DD1Du64;
         let mut rnd = move |n: u64| {
             x ^= x << 13;
@@ -2156,7 +2167,12 @@ mod tests {
             for _ in 0..(40 + rnd(80)) {
                 let name = format!("{} {}", heads[rnd(10) as usize], tails[rnd(10) as usize]);
                 let alt = if rnd(3) == 0 {
-                    format!("{} {} {}", tails[rnd(10) as usize], heads[rnd(10) as usize], tails[rnd(10) as usize])
+                    format!(
+                        "{} {} {}",
+                        tails[rnd(10) as usize],
+                        heads[rnd(10) as usize],
+                        tails[rnd(10) as usize]
+                    )
                 } else {
                     String::new()
                 };
@@ -2170,7 +2186,12 @@ mod tests {
         }
         // some deleted rows
         let del = json!({"query": {"term": {"k": "k3"}}});
-        let (st, r) = http(&s, "POST", "/pl/_delete_by_query?refresh=true", del.to_string().as_bytes());
+        let (st, r) = http(
+            &s,
+            "POST",
+            "/pl/_delete_by_query?refresh=true",
+            del.to_string().as_bytes(),
+        );
         assert_eq!(st, 200, "{r}");
         s
     }
@@ -2204,7 +2225,13 @@ mod tests {
         ];
         let ranked = SHARDS_RANKED.load(Relaxed);
         for q in &queries {
-            for (size, tth) in [(10, json!(null)), (3, json!(5)), (25, json!(true)), (1, json!(1)), (7, json!(false))] {
+            for (size, tth) in [
+                (10, json!(null)),
+                (3, json!(5)),
+                (25, json!(true)),
+                (1, json!(1)),
+                (7, json!(false)),
+            ] {
                 let mut body = json!({"query": q, "size": size});
                 if !tth.is_null() {
                     body["track_total_hits"] = tth;
@@ -2213,7 +2240,10 @@ mod tests {
                 let (old, new) = run_both_at(&s, "/pl/_search", &body);
                 assert_eq!(old.0, 200, "{body}\n{}", old.1);
                 assert_same(&old, &new).unwrap_or_else(|d| panic!("{body}\n{d}"));
-                assert!(SHARDS_RANKED.load(Relaxed) > before, "not ranked on the scorers: {body}");
+                assert!(
+                    SHARDS_RANKED.load(Relaxed) > before,
+                    "not ranked on the scorers: {body}"
+                );
             }
         }
         assert!(SHARDS_RANKED.load(Relaxed) > ranked);
