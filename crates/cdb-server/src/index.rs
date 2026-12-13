@@ -1655,11 +1655,18 @@ fn in_build_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
 static BUILD_SLOTS: std::sync::OnceLock<(Mutex<usize>, std::sync::Condvar)> = std::sync::OnceLock::new();
 
 /// Another batch of this shard may be written out without the lock now: batches being written out hold memory
-/// too, at most twice the indexing buffer budget of the node.
+/// too, their bytes at most half the indexing buffer budget of the node ([`inflight_bytes_room`]).
 fn inflight_room(w: &ShardWrite) -> bool {
     w.inflight.len() < MAX_INFLIGHT
         && INFLIGHT_TOTAL.load(Ordering::Relaxed) < inflight_cap()
-        && INFLIGHT_BYTES.load(Ordering::Relaxed) / 2 < PENDING_BUDGET.load(Ordering::Relaxed)
+        && inflight_bytes_room(INFLIGHT_BYTES.load(Ordering::Relaxed), PENDING_BUDGET.load(Ordering::Relaxed))
+}
+
+/// Batches of `inflight` bytes being written out leave room for another under a node buffer budget of `budget`:
+/// up to half the budget (a build holds a few times its batch's bytes; at twice the budget, the old bound, a
+/// geonames load at a 1500 MB limit outgrew its 2.5 GB container). One batch always may.
+fn inflight_bytes_room(inflight: usize, budget: usize) -> bool {
+    inflight.saturating_mul(2) < budget || inflight == 0
 }
 /// An index not searched for this long is search-idle (`Index::search_idle`): 30 s, as in Elasticsearch.
 const SEARCH_IDLE_MS: u64 = 30_000;
@@ -1680,6 +1687,26 @@ fn over_pending_budget(w: &ShardWrite) -> bool {
                 .load(Ordering::Relaxed)
                 .saturating_sub(INFLIGHT_BYTES.load(Ordering::Relaxed))
                 > PENDING_BUDGET.load(Ordering::Relaxed))
+}
+
+/// The buffers and the batches being written out of the whole node are over twice their budget: a writer of a
+/// shard with a buffer of its own waits for room to write it out (see `after_insert`), so that a bulk stream
+/// faster than the segment builds does not grow the buffers past the budget (it did to about three times it:
+/// geonames at a 1500 MB limit held 300-570 MB of buffers against a budget of 150 MB, and the server outgrew
+/// its 2.5 GB container).
+fn over_node_pending(w: &ShardWrite) -> bool {
+    node_pending_over(
+        w.pending_bytes,
+        w.flush_bytes,
+        PENDING_TOTAL.load(Ordering::Relaxed),
+        PENDING_BUDGET.load(Ordering::Relaxed),
+    )
+}
+
+/// [`over_node_pending`] for a shard buffer of `pending` bytes (written out at `flush`), node buffers and batches of
+/// `total` bytes and a node budget of `budget`.
+fn node_pending_over(pending: usize, flush: usize, total: usize, budget: usize) -> bool {
+    pending >= (4 << 20).min(flush) && total / 2 > budget
 }
 
 /// The current version of a document: the buffer's record (buffered writes, deletes) or, failing that, the live row
@@ -3544,9 +3571,10 @@ impl Index {
                 if over_pending_budget(&w) {
                     self.flush_locked(&mut w, shard.id)?;
                 }
-            } else if w.pending_bytes >= 2 * w.flush_bytes {
-                // batches are still being written and the buffer filled again: wait for one of them, then write
-                // this one out the same way (the other writers of the shard go on filling the buffer meanwhile)
+            } else if w.pending_bytes >= 2 * w.flush_bytes || over_node_pending(&w) {
+                // batches are still being written and the buffer filled again (or the buffers of the node are
+                // over twice their budget): wait for one of them, then write this one out the same way (the other
+                // writers of the shard go on filling the buffer meanwhile)
                 drop(w);
                 let w = shard.lock_room()?;
                 if over_pending_budget(&w) && w.base < u32::MAX / 2 {
@@ -7119,5 +7147,36 @@ mod struct_cache_budget_tests {
         put(&c, (1, 10, 1), 300);
         assert_eq!((c.stats().0, c.stats().1), (1, 300));
         assert_eq!(b.pool_used(Pool::Cache), 300);
+    }
+}
+
+#[cfg(test)]
+mod pending_bound_tests {
+    use super::*;
+
+    #[test]
+    fn batches_written_out_at_once_stay_within_half_the_budget() {
+        let budget = 150 << 20;
+        assert!(inflight_bytes_room(0, budget));
+        assert!(inflight_bytes_room(0, 0));
+        assert!(inflight_bytes_room(48 << 20, budget));
+        assert!(!inflight_bytes_room(75 << 20, budget));
+        assert!(!inflight_bytes_room(200 << 20, budget));
+        // no budget set (tests, tools): no bound
+        assert!(inflight_bytes_room(1 << 40, usize::MAX));
+    }
+
+    #[test]
+    fn a_writer_waits_once_the_node_holds_twice_its_budget() {
+        let (budget, flush) = (150 << 20, 48 << 20);
+        // within twice the budget: no wait
+        assert!(!node_pending_over(10 << 20, flush, 300 << 20, budget));
+        // over it: a shard with a buffer of its own waits and writes it out
+        assert!(node_pending_over(10 << 20, flush, 301 << 20, budget));
+        // a shard with almost nothing buffered goes on (writing out tiny segments frees nothing)
+        assert!(!node_pending_over(1 << 20, flush, 600 << 20, budget));
+        // a small flush size (tests) is the threshold then
+        assert!(node_pending_over(2000, 1000, 600 << 20, budget));
+        assert!(!node_pending_over(10 << 20, flush, usize::MAX, usize::MAX));
     }
 }
