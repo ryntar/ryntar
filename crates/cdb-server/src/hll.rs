@@ -45,15 +45,12 @@ pub fn murmur3_128(data: &[u8]) -> (u64, u64) {
             .wrapping_mul(5)
             .wrapping_add(0x3849_5ab5);
     }
+    // the last 0-15 bytes as two little-endian words padded with zeros
     let tail = &data[n * 16..];
-    let (mut k1, mut k2) = (0u64, 0u64);
-    for (i, &b) in tail.iter().enumerate() {
-        if i < 8 {
-            k1 |= (b as u64) << (8 * i);
-        } else {
-            k2 |= (b as u64) << (8 * (i - 8));
-        }
-    }
+    let mut buf = [0u8; 16];
+    buf[..tail.len()].copy_from_slice(tail);
+    let mut k1 = u64::from_le_bytes(buf[0..8].try_into().unwrap_or([0; 8]));
+    let mut k2 = u64::from_le_bytes(buf[8..16].try_into().unwrap_or([0; 8]));
     if tail.len() > 8 {
         k2 = k2.wrapping_mul(C2).rotate_left(33).wrapping_mul(C1);
         h2 ^= k2;
@@ -368,6 +365,62 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    /// MurmurHash3 x64_128 h1 with the tail read byte by byte, as before the padded read.
+    fn murmur3_h1_bytewise(data: &[u8]) -> u64 {
+        const C1: u64 = 0x87c3_7b91_1142_53d5;
+        const C2: u64 = 0x4cf5_ad43_2745_937f;
+        let (mut h1, mut h2) = (0u64, 0u64);
+        let n = data.len() / 16;
+        for i in 0..n {
+            let b = &data[i * 16..i * 16 + 16];
+            let mut k1 = u64::from_le_bytes(b[0..8].try_into().unwrap());
+            let mut k2 = u64::from_le_bytes(b[8..16].try_into().unwrap());
+            k1 = k1.wrapping_mul(C1).rotate_left(31).wrapping_mul(C2);
+            h1 ^= k1;
+            h1 = h1.rotate_left(27).wrapping_add(h2).wrapping_mul(5).wrapping_add(0x52dc_e729);
+            k2 = k2.wrapping_mul(C2).rotate_left(33).wrapping_mul(C1);
+            h2 ^= k2;
+            h2 = h2.rotate_left(31).wrapping_add(h1).wrapping_mul(5).wrapping_add(0x3849_5ab5);
+        }
+        let tail = &data[n * 16..];
+        let (mut k1, mut k2) = (0u64, 0u64);
+        for (i, &b) in tail.iter().enumerate() {
+            if i < 8 {
+                k1 |= (b as u64) << (8 * i);
+            } else {
+                k2 |= (b as u64) << (8 * (i - 8));
+            }
+        }
+        if tail.len() > 8 {
+            k2 = k2.wrapping_mul(C2).rotate_left(33).wrapping_mul(C1);
+            h2 ^= k2;
+        }
+        if !tail.is_empty() {
+            k1 = k1.wrapping_mul(C1).rotate_left(31).wrapping_mul(C2);
+            h1 ^= k1;
+        }
+        let len = data.len() as u64;
+        h1 ^= len;
+        h2 ^= len;
+        h1 = h1.wrapping_add(h2);
+        h2 = h2.wrapping_add(h1);
+        h1 = fmix64(h1);
+        h2 = fmix64(h2);
+        h1.wrapping_add(h2)
+    }
+
+    #[test]
+    fn murmur3_equals_the_bytewise_tail_at_every_length() {
+        let bytes: Vec<u8> = (0..200u64).map(|i| (mix64(i) >> 13) as u8).collect();
+        for len in 0..bytes.len() {
+            for start in [0, 1, 7] {
+                let d = &bytes[start..(start + len).min(bytes.len())];
+                assert_eq!(murmur3_128_h1(d), murmur3_h1_bytewise(d), "length {}", d.len());
+            }
+        }
+        assert_eq!(murmur3_128_h1("Ünïcødé ✓".as_bytes()), murmur3_h1_bytewise("Ünïcødé ✓".as_bytes()));
     }
 
     #[test]
