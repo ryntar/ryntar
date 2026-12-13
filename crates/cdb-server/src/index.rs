@@ -1659,7 +1659,10 @@ static BUILD_SLOTS: std::sync::OnceLock<(Mutex<usize>, std::sync::Condvar)> = st
 fn inflight_room(w: &ShardWrite) -> bool {
     w.inflight.len() < MAX_INFLIGHT
         && INFLIGHT_TOTAL.load(Ordering::Relaxed) < inflight_cap()
-        && inflight_bytes_room(INFLIGHT_BYTES.load(Ordering::Relaxed), PENDING_BUDGET.load(Ordering::Relaxed))
+        && inflight_bytes_room(
+            INFLIGHT_BYTES.load(Ordering::Relaxed),
+            PENDING_BUDGET.load(Ordering::Relaxed),
+        )
 }
 
 /// Batches of `inflight` bytes being written out leave room for another under a node buffer budget of `budget`:
