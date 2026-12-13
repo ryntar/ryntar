@@ -5809,3 +5809,148 @@ mod serialized_hits_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+/// In-process timing of the response path on a sample of geonames (`BENCH_DIR`: `mapping.json`, `docs.json`):
+/// `cargo test --release -p cdb-server --lib fetch_bench -- --ignored --nocapture`.
+#[cfg(test)]
+mod fetch_bench {
+    use crate::api::Server;
+    use crate::http::Request;
+    use serde_json::json;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    fn call(s: &Server, method: &str, path: &str, query: &[(&str, &str)], body: &str) -> (u16, Vec<u8>) {
+        let req = Request {
+            method: method.into(),
+            path: path.into(),
+            query: query.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            headers: vec![],
+            body: body.as_bytes().to_vec(),
+        };
+        let r = s.handle(&req);
+        (r.status, r.body)
+    }
+
+    #[test]
+    #[ignore]
+    fn fetch_bench() {
+        let dir = std::env::var("BENCH_DIR").unwrap_or("/src/.bench".into());
+        let tmp = std::env::temp_dir().join(format!("cdbs-bench-{}", crate::util::new_id()));
+        let storage: Arc<dyn cdb_format::storage::Storage> =
+            Arc::new(cdb_format::storage::LocalFs::new(&tmp).expect("fs"));
+        let budget = cdb_common::mem::MemoryBudget::new(2 << 30, 512 << 20, 512 << 20, 512 << 20);
+        let cache = cdb_format::cache::BlockCache::new(256 << 20, budget.clone());
+        let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().expect("pool"));
+        let conf = crate::api::ServerConf {
+            version: "9.5.7".into(),
+            cluster_name: "t".into(),
+            node_name: "n".into(),
+        };
+        let s = Server::new(conf, storage, cache, pool, budget);
+        let mapping = std::fs::read_to_string(format!("{dir}/mapping.json")).expect("mapping");
+        assert_eq!(call(&s, "PUT", "/geonames", &[], &mapping).0, 200);
+        let docs = std::fs::read_to_string(format!("{dir}/docs.json")).expect("docs");
+        let lines: Vec<&str> = docs.lines().collect();
+        for chunk in lines.chunks(5000) {
+            let mut b = String::new();
+            for l in chunk {
+                b.push_str("{\"index\":{\"_index\":\"geonames\"}}\n");
+                b.push_str(l);
+                b.push('\n');
+            }
+            let (st, body) = call(&s, "POST", "/_bulk", &[], &b);
+            assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body[..200.min(body.len())]));
+        }
+        assert_eq!(call(&s, "POST", "/geonames/_refresh", &[], "").0, 200);
+        let scroll = |out: &mut Vec<u8>| {
+            let (st, b) = call(
+                &s,
+                "POST",
+                "/geonames/_search",
+                &[("scroll", "1m"), ("size", "1000")],
+                r#"{"query":{"match_all":{}}}"#,
+            );
+            assert_eq!(st, 200);
+            let sid = |b: &[u8]| -> String {
+                let s = String::from_utf8_lossy(&b[..b.len().min(400)]);
+                let at = s.find("\"_scroll_id\":\"").expect("scroll id") + 14;
+                s[at..at + s[at..].find('"').expect("end")].to_string()
+            };
+            let mut id = sid(&b);
+            out.extend_from_slice(&b);
+            for _ in 0..24 {
+                let (st, b) = call(
+                    &s,
+                    "POST",
+                    "/_search/scroll",
+                    &[],
+                    &json!({"scroll": "1m", "scroll_id": id}).to_string(),
+                );
+                assert_eq!(st, 200);
+                id = sid(&b);
+                out.extend_from_slice(&b);
+            }
+            call(
+                &s,
+                "DELETE",
+                "/_search/scroll",
+                &[],
+                &json!({"scroll_id": id}).to_string(),
+            );
+        };
+        let ops: Vec<(&str, &str)> = vec![
+            ("default", r#"{"query":{"match_all":{}}}"#),
+            ("term", r#"{"query":{"term":{"country_code.raw":"US"}}}"#),
+            (
+                "sort_pop",
+                r#"{"query":{"match_all":{}},"sort":[{"population":"desc"}]}"#,
+            ),
+            ("size100", r#"{"query":{"match_all":{}},"size":100}"#),
+        ];
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        for _ in 0..3 {
+            scroll(&mut Vec::new());
+        }
+        let mut sample = Vec::new();
+        scroll(&mut sample);
+        let n = std::env::var("BENCH_N")
+            .ok()
+            .and_then(|x| x.parse().ok())
+            .unwrap_or(20u32);
+        let t = Instant::now();
+        for _ in 0..n {
+            let mut o = Vec::new();
+            scroll(&mut o);
+        }
+        eprintln!("scroll: {:?}/iter (25 pages, {} bytes)", t.elapsed() / n, sample.len());
+        // per-span sums over traced scrolls
+        let mut sums: std::collections::BTreeMap<(u8, String), u64> = Default::default();
+        for _ in 0..n {
+            let tr = crate::obs::Trace::start(Some("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01")).unwrap();
+            crate::obs::set_current(Some(tr.clone()));
+            let mut o = Vec::new();
+            scroll(&mut o);
+            crate::obs::set_current(None);
+            for sp in tr.spans.lock().unwrap().iter() {
+                *sums.entry((sp.level, sp.name.clone())).or_default() += sp.end_ns - sp.start_ns;
+            }
+        }
+        for ((l, name), ns) in &sums {
+            eprintln!("  L{l} {name}: {:.3} ms/iter", *ns as f64 / 1e6 / n as f64);
+        }
+        for (name, body) in ops {
+            let m = n * 200;
+            let (_, b) = call(&s, "POST", "/geonames/_search", &[], body);
+            let t = Instant::now();
+            for _ in 0..m {
+                call(&s, "POST", "/geonames/_search", &[], body);
+            }
+            eprintln!("{name}: {:?}/iter ({} bytes)", t.elapsed() / m, b.len());
+        }
+        if let Ok(out) = std::env::var("BENCH_OUT") {
+            std::fs::write(out, &sample).expect("write");
+        }
+        drop(s);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

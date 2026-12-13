@@ -1347,4 +1347,39 @@ mod gzip_tests {
             }
         }
     }
+
+    #[test]
+    #[ignore]
+    fn bench_gzip() {
+        use std::time::Instant;
+        let dir = std::env::var("BENCH_DIR").unwrap_or("/src/.bench".into());
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().expect("pool");
+        for (name, n) in [("p10.json", 20000usize), ("p1000.json", 300)] {
+            let body = std::fs::read(format!("{dir}/{name}")).expect("body");
+            let _ = super::gzip_one(&body);
+            let t = Instant::now();
+            let mut sz = 0;
+            for _ in 0..n {
+                sz = super::gzip_one(&body).unwrap().len();
+            }
+            eprintln!("{name} one: {:?}/iter, {} -> {sz}", t.elapsed() / n as u32, body.len());
+            let t = Instant::now();
+            for _ in 0..n {
+                sz = gzip_parts(&body, Some(&pool)).unwrap().len();
+            }
+            eprintln!("{name} par2: {:?}/iter -> {sz}", t.elapsed() / n as u32);
+            let t = Instant::now();
+            let mut c = flate2::Crc::new();
+            for _ in 0..n {
+                c.update(&body);
+            }
+            eprintln!("{name} crc: {:?}/iter", t.elapsed() / n as u32);
+            let mut c = flate2::Compress::new(flate2::Compression::fast(), false);
+            let t = Instant::now();
+            for _ in 0..n {
+                c.reset();
+            }
+            eprintln!("{name} reset: {:?}/iter", t.elapsed() / n as u32);
+        }
+    }
 }
