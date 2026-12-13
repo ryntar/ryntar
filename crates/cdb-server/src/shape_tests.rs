@@ -515,6 +515,11 @@ fn stats_percentiles_and_cardinality_equal_the_row_by_row_collectors() {
             "madd": {"median_absolute_deviation": {"field": "cost_usd", "compression": 50}},
             "c": {"cardinality": {"field": "top_doc"}},
             "cm": {"cardinality": {"field": "model"}},
+            "cl": {"cardinality": {"field": "latency_ms"}},
+            "cl6": {"cardinality": {"field": "latency_ms", "precision_threshold": 10}},
+            "cd": {"cardinality": {"field": "cost_usd"}},
+            "cd6": {"cardinality": {"field": "cost_usd", "precision_threshold": 10}},
+            "ck6": {"cardinality": {"field": "top_doc", "precision_threshold": 1}},
             "sum": {"sum": {"field": "cost_usd"}},
             "st": {"stats": {"field": "cost_usd"}},
         });

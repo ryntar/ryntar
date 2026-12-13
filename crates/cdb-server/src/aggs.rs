@@ -2878,6 +2878,14 @@ impl Card {
         self.add_hash(precision, crate::hll::mix64(bits));
     }
 
+    /// The hashes of a sketch (of the same precision).
+    pub fn add_sketch(&mut self, sk: Box<crate::hll::Sketch>) {
+        match &mut self.hll {
+            Some(a) => a.merge(*sk),
+            None => self.hll = Some(sk),
+        }
+    }
+
     pub fn merge(&mut self, o: Card) {
         self.keys.extend(o.keys);
         match (&mut self.hll, o.hll) {
