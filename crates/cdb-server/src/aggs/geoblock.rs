@@ -257,6 +257,13 @@ pub(super) fn run(mut p: Planned, d: &AggDef, s: &mut St, docs: &RoaringBitmap) 
             cov(0);
             let op = *op;
             p.dense_for(docs)?;
+            if op == NumsOp::GeoCentroid {
+                if let (Some(lat), Some(lon)) = (exact_total(acc[0], acc[1]), exact_total(acc[2], acc[3])) {
+                    cov(4);
+                    centroid_exact(&p, docs, acc, lat, lon)?;
+                    return Ok(());
+                }
+            }
             if let (Some((a, b)), None, NumsOp::GeoCentroid) = (&p.dense, &p.more, op) {
                 if let (Dv::F { vals: la, valid: None }, Dv::F { vals: lo, valid: None }) = (&**a, &**b) {
                     if la.len() >= p.seg.rows as usize && lo.len() >= p.seg.rows as usize {
@@ -447,6 +454,47 @@ fn centroid_sums(acc: &mut [f64], pts: &[(f64, f64)]) {
     acc[4] += pts.len() as f64;
     acc[5] = acc[5].max(0.0);
     acc[6] += pts.len() as f64;
+}
+
+/// The `geo_centroid` of the rows `docs` from a state whose sums are exact (`lat`, `lon`: their totals in units
+/// of 2⁻³⁰, see [`exact_total`]): every point's quantized coordinates are `enc_lat · 45` and `enc_lon · 90` such
+/// units, and every addition keeps the sums exact (totals far below 2⁶⁰), so the state the additions one by one
+/// leave is that of the integer total, whatever the order. The rows are summed in parallel parts.
+fn centroid_exact(p: &Planned, docs: &RoaringBitmap, acc: &mut [f64], lat: i128, lon: i128) -> EsResult<()> {
+    let (mut ya, mut xa, mut n) = (0i128, 0i128, 0u64);
+    by_tasks(
+        p,
+        docs,
+        |rows| {
+            let (mut ya, mut xa, mut n) = (0i128, 0i128, 0u64);
+            rows_in(p, docs, rows, |row, first| {
+                if let Some((a, b)) = first {
+                    ya += crate::geo::enc_lat(a) as i128;
+                    xa += crate::geo::enc_lon(b) as i128;
+                    n += 1;
+                }
+                more_of(p, row, |a, b| {
+                    ya += crate::geo::enc_lat(a) as i128;
+                    xa += crate::geo::enc_lon(b) as i128;
+                    n += 1;
+                });
+            })?;
+            Ok((ya, xa, n))
+        },
+        |(a, b, k)| {
+            ya += a;
+            xa += b;
+            n += k;
+        },
+    )?;
+    if n > 0 {
+        set_total(&mut acc[0..2], lat + ya * 45);
+        set_total(&mut acc[2..4], lon + xa * 90);
+        acc[4] += n as f64;
+        acc[5] = acc[5].max(0.0);
+        acc[6] += n as f64;
+    }
+    Ok(())
 }
 
 /// Quantized coordinates are whole multiples of 2⁻³⁰ degrees (`k · 180 / 2³²`, `k · 360 / 2³²`).
