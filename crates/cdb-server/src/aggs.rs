@@ -3879,7 +3879,9 @@ fn fast_inner<I: Iterator<Item = u32> + Clone>(d: &AggDef, p: &mut Prep, s: &mut
             // a column without gaps: the values of the rows read straight, without the variant and validity
             // checks of `NumCol::get` per row (the same values in the same order)
             match col {
-                NumCol::I(vals, None) => dg.add_all(all_rows.filter_map(|row| vals.get(row as usize).map(|&v| v as f64))),
+                NumCol::I(vals, None) => {
+                    dg.add_all(all_rows.filter_map(|row| vals.get(row as usize).map(|&v| v as f64)))
+                }
                 NumCol::F(vals, None) => dg.add_all(all_rows.filter_map(|row| vals.get(row as usize).copied())),
                 _ => dg.add_all(all_rows.filter_map(|row| col.get(row as usize))),
             }
