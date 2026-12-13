@@ -998,6 +998,18 @@ impl DocScorer for SparseScorer<'_> {
     }
 }
 
+/// The bound of a `dis_max` with `tie` 0 whose parts score at most `m` (finite, `>= 0`) and `boost >= 0`: a row
+/// scores `(m' + (s - m') * 0) * boost = m' * boost` with `m' <= m`, so `m * boost` in `f32` bounds it exactly
+/// (the product rounds monotonically). Infinite when that product is not a number.
+fn dis_max_bound0(m: f32, boost: f32) -> f32 {
+    let b = m * boost;
+    if b.is_nan() {
+        f32::INFINITY
+    } else {
+        b
+    }
+}
+
 /// `dis_max` (`eval` of `Q::DisMax`): per row the maximum `m` of the parts' scores (from 0) and their `f32` sum
 /// `s`, both over the parts on the row in clause order; score `(m + (s - m) * tie) * boost`.
 struct DisMaxScorer<'a> {
@@ -1020,8 +1032,10 @@ impl<'a> DisMaxScorer<'a> {
             m = m.max(x as f64);
             sum += x as f64;
         }
-        // m·(1 − tie) + s·tie grows with m and s; the factor covers the rounding of the f32 sum of the parts
-        let bound = if safe {
+        let bound = if safe && tie == 0.0 {
+            dis_max_bound0(m as f32, boost)
+        } else if safe {
+            // m·(1 − tie) + s·tie grows with m and s; the factor covers the rounding of the f32 sum of the parts
             ((m * (1.0 - tie as f64) + sum * tie as f64) * boost as f64 * (1.0 + 1e-5 * (ps.len() as f64 + 2.0))
                 + 1e-30) as f32
         } else {
@@ -1960,6 +1974,18 @@ fn seg_bound(ctx: &ShardCtx, st: &SegState, n: &Node) -> EsResult<Option<f32>> {
                 Some(b)
             }
         }
+        Node::Const(q) => known_const(ctx, q),
+        // (as `DisMaxScorer::new` with `tie` 0: the best part's bound times `boost`)
+        Node::DisMax { parts, tie, boost } if *tie == 0.0 && *boost >= 0.0 => {
+            let mut m = 0f32;
+            for p in parts {
+                match seg_bound(ctx, st, p)? {
+                    Some(x) if x.is_finite() && x >= 0.0 => m = m.max(x),
+                    _ => return Ok(None),
+                }
+            }
+            Some(dis_max_bound0(m, *boost))
+        }
         _ => None,
     })
 }
@@ -2266,6 +2292,36 @@ mod tests {
             assert_eq!(old.0, 200, "{body}\n{}", old.1);
             assert_same(&old, &new).unwrap_or_else(|d| panic!("{body}\n{d}"));
             assert_eq!(new.1["hits"]["total"]["relation"], json!("gte"), "{}", new.1);
+        }
+        assert!(SEGS_SKIPPED.load(Relaxed) > skipped, "no segment left out");
+    }
+
+    /// A `dis_max` without a tie breaker (`query_string` of a pattern over several fields): its bound is the best
+    /// part's bound times the boost, so once the total is counted and the page is full the later segments are
+    /// left out and a segment's scan stops; the response is the legacy one, also with a tie breaker and with
+    /// scored parts.
+    #[test]
+    fn dis_max_without_tie_leaves_segments_out() {
+        let s = places();
+        let skipped = SEGS_SKIPPED.load(Relaxed);
+        for q in [
+            json!({"query_string": {"query": "*an*", "fields": ["name", "alt"]}}),
+            json!({"query_string": {"query": "*e*", "fields": ["name^2", "alt"]}}),
+            json!({"dis_max": {"queries": [{"wildcard": {"name": "s*"}}, {"prefix": {"alt": {"value": "geo", "boost": 2}}}],
+                "boost": 1.5}}),
+            json!({"dis_max": {"queries": [{"wildcard": {"name": "s*"}}, {"prefix": {"alt": "geo"}}],
+                "tie_breaker": 0.5}}),
+            json!({"dis_max": {"queries": [{"match": {"name": "san"}}, {"prefix": {"alt": "geo"}}]}}),
+        ] {
+            for (size, tth) in [(10, json!(null)), (3, json!(5)), (2, json!(20)), (25, json!(true))] {
+                let mut body = json!({"query": q, "size": size});
+                if !tth.is_null() {
+                    body["track_total_hits"] = tth;
+                }
+                let (old, new) = run_both_at(&s, "/pl/_search", &body);
+                assert_eq!(old.0, 200, "{body}\n{}", old.1);
+                assert_same(&old, &new).unwrap_or_else(|d| panic!("{body}\n{d}"));
+            }
         }
         assert!(SEGS_SKIPPED.load(Relaxed) > skipped, "no segment left out");
     }
