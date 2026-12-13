@@ -630,8 +630,20 @@ mod distance_tests {
     /// values that are not coordinates.
     #[test]
     fn encodings_match_the_division() {
-        let old_lat = |x: f64| if x >= 90.0 { i32::MAX as i64 } else { (x / LAT_DECODE).floor() as i64 };
-        let old_lon = |x: f64| if x >= 180.0 { i32::MAX as i64 } else { (x / LON_DECODE).floor() as i64 };
+        let old_lat = |x: f64| {
+            if x >= 90.0 {
+                i32::MAX as i64
+            } else {
+                (x / LAT_DECODE).floor() as i64
+            }
+        };
+        let old_lon = |x: f64| {
+            if x >= 180.0 {
+                i32::MAX as i64
+            } else {
+                (x / LON_DECODE).floor() as i64
+            }
+        };
         let check = |x: f64| {
             assert_eq!(enc_lat(x), old_lat(x), "lat {x:e} ({:#x})", x.to_bits());
             assert_eq!(enc_lon(x), old_lon(x), "lon {x:e} ({:#x})", x.to_bits());

@@ -87,7 +87,7 @@ impl DistDef {
     }
 
     /// [`DistDef::distance`] with what depends on the origin alone computed once (the same bits).
-    pub(super) fn from_origin(&self) -> DistFrom<'_> {
+    pub(super) fn origin_terms(&self) -> DistFrom<'_> {
         DistFrom {
             def: self,
             sloppy: geo::SloppyFrom::new(self.lat, self.lon),
@@ -95,7 +95,7 @@ impl DistDef {
     }
 }
 
-/// See [`DistDef::from_origin`].
+/// See [`DistDef::origin_terms`].
 pub(super) struct DistFrom<'a> {
     def: &'a DistDef,
     sloppy: geo::SloppyFrom,

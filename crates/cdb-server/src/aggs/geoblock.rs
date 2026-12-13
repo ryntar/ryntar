@@ -340,7 +340,7 @@ pub(super) fn run(mut p: Planned, d: &AggDef, s: &mut St, docs: &RoaringBitmap) 
             };
             cov(2);
             let near = Near::new(def);
-            let dist = def.from_origin();
+            let dist = def.origin_terms();
             let mut counts = vec![0u64; def.ranges.len()];
             p.dense_for(docs)?;
             by_tasks(
@@ -732,7 +732,11 @@ mod tests {
                 centroid_dense(&mut one, &la, &lo, &docs);
                 reference(&mut two, &la, &lo, &docs);
                 for i in 0..7 {
-                    assert_eq!(one[i].to_bits(), two[i].to_bits(), "case {case} slot {i}: {one:?} {two:?}");
+                    assert_eq!(
+                        one[i].to_bits(),
+                        two[i].to_bits(),
+                        "case {case} slot {i}: {one:?} {two:?}"
+                    );
                 }
             }
         }
@@ -740,7 +744,7 @@ mod tests {
 
     /// The distance from the origin's precomputed terms is the definition's distance, bit for bit.
     #[test]
-    fn distance_from_origin_matches_the_definition() {
+    fn distance_origin_terms_matches_the_definition() {
         let mut x = 0x5851_f42d_4c95_7f2du64;
         let mut next = move || {
             x ^= x << 13;
@@ -748,14 +752,22 @@ mod tests {
             x ^= x << 17;
             (x >> 11) as f64 / (1u64 << 53) as f64
         };
-        for (origin, kind) in [("55.0, 7.0", "arc"), ("-33.9, 151.2", "arc"), ("52.37, 4.8951", "plane")] {
+        for (origin, kind) in [
+            ("55.0, 7.0", "arc"),
+            ("-33.9, 151.2", "arc"),
+            ("52.37, 4.8951", "plane"),
+        ] {
             let v = serde_json::json!({"field": "location", "origin": origin, "unit": "km", "distance_type": kind,
                 "ranges": [{"to": 100}]});
             let def = super::super::geoagg::DistDef::parse("d", &v).unwrap();
-            let from = def.from_origin();
+            let from = def.origin_terms();
             for _ in 0..100_000 {
                 let (a, b) = crate::geo::quantize(next() * 180.0 - 90.0, next() * 360.0 - 180.0);
-                assert_eq!(from.distance(a, b).to_bits(), def.distance(a, b).to_bits(), "{origin} {a} {b}");
+                assert_eq!(
+                    from.distance(a, b).to_bits(),
+                    def.distance(a, b).to_bits(),
+                    "{origin} {a} {b}"
+                );
             }
         }
     }
