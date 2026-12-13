@@ -653,24 +653,49 @@ fn gzip_parallel(body: &[u8]) -> Option<Vec<u8>> {
     gzip_parts(body, GZIP_POOL.get().map(|p| &**p))
 }
 
-/// Raw deflate compressors kept for reuse. `Compress::new` allocates about 320 KB of state and zeroes most of
-/// it, more than the compression of a page of ten hits costs; a reset clears only the hash heads.
+/// Raw deflate compressors kept for reuse, reset. `Compress::new` allocates about 320 KB of state and zeroes
+/// most of it, more than the compression of a page of ten hits costs; a reset clears only the hash heads (128 KB).
 static DEFLATERS: Mutex<Vec<flate2::Compress>> = Mutex::new(Vec::new());
-/// Compressors kept at most (one per part being compressed at once).
+/// Compressors used since their reset: a response puts back those it used, and resets them once it is written
+/// ([`reset_used_deflaters`]), so that it does not wait for the reset.
+static USED_DEFLATERS: Mutex<Vec<flate2::Compress>> = Mutex::new(Vec::new());
+/// Compressors kept at most in each list (one per part being compressed at once).
 const DEFLATERS_KEPT: usize = 32;
 
-/// Runs `f` with a reset compressor (fast level, raw deflate) from [`DEFLATERS`], or a new one.
+/// Runs `f` with a reset compressor (fast level, raw deflate): a kept one, a used one reset here, or a new one.
 fn with_deflater<R>(f: impl FnOnce(&mut flate2::Compress) -> R) -> R {
     let kept = DEFLATERS.lock().ok().and_then(|mut v| v.pop());
-    let mut c = kept.unwrap_or_else(|| flate2::Compress::new(flate2::Compression::fast(), false));
+    let mut c = match kept {
+        Some(c) => c,
+        None => match USED_DEFLATERS.lock().ok().and_then(|mut v| v.pop()) {
+            Some(mut c) => {
+                c.reset();
+                c
+            }
+            None => flate2::Compress::new(flate2::Compression::fast(), false),
+        },
+    };
     let r = f(&mut c);
-    c.reset();
-    if let Ok(mut v) = DEFLATERS.lock() {
+    if let Ok(mut v) = USED_DEFLATERS.lock() {
         if v.len() < DEFLATERS_KEPT {
             v.push(c);
         }
     }
     r
+}
+
+/// Resets the used compressors and keeps them (after a response is written).
+fn reset_used_deflaters() {
+    loop {
+        let Some(mut c) = USED_DEFLATERS.lock().ok().and_then(|mut v| v.pop()) else {
+            return;
+        };
+        c.reset();
+        match DEFLATERS.lock() {
+            Ok(mut v) if v.len() < DEFLATERS_KEPT => v.push(c),
+            _ => return,
+        }
+    }
 }
 
 /// `data` as a raw deflate stream (`last`: final, else ended by a sync flush), with its CRC. `None`: failed.
@@ -792,6 +817,21 @@ fn gzip_member(parts: Vec<(Vec<u8>, flate2::Crc)>, len: usize) -> Vec<u8> {
 }
 
 fn write_response(
+    w: &mut TcpStream,
+    req_method: &str,
+    accept_gzip: bool,
+    compat: Option<&str>,
+    resp: Response,
+    keep_alive: bool,
+) -> std::io::Result<()> {
+    let r = write_framed(w, req_method, accept_gzip, compat, resp, keep_alive);
+    // (once the response is out and reported: the client does not wait for the reset)
+    reset_used_deflaters();
+    r
+}
+
+/// [`write_response`] up to the last byte written.
+fn write_framed(
     w: &mut TcpStream,
     req_method: &str,
     accept_gzip: bool,
@@ -1344,6 +1384,39 @@ mod gzip_tests {
                     .read_to_end(&mut back)
                     .expect("valid gzip");
                 assert_eq!(back, body, "round {round}");
+            }
+        }
+    }
+
+    /// Compressors put back unreset ([`super::reset_used_deflaters`] not called, called between some bodies)
+    /// are reset before their next use: every body decompresses to itself, and to the bytes a fresh compressor
+    /// gives.
+    #[test]
+    fn used_compressors_are_reset_before_reuse() {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().expect("pool");
+        for round in 0..40usize {
+            let len = [700usize, 9000, 90_000, 260_000][round % 4] + 3 * round;
+            let body: Vec<u8> = (0..len).map(|i| (i * 31 % 239) as u8 ^ (round as u8)).collect();
+            let fresh = {
+                let mut c = flate2::Compress::new(flate2::Compression::fast(), false);
+                let mut out = Vec::with_capacity(len + 1024);
+                c.compress_vec(&body, &mut out, flate2::FlushCompress::Finish)
+                    .expect("deflate");
+                out
+            };
+            let one = super::gzip_one(&body).expect("compressed");
+            // (the deflate stream of one part: between the 10-byte header and the 8-byte trailer)
+            assert_eq!(&one[10..one.len() - 8], &fresh[..], "round {round}");
+            let par = gzip_parts(&body, Some(&pool)).expect("compressed");
+            for gz in [one, par] {
+                let mut back = Vec::new();
+                flate2::read::GzDecoder::new(&gz[..])
+                    .read_to_end(&mut back)
+                    .expect("valid gzip");
+                assert_eq!(back, body, "round {round}");
+            }
+            if round % 3 == 0 {
+                super::reset_used_deflaters();
             }
         }
     }
