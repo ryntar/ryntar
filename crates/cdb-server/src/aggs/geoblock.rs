@@ -35,13 +35,18 @@ const DENSE: u64 = 32;
 impl Planned {
     /// Reads the points from the decoded columns when the matches `docs` are many.
     fn dense_for(&mut self, docs: &RoaringBitmap) -> EsResult<()> {
+        self.dense_if(docs.len() * DENSE >= self.seg.rows as u64)
+    }
+
+    /// The decoded columns when the cache holds them, else (`build`) decoded into the cache.
+    fn dense_if(&mut self, build: bool) -> EsResult<()> {
         if self.lat.is_none() || self.lon.is_none() {
             return Ok(());
         }
-        let (a, b) = if docs.len() * DENSE >= self.seg.rows as u64 {
+        let (a, b) = if build {
             (self.seg.dv(self.col)?, self.seg.dv(self.col + 1)?)
         } else {
-            // few matches: the decoded columns only when they are at hand (the key `Seg::dv` caches them by)
+            // the decoded columns only when they are at hand (the key `Seg::dv` caches them by)
             let cached = |col: u32| crate::index::STRUCTS.get::<Dv>((self.seg.reader.file_id(), 10, col));
             match (cached(self.col), cached(self.col + 1)) {
                 (Some(a), Some(b)) => (a, b),
@@ -256,14 +261,17 @@ pub(super) fn run(mut p: Planned, d: &AggDef, s: &mut St, docs: &RoaringBitmap) 
         (What::Nums(op), _, St::Nums(acc)) => {
             cov(0);
             let op = *op;
-            p.dense_for(docs)?;
             if op == NumsOp::GeoCentroid {
                 if let (Some(lat), Some(lon)) = (exact_total(acc[0], acc[1]), exact_total(acc[2], acc[3])) {
                     cov(4);
+                    // (one pass over the rows: the blocks are decoded in the parallel parts instead of the
+                    // whole columns into the cache, where those of a large field push each other out)
+                    p.dense_if(false)?;
                     centroid_exact(&p, docs, acc, lat, lon)?;
                     return Ok(());
                 }
             }
+            p.dense_for(docs)?;
             if let (Some((a, b)), None, NumsOp::GeoCentroid) = (&p.dense, &p.more, op) {
                 if let (Dv::F { vals: la, valid: None }, Dv::F { vals: lo, valid: None }) = (&**a, &**b) {
                     if la.len() >= p.seg.rows as usize && lo.len() >= p.seg.rows as usize {
