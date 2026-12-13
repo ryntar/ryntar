@@ -479,11 +479,18 @@ mod tests {
                 a.add_ints(&vals);
                 b.add_all(vals.iter().map(|&v| v as f64));
                 assert_eq!(bits(&a), bits(&b), "case {case}");
-                assert_eq!(a.vals.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), b.vals.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+                assert_eq!(
+                    a.vals.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    b.vals.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                );
                 assert_eq!((a.min.to_bits(), a.max.to_bits()), (b.min.to_bits(), b.max.to_bits()));
             }
             for q in [0.0, 0.01, 0.5, 0.99, 1.0] {
-                assert_eq!(a.quantile(q).map(f64::to_bits), b.quantile(q).map(f64::to_bits), "case {case}, {q}");
+                assert_eq!(
+                    a.quantile(q).map(f64::to_bits),
+                    b.quantile(q).map(f64::to_bits),
+                    "case {case}, {q}"
+                );
             }
         }
     }

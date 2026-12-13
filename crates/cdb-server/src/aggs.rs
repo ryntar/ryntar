@@ -3831,13 +3831,7 @@ fn fast_collect(d: &AggDef, p: &mut Prep, s: &mut St, docs: &RoaringBitmap, rows
 }
 
 /// `full`: the rows are all rows of the segment, `0..full`.
-fn fast_inner<I: Iterator<Item = u32> + Clone>(
-    d: &AggDef,
-    p: &mut Prep,
-    s: &mut St,
-    it: I,
-    full: Option<u32>,
-) -> bool {
+fn fast_inner<I: Iterator<Item = u32> + Clone>(d: &AggDef, p: &mut Prep, s: &mut St, it: I, full: Option<u32>) -> bool {
     let all_rows = it.clone();
     let mut it = Some(it);
     let mut rows_of = || it.take().into_iter().flatten();
