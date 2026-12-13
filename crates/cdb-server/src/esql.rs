@@ -968,37 +968,9 @@ impl V {
 
 /// Java's `Double.toString`.
 pub fn jd(d: f64) -> String {
-    if d.is_nan() {
-        return "NaN".into();
-    }
-    if d.is_infinite() {
-        return if d > 0.0 { "Infinity".into() } else { "-Infinity".into() };
-    }
-    if d == 0.0 {
-        return if d.is_sign_negative() {
-            "-0.0".into()
-        } else {
-            "0.0".into()
-        };
-    }
-    let a = d.abs();
-    if (1e-3..1e7).contains(&a) {
-        let s = format!("{d}");
-        if s.contains('.') {
-            s
-        } else {
-            s + ".0"
-        }
-    } else {
-        let s = format!("{d:e}");
-        let (m, e) = s.split_once('e').unwrap_or((&s, "0"));
-        let m = if m.contains('.') {
-            m.to_string()
-        } else {
-            format!("{m}.0")
-        };
-        format!("{m}E{e}")
-    }
+    let mut s = String::with_capacity(24);
+    crate::util_fmt::java_double(d, &mut s);
+    s
 }
 
 fn quantized(lat: f64, lon: f64) -> (f64, f64) {

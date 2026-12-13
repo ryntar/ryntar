@@ -4543,7 +4543,7 @@ impl std::io::Write for StrOut<'_> {
 
 /// `v` printed by serde_json into `out` (as `util::to_json_bytes` prints a scalar or an array of scalars).
 fn put_json<T: serde::Serialize + ?Sized>(out: &mut String, v: &T) -> EsResult<()> {
-    serde_json::to_writer(StrOut(out), v).map_err(|e| EsError::new(500, "exception", e.to_string()))
+    crate::util_fmt::to_writer(StrOut(out), v).map_err(|e| EsError::new(500, "exception", e.to_string()))
 }
 
 /// [`fetch_serialized`] for consecutive hits of a page, in order: the hit [`fetch_part`] builds, written out.

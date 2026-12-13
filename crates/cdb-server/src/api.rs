@@ -265,7 +265,7 @@ impl Server {
             let trace = crate::obs::current();
             let _t = crate::obs::timer(&trace, 0, "filter_path", || J::Null);
             if let Ok(v) = serde_json::from_slice::<J>(&resp.body) {
-                resp.body = serde_json::to_vec(&filter_path(v, fp)).unwrap_or_default();
+                resp.body = util::to_json_bytes(&filter_path(v, fp));
             }
         }
         cdb_common::metrics::METRICS.queries_total.inc();
@@ -3495,6 +3495,61 @@ mod server_tests {
         let got = crate::ingest::apply(&s, None, "tpl-alias", None, br#"{"n":3}"#).unwrap();
         assert!(!matches!(got, crate::ingest::Ingested::Unchanged));
         assert_eq!(call(&s, "POST", "/tpl-alias/_doc", r#"{"n":3}"#).0, 400);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The response text of a request (`call` parses it: number formats do not show there).
+    fn call_text(s: &Server, method: &str, path_q: &str, body: &str) -> (u16, String) {
+        let (path, q) = path_q.split_once('?').unwrap_or((path_q, ""));
+        let query = q
+            .split('&')
+            .filter(|x| !x.is_empty())
+            .map(|kv| match kv.split_once('=') {
+                Some((k, v)) => (k.to_string(), v.to_string()),
+                None => (kv.to_string(), String::new()),
+            })
+            .collect();
+        let req = Request {
+            method: method.into(),
+            path: path.into(),
+            query,
+            headers: vec![],
+            body: body.as_bytes().to_vec(),
+        };
+        let r = s.handle(&req);
+        (r.status, String::from_utf8(r.body).unwrap())
+    }
+
+    /// Doubles in a response are printed as Java's `Double.toString` prints them, the way Elasticsearch writes
+    /// them (ES 9.5.7 on geonames: `"sum":1.314331886E9`, `"max":1.9274244E7`): in aggregations, in the sort
+    /// values of serialized hits and after `filter_path`. A stored `_source` keeps its own text.
+    #[test]
+    fn doubles_printed_as_java() {
+        let (s, dir) = server();
+        let m = r#"{"settings":{"number_of_shards":1},"mappings":{"properties":{"p":{"type":"double"}}}}"#;
+        assert_eq!(call(&s, "PUT", "/dbl", m).0, 200);
+        for (id, doc) in [
+            ("a", r#"{"p":19274244}"#),
+            ("b", r#"{"p":0.0005}"#),
+            ("c", r#"{"p":12.5}"#),
+        ] {
+            assert_eq!(call(&s, "PUT", &format!("/dbl/_doc/{id}"), doc).0, 201);
+        }
+        assert_eq!(call(&s, "POST", "/dbl/_refresh", "").0, 200);
+        let q = r#"{"size":2,"sort":[{"p":"desc"}],"aggs":{"st":{"stats":{"field":"p"}}}}"#;
+        let (st, text) = call_text(&s, "POST", "/dbl/_search", q);
+        assert_eq!(st, 200, "{text}");
+        assert!(
+            text.contains(r#""aggregations":{"st":{"count":3,"min":5.0E-4,"max":1.9274244E7,"avg":6424752.166833334,"sum":1.92742565005E7}}"#),
+            "{text}"
+        );
+        assert!(
+            text.contains(r#""_source":{"p":19274244},"sort":[1.9274244E7]"#),
+            "{text}"
+        );
+        assert!(text.contains(r#""sort":[12.5]"#), "{text}");
+        let (_, text) = call_text(&s, "POST", "/dbl/_search?filter_path=aggregations.st.max", q);
+        assert_eq!(text, r#"{"aggregations":{"st":{"max":1.9274244E7}}}"#);
         let _ = std::fs::remove_dir_all(dir);
     }
 

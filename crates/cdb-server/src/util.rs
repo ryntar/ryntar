@@ -223,7 +223,7 @@ pub fn raw_mark() -> &'static str {
     &MARK
 }
 
-/// Response serialization: like serde_json, but a string carrying the [`raw_mark`] marker under the `_source` key
+/// Response serialization: like serde_json (with the doubles of `util_fmt::java_double`), but a string carrying the [`raw_mark`] marker under the `_source` key
 /// (a stored document) or as an element of an array (a hit serialized by `search::fetch_serialized`) is
 /// inserted as the bytes after the marker.
 pub fn to_json_bytes(v: &serde_json::Value) -> Vec<u8> {
@@ -266,8 +266,9 @@ pub fn to_json_bytes(v: &serde_json::Value) -> Vec<u8> {
                 }
                 out.push(b']');
             }
+            // (a double as Elasticsearch prints it: `1.0E7`, not `10000000.0`)
             other => {
-                let _ = serde_json::to_writer(&mut *out, other);
+                let _ = crate::util_fmt::to_writer(&mut *out, other);
             }
         }
     }
