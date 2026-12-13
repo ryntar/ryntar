@@ -632,9 +632,10 @@ pub fn compile_pure(ctx: &ShardCtx, q: &Q) -> bool {
             .chain(should)
             .chain(must_not)
             .all(|q| compile_pure(ctx, q)),
-        // multi-term queries over a keyword or text field: the dictionary of the segment and its rows are read,
-        // nothing is converted per segment (the pattern is built when the request is parsed)
-        Q::Prefix { field, .. } | Q::MultiTerm { field, .. } => keyword_plain(ctx, field) || text_plain(ctx, field),
+        // a prefix over a keyword or text field: a range of the segment's dictionary and its rows, nothing
+        // converted per segment. Not `wildcard` / `regexp`: their walk of every dictionary costs the same
+        // whether the windows stop early or not, and runs better with all segments compiled in parallel.
+        Q::Prefix { field, .. } => keyword_plain(ctx, field) || text_plain(ctx, field),
         // (the expansion is built once per shard, before any segment is read: `ShardCtx::build_check`)
         Q::QueryString { ast, opts } => ctx.query_string(ast, opts).is_ok_and(|q| compile_pure(ctx, &q)),
         _ => false,
