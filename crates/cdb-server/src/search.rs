@@ -1958,6 +1958,10 @@ pub(crate) fn seg_map_for<T: Send>(
     out
 }
 
+/// Tests: segments row windows left uncompiled (`run_shard`).
+#[cfg(test)]
+pub(crate) static WINDOW_STOPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Execute the query on a single shard.
 pub fn run_shard(
     t: &Target,
@@ -2132,8 +2136,27 @@ pub fn run_shard(
         Some(exec::compile(&ctx, &req.query, st, true))
     };
     let work = Work::of(&req.query);
+    // a request that may run in row windows over a query whose compile fails alike on every segment: the
+    // segments are compiled as the windows reach them (a batch in parallel when compiling is slow), and the
+    // ones after the last segment that still gives hits or counts are not compiled at all
+    let lazy = on_clauses
+        && plain
+        && agg.is_none()
+        && req.rescore.is_empty()
+        && req.collapse.is_none()
+        && after.is_none()
+        && exec::compile_pure(&ctx, &req.query)
+        && req.post_filter.as_ref().is_none_or(|p| exec::compile_pure(&ctx, p));
+    let mut lazy_par = false;
     let mut clauses: Vec<Option<EsResult<Box<dyn exec::Clause>>>> = match (on_clauses, plain) {
         (false, _) => Vec::new(),
+        (true, true) if lazy => {
+            let mut v: Vec<_> = (0..segs.len()).map(|_| None).collect();
+            let t0 = Instant::now();
+            v[0] = compile_seg(&segs[0]);
+            lazy_par = segs.len() > 1 && par_estimate(t0.elapsed(), segs[0].seg.rows as u64, &segs[1..]) > PAR_MIN;
+            v
+        }
         (true, true) => {
             let mut v: Vec<_> = seg_map_for(segs, work, |_, st| compile_seg(st))
                 .into_iter()
@@ -2213,13 +2236,43 @@ pub fn run_shard(
         && req.collapse.is_none()
         && after.is_none()
         && ((k == 0 && !need_scores) || (k > 0 && (doc_order || uniform) && cursor_ok));
+    if lazy && !windowed && plain && segs.len() > 1 {
+        // (compiled as before: all segments, in parallel when worth it; the first one is there already)
+        let rest = seg_map_for(&segs[1..], work, |_, st| compile_seg(st));
+        for (i, c) in rest.into_iter().enumerate() {
+            clauses[i + 1] = c.flatten();
+        }
+    }
     if windowed {
         use exec::window::{Count, Matches};
         // the score of every hit (a `_doc` order has none)
         let v = uniform_v.filter(|_| uniform);
         let mut seen_any = false;
         for (si, st) in segs.iter().enumerate() {
+            let count = match req.track_total {
+                None => Count::Skip,
+                Some(u64::MAX) => Count::Exact,
+                Some(l) if total <= l => Count::Upto(l - total),
+                Some(_) => Count::Skip,
+            };
+            let need = k.saturating_sub(cands.len());
+            let wanted = need > 0 || count != Count::Skip || (v.is_some() && !seen_any);
+            // (this and every later segment would only be compiled and dropped; the first one is always
+            // compiled: it reports the errors that every segment would give)
+            if lazy && !wanted && si > 0 {
+                #[cfg(test)]
+                WINDOW_STOPS.fetch_add((segs.len() - si) as u64, std::sync::atomic::Ordering::Relaxed);
+                break;
+            }
             let _t = crate::obs::timer(&trace, 2, "seg.window", || seg_attrs(st));
+            if lazy && lazy_par && clauses[si].is_none() {
+                use rayon::prelude::*;
+                let hi = (si + rayon::current_num_threads().max(1)).min(segs.len());
+                let done: Vec<_> = (si..hi).into_par_iter().map(|i| (i, compile_seg(&segs[i]))).collect();
+                for (i, c) in done {
+                    clauses[i] = c;
+                }
+            }
             let c = match clauses[si].take() {
                 Some(c) => c?,
                 None => exec::compile(&ctx, &req.query, st, true)?,
@@ -2228,19 +2281,12 @@ pub fn run_shard(
                 Some(q) => Some(exec::compile(&ctx, q, st, false)?),
                 None => None,
             };
-            let count = match req.track_total {
-                None => Count::Skip,
-                Some(u64::MAX) => Count::Exact,
-                Some(l) if total <= l => Count::Upto(l - total),
-                Some(_) => Count::Skip,
-            };
-            let need = k.saturating_sub(cands.len());
             let srcs = if k > 0 {
                 Some(key_sources(specs, &ctx, st)?)
             } else {
                 None
             };
-            if need > 0 || count != Count::Skip || (v.is_some() && !seen_any) {
+            if wanted {
                 let mut cs: Vec<&dyn exec::Clause> = vec![&*c];
                 if let Some(p) = &pf {
                     cs.push(&**p);

@@ -558,6 +558,49 @@ fn range_pred_cached(
     Ok(pred)
 }
 
+/// Whether compiling `q` on a segment can fail only the way it fails on every segment (a value the request
+/// cannot convert) or by reading the segment's files: queries of native leaves over keyword, numeric, date,
+/// boolean, ip and version columns, `_id`, and `bool`/`constant_score` of them. A shard may then leave out the
+/// segments whose clause it would compile only to drop it (`search::run_shard`, row windows), which changes no
+/// response. Conservative: `false` keeps every segment compiled.
+pub fn compile_pure(ctx: &ShardCtx, q: &Q) -> bool {
+    if ctx.scope.is_some() {
+        return false;
+    }
+    // a column a native leaf reads (or no field at all: nothing matches)
+    let native = |field: &str| {
+        !field.starts_with('_')
+            && ctx.mapping.get(field).is_none_or(|f| {
+                f.declared.as_deref() != Some("histogram")
+                    && (f.ty.is_keyword_column()
+                        || f.ty.is_numeric()
+                        || matches!(f.ty, FType::Date { .. } | FType::Boolean))
+            })
+    };
+    match q {
+        Q::Named { query, .. } => compile_pure(ctx, query),
+        Q::MatchAll(_) | Q::MatchNone | Q::Ids(_) => true,
+        Q::ConstantScore { filter, .. } => compile_pure(ctx, filter),
+        Q::Term { field, .. } | Q::Terms { field, .. } | Q::Range { field, .. } => native(field),
+        Q::Match { field, fuzz, .. } => {
+            matches!(fuzz, Fuzz::None | Fuzz::Fixed(0)) && native(field) && ctx.mapping.get(field).is_some()
+        }
+        Q::Bool {
+            must,
+            filter,
+            should,
+            must_not,
+            ..
+        } => must
+            .iter()
+            .chain(filter)
+            .chain(should)
+            .chain(must_not)
+            .all(|q| compile_pure(ctx, q)),
+        _ => false,
+    }
+}
+
 /// Whether `q`, compiled in query context, has a constant score on every segment (`compile` gives a clause with
 /// `const_score`): what decides that a scored request may take its scores from the clauses instead of the
 /// legacy evaluator. Conservative: `false` sends the request to the legacy scores.

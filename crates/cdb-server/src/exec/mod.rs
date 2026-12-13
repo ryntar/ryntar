@@ -88,7 +88,7 @@ pub mod window;
 
 pub(crate) use clause::TermsPred;
 #[allow(unused_imports)]
-pub use clause::{compile, const_shape, Clause, Est, KeyRange, Verifier, Within};
+pub use clause::{compile, compile_pure, const_shape, Clause, Est, KeyRange, Verifier, Within};
 pub(crate) use leaf_nested::scope_const;
 
 use crate::error::EsResult;
@@ -294,5 +294,97 @@ mod tests {
                 assert_eq!(new["hits"], old["hits"], "{path} {body}");
             }
         }
+    }
+    /// Row windows that stop compiling segments once no later segment can give hits or counts: random queries
+    /// of native leaves, sizes and `track_total_hits` limits over many small segments give the hits, totals and
+    /// max scores of the legacy executor (which reads every segment).
+    #[test]
+    fn windows_that_stop_early_equal_legacy() {
+        use crate::oracle::{http, server};
+        use serde_json::{json, Value as J};
+        let s = server();
+        let body = json!({"settings": {"number_of_shards": 2},
+            "mappings": {"properties": {"k": {"type": "keyword"}, "n": {"type": "long"}, "d": {"type": "double"}}}});
+        let (st, r) = http(&s, "PUT", "/we", body.to_string().as_bytes());
+        assert_eq!(st, 200, "{r}");
+        let mut x = 0x5DEE_CE66_Du64;
+        let mut rnd = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        for part in 0..12u64 {
+            let mut bulk = String::new();
+            for i in 0..(20 + rnd(60)) {
+                bulk.push_str("{\"index\":{}}\n");
+                let mut d = json!({"n": (part * 100 + i) % 37, "d": (i % 11) as f64 / 4.0});
+                if rnd(5) > 0 {
+                    d["k"] = json!(format!("k{}", rnd(30)));
+                }
+                bulk.push_str(&d.to_string());
+                bulk.push('\n');
+            }
+            let (st, r) = http(&s, "POST", "/we/_bulk?refresh=true", bulk.as_bytes());
+            assert_eq!(st, 200, "{r}");
+        }
+        let index = s.cat().write_index("we").expect("index").expect("index");
+        for sh in &index.shards {
+            assert!(sh.snapshot().segs.len() >= 3, "{}", sh.snapshot().segs.len());
+        }
+        let stops = || crate::search::WINDOW_STOPS.load(std::sync::atomic::Ordering::Relaxed);
+        let stops0 = stops();
+        let mut checked = 0;
+        for _ in 0..400 {
+            let leaf = |rnd: &mut dyn FnMut(u64) -> u64| -> J {
+                match rnd(5) {
+                    0 => json!({"term": {"k": format!("k{}", rnd(30))}}),
+                    1 => {
+                        let vs: Vec<String> = (0..rnd(90) + 1).map(|_| format!("k{}", rnd(40))).collect();
+                        json!({"terms": {"k": vs}})
+                    }
+                    2 => json!({"range": {"n": {"gte": rnd(37), "lt": rnd(40)}}}),
+                    3 => json!({"match": {"k": format!("k{}", rnd(30))}}),
+                    _ => json!({"match_all": {}}),
+                }
+            };
+            let q = match rnd(4) {
+                0 => leaf(&mut rnd),
+                1 => json!({"bool": {"filter": [leaf(&mut rnd)], "must_not": [leaf(&mut rnd)]}}),
+                2 => json!({"constant_score": {"filter": leaf(&mut rnd), "boost": 2.5}}),
+                _ => json!({"bool": {"must": [leaf(&mut rnd)], "filter": [leaf(&mut rnd)]}}),
+            };
+            let size = [0, 1, 3, 10, 50][rnd(5) as usize];
+            let mut b = json!({"query": q, "size": size});
+            match rnd(5) {
+                0 => b["track_total_hits"] = json!(false),
+                1 => b["track_total_hits"] = json!(true),
+                2 => b["track_total_hits"] = json!(rnd(120)),
+                3 => b["track_total_hits"] = json!(1),
+                _ => {}
+            }
+            if rnd(3) == 0 {
+                b["sort"] = json!(["_doc"]);
+            }
+            if rnd(4) == 0 {
+                b["post_filter"] = leaf(&mut rnd);
+            }
+            // values the field cannot take: the error of every segment, reported whatever is wanted
+            if rnd(15) == 0 {
+                b["query"] = json!({"bool": {"filter": [b["query"].clone(), {"range": {"n": {"gte": "abc"}}}]}});
+            }
+            let body = b.to_string();
+            let (st_new, new) = http(&s, "POST", "/we/_search", body.as_bytes());
+            let (st_old, old) = with_legacy(true, || http(&s, "POST", "/we/_search", body.as_bytes()));
+            assert_eq!(st_new, st_old, "{body}\n{new}\n{old}");
+            assert_eq!(new["hits"], old["hits"], "{body}");
+            checked += (st_new == 200) as u32;
+        }
+        assert!(checked > 250, "{checked}");
+        // nothing wanted at all: the first segment still reports the error every segment gives
+        let bad = json!({"query": {"range": {"n": {"gte": "abc"}}}, "size": 0, "track_total_hits": false});
+        let (st, r) = http(&s, "POST", "/we/_search", bad.to_string().as_bytes());
+        assert_eq!(st, 400, "{r}");
+        assert!(stops() > stops0, "no window stopped early");
     }
 }
