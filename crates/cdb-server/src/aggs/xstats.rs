@@ -980,7 +980,7 @@ fn java_hash_order(hashes: &[i32]) -> Vec<usize> {
 }
 
 /// `String.hashCode`.
-fn java_string_hash(s: &str) -> i32 {
+pub(super) fn java_string_hash(s: &str) -> i32 {
     s.encode_utf16()
         .fold(0i32, |h, c| h.wrapping_mul(31).wrapping_add(c as i32))
 }

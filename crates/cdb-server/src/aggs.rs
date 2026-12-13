@@ -2750,8 +2750,14 @@ pub enum St {
     Pct(crate::aggmath::Digest),
     Comp(CompMap),
     /// `multi_terms`: the buckets; once a shard has cut them, the documents of the buckets it left out and
-    /// its bound on the error of a count (`u64::MAX` — unknown)
-    MTerms(CompMap, u64, u64),
+    /// its bound on the error of a count (`u64::MAX` — unknown); after the reduce, the keys of the buckets merged
+    /// from two or more shards (kept only where their sub-aggregations need it: [`SubOrder`])
+    MTerms(
+        CompMap,
+        u64,
+        u64,
+        #[serde(skip)] rustc_hash::FxHashSet<Vec<Option<TKey>>>,
+    ),
     /// a few accumulators of a `Kind::Nums` metric
     Nums(Vec<f64>),
     Card(rustc_hash::FxHashSet<TKey>),
@@ -2762,6 +2768,10 @@ pub enum St {
         shard_size: usize,
         truncated_len: usize,
         pending: Vec<Vec<(TKey, Bucket)>>,
+        /// after the reduce, the keys of the buckets merged from two or more shards (kept only where their
+        /// sub-aggregations need it: [`SubOrder`])
+        #[serde(skip)]
+        merged: rustc_hash::FxHashSet<TKey>,
     },
     One(Box<Bucket>),
     /// the bucket of a `reverse_nested`, and the last row collected into it (segment, row): the objects of
@@ -2794,6 +2804,7 @@ fn new_state(d: &AggDef) -> St {
             shard_size: 0,
             truncated_len: 0,
             pending: Vec::new(),
+            merged: Default::default(),
         },
         Kind::Missing { .. } | Kind::Filter(_) | Kind::Nested { .. } => St::One(Box::new(Bucket {
             count: 0,
@@ -2836,7 +2847,7 @@ fn new_state(d: &AggDef) -> St {
         Kind::Histogram { .. } => St::Hist(BTreeMap::new(), Vec::new()),
         Kind::TopHits { .. } => St::Top(Vec::new(), 0),
         Kind::Composite { .. } | Kind::IpPrefix { .. } => St::Comp(CompMap::default()),
-        Kind::MultiTerms { .. } => St::MTerms(CompMap::default(), 0, 0),
+        Kind::MultiTerms { .. } => St::MTerms(CompMap::default(), 0, 0, Default::default()),
         Kind::Nums { op, .. } => St::Nums(op.start()),
         Kind::BucketScript { .. } | Kind::BucketSort { .. } | Kind::Pipe(_) => St::None,
         Kind::Global => St::One(Box::new(Bucket {
@@ -5373,7 +5384,7 @@ impl ShardAggs {
                             order,
                             ..
                         },
-                        St::MTerms(map, other, error),
+                        St::MTerms(map, other, error, _),
                     ) => {
                         let keep = shard_keep(order, *size, *shard_size);
                         let mut list: Vec<(Vec<Option<TKey>>, Bucket)> = std::mem::take(map).into_iter().collect();
@@ -5687,16 +5698,22 @@ fn merge_state(d: &AggDef, into: &mut St, from: St, plain: bool) {
                 }
             }
         }
-        (St::MTerms(a, other, error), St::MTerms(b, o2, e2)) => {
+        (St::MTerms(a, other, error, merged), St::MTerms(b, o2, e2, _)) => {
             *other += o2;
             *error = if *error == u64::MAX || e2 == u64::MAX {
                 u64::MAX
             } else {
                 *error + e2
             };
+            let mark = orders_subs(&d.subs);
             for (k, bucket) in b {
                 match a.get_mut(&k) {
-                    Some(mine) => merge_bucket(&d.subs, mine, bucket, true),
+                    Some(mine) => {
+                        merge_bucket(&d.subs, mine, bucket, true);
+                        if mark {
+                            merged.insert(k);
+                        }
+                    }
                     None => {
                         a.insert(k, bucket);
                     }
@@ -5859,7 +5876,12 @@ fn heap_merge<K: Clone>(
 
 fn finalize(d: &AggDef, s: &mut St) {
     match s {
-        St::Terms { buckets, pending, .. } if !pending.is_empty() => {
+        St::Terms {
+            buckets,
+            pending,
+            merged,
+            ..
+        } if !pending.is_empty() => {
             let mut lists = Vec::new();
             if !buckets.is_empty() {
                 let mut own: Vec<(TKey, Bucket)> = buckets.drain(..).collect();
@@ -5867,7 +5889,11 @@ fn finalize(d: &AggDef, s: &mut St) {
                 lists.push(own);
             }
             lists.append(pending);
+            let mark = orders_subs(&d.subs);
             for (k, group) in heap_merge(lists, |a, b| cmp_key(a, b).is_lt(), |a, b| cmp_key(a, b).is_eq()) {
+                if mark && group.len() > 1 {
+                    merged.insert(k.clone());
+                }
                 let mut it = group.into_iter();
                 if let Some(mut first) = it.next() {
                     for b in it {
@@ -6000,6 +6026,8 @@ struct RenderCx<'a> {
     budget: BucketBudget,
     /// the key (wall-clock time) of the date histogram bucket being rendered, for `rate`
     span: std::cell::Cell<Option<f64>>,
+    /// how many shard results the reduce brought together (see [`SubOrder`])
+    shards: usize,
 }
 
 /// Keys of a histogram with `min_doc_count = 0`: every bucket from `first` to `last` inclusive.
@@ -6122,7 +6150,7 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                 let mut o = Map::new();
                 o.insert("key".into(), key_json(&k));
                 o.insert("doc_count".into(), json!(b.count));
-                render_subs(&d.subs, b.subs, cx, &mut o)?;
+                render_subs(&d.subs, b.subs, cx, &mut o, SubOrder::Reduced)?;
                 out.push(o);
             }
             apply_pipelines(&d.subs, &mut out)?;
@@ -6231,7 +6259,7 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                 order,
                 ..
             },
-            St::MTerms(map, other, error),
+            St::MTerms(map, other, error, merged),
         ) => {
             let mut list: Vec<(Vec<Option<TKey>>, Bucket)> = map.into_iter().collect();
             sort_multi(&mut list, sources, order, &d.subs);
@@ -6240,6 +6268,11 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
             cx.budget.add(list.len())?;
             let mut out = Vec::with_capacity(list.len());
             for (k, b) in list {
+                let sub_order = if merged.contains(&k) {
+                    SubOrder::Reduced
+                } else {
+                    SubOrder::Request
+                };
                 // booleans and dates are keyed by their value and printed by their type
                 let mut keys = Vec::with_capacity(k.len());
                 let mut text = Vec::with_capacity(k.len());
@@ -6269,7 +6302,7 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                 o.insert("key".into(), J::Array(keys));
                 o.insert("key_as_string".into(), J::String(text.join("|")));
                 o.insert("doc_count".into(), json!(b.count));
-                render_subs(&d.subs, b.subs, cx, &mut o)?;
+                render_subs(&d.subs, b.subs, cx, &mut o, sub_order)?;
                 out.push(o);
             }
             apply_pipelines(&d.subs, &mut out)?;
@@ -6327,7 +6360,11 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                 ..
             },
             St::Terms {
-                buckets, other, error, ..
+                buckets,
+                other,
+                error,
+                merged,
+                ..
             },
         ) => {
             let mut list: Vec<(TKey, Bucket)> = buckets.into_iter().collect();
@@ -6342,6 +6379,11 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
             let format = date_format(d.format.as_deref(), fty.as_ref());
             let mut out = Vec::new();
             for (k, b) in list {
+                let sub_order = if merged.contains(&k) {
+                    SubOrder::Reduced
+                } else {
+                    SubOrder::Request
+                };
                 let mut o = Map::new();
                 match (&k, &fty) {
                     (TKey::S(s), Some(FType::Ip)) => {
@@ -6372,7 +6414,7 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                     }
                 }
                 o.insert("doc_count".into(), json!(b.count));
-                render_subs(&d.subs, b.subs, cx, &mut o)?;
+                render_subs(&d.subs, b.subs, cx, &mut o, sub_order)?;
                 out.push(o);
             }
             apply_pipelines(&d.subs, &mut out)?;
@@ -6382,7 +6424,7 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
         | (Kind::ReverseNested { .. }, St::Rev(b, _)) => {
             let mut o = Map::new();
             o.insert("doc_count".into(), json!(b.count));
-            render_subs(&d.subs, b.subs, cx, &mut o)?;
+            render_subs(&d.subs, b.subs, cx, &mut o, SubOrder::Reduced)?;
             J::Object(o)
         }
         (
@@ -6402,7 +6444,7 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                 let mut o = Map::new();
                 o.insert("key".into(), json!(n));
                 o.insert("doc_count".into(), json!(b.count));
-                render_subs(&d.subs, b.subs, cx, &mut o)?;
+                render_subs(&d.subs, b.subs, cx, &mut o, SubOrder::Reduced)?;
                 out.push((n.clone(), J::Object(o)));
             }
             cx.budget.add(out.len())?;
@@ -6416,7 +6458,7 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
             for ((n, _), b) in named.iter().zip(bs) {
                 let mut o = Map::new();
                 o.insert("doc_count".into(), json!(b.count));
-                render_subs(&d.subs, b.subs, cx, &mut o)?;
+                render_subs(&d.subs, b.subs, cx, &mut o, SubOrder::Reduced)?;
                 if *keyed {
                     keyed_out.insert(n.clone(), J::Object(o));
                 } else {
@@ -6473,7 +6515,7 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                     }
                 }
                 o.insert("doc_count".into(), json!(b.count));
-                render_subs(&d.subs, b.subs, cx, &mut o)?;
+                render_subs(&d.subs, b.subs, cx, &mut o, SubOrder::Reduced)?;
                 if *keyed {
                     o.remove("key");
                     km.insert(k, J::Object(o));
@@ -6499,7 +6541,7 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                     o.insert("to".into(), J::String(crate::ip::key_text(t)));
                 }
                 o.insert("doc_count".into(), json!(b.count));
-                render_subs(&d.subs, b.subs, cx, &mut o)?;
+                render_subs(&d.subs, b.subs, cx, &mut o, SubOrder::Reduced)?;
                 if *keyed {
                     km.insert(rg.key.clone(), J::Object(o));
                 } else {
@@ -6556,7 +6598,7 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                 o.insert("doc_count".into(), json!(b.count));
                 o.insert("is_ipv6".into(), J::Bool(*is_ipv6));
                 o.insert("prefix_length".into(), json!(prefix_length));
-                render_subs(&d.subs, b.subs, cx, &mut o)?;
+                render_subs(&d.subs, b.subs, cx, &mut o, SubOrder::Reduced)?;
                 if *keyed {
                     km.insert(key, J::Object(o));
                 } else {
@@ -6690,7 +6732,7 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                 }
                 o.insert("doc_count".into(), json!(b.count));
                 let outer = cx.span.replace(if *date { Some(k) } else { cx.span.get() });
-                render_subs(&d.subs, b.subs, cx, &mut o)?;
+                render_subs(&d.subs, b.subs, cx, &mut o, SubOrder::Reduced)?;
                 cx.span.set(outer);
                 out.push(o);
             }
@@ -6780,12 +6822,82 @@ fn fmt_num(v: f64) -> String {
     crate::util_fmt::java_double_string(v)
 }
 
-fn render_subs(subs: &[AggDef], states: Vec<St>, cx: &RenderCx<'_>, o: &mut Map<String, J>) -> EsResult<()> {
-    for (d, s) in subs.iter().zip(states) {
-        if is_pipeline(&d.kind) {
-            continue;
+/// The order of the sub-aggregations of a bucket (or of the top level) in an Elasticsearch response.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SubOrder {
+    /// as the request lists them: what a shard produces, kept where nothing is reduced
+    Request,
+    /// as Elasticsearch's reduce leaves them (`AggregatorsReducer`, see [`java_map_order`]) when two or more
+    /// shard results were reduced; as the request lists them on one shard
+    Reduced,
+}
+
+/// The order Elasticsearch's reduce lists aggregations in. `AggregatorsReducer` gathers the aggregations of
+/// the results it reduces by name in a `new HashMap<>(n)` (`n` the number of aggregations of the first result)
+/// and lists the reduced ones in the iteration order of that map: by `String.hashCode` spread over the table
+/// (`h ^ h >>> 16`, masked by the capacity), equal slots in the order the names came. The capacity is
+/// `tableSizeFor(n)`, doubled while `n` exceeds three quarters of it. Pipeline aggregations are not part of a
+/// shard's result: they come after these, as they are computed.
+///
+/// Where it applies here: the top level and the buckets of every bucket aggregation when two or more shard
+/// results are reduced, a terms or multi_terms bucket only when two or more shards had it
+/// (`AbstractInternalTerms.reduceBucket` hands a single one on as it is). The reference ES 9.5.7 on geonames
+/// (five shards) answers so for two sub-aggregations `s`, `e` (`e`, `s` in terms, histogram, range and filter
+/// buckets and at the top level) and five in histogram and filter buckets and at the top level. Not modelled,
+/// since they depend on the deployment: what a shard answers when ES splits its search into concurrent slices
+/// (a large shard; reduced there already), the node-level reduce of a multi-node search, the five
+/// sub-aggregations of a terms bucket on several shards (ES listed `zz`, `x1`, `a`, `s`, `m`, not the map's `zz`,
+/// `a`, `x1`, `s`, `m`), and a bucket of another kind (histogram, composite, significant or rare terms...) that
+/// only one of several shards had (taken as reduced here, as kept for rare terms).
+fn java_map_order(names: &[&str]) -> Vec<usize> {
+    let n = names.len();
+    let mut cap = n.max(1).next_power_of_two();
+    while n > cap * 3 / 4 {
+        cap *= 2;
+    }
+    let mut idx: Vec<usize> = (0..n).collect();
+    idx.sort_by_key(|&i| {
+        let h = xstats::java_string_hash(names[i]) as u32;
+        ((h ^ (h >> 16)) as usize) & (cap - 1)
+    });
+    idx
+}
+
+/// Whether the order of `subs` can change in a reduce: two or more of them are not pipelines.
+fn orders_subs(subs: &[AggDef]) -> bool {
+    subs.iter().filter(|d| !is_pipeline(&d.kind)).nth(1).is_some()
+}
+
+/// Renders the sub-aggregations of a bucket into `o`, in the order `order` gives, then its sibling pipelines.
+fn render_subs(
+    subs: &[AggDef],
+    states: Vec<St>,
+    cx: &RenderCx<'_>,
+    o: &mut Map<String, J>,
+    order: SubOrder,
+) -> EsResult<()> {
+    let plain = subs.iter().filter(|d| !is_pipeline(&d.kind)).count();
+    if order == SubOrder::Request || cx.shards < 2 || plain < 2 {
+        for (d, s) in subs.iter().zip(states) {
+            if is_pipeline(&d.kind) {
+                continue;
+            }
+            o.insert(d.name.clone(), render(d, s, cx)?);
         }
-        o.insert(d.name.clone(), render(d, s, cx)?);
+    } else {
+        let mut out: Vec<(&AggDef, J)> = Vec::with_capacity(plain);
+        for (d, s) in subs.iter().zip(states) {
+            if !is_pipeline(&d.kind) {
+                out.push((d, render(d, s, cx)?));
+            }
+        }
+        let names: Vec<&str> = out.iter().map(|(d, _)| d.name.as_str()).collect();
+        let mut slots: Vec<Option<(&AggDef, J)>> = out.into_iter().map(Some).collect();
+        for i in java_map_order(&names) {
+            if let Some((d, v)) = slots[i].take() {
+                o.insert(d.name.clone(), v);
+            }
+        }
     }
     sibling_pipelines(subs, o)
 }
@@ -6954,12 +7066,13 @@ pub fn reduce(spec: &J, mut shards: Vec<ShardAggs>) -> EsResult<J> {
         types: &types,
         budget: BucketBudget::new(limits::max_buckets()),
         span: Default::default(),
+        shards: n,
     };
-    let mut out = Map::new();
+    let mut rendered: Vec<(&str, J)> = Vec::with_capacity(defs.len());
     for ((d, s), parts) in defs.iter().zip(states).zip(card_parts) {
         if let (Kind::Cardinality { precision, ip, .. }, Some(parts)) = (&d.kind, parts) {
             let card = card_estimate_parts(&parts, *precision, *ip);
-            out.insert(d.name.clone(), render_with(d, s, &cx, Some(card))?);
+            rendered.push((&d.name, render_with(d, s, &cx, Some(card))?));
             continue;
         }
         if is_parent_pipeline(&d.kind) {
@@ -6968,7 +7081,22 @@ pub fn reduce(spec: &J, mut shards: Vec<ShardAggs>) -> EsResult<J> {
         if is_pipeline(&d.kind) {
             continue;
         }
-        out.insert(d.name.clone(), render(d, s, &cx)?);
+        rendered.push((&d.name, render(d, s, &cx)?));
+    }
+    // the top level is reduced (and reordered) when two or more shard results come together: see `SubOrder`
+    let mut out = Map::new();
+    if n > 1 && rendered.len() > 1 {
+        let names: Vec<&str> = rendered.iter().map(|(k, _)| *k).collect();
+        let mut slots: Vec<Option<(&str, J)>> = rendered.into_iter().map(Some).collect();
+        for i in java_map_order(&names) {
+            if let Some((k, v)) = slots[i].take() {
+                out.insert(k.to_string(), v);
+            }
+        }
+    } else {
+        for (k, v) in rendered {
+            out.insert(k.to_string(), v);
+        }
     }
     sibling_pipelines(&defs, &mut out)?;
     Ok(J::Object(out))
@@ -7067,6 +7195,30 @@ impl ShardAggs {
 mod limit_tests {
     use super::*;
 
+    /// The iteration order of `new HashMap<>(n)` after putting the names in, printed by the JDK that ES 9.5.7
+    /// bundles.
+    #[test]
+    fn java_map_order_matches_the_jdk() {
+        for (names, want) in [
+            (&["s", "e"][..], &["e", "s"][..]),
+            (&["zz", "a", "m", "x1", "s"], &["zz", "a", "x1", "s", "m"]),
+            (&["t", "e"], &["t", "e"]),
+            (&["s", "e", "h"], &["h", "e", "s"]),
+            (&["b", "a"], &["a", "b"]),
+            (
+                &["avg_price", "max_price", "min_price", "sum_qty"],
+                &["avg_price", "sum_qty", "max_price", "min_price"],
+            ),
+            (
+                &["x", "y", "z", "w", "v", "u", "q", "p", "o"],
+                &["p", "q", "u", "v", "w", "x", "y", "z", "o"],
+            ),
+        ] {
+            let got: Vec<&str> = java_map_order(names).into_iter().map(|i| names[i]).collect();
+            assert_eq!(got, want, "{names:?}");
+        }
+    }
+
     #[test]
     fn cardinality_of_shard_sets_equals_that_of_their_union() {
         let key = |i: u64, kind: u64| match kind {
@@ -7157,6 +7309,7 @@ mod limit_tests {
             types: &types,
             budget: BucketBudget::new(limits::MAX_BUCKETS),
             span: Default::default(),
+            shards: 1,
         };
         let out = render(&defs[0], St::Hist(h, vec![]), &cx).unwrap();
         let keys: Vec<f64> = out["buckets"]
@@ -7177,6 +7330,7 @@ mod limit_tests {
             types: &types,
             budget: BucketBudget::new(limits::MAX_BUCKETS),
             span: Default::default(),
+            shards: 1,
         };
         let e = render(&defs[0], St::Hist(h, vec![]), &cx).unwrap_err();
         assert_eq!((e.status, e.typ.as_str()), (400, "too_many_buckets_exception"));
@@ -7194,6 +7348,7 @@ mod limit_tests {
                 types: &types,
                 budget: BucketBudget::new(max),
                 span: Default::default(),
+                shards: 1,
             };
             assert_eq!(
                 render(&defs[0], new_state(&defs[0]), &cx).is_ok(),

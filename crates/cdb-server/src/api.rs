@@ -3585,6 +3585,60 @@ mod server_tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Sub-aggregations come in the order Elasticsearch's reduce leaves them (`aggs::SubOrder`): that of a
+    /// Java `HashMap` of their names when two or more shard results are reduced (a terms bucket only when two or
+    /// more shards had it), the request's on one shard. Pipelines come last.
+    #[test]
+    fn sub_aggregation_order_as_reduced() {
+        let (s, dir) = server();
+        for (index, shards) in [("so1", 1), ("so2", 2)] {
+            let m = format!(r#"{{"settings":{{"number_of_shards":{shards}}}}}"#);
+            assert_eq!(call(&s, "PUT", &format!("/{index}"), &m).0, 200);
+            let mut bulk = String::new();
+            for i in 0..20 {
+                bulk.push_str(&format!(
+                    "{{\"index\":{{\"_id\":\"d{i}\"}}}}\n{{\"k\":\"x\",\"p\":{i},\"q\":{}}}\n",
+                    i * 2
+                ));
+            }
+            bulk.push_str("{\"index\":{\"_id\":\"one\"}}\n{\"k\":\"only\",\"p\":5,\"q\":1}\n");
+            assert_eq!(call(&s, "POST", &format!("/{index}/_bulk?refresh=true"), &bulk).0, 200);
+        }
+        let keys = |v: &J| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+        let se = r#""s":{"sum":{"field":"p"}},"e":{"avg":{"field":"q"}}"#;
+        let q = format!(
+            r#"{{"size":0,"aggs":{{{se},"t":{{"terms":{{"field":"k.keyword"}},"aggs":{{{se}}}}},
+            "h":{{"histogram":{{"field":"p","interval":100}},"aggs":{{{se}}}}},
+            "f":{{"filter":{{"match_all":{{}}}},"aggs":{{{se},"hh":{{"histogram":{{"field":"p","interval":100}}}},
+                "mb":{{"max_bucket":{{"buckets_path":"hh>_count"}}}}}}}}}}}}"#
+        );
+        // one shard: the request order everywhere
+        let (st, r) = call(&s, "POST", "/so1/_search", &q);
+        assert_eq!(st, 200, "{r}");
+        let a = &r["aggregations"];
+        assert_eq!(keys(a), ["s", "e", "t", "h", "f"]);
+        for b in a["t"]["buckets"].as_array().unwrap() {
+            assert_eq!(keys(b), ["key", "doc_count", "s", "e"], "{b}");
+        }
+        assert_eq!(keys(&a["h"]["buckets"][0]), ["key", "doc_count", "s", "e"]);
+        assert_eq!(keys(&a["f"]), ["doc_count", "s", "e", "hh", "mb"]);
+        // two shards: the top level is reordered, a terms bucket too unless one shard alone had it
+        let (st, r) = call(&s, "POST", "/so2/_search", &q);
+        assert_eq!(st, 200, "{r}");
+        let a = &r["aggregations"];
+        assert_eq!(keys(a), ["h", "s", "t", "e", "f"]);
+        let t = a["t"]["buckets"].as_array().unwrap();
+        assert_eq!(t[0]["key"], json!("x"));
+        assert_eq!(keys(&t[0]), ["key", "doc_count", "e", "s"]);
+        assert_eq!(t[1]["key"], json!("only"));
+        assert_eq!(keys(&t[1]), ["key", "doc_count", "s", "e"]);
+        assert_eq!(keys(&a["h"]["buckets"][0]), ["key", "doc_count", "e", "s"]);
+        assert_eq!(keys(&a["f"]), ["doc_count", "hh", "e", "s", "mb"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The sections of index and node stats and their counters, in ES 9.5.7's order (its `_stats` and
+    /// `_nodes/stats` on geonames).
     #[test]
     fn stats_sections_as_es() {
         let (s, dir) = server();
