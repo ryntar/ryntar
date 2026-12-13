@@ -272,6 +272,10 @@ pub(crate) struct Gen {
     /// `term`/`match`/`match_phrase`/`multi_match` and `bool` mixes of them with filters (plan stage 6: the
     /// sparse scorers against the legacy dense scores, compared exactly).
     text: bool,
+    /// Term-matching generation on top of `text` (`new_terms`): fuzzy queries over text fields, `prefix`,
+    /// `wildcard` and `regexp` over them, `multi_match` of the field-centric types (with fuzziness,
+    /// `bool_prefix`), `dis_max` and `query_string`. Off, the streams are unchanged.
+    terms: bool,
     /// `inner_hits` definitions handed out so far (their names)
     next_ih: u64,
 }
@@ -291,6 +295,7 @@ impl Gen {
             ext: false,
             aggs: false,
             text: false,
+            terms: false,
             next_ih: 0,
         }
     }
@@ -299,6 +304,13 @@ impl Gen {
     pub(crate) fn new_text(seed: u64) -> Self {
         let mut g = Gen::new_ext(seed);
         g.text = true;
+        g
+    }
+
+    /// A term-matching generator (see `terms`).
+    pub(crate) fn new_terms(seed: u64) -> Self {
+        let mut g = Gen::new_text(seed);
+        g.terms = true;
         g
     }
 
@@ -2013,6 +2025,9 @@ impl Gen {
 
     /// A text leaf in query context.
     fn gen_text_leaf(&mut self) -> J {
+        if self.terms && self.r.chance(0.6) {
+            return self.gen_terms_leaf();
+        }
         let Some(f) = self.field_of(false, &[Kind::Text]) else {
             return json!({"match_all": {}});
         };
@@ -2064,6 +2079,117 @@ impl Gen {
                 if let Some(inner) = o.values_mut().next().and_then(|v| v.as_object_mut()) {
                     inner.insert("boost".into(), b);
                 } else if o.contains_key("query") {
+                    o.insert("boost".into(), b);
+                }
+            }
+        }
+        q
+    }
+
+    /// A word of the vocabulary changed by up to two edits (dropped, doubled, replaced or swapped letters).
+    fn misspelt(&mut self) -> String {
+        let mut w: Vec<char> = self.words(1).chars().collect();
+        for _ in 0..self.r.below(3) {
+            if w.len() < 2 {
+                break;
+            }
+            let i = self.r.below(w.len() as u64 - 1) as usize;
+            match self.r.below(4) {
+                0 => {
+                    w.remove(i);
+                }
+                1 => w.insert(i, w[i]),
+                2 => w[i] = *self.r.pick(&['a', 'e', 'o', 'x']),
+                _ => w.swap(i, i + 1),
+            }
+        }
+        w.into_iter().collect()
+    }
+
+    /// A term-matching leaf over text fields (see `terms`).
+    fn gen_terms_leaf(&mut self) -> J {
+        let texts: Vec<String> = self
+            .fields(false)
+            .into_iter()
+            .filter(|f| f.kind == Kind::Text)
+            .map(|f| f.name)
+            .collect();
+        let Some(name) = texts.first().cloned() else {
+            return json!({"match_all": {}});
+        };
+        let name = if self.r.chance(0.5) {
+            self.r.pick(&texts).clone()
+        } else {
+            name
+        };
+        let word = self.words(1);
+        let head: String = word.chars().take(self.r.range(1, 3) as usize).collect();
+        let fuzz = json!(*self.r.pick(&["AUTO", "AUTO", "1", "2", "0"]));
+        let mut q = match self.r.below(14) {
+            0 | 1 => {
+                let mut o = json!({"value": self.misspelt(), "fuzziness": fuzz});
+                if self.r.chance(0.3) {
+                    o["prefix_length"] = json!(self.r.below(2));
+                }
+                if self.r.chance(0.3) {
+                    o["max_expansions"] = json!(*self.r.pick(&[1, 3, 50]));
+                }
+                if self.r.chance(0.2) {
+                    o["transpositions"] = json!(false);
+                }
+                json!({"fuzzy": {name.clone(): o}})
+            }
+            2 | 3 => {
+                let n = self.r.range(1, 3) as u64;
+                let text: Vec<String> = (0..n).map(|_| self.misspelt()).collect();
+                let mut o = json!({"query": text.join(" "), "fuzziness": fuzz});
+                match self.r.below(4) {
+                    0 => o["operator"] = json!("and"),
+                    1 => o["minimum_should_match"] = json!(*self.r.pick(&["1", "2", "50%", "-1"])),
+                    _ => {}
+                }
+                json!({"match": {name.clone(): o}})
+            }
+            4 => json!({"prefix": {name.clone(): head}}),
+            5 => json!({"wildcard": {name.clone(): format!("*{}*", &word[word.len() / 2..])}}),
+            6 => json!({"regexp": {name.clone(): format!("{head}.*")}}),
+            7 | 8 => {
+                let ty = *self.r.pick(&["best_fields", "best_fields", "most_fields", "bool_prefix"]);
+                let mut o = json!({"query": format!("{} {head}", self.words(1)), "fields": texts.clone(), "type": ty});
+                if ty != "bool_prefix" && self.r.chance(0.5) {
+                    o["fuzziness"] = json!("AUTO");
+                    o["query"] = json!(format!("{} {}", self.misspelt(), self.misspelt()));
+                }
+                if ty == "best_fields" && self.r.chance(0.4) {
+                    o["tie_breaker"] = json!(*self.r.pick(&[0.0, 0.3, 1.0]));
+                }
+                json!({"multi_match": o})
+            }
+            9 => json!({"match_bool_prefix": {name.clone(): format!("{} {head}", self.words(1))}}),
+            10 => {
+                let parts: Vec<J> = (0..self.r.range(1, 3))
+                    .map(|_| match self.r.below(3) {
+                        0 => json!({"match": {self.r.pick(&texts).clone(): self.words(2)}}),
+                        1 => json!({"prefix": {self.r.pick(&texts).clone(): head.clone()}}),
+                        _ => json!({"fuzzy": {self.r.pick(&texts).clone(): self.misspelt()}}),
+                    })
+                    .collect();
+                let mut o = json!({"queries": parts});
+                if self.r.chance(0.5) {
+                    o["tie_breaker"] = json!(*self.r.pick(&[0.0, 0.5, 1.0]));
+                }
+                json!({"dis_max": o})
+            }
+            11 => json!({"query_string": {"query": format!("{head}* AND {}", self.words(1)), "default_field": name}}),
+            12 => json!({"query_string": {"query": format!("{}~2 OR {}~1", self.misspelt(), self.misspelt()),
+                "default_field": name}}),
+            _ => json!({"query_string": {"query": format!("{name}:*{}", &word[word.len() / 2..])}}),
+        };
+        if let Some(b) = self.boost() {
+            if let Some(o) = q.as_object_mut().and_then(|o| o.values_mut().next()).and_then(|v| v.as_object_mut()) {
+                if let Some(inner) = o.get_mut(&name).and_then(|v| v.as_object_mut()) {
+                    inner.insert("boost".into(), b);
+                } else if !o.contains_key(&name) {
                     o.insert("boost".into(), b);
                 }
             }
@@ -2635,6 +2761,11 @@ pub(crate) fn run_seed_with(seed: u64, requests: u64, max_docs: u64, ext: bool, 
 /// [`run_seed_with`] extended and full-text-focused ([`Gen::new_text`]).
 pub(crate) fn run_seed_text(seed: u64, requests: u64, max_docs: u64, stats: &mut Stats) {
     run_gen(Gen::new_text(seed), seed, requests, max_docs, stats)
+}
+
+/// [`run_seed_text`] with term-matching queries ([`Gen::new_terms`]).
+pub(crate) fn run_seed_terms(seed: u64, requests: u64, max_docs: u64, stats: &mut Stats) {
+    run_gen(Gen::new_terms(seed), seed, requests, max_docs, stats)
 }
 
 /// [`run_seed_with`] extended and aggregation-focused ([`Gen::new_aggs`]).
@@ -3497,6 +3628,10 @@ mod tests {
         for seed in 20..=24 {
             run_seed_text(seed, 400, 4000, &mut stats);
         }
+        // term matching: fuzzy, multi-term, `multi_match`, `dis_max`, `query_string` over text fields
+        for seed in 26..=29 {
+            run_seed_terms(seed, 300, 4000, &mut stats);
+        }
         // geo queries, sorts and aggregations
         for seed in 20..=25 {
             run_seed_geo(seed, 300, &mut stats);
@@ -3507,6 +3642,26 @@ mod tests {
         assert!(stats.requests + stats.invalid >= 10_000, "{}", stats.report());
         check_health(&stats);
         eprintln!("oracle_smoke: {:.1} s", t.elapsed().as_secs_f64());
+    }
+
+    /// Term-matching seeds only (`ORACLE_TERMS_SEEDS=a..b`, default 26..40):
+    /// `cargo test -p cdb-server oracle_terms -- --ignored`
+    #[test]
+    #[ignore]
+    fn oracle_terms() {
+        let (a, b) = std::env::var("ORACLE_TERMS_SEEDS")
+            .ok()
+            .and_then(|v| {
+                v.split_once("..")
+                    .and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))
+            })
+            .unwrap_or((26u64, 40u64));
+        let mut stats = Stats::default();
+        for seed in a..b {
+            run_seed_terms(seed, 300, 4000, &mut stats);
+        }
+        eprintln!("{}", stats.report());
+        check_health(&stats);
     }
 
     /// Geo seeds only (`ORACLE_GEO_SEEDS=a..b`, default 20..26): `cargo test -p cdb-server oracle_geo -- --ignored`

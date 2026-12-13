@@ -2552,23 +2552,7 @@ impl<'a> ShardCtx<'a> {
                 boost,
                 more,
             } => {
-                let mut resolved: Vec<(String, f32)> = Vec::new();
-                for (f, b) in fields {
-                    for d in self.mapping.matching(f) {
-                        if d.shingle == 0
-                            && (d.ty.is_text()
-                                || d.ty.is_keyword_column()
-                                || (matches!(d.ty, FType::Range(_)) && self.range_in_fields(d, f, query))
-                                // (a vector field that is named is searched, and refuses)
-                                || (matches!(d.ty, FType::DenseVector(_)) && !f.contains('*')))
-                        {
-                            resolved.push((d.path.clone(), *b));
-                        } else if d.shingle != 0 && !f.contains('*') {
-                            // an internal subfield is searched only when it is named
-                            resolved.push((d.path.clone(), *b));
-                        }
-                    }
-                }
+                let resolved = self.multi_match_resolve(fields, query);
                 if resolved.is_empty() {
                     return Ok(Res {
                         docs: RoaringBitmap::new(),
@@ -2622,63 +2606,8 @@ impl<'a> ShardCtx<'a> {
                     };
                     return self.eval(&q, st, scored);
                 }
-                let parts: Vec<Q> = resolved
-                    .iter()
-                    .map(|(f, b)| match typ.as_str() {
-                        "bool_prefix" => Q::BoolPrefix {
-                            field: f.clone(),
-                            query: query.clone(),
-                            boost: *b,
-                        },
-                        "phrase" => Q::MatchPhrase {
-                            field: f.clone(),
-                            query: query.clone(),
-                            slop: more.slop,
-                            boost: *b,
-                            analyzer: more.analyzer.clone(),
-                        },
-                        "phrase_prefix" => Q::MatchPhrasePrefix {
-                            field: f.clone(),
-                            query: query.clone(),
-                            slop: more.slop,
-                            max_expansions: more.max_expansions,
-                            boost: *b,
-                            analyzer: more.analyzer.clone(),
-                        },
-                        _ => Q::Match {
-                            field: f.clone(),
-                            query: query.clone(),
-                            and: *and,
-                            fuzz: fuzz.clone(),
-                            prefix_length: *prefix_length,
-                            max_expansions: more.max_expansions,
-                            msm: more.msm.clone(),
-                            boost: *b,
-                            analyzer: more.analyzer.clone(),
-                        },
-                    })
-                    .collect();
-                if typ == "most_fields" || typ == "bool_prefix" {
-                    let q = Q::Bool {
-                        must: vec![],
-                        filter: vec![],
-                        should: parts,
-                        must_not: vec![],
-                        msm: None,
-                        boost: *boost,
-                    };
-                    self.eval(&q, st, scored)?
-                } else {
-                    self.eval(
-                        &Q::DisMax {
-                            queries: parts,
-                            tie: *tie,
-                            boost: *boost,
-                        },
-                        st,
-                        scored,
-                    )?
-                }
+                let q = Self::multi_match_fields(resolved, query, typ, *and, fuzz, *prefix_length, *tie, *boost, more);
+                self.eval(&q, st, scored)?
             }
             Q::GeoBox {
                 field,
@@ -3851,6 +3780,133 @@ impl<'a> ShardCtx<'a> {
         parts.finish(and, msm)
     }
 
+    /// The fields a `multi_match` searches, with their boosts: the patterns resolved in the mapping.
+    fn multi_match_resolve(&self, fields: &[(String, f32)], query: &str) -> Vec<(String, f32)> {
+        let mut resolved: Vec<(String, f32)> = Vec::new();
+        for (f, b) in fields {
+            for d in self.mapping.matching(f) {
+                if d.shingle == 0
+                    && (d.ty.is_text()
+                        || d.ty.is_keyword_column()
+                        || (matches!(d.ty, FType::Range(_)) && self.range_in_fields(d, f, query))
+                        // (a vector field that is named is searched, and refuses)
+                        || (matches!(d.ty, FType::DenseVector(_)) && !f.contains('*')))
+                {
+                    resolved.push((d.path.clone(), *b));
+                } else if d.shingle != 0 && !f.contains('*') {
+                    // an internal subfield is searched only when it is named
+                    resolved.push((d.path.clone(), *b));
+                }
+            }
+        }
+        resolved
+    }
+
+    /// A field-centric `multi_match` (every type but `cross_fields` and `combined_fields`) over the fields it
+    /// resolves to: a `bool` of `should` clauses (`most_fields`, `bool_prefix`) or a `dis_max` of them, one clause
+    /// per field. `None`: another type, or no field (nothing matches).
+    pub(crate) fn multi_match_expand(&self, q: &Q) -> Option<Q> {
+        let Q::MultiMatch {
+            fields,
+            query,
+            typ,
+            and,
+            fuzz,
+            prefix_length,
+            tie,
+            boost,
+            more,
+        } = q
+        else {
+            return None;
+        };
+        if typ == "cross_fields" || typ == "combined_fields" {
+            return None;
+        }
+        let resolved = self.multi_match_resolve(fields, query);
+        if resolved.is_empty() {
+            return None;
+        }
+        Some(Self::multi_match_fields(
+            resolved,
+            query,
+            typ,
+            *and,
+            fuzz,
+            *prefix_length,
+            *tie,
+            *boost,
+            more,
+        ))
+    }
+
+    /// [`ShardCtx::multi_match_expand`] over resolved fields.
+    #[allow(clippy::too_many_arguments)]
+    fn multi_match_fields(
+        resolved: Vec<(String, f32)>,
+        query: &str,
+        typ: &str,
+        and: bool,
+        fuzz: &Fuzz,
+        prefix_length: usize,
+        tie: f32,
+        boost: f32,
+        more: &MultiMatchMore,
+    ) -> Q {
+        let parts: Vec<Q> = resolved
+            .into_iter()
+            .map(|(f, b)| match typ {
+                "bool_prefix" => Q::BoolPrefix {
+                    field: f,
+                    query: query.to_string(),
+                    boost: b,
+                },
+                "phrase" => Q::MatchPhrase {
+                    field: f,
+                    query: query.to_string(),
+                    slop: more.slop,
+                    boost: b,
+                    analyzer: more.analyzer.clone(),
+                },
+                "phrase_prefix" => Q::MatchPhrasePrefix {
+                    field: f,
+                    query: query.to_string(),
+                    slop: more.slop,
+                    max_expansions: more.max_expansions,
+                    boost: b,
+                    analyzer: more.analyzer.clone(),
+                },
+                _ => Q::Match {
+                    field: f,
+                    query: query.to_string(),
+                    and,
+                    fuzz: fuzz.clone(),
+                    prefix_length,
+                    max_expansions: more.max_expansions,
+                    msm: more.msm.clone(),
+                    boost: b,
+                    analyzer: more.analyzer.clone(),
+                },
+            })
+            .collect();
+        if typ == "most_fields" || typ == "bool_prefix" {
+            Q::Bool {
+                must: vec![],
+                filter: vec![],
+                should: parts,
+                must_not: vec![],
+                msm: None,
+                boost,
+            }
+        } else {
+            Q::DisMax {
+                queries: parts,
+                tie,
+                boost,
+            }
+        }
+    }
+
     /// Whether the text of a full-text query has no terms after analysis (only stop words, punctuation).
     fn analyzes_to_nothing(&self, q: &Q) -> EsResult<bool> {
         let empty = |field: &str, text: &str, analyzer: Option<&str>| -> EsResult<bool> {
@@ -4052,6 +4108,29 @@ impl<'a> ShardCtx<'a> {
                 doc_count: 0,
             })
         })
+    }
+
+    /// The expanded terms of a fuzzy term of a text field (`fuzzy_expansion`) in their order, each with the BM25
+    /// that [`ShardCtx::blended_res`] scores it with (the blended frequency, the term's own weight times `boost`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn blended_sims(
+        &self,
+        f: &FieldDef,
+        term: &str,
+        edits: u32,
+        prefix: usize,
+        max: usize,
+        transpositions: bool,
+        boost: f32,
+        need: bool,
+    ) -> EsResult<Vec<(String, Bm25)>> {
+        let (dc, ttf) = if need { self.field_stats(f)? } else { (0, 0) };
+        let exp = self.fuzzy_expansion(f, term, edits, prefix, max, transpositions, need)?;
+        Ok(exp
+            .terms
+            .iter()
+            .map(|(t, b)| (t.clone(), self.bm25(boost * b, idf(exp.df, dc), dc, ttf)))
+            .collect())
     }
 
     /// Documents containing any of the expanded terms; each term scores as BM25 with the blended frequency
@@ -4888,7 +4967,7 @@ pub(crate) fn phrase_freq(pos: &[&[u32]], offs: &[u32], slop: u32) -> f32 {
 
 /// Damerau–Levenshtein distance (optimal string alignment), with cutoff by `max`.
 /// Edits a fuzzy term is allowed: the explicit number or AUTO by the length of the term.
-fn fuzz_edits(fuzz: &Fuzz, term: &str) -> u32 {
+pub(crate) fn fuzz_edits(fuzz: &Fuzz, term: &str) -> u32 {
     match fuzz {
         Fuzz::Fixed(n) => *n,
         _ => match term.chars().count() {
