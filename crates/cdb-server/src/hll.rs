@@ -379,10 +379,18 @@ mod tests {
             let mut k2 = u64::from_le_bytes(b[8..16].try_into().unwrap());
             k1 = k1.wrapping_mul(C1).rotate_left(31).wrapping_mul(C2);
             h1 ^= k1;
-            h1 = h1.rotate_left(27).wrapping_add(h2).wrapping_mul(5).wrapping_add(0x52dc_e729);
+            h1 = h1
+                .rotate_left(27)
+                .wrapping_add(h2)
+                .wrapping_mul(5)
+                .wrapping_add(0x52dc_e729);
             k2 = k2.wrapping_mul(C2).rotate_left(33).wrapping_mul(C1);
             h2 ^= k2;
-            h2 = h2.rotate_left(31).wrapping_add(h1).wrapping_mul(5).wrapping_add(0x3849_5ab5);
+            h2 = h2
+                .rotate_left(31)
+                .wrapping_add(h1)
+                .wrapping_mul(5)
+                .wrapping_add(0x3849_5ab5);
         }
         let tail = &data[n * 16..];
         let (mut k1, mut k2) = (0u64, 0u64);
@@ -420,7 +428,10 @@ mod tests {
                 assert_eq!(murmur3_128_h1(d), murmur3_h1_bytewise(d), "length {}", d.len());
             }
         }
-        assert_eq!(murmur3_128_h1("Ünïcødé ✓".as_bytes()), murmur3_h1_bytewise("Ünïcødé ✓".as_bytes()));
+        assert_eq!(
+            murmur3_128_h1("Ünïcødé ✓".as_bytes()),
+            murmur3_h1_bytewise("Ünïcødé ✓".as_bytes())
+        );
     }
 
     #[test]
@@ -461,7 +472,11 @@ mod tests {
                     while let Some(s) = sk.pop() {
                         back.merge(s);
                     }
-                    assert_eq!(back.estimate(), want, "precision {p}, {n} hashes, {parts} parts reversed");
+                    assert_eq!(
+                        back.estimate(),
+                        want,
+                        "precision {p}, {n} hashes, {parts} parts reversed"
+                    );
                 }
             }
         }

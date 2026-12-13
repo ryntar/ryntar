@@ -1453,7 +1453,11 @@ impl Acc {
                 cnt: Vec::new(),
             },
             Acc::Card {
-                r, kw, float, precision, ..
+                r,
+                kw,
+                float,
+                precision,
+                ..
             } => Acc::Card {
                 r: r.fresh()?,
                 kw: *kw,
@@ -2416,7 +2420,13 @@ fn vix_terms(t: &mut Table, d: &AggDef, st: &SegState, sel: u64) -> EsResult<boo
 /// A root `cardinality` over a single-valued keyword column: the dictionary values of the selected rows,
 /// marked by code in a bitset (the table's set of `(ordinal, code)` pairs holds the same codes). When every
 /// row of the segment is selected they are the codes some row holds, from the segment's code counts.
-fn root_keyword_cardinality(col: u32, precision: u32, card: &mut Card, st: &SegState, docs: &RoaringBitmap) -> EsResult<()> {
+fn root_keyword_cardinality(
+    col: u32,
+    precision: u32,
+    card: &mut Card,
+    st: &SegState,
+    docs: &RoaringBitmap,
+) -> EsResult<()> {
     bump!(ROOT_CARD);
     let dv = st.seg.dv(col)?;
     let Dv::K { codes, valid, dict } = &*dv else {
@@ -2656,7 +2666,11 @@ fn leaf_into(acc: &mut Acc, s: &mut St, b: usize, sel: Sel) -> EsResult<()> {
         }
         (
             Acc::Card {
-                r, kw, float, precision, ..
+                r,
+                kw,
+                float,
+                precision,
+                ..
             },
             St::Card(card),
         ) => {
