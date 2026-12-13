@@ -435,8 +435,6 @@ fn quiet(e: &E) -> bool {
                     Fun::ToString | Fun::ToGeopoint | Fun::ToGeoshape => !matches!(a.first(), Some(E::Lit(V::S(_)))),
                     Fun::StGeohash => matches!(a.get(1), Some(E::Lit(V::I(p))) if (1..=12).contains(p)),
                     Fun::StGeotile => matches!(a.get(1), Some(E::Lit(V::I(p))) if (0..=29).contains(p)),
-                    // (only a precision out of range warns; a point H3 refuses is null)
-                    Fun::StGeohex => matches!(a.get(1), Some(E::Lit(V::I(p))) if (0..=15).contains(p)),
                     _ => false,
                 }
         }
