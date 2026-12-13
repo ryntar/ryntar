@@ -295,6 +295,63 @@ mod tests {
             }
         }
     }
+    /// Wildcard and regexp patterns over a keyword field that match more runs of the dictionary than become
+    /// intervals: the rows of the matching codes from the one walk of the dictionary, as the legacy evaluation
+    /// finds them, scored, unscored, counted, with deleted rows.
+    #[test]
+    fn keyword_patterns_of_many_runs_match_as_legacy() {
+        use crate::oracle::{http, server};
+        use serde_json::json;
+        let s = server();
+        let body = json!({"settings": {"number_of_shards": 1},
+            "mappings": {"properties": {"k": {"type": "keyword"}, "n": {"type": "long"}}}});
+        let (st, r) = http(&s, "PUT", "/mr", body.to_string().as_bytes());
+        assert_eq!(st, 200, "{r}");
+        for part in 0..2u64 {
+            let mut bulk = String::new();
+            for i in part * 1600..(part + 1) * 1600 {
+                bulk.push_str("{\"index\":{}}\n");
+                let k = format!("v{i:04}{}", ["x", "y", "Xz"][(i % 3) as usize]);
+                bulk.push_str(&json!({"k": k, "n": i}).to_string());
+                bulk.push('\n');
+            }
+            let (st, r) = http(&s, "POST", "/mr/_bulk?refresh=true", bulk.as_bytes());
+            assert_eq!(st, 200, "{r}");
+        }
+        let del = json!({"query": {"range": {"n": {"gte": 100, "lt": 160}}}});
+        let (st, r) = http(&s, "POST", "/mr/_delete_by_query?refresh=true", del.to_string().as_bytes());
+        assert_eq!(st, 200, "{r}");
+        let runs = crate::exec::clause::MANY_RUNS.load(std::sync::atomic::Ordering::Relaxed);
+        for q in [
+            json!({"wildcard": {"k": "*x"}}),
+            json!({"wildcard": {"k": {"value": "*x*", "case_insensitive": true}}}),
+            json!({"regexp": {"k": "v.*x"}}),
+            json!({"regexp": {"k": "v[0-9]*(x|y)"}}),
+            json!({"bool": {"must": {"wildcard": {"k": "*y"}}, "must_not": {"range": {"n": {"lt": 50}}}}}),
+        ] {
+            for extra in [
+                json!({"size": 10}),
+                json!({"size": 5, "track_total_hits": true, "sort": ["_doc"]}),
+                json!({"size": 0, "track_total_hits": true}),
+                json!({"size": 3, "track_total_hits": 7}),
+            ] {
+                let mut b = extra.clone();
+                b["query"] = q.clone();
+                let body = b.to_string();
+                let (st_new, new) = http(&s, "POST", "/mr/_search", body.as_bytes());
+                let (st_old, old) = with_legacy(true, || http(&s, "POST", "/mr/_search", body.as_bytes()));
+                assert_eq!(st_new, 200, "{body}\n{new}");
+                assert_eq!(st_new, st_old, "{body}");
+                assert_eq!(new["hits"], old["hits"], "{body}");
+            }
+            let body = json!({"query": q}).to_string();
+            let (_, new) = http(&s, "POST", "/mr/_count", body.as_bytes());
+            let (_, old) = with_legacy(true, || http(&s, "POST", "/mr/_count", body.as_bytes()));
+            assert_eq!(new, old, "{body}");
+        }
+        assert!(crate::exec::clause::MANY_RUNS.load(std::sync::atomic::Ordering::Relaxed) > runs);
+    }
+
     /// Row windows that stop compiling segments once no later segment can give hits or counts: random queries
     /// of native leaves, sizes and `track_total_hits` limits over many small segments give the hits, totals and
     /// max scores of the legacy executor (which reads every segment).

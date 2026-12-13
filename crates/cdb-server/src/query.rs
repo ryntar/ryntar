@@ -4168,6 +4168,11 @@ impl<'a> ShardCtx<'a> {
         }
     }
 
+    /// [`ShardCtx::keyword_rows`] of the given codes (ascending).
+    pub(crate) fn keyword_rows_of(&self, st: &SegState, f: &FieldDef, codes: Vec<u32>) -> EsResult<RoaringBitmap> {
+        self.keyword_rows(st, f, |_| codes)
+    }
+
     /// Rows of a keyword column one of whose values has one of the dictionary codes chosen by `pick`
     /// (ascending). The scan compares integers; a handful of codes is answered from the inverted index of the
     /// column when it has one.

@@ -184,6 +184,18 @@ pub(crate) struct LegacyClause {
 }
 
 impl LegacyClause {
+    /// The clause of rows the legacy evaluation would give, found another way, with the score of every match
+    /// (as [`LegacyClause::new`] with a known score; `score_of(need, boost)` is `Some(0.0)` when nothing is
+    /// scored, as `new` gives then).
+    pub(crate) fn with_docs(ctx: &ShardCtx, docs: RoaringBitmap, score: Option<f32>) -> EsResult<LegacyClause> {
+        ctx.mem.reserve(crate::qmem::bitmap_bytes(&docs), "<legacy_clause>")?;
+        Ok(LegacyClause {
+            docs,
+            score,
+            scores: None,
+        })
+    }
+
     /// `known`: the score of every match when the caller knows it (`None`: from `uniform_score`, else per row).
     pub(crate) fn new(
         ctx: &ShardCtx,

@@ -432,6 +432,10 @@ pub(crate) fn text_plain(ctx: &ShardCtx, field: &str) -> bool {
             .is_some_and(|f| f.ty.is_text() && f.declared.as_deref() != Some("histogram"))
 }
 
+/// Segments whose pattern had more runs than intervals are made for (tests: that the path runs).
+#[cfg(test)]
+pub(crate) static MANY_RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Dictionary runs above which a pattern stays on the legacy evaluation (one interval per run).
 const MAX_PATTERN_RUNS: usize = 256;
 
@@ -482,12 +486,25 @@ fn keyword_multi_term(ctx: &ShardCtx, q: &Q, st: &SegState, need: bool) -> EsRes
                 _ => return Ok(None),
             };
             let mut runs: Vec<(usize, usize)> = Vec::new();
-            for c in matcher.matches(dict) {
+            let mut it = matcher.matches(dict);
+            for c in it.by_ref() {
                 match runs.last_mut() {
                     Some(r) if r.1 + 1 == c => r.1 = c,
                     _ => {
                         if runs.len() == MAX_PATTERN_RUNS {
-                            return Ok(None);
+                            // too many runs for intervals: the rows of the matching codes as the legacy evaluation
+                            // finds them (`ShardCtx::keyword_rows`), from the codes found so far and the rest of
+                            // this walk of the dictionary rather than a second one
+                            let mut codes: Vec<u32> = Vec::new();
+                            for &(a, b) in &runs {
+                                codes.extend(a as u32..=b as u32);
+                            }
+                            codes.push(c as u32);
+                            codes.extend(it.map(|c| c as u32));
+                            #[cfg(test)]
+                            MANY_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let docs = ctx.keyword_rows_of(st, f, codes)?;
+                            return Ok(Some(Box::new(LegacyClause::with_docs(ctx, docs, score)?)));
                         }
                         runs.push((c, c));
                     }
