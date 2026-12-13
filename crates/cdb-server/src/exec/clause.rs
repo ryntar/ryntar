@@ -494,24 +494,18 @@ fn keyword_multi_term(ctx: &ShardCtx, q: &Q, st: &SegState, need: bool) -> EsRes
     }
 }
 
-/// The core predicate of a `terms` list: converted once per request and shard for a long list (the same
-/// `values` reach `compile` once per segment), keyword values sorted and distinct so that the dictionary
-/// lookups of every segment walk them in order without sorting them again. The list is recognized by its
-/// address, length and column, checked against a copy of its first, middle and last values.
-fn terms_pred_cached(ctx: &ShardCtx, f: &FieldDef, values: &[J]) -> EsResult<TermsPred> {
+/// The core predicate of a `terms` list: converted once per request for a long list (the same `values` reach
+/// `compile` once per segment of every shard), keyword values sorted and distinct, and packed
+/// ([`SortedKeys`]) so that the dictionary walks of the segments take them in order without sorting or
+/// collecting them again. Errors are not kept: a failing conversion fails again the same way.
+fn terms_pred_cached(ctx: &ShardCtx, f: &FieldDef, values: &Arc<Vec<J>>) -> EsResult<TermsPred> {
     if values.len() <= 64 {
         return Ok((terms_pred(f, values)?.map(Arc::new), None));
     }
-    let key = (values.as_ptr() as usize, values.len(), f.col);
-    let probe = J::Array(vec![
-        values[0].clone(),
-        values[values.len() / 2].clone(),
-        values[values.len() - 1].clone(),
-    ]);
-    if let Some((p, (pred, keys))) = ctx.term_lists.lock().ok().and_then(|m| m.get(&key).cloned()) {
-        if p == probe {
-            return Ok((pred, keys));
-        }
+    let entry = ctx.term_lists.entry(values, &ctx.index.uuid, f.col);
+    let mut slot = entry.1.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(done) = &*slot {
+        return Ok(done.clone());
     }
     let mut keys = None;
     let pred = terms_pred(f, values)?.map(|p| match p {
@@ -524,9 +518,7 @@ fn terms_pred_cached(ctx: &ShardCtx, f: &FieldDef, values: &[J]) -> EsResult<Ter
         }
         p => Arc::new(p),
     });
-    if let Ok(mut m) = ctx.term_lists.lock() {
-        m.insert(key, (probe, (pred.clone(), keys.clone())));
-    }
+    *slot = Some((pred.clone(), keys.clone()));
     Ok((pred, keys))
 }
 

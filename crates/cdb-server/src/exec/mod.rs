@@ -228,4 +228,71 @@ mod tests {
         assert!(with_legacy(true, || with_legacy(false, || !legacy_enabled()) && legacy_enabled()));
         assert_eq!(legacy_enabled(), base);
     }
+
+    /// A long `terms` list converted once per request is shared by the shards of every index the search reads,
+    /// and each index still converts it by its own mapping: the same list over a keyword field in one index
+    /// and a long field in another, both multi-shard and multi-segment, gives the counts and hits of each index
+    /// searched alone, and the same responses as the legacy executor.
+    #[test]
+    fn long_terms_lists_are_converted_per_index_and_shared_by_shards() {
+        use crate::oracle::{http, server};
+        use serde_json::{json, Value as J};
+        let s = server();
+        for (name, ty, shards) in [("tla", "keyword", 3), ("tlb", "long", 2)] {
+            let body = json!({"settings": {"number_of_shards": shards},
+                "mappings": {"properties": {"f": {"type": ty}, "n": {"type": "long"}}}});
+            let (st, r) = http(&s, "PUT", &format!("/{name}"), body.to_string().as_bytes());
+            assert_eq!(st, 200, "{r}");
+            for part in 0..4u64 {
+                let mut bulk = String::new();
+                for i in part * 500..(part + 1) * 500 {
+                    bulk.push_str("{\"index\":{}}\n");
+                    let f = if ty == "keyword" {
+                        json!(format!("{}", i % 397))
+                    } else {
+                        json!(i % 397)
+                    };
+                    bulk.push_str(&json!({"f": f, "n": i}).to_string());
+                    bulk.push('\n');
+                }
+                let (st, r) = http(&s, "POST", &format!("/{name}/_bulk?refresh=true"), bulk.as_bytes());
+                assert_eq!(st, 200, "{r}");
+            }
+        }
+        // strings and numbers, unsorted and repeated: each index converts them by its own field type
+        let mut values: Vec<J> = Vec::new();
+        for i in (0..150u64).rev() {
+            values.push(json!(format!("{}", i * 7 % 397)));
+            values.push(json!(i * 3 % 397));
+        }
+        values.push(json!("5"));
+        let want = |_: &str| -> u64 {
+            (0..2000u64)
+                .filter(|i| (0..150u64).any(|j| j * 7 % 397 == i % 397 || j * 3 % 397 == i % 397))
+                .count() as u64
+        };
+        for body in [
+            json!({"query": {"terms": {"f": values}}, "size": 0, "track_total_hits": true}),
+            json!({"query": {"bool": {"filter": [{"terms": {"f": values}}],
+                "must_not": [{"range": {"n": {"lt": 100}}}]}}, "size": 20, "sort": [{"n": "desc"}]}),
+            json!({"query": {"terms": {"f": values}}, "size": 15, "sort": ["_doc"]}),
+        ] {
+            let b = body.to_string();
+            let total = |r: &J| r["hits"]["total"]["value"].as_u64().unwrap_or(u64::MAX);
+            let (st, both) = http(&s, "POST", "/tla,tlb/_search", b.as_bytes());
+            assert_eq!(st, 200, "{both}");
+            let (_, a) = http(&s, "POST", "/tla/_search", b.as_bytes());
+            let (_, bb) = http(&s, "POST", "/tlb/_search", b.as_bytes());
+            if body["size"] == 0 {
+                assert_eq!(total(&a), want("tla"));
+                assert_eq!(total(&bb), want("tlb"));
+            }
+            assert_eq!(total(&both), total(&a) + total(&bb), "{body}");
+            for path in ["/tla,tlb/_search", "/tla/_search", "/tlb/_search"] {
+                let (_, new) = http(&s, "POST", path, b.as_bytes());
+                let (_, old) = with_legacy(true, || http(&s, "POST", path, b.as_bytes()));
+                assert_eq!(new["hits"], old["hits"], "{path} {body}");
+            }
+        }
+    }
 }

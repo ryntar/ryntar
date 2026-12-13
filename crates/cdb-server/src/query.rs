@@ -119,7 +119,8 @@ pub enum Q {
     },
     Terms {
         field: String,
-        values: Vec<J>,
+        /// (shared: the request's cache of converted long lists knows a list by this allocation)
+        values: Arc<Vec<J>>,
         boost: f32,
     },
     Range {
@@ -936,7 +937,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
             })?;
             Q::Terms {
                 field,
-                values,
+                values: Arc::new(values),
                 boost: bo,
             }
         }
@@ -1871,8 +1872,8 @@ pub struct ShardCtx<'a> {
     /// (`exec::legacy_enabled`)
     pub new_exec: bool,
     /// core predicates of long `terms` lists, converted (and sorted) once per request instead of once per
-    /// segment (see `exec::clause::terms_pred_cached`)
-    pub(crate) term_lists: std::sync::Mutex<HashMap<(usize, usize, u32), (J, crate::exec::TermsPred)>>,
+    /// segment and shard (see `exec::clause::terms_pred_cached`): the search shares the request's own
+    pub(crate) term_lists: Arc<TermLists>,
     /// core predicates of `range` queries (bounds and date options as the key), converted once per request
     /// instead of once per segment (see `exec::clause::range_pred_cached`)
     pub(crate) range_preds: std::sync::Mutex<RangePreds>,
@@ -2143,6 +2144,33 @@ pub(crate) fn const_scores(docs: &RoaringBitmap, rows: u32, v: f32) -> Vec<f32> 
     s
 }
 
+/// Long `terms` lists of one request converted to core predicates, for all its shards and segments
+/// (`exec::clause::terms_pred_cached`). A list is known by its allocation (`Q::Terms` holds it in an `Arc`,
+/// shared by clones of the query), by the index and by the column; the entry keeps the list alive, so the
+/// address cannot be reused by another list while the entry exists. Each entry is converted once: a shard that
+/// asks while another converts it waits for that result.
+#[derive(Default)]
+pub struct TermLists(std::sync::Mutex<HashMap<(usize, String, u32), Arc<TermList>>>);
+
+pub(crate) type TermList = (Arc<Vec<J>>, std::sync::Mutex<Option<crate::exec::TermsPred>>);
+
+impl TermLists {
+    /// The entry of `values` in `index` over column `col` (made empty when new).
+    pub(crate) fn entry(&self, values: &Arc<Vec<J>>, index: &str, col: u32) -> Arc<TermList> {
+        let key = (Arc::as_ptr(values) as usize, index.to_string(), col);
+        let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        m.entry(key)
+            .or_insert_with(|| Arc::new((values.clone(), std::sync::Mutex::new(None))))
+            .clone()
+    }
+}
+
+impl std::fmt::Debug for TermLists {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TermLists")
+    }
+}
+
 impl<'a> ShardCtx<'a> {
     pub fn new(index: &'a Index, snap: &'a ShardSnapshot, mapping: &'a Mapping, scores: bool) -> Self {
         ShardCtx {
@@ -2162,7 +2190,7 @@ impl<'a> ShardCtx<'a> {
             kids: std::sync::Mutex::new(Vec::new()),
             runtime: Vec::new(),
             new_exec: !crate::exec::legacy_enabled(),
-            term_lists: std::sync::Mutex::new(HashMap::new()),
+            term_lists: Arc::default(),
             range_preds: std::sync::Mutex::new(Vec::new()),
             mem: crate::qmem::QueryMem::new(index.query_budget()),
         }

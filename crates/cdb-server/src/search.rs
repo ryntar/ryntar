@@ -212,6 +212,8 @@ pub struct SearchReq {
     /// `query` or `post_filter` has a nested query: its paths are checked on every shard, with or without
     /// documents
     pub has_nested: bool,
+    /// long `terms` lists of the query converted once for all shards (`exec::clause::terms_pred_cached`)
+    pub term_lists: Arc<crate::query::TermLists>,
 }
 
 /// The segments of all shards of a request, by index uuid.
@@ -808,6 +810,7 @@ impl SearchReq {
         Ok(SearchReq {
             inner,
             has_nested,
+            term_lists: Arc::default(),
             query,
             from,
             size,
@@ -1973,6 +1976,7 @@ pub fn run_shard(
     let mut ctx = ShardCtx::new(&t.index, &t.snap, &mapping, need_scores);
     ctx.knn.k = req.size;
     ctx.runtime = req.runtime.clone();
+    ctx.term_lists = req.term_lists.clone();
     if t.snap.segs.is_empty() {
         ctx.build_check(&req.query)?;
     }
