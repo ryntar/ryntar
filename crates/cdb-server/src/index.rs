@@ -659,7 +659,12 @@ fn src_block(lens: impl ExactSizeIterator<Item = u32>, docs: &[u8], legacy: bool
     }
     raw.extend_from_slice(docs);
     let mut stored = Vec::with_capacity(raw.len() / 3);
-    compress::wrap_level(if legacy { Compression::Lz4 } else { SRC_CODEC }, SRC_ZSTD_LEVEL, &raw, &mut stored);
+    compress::wrap_level(
+        if legacy { Compression::Lz4 } else { SRC_CODEC },
+        SRC_ZSTD_LEVEL,
+        &raw,
+        &mut stored,
+    );
     stored
 }
 
@@ -4914,7 +4919,11 @@ impl Index {
         // bytes on disk (for the floor of the policy): counted once per segment and cached; the directory is
         // listed once for the segments not counted yet
         let listing = match segs.iter().find(|s| !s.seg.store_bytes_cached()) {
-            Some(s) => s.seg.base.rsplit_once('/').and_then(|(d, _)| Some((d.to_string(), s.seg.storage.list(d).ok()?))),
+            Some(s) => s
+                .seg
+                .base
+                .rsplit_once('/')
+                .and_then(|(d, _)| Some((d.to_string(), s.seg.storage.list(d).ok()?))),
             None => None,
         };
         segs.iter()
@@ -6921,7 +6930,15 @@ mod layout_size_tests {
     #[test]
     fn source_blocks_of_any_zstd_level_read_alike() {
         let docs: Vec<Vec<u8>> = (0..1000u32)
-            .map(|i| format!(r#"{{"name":"Place {}","country_code":"C{}","population":{}}}"#, i % 97, i % 13, i * 31).into_bytes())
+            .map(|i| {
+                format!(
+                    r#"{{"name":"Place {}","country_code":"C{}","population":{}}}"#,
+                    i % 97,
+                    i % 13,
+                    i * 31
+                )
+                .into_bytes()
+            })
             .collect();
         let refs: Vec<&[u8]> = docs.iter().map(|d| d.as_slice()).collect();
         let new = src_block(refs[..128].iter().map(|d| d.len() as u32), &refs[..128].concat(), false);
@@ -6938,7 +6955,12 @@ mod layout_size_tests {
         compress::wrap(Compression::Zstd, &raw, &mut lvl3);
         let mut again = Vec::new();
         compress::wrap_level(Compression::Zstd, SRC_ZSTD_LEVEL, &raw, &mut again);
-        assert!(again.len() <= lvl3.len(), "level {SRC_ZSTD_LEVEL} {} > level 3 {}", again.len(), lvl3.len());
+        assert!(
+            again.len() <= lvl3.len(),
+            "level {SRC_ZSTD_LEVEL} {} > level 3 {}",
+            again.len(),
+            lvl3.len()
+        );
         let mem = cdb_format::storage::MemStorage::new();
         let mut w = SrcWriter::create(&mem, "s.src", false).expect("create");
         w.copy(&new, 128).expect("copy");

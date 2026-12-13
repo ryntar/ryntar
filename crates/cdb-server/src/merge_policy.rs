@@ -198,12 +198,25 @@ pub fn pick_many(segs: &[SegSize], width: usize) -> Vec<Vec<usize>> {
         };
         let live: u64 = picked.iter().map(|&i| cur[i].0.live).sum();
         // (the merged segment's bytes: its live rows at the average row size of its sources)
-        let (rows, bytes) = picked.iter().fold((0u64, 0u64), |(r, b), &i| (r + cur[i].0.rows, b + cur[i].0.bytes));
-        let bytes = if rows == 0 { 0 } else { (bytes as u128 * live as u128 / rows as u128) as u64 };
+        let (rows, bytes) = picked
+            .iter()
+            .fold((0u64, 0u64), |(r, b), &i| (r + cur[i].0.rows, b + cur[i].0.bytes));
+        let bytes = if rows == 0 {
+            0
+        } else {
+            (bytes as u128 * live as u128 / rows as u128) as u64
+        };
         for &i in picked.iter().rev() {
             cur.remove(i);
         }
-        cur.push((SegSize { rows: live, live, bytes }, None));
+        cur.push((
+            SegSize {
+                rows: live,
+                live,
+                bytes,
+            },
+            None,
+        ));
         out.push(orig);
     }
     out
@@ -214,7 +227,11 @@ mod tests {
     use super::*;
 
     fn full(rows: u64) -> SegSize {
-        SegSize { rows, live: rows, bytes: 0 }
+        SegSize {
+            rows,
+            live: rows,
+            bytes: 0,
+        }
     }
 
     /// Applies merges until the policy is satisfied; returns the number of merges.
@@ -410,7 +427,11 @@ mod tests {
                     for i in picked.iter().rev() {
                         segs.remove(*i);
                     }
-                    segs.push(SegSize { rows: live, live, bytes });
+                    segs.push(SegSize {
+                        rows: live,
+                        live,
+                        bytes,
+                    });
                 }
             }
             assert_eq!(segs.iter().map(|s| s.live).sum::<u64>(), 76 * 30_000);
@@ -418,7 +439,10 @@ mod tests {
         };
         let unknown = settle_with(0);
         let small = settle_with(210);
-        assert!(small < unknown, "{small} segments with the byte floor, {unknown} without");
+        assert!(
+            small < unknown,
+            "{small} segments with the byte floor, {unknown} without"
+        );
         // large rows: the row floor decides, as before
         assert_eq!(settle_with(30_000), unknown);
     }
