@@ -1333,8 +1333,19 @@ impl Seg {
     /// decodes (or looks up in the cache) each block once, and copies nothing. `memo` must be used with this
     /// segment only.
     pub fn source_in<'m>(&self, row: u32, memo: &'m mut Option<(usize, Arc<SrcBlock>)>) -> EsResult<&'m [u8]> {
-        let bi = self.src.block_of(row);
-        let first = self.src.block_rows(bi).start;
+        // (rows of a page in a segment mostly follow each other: the kept block is tried before the directory
+        // is searched)
+        let kept = memo
+            .as_ref()
+            .map(|(b, _)| (*b, self.src.block_rows(*b)))
+            .filter(|(_, rows)| rows.contains(&row));
+        let (bi, first) = match kept {
+            Some((b, rows)) => (b, rows.start),
+            None => {
+                let bi = self.src.block_of(row);
+                (bi, self.src.block_rows(bi).start)
+            }
+        };
         if !matches!(memo, Some((b, _)) if *b == bi) {
             *memo = Some((bi, self.src_block(bi)?));
         }
@@ -5456,6 +5467,77 @@ fn collect_path(v: &J, parts: &[&str], out: &mut Vec<String>) {
 mod tests {
     use super::*;
     use cdb_format::storage::{LocalFs, StorageWrite};
+
+    /// `source_in` with a kept block answers every row as a fresh lookup does, whatever order the rows come
+    /// in (ascending, descending, random, repeated) and however the blocks are cut (by count and by bytes).
+    #[test]
+    fn source_in_with_a_kept_block_reads_every_row() {
+        let dir = std::env::temp_dir().join(format!("ryntar-srcin-{}", crate::util::new_id()));
+        let storage: Arc<dyn Storage> = Arc::new(LocalFs::new(&dir).expect("fs"));
+        let budget = cdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
+        let cache = BlockCache::new(16 << 20, budget);
+        let mapping =
+            Mapping::from_json(&serde_json::json!({"properties": {"k": {"type": "keyword"}}})).expect("mapping");
+        let settings = Settings::parse(
+            &serde_json::json!({"index": {"number_of_shards": 1}}),
+            "srcin".into(),
+            0,
+        )
+        .expect("settings");
+        let index = Index::new("s", settings, mapping, storage, cache).expect("index");
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        for i in 0..1500 {
+            // (some large documents close blocks by bytes before they reach their count)
+            let pad = "p".repeat(if rnd(20) == 0 { 9000 } else { rnd(300) as usize });
+            let doc = serde_json::json!({ "k": format!("v{i}"), "pad": pad });
+            let parsed = index.parse_doc(&doc).expect("parse");
+            index
+                .index_doc(
+                    format!("d{i}"),
+                    Arc::from(doc.to_string().into_bytes()),
+                    parsed,
+                    false,
+                    None,
+                )
+                .expect("index");
+        }
+        index.refresh().expect("refresh");
+        let snap = index.shards[0].snapshot();
+        let (mut checked, mut blocks) = (0, 0);
+        for st in &snap.segs {
+            let seg = &st.seg;
+            let rows = seg.src.rows;
+            blocks = blocks.max(seg.src.blocks());
+            let want: Vec<Vec<u8>> = (0..rows)
+                .map(|r| seg.source_in(r, &mut None).expect("source").to_vec())
+                .collect();
+            let mut orders: Vec<Vec<u32>> = vec![(0..rows).collect(), (0..rows).rev().collect()];
+            orders.push((0..3 * rows).map(|_| rnd(rows as u64) as u32).collect());
+            // runs of neighbouring rows from random places
+            orders.push((0..rows).map(|i| ((i / 7) * 131 + i % 7) % rows).collect());
+            for order in orders {
+                let mut memo = None;
+                for r in order {
+                    assert_eq!(
+                        seg.source_in(r, &mut memo).expect("source"),
+                        &want[r as usize][..],
+                        "row {r}"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 0 && blocks > 4, "{checked} rows, {blocks} blocks");
+        drop(snap);
+        drop(index);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Local files; the first segment file created while `fail` is set fails, after `hook` ran.
     struct Flaky {
