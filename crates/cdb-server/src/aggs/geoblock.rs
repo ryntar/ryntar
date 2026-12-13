@@ -475,6 +475,10 @@ fn set_total(acc: &mut [f64], t: i128) {
 
 /// [`centroid_sums`] of the rows `docs` of columns without nulls and further points: runs of consecutive
 /// rows are quantized a slice at a time (a loop without branches) before the sums take them.
+///
+/// A run whose sums are exact (see [`exact_total`]) adds the encodings as integers straight from the columns:
+/// a quantized latitude is `enc_lat · 45` units of 2⁻³⁰, a longitude `enc_lon · 90`, exactly the integers
+/// [`centroid_sums`] takes from the quantized doubles.
 fn centroid_dense(acc: &mut [f64], la: &[f64], lo: &[f64], docs: &RoaringBitmap) {
     const RUN: u32 = 4096;
     let mut q: Vec<(f64, f64)> = Vec::with_capacity(RUN as usize);
@@ -483,6 +487,33 @@ fn centroid_dense(acc: &mut [f64], la: &[f64], lo: &[f64], docs: &RoaringBitmap)
     while a < all.end {
         let b = a.saturating_add(RUN).min(all.end);
         let n = docs.range_cardinality(a..b);
+        if n == 0 {
+            a = b;
+            continue;
+        }
+        if let (Some(lat), Some(lon)) = (exact_total(acc[0], acc[1]), exact_total(acc[2], acc[3])) {
+            // (a run's sums of 32-bit encodings stay far inside i64)
+            let (mut ya, mut xa) = (0i64, 0i64);
+            if n == (b - a) as u64 {
+                let (sa, so) = (&la[a as usize..b as usize], &lo[a as usize..b as usize]);
+                for (&y, &x) in sa.iter().zip(so) {
+                    ya += crate::geo::enc_lat(y);
+                    xa += crate::geo::enc_lon(x);
+                }
+            } else {
+                for r in docs.range(a..b) {
+                    ya += crate::geo::enc_lat(la[r as usize]);
+                    xa += crate::geo::enc_lon(lo[r as usize]);
+                }
+            }
+            set_total(&mut acc[0..2], lat + ya as i128 * 45);
+            set_total(&mut acc[2..4], lon + xa as i128 * 90);
+            acc[4] += n as f64;
+            acc[5] = acc[5].max(0.0);
+            acc[6] += n as f64;
+            a = b;
+            continue;
+        }
         q.clear();
         if n == (b - a) as u64 {
             let (sa, so) = (&la[a as usize..b as usize], &lo[a as usize..b as usize]);
@@ -591,6 +622,64 @@ fn cov(_: usize) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `centroid_dense` leaves exactly the state of the quantized points summed by `centroid_sums` run by run
+    /// (the path before the integer sums of the encodings), from exact and from inexact starting states.
+    #[test]
+    fn centroid_dense_matches_quantized_sums() {
+        let mut x = 0x0123_4567_89ab_cdefu64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let reference = |acc: &mut [f64], la: &[f64], lo: &[f64], docs: &RoaringBitmap| {
+            let all = span(docs);
+            let mut a = all.start;
+            while a < all.end {
+                let b = a.saturating_add(4096).min(all.end);
+                let q: Vec<(f64, f64)> = docs
+                    .range(a..b)
+                    .map(|r| crate::geo::quantize(la[r as usize], lo[r as usize]))
+                    .collect();
+                centroid_sums(acc, &q);
+                a = b;
+            }
+        };
+        for case in 0..24 {
+            let rows = 1 + (next() % 40_000) as usize;
+            let f = |r: u64| (r % 2_000_001) as f64 / 1_000_000.0 - 1.0;
+            let (la, lo): (Vec<f64>, Vec<f64>) = (0..rows)
+                .map(|_| match case % 3 {
+                    0 => (55.0 + 3.0 * f(next()), 7.0 + 3.0 * f(next())),
+                    1 => (90.0 * f(next()), 180.0 * f(next())),
+                    _ => (89.99 + 0.01 * f(next()).abs(), 179.99 + 0.01 * f(next()).abs()),
+                })
+                .unzip();
+            let docs: RoaringBitmap = match case % 4 {
+                0 => (0..rows as u32).collect(),
+                1 => (0..rows as u32).filter(|_| next() % 3 != 0).collect(),
+                2 => (0..rows as u32).filter(|_| next() % 50 == 0).collect(),
+                _ => (rows as u32 / 3..rows as u32).collect(),
+            };
+            let starts: [[f64; 7]; 3] = [
+                [0.0; 7],
+                // an earlier segment's exact state
+                [1234.5, 0.0, -987.25, 0.0, 10.0, 0.0, 10.0],
+                // a state off the lattice: the compensated additions one by one
+                [0.1, 1e-18, 0.3, 0.0, 3.0, 0.0, 3.0],
+            ];
+            for s in starts {
+                let (mut one, mut two) = (s.to_vec(), s.to_vec());
+                centroid_dense(&mut one, &la, &lo, &docs);
+                reference(&mut two, &la, &lo, &docs);
+                for i in 0..7 {
+                    assert_eq!(one[i].to_bits(), two[i].to_bits(), "case {case} slot {i}: {one:?} {two:?}");
+                }
+            }
+        }
+    }
 
     /// The integer sums leave exactly the state the compensated additions one by one do.
     #[test]
