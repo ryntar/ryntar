@@ -391,6 +391,13 @@ pub fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<B
                 None => return legacy(),
             }
         }
+        // `prefix`, `wildcard` and `regexp` over a text field: constant score (`ShardCtx::multi_term`, the union
+        // of the postings of the matching terms of the segment), evaluated once with that score known
+        Q::Prefix { field, boost, .. } | Q::MultiTerm { field, boost, .. } if text_plain(ctx, field) => {
+            return fallback(score_of(need, *boost))
+        }
+        // `query_string` / `simple_query_string`: the queries the string expands to (once per shard and request)
+        Q::QueryString { ast, opts } => return compile(ctx, &*ctx.query_string(ast, opts)?, st, scored),
         // `prefix`, `wildcard`, `regexp` and `match_bool_prefix` over a keyword field: constant score, the rows
         // whose value is one of the dictionary values the pattern matches (`ShardCtx::multi_term`)
         Q::Prefix { field, boost, .. } | Q::MultiTerm { field, boost, .. } | Q::BoolPrefix { field, boost, .. }
@@ -412,6 +419,17 @@ fn keyword_plain(ctx: &ShardCtx, field: &str) -> bool {
             .mapping
             .get(field)
             .is_some_and(|f| matches!(f.ty, FType::Keyword { .. }))
+}
+
+/// A field mapped as `text` whose multi-term queries (`prefix`, `wildcard`, `regexp`) the legacy evaluation
+/// answers with a constant score: not shadowed by a runtime field, not a `histogram`.
+pub(crate) fn text_plain(ctx: &ShardCtx, field: &str) -> bool {
+    !field.starts_with('_')
+        && ctx.runtime_field(field).is_none()
+        && ctx
+            .mapping
+            .get(field)
+            .is_some_and(|f| f.ty.is_text() && f.declared.as_deref() != Some("histogram"))
 }
 
 /// Dictionary runs above which a pattern stays on the legacy evaluation (one interval per run).
@@ -597,6 +615,11 @@ pub fn compile_pure(ctx: &ShardCtx, q: &Q) -> bool {
             .chain(should)
             .chain(must_not)
             .all(|q| compile_pure(ctx, q)),
+        // multi-term queries over a keyword or text field: the dictionary of the segment and its rows are read,
+        // nothing is converted per segment (the pattern is built when the request is parsed)
+        Q::Prefix { field, .. } | Q::MultiTerm { field, .. } => keyword_plain(ctx, field) || text_plain(ctx, field),
+        // (the expansion is built once per shard, before any segment is read: `ShardCtx::build_check`)
+        Q::QueryString { ast, opts } => ctx.query_string(ast, opts).is_ok_and(|q| compile_pure(ctx, &q)),
         _ => false,
     }
 }
@@ -644,7 +667,11 @@ pub fn const_shape(ctx: &ShardCtx, q: &Q) -> bool {
         Q::Bool { must, should, .. } => should.is_empty() && must.iter().all(|q| const_shape(ctx, q)),
         // multi-term queries over a keyword field (`keyword_multi_term`, or the legacy evaluation with the same
         // constant score)
-        Q::Prefix { field, .. } | Q::MultiTerm { field, .. } | Q::BoolPrefix { field, .. } => keyword_plain(ctx, field),
+        Q::Prefix { field, .. } | Q::MultiTerm { field, .. } => keyword_plain(ctx, field) || text_plain(ctx, field),
+        Q::BoolPrefix { field, .. } => keyword_plain(ctx, field),
+        // `query_string` / `simple_query_string`: what the string expands to (an expansion that fails: the legacy
+        // evaluation reports it)
+        Q::QueryString { ast, opts } => ctx.query_string(ast, opts).is_ok_and(|q| const_shape(ctx, &q)),
         // the geo queries `leaf_geo` runs natively: constant scores
         Q::GeoBox { field, .. }
         | Q::GeoDistance {
