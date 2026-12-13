@@ -504,6 +504,11 @@ const SRC_BLOCK_BYTES: usize = 64 * 1024;
 /// Compression of the `_source` blocks written now (blocks of older segments keep theirs: the codec is in each
 /// block's header).
 const SRC_CODEC: Compression = Compression::Zstd;
+/// zstd level of the `_source` blocks written now. Not stored: blocks of any level decode alike and as fast
+/// (a level-9 block of geonames decodes no slower than a level-3 one), so a higher level costs write time only:
+/// geonames `.src` -10..-11% against level 3, compression 4-5 times slower (paid once, at flush: merges copy
+/// the blocks as they are).
+const SRC_ZSTD_LEVEL: i32 = 9;
 /// Last 8 bytes of a `.src` file whose block directory is in its tail.
 const SRC_MAGIC: &[u8; 8] = b"RSRC0002";
 
@@ -654,7 +659,7 @@ fn src_block(lens: impl ExactSizeIterator<Item = u32>, docs: &[u8], legacy: bool
     }
     raw.extend_from_slice(docs);
     let mut stored = Vec::with_capacity(raw.len() / 3);
-    compress::wrap(if legacy { Compression::Lz4 } else { SRC_CODEC }, &raw, &mut stored);
+    compress::wrap_level(if legacy { Compression::Lz4 } else { SRC_CODEC }, SRC_ZSTD_LEVEL, &raw, &mut stored);
     stored
 }
 
@@ -6826,6 +6831,48 @@ mod audit_value_tests {
 #[cfg(test)]
 mod layout_size_tests {
     use super::*;
+
+    /// `_source` blocks are written at `SRC_ZSTD_LEVEL`; a file holding blocks of the earlier level 3 next to
+    /// them (a merge copies old blocks as they are) reads back the same documents.
+    #[test]
+    fn source_blocks_of_any_zstd_level_read_alike() {
+        let docs: Vec<Vec<u8>> = (0..1000u32)
+            .map(|i| format!(r#"{{"name":"Place {}","country_code":"C{}","population":{}}}"#, i % 97, i % 13, i * 31).into_bytes())
+            .collect();
+        let refs: Vec<&[u8]> = docs.iter().map(|d| d.as_slice()).collect();
+        let new = src_block(refs[..128].iter().map(|d| d.len() as u32), &refs[..128].concat(), false);
+        let mut lvl3 = Vec::new();
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&128u32.to_le_bytes());
+        let mut off = 0u32;
+        raw.extend_from_slice(&off.to_le_bytes());
+        for d in &refs[128..256] {
+            off += d.len() as u32;
+            raw.extend_from_slice(&off.to_le_bytes());
+        }
+        raw.extend_from_slice(&refs[128..256].concat());
+        compress::wrap(Compression::Zstd, &raw, &mut lvl3);
+        let mut again = Vec::new();
+        compress::wrap_level(Compression::Zstd, SRC_ZSTD_LEVEL, &raw, &mut again);
+        assert!(again.len() <= lvl3.len(), "level {SRC_ZSTD_LEVEL} {} > level 3 {}", again.len(), lvl3.len());
+        let mem = cdb_format::storage::MemStorage::new();
+        let mut w = SrcWriter::create(&mem, "s.src", false).expect("create");
+        w.copy(&new, 128).expect("copy");
+        w.copy(&lvl3, 128).expect("copy");
+        w.push_all(&refs[256..]).expect("push");
+        w.finish().expect("finish");
+        let src = SrcFile::open(&mem, "s.src", Vec::new(), 1000).expect("open");
+        let mut got = Vec::new();
+        for b in 0..src.blocks() {
+            let data = compress::unwrap(src.stored(b).expect("block")).expect("decode");
+            let mut r = cdb_codec::Rd::new(&data);
+            let cnt = r.u32().expect("count") as usize;
+            let offs: Vec<u32> = (0..=cnt).map(|_| r.u32().expect("offset")).collect();
+            let rest = r.rest();
+            got.extend((0..cnt).map(|i| rest[offs[i] as usize..offs[i + 1] as usize].to_vec()));
+        }
+        assert_eq!(got, docs);
+    }
 
     /// Sizes of the id file, the `_id` column and `_source` of existing segments in the old layout against the
     /// layout written now, without changing them (the new files go to memory). `RYNTAR_SIZE_BASES`: absolute

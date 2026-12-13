@@ -5,12 +5,21 @@ use cdb_common::{Error, Result};
 /// Maximum size of a decompressed block (protection against "bombs" in corrupted files).
 pub const MAX_RAW: usize = 256 << 20;
 
+/// The zstd level of [`wrap`].
+pub const ZSTD_LEVEL: i32 = 3;
+
 /// Wrap `raw`: `[codec u8][raw_len u32 if compressed][data]`. Compression is applied only if it saves at least 5%.
 pub fn wrap(codec: Compression, raw: &[u8], out: &mut Vec<u8>) {
+    wrap_level(codec, ZSTD_LEVEL, raw, out)
+}
+
+/// [`wrap`] with another zstd level (ignored by the other codecs). The level is not stored: a reader decodes
+/// a block of any level the same way, so it only trades write time against size.
+pub fn wrap_level(codec: Compression, zstd_level: i32, raw: &[u8], out: &mut Vec<u8>) {
     let compressed: Option<Vec<u8>> = match codec {
         Compression::None => None,
         Compression::Lz4 => Some(lz4_flex::block::compress(raw)),
-        Compression::Zstd => zstd::bulk::compress(raw, 3).ok(),
+        Compression::Zstd => zstd::bulk::compress(raw, zstd_level).ok(),
     };
     match compressed {
         Some(c) if raw.len() <= MAX_RAW && c.len() + 5 < raw.len() - raw.len() / 20 => {
@@ -77,5 +86,26 @@ mod tests {
         assert!(unwrap(&[]).is_err());
         assert!(unwrap(&[9, 0, 0, 0, 0]).is_err());
         assert!(unwrap(&[1, 0xff, 0xff, 0xff, 0xff, 0]).is_err());
+    }
+
+    #[test]
+    fn any_zstd_level_reads_back_the_same_way() {
+        // text that compresses better at a higher level
+        let raw: Vec<u8> = (0..4000u32)
+            .flat_map(|i| format!("{{\"name\":\"place {}\",\"pop\":{}}}", i % 613, i * 7919 % 100_003).into_bytes())
+            .collect();
+        let mut fast = Vec::new();
+        wrap(Compression::Zstd, &raw, &mut fast);
+        let mut small = Vec::new();
+        wrap_level(Compression::Zstd, 9, &raw, &mut small);
+        assert_eq!((fast[0], small[0]), (2, 2));
+        assert!(small.len() <= fast.len(), "{} > {}", small.len(), fast.len());
+        assert_eq!(&*unwrap(&small).unwrap(), &raw[..]);
+        assert_eq!(&*unwrap(&fast).unwrap(), &raw[..]);
+        // the other codecs ignore the level
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        wrap(Compression::Lz4, &raw, &mut a);
+        wrap_level(Compression::Lz4, 9, &raw, &mut b);
+        assert_eq!(a, b);
     }
 }
