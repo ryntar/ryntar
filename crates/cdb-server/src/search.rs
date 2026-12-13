@@ -4562,6 +4562,7 @@ fn serialized_part(
     let source = matches!(req.source, SourceFilter::All);
     let field_sorts = req.explicit_sort && specs.iter().any(|s| matches!(s.field, SortField::Field(_)));
     let mut ip_sorts: Vec<Option<u128>> = vec![None; if field_sorts { targets.len() } else { 0 }];
+    let mut last_score: Option<(u32, String)> = None;
     // (the level-1 spans of `fetch_part`, for the stages this hit has)
     let trace = crate::obs::current();
     let mut lap_at = crate::obs::clock(&trace);
@@ -4608,7 +4609,15 @@ fn serialized_part(
         }
         h.push_str(",\"_score\":");
         if scored {
-            put_json(&mut h, &score_json(c.score))?;
+            // (hits of a page often share their score: the last one printed is reused)
+            if last_score.as_ref().is_none_or(|(bits, _)| *bits != c.score.to_bits()) {
+                let mut text = String::new();
+                put_json(&mut text, &score_json(c.score))?;
+                last_score = Some((c.score.to_bits(), text));
+            }
+            if let Some((_, text)) = &last_score {
+                h.push_str(text);
+            }
         } else {
             h.push_str("null");
         }
