@@ -31,6 +31,7 @@ use crate::mapping::{FType, FieldDef};
 use crate::query::{parse_msm, range_pred, term_pred, terms_pred, value_text, Fuzz, ShardCtx, Q};
 use crate::vix::VxKind;
 use cdb_engine::scan::Pred;
+use cdb_format::SortedKeys;
 use roaring::RoaringBitmap;
 use serde_json::Value as J;
 use std::sync::Arc;
@@ -261,7 +262,8 @@ pub fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<B
             if matches!(f.ty, FType::Range(_) | FType::DenseVector(_)) {
                 return legacy();
             }
-            match ColLeaf::new(st, terms_pred_cached(ctx, f, values)?, score_of(need, *boost), "terms")? {
+            let (pred, keys) = terms_pred_cached(ctx, f, values)?;
+            match ColLeaf::with_keys(st, pred, keys.as_deref(), score_of(need, *boost), "terms")? {
                 Some(c) => Box::new(c),
                 None => return fallback(score_of(need, *boost)),
             }
@@ -496,9 +498,9 @@ fn keyword_multi_term(ctx: &ShardCtx, q: &Q, st: &SegState, need: bool) -> EsRes
 /// `values` reach `compile` once per segment), keyword values sorted and distinct so that the dictionary
 /// lookups of every segment walk them in order without sorting them again. The list is recognized by its
 /// address, length and column, checked against a copy of its first, middle and last values.
-fn terms_pred_cached(ctx: &ShardCtx, f: &FieldDef, values: &[J]) -> EsResult<Option<Arc<Pred>>> {
+fn terms_pred_cached(ctx: &ShardCtx, f: &FieldDef, values: &[J]) -> EsResult<TermsPred> {
     if values.len() <= 64 {
-        return Ok(terms_pred(f, values)?.map(Arc::new));
+        return Ok((terms_pred(f, values)?.map(Arc::new), None));
     }
     let key = (values.as_ptr() as usize, values.len(), f.col);
     let probe = J::Array(vec![
@@ -506,24 +508,30 @@ fn terms_pred_cached(ctx: &ShardCtx, f: &FieldDef, values: &[J]) -> EsResult<Opt
         values[values.len() / 2].clone(),
         values[values.len() - 1].clone(),
     ]);
-    if let Some((p, pred)) = ctx.term_lists.lock().ok().and_then(|m| m.get(&key).cloned()) {
+    if let Some((p, (pred, keys))) = ctx.term_lists.lock().ok().and_then(|m| m.get(&key).cloned()) {
         if p == probe {
-            return Ok(pred);
+            return Ok((pred, keys));
         }
     }
+    let mut keys = None;
     let pred = terms_pred(f, values)?.map(|p| match p {
         Pred::In(c, mut vs) if vs.iter().all(|v| v.as_bytes().is_some()) => {
             vs.sort_unstable_by(|a, b| a.as_bytes().cmp(&b.as_bytes()));
             vs.dedup_by(|a, b| a.as_bytes() == b.as_bytes());
+            // the same values packed for the dictionary walks of the segments
+            keys = Some(Arc::new(SortedKeys::new(vs.iter().filter_map(|v| v.as_bytes()))));
             Arc::new(Pred::In(c, vs))
         }
         p => Arc::new(p),
     });
     if let Ok(mut m) = ctx.term_lists.lock() {
-        m.insert(key, (probe, pred.clone()));
+        m.insert(key, (probe, (pred.clone(), keys.clone())));
     }
-    Ok(pred)
+    Ok((pred, keys))
 }
+
+/// A `terms` predicate and, for a long keyword list, its values packed for the dictionary walks.
+pub(crate) type TermsPred = (Option<Arc<Pred>>, Option<Arc<SortedKeys>>);
 
 /// The core predicate of a `range` over `f`, converted once per request (date math, formats) and shared by the
 /// segments. Errors are not kept: a failing conversion fails again the same way.

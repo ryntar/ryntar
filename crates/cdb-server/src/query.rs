@@ -1872,7 +1872,7 @@ pub struct ShardCtx<'a> {
     pub new_exec: bool,
     /// core predicates of long `terms` lists, converted (and sorted) once per request instead of once per
     /// segment (see `exec::clause::terms_pred_cached`)
-    pub(crate) term_lists: std::sync::Mutex<HashMap<(usize, usize, u32), (J, Option<Arc<Pred>>)>>,
+    pub(crate) term_lists: std::sync::Mutex<HashMap<(usize, usize, u32), (J, crate::exec::TermsPred)>>,
     /// core predicates of `range` queries (bounds and date options as the key), converted once per request
     /// instead of once per segment (see `exec::clause::range_pred_cached`)
     pub(crate) range_preds: std::sync::Mutex<RangePreds>,

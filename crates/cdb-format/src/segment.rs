@@ -18,6 +18,7 @@ use cdb_common::hash::hash_bytes;
 use cdb_common::metrics::METRICS;
 use cdb_common::{Error, Result};
 use roaring::RoaringBitmap;
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -1153,31 +1154,87 @@ impl SegmentReader {
     }
 
     /// The codes of many keys, given sorted and distinct, in their order (keys that are absent are left out):
-    /// one walk through the dictionary from the previous key's place instead of a search from the start per
-    /// key, without the Bloom filter (a miss costs a comparison or two here).
+    /// one walk through the dictionary and the keys together, without the Bloom filter (see
+    /// [`Self::dict_lookup_keys`]).
     pub fn dict_lookup_sorted(&self, meta: &ColumnMeta, keys: &[&[u8]]) -> Result<Vec<u32>> {
+        self.lookup_walk(meta, keys.len(), |i| (keys[i], prefix8(keys[i])))
+    }
+
+    /// [`Self::dict_lookup_sorted`] for keys packed once for many segments ([`SortedKeys`]: their prefixes
+    /// are computed once, not per segment).
+    pub fn dict_lookup_keys(&self, meta: &ColumnMeta, keys: &SortedKeys) -> Result<Vec<u32>> {
+        self.lookup_walk(meta, keys.len(), |i| (keys.keys.get(i), keys.pfx[i]))
+    }
+
+    /// The walk of the lookups above: `key(i)` is the `i`-th of `nk` sorted distinct keys with its prefix
+    /// ([`prefix8`]). Chunks that hold no key are skipped by a gallop over the chunks' first values; inside a
+    /// chunk, the values and the keys are merged, each side galloping over the other when it falls behind, so
+    /// the walk costs about the shorter list (few keys in a large dictionary, or few values under many keys)
+    /// and comparisons mostly stop at the prefixes.
+    fn lookup_walk<'k>(
+        &self,
+        meta: &ColumnMeta,
+        nk: usize,
+        key: impl Fn(usize) -> (&'k [u8], u64),
+    ) -> Result<Vec<u32>> {
         let idx = self.dict_index(meta)?;
         let n = idx.first.len();
-        let mut out = Vec::with_capacity(keys.len());
-        // the chunk of the previous key and the place in it after that key
-        let mut cur: Option<(usize, Arc<StrVec>)> = None;
-        let (mut c, mut within) = (0usize, 0usize);
-        for &key in keys {
-            // the last chunk whose first value is ≤ the key
-            let pp = gallop(c, n, |i| idx.first.get(i) <= key);
+        let mut out = Vec::new();
+        // key i < value e
+        let key_lt = |i: usize, e: &[u8], ep: u64| {
+            let (k, kp) = key(i);
+            cmp_prefixed(k, kp, e, ep) == Ordering::Less
+        };
+        let (mut i, mut c) = (0usize, 0usize);
+        while i < nk {
+            // the last chunk whose first value is ≤ key i
+            let (k, kp) = key(i);
+            let pp = gallop(c, n, |x| {
+                let f = idx.first.get(x);
+                cmp_prefixed(f, prefix8(f), k, kp) != Ordering::Greater
+            });
             if pp == 0 {
+                // key i is below every value: skip the keys below the first one
+                let f = idx.first.get(0);
+                let fp = prefix8(f);
+                i = gallop(i, nk, |y| key_lt(y, f, fp));
                 continue;
             }
-            if pp - 1 != c || cur.is_none() {
-                c = pp - 1;
-                cur = Some((c, self.dict_chunk(meta, &idx, c)?));
-                within = 0;
+            c = pp - 1;
+            // keys i..j fall into chunk c (below the first value of the next chunk)
+            let j = if c + 1 < n {
+                let f = idx.first.get(c + 1);
+                let fp = prefix8(f);
+                gallop(i, nk, |y| key_lt(y, f, fp))
+            } else {
+                nk
+            };
+            let ch = self.dict_chunk(meta, &idx, c)?;
+            let (offs, bytes) = ch.arrow_buffers();
+            let len = ch.len();
+            let get = |a: usize| &bytes[offs[a] as usize..offs[a + 1] as usize];
+            let (mut a, mut b) = (0usize, i);
+            while a < len && b < j {
+                let e = get(a);
+                let ep = prefix8(e);
+                let (k, kp) = key(b);
+                match cmp_prefixed(e, ep, k, kp) {
+                    Ordering::Equal => {
+                        out.push((c * DICT_CHUNK + a) as u32);
+                        a += 1;
+                        b += 1;
+                    }
+                    Ordering::Less => {
+                        a = gallop(a + 1, len, |x| {
+                            let e = get(x);
+                            cmp_prefixed(e, prefix8(e), k, kp) == Ordering::Less
+                        })
+                    }
+                    Ordering::Greater => b = gallop(b + 1, j, |y| key_lt(y, e, ep)),
+                }
             }
-            let Some((_, ch)) = cur.as_ref() else { continue };
-            within = gallop(within, ch.len(), |i| ch.get(i) < key);
-            if within < ch.len() && ch.get(within) == key {
-                out.push((c * DICT_CHUNK + within) as u32);
-            }
+            i = j;
+            c += 1;
         }
         Ok(out)
     }
@@ -1245,6 +1302,63 @@ impl SegmentReader {
 
 /// `partition_point` over `[from, n)` that probes `from`, `from + 1`, `from + 3`, … before the binary search:
 /// cheap when the answer is near `from`, as for a sorted run of keys.
+/// The first 8 bytes of `s` as a big-endian number, zero-padded: `prefix8(a) < prefix8(b)` implies `a < b`
+/// by bytes (and `a > b` for `>`), so equal prefixes are the only case that needs the bytes.
+#[inline]
+fn prefix8(s: &[u8]) -> u64 {
+    match s.first_chunk::<8>() {
+        Some(p) => u64::from_be_bytes(*p),
+        None => {
+            let mut b = [0u8; 8];
+            b[..s.len()].copy_from_slice(s);
+            u64::from_be_bytes(b)
+        }
+    }
+}
+
+/// `a.cmp(b)` by bytes, given their [`prefix8`].
+#[inline]
+fn cmp_prefixed(a: &[u8], ap: u64, b: &[u8], bp: u64) -> Ordering {
+    match ap.cmp(&bp) {
+        Ordering::Equal => a.cmp(b),
+        o => o,
+    }
+}
+
+/// Keys sorted by bytes and distinct, packed with their [`prefix8`]: made once for the lookups of a request in
+/// the dictionaries of many segments ([`SegmentReader::dict_lookup_keys`]).
+#[derive(Debug, Default)]
+pub struct SortedKeys {
+    keys: StrVec,
+    pfx: Vec<u64>,
+}
+
+impl SortedKeys {
+    /// The keys sorted and with duplicates removed.
+    pub fn new<'a>(keys: impl IntoIterator<Item = &'a [u8]>) -> Self {
+        let mut v: Vec<&[u8]> = keys.into_iter().collect();
+        v.sort_unstable();
+        v.dedup();
+        SortedKeys {
+            pfx: v.iter().map(|k| prefix8(k)).collect(),
+            keys: StrVec::from_iter(v),
+        }
+    }
+    pub fn len(&self) -> usize {
+        self.pfx.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.pfx.is_empty()
+    }
+    pub fn get(&self, i: usize) -> &[u8] {
+        self.keys.get(i)
+    }
+    /// Heap bytes held.
+    pub fn heap_bytes(&self) -> usize {
+        self.keys.heap_bytes() + self.pfx.capacity() * 8
+    }
+}
+
 fn gallop(from: usize, n: usize, pred: impl Fn(usize) -> bool) -> usize {
     let (mut lo, mut step) = (from, 1);
     while lo < n && pred(lo) {

@@ -281,6 +281,10 @@ impl KwDict<'_> {
     pub fn lookup_sorted(&self, keys: &[&[u8]]) -> EsResult<Vec<u32>> {
         Ok(self.col.reader.dict_lookup_sorted(&self.col.meta, keys)?)
     }
+    /// [`KwDict::lookup_sorted`] of keys packed once for many segments.
+    pub fn lookup_keys(&self, keys: &cdb_format::SortedKeys) -> EsResult<Vec<u32>> {
+        Ok(self.col.reader.dict_lookup_keys(&self.col.meta, keys)?)
+    }
 }
 
 #[cfg(test)]

@@ -86,6 +86,7 @@ pub mod topk;
 pub(crate) mod wand;
 pub mod window;
 
+pub(crate) use clause::TermsPred;
 #[allow(unused_imports)]
 pub use clause::{compile, const_shape, Clause, Est, KeyRange, Verifier, Within};
 pub(crate) use leaf_nested::scope_const;

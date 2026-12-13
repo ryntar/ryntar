@@ -2,7 +2,7 @@ use cdb_codec::compress::Compression;
 use cdb_codec::Bitmap;
 use cdb_common::hash::hash_u64;
 use cdb_common::Result;
-use cdb_format::segment::{KeywordOpts, SegmentReader, SegmentWriter, WriteOpts};
+use cdb_format::segment::{KeywordOpts, SegmentReader, SegmentWriter, SortedKeys, WriteOpts};
 use cdb_format::storage::{MemStorage, Storage, StorageWrite};
 use cdb_format::{BlockCache, ColType, StrVec};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -520,4 +520,80 @@ fn dictionary_may_be_wider_than_the_rows() {
         seg.postings(&m, 4).unwrap().map(|p| p.iter().collect::<Vec<_>>()),
         Some(vec![0])
     );
+}
+
+/// The sorted lookups (`dict_lookup_sorted`, `dict_lookup_keys`) give the codes of one `dict_lookup` per key, on
+/// random dictionaries of one to several chunks with short values, long shared prefixes (equal first 8 bytes),
+/// zero and 0xff bytes, and key lists from sparse to denser than the dictionary, with absent keys between,
+/// below and above the values.
+#[test]
+fn sorted_lookups_match_one_lookup_per_key() {
+    let mut s = 0x9E37_79B9_7F4A_7C15u64;
+    let mut rnd = move |n: u64| {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        s % n
+    };
+    for round in 0..60 {
+        let n = [1usize, 2, 7, 300, 1023, 1024, 1025, 2500, 5000][round % 9];
+        let alpha: &[u8] = [&b"ab"[..], b"\x00\x01\xfe\xff", b"abcdefghijklmnopqrstuvwxyz"][round % 3];
+        let common = [&b""[..], b"Saint Ma", b"Saint Martin de "][(round / 3) % 3];
+        let word = |rnd: &mut dyn FnMut(u64) -> u64| {
+            let mut w = if rnd(3) == 0 { common.to_vec() } else { Vec::new() };
+            for _ in 0..rnd(12) {
+                w.push(alpha[rnd(alpha.len() as u64) as usize]);
+            }
+            w
+        };
+        let vals: Vec<Vec<u8>> = (0..n).map(|_| word(&mut rnd)).collect();
+        let st = Arc::new(MemStorage::new());
+        let col = StrVec::from_iter(vals.iter().map(|v| v.as_slice()));
+        let mut w = SegmentWriter::create(&*st, "k", WriteOpts::default()).unwrap();
+        w.write_keyword(0, &col, None, KeywordOpts::default()).unwrap();
+        w.finish().unwrap();
+        let seg = SegmentReader::open(st, "k", BlockCache::unbounded(64 << 20)).unwrap();
+        let meta = seg.column(0).unwrap().unwrap();
+        for density in [1u64, 5, 50, 100] {
+            let mut keys: Vec<Vec<u8>> = vec![b"".to_vec(), vec![0xff; 9], vec![0]];
+            for v in &vals {
+                if rnd(100) < density {
+                    keys.push(v.clone());
+                }
+            }
+            for _ in 0..(n as u64 * density / 20 + 3) {
+                let mut k = word(&mut rnd);
+                if rnd(2) == 0 {
+                    k = vals[rnd(n as u64) as usize].clone();
+                    match rnd(3) {
+                        0 => k.push(0),
+                        1 => {
+                            k.pop();
+                        }
+                        _ => k.push(alpha[rnd(alpha.len() as u64) as usize]),
+                    }
+                }
+                keys.push(k);
+            }
+            let packed = SortedKeys::new(keys.iter().map(|k| k.as_slice()));
+            keys.sort_unstable();
+            keys.dedup();
+            assert_eq!(packed.len(), keys.len());
+            let refs: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
+            let want: Vec<u32> = refs.iter().filter_map(|k| seg.dict_lookup(&meta, k).unwrap()).collect();
+            assert_eq!(
+                seg.dict_lookup_sorted(&meta, &refs).unwrap(),
+                want,
+                "round {round} density {density}"
+            );
+            assert_eq!(
+                seg.dict_lookup_keys(&meta, &packed).unwrap(),
+                want,
+                "round {round} density {density}"
+            );
+            for (i, k) in refs.iter().enumerate() {
+                assert_eq!(packed.get(i), *k);
+            }
+        }
+    }
 }
