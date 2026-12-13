@@ -2803,7 +2803,7 @@ pub enum St {
     ),
     /// a few accumulators of a `Kind::Nums` metric
     Nums(Vec<f64>),
-    Card(rustc_hash::FxHashSet<TKey>),
+    Card(Card),
     Terms {
         buckets: BMap,
         other: u64,
@@ -2834,10 +2834,64 @@ pub enum St {
     None,
 }
 
+/// The state of a `cardinality`: the values whose hash is taken at the estimate (an `ip` field hashes the
+/// address of a key, and whether the field is bound as `ip` is known only then) and a sketch of the hashes
+/// taken while collecting (of values that hash the same either way). The estimate is a function of the set of
+/// all value hashes, so both parts together give what hashing every value at the estimate gives.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
+pub struct Card {
+    pub keys: rustc_hash::FxHashSet<TKey>,
+    pub hll: Option<Box<crate::hll::Sketch>>,
+}
+
+impl Card {
+    /// The hash of a value, as the estimate takes it.
+    pub fn add_hash(&mut self, precision: u32, h: u64) {
+        self.hll
+            .get_or_insert_with(|| Box::new(crate::hll::Sketch::new(precision)))
+            .add(h);
+    }
+
+    /// A keyword value: hashed now, unless it has the form of a stored `ip` key (its hash then depends on
+    /// the binding of the field).
+    #[inline]
+    pub fn add_arc(&mut self, precision: u32, s: &Arc<str>) {
+        if crate::ip::key_addr(s).is_some() {
+            self.keys.insert(TKey::S(s.clone()));
+        } else {
+            self.add_hash(precision, crate::hll::murmur3_128_h1(s.as_bytes()));
+        }
+    }
+
+    /// [`Card::add_arc`] of a borrowed value.
+    pub fn add_str(&mut self, precision: u32, s: &str) {
+        if crate::ip::key_addr(s).is_some() {
+            self.keys.insert(TKey::S(Arc::from(s)));
+        } else {
+            self.add_hash(precision, crate::hll::murmur3_128_h1(s.as_bytes()));
+        }
+    }
+
+    /// A number by the bits of its key (`TKey::I` of a long, `TKey::F` of a double): hashed as the estimate
+    /// hashes those keys.
+    pub fn add_bits(&mut self, precision: u32, bits: u64) {
+        self.add_hash(precision, crate::hll::mix64(bits));
+    }
+
+    pub fn merge(&mut self, o: Card) {
+        self.keys.extend(o.keys);
+        match (&mut self.hll, o.hll) {
+            (Some(a), Some(b)) => a.merge(*b),
+            (a @ None, b) => *a = b,
+            (Some(_), None) => {}
+        }
+    }
+}
+
 fn new_state(d: &AggDef) -> St {
     match &d.kind {
         Kind::Metric { .. } => St::Met(Met::default()),
-        Kind::Cardinality { .. } => St::Card(rustc_hash::FxHashSet::default()),
+        Kind::Cardinality { .. } => St::Card(Card::default()),
         Kind::ExtStats { .. } => St::Ext(crate::aggmath::ExtMet::default()),
         Kind::Percentiles { compression, .. } => St::Pct(crate::aggmath::Digest::new(*compression)),
         Kind::Terms { .. } => St::Terms {
@@ -4117,7 +4171,7 @@ fn collect_special(
     let r = row as usize;
     match (&d.kind, s) {
         (Kind::Composite { sources, .. }, St::Comp(map)) => collect_combos(d, sources, p, map, row, score, ctx, st)?,
-        (Kind::Cardinality { missing, .. }, St::Card(set)) => {
+        (Kind::Cardinality { missing, .. }, St::Card(Card { keys: set, .. })) => {
             let Some(first) = key_of(p, r) else {
                 // the value of a document without one: of the type the column holds
                 let ty = p.field.as_ref().map(|f| &f.ty);
@@ -4566,7 +4620,7 @@ fn collect_range(
                 m.count += 1;
             }
         }
-        (Kind::Cardinality { .. }, St::Card(set)) => {
+        (Kind::Cardinality { .. }, St::Card(Card { keys: set, .. })) => {
             if let Some(key) = range.cols.row_key(row) {
                 set.insert(TKey::S(key));
             }
@@ -4686,7 +4740,7 @@ fn collect_extra(
         }
         (Kind::ExtStats { .. }, St::Ext(m)) => range.filter_map(num).for_each(|v| m.add(v)),
         (Kind::Percentiles { .. }, St::Pct(dg)) => dg.add_all(range.filter_map(num)),
-        (Kind::Cardinality { .. }, St::Card(set)) => {
+        (Kind::Cardinality { .. }, St::Card(Card { keys: set, .. })) => {
             if let (true, MvVals::K(codes), Some(Dv::K { dict, .. })) = (p.root, m.vals(), p.dv.as_deref()) {
                 if p.seen.is_empty() {
                     p.seen = vec![0u64; dict.len().div_ceil(64)];
@@ -4858,7 +4912,7 @@ fn collect_primary(
                 dg.add(v);
             }
         }
-        (Kind::Cardinality { .. }, St::Card(set)) => {
+        (Kind::Cardinality { .. }, St::Card(Card { keys: set, .. })) => {
             // keyword: the key is a shared pointer to the segment dictionary; clone only for a new value
             if let Some(dv) = p.dv.as_deref() {
                 if let (Dv::K { dict, .. }, Some(c)) = (dv, dv.code(r)) {
@@ -5298,14 +5352,17 @@ impl ShardAggs {
             }
         }
         // codes seen by root cardinalities → values
-        for (p, s) in preps.iter().zip(self.states.iter_mut()) {
-            if let (St::Card(set), Some(Dv::K { dict, .. })) = (s, p.dv.as_deref()) {
+        // (hashed now: the estimate needs only the hashes, ES too hashes the values of a segment's ordinals)
+        for ((d, p), s) in self.defs.iter().zip(preps.iter()).zip(self.states.iter_mut()) {
+            if let (Kind::Cardinality { precision, .. }, St::Card(card), Some(Dv::K { dict, .. })) =
+                (&d.kind, s, p.dv.as_deref())
+            {
                 for (w, bits) in p.seen.iter().enumerate() {
                     let mut b = *bits;
                     while b != 0 {
                         let c = w * 64 + b.trailing_zeros() as usize;
                         b &= b - 1;
-                        set.insert(TKey::S(dict[c].clone()));
+                        card.add_arc(*precision, &dict[c]);
                     }
                 }
             }
@@ -5730,7 +5787,7 @@ fn merge_state(d: &AggDef, into: &mut St, from: St, plain: bool) {
             a.min = a.min.min(b.min);
             a.max = a.max.max(b.max);
         }
-        (St::Card(a), St::Card(b)) => a.extend(b),
+        (St::Card(a), St::Card(b)) => a.merge(b),
         (St::Comp(a), St::Comp(b)) => {
             for (k, bucket) in b {
                 match a.get_mut(&k) {
@@ -5808,15 +5865,15 @@ fn merge_state(d: &AggDef, into: &mut St, from: St, plain: bool) {
     }
 }
 
-/// Cardinality value as ES estimates it (HyperLogLog++), from the exact key set.
-fn card_estimate(set: &rustc_hash::FxHashSet<TKey>, precision: u32, ip: bool) -> u64 {
-    card_estimate_parts(std::slice::from_ref(set), precision, ip)
+/// Cardinality value as ES estimates it (HyperLogLog++), from the values and hashes collected.
+fn card_estimate(card: &Card, precision: u32, ip: bool) -> u64 {
+    card_estimate_parts(std::slice::from_ref(card), precision, ip)
 }
 
 /// The value of [`card_estimate`] for the union of `parts`, without building the union: the estimate is a
 /// function of the set of value hashes, and a value in several parts only repeats its hash (the encoded
 /// hashes are counted distinct, a register keeps the maximum). Large inputs are hashed in parallel.
-fn card_estimate_parts(parts: &[rustc_hash::FxHashSet<TKey>], precision: u32, ip: bool) -> u64 {
+fn card_estimate_parts(parts: &[Card], precision: u32, ip: bool) -> u64 {
     let hash = |k: &TKey| match k {
         // an address is hashed as its 16 bytes
         TKey::S(s) if ip => match crate::ip::key_addr(s) {
@@ -5827,22 +5884,31 @@ fn card_estimate_parts(parts: &[rustc_hash::FxHashSet<TKey>], precision: u32, ip
         TKey::I(i) => crate::hll::mix64(*i as u64),
         TKey::F(bits) => crate::hll::mix64(*bits),
     };
-    let n: usize = parts.iter().map(|p| p.len()).sum();
+    let n: usize = parts.iter().map(|p| p.keys.len()).sum();
     let hashes: Vec<u64> = if n >= 1 << 16 {
         use rayon::prelude::*;
         let lists: Vec<Vec<u64>> = parts
             .par_iter()
             .flat_map_iter(|p| {
-                let keys: Vec<&TKey> = p.iter().collect();
+                let keys: Vec<&TKey> = p.keys.iter().collect();
                 keys.chunks(1 << 15).map(|c| c.to_vec()).collect::<Vec<_>>()
             })
             .map(|c| c.into_iter().map(hash).collect())
             .collect();
         lists.concat()
     } else {
-        parts.iter().flat_map(|p| p.iter().map(hash)).collect()
+        parts.iter().flat_map(|p| p.keys.iter().map(hash)).collect()
     };
-    crate::hll::estimate(&hashes, precision)
+    let mut sketch = crate::hll::Sketch::new(precision);
+    for p in parts {
+        if let Some(h) = &p.hll {
+            sketch.merge((**h).clone());
+        }
+    }
+    for h in hashes {
+        sketch.add(h);
+    }
+    sketch.estimate()
 }
 
 /// Merging shard buckets via a Lucene PriorityQueue (binary heap, strict lessThan), as in
@@ -7097,7 +7163,7 @@ pub fn reduce(spec: &J, mut shards: Vec<ShardAggs>) -> EsResult<J> {
     }
     let mut states: Vec<St> = defs.iter().map(new_state).collect();
     // the sets of a top-level cardinality are not merged: its value is estimated from the shard sets
-    let mut card_parts: Vec<Option<Vec<rustc_hash::FxHashSet<TKey>>>> = defs
+    let mut card_parts: Vec<Option<Vec<Card>>> = defs
         .iter()
         .map(|d| matches!(d.kind, Kind::Cardinality { .. }).then(Vec::new))
         .collect();
@@ -7278,7 +7344,16 @@ mod limit_tests {
         let key = |i: u64, kind: u64| match kind {
             0 => TKey::S(format!("v{}", i * 7919 % 1_000_003).into()),
             1 => TKey::I((i * 31) as i64 - 5000),
+            // stored `ip` keys among other strings
+            3 if i.is_multiple_of(4) => TKey::S(crate::ip::key(&[(i % 251) as u8; 16]).into()),
+            3 => TKey::S(format!("{:032x}", i * 7919).replace('0', "g").into()),
             _ => TKey::F(((i as f64) * 0.25).to_bits()),
+        };
+        // a value as the collectors add it: hashed into the sketch where its hash does not depend on the binding
+        let add = |c: &mut Card, k: &TKey, precision: u32| match k {
+            TKey::S(s) => c.add_arc(precision, s),
+            TKey::I(i) => c.add_bits(precision, *i as u64),
+            TKey::F(bits) => c.add_bits(precision, *bits),
         };
         // sizes around the linear-counting threshold of precision 14 (3072) and the parallel path (65536)
         for (n, kind, precision) in [
@@ -7288,24 +7363,41 @@ mod limit_tests {
             (90_000, 0, 14),
             (200_000, 2, 16),
             (70_000, 1, 4),
+            (5000, 3, 14),
+            (300, 3, 9),
         ] {
-            let mut parts: Vec<rustc_hash::FxHashSet<TKey>> = (0..5).map(|_| Default::default()).collect();
-            let mut union: rustc_hash::FxHashSet<TKey> = Default::default();
+            let mut parts: Vec<Card> = (0..5).map(|_| Default::default()).collect();
+            let mut hashed: Vec<Card> = (0..5).map(|_| Default::default()).collect();
+            let mut union = Card::default();
             for i in 0..n {
                 // overlapping parts: a value lands in one or two of them
                 let k = key(i, kind);
-                parts[(i % 5) as usize].insert(k.clone());
-                if i % 3 == 0 {
-                    parts[((i / 3) % 5) as usize].insert(k.clone());
+                parts[(i % 5) as usize].keys.insert(k.clone());
+                // the same values, some hashed while collecting and some kept as keys
+                let h = &mut hashed[(i % 5) as usize];
+                match i % 3 {
+                    0 => {
+                        h.keys.insert(k.clone());
+                    }
+                    _ => add(h, &k, precision),
                 }
-                union.insert(k);
+                if i % 3 == 0 {
+                    parts[((i / 3) % 5) as usize].keys.insert(k.clone());
+                    add(&mut hashed[((i / 3) % 5) as usize], &k, precision);
+                }
+                union.keys.insert(k);
+            }
+            // merged the way the reduce of sub-aggregations merges states
+            let mut merged = Card::default();
+            for h in hashed.iter().cloned() {
+                merged.merge(h);
             }
             for ip in [false, true] {
-                assert_eq!(
-                    card_estimate_parts(&parts, precision, ip),
-                    card_estimate(&union, precision, ip),
-                    "n {n}, kind {kind}, precision {precision}, ip {ip}"
-                );
+                let want = card_estimate(&union, precision, ip);
+                let what = format!("n {n}, kind {kind}, precision {precision}, ip {ip}");
+                assert_eq!(card_estimate_parts(&parts, precision, ip), want, "{what}");
+                assert_eq!(card_estimate_parts(&hashed, precision, ip), want, "{what}, hashed");
+                assert_eq!(card_estimate(&merged, precision, ip), want, "{what}, merged");
             }
         }
     }

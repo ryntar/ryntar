@@ -1322,6 +1322,7 @@ enum Acc {
         r: Reader,
         kw: bool,
         float: bool,
+        precision: u32,
         seen: FxHashSet<(u32, u64)>,
     },
 }
@@ -1396,6 +1397,7 @@ impl Acc {
             Kind::Cardinality {
                 field: name,
                 missing: None,
+                precision,
                 ..
             } => {
                 let Some((_, col)) = field(ctx, st, name)? else {
@@ -1413,6 +1415,7 @@ impl Acc {
                     r: Reader::new(col, &st.seg, want),
                     kw,
                     float,
+                    precision: *precision,
                     seen: FxHashSet::default(),
                 }))
             }
@@ -1449,10 +1452,13 @@ impl Acc {
                 all: *all,
                 cnt: Vec::new(),
             },
-            Acc::Card { r, kw, float, .. } => Acc::Card {
+            Acc::Card {
+                r, kw, float, precision, ..
+            } => Acc::Card {
                 r: r.fresh()?,
                 kw: *kw,
                 float: *float,
+                precision: *precision,
                 seen: FxHashSet::default(),
             },
             Acc::Float { .. } => return Err(internal("a double sum split into parts")),
@@ -1587,7 +1593,7 @@ impl Acc {
                 r.load(b)?;
                 cnt[oi] += rows.iter().filter(|&&i| r.ok(i)).count() as u64;
             }
-            Acc::Card { r, kw, float, seen } => {
+            Acc::Card { r, kw, float, seen, .. } => {
                 let m = *r.meta(b);
                 if r.empty(b) {
                     return Ok(());
@@ -1683,7 +1689,7 @@ impl Acc {
                     }
                 }
             }
-            Acc::Card { r, kw, float, seen } => {
+            Acc::Card { r, kw, float, seen, .. } => {
                 if r.empty(b) {
                     return Ok(());
                 }
@@ -1801,15 +1807,15 @@ fn card_bits(r: &Reader, kw: bool, float: bool, i: u32) -> u64 {
     }
 }
 
-/// The cardinality key of seen bits.
-fn card_key(r: &Reader, kw: bool, float: bool, bits: u64) -> EsResult<TKey> {
-    Ok(if kw {
-        TKey::S(Arc::from(r.col.dict().get_str(bits as u32)?))
-    } else if float {
-        TKey::F(bits)
+/// The value of seen bits into a cardinality: a keyword code's value, a number's bits (the key of a long or
+/// a double, hashed alike).
+fn card_add(card: &mut Card, r: &Reader, kw: bool, precision: u32, bits: u64) -> EsResult<()> {
+    if kw {
+        card.add_str(precision, &r.col.dict().get_str(bits as u32)?);
     } else {
-        TKey::I(bits as i64)
-    })
+        card.add_bits(precision, bits);
+    }
+    Ok(())
 }
 
 // ------------------------------------------------------------------ tables
@@ -1947,10 +1953,13 @@ impl Table {
     fn write(self, d: &AggDef, s: &mut St) -> EsResult<()> {
         let Some(k) = &self.keyer else {
             let a = &self.accs[0];
-            if let Acc::Card { r, kw, float, seen } = a {
-                if let St::Card(set) = s {
+            if let Acc::Card {
+                r, kw, precision, seen, ..
+            } = a
+            {
+                if let St::Card(card) = s {
                     for &(_, bits) in seen {
-                        set.insert(card_key(r, *kw, *float, bits)?);
+                        card_add(card, r, *kw, *precision, bits)?;
                     }
                 }
                 return Ok(());
@@ -1988,10 +1997,10 @@ impl Table {
             let b = bucket_mut(d, s, k.key(o as u32)?)?;
             b.count += c;
             for (j, a) in self.accs.iter().enumerate() {
-                if let Acc::Card { r, kw, float, .. } = a {
-                    if let (St::Card(set), Some(bits)) = (&mut b.subs[j], cards[j].get(&(o as u32))) {
+                if let Acc::Card { r, kw, precision, .. } = a {
+                    if let (St::Card(card), Some(bits)) = (&mut b.subs[j], cards[j].get(&(o as u32))) {
                         for &x in bits {
-                            set.insert(card_key(r, *kw, *float, x)?);
+                            card_add(card, r, *kw, *precision, x)?;
                         }
                     }
                     continue;
@@ -2407,7 +2416,7 @@ fn vix_terms(t: &mut Table, d: &AggDef, st: &SegState, sel: u64) -> EsResult<boo
 /// A root `cardinality` over a single-valued keyword column: the dictionary values of the selected rows,
 /// marked by code in a bitset (the table's set of `(ordinal, code)` pairs holds the same codes). When every
 /// row of the segment is selected they are the codes some row holds, from the segment's code counts.
-fn root_keyword_cardinality(col: u32, set: &mut FxHashSet<TKey>, st: &SegState, docs: &RoaringBitmap) -> EsResult<()> {
+fn root_keyword_cardinality(col: u32, precision: u32, card: &mut Card, st: &SegState, docs: &RoaringBitmap) -> EsResult<()> {
     bump!(ROOT_CARD);
     let dv = st.seg.dv(col)?;
     let Dv::K { codes, valid, dict } = &*dv else {
@@ -2441,8 +2450,8 @@ fn root_keyword_cardinality(col: u32, set: &mut FxHashSet<TKey>, st: &SegState, 
         while b != 0 {
             let c = w * 64 + b.trailing_zeros() as usize;
             b &= b - 1;
-            // one lookup: a value already in the set only drops the new handle
-            set.insert(TKey::S(dict[c].clone()));
+            // hashed now: the estimate needs only the hashes (ES too hashes each ordinal of a segment once)
+            card.add_arc(precision, &dict[c]);
         }
     }
     Ok(())
@@ -2458,8 +2467,15 @@ fn run_table(
     geo: &Geo,
 ) -> EsResult<()> {
     bump!(TABLES);
-    if let (None, [Acc::Card { r, kw: true, .. }], St::Card(set)) = (&t.keyer, t.accs.as_slice(), &mut *s) {
-        return root_keyword_cardinality(r.col.id(), set, st, docs);
+    if let (
+        None,
+        [Acc::Card {
+            r, kw: true, precision, ..
+        }],
+        St::Card(card),
+    ) = (&t.keyer, t.accs.as_slice(), &mut *s)
+    {
+        return root_keyword_cardinality(r.col.id(), *precision, card, st, docs);
     }
     let threads = rayon::current_num_threads().max(1);
     let parts = (geo.blocks / PART_BLOCKS).min(threads);
@@ -2638,7 +2654,12 @@ fn leaf_into(acc: &mut Acc, s: &mut St, b: usize, sel: Sel) -> EsResult<()> {
             m.count += sel.rows.iter().filter(|&&i| r.ok(i)).count() as u64;
             Ok(())
         }
-        (Acc::Card { r, kw, float, .. }, St::Card(set)) => {
+        (
+            Acc::Card {
+                r, kw, float, precision, ..
+            },
+            St::Card(card),
+        ) => {
             if r.empty(b) {
                 return Ok(());
             }
@@ -2652,10 +2673,7 @@ fn leaf_into(acc: &mut Acc, s: &mut St, b: usize, sel: Sel) -> EsResult<()> {
             bits.sort_unstable();
             bits.dedup();
             for x in bits {
-                let k = card_key(r, *kw, *float, x)?;
-                if !set.contains(&k) {
-                    set.insert(k);
-                }
+                card_add(card, r, *kw, *precision, x)?;
             }
             Ok(())
         }
