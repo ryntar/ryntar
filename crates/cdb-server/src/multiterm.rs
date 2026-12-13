@@ -177,6 +177,14 @@ impl TermMatcher {
     }
 
     pub fn regexp(pattern: &str, case_insensitive: bool) -> EsResult<TermMatcher> {
+        Self::regexp_with(pattern, case_insensitive, true)
+    }
+
+    /// [`TermMatcher::regexp`]; with `as_glob`, a pattern made only of literal text, `.` and `.*` (or `@`, `.+`)
+    /// and matched case-sensitively runs as the wildcard pattern it equals (`.` is one character as `?` is, `.*`
+    /// any sequence as `*` is, both anchored at the two ends), whose literal search after a star is faster than
+    /// the automaton on patterns that start with `.*`.
+    fn regexp_with(pattern: &str, case_insensitive: bool, as_glob: bool) -> EsResult<TermMatcher> {
         if pattern.len() > MAX_REGEX_LENGTH {
             return Err(EsError::illegal(format!(
                 "The length of regex [{}] used in the Regexp Query request has exceeded the allowed maximum of [{MAX_REGEX_LENGTH}]. This maximum can be set by changing the [index.max_regex_length] index level setting.",
@@ -184,6 +192,23 @@ impl TermMatcher {
             )));
         }
         let ast = Parser::new(pattern).parse()?;
+        if as_glob && !case_insensitive {
+            let (mut toks, mut lits) = (Vec::new(), Vec::new());
+            if ast.glob(&mut toks, &mut lits) {
+                if !lits.is_empty() {
+                    toks.push(lit(lits));
+                }
+                let prefix = match toks.first() {
+                    Some(Tok::Lit(l, _)) => String::from_utf8_lossy(l).into_owned(),
+                    _ => String::new(),
+                };
+                return Ok(TermMatcher {
+                    prefix,
+                    kind: Kind::Glob(toks),
+                    fold: false,
+                });
+            }
+        }
         let mut source = String::with_capacity(pattern.len() + 16);
         source.push_str("^(?:");
         ast.emit(&mut source);
@@ -421,6 +446,33 @@ impl Node {
                 }
             }
         }
+    }
+
+    /// Appends the node as wildcard tokens (literal bytes gathered in `lits` until a wildcard token comes);
+    /// `false` when it has another form.
+    fn glob(&self, toks: &mut Vec<Tok>, lits: &mut Vec<u8>) -> bool {
+        let mut push = |toks: &mut Vec<Tok>, lits: &mut Vec<u8>, t: Tok| {
+            if !lits.is_empty() {
+                toks.push(lit(std::mem::take(lits)));
+            }
+            // (`**` is `*`)
+            if !(matches!(t, Tok::Many) && matches!(toks.last(), Some(Tok::Many))) {
+                toks.push(t);
+            }
+        };
+        match self {
+            Node::Lit(s) => lits.extend_from_slice(s.as_bytes()),
+            Node::Any => push(toks, lits, Tok::One),
+            Node::AnyString => push(toks, lits, Tok::Many),
+            Node::Repeat(n, 0, None) if matches!(**n, Node::Any) => push(toks, lits, Tok::Many),
+            Node::Repeat(n, 1, None) if matches!(**n, Node::Any) => {
+                push(toks, lits, Tok::One);
+                push(toks, lits, Tok::Many);
+            }
+            Node::Concat(items) => return items.iter().all(|n| n.glob(toks, lits)),
+            _ => return false,
+        }
+        true
     }
 
     /// (literal text every match starts with, whether the node is exactly that literal)
@@ -762,7 +814,7 @@ mod tests {
         ];
         for p in patterns {
             for ci in [false, true] {
-                let m = TermMatcher::regexp(p, ci).unwrap();
+                let m = TermMatcher::regexp_with(p, ci, false).unwrap();
                 let Kind::Regex(re, Some(_)) = &m.kind else {
                     panic!("no automaton for {p}")
                 };
@@ -780,6 +832,47 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Regular expressions of literals, `.`, `.*`, `.+` and `@` run as wildcard patterns and match what the
+    /// automaton matches; the others (and case-insensitive ones) keep the automaton.
+    #[test]
+    fn regexps_that_are_wildcards_match_as_the_automaton() {
+        let alphabet = ['a', 'b', 'é', 'A', '\n', '.', '*'];
+        let parts = ["a", "b", "é", "ab", ".", ".*", ".+", "@", "\\.", "\\*", "\"a*\""];
+        let mut seed = 0x51ed_270b_27a9_4f3du64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let mut globs = 0;
+        for _ in 0..400 {
+            let pattern: String = (0..next(5)).map(|_| parts[next(parts.len())]).collect();
+            let fast = TermMatcher::regexp(&pattern, false).unwrap();
+            let slow = TermMatcher::regexp_with(&pattern, false, false).unwrap();
+            assert!(matches!(slow.kind, Kind::Regex(..)));
+            globs += matches!(fast.kind, Kind::Glob(_)) as u32;
+            assert_eq!(fast.literal_prefix(), slow.literal_prefix(), "{pattern:?}");
+            let mut dict: Vec<String> = (0..next(200))
+                .map(|_| (0..next(6)).map(|_| alphabet[next(alphabet.len())]).collect())
+                .collect();
+            dict.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+            dict.dedup();
+            let got: Vec<usize> = fast.matches(&dict).collect();
+            let want: Vec<usize> = slow.matches(&dict).collect();
+            assert_eq!(got, want, "{pattern:?}");
+            for t in &dict {
+                assert_eq!(fast.is_match(t), slow.is_match(t), "{pattern:?} {t:?}");
+            }
+        }
+        assert!(globs > 300, "{globs}");
+        for p in ["a|b", "[ab].*", "a*", "(ab)+", "a.{2}"] {
+            assert!(matches!(TermMatcher::regexp(p, false).unwrap().kind, Kind::Regex(..)), "{p}");
+        }
+        assert!(matches!(TermMatcher::regexp(".*b", true).unwrap().kind, Kind::Regex(..)));
+        assert!(matches!(TermMatcher::regexp(".*b", false).unwrap().kind, Kind::Glob(_)));
     }
 
     #[test]
