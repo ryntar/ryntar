@@ -1240,7 +1240,7 @@ mod tests {
             let mut pb = Vec::new();
             for t in 0..terms {
                 w.start_term(format!("term{t:08}").as_bytes());
-                for d in (0..docs).filter(|d| (d + t as u32) % 3 != 0) {
+                for d in (0..docs).filter(|d| !(d + t as u32).is_multiple_of(3)) {
                     let freq = 1 + (d + t as u32) % 4;
                     let pos: Vec<u32> = (0..freq).map(|k| k * 3 + d % 5).collect();
                     pb.clear();

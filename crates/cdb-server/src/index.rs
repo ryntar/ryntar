@@ -3162,9 +3162,9 @@ impl Index {
                         } else {
                             crate::esql::jd(f as f64)
                         };
-                        EsError::doc_field_shown(&def.path, &tname, x, &shown, cause)
+                        EsError::doc_field_shown(&def.path, tname, x, &shown, cause)
                     }
-                    _ => EsError::doc_field(&def.path, &tname, x, cause),
+                    _ => EsError::doc_field(&def.path, tname, x, cause),
                 };
                 // (the cause Elasticsearch gives for a value of the wrong kind)
                 let bad = |_: &str| {
