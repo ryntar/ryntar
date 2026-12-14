@@ -1803,6 +1803,33 @@ fn snapshots_in_gcs() {
 
 // ------------------------------------------------------------------ answers of Elasticsearch
 
+/// The text of an answer with the members of `metadata` and `index_details` sorted, or everything in it (`all`).
+fn ordered(text: &str, all: bool) -> String {
+    fn walk(v: &J, sort: bool) -> J {
+        match v {
+            J::Object(o) => {
+                let mut l: Vec<(String, J)> = o
+                    .iter()
+                    .map(|(k, x)| (k.clone(), walk(x, sort || k == "metadata" || k == "index_details")))
+                    .collect();
+                if sort {
+                    l.sort_by(|a, b| a.0.cmp(&b.0));
+                }
+                J::Object(l.into_iter().collect())
+            }
+            J::Array(a) => {
+                let mut l: Vec<J> = a.iter().map(|x| walk(x, sort)).collect();
+                if sort {
+                    l.sort_by_key(J::to_string);
+                }
+                J::Array(l)
+            }
+            x => x.clone(),
+        }
+    }
+    serde_json::from_str::<J>(text).map_or_else(|_| text.into(), |v| walk(&v, all).to_string())
+}
+
 /// The requests of `testdata/es_recorded_snapshots.json` get the recorded answers of Elasticsearch 9.5.7, byte for
 /// byte but for what differs from run to run.
 #[test]
@@ -1815,7 +1842,7 @@ fn es_recorded_answers() {
     let s = server(&d.0);
     let blank: Vec<(regex::Regex, &str)> = [
         (
-            r#""(uuid|cluster_uuid|index_uuid|version|index\.uuid|index\.creation_date|index\.version\.created|[a-z_]*time)":"[^"]*""#,
+            r#""(uuid|cluster_uuid|index_uuid|version|index\.uuid|(?:index\.)?creation_date|index\.version\.created|[a-z_]*time)":"[^"]*""#,
             r#""$1":"""#,
         ),
         (
@@ -1845,15 +1872,16 @@ fn es_recorded_answers() {
         for (re, to) in &blank {
             text = re.replace_all(&text, *to).into_owned();
         }
-        if step["answer"].is_string() && (step["status"] != json!(r.status) || step["answer"] != json!(text)) {
+        // (two snapshots of one millisecond are listed by name)
+        std::thread::sleep(Duration::from_millis(2));
+        let Some(answer) = step["answer"].as_str() else {
+            continue;
+        };
+        let all = step["any_order"] == true;
+        if step["status"] != json!(r.status) || ordered(answer, all) != ordered(&text, all) {
             wrong.push(format!(
                 "{} {} {}\n  es     {} {}\n  ryntar {} {text}",
-                step["name"],
-                step["method"],
-                step["path"],
-                step["status"],
-                step["answer"].as_str().unwrap(),
-                r.status
+                step["name"], step["method"], step["path"], step["status"], answer, r.status
             ));
         }
     }

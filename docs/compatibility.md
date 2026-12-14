@@ -199,7 +199,8 @@ guarantees: `docs/adr/0043-snapshots.md`.
   `index_settings`) are kept as `archived.index.nosuch`. The server tells them by the first part of the name: an
   unknown setting inside a known group (`index.merge.nosuch`) stays as it is.
 * The indices of a restore are taken and named in the order of Elasticsearch. The indices of a snapshot are listed by
-  name: in Elasticsearch their order does not follow from the names.
+  name, and `metadata` is returned in the order it was sent: in Elasticsearch both orders differ from one
+  process to the next.
 * `include_global_state` covers the persistent cluster settings, index and component templates, legacy templates,
   ingest pipelines, ILM policies and stored scripts.
 * An index that is being copied cannot be deleted (`snapshot_in_progress_exception`) unless the snapshot has

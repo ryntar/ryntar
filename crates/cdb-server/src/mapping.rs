@@ -1596,7 +1596,7 @@ pub fn nest_settings<'a>(flat: impl IntoIterator<Item = (&'a String, &'a J)>) ->
             cur = m;
         }
     }
-    J::Object(root)
+    crate::jmap::settings(&J::Object(root))
 }
 
 fn as_list(v: Option<&J>) -> Vec<String> {

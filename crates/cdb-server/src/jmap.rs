@@ -103,16 +103,23 @@ pub fn unordered(v: &J) -> J {
     }
 }
 
-/// As `unordered`, the maps made with just the slots their entries need: the `metadata` of a snapshot.
-pub fn sized(v: &J) -> J {
+/// Settings as `Settings.toXContent` prints them, nested: every level is a map that starts with four slots and is
+/// filled in the order of the sorted names; every value is a string.
+pub fn settings(v: &J) -> J {
     match v {
         J::Object(o) => {
-            let inner = o.iter().map(|(k, x)| (k.clone(), sized(x))).collect();
-            let mut m = JavaMap::default();
-            m.put_all(o.keys().collect());
+            let mut keys: Vec<&String> = o.keys().collect();
+            keys.sort();
+            let mut m = JavaMap {
+                slots: vec![Vec::new(); 4],
+                len: 0,
+            };
+            keys.into_iter().for_each(|k| m.put(k));
+            let inner = o.iter().map(|(k, x)| (k.clone(), settings(x))).collect();
             J::Object(arrange(inner, m))
         }
-        J::Array(a) => J::Array(a.iter().map(sized).collect()),
+        J::Array(a) => J::Array(a.iter().map(settings).collect()),
+        J::Number(_) | J::Bool(_) => J::String(v.to_string()),
         x => x.clone(),
     }
 }
@@ -120,6 +127,43 @@ pub fn sized(v: &J) -> J {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The settings of an index as Elasticsearch 9.5.7 answers them (seven names), and as versions did that had no
+    /// tier preference (six names, a smaller table).
+    #[test]
+    fn order_of_settings() {
+        let order = |names: &[&str]| {
+            let o: Map<String, J> = names.iter().map(|n| (n.to_string(), J::from(1))).collect();
+            settings(&J::Object(o))
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let mut names = [
+            "routing",
+            "number_of_shards",
+            "provided_name",
+            "creation_date",
+            "number_of_replicas",
+            "uuid",
+            "version",
+        ];
+        let es = names;
+        names.sort();
+        assert_eq!(order(&names), es);
+        let old = [
+            "creation_date",
+            "number_of_shards",
+            "number_of_replicas",
+            "uuid",
+            "version",
+            "provided_name",
+        ];
+        assert_eq!(order(&old), old);
+        assert_eq!(order(&["location", "readonly"]), ["readonly", "location"]);
+    }
 
     fn order(m: JavaMap) -> String {
         m.keys().collect::<Vec<_>>().join(" ")

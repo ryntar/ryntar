@@ -162,4 +162,6 @@ pub use settings::{init_logging, ClusterConfig, Config, Error};
 /// The Elasticsearch version the server pretends to be (the test bench reference).
 pub(crate) const ES_VERSION: &str = "9.5.7";
 /// Internal index version identifier (index.version.created).
-pub(crate) const VERSION_ID: &str = "9039000";
+pub(crate) const VERSION_ID: &str = "9111002";
+/// What the description of a snapshot calls that version (nothing reads it back).
+pub(crate) const SNAPSHOT_VERSION: &str = "9.5.6-9.5.7";

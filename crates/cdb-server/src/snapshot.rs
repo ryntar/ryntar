@@ -559,10 +559,7 @@ fn check_values(def: &J) -> EsResult<()> {
         }
     }
     if let Some(v) = text_of(def, "compress") {
-        boolean(&v).map_err(|cause| {
-            let why = format!("Failed to parse value [{v}] for setting [compress]");
-            caused_by(EsError::illegal(why), &cause)
-        })?;
+        boolean(&v)?;
     }
     text_of(def, "readonly").map_or(Ok(true), |v| boolean(&v)).map(|_| ())
 }
@@ -714,7 +711,7 @@ fn match_repos(srv: &Server, expr: &str) -> EsResult<Vec<String>> {
     Ok(out)
 }
 
-fn get_repos(srv: &Server, expr: &str) -> EsResult<Response> {
+fn get_repos(srv: &Server, req: &Request, expr: &str) -> EsResult<Response> {
     let mut all = repos(srv);
     let mut out = Map::new();
     for n in match_repos(srv, expr)? {
@@ -727,7 +724,12 @@ fn get_repos(srv: &Server, expr: &str) -> EsResult<Response> {
             if def["uuid"].is_string() {
                 o.insert("uuid".into(), def["uuid"].clone());
             }
-            o.insert("settings".into(), json!(settings));
+            let settings = if req.flag("flat_settings") {
+                json!(settings)
+            } else {
+                crate::mapping::nest_settings(&settings)
+            };
+            o.insert("settings".into(), settings);
             out.insert(n, J::Object(o));
         }
     }
@@ -777,9 +779,9 @@ fn check_writable(name: &str, def: &J) -> EsResult<()> {
 
 pub fn route(srv: &Server, req: &Request, parts: &[&str]) -> Option<EsResult<Response>> {
     Some(match (req.method.as_str(), parts) {
-        ("GET", ["_snapshot"]) => get_repos(srv, "_all"),
+        ("GET", ["_snapshot"]) => get_repos(srv, req, "_all"),
         ("GET", ["_snapshot", "_status"]) => status(srv, req, None, None),
-        ("GET", ["_snapshot", repo]) => get_repos(srv, repo),
+        ("GET", ["_snapshot", repo]) => get_repos(srv, req, repo),
         ("PUT" | "POST", ["_snapshot", repo]) => put_repo(srv, req, repo),
         ("DELETE", ["_snapshot", repo]) => delete_repos(srv, repo),
         ("POST", ["_snapshot", repo, "_verify"]) => open(srv, repo)
@@ -1913,7 +1915,7 @@ fn create(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult<Resp
     let names: Vec<&String> = list.iter().map(|i| &i.name).collect();
     let mut doc = json!({
         "snapshot": snap, "uuid": uuid, "repository": rname,
-        "version_id": crate::VERSION_ID.parse::<u64>().unwrap_or(0), "version": srv.conf.version,
+        "version_id": crate::VERSION_ID.parse::<u64>().unwrap_or(0), "version": crate::SNAPSHOT_VERSION,
         "indices": names, "data_streams": streams, "include_global_state": global,
         "state": "IN_PROGRESS", "start_time_in_millis": start, "failures": [],
         "shards": {"total": list.iter().map(|i| i.shard_count()).sum::<u32>(), "failed": 0, "successful": 0},
@@ -2172,7 +2174,7 @@ fn render(v: &J, view: &View) -> J {
     }
     put("include_global_state", v["include_global_state"].clone());
     if !v["metadata"].is_null() {
-        put("metadata", crate::jmap::sized(&v["metadata"]));
+        put("metadata", v["metadata"].clone());
     }
     put("state", v["state"].clone());
     if !v["reason"].is_null() {
