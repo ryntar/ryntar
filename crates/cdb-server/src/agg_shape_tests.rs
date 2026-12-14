@@ -731,6 +731,56 @@ fn sort_on_an_unmapped_field() {
     let unmapped = |t: &str| json!({"sort": [{"nope": {"unmapped_type": t}}]});
     assert_eq!(keys(unmapped("date")), vec![json!(i64::MAX); 3]);
     assert_eq!(keys(unmapped("keyword")), vec![J::Null; 3]);
+    // (the types of at most 32 bits sort as `int`)
+    let (int, long) = (
+        |lo: bool| json!(if lo { i32::MIN } else { i32::MAX }),
+        |lo: bool| json!(if lo { i64::MIN } else { i64::MAX }),
+    );
+    for (t, key) in [
+        ("integer", &int as &dyn Fn(bool) -> J),
+        ("short", &int),
+        ("byte", &int),
+        ("long", &long),
+        ("date", &long),
+        ("boolean", &long),
+        ("float", &|lo| json!(if lo { "-Infinity" } else { "Infinity" })),
+        ("double", &|lo| json!(if lo { "-Infinity" } else { "Infinity" })),
+        ("keyword", &|_| J::Null),
+    ] {
+        for (order, missing, low) in [
+            ("asc", "_last", false),
+            ("desc", "_last", true),
+            ("asc", "_first", true),
+            ("desc", "_first", false),
+        ] {
+            let sort = json!({"sort": [{"nope": {"unmapped_type": t, "order": order, "missing": missing}}]});
+            assert_eq!(keys(sort), vec![key(low); 3], "{t} {order} {missing}");
+        }
+    }
+    // a mapped field of such a type too
+    let props = json!({"i": {"type": "integer"}, "k": {"type": "long"}});
+    add(
+        &s,
+        "sc",
+        1,
+        props,
+        &[json!({"i": 7, "k": 1}), json!({"k": 1}), json!({"i": i32::MAX, "k": 1})],
+    );
+    for (order, sorted) in [
+        ("asc", [json!(7), json!(i32::MAX), json!(i32::MAX)]),
+        ("desc", [json!(i32::MAX), json!(7), json!(i32::MIN)]),
+    ] {
+        let (st, r) = search(
+            &s,
+            "sc",
+            json!({"sort": [{"i": order}], "aggs": {"x": {"top_hits": {"sort": [{"i": order}]}}}}),
+        );
+        assert_eq!(st, 200, "{r}");
+        for hits in [&r["hits"]["hits"], &r["aggregations"]["x"]["hits"]["hits"]] {
+            let got: Vec<&J> = hits.as_array().unwrap().iter().map(|h| &h["sort"][0]).collect();
+            assert_eq!(got, sorted.iter().collect::<Vec<_>>(), "{order}");
+        }
+    }
     let mapped_in_one = keys(json!({"sort": [{"v": {"unmapped_type": "long"}}]}));
     assert_eq!(mapped_in_one, [json!(1), json!(2), json!(i64::MAX)]);
     let (st, r) = search(&s, "sa", unmapped("nope"));

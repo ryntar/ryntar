@@ -503,7 +503,13 @@ fn parse_inner_hits(def: &J, path: &str, query: &Q) -> EsResult<InnerHits> {
         }
     }
     body.entry("size").or_insert(json!(3));
-    let mut req = crate::search::SearchReq::parse(&J::Object(body), &[])?;
+    let mut req = crate::search::SearchReq::parse(&J::Object(body), &[]).map_err(|e| {
+        // what the highlighter refuses is an error in a field of the `inner_hits`
+        match e.at_under("highlight", "inner_hits") {
+            Ok(e) => EsError::wrapped(e, "[inner_hits] failed to parse field [highlight]"),
+            Err(e) => e,
+        }
+    })?;
     if req.seq_no {
         // (the reference fails every shard with this, as a server error)
         return Err(EsError::shard_failure(
@@ -1131,16 +1137,7 @@ pub(crate) fn sort_prepare<'a>(
             (SK::S(None), SK::S(m))
         }
         t if t.is_float() => (SK::F(0.0), missing_num(spec, false)?),
-        t => {
-            // a field of a 32-bit type sorts as one: its "missing" keys are the bounds of that type
-            let narrow = matches!(t, FType::Integer | FType::Short | FType::Byte) && spec.missing_value.is_none();
-            let m = match missing_num(spec, true)? {
-                SK::I(i64::MAX) if narrow => SK::I(i32::MAX as i64),
-                SK::I(i64::MIN) if narrow => SK::I(i32::MIN as i64),
-                other => other,
-            };
-            (SK::I(0), m)
-        }
+        t => (SK::I(0), crate::search::missing_int(spec, t)?),
     };
     let mut nk = NestedKeys {
         like,

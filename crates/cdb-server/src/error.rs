@@ -28,7 +28,7 @@ pub enum Spot {
     Key,
     /// the start of its value
     Value,
-    /// the last character of its value, an object. The keys that lead to it are joined with `\0`.
+    /// the last character of its value, an object
     End,
 }
 
@@ -196,6 +196,24 @@ impl EsError {
     pub fn at_end(mut self, path: &[&str]) -> Self {
         self.at = Some(Box::new((path.join("\0"), Spot::End)));
         self
+    }
+    /// The error with its place looked for inside the value of `outer`, when it is about `key` or something in
+    /// it; otherwise the error as it is.
+    pub fn at_under(mut self, key: &str, outer: &str) -> Result<Self, Self> {
+        fn put(e: &mut EsError, key: &str, outer: &str) -> bool {
+            match (&mut e.at, &mut e.inner) {
+                (Some(at), _) if at.0.split('\0').next() == Some(key) => {
+                    at.0 = format!("{outer}\0{}", at.0);
+                    true
+                }
+                (_, Some(inner)) => put(inner, key, outer),
+                _ => false,
+            }
+        }
+        match put(&mut self, key, outer) {
+            true => Ok(self),
+            false => Err(self),
+        }
     }
     /// The error is about the key itself.
     pub fn at_key(mut self, key: &str) -> Self {
@@ -401,20 +419,17 @@ impl From<cdb_common::Error> for EsError {
 }
 
 /// Line and column (from 1, in bytes) of the first `"key":` of a JSON body, or of the value after it. The
-/// key may be written with escapes; text inside string values is not looked at.
+/// key may be written with escapes; text inside string values is not looked at. Keys that lead to it can stand
+/// before it, joined with `\0`.
 pub fn position(body: &[u8], key: &str, spot: Spot) -> Option<(usize, usize)> {
+    let (path, last) = key.rsplit_once('\0').unwrap_or(("", key));
+    let mut parts = path.split('\0').filter(|k| !k.is_empty());
+    let from = parts.try_fold(0, |from, k| Some(key_at(body, from, k)?.1))?;
+    let (at, start) = key_at(body, from, last)?;
     let target = match spot {
-        Spot::Key => key_at(body, 0, key)?.0,
-        Spot::Value => key_at(body, 0, key)?.1,
-        Spot::End => {
-            let (path, last) = key.rsplit_once('\0').unwrap_or(("", key));
-            let parts = path.split('\0').filter(|k| !k.is_empty());
-            let from = parts
-                .into_iter()
-                .try_fold(0, |from, k| Some(key_at(body, from, k)?.1))?;
-            let start = key_at(body, from, last)?.1;
-            start + value_text(&body[from..], last)?.len().checked_sub(1)?
-        }
+        Spot::Key => at,
+        Spot::Value => start,
+        Spot::End => start + value_text(&body[from..], last)?.len().checked_sub(1)?,
     };
     let before = &body[..target];
     let line = 1 + before.iter().filter(|b| **b == b'\n').count();
@@ -486,6 +501,13 @@ mod tests {
         let body = br#"{"_source": false, "query": {"match": {"t": "smile"}}, "highlight": {"pre_tags": ["<\ud83d\ude00>"], "fields": {"t": {}}}}"#;
         assert_eq!(position(body, "highlight", Spot::End), Some((1, 121)));
         assert_eq!(position(body, "highlight\0fields\0t", Spot::End), Some((1, 119)));
+        // (`Unknown aggregation type [xyz]`, `Missing definition for aggregation [a]`)
+        let body = br#"{"size": 0, "aggs": {"xyz": {"xyz": {}}}}"#;
+        assert_eq!(position(body, "xyz\0xyz", Spot::Value), Some((1, 37)));
+        assert_eq!(
+            position(br#"{"size": 0, "aggs": {"a": {}}}"#, "a", Spot::End),
+            Some((1, 28))
+        );
     }
 
     /// An error about a key the body does not show (a rewritten request) is placed at its start.

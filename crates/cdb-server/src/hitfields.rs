@@ -356,7 +356,8 @@ fn typed_value(f: &FieldDef, v: &J, format: Option<&str>) -> Option<J> {
         },
         FType::GeoPoint => {
             let (lat, lon) = crate::geo::parse_point(v)?;
-            json!({"type": "Point", "coordinates": [lon, lat]})
+            // (in the order of the `HashMap` Elasticsearch prints)
+            json!({"coordinates": [lon, lat], "type": "Point"})
         }
         FType::GeoShape => v.clone(),
         FType::Ip => J::String(crate::ip::format(&crate::ip::parse(v.as_str()?)?)),
@@ -541,9 +542,26 @@ impl HitFields {
         }
     }
 
-    /// The values of a requested field that the document had ignored.
-    pub fn ignore(&mut self, name: &str, v: J) {
-        self.ignored.insert(name.to_string(), v);
+    /// The values of the requested fields that the document had ignored (`ignore_above`, `ignore_malformed`),
+    /// as they are in `_source`; `names`: its fields with such values.
+    pub fn read_ignored(&mut self, mapping: &Mapping, src: &J, names: &[String], fields: &[FieldReq]) {
+        for name in names {
+            if !fields
+                .iter()
+                .any(|r| r.pattern == *name || crate::util::wildcard(&r.pattern, name))
+            {
+                continue;
+            }
+            let field = mapping.get(name);
+            let mut found = Vec::new();
+            source_values(src, field.map_or(name.as_str(), source_path), &mut found);
+            // (the other values of the field are among its `fields`)
+            found.retain(|v| field.is_none_or(|f| typed_value(f, v, None).is_none()));
+            if !found.is_empty() {
+                let found = found.into_iter().cloned().collect();
+                self.ignored.insert(name.to_string(), J::Array(found));
+            }
+        }
     }
 
     /// `fields` and `ignored_field_values`.

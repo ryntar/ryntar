@@ -259,6 +259,8 @@ struct Parser {
     depth: usize,
     /// the `expression` language instead of painless
     expression: bool,
+    /// marks what is a double by its text (`2.0`, `(double) x`) with `__double` (see [`Doubles`])
+    typed: bool,
 }
 
 /// The functions of the `expression` language this server has, with the name `ev` knows them by.
@@ -485,11 +487,14 @@ impl Parser {
             if let (Some(T::Id(t)), Some(T::Op(c))) = (self.t.get(self.i), self.t.get(self.i + 1)) {
                 if c == ")" && matches!(t.as_str(), "double" | "float" | "int" | "long" | "def" | "List") {
                     let int = matches!(t.as_str(), "int" | "long");
+                    let double = self.typed && matches!(t.as_str(), "double" | "float");
                     self.i += 2;
                     let (x, h) = self.unary()?;
                     // a cast to an integer type truncates toward zero
                     return if int {
                         node(E::Call("__trunc".to_string(), vec![x]), h + 1)
+                    } else if double {
+                        node(E::Call("__double".to_string(), vec![x]), h + 1)
                     } else {
                         Ok((x, h))
                     };
@@ -506,6 +511,9 @@ impl Parser {
             .ok_or_else(|| EsError::new(400, "script_exception", "compile error: unexpected end of script"))?;
         self.i += 1;
         let leaf = match tok {
+            T::Num(n) if self.typed && self.ints.get(self.i - 1) == Some(&false) => {
+                Ok(E::Call("__double".to_string(), vec![E::Num(n)]))
+            }
             T::Num(n) => Ok(E::Num(n)),
             T::Str(s) => Ok(E::Str(s)),
             T::Id(id) => match id.as_str() {
@@ -687,6 +695,12 @@ pub fn compile(src: &str) -> EsResult<Program> {
 
 /// Compiles a painless script, or one in the `expression` language.
 pub fn compile_lang(src: &str, expression: bool) -> EsResult<Program> {
+    Ok(Program {
+        e: expression_of(src, expression, false)?,
+    })
+}
+
+fn expression_of(src: &str, expression: bool, typed: bool) -> EsResult<E> {
     if src.len() > limits::MAX_SCRIPT_SIZE {
         return Err(EsError::illegal(format!(
             "exceeded max allowed inline script size in bytes [{}] with size [{}]",
@@ -704,12 +718,63 @@ pub fn compile_lang(src: &str, expression: bool) -> EsResult<Program> {
         i: 0,
         depth: 0,
         expression,
+        typed,
     };
     let (e, _) = p.expr()?;
     if p.i != p.t.len() {
         return Err(unsupported("statements other than a single expression"));
     }
-    Ok(Program { e })
+    Ok(e)
+}
+
+/// The numeric type of the result of a script: the values here are all `f64`, while a script field prints a
+/// double and an integer differently (`2.0`, `2`).
+#[derive(Debug)]
+pub struct Doubles {
+    e: E,
+    /// the parameters given as doubles
+    params: Vec<String>,
+    /// the `expression` language computes in doubles only
+    always: bool,
+}
+
+impl Doubles {
+    /// Of a script as [`parse_script`] takes it.
+    pub fn of(v: &J) -> EsResult<Doubles> {
+        let src = v.as_str().or_else(|| v.get("source").or(v.get("inline"))?.as_str());
+        let always = v.get("lang").and_then(|x| x.as_str()) == Some("expression");
+        let params = v.get("params").and_then(|p| p.as_object()).into_iter().flatten();
+        Ok(Doubles {
+            e: expression_of(src.unwrap_or_default(), always, true)?,
+            params: params.filter(|(_, x)| x.is_f64()).map(|(k, _)| k.clone()).collect(),
+            always,
+        })
+    }
+
+    /// A result of the script; `field` tells whether the values of a field are floating-point numbers.
+    pub fn json(&self, v: &Val, field: &dyn Fn(&str) -> bool) -> J {
+        match v {
+            Val::Num(x) if self.always || self.is(&self.e, field) => J::from(*x),
+            other => other.to_json(),
+        }
+    }
+
+    fn is(&self, e: &E, field: &dyn Fn(&str) -> bool) -> bool {
+        match e {
+            E::Num(_) | E::Str(_) | E::Bool(_) | E::Null | E::DocSize(_) | E::DocHas(_) => false,
+            E::Param(p) => self.params.contains(p),
+            E::Doc(f) | E::DocOr0(f) | E::DocList(f) => field(f),
+            E::DocGeo(..) | E::GeoDecay(_) | E::Score | E::VecFn(..) | E::VecMag(_) | E::VecElem(..) => true,
+            E::Un(_, x) => self.is(x, field),
+            E::Bin(op, a, b) => {
+                matches!(op, Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem)
+                    && (self.is(a, field) || self.is(b, field))
+            }
+            E::Tern(_, a, b) => self.is(a, field) || self.is(b, field),
+            // (the functions of `Math` take and return doubles, `round` returns a long)
+            E::Call(f, _) => f != "__trunc" && f != "round",
+        }
+    }
 }
 
 fn num(v: &Val) -> EsResult<f64> {
@@ -1374,6 +1439,35 @@ fn ev(e: &E, p: &HashMap<String, Val>, doc: &dyn DocView) -> EsResult<Val> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    /// A script field prints a double as one (`zz`: 2.0 for 1.0 * 2, `aa`: 1, as Elasticsearch 9.5.7 did).
+    #[test]
+    fn doubles_of_script_fields() {
+        let show = |script: J, v: f64| {
+            let d = Doubles::of(&script).unwrap();
+            d.json(&Val::Num(v), &|f| f == "v").to_string()
+        };
+        for (src, text) in [
+            ("doc['v'].value * 2", "2.0"),
+            ("doc['n'].value * 2", "2"),
+            ("1", "1"),
+            ("2.0", "2.0"),
+            ("(double) doc['n'].value", "2.0"),
+            ("(int) doc['v'].value", "2"),
+            ("Math.max(1, 2)", "2.0"),
+            ("Math.round(doc['v'].value)", "2"),
+            ("doc['v'].size()", "2"),
+            ("doc['n'].value > 1.5 ? 2 : 3", "2"),
+        ] {
+            let v: f64 = if text.starts_with('1') { 1.0 } else { 2.0 };
+            assert_eq!(show(json!(src), v), text, "{src}");
+        }
+        let params = json!({"source": "params.a * params.b", "params": {"a": 1, "b": 2.0}});
+        assert_eq!(show(params, 2.0), "2.0");
+        assert_eq!(show(json!({"source": "1 + 1", "lang": "expression"}), 2.0), "2.0");
+    }
+
     #[test]
     fn integer_semantics() {
         let (p, none) = (HashMap::new(), NoDoc);

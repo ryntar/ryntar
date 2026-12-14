@@ -374,8 +374,10 @@ pub enum Kind {
     BucketScript {
         paths: Vec<(String, String)>,
         script: String,
+        gap: crate::pipeline::Gap,
     },
     BucketSort {
+        gap: crate::pipeline::Gap,
         sort: Vec<(String, bool)>,
         from: usize,
         size: Option<usize>,
@@ -2047,7 +2049,7 @@ const AGG_TYPES: &[&str] = &[
 ];
 
 /// The error of an aggregation type this server does not have.
-fn unknown_type(name: &str) -> EsError {
+fn unknown_type(agg: &str, name: &str) -> EsError {
     if AGG_TYPES.contains(&name) {
         return EsError::unsupported(format!("aggregation type [{name}]"));
     }
@@ -2057,7 +2059,7 @@ fn unknown_type(name: &str) -> EsError {
         "caused_by".into(),
         json!({"type": "named_object_not_found_exception", "reason": format!("[{{pos}}] unknown field [{name}]")}),
     ));
-    e.at_value(name)
+    e.at_value(&format!("{agg}\0{name}"))
 }
 
 pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
@@ -2791,7 +2793,11 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                         Some(J::Object(o)) => o.get("source").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                         _ => return Err(EsError::parsing("[bucket_script] requires script")),
                     };
-                    Kind::BucketScript { paths, script }
+                    Kind::BucketScript {
+                        paths,
+                        script,
+                        gap: crate::pipeline::Gap::parse(v)?,
+                    }
                 }
                 "bucket_sort" => {
                     let sort = match v.get("sort") {
@@ -2837,6 +2843,7 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                         )));
                     }
                     Kind::BucketSort {
+                        gap: crate::pipeline::Gap::parse(v)?,
                         sort,
                         from: usize::try_from(from).unwrap_or(usize::MAX),
                         size: size.map(|s| usize::try_from(s).unwrap_or(usize::MAX)),
@@ -2867,11 +2874,12 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                 }
                 other => match ext::parse(other, name, v, &subs)? {
                     Some(x) => Kind::X(Arc::new(x)),
-                    None => return Err(unknown_type(other)),
+                    None => return Err(unknown_type(name, other)),
                 },
             });
         }
-        let kind = kind.ok_or_else(|| EsError::parsing(format!("Missing definition for aggregation [{name}]")))?;
+        let kind = kind
+            .ok_or_else(|| EsError::parsing(format!("Missing definition for aggregation [{name}]")).at_end(&[name]))?;
         let format = b
             .iter()
             .filter(|(k, _)| !matches!(k.as_str(), "aggs" | "aggregations" | "meta"))
@@ -4612,7 +4620,7 @@ fn collect_top(
         };
         (st.seg.idt.id(row).to_string(), J::Null, src)
     };
-    let mut extra = Map::new();
+    let mut extra = top_meta(st, row);
     if let Some(m) = more {
         if nested_level && (!m.fields.is_empty() || !m.docvalue_fields.is_empty() || m.version || m.seq_no) {
             return Err(EsError::unsupported(
@@ -4636,11 +4644,14 @@ fn collect_top(
         if !m.fields.is_empty() || !m.docvalue_fields.is_empty() {
             let doc: J = serde_json::from_slice(&raw).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
             out.read(ctx.mapping, &doc, &m.docvalue_fields, &m.fields, None)?;
+            if let Some(names) = st.seg.ignored.get(&row) {
+                out.read_ignored(ctx.mapping, &doc, names, &m.fields);
+            }
         }
         for (name, sc) in &m.script_fields {
             let bind = crate::hitfields::SegBinding::new(&sc.prog.fields(), ctx, st)?;
             let v = sc.prog.eval(&sc.params, &bind.row(row, score))?;
-            out.direct(name, J::Array(vec![v.to_json()]));
+            out.direct(name, J::Array(vec![sc.field_value(&v, ctx.mapping)]));
         }
         let (fields, ignored) = out.finish();
         if !fields.is_empty() {
@@ -4650,17 +4661,37 @@ fn collect_top(
             extra.insert("ignored_field_values".into(), J::Object(ignored));
         }
     }
-    let last = if extra.is_empty() {
-        nested
-    } else {
-        J::Array(vec![nested, J::Object(extra)])
-    };
+    let last = top_last(nested, extra);
     list.push((keys, src, score, ctx.index.name.clone(), id, last));
     if list.len() > (from + size) * 4 + 64 {
         list.sort_by(|a, b| top_cmp(sort, a, b));
         list.truncate(from + size);
     }
     Ok(())
+}
+
+/// The metadata fields of a hit besides its `_id`: they are the document's, a nested object has none.
+fn top_meta(st: &SegState, row: u32) -> Map<String, J> {
+    let mut out = Map::new();
+    if st.seg.child.is_none() {
+        if let Some(r) = st.seg.routing.get(&row) {
+            out.insert("_routing".into(), J::String(r.to_string()));
+        }
+        if let Some(names) = st.seg.ignored.get(&row) {
+            out.insert("_ignored".into(), json!(names));
+        }
+    }
+    out
+}
+
+/// The last part of a [`TopRow`]: the identity of a nested object, or `null`; with the further members of the
+/// hit, when it has some (a `null` one takes the member away), both in an array.
+fn top_last(nested: J, extra: Map<String, J>) -> J {
+    if extra.is_empty() {
+        nested
+    } else {
+        J::Array(vec![nested, J::Object(extra)])
+    }
 }
 
 type TopRow = (Vec<crate::search::SK>, J, f32, String, String, J);
@@ -5356,10 +5387,10 @@ fn collect_primary(
                                             f64::INFINITY
                                         }))
                                 }
-                                _ => dv
-                                    .i64(r)
-                                    .map(crate::search::SK::I)
-                                    .unwrap_or(crate::search::SK::I(if s.desc { i64::MIN } else { i64::MAX })),
+                                t => match dv.i64(r) {
+                                    Some(x) => crate::search::SK::I(x),
+                                    None => crate::search::missing_int(s, t)?,
+                                },
                             }
                         }
                         None => crate::search::SK::S(None),
@@ -5410,7 +5441,7 @@ fn collect_primary(
                 score,
                 ctx.index.name.clone(),
                 st.seg.idt.id(r as u32).to_string(),
-                J::Null,
+                top_last(J::Null, top_meta(st, r as u32)),
             ));
             cut(list);
         }
@@ -7181,38 +7212,59 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                 .skip(*from)
                 .take(*size)
                 .map(|(keys, src, score, idx, id, nested)| {
-                    let mut h = json!({"_index": idx, "_id": id, "_score": if sort.is_empty() { crate::search::score_json(score) } else { J::Null }});
-                    if !src.is_null() {
-                        h["_source"] = src;
-                    }
-                    let (nested, extra) = match nested {
+                    let (nested, mut extra) = match nested {
                         J::Array(mut parts) if parts.len() == 2 => {
-                            let extra = parts.pop().unwrap_or(J::Null);
+                            let extra = match parts.pop() {
+                                Some(J::Object(extra)) => extra,
+                                _ => Map::new(),
+                            };
                             (parts.pop().unwrap_or(J::Null), extra)
                         }
-                        other => (other, J::Null),
+                        other => (other, Map::new()),
                     };
-                    if !nested.is_null() {
-                        h["_nested"] = nested;
+                    let mut h = Map::new();
+                    h.insert("_index".into(), json!(idx));
+                    if extra.shift_remove("_id").is_none() {
+                        h.insert("_id".into(), json!(id));
                     }
-                    if let (J::Object(extra), Some(hit)) = (extra, h.as_object_mut()) {
-                        for (k, v) in extra {
-                            if v.is_null() {
-                                hit.shift_remove(&k);
-                            } else {
-                                hit.insert(k, v);
+                    if !nested.is_null() {
+                        h.insert("_nested".into(), nested);
+                    }
+                    // (the order of `SearchHit`)
+                    let mut take = |h: &mut Map<String, J>, names: &[&str]| {
+                        for name in names {
+                            if let Some(v) = extra.shift_remove(*name) {
+                                h.insert(name.to_string(), v);
                             }
                         }
+                    };
+                    take(&mut h, &["_version", "_seq_no", "_primary_term"]);
+                    let score = if sort.is_empty() {
+                        crate::search::score_json(score)
+                    } else {
+                        J::Null
+                    };
+                    h.insert("_score".into(), score);
+                    take(&mut h, &["_routing", "_ignored"]);
+                    if !src.is_null() {
+                        h.insert("_source".into(), src);
                     }
+                    take(&mut h, &["fields", "ignored_field_values"]);
                     if !sort.is_empty() {
-                        h["sort"] = J::Array(keys.iter().enumerate().map(|(i, k)| match k {
-                            crate::search::SK::S(Some(x)) if i < 64 && ip_sorts >> i & 1 == 1 => {
-                                J::String(crate::ip::key_text(x))
-                            }
-                            other => crate::search::sort_key_json(other),
-                        }).collect());
+                        let keys = J::Array(
+                            keys.iter()
+                                .enumerate()
+                                .map(|(i, k)| match k {
+                                    crate::search::SK::S(Some(x)) if i < 64 && ip_sorts >> i & 1 == 1 => {
+                                        J::String(crate::ip::key_text(x))
+                                    }
+                                    other => crate::search::sort_key_json(other),
+                                })
+                                .collect(),
+                        );
+                        h.insert("sort".into(), keys);
                     }
-                    h
+                    J::Object(h)
                 })
                 .collect();
             json!({"hits": {"total": {"value": total, "relation": "eq"}, "max_score": max_score, "hits": hits}})
@@ -7268,30 +7320,6 @@ fn sibling_pipelines(defs: &[AggDef], o: &mut Map<String, J>) -> EsResult<()> {
     Ok(())
 }
 
-/// Value at the `buckets_path` path inside an emitted bucket.
-fn path_value(b: &Map<String, J>, path: &str) -> Option<f64> {
-    if path == "_count" {
-        return b.get("doc_count").and_then(|x| x.as_f64());
-    }
-    if path == "_key" {
-        return b.get("key").and_then(|x| x.as_f64());
-    }
-    // `agg.metric` or `agg[metric]`
-    let (name, sub) = match path.find(['.', '[']) {
-        Some(i) => (&path[..i], Some(path[i + 1..].trim_end_matches(']'))),
-        None => (path, None),
-    };
-    let v = b.get(name)?;
-    match sub {
-        Some(s) => v
-            .get(s)
-            // a `top_metrics`: the metric of its first row
-            .or_else(|| v.get("top")?.get(0)?.get("metrics")?.get(s))
-            .and_then(|x| x.as_f64()),
-        None => v.get("value").and_then(|x| x.as_f64()),
-    }
-}
-
 /// bucket_script and bucket_sort over buckets (after the reduce).
 /// The `format` of a pipeline aggregation: it prints the numbers the pipeline computes.
 fn pipeline_format(d: &AggDef) -> EsResult<Option<crate::decfmt::DecFmt>> {
@@ -7323,21 +7351,35 @@ fn apply_pipelines(subs: &[AggDef], buckets: &mut Vec<Map<String, J>>) -> EsResu
     Ok(())
 }
 
+/// What `bucket_sort` compares: a number, or the characters of a text key.
+enum SortVal {
+    Num(f64),
+    Text(Vec<u16>),
+}
+
+impl SortVal {
+    fn cmp(&self, other: &SortVal) -> std::cmp::Ordering {
+        match (self, other) {
+            (SortVal::Num(a), SortVal::Num(b)) => a.total_cmp(b),
+            (SortVal::Text(a), SortVal::Text(b)) => a.cmp(b),
+            (SortVal::Num(_), SortVal::Text(_)) => std::cmp::Ordering::Less,
+            (SortVal::Text(_), SortVal::Num(_)) => std::cmp::Ordering::Greater,
+        }
+    }
+}
+
 fn apply_pipeline(d: &AggDef, buckets: &mut Vec<Map<String, J>>) -> EsResult<()> {
     {
         match &d.kind {
-            Kind::BucketScript { paths, script } => {
+            Kind::BucketScript { paths, script, gap } => {
                 let prog = script::compile(script)?;
                 for b in buckets.iter_mut() {
                     let mut params = HashMap::new();
                     let mut skip = false;
                     for (var, p) in paths {
-                        match path_value(b, p) {
-                            Some(v) if !v.is_nan() => {
-                                params.insert(var.clone(), script::Val::Num(v));
-                            }
-                            _ => skip = true,
-                        }
+                        let v = gap.value(b, p);
+                        skip |= gap.skips(v);
+                        params.insert(var.clone(), v.map_or(script::Val::Null, script::Val::Num));
                     }
                     if skip {
                         continue;
@@ -7353,23 +7395,29 @@ fn apply_pipeline(d: &AggDef, buckets: &mut Vec<Map<String, J>>) -> EsResult<()>
                 }
             }
             Kind::Pipe(p) if !p.is_sibling() => {
-                crate::pipeline::apply_parent(p, &d.name, buckets, &crate::pipeline::bucket_value)?;
+                crate::pipeline::apply_parent(p, &d.name, buckets)?;
             }
-            Kind::BucketSort { sort, from, size } => {
+            Kind::BucketSort { sort, from, size, gap } => {
                 if !sort.is_empty() {
-                    let mut keyed: Vec<(Vec<Option<f64>>, Map<String, J>)> = std::mem::take(buckets)
+                    // (a bucket the gap policy leaves without any of the values is dropped)
+                    let key = |b: &Map<String, J>, path: &str| match (path, b.get("key")) {
+                        ("_key", Some(J::String(s))) => Some(SortVal::Text(s.encode_utf16().collect())),
+                        ("_key", k) => k.and_then(|k| k.as_f64()).map(SortVal::Num),
+                        _ => gap.value(b, path).filter(|v| !gap.skips(Some(*v))).map(SortVal::Num),
+                    };
+                    let mut keyed: Vec<(Vec<Option<SortVal>>, Map<String, J>)> = std::mem::take(buckets)
                         .into_iter()
-                        .map(|b| (sort.iter().map(|(p, _)| path_value(&b, p)).collect(), b))
+                        .map(|b| (sort.iter().map(|(p, _)| key(&b, p)).collect(), b))
                         .collect();
-                    // gap_policy skip: buckets without a sort value are dropped
-                    keyed.retain(|(k, _)| k.iter().all(|x| x.is_some()));
+                    keyed.retain(|(k, _)| !gap.skips(None) || k.iter().any(|x| x.is_some()));
                     keyed.sort_by(|a, b| {
                         for (i, (_, desc)) in sort.iter().enumerate() {
-                            let o = a.0[i]
-                                .unwrap_or(0.0)
-                                .partial_cmp(&b.0[i].unwrap_or(0.0))
-                                .unwrap_or(std::cmp::Ordering::Equal);
-                            let o = if *desc { o.reverse() } else { o };
+                            // a bucket without this value goes after those with one, in either order
+                            let o = match (&a.0[i], &b.0[i]) {
+                                (Some(x), Some(y)) if *desc => y.cmp(x),
+                                (Some(x), Some(y)) => x.cmp(y),
+                                (x, y) => x.is_none().cmp(&y.is_none()),
+                            };
                             if o != std::cmp::Ordering::Equal {
                                 return o;
                             }
@@ -7711,6 +7759,7 @@ mod limit_tests {
             let subs = vec![AggDef {
                 name: "s".into(),
                 kind: Kind::BucketSort {
+                    gap: crate::pipeline::Gap::Skip,
                     sort: vec![],
                     from,
                     size,

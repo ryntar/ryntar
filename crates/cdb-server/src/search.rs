@@ -52,6 +52,18 @@ pub struct ScriptSort {
     pub params: std::collections::HashMap<String, crate::script::Val>,
     /// `type: string` (otherwise the script yields a number)
     pub string: bool,
+    /// of a script field: whether its numbers are doubles
+    pub doubles: Option<crate::script::Doubles>,
+}
+
+impl ScriptSort {
+    /// The value of a script field, as a hit shows it.
+    pub fn field_value(&self, v: &crate::script::Val, mapping: &crate::mapping::Mapping) -> J {
+        match &self.doubles {
+            Some(d) => d.json(v, &|f| mapping.get(f).is_some_and(|f| f.ty.is_float())),
+            None => v.to_json(),
+        }
+    }
 }
 
 /// Which value of a multi-valued field is the sort key.
@@ -368,7 +380,12 @@ fn parse_script_sort(m: &Map<String, J>) -> EsResult<SortSpec> {
     let (prog, params) = crate::script::parse_script(script)?;
     let prog = prog.without_vector_functions()?;
     Ok(SortSpec {
-        field: SortField::Script(Arc::new(ScriptSort { prog, params, string })),
+        field: SortField::Script(Arc::new(ScriptSort {
+            prog,
+            params,
+            string,
+            doubles: None,
+        })),
         desc: parse_order(m, false)?,
         missing_first: false,
         missing_value: None,
@@ -658,6 +675,7 @@ impl SearchReq {
                     prog,
                     params,
                     string: false,
+                    doubles: Some(crate::script::Doubles::of(script)?),
                 }),
             ));
         }
@@ -1023,6 +1041,17 @@ fn unmapped_field_type(name: &str) -> EsResult<FType> {
     }
 }
 
+/// [`missing_num`] of an integer, boolean or date field: a field of a 32-bit type sorts as one, the keys of
+/// documents without a value are the bounds of that type.
+pub(crate) fn missing_int(s: &SortSpec, ty: &FType) -> EsResult<SK> {
+    let narrow = matches!(ty, FType::Integer | FType::Short | FType::Byte) && s.missing_value.is_none();
+    Ok(match missing_num(s, true)? {
+        SK::I(i64::MAX) if narrow => SK::I(i32::MAX as i64),
+        SK::I(i64::MIN) if narrow => SK::I(i32::MIN as i64),
+        other => other,
+    })
+}
+
 /// The sort key of every document of an index that does not map the field: that of a missing value of the
 /// `unmapped_type`.
 pub(crate) fn unmapped_key(s: &SortSpec) -> EsResult<SK> {
@@ -1033,7 +1062,7 @@ pub(crate) fn unmapped_key(s: &SortSpec) -> EsResult<SK> {
     if ty.is_float() {
         missing_num(s, false)
     } else if ty.is_numeric() || matches!(ty, FType::Boolean | FType::Date { .. }) {
-        missing_num(s, true)
+        missing_int(s, &ty)
     } else {
         let text = |v: &J| Arc::from(v.as_str().map_or_else(|| v.to_string(), String::from));
         Ok(SK::S(s.missing_value.as_ref().map(text)))
@@ -1606,7 +1635,11 @@ pub(crate) fn key_plan(s: &SortSpec, ctx: &ShardCtx<'_>, st: &SegState) -> EsRes
                         mv.clone(),
                         mode,
                         int,
-                        missing_num(s, int)?,
+                        if int {
+                            missing_int(s, &f.ty)?
+                        } else {
+                            missing_num(s, false)?
+                        },
                     )));
                 }
                 // the column holds the smallest value; the largest one needs the further values
@@ -1649,11 +1682,11 @@ pub(crate) fn key_plan(s: &SortSpec, ctx: &ShardCtx<'_>, st: &SegState) -> EsRes
                         largest: mv,
                         missing: missing_num(s, false)?,
                     },
-                    (_, mv) => ColPlan {
+                    (ty, mv) => ColPlan {
                         col: f.col,
                         kind: ColKind::I,
                         largest: mv,
-                        missing: missing_num(s, true)?,
+                        missing: missing_int(s, ty)?,
                     },
                 };
                 return Ok(KeyPlan::Col(plan));
@@ -4426,25 +4459,9 @@ fn fetch_part(
             if let Some(src) = &parsed {
                 let scope = nest.map(|level| level.path);
                 out.read(&mapping, src, &req.docvalue_fields, &req.fields, scope)?;
-                // the values of requested fields the document had ignored (`ignore_above`, `ignore_malformed`),
-                // as they are in `_source`
                 if nest.is_none() {
                     if let Some(names) = st.seg.ignored.get(&c.row) {
-                        for name in names {
-                            if !req
-                                .fields
-                                .iter()
-                                .any(|r| r.pattern == *name || crate::util::wildcard(&r.pattern, name))
-                            {
-                                continue;
-                            }
-                            let path = mapping.get(name).map_or(name.as_str(), |f| f.source_path.as_str());
-                            let mut found = Vec::new();
-                            crate::hitfields::source_values(src, path, &mut found);
-                            if !found.is_empty() {
-                                out.ignore(name, J::Array(found.into_iter().cloned().collect()));
-                            }
-                        }
+                        out.read_ignored(&mapping, src, names, &req.fields);
                     }
                 }
             }
@@ -4464,7 +4481,7 @@ fn fetch_part(
                     for (name, sc) in &req.script_fields {
                         let bind = crate::hitfields::SegBinding::new(&sc.prog.fields(), ctx, st)?;
                         let v = sc.prog.eval(&sc.params, &bind.row(c.row, c.score))?;
-                        out.direct(name, J::Array(vec![v.to_json()]));
+                        out.direct(name, J::Array(vec![sc.field_value(&v, ctx.mapping)]));
                     }
                     if req.explain {
                         let mut ex = crate::hitfields::Explainer::new(ctx);
