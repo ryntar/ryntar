@@ -425,7 +425,10 @@ impl TermMatcher {
         let mut lower: Vec<u8> = Vec::new();
         let mut cands: Vec<(usize, bool)> = Vec::new();
         let (first, last) = (range.start as usize / chunk_len, (range.end as usize - 1) / chunk_len);
-        for c in first..=last {
+        let mut next = first;
+        while next <= last {
+            let c = next;
+            next += 1;
             let ch = chunk(c)?;
             let base = c * chunk_len;
             let a = (range.start as usize).saturating_sub(base);
@@ -447,7 +450,27 @@ impl TermMatcher {
                         Some(Walked::Match) => true,
                         Some(Walked::Miss) => false,
                         Some(Walked::Dead(end)) => {
-                            i += run_by(b - i, |k| ch.get(i + k).starts_with(&t[..end]));
+                            let dead = &t[..end];
+                            i += run_by(b - i, |k| ch.get(i + k).starts_with(dead));
+                            // (a run that reaches the end of the chunk may cover the next ones: the last chunk
+                            // that begins with the dead prefix is the first that may hold another term)
+                            if i == b && c < last {
+                                let (mut lo, mut hi, mut step) = (c, last + 1, 1);
+                                while lo + 1 < hi {
+                                    let mid = if hi > last {
+                                        (lo + step).min(last)
+                                    } else {
+                                        lo + (hi - lo) / 2
+                                    };
+                                    if chunk(mid)?.get(0).starts_with(dead) {
+                                        lo = mid;
+                                        step *= 2;
+                                    } else {
+                                        hi = mid;
+                                    }
+                                }
+                                next = lo.max(c + 1);
+                            }
                             false
                         }
                     };
@@ -1224,7 +1247,17 @@ mod tests {
             ("", true),
             ("*i*", true),
         ];
-        let regexes = [".*ab", "a.*b", "[ab]+k", ".*(ab|ba).*", "ab.*", "(a|b)*", ".*b.*a.*"];
+        let regexes = [
+            ".*ab",
+            "a.*b",
+            "[ab]+k",
+            ".*(ab|ba).*",
+            "ab.*",
+            "(a|b)*",
+            ".*b.*a.*",
+            "[Ak-]b.*",
+            "é.*",
+        ];
         for round in 0..60 {
             let len = 1 + next(40);
             let mut dict: Vec<String> = (0..len)
