@@ -4268,22 +4268,32 @@ impl<'a> ShardCtx<'a> {
             }
         }
         if !from_postings {
-            match valid {
-                None => docs.extend(
-                    codes
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, c)| hit(**c))
-                        .map(|(r, _)| r as u32),
-                ),
-                Some(v) => docs.extend(
-                    codes
-                        .iter()
-                        .enumerate()
-                        .filter(|(r, c)| hit(**c) && v.get(*r))
-                        .map(|(r, _)| r as u32),
-                ),
+            // 64 rows at a time without a branch per row, then the rows of the matches in order
+            let span = hi - lo;
+            let mut rows: Vec<u32> = Vec::new();
+            for (w, part) in codes.chunks(64).enumerate() {
+                let mut m = 0u64;
+                if dense {
+                    for (i, &c) in part.iter().enumerate() {
+                        m |= ((c.wrapping_sub(lo) <= span) as u64) << i;
+                    }
+                } else {
+                    for (i, &c) in part.iter().enumerate() {
+                        let d = c.wrapping_sub(lo);
+                        let k = d.min(span);
+                        m |= ((d <= span) as u64 & (bits[k as usize >> 6] >> (k & 63))) << i;
+                    }
+                }
+                while m != 0 {
+                    let r = w * 64 + m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    if valid.as_ref().is_none_or(|v| v.get(r)) {
+                        rows.push(r as u32);
+                    }
+                }
             }
+            docs = RoaringBitmap::from_sorted_iter(rows.iter().copied())
+                .unwrap_or_else(|_| rows.iter().copied().collect());
         }
         if let Some(m) = st.seg.multi.get(&f.col) {
             if let MvVals::K(mv) = m.vals() {
