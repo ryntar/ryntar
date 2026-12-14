@@ -3830,6 +3830,18 @@ fn fast_collect(d: &AggDef, p: &mut Prep, s: &mut St, docs: &RoaringBitmap, rows
     }
 }
 
+/// The values of `rows` of a column into a digest, in row order. A column without gaps is read straight, without
+/// the variant and validity checks of `NumCol::get` per row (the same values in the same order). Kept out of
+/// `fast_inner` so that its other dense loops compile as they do without it.
+#[inline(never)]
+fn pct_rows<I: Iterator<Item = u32>>(dg: &mut crate::aggmath::Digest, col: &NumCol<'_>, rows: I) {
+    match *col {
+        NumCol::I(vals, None) => dg.add_all(rows.filter_map(|row| vals.get(row as usize).map(|&v| v as f64))),
+        NumCol::F(vals, None) => dg.add_all(rows.filter_map(|row| vals.get(row as usize).copied())),
+        _ => dg.add_all(rows.filter_map(|row| col.get(row as usize))),
+    }
+}
+
 /// `full`: the rows are all rows of the segment, `0..full`.
 fn fast_inner<I: Iterator<Item = u32> + Clone>(d: &AggDef, p: &mut Prep, s: &mut St, it: I, full: Option<u32>) -> bool {
     let all_rows = it.clone();
@@ -3876,15 +3888,7 @@ fn fast_inner<I: Iterator<Item = u32> + Clone>(d: &AggDef, p: &mut Prep, s: &mut
                 dg.add_ints(&vals[..(n as usize).min(vals.len())]);
                 return true;
             }
-            // a column without gaps: the values of the rows read straight, without the variant and validity
-            // checks of `NumCol::get` per row (the same values in the same order)
-            match col {
-                NumCol::I(vals, None) => {
-                    dg.add_all(all_rows.filter_map(|row| vals.get(row as usize).map(|&v| v as f64)))
-                }
-                NumCol::F(vals, None) => dg.add_all(all_rows.filter_map(|row| vals.get(row as usize).copied())),
-                _ => dg.add_all(all_rows.filter_map(|row| col.get(row as usize))),
-            }
+            pct_rows(dg, &col, all_rows);
             true
         }
         (Kind::Cardinality { .. }, St::Card(_)) => {
