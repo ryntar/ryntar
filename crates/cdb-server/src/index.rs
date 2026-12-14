@@ -1121,10 +1121,10 @@ impl Seg {
 
     /// The characters of every value of a keyword column's dictionary `dict` as sets
     /// ([`crate::multiterm::letters`]), for fuzzy searches over it.
-    pub fn dict_letters(&self, col: u32, dict: &[Arc<str>]) -> EsResult<Arc<Vec<u64>>> {
+    pub fn dict_letters(&self, col: u32, dict: &[Arc<str>]) -> EsResult<Arc<crate::multiterm::LetterSets>> {
         STRUCTS.get_or_build((self.reader.file_id(), 18, col), || {
-            let sets: Vec<u64> = dict.iter().map(|t| crate::multiterm::letters(t)).collect();
-            let w = sets.len() * 8 + 16;
+            let sets = crate::multiterm::LetterSets::of(dict.iter().map(|t| &**t), dict.len());
+            let w = sets.heap_bytes();
             Ok((sets, w))
         })
     }

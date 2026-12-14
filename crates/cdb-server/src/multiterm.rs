@@ -695,9 +695,9 @@ pub fn letters(t: &str) -> u64 {
     }
 }
 
-/// `flags[i]`: whether the [`letters`] `sets[i]` and `q` each hold at most `D` bits the other does not.
+/// `flags[i]`: whether the sets `sets[i]` and `q` each hold at most `D` bits the other does not.
 #[inline]
-fn close_sets<const D: usize>(sets: &[u64], q: u64, flags: &mut [u8]) {
+fn close_sets<const D: usize>(sets: &[u32], q: u32, flags: &mut [u8]) {
     for (f, &t) in flags.iter_mut().zip(sets) {
         let (mut more, mut less) = (t & !q, q & !t);
         for _ in 0..D {
@@ -708,10 +708,40 @@ fn close_sets<const D: usize>(sets: &[u64], q: u64, flags: &mut [u8]) {
     }
 }
 
+/// The [`letters`] of the terms of a dictionary, the two halves apart: a search scans the first (four terms per
+/// SSE2 register) and looks at the second only for the terms the first lets through.
+pub struct LetterSets {
+    held: Vec<u32>,
+    twice: Vec<u32>,
+}
+
+impl LetterSets {
+    pub fn of<'a>(terms: impl Iterator<Item = &'a str>, n: usize) -> LetterSets {
+        let (mut held, mut twice) = (Vec::with_capacity(n), Vec::with_capacity(n));
+        for t in terms {
+            let s = letters(t);
+            held.push(s as u32);
+            twice.push((s >> 32) as u32);
+        }
+        LetterSets { held, twice }
+    }
+
+    pub fn heap_bytes(&self) -> usize {
+        (self.held.capacity() + self.twice.capacity()) * 4 + 64
+    }
+
+    /// Whether the term `i` and `q` each hold at most `d` bits the other does not, over both halves.
+    #[inline]
+    fn close(&self, i: usize, q: u64, d: u32) -> bool {
+        let s = self.held[i] as u64 | (self.twice[i] as u64) << 32;
+        (s & !q).count_ones() <= d && (q & !s).count_ones() <= d
+    }
+}
+
 /// A dictionary with the [`letters`] of its terms.
 pub struct Lettered<'a, D: ?Sized> {
     pub terms: &'a D,
-    pub sets: std::sync::Arc<Vec<u64>>,
+    pub sets: std::sync::Arc<LetterSets>,
 }
 
 impl<D: SortedTerms + ?Sized> SortedTerms for Lettered<'_, D> {
@@ -736,13 +766,16 @@ impl<D: SortedTerms + ?Sized> SortedTerms for Lettered<'_, D> {
         let mut at = range.start;
         while at < range.end {
             let n = (range.end - at).min(flags.len());
-            scan(&self.sets[at..at + n], set, &mut flags[..n]);
+            scan(&self.sets.held[at..at + n], set as u32, &mut flags[..n]);
             for (k, eight) in flags[..n].chunks(8).enumerate() {
                 if eight.iter().fold(0, |x, f| x | f) == 0 {
                     continue;
                 }
                 for (j, _) in eight.iter().enumerate().filter(|(_, f)| **f != 0) {
                     let i = at + k * 8 + j;
+                    if !self.sets.close(i, set, edits) {
+                        continue;
+                    }
                     let t = self.terms.get(i);
                     if bytes.contains(&t.len()) {
                         hit(i, t);

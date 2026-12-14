@@ -5879,7 +5879,7 @@ mod fuzzy_walk_tests {
     fn lettered(d: &crate::text::PackedTerms) -> crate::multiterm::Lettered<'_, crate::text::PackedTerms> {
         crate::multiterm::Lettered {
             terms: d,
-            sets: Arc::new(d.iter().map(crate::multiterm::letters).collect()),
+            sets: Arc::new(crate::multiterm::LetterSets::of(d.iter(), 0)),
         }
     }
 

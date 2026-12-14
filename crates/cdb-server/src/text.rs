@@ -1264,10 +1264,10 @@ impl TextField {
 
     /// The characters of every one of `terms` ([`TextField::terms`]) as sets ([`crate::multiterm::letters`]), for fuzzy
     /// searches; built on first use and kept like the terms.
-    pub fn letters(&self, terms: &PackedTerms) -> EsResult<std::sync::Arc<Vec<u64>>> {
-        let build = || -> EsResult<(Vec<u64>, usize)> {
-            let sets: Vec<u64> = terms.iter().map(crate::multiterm::letters).collect();
-            let w = sets.len() * 8 + 16;
+    pub fn letters(&self, terms: &PackedTerms) -> EsResult<std::sync::Arc<crate::multiterm::LetterSets>> {
+        let build = || -> EsResult<(crate::multiterm::LetterSets, usize)> {
+            let sets = crate::multiterm::LetterSets::of(terms.iter(), terms.n);
+            let w = sets.heap_bytes();
             Ok((sets, w))
         };
         match self.cache_key.get() {
