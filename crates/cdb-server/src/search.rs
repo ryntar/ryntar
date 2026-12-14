@@ -207,6 +207,9 @@ pub struct SearchReq {
     pub dfs_stats: Option<Arc<crate::query::DfsStats>>,
     /// the DFS phase between nodes: where a shard records the statistics it looks up
     pub dfs_collect: Option<Arc<std::sync::Mutex<crate::query::DfsStats>>>,
+    /// only the ranked page is wanted (the first pass of a `knn` section): [`search_with`] returns it without
+    /// fetching the hits or building a response (never set from a request body)
+    pub page_only: bool,
     /// the nested queries of `query` and `post_filter` that ask for `inner_hits` (empty for most requests)
     pub inner: Vec<Arc<crate::nested::NestedQ>>,
     /// `query` or `post_filter` has a nested query: its paths are checked on every shard, with or without
@@ -856,6 +859,7 @@ impl SearchReq {
             dfs: None,
             dfs_stats: None,
             dfs_collect: None,
+            page_only: false,
         })
     }
 
@@ -3732,6 +3736,9 @@ pub fn search_with(
         }
     }
     crate::obs::stage(&trace, 0, "merge", t_merge, || json!({"page": page.len()}));
+    if req.page_only {
+        return Ok((J::Null, page));
+    }
     let t_fetch = Instant::now();
     // a large page on the pool, where it is fetched in parallel parts (a small one stays on this thread: the
     // hand-over to the pool costs more than its fetch)

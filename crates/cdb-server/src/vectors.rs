@@ -3369,6 +3369,8 @@ pub fn search(
             }),
         });
         first.profile = req.profile;
+        // (the first pass's response is read only when profiling)
+        first.page_only = !req.profile;
         first.deadline = req.deadline;
         first.indices_boost = req.indices_boost.clone();
         let trace = crate::obs::current();
