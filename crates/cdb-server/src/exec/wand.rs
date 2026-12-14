@@ -1665,7 +1665,12 @@ impl DocScorer for BoolScorer<'_> {
         // `thr`: bounded by the score's own arithmetic over their maxima (in request order, an optional part
         // that does not match adds 0, rounding is monotone); at least one part keeps leading
         let mut order: Vec<usize> = (0..self.should.len()).collect();
-        order.sort_by(|&a, &b| self.should[a].max_score().total_cmp(&self.should[b].max_score()).then(a.cmp(&b)));
+        order.sort_by(|&a, &b| {
+            self.should[a]
+                .max_score()
+                .total_cmp(&self.should[b].max_score())
+                .then(a.cmp(&b))
+        });
         let mut trails = vec![false; self.should.len()];
         for &i in &order[..order.len().saturating_sub(1)] {
             trails[i] = true;

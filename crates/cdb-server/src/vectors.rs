@@ -2986,9 +2986,13 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
         if let Some(Ok(mut counts)) = q.scored.as_ref().map(|c| c.lock()) {
             *counts.entry(Arc::as_ptr(&st.seg) as usize).or_default() += scored;
         }
-        crate::obs::stage(&trace, 2, "knn.search", t_search, || {
-            json!({"seg": si, "ef": ef, "scored": scored, "graph": cands.is_some()})
-        });
+        crate::obs::stage(
+            &trace,
+            2,
+            "knn.search",
+            t_search,
+            || json!({"seg": si, "ef": ef, "scored": scored, "graph": cands.is_some()}),
+        );
         let t_exact = crate::obs::clock(&trace);
         let exact = match (&cands, quantized) {
             (Some(c), true) => exact_scores(&col, spec, sim, &qv, c),
@@ -3130,9 +3134,13 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
         out.segs[w.seg].1.push(w.score);
     }
     crate::obs::stage(&trace, 2, "knn.select", t_select, || J::Null);
-    crate::obs::stage(&trace, 1, "knn.shard", t_shard, || {
-        json!({"segments": segs.len(), "again": again_n})
-    });
+    crate::obs::stage(
+        &trace,
+        1,
+        "knn.shard",
+        t_shard,
+        || json!({"segments": segs.len(), "again": again_n}),
+    );
     Ok(out)
 }
 
@@ -4471,7 +4479,12 @@ mod tests {
             let (st, r) = http(&s, "POST", "/kq/_bulk?refresh=true", bulk.as_bytes());
             assert_eq!(st, 200, "{r}");
         }
-        let (st, r) = http(&s, "POST", "/kq/_delete_by_query?refresh=true", br#"{"query":{"term":{"tag":"t3"}}}"#);
+        let (st, r) = http(
+            &s,
+            "POST",
+            "/kq/_delete_by_query?refresh=true",
+            br#"{"query":{"term":{"tag":"t3"}}}"#,
+        );
         assert_eq!(st, 200, "{r}");
         let knn = json!({"field": "v", "query_vector": [1.0, 2.5, 0.5, 7.0], "k": 25, "num_candidates": 60});
         // the `knn` query inside a `bool`, next to other queries
