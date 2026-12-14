@@ -347,7 +347,7 @@ fn snapshot_api_on_a_single_node() {
     // errors
     let name = |e: (u16, String, String)| (e.0, e.1);
     let e = bad(&s, "PUT", "/_snapshot/r/one", J::Null);
-    assert_eq!((e.0, e.1.as_str()), (400, "invalid_snapshot_name_exception"));
+    assert_eq!((e.0, e.1.as_str()), (400, "snapshot_name_already_in_use_exception"));
     assert!(e.2.ends_with("snapshot with the same name already exists"));
     assert_eq!(
         name(bad(&s, "PUT", "/_snapshot/r/Bad", J::Null)),
@@ -893,7 +893,8 @@ fn a_restarted_server_removes_what_it_left() {
         st.put("snap-y.json", foreign.to_string().as_bytes()).unwrap();
         st.put("blobs/u~u1_0_seg-1.seg", b"x").unwrap();
     }
-    let _s = server(&d.0);
+    let s = server(&d.0);
+    std::thread::spawn(move || crate::snapshot::janitor(&s, &AtomicBool::new(false)));
     let end = Instant::now() + Duration::from_secs(30);
     while st.head("snap-x.json").unwrap().is_some() {
         assert!(Instant::now() < end);
@@ -1779,7 +1780,8 @@ fn snapshots_in_gcs() {
     let two = contents(&s, "a");
     let v: J = serde_json::from_slice(&st.get("snap-s2.json").unwrap().unwrap()).unwrap();
     assert!(v["stats"]["files_reused"].as_u64().unwrap() > 0 && v["stats"]["files_copied"].as_u64().unwrap() > 0);
-    fake.cut.store(4, Ordering::SeqCst);
+    // (with the failures above fewer than the attempts of one download)
+    fake.cut.store(3, Ordering::SeqCst);
     assert_eq!(restored(&s, "r", "s1", "a"), one);
     assert_eq!(fake.cut.load(Ordering::SeqCst), 0);
     good(&s, "DELETE", "/_snapshot/r/s1", J::Null);
@@ -1797,4 +1799,122 @@ fn snapshots_in_gcs() {
     fake.throttle.store(0, Ordering::SeqCst);
     good(&s, "PUT", "/_snapshot/r/s3?wait_for_completion=true", J::Null);
     no_garbage(&*st);
+}
+
+// ------------------------------------------------------------------ answers of Elasticsearch
+
+/// The requests of `testdata/es_recorded_snapshots.json` get the recorded answers of Elasticsearch 9.5.7, byte for
+/// byte but for what differs from run to run.
+#[test]
+fn es_recorded_answers() {
+    const ROOT: &str = "/tmp/snaprepo";
+    let data: J = serde_json::from_str(include_str!("testdata/es_recorded_snapshots.json")).unwrap();
+    let (d, repos) = (Dir::new("rec"), Dir::new("rec-repo"));
+    let root = repos.0.to_str().unwrap();
+    crate::objstore::configure_repo_policy(&[root.into()], &[], &[]).unwrap();
+    let s = server(&d.0);
+    let blank: Vec<(regex::Regex, &str)> = [
+        (
+            r#""(uuid|cluster_uuid|index_uuid|version|index\.uuid|index\.creation_date|index\.version\.created|[a-z_]*time)":"[^"]*""#,
+            r#""$1":"""#,
+        ),
+        (
+            r#""((?:[a-z_]*time_in_millis|duration_in_millis|version_id|size_in_bytes|file_count|deleted_bytes|deleted_blobs)[a-z_]*)":-?\d+"#,
+            r#""$1":0"#,
+        ),
+        (r#""nodes":\{"[^"]*":\{"name":"[^"]*""#, r#""nodes":{"":{"name":"""#),
+        (r#"/[A-Za-z0-9_-]{20,22}([\]/" ])"#, "/UUID$1"),
+    ]
+    .iter()
+    .map(|(re, to)| (regex::Regex::new(re).unwrap(), *to))
+    .collect();
+    let mut wrong = Vec::new();
+    for step in data["steps"].as_array().unwrap() {
+        let (path, query) = crate::http::parse_target(step["path"].as_str().unwrap());
+        let r = s.handle(&Request {
+            method: step["method"].as_str().unwrap().into(),
+            path,
+            query,
+            headers: vec![],
+            body: match &step["body"] {
+                J::Null => vec![],
+                b => b.to_string().replace(ROOT, root).into_bytes(),
+            },
+        });
+        let mut text = String::from_utf8(r.body.to_vec()).unwrap().replace(root, ROOT);
+        for (re, to) in &blank {
+            text = re.replace_all(&text, *to).into_owned();
+        }
+        if step["answer"].is_string() && (step["status"] != json!(r.status) || step["answer"] != json!(text)) {
+            wrong.push(format!(
+                "{} {} {}\n  es     {} {}\n  ryntar {} {text}",
+                step["name"],
+                step["method"],
+                step["path"],
+                step["status"],
+                step["answer"].as_str().unwrap(),
+                r.status
+            ));
+        }
+    }
+    crate::objstore::forget_repo_policy();
+    assert!(wrong.is_empty(), "{} differ\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// `flat_settings=true` wherever index or node settings are shown.
+#[test]
+fn settings_with_dotted_names() {
+    let d = Dir::new("flat");
+    let s = server(&d.0);
+    let body = json!({"settings": {"index": {"number_of_replicas": 0, "analysis": {"filter": {"f": {"type": "length", "min": 2}}}}}});
+    good(&s, "PUT", "/a", body.clone());
+    for path in ["/a", "/a/_settings", "/_cluster/state"] {
+        let v = good(&s, "GET", &format!("{path}?flat_settings=true"), J::Null);
+        let v = if path == "/_cluster/state" {
+            &v["metadata"]["indices"]["a"]
+        } else {
+            &v["a"]
+        };
+        assert_eq!(v["settings"]["index.number_of_replicas"], "0", "{path} {v}");
+        assert_eq!(v["settings"]["index.analysis.filter.f.min"], "2", "{path} {v}");
+        assert!(v["settings"]["index"].is_null());
+    }
+    let nested = good(&s, "GET", "/a/_settings", J::Null);
+    assert_eq!(nested["a"]["settings"]["index"]["number_of_replicas"], "0");
+    good(
+        &s,
+        "PUT",
+        "/_index_template/t",
+        json!({"index_patterns": ["t*"], "template": body}),
+    );
+    let v = good(&s, "GET", "/_index_template/t?flat_settings=true", J::Null);
+    let t = &v["index_templates"][0]["index_template"]["template"]["settings"];
+    assert_eq!(t["index.number_of_replicas"], "0", "{v}");
+    let v = good(&s, "GET", "/_nodes?flat_settings=true", J::Null);
+    let node = v["nodes"].as_object().unwrap().values().next().unwrap();
+    assert_eq!(node["settings"]["node.name"], "n");
+}
+
+/// A server that stops gives up the snapshot it is making, and leaves nothing of it.
+#[test]
+fn a_stopping_server_gives_up_its_snapshot() {
+    let (d, repo) = (Dir::new("stop"), Dir::new("stop-repo"));
+    let s = server(&d.0);
+    for part in 0..4 {
+        bulk(&s, "a", part * 500..(part + 1) * 500, "x");
+        good(&s, "POST", "/a/_refresh", J::Null);
+    }
+    let reg = Reg::new(Arc::new(FsStore::new(&repo.0).unwrap()));
+    let def = json!({"type": "test", "settings": {"location": reg.0, "max_snapshot_bytes_per_sec": "10kb"}});
+    good(&s, "PUT", "/_snapshot/r", def);
+    good(&s, "PUT", "/_snapshot/r/s", J::Null);
+    assert_eq!(crate::snapshot::in_flight(&s), 1);
+    s.snaps.stop.get().unwrap().store(true, Ordering::Relaxed);
+    let t = Instant::now();
+    while crate::snapshot::in_flight(&s) > 0 {
+        assert!(t.elapsed() < Duration::from_secs(30), "the snapshot goes on");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let st = FsStore::new(&repo.0).unwrap();
+    assert!(st.list("snap-").unwrap().is_empty() && st.list("blobs/").unwrap().is_empty());
 }

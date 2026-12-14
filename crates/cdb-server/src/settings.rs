@@ -421,6 +421,7 @@ mod tests {
             "--http-idle-timeout-s=bad",
             "--slowlog-ms=0",
             "--path-repo=/a, /b,",
+            "--s3-endpoints=http://minio:9000",
         ]))
         .unwrap();
         assert_eq!(c.http_addr, "127.0.0.1:0");
@@ -429,6 +430,7 @@ mod tests {
         assert_eq!(c.http.idle_timeout, Duration::from_secs(300));
         assert_eq!(c.slowlog_ms, Some(0));
         assert_eq!(c.path_repo, ["/a", "/b"]);
+        assert_eq!(c.s3_endpoints, ["http://minio:9000"]);
         assert!(matches!(
             Config::from_args(&args(&["--masters", "a=h:1"])),
             Err(Error::Config(m)) if m.starts_with("cluster mode requires")

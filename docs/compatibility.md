@@ -68,7 +68,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | API | support |
 |---|---|
 | `PUT /{index}` (settings, mappings, aliases), `DELETE`, `HEAD`, `GET /{index}` | yes; index auto-creation on write; `DELETE` needs explicit names unless `RYNTAR_DESTRUCTIVE_REQUIRES_NAME=false` |
-| `GET/PUT /{index}/_mapping`, `GET/PUT /{index}/_settings` | yes (`refresh_interval`, `max_result_window`, `number_of_replicas`, etc.) |
+| `GET/PUT /{index}/_mapping`, `GET/PUT /{index}/_settings` | yes; `flat_settings` here, for `GET /{index}`, the templates, `_cluster/state` and `_nodes` (settings: `refresh_interval`, `max_result_window`, `number_of_replicas`, etc.) |
 | `_bulk` (index / create / update / delete, per-item errors, `refresh`), `/{index}/_bulk` | yes |
 | `_doc` (PUT/POST/GET/HEAD/DELETE), `_create`, `_update` (`doc`, `doc_as_upsert`, `upsert`, `detect_noop`, `retry_on_conflict`), `_source` | yes, including `script` in update (see "Painless") |
 | `_refresh`, `_forcemerge?max_num_segments` (`wait_for_completion=false` returns a task) | yes |
@@ -183,7 +183,7 @@ guarantees: `docs/adr/0043-snapshots.md`.
 | request | options that work | refused or different |
 |---|---|---|
 | `PUT/POST /_snapshot/{repo}` | `verify`; types `fs`, `gcs`, `s3`; settings `readonly`, `max_snapshot_bytes_per_sec` (40 MB by default), `max_restore_bytes_per_sec`, `location`, and those of S3 below; `compress` is kept and has no effect | `url`, `azure`, `hdfs`, `source`: unknown type; `chunk_size`, `max_number_of_snapshots`: refused; credentials in the settings: refused. An extension: `max_snapshots` keeps the last N |
-| `GET`, `DELETE /_snapshot/{repo}`, `_verify`, `_cleanup` | names, lists, wildcards, `_all` | `_analyze`, `_verify_integrity`: refused |
+| `GET /_snapshot/{repo}`, `DELETE`, `_verify`, `_cleanup` | `GET`: names, lists, wildcards, exclusions, `_all`; `DELETE`: a name or one pattern, as in Elasticsearch | `_analyze`, `_verify_integrity`: refused |
 | `PUT/POST /_snapshot/{repo}/{snapshot}` | `wait_for_completion`, `indices` (with data streams), `ignore_unavailable`, `expand_wildcards`, `allow_no_indices`, `include_global_state`, `metadata`, `partial`, `feature_states: []` / `["none"]` | other `feature_states`: refused. In cluster mode the captured shards are refreshed |
 | `GET /_snapshot/{repo}/{snapshot}` | names, lists, wildcards, exclusions, `_all`, `_current`, several repositories; `verbose`, `ignore_unavailable`, `index_names`, `index_details`, `include_repository`, `sort`, `order`, `size`, `offset`, `after`, `from_sort_value`, `slm_policy_filter`, `state` | `index_details` counts ryntar's files and segments |
 | `_status` | `/_snapshot/_status`, `/_snapshot/{repo}/_status`, `/_snapshot/{repo}/{snapshot}/_status`, `ignore_unavailable` | files and sizes are those of ryntar's segments |
@@ -195,11 +195,17 @@ guarantees: `docs/adr/0043-snapshots.md`.
   request, the snapshot and the presence of every file are checked; until the copy is finished the index does not
   exist (Elasticsearch shows it at once, with shards that recover). If the copy fails nothing appears, and the
   reason is in the server's log; with `wait_for_completion=true` it is the answer.
+* A restored index keeps its `provided_name`, and index settings Elasticsearch does not have (`index.nosuch` in
+  `index_settings`) are kept as `archived.index.nosuch`. The server tells them by the first part of the name: an
+  unknown setting inside a known group (`index.merge.nosuch`) stays as it is.
+* The indices of a restore are taken and named in the order of Elasticsearch. The indices of a snapshot are listed by
+  name: in Elasticsearch their order does not follow from the names.
 * `include_global_state` covers the persistent cluster settings, index and component templates, legacy templates,
   ingest pipelines, ILM policies and stored scripts.
 * An index that is being copied cannot be deleted (`snapshot_in_progress_exception`) unless the snapshot has
   `partial: true`, as in Elasticsearch.
 * A shard whose files cannot be read makes the snapshot `PARTIAL` and is listed under `failures`.
+* A server that is shut down gives up the snapshots and restores it is making, without waiting for them.
 * Servers that share a repository need clocks that agree to within a few minutes.
 
 S3 settings: `bucket`, `base_path`, `client`, `endpoint`, `region`, `path_style_access`, `buffer_size` (the part of

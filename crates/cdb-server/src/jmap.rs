@@ -103,6 +103,20 @@ pub fn unordered(v: &J) -> J {
     }
 }
 
+/// As `unordered`, the maps made with just the slots their entries need: the `metadata` of a snapshot.
+pub fn sized(v: &J) -> J {
+    match v {
+        J::Object(o) => {
+            let inner = o.iter().map(|(k, x)| (k.clone(), sized(x))).collect();
+            let mut m = JavaMap::default();
+            m.put_all(o.keys().collect());
+            J::Object(arrange(inner, m))
+        }
+        J::Array(a) => J::Array(a.iter().map(sized).collect()),
+        x => x.clone(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

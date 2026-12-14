@@ -54,7 +54,8 @@ pattern.
 ## Snapshot repositories
 
 A client that may register repositories (role `admin`) makes the server read and write files and call other hosts,
-so where it may do that is set by the operator:
+so where it may do that is set by the operator (in a program that embeds the server: `path_repo`, `gcs_endpoints`
+and `s3_endpoints` of `Config`; the credentials come from the environment there too):
 
 * `fs`: only below the directories of `--path-repo` / `RYNTAR_PATH_REPO` (comma-separated). None by default.
 * `gcs`: only Google's endpoint and those of `--gcs-endpoints` / `RYNTAR_GCS_ENDPOINTS`.

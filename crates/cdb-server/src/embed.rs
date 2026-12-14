@@ -3,8 +3,8 @@ use crate::auth::{self, Credential, Role};
 use crate::routes::{self, Database, Found, Request, Response, Route, Routes};
 use crate::settings::{check_cluster_secret, hostname, Config, Error, Memory};
 use crate::{
-    api, cluster, http, ilmrun, index, merge_policy, objstore, obs, s3, search, snaprestore, snapshot, tasks,
-    util, vectors, ES_VERSION,
+    api, cluster, http, ilmrun, index, merge_policy, objstore, obs, s3, search, snaprestore, snapshot, tasks, util,
+    vectors, ES_VERSION,
 };
 use cdb_common::log::{Level, Module};
 use std::collections::HashMap;
@@ -564,7 +564,8 @@ impl Server {
         }
         snapshot::start(&self.core.api, self.stop.clone());
         let (core, stop) = (self.core.clone(), self.stop.clone());
-        self.threads.push(spawn("snapshot-janitor", move || snapshot::janitor(&core.api, &stop))?);
+        self.threads
+            .push(spawn("snapshot-janitor", move || snapshot::janitor(&core.api, &stop))?);
         cdb_common::log!(Module::Core, Level::Info, "ryntar-server listening"; addr = cfg.http_addr.as_str(), version = ES_VERSION);
         let listen = |e: std::io::Error| Error::Listen(format!("listen {}: {e}", cfg.http_addr));
         let listener = TcpListener::bind(&cfg.http_addr).map_err(listen)?;

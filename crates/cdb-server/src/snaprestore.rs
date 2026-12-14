@@ -45,10 +45,7 @@ fn restore_err(msg: impl Into<String>) -> EsError {
 
 /// `index_uuid` and `index` of an error about one index.
 fn about(mut e: EsError, index: &str) -> EsError {
-    e.extra = vec![
-        ("index_uuid".into(), json!("_na_")),
-        ("index".into(), json!(index)),
-    ];
+    e.extra = vec![("index_uuid".into(), json!("_na_")), ("index".into(), json!(index))];
     e
 }
 
@@ -1098,7 +1095,9 @@ fn run_cluster(srv: &Server, n: &Node, st: &Store, def: &J, plan: &Plan, jobs: &
         .ok_or_else(|| restore_err(format!("{} cannot write into the object store", plan.at)))?;
     let mut created: Vec<&RestoreIndex> = Vec::new();
     let res = (|| {
-        copy_files(srv, st, def, plan, jobs, &*n.store, &|| closing(srv) || claim.check().is_err())?;
+        copy_files(srv, st, def, plan, jobs, &*n.store, &|| {
+            closing(srv) || claim.check().is_err()
+        })?;
         for p in &plan.indices {
             for (sh, (seq, segs)) in p.shards.iter().enumerate() {
                 let manifest = json!({"term": 0, "gen": 0, "seq": seq, "segs": segs});
@@ -1441,6 +1440,63 @@ mod tests {
         assert_eq!(rename("s", "\\$", "logs").unwrap(), "log$");
         assert!(rename("(a)", "$2", "a").is_err());
         assert!(rename("(?=a)", "b", "a").is_err());
+    }
+
+    #[test]
+    fn mistakes_in_a_pattern_are_described_as_by_java() {
+        for (p, text) in [
+            ("(", "Unclosed group near index 1\n("),
+            ("a(b", "Unclosed group near index 3\na(b"),
+            (")", "Unmatched closing ')'\n)"),
+            ("ab)", "Unmatched closing ')' near index 1\nab)\n ^"),
+            ("*", "Dangling meta character '*' near index 0\n*\n^"),
+            ("a|+", "Dangling meta character '+' near index 2\na|+\n  ^"),
+            ("[a", "Unclosed character class near index 1\n[a\n ^"),
+            ("[z-a]", "Illegal character range near index 3\n[z-a]\n   ^"),
+            ("{x}", "Illegal repetition\n{x}"),
+            ("\\", "Unescaped trailing backslash near index 1\n\\"),
+            ("\\j", "Illegal/unsupported escape sequence near index 1\n\\j\n ^"),
+        ] {
+            let e = compile(p).unwrap_err();
+            assert_eq!(
+                (e.status, e.typ.as_str(), e.reason.as_str()),
+                (400, "pattern_syntax_exception", text)
+            );
+        }
+        for p in [
+            "(.+)",
+            "a{2,3}?b*+",
+            "[]a]",
+            "[^\\]x]+",
+            "(?i)a",
+            "(?:a|b)*",
+            "(?<n>x)$",
+            "\\Q(\\E",
+            "^a",
+            "\\p{L}+",
+        ] {
+            let chars: Vec<char> = p.chars().collect();
+            assert_eq!(java_mistake(&chars), None, "{p}");
+        }
+    }
+
+    #[test]
+    fn names_of_restored_indices() {
+        for (n, why) in [
+            ("RX_a", "must be lowercase"),
+            (
+                "a b",
+                "must not contain the following characters [' ','\"','*',',','/','<','>','?','\\','|']",
+            ),
+            ("a:b", "must not contain ':'"),
+            ("_a", "must not start with '_', '-', or '+'"),
+            ("..", "must not be '.' or '..'"),
+        ] {
+            let e = check_name(n).unwrap_err();
+            assert_eq!(e.reason, format!("Invalid index name [{n}], {why}"));
+            assert_eq!(e.extra[1].1, n);
+        }
+        check_name("rx_a").unwrap();
     }
 
     #[test]

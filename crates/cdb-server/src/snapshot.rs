@@ -134,7 +134,10 @@ fn valid_repo_name(repo: &str) -> EsResult<()> {
         return Err(repo_exc(repo, "must not contain '#'"));
     }
     if repo.contains(INVALID_FILENAME_CHARS) {
-        return Err(repo_exc(repo, format!("must not contain the following characters {INVALID_FILENAME_TEXT}")));
+        return Err(repo_exc(
+            repo,
+            format!("must not contain the following characters {INVALID_FILENAME_TEXT}"),
+        ));
     }
     // (Elasticsearch takes these names)
     if repo.len() > 255 || repo.starts_with('_') || repo.contains(|c: char| c.is_whitespace() || c.is_control()) {
@@ -270,7 +273,7 @@ pub struct State {
     uncollected: Mutex<HashSet<String>>,
     limiters: Mutex<HashMap<String, Arc<Limiter>>>,
     /// raised when the server stops: what is being copied is given up
-    stop: OnceLock<Arc<AtomicBool>>,
+    pub(crate) stop: OnceLock<Arc<AtomicBool>>,
     /// threads of [`in_background`]
     threads: AtomicUsize,
 }
@@ -816,7 +819,8 @@ impl Limiter {
             r => (r / 8).clamp(4096, CHUNK as u64) as usize,
         }
     }
-    fn take(&self, n: usize) {
+    /// Waits until `n` more bytes may be read, or `stop`.
+    fn take(&self, n: usize, stop: &dyn Fn() -> bool) {
         let r = self.rate.load(Ordering::Relaxed);
         if r == 0 {
             return;
@@ -828,8 +832,12 @@ impl Limiter {
             *next = start + Duration::from_secs_f64(n as f64 / r as f64);
             start
         };
-        if start > now {
-            std::thread::sleep(start - now);
+        while !stop() {
+            let left = start.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            std::thread::sleep(left.min(Duration::from_millis(100)));
         }
     }
 }
@@ -855,7 +863,7 @@ impl Read for Paced<'_, '_> {
         let want = buf.len().min(self.pace.limiter.chunk());
         match self.r.read(&mut buf[..want]) {
             Ok(n) => {
-                self.pace.limiter.take(n);
+                self.pace.limiter.take(n, self.pace.stop);
                 Ok(n)
             }
             Err(e) => {
@@ -1884,7 +1892,11 @@ fn create(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult<Resp
     }
     // (checked again when the name is claimed)
     let in_use = |busy: bool| {
-        let why = if busy { "is already in-progress" } else { "already exists" };
+        let why = if busy {
+            "is already in-progress"
+        } else {
+            "already exists"
+        };
         Err(name_in_use(rname, snap, &format!("snapshot with the same name {why}")))
     };
     match repo::read_doc(&*st, snap)? {
@@ -2160,7 +2172,7 @@ fn render(v: &J, view: &View) -> J {
     }
     put("include_global_state", v["include_global_state"].clone());
     if !v["metadata"].is_null() {
-        put("metadata", crate::jmap::unordered(&v["metadata"]));
+        put("metadata", crate::jmap::sized(&v["metadata"]));
     }
     put("state", v["state"].clone());
     if !v["reason"].is_null() {
@@ -2802,7 +2814,7 @@ mod tests {
         };
         let t = Instant::now();
         for _ in 0..4 {
-            l.take(64 << 10);
+            l.take(64 << 10, &|| false);
         }
         // the first goes at once, the next three wait for 1/16 s each
         assert!(t.elapsed() >= Duration::from_millis(180), "{:?}", t.elapsed());

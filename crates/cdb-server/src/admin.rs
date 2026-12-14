@@ -665,12 +665,7 @@ pub fn cluster_settings_put(srv: &Server, req: &Request) -> EsResult<Response> {
 }
 
 /// `GET /_cluster/state[/{metrics}[/{indices}]]` of a single node.
-pub fn cluster_state(
-    srv: &Server,
-    req: &Request,
-    metrics: Option<&str>,
-    expr: Option<&str>,
-) -> EsResult<Response> {
+pub fn cluster_state(srv: &Server, req: &Request, metrics: Option<&str>, expr: Option<&str>) -> EsResult<Response> {
     let flat = req.flag("flat_settings");
     let cat = srv.cat();
     let list = cat.resolve(expr.unwrap_or("_all"), true)?;

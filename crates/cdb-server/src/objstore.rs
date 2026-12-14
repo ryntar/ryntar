@@ -999,6 +999,12 @@ pub fn configure_repo_policy(path_repo: &[String], gcs_endpoints: &[String], s3_
     Ok(())
 }
 
+/// Back to the policy of the environment.
+#[cfg(test)]
+pub fn forget_repo_policy() {
+    *POLICY.write().unwrap_or_else(|p| p.into_inner()) = None;
+}
+
 fn env_list(key: &str) -> Vec<String> {
     std::env::var(key)
         .map(|v| v.split(',').map(String::from).collect())

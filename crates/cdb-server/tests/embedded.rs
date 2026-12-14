@@ -287,6 +287,75 @@ fn refused_starts_leave_the_process_free() {
 }
 
 #[test]
+fn snapshots_across_servers_of_one_process() {
+    let _one = alone();
+    let (a, b, repo) = (Dir::new("snap-a"), Dir::new("snap-b"), Dir::new("snap-repo"));
+    std::fs::create_dir_all(&repo.0).unwrap();
+    let with_repo = |dir: &Dir| Config {
+        path_repo: vec![repo.0.to_str().unwrap().into()],
+        ..config(&dir.0)
+    };
+    let def = |rate: &str| {
+        let location = repo.0.join("r");
+        json!({"type": "fs", "settings": {"location": location, "max_snapshot_bytes_per_sec": rate}}).to_string()
+    };
+    let server = Server::builder(with_repo(&a)).start().unwrap();
+    let docs: String = (0..2000)
+        .map(|i| format!("{{\"index\":{{\"_id\":\"{i}\"}}}}\n{{\"n\":{i},\"t\":\"word{i} and more\"}}\n"))
+        .collect();
+    assert_eq!(call(&server, None, "POST", "/goods/_bulk?refresh=true", &docs).0, 200);
+    assert_eq!(call(&server, None, "PUT", "/_snapshot/r", &def("40mb")).0, 200);
+    let (s, r) = call(&server, None, "PUT", "/_snapshot/r/one?wait_for_completion=true", "");
+    assert_eq!((s, &r["snapshot"]["state"]), (200, &json!("SUCCESS")), "{r}");
+
+    let big: String = (0..100_000).map(|i| format!("w{} ", i * 7919 % 100_003)).collect();
+    // a snapshot that would take minutes does not hold up the shutdown, and is not there afterwards
+    assert_eq!(
+        call(
+            &server,
+            None,
+            "PUT",
+            "/other/_doc/1?refresh=true",
+            &json!({"t": big}).to_string()
+        )
+        .0,
+        201
+    );
+    assert_eq!(call(&server, None, "PUT", "/_snapshot/r", &def("1kb")).0, 200);
+    assert_eq!(call(&server, None, "PUT", "/_snapshot/r/slow", "").0, 200);
+    let t = Instant::now();
+    server.shutdown().unwrap();
+    assert!(t.elapsed() < Duration::from_secs(45), "{:?}", t.elapsed());
+
+    // the next server of the process: its own data, the repository of the first one
+    let server = Server::builder(with_repo(&b)).start().unwrap();
+    assert_eq!(call(&server, None, "GET", "/_snapshot", "").1, json!({}));
+    assert_eq!(call(&server, None, "PUT", "/_snapshot/r", &def("40mb")).0, 200);
+    let (_, r) = call(&server, None, "GET", "/_snapshot/r/_all", "");
+    assert_eq!(
+        (&r["total"], &r["snapshots"][0]["snapshot"]),
+        (&json!(1), &json!("one")),
+        "{r}"
+    );
+    let (s, r) = call(
+        &server,
+        None,
+        "POST",
+        "/_snapshot/r/one/_restore?wait_for_completion=true",
+        "",
+    );
+    assert_eq!((s, &r["snapshot"]["indices"]), (200, &json!(["goods"])), "{r}");
+    assert_eq!(count(&server, "goods"), 2000);
+    server.shutdown().unwrap();
+
+    // the policy is that of the server that runs
+    let server = Server::builder(config(&b.0)).start().unwrap();
+    assert_eq!(count(&server, "goods"), 2000);
+    assert_eq!(call(&server, None, "GET", "/_snapshot/r/_all", "").0, 500);
+    server.shutdown().unwrap();
+}
+
+#[test]
 fn limits_apply_to_routes_and_a_shutdown_waits_for_them() {
     let _one = alone();
     let dir = Dir::new("limits");

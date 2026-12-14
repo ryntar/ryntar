@@ -555,7 +555,9 @@ impl Server {
             ("PUT", ["_cluster", "settings"]) => crate::admin::cluster_settings_put(self, req),
             ("GET", ["_cluster", "state"]) => crate::admin::cluster_state(self, req, None, None),
             ("GET", ["_cluster", "state", metrics]) => crate::admin::cluster_state(self, req, Some(metrics), None),
-            ("GET", ["_cluster", "state", metrics, idx]) => crate::admin::cluster_state(self, req, Some(metrics), Some(idx)),
+            ("GET", ["_cluster", "state", metrics, idx]) => {
+                crate::admin::cluster_state(self, req, Some(metrics), Some(idx))
+            }
             ("GET", ["_cluster", "stats"] | ["_cluster", "stats", "nodes", _]) => crate::admin::cluster_stats(self),
             ("GET", ["_cluster", "pending_tasks"]) => crate::admin::pending_tasks(),
             ("GET", ["_tasks"]) => crate::tasks::list(self, req),
@@ -820,7 +822,13 @@ impl Server {
                 .iter()
                 .zip(&widths)
                 .zip(&idx)
-                .map(|((c, w), i)| if *i < right { format!("{c:<w$}") } else { format!("{c:>w$}") })
+                .map(|((c, w), i)| {
+                    if *i < right {
+                        format!("{c:<w$}")
+                    } else {
+                        format!("{c:>w$}")
+                    }
+                })
                 .collect();
             s.push_str(l.join(" ").trim_end());
             s.push('\n');
