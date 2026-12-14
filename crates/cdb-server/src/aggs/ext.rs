@@ -715,12 +715,7 @@ pub struct XPrep {
     noop: bool,
 }
 
-pub(super) fn fielddata_error(f: &FieldDef, ctx: &ShardCtx<'_>) -> EsError {
-    EsError::illegal(format!(
-        "Fielddata is disabled on [{}] in [{}]. Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [{}] in order to load field data by uninverting the inverted index. Note that this can use significant memory.",
-        f.path, ctx.index.name, f.path
-    ))
-}
+pub(super) use crate::fielddata::disabled as fielddata_error;
 
 pub(super) fn unsupported_field(f: &FieldDef, agg: &str) -> EsError {
     EsError::illegal(format!(
@@ -730,14 +725,27 @@ pub(super) fn unsupported_field(f: &FieldDef, agg: &str) -> EsError {
     ))
 }
 
+/// The values of a field in a segment: its column, or the terms of a text field with `fielddata`.
+fn column_of(ctx: &ShardCtx<'_>, st: &SegState, f: &FieldDef) -> EsResult<Column> {
+    if crate::fielddata::enabled(f) {
+        let (dv, multi) = crate::fielddata::column(ctx, st, f)?;
+        return Ok((dv, Some(multi)));
+    }
+    Ok((st.seg.dv(f.col)?, st.seg.multi.get(&f.col).cloned()))
+}
+
+type Column = (Arc<Dv>, Option<Arc<crate::index::MultiCol>>);
+
 /// Whether the values of a field are terms or whole numbers a bucket can be keyed by.
-fn term_like(ty: &FType) -> bool {
-    !ty.is_float()
-        && !ty.is_text()
-        && !matches!(
-            ty,
-            FType::GeoPoint | FType::GeoShape | FType::Range(_) | FType::DenseVector(_)
-        )
+fn term_like(f: &FieldDef) -> bool {
+    let ty = &f.ty;
+    crate::fielddata::enabled(f)
+        || !ty.is_float()
+            && !ty.is_text()
+            && !matches!(
+                ty,
+                FType::GeoPoint | FType::GeoShape | FType::Range(_) | FType::DenseVector(_)
+            )
 }
 
 /// The key the documents without a value count as, of the type the column holds.
@@ -785,8 +793,7 @@ pub(super) fn prep(d: &AggDef, x: &XDef, ctx: &ShardCtx<'_>, st: &SegState) -> E
         noop: false,
     };
     let column = |p: &mut XPrep, f: &FieldDef| -> EsResult<()> {
-        p.dv = Some(st.seg.dv(f.col)?);
-        p.multi = st.seg.multi.get(&f.col).cloned();
+        (p.dv, p.multi) = column_of(ctx, st, f).map(|(dv, multi)| (Some(dv), multi))?;
         p.ip = matches!(f.ty, FType::Ip);
         Ok(())
     };
@@ -796,7 +803,7 @@ pub(super) fn prep(d: &AggDef, x: &XDef, ctx: &ShardCtx<'_>, st: &SegState) -> E
         } => {
             let f = ctx.mapping.get(field);
             if let Some(f) = f {
-                if f.ty.is_text() {
+                if f.ty.is_text() && !crate::fielddata::enabled(f) {
                     return Err(fielddata_error(f, ctx));
                 }
                 if f.ty.is_float() {
@@ -804,7 +811,7 @@ pub(super) fn prep(d: &AggDef, x: &XDef, ctx: &ShardCtx<'_>, st: &SegState) -> E
                         "RareTerms aggregation does not support floating point fields.",
                     ));
                 }
-                if !term_like(&f.ty) {
+                if !term_like(f) {
                     return Err(unsupported_field(f, x.type_name()));
                 }
                 column(&mut p, f)?;
@@ -828,6 +835,7 @@ pub(super) fn prep(d: &AggDef, x: &XDef, ctx: &ShardCtx<'_>, st: &SegState) -> E
                     return Err(EsError::illegal("sorting by _doc is not supported"))
                 }
                 SortField::Field(name) => match ctx.mapping.get(name) {
+                    None if sort[0].unmapped.is_some() => {}
                     None => {
                         return Err(EsError::new(
                             400,
@@ -939,13 +947,13 @@ pub(super) fn prep(d: &AggDef, x: &XDef, ctx: &ShardCtx<'_>, st: &SegState) -> E
             p.noop = rsampler::subs_no_op(&d.subs, ctx);
             if def.sampled().is_some() {
                 let hash = def.shard_seed.unwrap_or_else(|| rsampler::shard_random_seed(ctx));
-                p.sample = Some(def.sample(hash, st.seg.rows as u32));
+                p.sample = Some(def.sample(hash, st.seg.rows));
             }
         }
         XDef::SigTerms(def) => {
             p.unmapped = true;
             if let Some(f) = ctx.mapping.get(&def.field) {
-                if f.ty.is_text() {
+                if f.ty.is_text() && !crate::fielddata::enabled(f) {
                     return Err(fielddata_error(f, ctx));
                 }
                 if f.ty.is_float() {
@@ -954,7 +962,7 @@ pub(super) fn prep(d: &AggDef, x: &XDef, ctx: &ShardCtx<'_>, st: &SegState) -> E
                         d.name
                     )));
                 }
-                if !term_like(&f.ty) {
+                if !term_like(f) {
                     return Err(unsupported_field(f, x.type_name()));
                 }
                 p.unmapped = false;
@@ -966,10 +974,10 @@ pub(super) fn prep(d: &AggDef, x: &XDef, ctx: &ShardCtx<'_>, st: &SegState) -> E
             if let Some(Diverse { field, hint, .. }) = diverse {
                 p.unmapped = true;
                 if let Some(f) = ctx.mapping.get(field) {
-                    if f.ty.is_text() {
+                    if f.ty.is_text() && !crate::fielddata::enabled(f) {
                         return Err(fielddata_error(f, ctx));
                     }
-                    if !(term_like(&f.ty) || f.ty.is_float()) || matches!(f.ty, FType::Ip) {
+                    if !(term_like(f) || f.ty.is_float()) || matches!(f.ty, FType::Ip) {
                         return Err(unsupported_field(f, x.type_name()));
                     }
                     p.unmapped = false;
@@ -979,7 +987,7 @@ pub(super) fn prep(d: &AggDef, x: &XDef, ctx: &ShardCtx<'_>, st: &SegState) -> E
                     if let (Some(Dv::K { .. }), Hint::Ordinals) = (p.dv.as_deref(), hint) {
                         let mut least: Option<Arc<str>> = None;
                         for s in &ctx.snap.segs {
-                            if let Dv::K { dict, .. } = &*s.seg.dv(f.col)? {
+                            if let Dv::K { dict, .. } = &*column_of(ctx, s, f)?.0 {
                                 if let Some(m) = dict.iter().min() {
                                     if least.as_ref().is_none_or(|l| m < l) {
                                         least = Some(m.clone());
@@ -1002,6 +1010,7 @@ fn sig_filter(def: &SigDef, f: &FieldDef, agg: &str) -> EsResult<Option<Arc<Term
     Ok(match (&def.filter, &f.ty) {
         (None, _) => None,
         (Some(flt), FType::Keyword { .. }) => Some(flt.clone()),
+        (Some(flt), t) if t.is_text() => Some(flt.clone()),
         (Some(flt), FType::Ip) => Some(Arc::new(flt.for_ip(agg)?)),
         (Some(flt), FType::Version) => Some(Arc::new(flt.for_version(agg)?)),
         (Some(flt), _) => {
@@ -1760,13 +1769,12 @@ fn background(def: &SigDef, ctx: &ShardCtx<'_>) -> EsResult<Background> {
         let Some(f) = field else { continue };
         match &f.nested {
             None => {
-                let dv = st.seg.dv(f.col)?;
+                let (dv, multi) = column_of(ctx, st, f)?;
                 if let (0, Dv::K { dict, .. }) = (def.min_doc_count, &*dv) {
                     bg.terms.extend(dict.iter().map(|t| TKey::S(t.clone())));
                 }
-                let multi = st.seg.multi.get(&f.col);
                 for row in &counted {
-                    let mut keys = row_terms(&dv, multi.map(|m| &**m), row);
+                    let mut keys = row_terms(&dv, multi.as_deref(), row);
                     keys.dedup();
                     for k in keys {
                         *bg.freq.entry(k).or_default() += 1;
@@ -1777,15 +1785,14 @@ fn background(def: &SigDef, ctx: &ShardCtx<'_>) -> EsResult<Background> {
                 let Some(level) = crate::nested::agg_down(ctx, st, path)? else {
                     continue;
                 };
-                let dv = level.st.seg.dv(f.col)?;
+                let (dv, multi) = column_of(ctx, &level.st, f)?;
                 if let (0, Dv::K { dict, .. }) = (def.min_doc_count, &*dv) {
                     bg.terms.extend(dict.iter().map(|t| TKey::S(t.clone())));
                 }
-                let multi = level.st.seg.multi.get(&f.col);
                 for row in &counted {
                     let mut keys = Vec::new();
                     for object in crate::nested::children(&level.join, row) {
-                        keys.extend(row_terms(&dv, multi.map(|m| &**m), object as u32));
+                        keys.extend(row_terms(&dv, multi.as_deref(), object as u32));
                     }
                     keys.sort();
                     keys.dedup();

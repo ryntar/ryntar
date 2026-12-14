@@ -889,11 +889,18 @@ impl Node {
             }
             Err(ureq::Error::Status(code, resp)) => {
                 let v: J = serde_json::from_str(&resp.into_string().unwrap_or_default()).unwrap_or(J::Null);
-                Err(EsError::new(
+                let mut e = EsError::new(
                     code,
                     v["error"]["type"].as_str().unwrap_or("node_exception"),
                     v["error"]["reason"].as_str().unwrap_or("remote error").to_string(),
-                ))
+                );
+                // (a shard names its index in the errors of a query)
+                for k in ["index_uuid", "index"] {
+                    if let Some(x) = v["error"].get(k) {
+                        e.extra.push((k.into(), x.clone()));
+                    }
+                }
+                Err(e)
             }
             Err(e) => Err(EsError::new(
                 503,

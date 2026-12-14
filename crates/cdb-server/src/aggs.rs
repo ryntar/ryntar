@@ -303,8 +303,12 @@ pub enum Kind {
     },
     Filter(Q),
     Filters {
+        /// (the `other_bucket` is the last one: what none of the others matches)
         named: Vec<(String, Q)>,
+        /// the request names its filters
         keyed: bool,
+        /// `keyed: false`: named buckets as a list, each with its `key`
+        listed: bool,
         /// `adjacency_matrix` with this separator: the filters by name and every pair of them (`a&b`),
         /// rendered as a list of the non-empty buckets by key
         adjacency: Option<String>,
@@ -1774,6 +1778,8 @@ pub struct AggDef {
     /// `format` of the aggregation: how the dates it reports are printed, where the kind has no format of
     /// its own
     pub format: Option<String>,
+    /// `meta`: printed first in the result, in the order of the Java map Elasticsearch reads it into
+    pub meta: Option<J>,
 }
 
 fn field_of(v: &J, agg: &str) -> EsResult<String> {
@@ -1901,15 +1907,181 @@ fn check_order_path(subs: &[AggDef], path: &str) -> EsResult<()> {
     }
 }
 
+/// `FiltersAggregationBuilder.parse`
+fn parse_filters(name: &str, v: &J) -> EsResult<Kind> {
+    let (mut named, mut keyed): (Vec<(String, Q)>, bool) = (Vec::new(), false);
+    let (mut other, mut other_key, mut as_keys) = (None, None, None);
+    for (key, x) in v.as_object().into_iter().flatten() {
+        match (key.as_str(), x) {
+            ("other_bucket", J::Bool(b)) => other = Some(*b),
+            ("keyed", J::Bool(b)) => as_keys = Some(*b),
+            ("other_bucket_key", J::String(s)) => other_key = Some(s.clone()),
+            ("filters", J::Object(m)) => {
+                keyed = true;
+                for (n, q) in m {
+                    named.push((n.clone(), query::parse(q)?));
+                }
+            }
+            ("filters", J::Array(a)) => {
+                for (i, q) in a.iter().enumerate() {
+                    named.push((i.to_string(), query::parse(q)?));
+                }
+            }
+            _ => {
+                let token = crate::vectors::token_name(x);
+                return Err(EsError::parsing(format!("Unknown key for a {token} in [{name}]: [{key}].")).at_value(key));
+            }
+        }
+    }
+    if named.is_empty() {
+        return Err(EsError::request("[filters] cannot be empty."));
+    }
+    // "internally we want to have a fixed order of filters, regardless of the order of the filters in the request"
+    if keyed {
+        named.sort_by(|a, b| utf16_cmp(&a.0, &b.0));
+    }
+    // (a key alone asks for the bucket)
+    if other.unwrap_or(other_key.is_some()) {
+        let rest = Q::Bool {
+            must: vec![],
+            filter: vec![],
+            should: vec![],
+            must_not: named.iter().map(|(_, q)| q.clone()).collect(),
+            msm: None,
+            boost: 1.0,
+        };
+        named.push((other_key.unwrap_or_else(|| "_other_".into()), rest));
+    }
+    Ok(Kind::Filters {
+        named,
+        keyed,
+        listed: keyed && as_keys == Some(false),
+        adjacency: None,
+    })
+}
+
+/// The aggregation types Elasticsearch 9.5 registers (`SearchModule` and its plugins): the candidates of
+/// "did you mean".
+const AGG_TYPES: &[&str] = &[
+    "adjacency_matrix",
+    "auto_date_histogram",
+    "avg",
+    "avg_bucket",
+    "boxplot",
+    "bucket_correlation",
+    "bucket_count_ks_test",
+    "bucket_script",
+    "bucket_selector",
+    "bucket_sort",
+    "cardinality",
+    "cartesian_bounds",
+    "cartesian_centroid",
+    "categorize_text",
+    "change_point",
+    "children",
+    "composite",
+    "counted_terms",
+    "cumulative_cardinality",
+    "cumulative_sum",
+    "date_histogram",
+    "date_range",
+    "derivative",
+    "diversified_sampler",
+    "extended_stats",
+    "extended_stats_bucket",
+    "filter",
+    "filters",
+    "frequent_item_sets",
+    "frequent_items",
+    "geo_bounds",
+    "geo_centroid",
+    "geo_distance",
+    "geo_line",
+    "geohash_grid",
+    "geohex_grid",
+    "geotile_grid",
+    "global",
+    "histogram",
+    "inference",
+    "ip_prefix",
+    "ip_range",
+    "matrix_stats",
+    "max",
+    "max_bucket",
+    "median_absolute_deviation",
+    "min",
+    "min_bucket",
+    "missing",
+    "moving_fn",
+    "moving_percentiles",
+    "multi_terms",
+    "nested",
+    "normalize",
+    "parent",
+    "percentile_ranks",
+    "percentiles",
+    "percentiles_bucket",
+    "random_sampler",
+    "range",
+    "rare_terms",
+    "rate",
+    "reverse_nested",
+    "sampler",
+    "scripted_metric",
+    "serial_diff",
+    "significant_terms",
+    "significant_text",
+    "stats",
+    "stats_bucket",
+    "string_stats",
+    "sum",
+    "sum_bucket",
+    "t_test",
+    "terms",
+    "time_series",
+    "top_hits",
+    "top_metrics",
+    "value_count",
+    "variable_width_histogram",
+    "weighted_avg",
+];
+
+/// The error of an aggregation type this server does not have.
+fn unknown_type(name: &str) -> EsError {
+    if AGG_TYPES.contains(&name) {
+        return EsError::unsupported(format!("aggregation type [{name}]"));
+    }
+    let hint = query::did_you_mean(name, AGG_TYPES);
+    let mut e = EsError::parsing(format!("Unknown aggregation type [{name}]{hint}"));
+    e.extra.push((
+        "caused_by".into(),
+        json!({"type": "named_object_not_found_exception", "reason": format!("[{{pos}}] unknown field [{name}]")}),
+    ));
+    e.at_value(name)
+}
+
 pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
     let m = spec
         .as_object()
         .ok_or_else(|| EsError::parsing("aggregations must be an object"))?;
     let mut out = Vec::new();
     for (name, body) in m {
-        let b = body
-            .as_object()
-            .ok_or_else(|| EsError::parsing(format!("Expected [START_OBJECT] under [{name}]")))?;
+        let b = body.as_object().ok_or_else(|| {
+            let token = crate::vectors::token_name(body);
+            EsError::parsing(format!(
+                "Aggregation definition for [{name} starts with a [{token}], expected a [START_OBJECT]."
+            ))
+            .at_value(name)
+        })?;
+        for (k, v) in b {
+            if !v.is_object() {
+                let token = crate::vectors::token_name(v);
+                return Err(EsError::parsing(format!(
+                    "Expected [START_OBJECT] under [{k}], but got a [{token}] in [{name}]"
+                ))
+                .at_value(k));
+            }
+        }
         let subs = match b.get("aggs").or(b.get("aggregations")) {
             Some(s) => parse(s)?,
             None => vec![],
@@ -1922,15 +2094,18 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
             ));
         }
         let mut kind = None;
+        let mut first = "";
         for (k, v) in b {
             if matches!(k.as_str(), "aggs" | "aggregations" | "meta") {
                 continue;
             }
             if kind.is_some() {
                 return Err(EsError::parsing(format!(
-                    "Found two aggregation type definitions in [{name}]: [{k}]"
-                )));
+                    "Found two aggregation type definitions in [{name}]: [{first}] and [{k}]"
+                ))
+                .at_value(k));
             }
+            first = k;
             let num = |key: &str| v.get(key).and_then(|x| x.as_u64());
             if let Some(p) = crate::pipeline::parse(k, v)? {
                 kind = Some(Kind::Pipe(Arc::new(p)));
@@ -2229,31 +2404,7 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                     }
                 }
                 "filter" => Kind::Filter(query::parse(v)?),
-                "filters" => {
-                    let f = v
-                        .get("filters")
-                        .ok_or_else(|| EsError::parsing("[filters] requires filters"))?;
-                    match f {
-                        J::Object(m) => Kind::Filters {
-                            named: m
-                                .iter()
-                                .map(|(n, q)| Ok((n.clone(), query::parse(q)?)))
-                                .collect::<EsResult<_>>()?,
-                            keyed: true,
-                            adjacency: None,
-                        },
-                        J::Array(a) => Kind::Filters {
-                            named: a
-                                .iter()
-                                .enumerate()
-                                .map(|(i, q)| Ok((i.to_string(), query::parse(q)?)))
-                                .collect::<EsResult<_>>()?,
-                            keyed: false,
-                            adjacency: None,
-                        },
-                        _ => return Err(EsError::parsing("[filters] malformed")),
-                    }
-                }
+                "filters" => parse_filters(name, v)?,
                 "adjacency_matrix" => {
                     // ES `AdjacencyMatrixAggregator`: the filters sorted by name, then the intersection of every
                     // pair `i < j` keyed `name_i + separator + name_j`
@@ -2327,6 +2478,7 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                     Kind::Filters {
                         named,
                         keyed: true,
+                        listed: false,
                         adjacency: Some(sep),
                     }
                 }
@@ -2715,7 +2867,7 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                 }
                 other => match ext::parse(other, name, v, &subs)? {
                     Some(x) => Kind::X(Arc::new(x)),
-                    None => return Err(EsError::unsupported(format!("aggregation type [{other}]"))),
+                    None => return Err(unknown_type(other)),
                 },
             });
         }
@@ -2748,6 +2900,7 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
             kind,
             subs,
             format,
+            meta: b.get("meta").map(crate::jmap::unordered),
         });
         // the `rate`s below learn their date histogram (an enclosing one marks them again)
         xstats::mark_rates(
@@ -3372,12 +3525,28 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
         .filter(|_| rt.is_none())
         .and_then(|f| ctx.mapping.get(f))
         .cloned();
+    // the terms of a text field with `fielddata`, taken as the values of a keyword field
+    let (field, terms) = match field {
+        Some(f) if crate::fielddata::enabled(&f) => {
+            if !matches!(
+                d.kind,
+                Kind::Terms { .. }
+                    | Kind::Cardinality { .. }
+                    | Kind::Missing { .. }
+                    | Kind::Metric {
+                        kind: MetricKind::ValueCount,
+                        ..
+                    }
+            ) {
+                return Err(ext::unsupported_field(&f, agg_name(d)));
+            }
+            (None, Some(crate::fielddata::column(ctx, st, &f)?))
+        }
+        f => (f, None),
+    };
     if let Some(f) = &field {
         if f.ty.is_text() {
-            return Err(EsError::illegal(format!(
-                "Fielddata is disabled on [{}] in [{}]. Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead.",
-                f.path, ctx.index.name
-            )));
+            return Err(ext::fielddata_error(f, ctx));
         }
         if f.declared.as_deref() == Some("histogram") {
             let ok = d.subs.is_empty()
@@ -3491,7 +3660,7 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
     };
     let ignored = match rt {
         Some(rf) => Some(rf.column(st, ctx.mapping)?),
-        None => ignored,
+        None => terms.or(ignored),
     };
     let const_key = (field_name == Some("_index")).then(|| TKey::S(Arc::from(ctx.index.name.as_str())));
     let mut comp = Vec::new();
@@ -3554,13 +3723,17 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
     }
     if let Kind::Composite { sources, .. } | Kind::MultiTerms { sources, .. } = &d.kind {
         for s in sources {
-            comp.push(match ctx.mapping.get(&s.field) {
-                Some(f) if f.ty.is_text() => {
-                    return Err(EsError::illegal(format!(
-                        "Fielddata is disabled on [{}] in [{}]. Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead.",
-                        f.path, ctx.index.name
-                    )))
+            if let Some(f) = ctx.mapping.get(&s.field).filter(|f| crate::fielddata::enabled(f)) {
+                if !matches!(s.kind, CompKind::Terms) {
+                    return Err(ext::unsupported_field(f, agg_name(d)));
                 }
+                let (dv, multi) = crate::fielddata::column(ctx, st, f)?;
+                comp.push(dv);
+                mcomp.push(Some(multi));
+                continue;
+            }
+            comp.push(match ctx.mapping.get(&s.field) {
+                Some(f) if f.ty.is_text() => return Err(ext::fielddata_error(f, ctx)),
                 Some(f) if matches!(f.ty, FType::DenseVector(_)) => {
                     return Err(crate::vectors::no_agg(&f.path, "composite", &d.name));
                 }
@@ -4435,10 +4608,7 @@ fn collect_top(
         };
         let src = match vectors {
             Some(src) => src,
-            None => {
-                let src: J = serde_json::from_slice(&raw).unwrap_or(J::Null);
-                crate::search::filter_source(&src, source).unwrap_or(J::Null)
-            }
+            None => top_source(&raw, source),
         };
         (st.seg.idt.id(row).to_string(), J::Null, src)
     };
@@ -4462,25 +4632,17 @@ fn collect_top(
                 extra.insert("_primary_term".into(), json!(crate::index::PRIMARY_TERM));
             }
         }
-        let (mut fields, mut ignored) = (Map::new(), Map::new());
+        let mut out = crate::hitfields::HitFields::default();
         if !m.fields.is_empty() || !m.docvalue_fields.is_empty() {
             let doc: J = serde_json::from_slice(&raw).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
-            crate::hitfields::source_fields_at(ctx.mapping, &doc, &m.fields, false, None, &mut fields, &mut ignored)?;
-            crate::hitfields::source_fields_at(
-                ctx.mapping,
-                &doc,
-                &m.docvalue_fields,
-                true,
-                None,
-                &mut fields,
-                &mut ignored,
-            )?;
+            out.read(ctx.mapping, &doc, &m.docvalue_fields, &m.fields, None)?;
         }
         for (name, sc) in &m.script_fields {
             let bind = crate::hitfields::SegBinding::new(&sc.prog.fields(), ctx, st)?;
             let v = sc.prog.eval(&sc.params, &bind.row(row, score))?;
-            fields.insert(name.clone(), J::Array(vec![v.to_json()]));
+            out.direct(name, J::Array(vec![v.to_json()]));
         }
+        let (fields, ignored) = out.finish();
         if !fields.is_empty() {
             extra.insert("fields".into(), J::Object(fields));
         }
@@ -4502,6 +4664,15 @@ fn collect_top(
 }
 
 type TopRow = (Vec<crate::search::SK>, J, f32, String, String, J);
+
+/// The `_source` of a hit: the stored text as it is, or what its filter leaves.
+fn top_source(raw: &[u8], source: &crate::search::SourceFilter) -> J {
+    if matches!(source, crate::search::SourceFilter::All) {
+        return std::str::from_utf8(raw).map_or(J::Null, |t| crate::util::raw_json(t.trim()));
+    }
+    let src: J = serde_json::from_slice(raw).unwrap_or(J::Null);
+    crate::search::filter_source(&src, source).unwrap_or(J::Null)
+}
 
 /// Order of the hits of a `top_hits`: by the sort, or by score when there is none. Hits that compare equal
 /// stay as collected — in shard, then document order, as Elasticsearch breaks ties.
@@ -5231,10 +5402,7 @@ fn collect_primary(
             };
             let src = match vectors {
                 Some(src) => src,
-                None => {
-                    let src: J = serde_json::from_slice(&raw).unwrap_or(J::Null);
-                    crate::search::filter_source(&src, source).unwrap_or(J::Null)
-                }
+                None => top_source(&raw, source),
             };
             list.push((
                 keys,
@@ -5252,6 +5420,23 @@ fn collect_primary(
     Ok(())
 }
 
+/// The sorts of `top_hits` and `top_metrics`, built by every shard ([`crate::search::check_sorts`]).
+fn check_top_sorts(defs: &[AggDef], ctx: &ShardCtx<'_>) -> EsResult<()> {
+    for d in defs {
+        match &d.kind {
+            Kind::TopHits { sort, .. } => crate::search::check_sorts(ctx, sort)?,
+            Kind::X(x) => {
+                if let ext::XDef::TopMetrics { sort, .. } = &**x {
+                    crate::search::check_sorts(ctx, sort)?;
+                }
+            }
+            _ => {}
+        }
+        check_top_sorts(&d.subs, ctx)?;
+    }
+    Ok(())
+}
+
 impl ShardAggs {
     pub fn new(spec: &J, ctx: &ShardCtx<'_>) -> EsResult<ShardAggs> {
         let mut defs = parse(spec)?;
@@ -5265,6 +5450,7 @@ impl ShardAggs {
                 e
             }
         })?;
+        check_top_sorts(&defs, ctx)?;
         ext::check_shard(&defs, ctx, false).map_err(|e| EsError::shard_failure(e, &ctx.index.name))?;
         let states = defs.iter().map(new_state).collect();
         let mut a = ShardAggs {
@@ -6277,7 +6463,20 @@ fn render_with(d: &AggDef, s: St, cx: &RenderCx<'_>, card: Option<u64>) -> EsRes
             add_number_strings(&mut j, &f, matches!(d.kind, Kind::Histogram { .. }));
         }
     }
-    Ok(j)
+    Ok(with_meta(d, j))
+}
+
+/// The result of `d` with its `meta`, which every aggregation prints first (`InternalAggregation.toXContent`).
+fn with_meta(d: &AggDef, j: J) -> J {
+    match (&d.meta, j) {
+        (Some(m), J::Object(o)) => {
+            let mut out = Map::new();
+            out.insert("meta".into(), m.clone());
+            out.extend(o);
+            J::Object(out)
+        }
+        (_, j) => j,
+    }
 }
 
 fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
@@ -6635,12 +6834,21 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
             out.sort_by(|a, b| utf16_cmp(&a.0, &b.0));
             json!({"buckets": out.into_iter().map(|x| x.1).collect::<Vec<_>>()})
         }
-        (Kind::Filters { named, keyed, .. }, St::Many(bs)) => {
+        (
+            Kind::Filters {
+                named, keyed, listed, ..
+            },
+            St::Many(bs),
+        ) => {
+            let keyed = &(*keyed && !*listed);
             cx.budget.add(bs.len())?;
             let mut keyed_out = Map::new();
             let mut arr = Vec::new();
             for ((n, _), b) in named.iter().zip(bs) {
                 let mut o = Map::new();
+                if *listed {
+                    o.insert("key".into(), json!(n));
+                }
                 o.insert("doc_count".into(), json!(b.count));
                 render_subs(d, b.subs, cx, &mut o)?;
                 if *keyed {
@@ -6685,7 +6893,9 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                     .clone()
                     .unwrap_or_else(|| format!("{}-{}", from.map_or("*".into(), text), to.map_or("*".into(), text)));
                 let mut o = Map::new();
-                o.insert("key".into(), J::String(k.clone()));
+                if !*keyed {
+                    o.insert("key".into(), J::String(k.clone()));
+                }
                 if let Some(f) = from {
                     o.insert("from".into(), json!(f));
                     if strings {
@@ -6701,7 +6911,6 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                 o.insert("doc_count".into(), json!(b.count));
                 render_subs(d, b.subs, cx, &mut o)?;
                 if *keyed {
-                    o.remove("key");
                     km.insert(k, J::Object(o));
                 } else {
                     arr.push(J::Object(o));
@@ -6957,7 +7166,6 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                 from,
                 sort,
                 ip_sorts,
-                source,
                 ..
             },
             St::Top(mut list, total),
@@ -6975,11 +7183,7 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                 .map(|(keys, src, score, idx, id, nested)| {
                     let mut h = json!({"_index": idx, "_id": id, "_score": if sort.is_empty() { crate::search::score_json(score) } else { J::Null }});
                     if !src.is_null() {
-                        // (a whole source is copied into the response, a filtered one written anew)
-                        h["_source"] = match source {
-                            crate::search::SourceFilter::All => crate::util::raw_json(&src.to_string()),
-                            _ => src,
-                        };
+                        h["_source"] = src;
                     }
                     let (nested, extra) = match nested {
                         J::Array(mut parts) if parts.len() == 2 => {
@@ -6994,7 +7198,7 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                     if let (J::Object(extra), Some(hit)) = (extra, h.as_object_mut()) {
                         for (k, v) in extra {
                             if v.is_null() {
-                                hit.remove(&k);
+                                hit.shift_remove(&k);
                             } else {
                                 hit.insert(k, v);
                             }
@@ -7057,7 +7261,7 @@ fn sibling_pipelines(defs: &[AggDef], o: &mut Map<String, J>) -> EsResult<()> {
                 if let Some(f) = pipeline_format(d)? {
                     add_number_strings(&mut v, &f, false);
                 }
-                o.insert(d.name.clone(), v);
+                o.insert(d.name.clone(), with_meta(d, v));
             }
         }
     }
@@ -7108,6 +7312,11 @@ fn apply_pipelines(subs: &[AggDef], buckets: &mut Vec<Map<String, J>>) -> EsResu
                 if let Some(v) = b.get_mut(&d.name) {
                     add_number_strings(v, &f, false);
                 }
+            }
+        }
+        if d.meta.is_some() {
+            for v in buckets.iter_mut().filter_map(|b| b.get_mut(&d.name)) {
+                *v = with_meta(d, v.take());
             }
         }
     }
@@ -7292,7 +7501,8 @@ impl ShardAggs {
     }
 }
 
-/// top_hits on the wire: `_source` as a JSON string (bincode cannot handle serde_json::Value).
+/// top_hits on the wire: `_source` as a JSON string (bincode cannot handle serde_json::Value), after a mark
+/// whether it is the stored text ([`crate::util::raw_json`], whose own mark is known in this process only).
 mod top_wire {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use serde_json::Value as J;
@@ -7300,7 +7510,13 @@ mod top_wire {
     pub fn serialize<S: Serializer>(v: &[Row], s: S) -> Result<S::Ok, S::Error> {
         let w: Vec<(&Vec<crate::search::SK>, String, f32, &String, &String, String)> = v
             .iter()
-            .map(|r| (&r.0, r.1.to_string(), r.2, &r.3, &r.4, r.5.to_string()))
+            .map(|r| {
+                let src = match crate::util::raw_text(&r.1) {
+                    Some(text) => format!("r{text}"),
+                    None => format!("j{}", r.1),
+                };
+                (&r.0, src, r.2, &r.3, &r.4, r.5.to_string())
+            })
             .collect();
         w.serialize(s)
     }
@@ -7309,14 +7525,11 @@ mod top_wire {
         Ok(w.into_iter()
             .map(|r| {
                 let nested = serde_json::from_str(&r.5).unwrap_or(J::Null);
-                (
-                    r.0,
-                    serde_json::from_str(&r.1).unwrap_or(J::Null),
-                    r.2,
-                    r.3,
-                    r.4,
-                    nested,
-                )
+                let src = match r.1.strip_prefix('r') {
+                    Some(text) => crate::util::raw_json(text),
+                    None => serde_json::from_str(r.1.get(1..).unwrap_or_default()).unwrap_or(J::Null),
+                };
+                (r.0, src, r.2, r.3, r.4, nested)
             })
             .collect())
     }
@@ -7504,6 +7717,7 @@ mod limit_tests {
                 },
                 subs: vec![],
                 format: None,
+                meta: None,
             }];
             let mut buckets: Vec<_> = (0..5).map(bucket).collect();
             apply_pipelines(&subs, &mut buckets).unwrap();

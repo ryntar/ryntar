@@ -7,7 +7,7 @@
 use serde_json::{json, Map, Value as J};
 
 use crate::api::Server;
-use crate::error::{position, EsError, EsResult};
+use crate::error::{position, EsError, EsResult, Spot};
 
 const SECTION: &str = "ilm_policies";
 
@@ -72,7 +72,8 @@ const ACTIONS: [&str; 15] = [
 
 /// `[line:col]` of a key (or its value) in the body.
 fn pos(body: &[u8], key: &str, value: bool) -> String {
-    position(body, key, value).map_or_else(|| "1:1".into(), |(l, c)| format!("{l}:{c}"))
+    position(body, key, if value { Spot::Value } else { Spot::Key })
+        .map_or_else(|| "1:1".into(), |(l, c)| format!("{l}:{c}"))
 }
 
 /// The parse error Elasticsearch gives for a field deep in the request: each level of `path` (parser name,
@@ -250,7 +251,7 @@ fn normalize(body: &J, raw: &[u8]) -> EsResult<J> {
 
 /// `line:col` just past the object that is the value of `key`.
 fn end_of(raw: &[u8], key: &str) -> String {
-    let Some((line, col)) = position(raw, key, true) else {
+    let Some((line, col)) = position(raw, key, Spot::Value) else {
         return "1:1".into();
     };
     // offset of the value start

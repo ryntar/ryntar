@@ -532,26 +532,47 @@ fn random_sampler_scales_the_counts_of_centroids_and_matrices() {
 fn es_recorded_answers() {
     let data: J = serde_json::from_str(include_str!("testdata/es_recorded_aggs.json")).unwrap();
     let s = server();
+    let post = |path: &str, body: &str| {
+        let (st, r) = http(&s, "POST", path, body.as_bytes());
+        assert!(st == 200 && r["errors"] != json!(true), "{path}: {r}");
+    };
     for ix in data["indices"].as_array().unwrap() {
-        let cycle = ix["docs"].as_array().unwrap();
-        let count = ix["count"].as_u64().map_or(cycle.len(), |n| n as usize);
-        let docs: Vec<J> = cycle.iter().cycle().take(count).cloned().collect();
         let name = ix["index"].as_str().unwrap();
         add(
             &s,
             name,
             ix["shards"].as_u64().unwrap() as u32,
             ix["properties"].clone(),
-            &docs,
+            &[],
         );
-        let (st, r) = http(&s, "POST", &format!("/{name}/_forcemerge?max_num_segments=1"), b"");
-        assert_eq!(st, 200, "{r}");
+        for bulk in ix["bulk"].as_array().into_iter().flatten() {
+            post("/_bulk?refresh=true", bulk.as_str().unwrap());
+        }
+        if let Some(columns) = ix["columns"].as_object() {
+            let count = ix["count"].as_u64().unwrap() as usize;
+            let lines: Vec<String> = (0..count)
+                .map(|i| {
+                    let value = |v: &J| match v {
+                        J::Array(list) => list[i % list.len()].clone(),
+                        _ => json!(i),
+                    };
+                    let doc: serde_json::Map<String, J> = columns.iter().map(|(k, v)| (k.clone(), value(v))).collect();
+                    format!("{{\"index\":{{\"_id\":\"{i}\"}}}}\n{}\n", J::Object(doc))
+                })
+                .collect();
+            for part in lines.chunks(count / ix["parts"].as_u64().unwrap() as usize) {
+                post(&format!("/{name}/_bulk?refresh=true"), &part.concat());
+            }
+        }
+        if ix["merge"] == json!(true) {
+            post(&format!("/{name}/_forcemerge?max_num_segments=1"), "");
+        }
     }
     let blank = |text: &str| -> String {
         let took = regex::Regex::new(r#""took":\d+"#).unwrap();
-        let node = regex::Regex::new(r#""node":"[^"]*""#).unwrap();
+        let ids = regex::Regex::new(r#""(node|index_uuid)":"[^"]*""#).unwrap();
         let text = took.replace_all(text, r#""took":0"#);
-        node.replace_all(&text, r#""node":"""#).into_owned()
+        ids.replace_all(&text, r#""$1":"""#).into_owned()
     };
     let mut wrong = Vec::new();
     for a in data["answers"].as_array().unwrap() {
@@ -666,4 +687,229 @@ fn sub_aggregation_order_below_other_aggregations() {
     );
     assert_eq!(names(&v[0]), ["avg", "c"]);
     assert_eq!(names(&v[1]), ["c", "avg"]);
+}
+
+/// A sort on a field an index does not map fails its shards only (an empty index too); all of them failing is a
+/// 400. `unmapped_type` takes the field as one without values.
+#[test]
+fn sort_on_an_unmapped_field() {
+    let s = server();
+    add(
+        &s,
+        "sa",
+        2,
+        json!({"v": {"type": "long"}}),
+        &[json!({"v": 2}), json!({"v": 1})],
+    );
+    add(&s, "sb", 2, json!({"w": {"type": "long"}}), &[json!({"w": 5})]);
+    add(&s, "se", 1, json!({}), &[]);
+    let (st, r) = search(&s, "sa,sb,se", json!({"sort": ["v"]}));
+    assert_eq!(st, 200, "{r}");
+    assert_eq!(r["hits"]["total"]["value"], 2);
+    assert_eq!(r["_shards"]["failed"], 3, "{r}");
+    let failures = r["_shards"]["failures"].as_array().unwrap();
+    assert_eq!(failures.len(), 2, "{r}");
+    assert_eq!(failures[0]["index"], "sb");
+    let reason = &failures[0]["reason"];
+    assert_eq!(reason["type"], "query_shard_exception");
+    assert_eq!(reason["reason"], "No mapping found for [v] in order to sort on");
+    assert_eq!(reason["index"], "sb");
+    for size in [0, 10] {
+        let (st, r) = search(&s, "sa,se", json!({"sort": ["nope"], "size": size}));
+        assert_eq!(st, 400, "{r}");
+        assert_eq!(r["error"]["reason"], "all shards failed");
+        assert_eq!(r["error"]["root_cause"].as_array().unwrap().len(), 2, "{r}");
+        assert_eq!(r["error"]["failed_shards"].as_array().unwrap().len(), 2, "{r}");
+        assert!(r["error"].get("caused_by").is_none(), "{r}");
+    }
+    let keys = |body: J| -> Vec<J> {
+        let (st, r) = search(&s, "sa,sb", body);
+        assert_eq!((st, &r["_shards"]["failed"]), (200, &json!(0)), "{r}");
+        let hits = r["hits"]["hits"].as_array().unwrap();
+        hits.iter().map(|h| h["sort"][0].clone()).collect()
+    };
+    let unmapped = |t: &str| json!({"sort": [{"nope": {"unmapped_type": t}}]});
+    assert_eq!(keys(unmapped("date")), vec![json!(i64::MAX); 3]);
+    assert_eq!(keys(unmapped("keyword")), vec![J::Null; 3]);
+    let mapped_in_one = keys(json!({"sort": [{"v": {"unmapped_type": "long"}}]}));
+    assert_eq!(mapped_in_one, [json!(1), json!(2), json!(i64::MAX)]);
+    let (st, r) = search(&s, "sa", unmapped("nope"));
+    assert_eq!(st, 400);
+    assert!(r.to_string().contains("No mapper found for type [nope]"), "{r}");
+    for body in [
+        json!({"aggs": {"x": {"top_hits": {"sort": ["nope"]}}}}),
+        json!({"aggs": {"x": {"top_metrics": {"metrics": {"field": "v"}, "sort": {"nope": "asc"}}}}}),
+    ] {
+        let (st, r) = search(&s, "se", body);
+        assert_eq!(st, 400);
+        assert!(r.to_string().contains("No mapping found for [nope]"), "{r}");
+    }
+}
+
+/// `pre_tags` come with `post_tags`, for the whole highlighter and for a field of it.
+#[test]
+fn highlighter_tags() {
+    let s = server();
+    let text = json!({"type": "text"});
+    add(
+        &s,
+        "hl",
+        1,
+        json!({"a": text, "b": text}),
+        &[json!({"a": "fox", "b": "fox"})],
+    );
+    let body = |h: &str| {
+        format!(r#"{{"query": {{"multi_match": {{"query": "fox", "fields": ["a", "b"]}}}}, "highlight": {h}}}"#)
+    };
+    let ask = |h: &str| {
+        let (st, text) = http_text(&s, "POST", "/hl/_search", body(h));
+        (st, serde_json::from_str::<J>(&text).unwrap())
+    };
+    let h = r#"{"pre_tags": ["<b>"], "post_tags": ["</b>"], "fields": {"a": {}, "b": {"pre_tags": ["<i>"]}}}"#;
+    let (st, r) = ask(h);
+    assert_eq!(st, 400, "{r}");
+    let e = &r["error"];
+    // (the closing brace of the field's options)
+    let col = body(h).len() - 3;
+    assert_eq!(e["type"], "x_content_parse_exception");
+    let what = |s: &str| format!("[1:{col}] {s}");
+    assert_eq!(e["reason"], what("[highlight] failed to parse field [fields]"));
+    assert_eq!(e["caused_by"]["reason"], what("[fields] failed to parse field [b]"));
+    let root = json!({"type": "parsing_exception", "reason": "pre_tags are set but post_tags are not set",
+        "line": 1, "col": col});
+    assert_eq!(e["caused_by"]["caused_by"], root);
+    assert_eq!(e["root_cause"], json!([root]));
+    let (st, r) = ask(r#"{"pre_tags": ["<b>"], "post_tags": [], "fields": {"a": {}}}"#);
+    assert_eq!(st, 400);
+    assert_eq!(r["error"]["reason"], "pre_tags or post_tags must not be empty");
+    let (st, r) = ask(r#"{"pre_tags": ["<b>"], "post_tags": ["</b>"],
+            "fields": {"a": {}, "b": {"pre_tags": ["<u>"], "post_tags": ["</u>"]}}}"#);
+    assert_eq!(st, 200, "{r}");
+    assert_eq!(
+        r["hits"]["hits"][0]["highlight"],
+        json!({"a": ["<b>fox</b>"], "b": ["<u>fox</u>"]})
+    );
+}
+
+/// A whole `_source` is the text that was sent, also where a response is put into another one; the source of
+/// a nested object is written anew.
+#[test]
+fn whole_sources_are_copied() {
+    let s = server();
+    let nested = json!({"type": "nested", "properties": {"x": {"type": "long"}}});
+    add(&s, "src", 1, json!({"k": {"type": "keyword"}, "o": nested}), &[]);
+    let doc = "{ \"k\" : \"\\u0061\u{1F600}\" , \"n\":1.50, \"o\": { \"x\" : 1 , \"s\":\"\u{1F600}\" } }";
+    let (st, r) = http_text(&s, "PUT", "/src/_doc/1?refresh=true", doc);
+    assert_eq!(st, 201, "{r}");
+    let whole = format!("\"_source\":{doc}");
+    let count = |path: &str, body: &str| {
+        let (st, r) = http_text(&s, "POST", path, body);
+        assert_eq!(st, 200, "{r}");
+        assert!(r.contains("\\uD83D\\uDE00") || path.ends_with("get"), "{r}");
+        (r.matches(&whole).count(), r)
+    };
+    assert_eq!(count("/src/_mget", r#"{"ids": ["1"]}"#).0, 1);
+    let body = r#"{"query": {"nested": {"path": "o", "query": {"match_all": {}}, "inner_hits": {}}}, "aggs": {"t": {"top_hits": {}}}}"#;
+    let (n, r) = count("/src/_search", body);
+    assert_eq!(n, 2, "{r}");
+    assert!(r.contains(r#""_source":{"x":1,"s":"\uD83D\uDE00"}"#), "{r}");
+    let (n, r) = count(
+        "/_msearch",
+        &format!("{{\"index\": \"src\"}}\n{body}\n{{\"index\": \"src\"}}\n{{\"query\": {{\"nope\": {{}}}}}}\n"),
+    );
+    assert_eq!(n, 2, "{r}");
+    let v: J = serde_json::from_str(&r).unwrap();
+    assert_eq!(v["responses"][0]["status"], 200);
+    let e = &v["responses"][1];
+    assert_eq!((&e["status"], &e["error"]["col"]), (&json!(400), &json!(20)), "{r}");
+    assert_eq!(e["error"]["caused_by"]["reason"], "[1:20] unknown field [nope]");
+}
+
+/// The terms of a text field with `fielddata` are its values for the aggregations over terms and for a sort.
+#[test]
+fn fielddata_of_a_text_field() {
+    let s = server();
+    let props = json!({"t": {"type": "text", "fielddata": true}, "k": {"type": "keyword"}});
+    let docs = [
+        json!({"t": "b a b", "k": "x"}),
+        json!({"t": "c", "k": "y"}),
+        json!({"k": "x"}),
+        json!({"t": ["a", "d"], "k": "x"}),
+    ];
+    add(&s, "fd", 1, props, &docs);
+    let a = ok(
+        &s,
+        "fd",
+        json!({"size": 0, "aggs": {
+            "t": {"terms": {"field": "t"}},
+            "c": {"cardinality": {"field": "t"}},
+            "v": {"value_count": {"field": "t"}},
+            "m": {"missing": {"field": "t"}},
+            "r": {"rare_terms": {"field": "t"}},
+            "o": {"composite": {"sources": [{"t": {"terms": {"field": "t"}}}]}}}}),
+    );
+    let keys = |x: &J| -> Vec<String> {
+        let b = x["buckets"].as_array().unwrap();
+        b.iter().map(|b| format!("{}:{}", b["key"], b["doc_count"])).collect()
+    };
+    assert_eq!(keys(&a["t"]), ["\"a\":2", "\"b\":1", "\"c\":1", "\"d\":1"]);
+    assert_eq!(keys(&a["r"]), ["\"b\":1", "\"c\":1", "\"d\":1"]);
+    assert_eq!(a["o"]["buckets"].as_array().unwrap().len(), 4, "{a}");
+    assert_eq!(
+        (&a["c"]["value"], &a["v"]["value"], &a["m"]["doc_count"]),
+        (&json!(4), &json!(5), &json!(1))
+    );
+    let sorted = |order: &str| -> Vec<J> {
+        let (st, r) = search(&s, "fd", json!({"sort": [{"t": order}]}));
+        assert_eq!(st, 200, "{r}");
+        let hits = r["hits"]["hits"].as_array().unwrap();
+        hits.iter().map(|h| h["sort"][0].clone()).collect()
+    };
+    assert_eq!(sorted("asc"), [json!("a"), json!("a"), json!("c"), J::Null]);
+    assert_eq!(sorted("desc"), [json!("d"), json!("c"), json!("b"), J::Null]);
+    let (st, r) = search(&s, "fd", json!({"aggs": {"h": {"max": {"field": "t"}}}}));
+    assert_eq!(st, 400);
+    assert!(
+        r.to_string()
+            .contains("Field [t] of type [text] is not supported for aggregation [max]"),
+        "{r}"
+    );
+}
+
+/// What the parser of aggregations refuses, with its place.
+#[test]
+fn places_of_aggregation_errors() {
+    let s = server();
+    add(&s, "pe", 1, json!({"k": {"type": "keyword"}}), &[]);
+    for (body, reason, col) in [
+        (
+            r#"{"aggs": {"a": {"term": {}}}}"#,
+            "Unknown aggregation type [term] did you mean [terms]?",
+            25,
+        ),
+        (
+            r#"{"aggs": {"a": {"max": 5}}}"#,
+            "Expected [START_OBJECT] under [max], but got a [VALUE_NUMBER] in [a]",
+            24,
+        ),
+        (
+            r#"{"aggs": {"a": {"max": {"field": "k"}, "min": {}}}}"#,
+            "Found two aggregation type definitions in [a]: [max] and [min]",
+            47,
+        ),
+        (
+            r#"{"aggs": {"a": {"filters": {"filters": {"x": {"match_all": {}}}, "other": true}}}}"#,
+            "Unknown key for a VALUE_BOOLEAN in [a]: [other].",
+            75,
+        ),
+    ] {
+        let (st, text) = http_text(&s, "POST", "/pe/_search", body);
+        let r: J = serde_json::from_str(&text).unwrap();
+        assert_eq!((st, &r["error"]["type"]), (400, &json!("parsing_exception")), "{r}");
+        assert_eq!(
+            (&r["error"]["reason"], &r["error"]["col"]),
+            (&json!(reason), &json!(col)),
+            "{r}"
+        );
+    }
 }

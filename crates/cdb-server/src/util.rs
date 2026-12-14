@@ -228,8 +228,31 @@ pub fn raw_json(text: &str) -> serde_json::Value {
     serde_json::Value::String(format!("{}{text}", raw_mark()))
 }
 
+/// The text behind [`raw_json`].
+pub fn raw_text(v: &serde_json::Value) -> Option<&str> {
+    v.as_str()?.strip_prefix(raw_mark())
+}
+
+/// A string Elasticsearch holds as UTF-8 bytes (a `Text` made of them): written without the surrogate escapes
+/// a Java string gets. For a value under the `text` key ([`to_json_bytes`]).
+pub fn utf8_json(s: &str) -> serde_json::Value {
+    if s.chars().all(|c| c as u32 <= 0xffff) {
+        return serde_json::Value::String(s.to_string());
+    }
+    let mut out = String::from("\"");
+    for part in s.split_inclusive(|c: char| c as u32 > 0xffff) {
+        let wide = part.chars().next_back().filter(|c| *c as u32 > 0xffff);
+        let plain = &part[..part.len() - wide.map_or(0, |c| c.len_utf8())];
+        let quoted = String::from_utf8(crate::util_fmt::to_vec(plain)).unwrap_or_default();
+        out.push_str(quoted.trim_start_matches('"').strip_suffix('"').unwrap_or_default());
+        out.extend(wide);
+    }
+    out.push('"');
+    raw_json(&out)
+}
+
 /// Response serialization: like serde_json (with the doubles of `util_fmt::java_double`), but a string carrying the [`raw_mark`] marker under the `_source` key
-/// (a stored document) or as an element of an array (a hit serialized by `search::fetch_serialized`) is
+/// (a stored document) or the `text` key (a suggestion, [`utf8_json`]) or as an element of an array (a hit serialized by `search::fetch_serialized`) is
 /// inserted as the bytes after the marker.
 pub fn to_json_bytes(v: &serde_json::Value) -> Vec<u8> {
     fn walk(v: &serde_json::Value, mark: &str, out: &mut Vec<u8>) {
@@ -244,7 +267,7 @@ pub fn to_json_bytes(v: &serde_json::Value) -> Vec<u8> {
                     let _ = crate::util_fmt::to_writer(&mut *out, k);
                     out.push(b':');
                     match x {
-                        J::String(s) if k == "_source" && s.starts_with(mark) => {
+                        J::String(s) if (k == "_source" || k == "text") && s.starts_with(mark) => {
                             out.extend_from_slice(&s.as_bytes()[mark.len()..])
                         }
                         other => walk(other, mark, out),

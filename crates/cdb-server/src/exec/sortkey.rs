@@ -616,6 +616,7 @@ mod tests {
             missing_first: false,
             missing_value: None,
             mode: None,
+            unmapped: None,
         }
     }
 

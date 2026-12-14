@@ -952,6 +952,18 @@ impl Server {
     /// A request the server makes to itself, answered with the status and the parsed body whatever the
     /// status is (see `dispatch` for the variant that turns error responses into errors).
     pub(crate) fn call(&self, method: &str, path: &str, query: Vec<(String, String)>, body: &J) -> (u16, J) {
+        let (status, _, v) = self.call_text(method, path, query, body);
+        (status, v)
+    }
+
+    /// [`Server::call`] with the bytes of the response too (none of an error).
+    pub(crate) fn call_text(
+        &self,
+        method: &str,
+        path: &str,
+        query: Vec<(String, String)>,
+        body: &J,
+    ) -> (u16, Vec<u8>, J) {
         let req = Request {
             method: method.into(),
             path: path.into(),
@@ -964,8 +976,11 @@ impl Server {
             },
         };
         match self.route(&req) {
-            Ok(r) => (r.status, serde_json::from_slice(&r.body).unwrap_or(J::Null)),
-            Err(e) => (e.status, e.to_json()),
+            Ok(r) => {
+                let v = serde_json::from_slice(&r.body).unwrap_or(J::Null);
+                (r.status, r.body, v)
+            }
+            Err(e) => (e.status, Vec::new(), e.to_json()),
         }
     }
 
@@ -3113,12 +3128,16 @@ impl Server {
             let target = index.or(idx.map(|s| s.to_string()));
             let r = self.search(&sub, target.as_deref().map(|s| s as &str).as_ref());
             match r {
+                // (the response goes in as it is: a whole `_source` is the stored text)
                 Ok(resp) => {
-                    let mut v: J = serde_json::from_slice(&resp.body).unwrap_or(J::Null);
-                    v["status"] = json!(200);
-                    responses.push(v);
+                    let text = std::str::from_utf8(&resp.body).unwrap_or_default().trim_end();
+                    responses.push(match text.strip_suffix('}') {
+                        Some(open) => util::raw_json(&format!("{open},\"status\":200}}")),
+                        None => J::Null,
+                    });
                 }
-                Err(e) => {
+                Err(mut e) => {
+                    e.place(&sub.body);
                     let mut v = e.to_json();
                     v["status"] = json!(e.status);
                     responses.push(v);

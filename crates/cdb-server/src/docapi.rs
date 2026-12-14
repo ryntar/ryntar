@@ -130,12 +130,14 @@ pub fn mget(srv: &Server, req: &Request, default_index: Option<&str>) -> EsResul
         let path = format!("/{}/_doc/{}", index, crate::util::url_encode(&id));
         let params = source_params(source.as_ref(), req)?;
         let whole = !params.iter().any(|(k, _)| k.starts_with("_source"));
-        let (status, v) = srv.call("GET", &path, params, &J::Null);
+        let (status, body, v) = srv.call_text("GET", &path, params, &J::Null);
         docs.push(match (status, v) {
             (200 | 404, mut v) if v.get("found").is_some() => {
                 // (a whole `_source` goes out as the stored text, not as a response string)
                 if let Some(s) = v.get_mut("_source").filter(|_| whole) {
-                    *s = crate::util::raw_json(&s.to_string());
+                    if let Some(text) = crate::error::value_text(&body, "_source") {
+                        *s = crate::util::raw_json(text);
+                    }
                 }
                 v
             }

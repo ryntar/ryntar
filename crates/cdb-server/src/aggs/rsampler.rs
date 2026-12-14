@@ -159,7 +159,7 @@ const BITS: u32 = 13;
 const SHIFT: u32 = 23 - BITS;
 const BIASES: [f32; 3] = [
     -0.49294917f32 / 256.0f32,
-    4.7501511f32 / 65536.0f32,
+    4.750151f32 / 65536.0f32,
     31.557305f32 / 4294967296.0f32,
 ];
 const PERMITTED_BITS_PER_SAMPLE: [i32; 3] = [8, 16, 32];

@@ -706,6 +706,7 @@ mod tests {
             kind: Kind::Global,
             subs: Vec::new(),
             format: None,
+            meta: None,
         }
     }
 

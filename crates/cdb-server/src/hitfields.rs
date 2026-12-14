@@ -505,6 +505,75 @@ pub fn source_fields_at(
     Ok(())
 }
 
+/// The `fields` of a hit and its `ignored_field_values`, in the order of Elasticsearch's map of them: the
+/// values of `docvalue_fields` and of the collapsed field, then of scripts, then of `fields`, which were
+/// gathered in a map of their own and replace a doc value of the same name.
+#[derive(Default)]
+pub struct HitFields {
+    direct: Map<String, J>,
+    fetched: Map<String, J>,
+    ignored: Map<String, J>,
+}
+
+impl HitFields {
+    /// Reads `docvalue_fields` and `fields` of a hit ([`source_fields_at`]).
+    pub fn read(
+        &mut self,
+        mapping: &Mapping,
+        src: &J,
+        doc_values: &[FieldReq],
+        fields: &[FieldReq],
+        scope: Option<&str>,
+    ) -> EsResult<()> {
+        let HitFields {
+            direct,
+            fetched,
+            ignored,
+        } = self;
+        source_fields_at(mapping, src, doc_values, true, scope, direct, ignored)?;
+        source_fields_at(mapping, src, fields, false, scope, fetched, ignored)
+    }
+
+    /// The value of the collapsed field or of a script, unless the name is taken.
+    pub fn direct(&mut self, name: &str, v: J) {
+        if !self.direct.contains_key(name) {
+            self.direct.insert(name.to_string(), v);
+        }
+    }
+
+    /// The values of a requested field that the document had ignored.
+    pub fn ignore(&mut self, name: &str, v: J) {
+        self.ignored.insert(name.to_string(), v);
+    }
+
+    /// `fields` and `ignored_field_values`.
+    pub fn finish(self) -> (Map<String, J>, Map<String, J>) {
+        let HitFields {
+            mut direct,
+            fetched,
+            ignored,
+        } = self;
+        if direct.len() + fetched.len() + ignored.len() < 2 {
+            direct.extend(fetched);
+            return (direct, ignored);
+        }
+        let order = || {
+            let mut all: crate::jmap::JavaMap = direct.keys().collect();
+            let mut names: Vec<&String> = fetched.keys().collect();
+            names.extend(ignored.keys().filter(|k| !fetched.contains_key(*k)));
+            names.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+            all.put_all(names.into_iter().collect());
+            all
+        };
+        let (of_fields, of_ignored) = (order(), order());
+        direct.extend(fetched);
+        (
+            crate::jmap::arrange(direct, of_fields),
+            crate::jmap::arrange(ignored, of_ignored),
+        )
+    }
+}
+
 /// Values at a path without descending into the value itself (geo values are objects or arrays).
 fn source_holders<'a>(v: &'a J, path: &str, out: &mut Vec<&'a J>) {
     match v {

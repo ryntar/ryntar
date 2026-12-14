@@ -73,6 +73,8 @@ pub struct SortSpec {
     pub missing_value: Option<J>,
     /// `mode`; by default the smallest value ascending and the largest descending
     pub mode: Option<SortMode>,
+    /// `unmapped_type`: what a field the index does not map is taken as, instead of an error
+    pub unmapped: Option<String>,
 }
 
 impl SortSpec {
@@ -83,6 +85,7 @@ impl SortSpec {
             missing_first: false,
             missing_value: None,
             mode: None,
+            unmapped: None,
         }
     }
 }
@@ -341,6 +344,7 @@ fn parse_geo_sort(m: &Map<String, J>) -> EsResult<SortSpec> {
         missing_first: false,
         missing_value: None,
         mode,
+        unmapped: None,
     })
 }
 
@@ -369,6 +373,7 @@ fn parse_script_sort(m: &Map<String, J>) -> EsResult<SortSpec> {
         missing_first: false,
         missing_value: None,
         mode: None,
+        unmapped: None,
     })
 }
 
@@ -382,6 +387,10 @@ fn parse_sort_item(v: &J) -> EsResult<SortSpec> {
         };
         let default_desc = matches!(field, SortField::Score);
         let (mut desc, mut missing_first, mut missing_value, mut mode) = (default_desc, false, None, None);
+        let unmapped = opts
+            .and_then(|o| o.get("unmapped_type"))
+            .and_then(|t| t.as_str())
+            .map(String::from);
         match opts {
             Some(J::String(o)) => {
                 desc = parse_order(
@@ -406,6 +415,7 @@ fn parse_sort_item(v: &J) -> EsResult<SortSpec> {
                         missing_first,
                         missing_value,
                         mode,
+                        unmapped,
                     });
                 }
                 if let Some(k) = m.keys().find(|k| matches!(k.as_str(), "nested_path" | "nested_filter")) {
@@ -431,6 +441,7 @@ fn parse_sort_item(v: &J) -> EsResult<SortSpec> {
             missing_first,
             missing_value,
             mode,
+            unmapped,
         })
     };
     match v {
@@ -446,6 +457,26 @@ fn parse_sort_item(v: &J) -> EsResult<SortSpec> {
         }
         _ => Err(EsError::parsing("[sort] malformed")),
     }
+}
+
+/// The first of the `pre_tags` or `post_tags` of a highlighter or of one of its fields: a string or a list.
+fn highlight_tag<'a>(opts: &'a J, key: &str) -> Option<&'a str> {
+    match opts.get(key)? {
+        J::Array(a) => a.first()?.as_str(),
+        x => x.as_str(),
+    }
+}
+
+/// `AbstractHighlighterBuilder.setupParser`: what it refuses once the options at `path` are read.
+fn check_tags(opts: &J, path: &[&str]) -> EsResult<()> {
+    let (pre, post) = (opts.get("pre_tags"), opts.get("post_tags"));
+    let empty = |x: Option<&J>| x.and_then(|x| x.as_array()).is_some_and(|a| a.is_empty());
+    let what = match (pre, post) {
+        (Some(_), None) => "pre_tags are set but post_tags are not set",
+        (Some(_), Some(_)) if empty(pre) || empty(post) => "pre_tags or post_tags must not be empty",
+        _ => return Ok(()),
+    };
+    Err(EsError::parsing(what).at_end(path))
 }
 
 fn parse_source(v: Option<&J>) -> EsResult<SourceFilter> {
@@ -773,14 +804,6 @@ impl SearchReq {
         let highlight = match o.get("highlight") {
             None => None,
             Some(h) => {
-                let tag = |k: &str, d: &str| {
-                    h.get(k)
-                        .and_then(|x| x.as_array())
-                        .and_then(|a| a.first())
-                        .and_then(|x| x.as_str())
-                        .unwrap_or(d)
-                        .to_string()
-                };
                 let fields: Vec<(String, J)> = match h.get("fields") {
                     Some(J::Object(m)) => m.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
                     Some(J::Array(a)) => a
@@ -790,6 +813,14 @@ impl SearchReq {
                         .collect(),
                     _ => vec![],
                 };
+                // (the options of a field are checked as they are read, before the global ones)
+                for (name, opts) in &fields {
+                    check_tags(opts, &["highlight", "fields", name]).map_err(|e| {
+                        let e = EsError::wrapped(e, &format!("[fields] failed to parse field [{name}]"));
+                        EsError::wrapped(e, "[highlight] failed to parse field [fields]")
+                    })?;
+                }
+                check_tags(h, &["highlight"])?;
                 if let Some(t) = h.get("type").and_then(|x| x.as_str()) {
                     if t != "unified" {
                         return Err(EsError::unsupported(format!("highlighter type [{t}]")));
@@ -797,8 +828,8 @@ impl SearchReq {
                 }
                 Some(Highlight {
                     fields,
-                    pre: tag("pre_tags", "<em>"),
-                    post: tag("post_tags", "</em>"),
+                    pre: highlight_tag(h, "pre_tags").unwrap_or("<em>").to_string(),
+                    post: highlight_tag(h, "post_tags").unwrap_or("</em>").to_string(),
                     fragment_size: h.get("fragment_size").and_then(|x| x.as_u64()).unwrap_or(100) as usize,
                     fragments: h.get("number_of_fragments").and_then(|x| x.as_u64()).unwrap_or(5) as usize,
                 })
@@ -975,6 +1006,95 @@ pub(crate) fn missing_num(s: &SortSpec, is_long: bool) -> EsResult<SK> {
     } else {
         SK::F(if high { f64::INFINITY } else { f64::NEG_INFINITY })
     })
+}
+
+/// The type `unmapped_type` names (`SearchExecutionContext.buildAnonymousFieldType`).
+fn unmapped_field_type(name: &str) -> EsResult<FType> {
+    let unknown = || EsError::illegal(format!("No mapper found for type [{name}]"));
+    match crate::mapping::Mapping::parse_type("__anonymous_", &json!({"type": name})) {
+        Ok(Some(t)) if t.is_text() => Err(EsError::illegal(format!(
+            "not supported by this server: [unmapped_type] of type [{name}]"
+        ))),
+        Ok(Some(t)) => Ok(t),
+        Ok(None) if matches!(name, "object" | "nested") => Err(EsError::illegal(format!(
+            "Mapper for type [{name}] must be a leaf field"
+        ))),
+        _ => Err(unknown()),
+    }
+}
+
+/// The sort key of every document of an index that does not map the field: that of a missing value of the
+/// `unmapped_type`.
+pub(crate) fn unmapped_key(s: &SortSpec) -> EsResult<SK> {
+    let Some(t) = &s.unmapped else {
+        return Ok(missing_num(s, false).unwrap_or(SK::S(None)));
+    };
+    let ty = unmapped_field_type(t)?;
+    if ty.is_float() {
+        missing_num(s, false)
+    } else if ty.is_numeric() || matches!(ty, FType::Boolean | FType::Date { .. }) {
+        missing_num(s, true)
+    } else {
+        let text = |v: &J| Arc::from(v.as_str().map_or_else(|| v.to_string(), String::from));
+        Ok(SK::S(s.missing_value.as_ref().map(text)))
+    }
+}
+
+/// Every shard builds the sort of a request before it searches, an empty one too: a field its index does not
+/// map is an error, unless the sort has an `unmapped_type` (`FieldSortBuilder.build`).
+pub(crate) fn check_sorts(ctx: &ShardCtx<'_>, specs: &[SortSpec]) -> EsResult<()> {
+    for s in specs {
+        let name = match &s.field {
+            SortField::Field(name) => name,
+            SortField::Nested(n) => &n.field,
+            _ => continue,
+        };
+        // (a key of a `flattened` field is mapped whether a document has it or not)
+        let known = ctx.mapping.get(name).is_some()
+            || META_FIELDS.contains(&name.as_str())
+            || ctx.runtime_field(name).is_some()
+            || name
+                .match_indices('.')
+                .any(|(i, _)| ctx.mapping.flattened.contains(&name[..i]));
+        if known {
+            continue;
+        }
+        if let Some(t) = &s.unmapped {
+            unmapped_field_type(t)?;
+            continue;
+        }
+        let mut e = EsError::new(400, "query_shard_exception", format!("{NO_SORT_FIELD}{name}{IN_ORDER}"));
+        e.extra = vec![
+            ("index_uuid".into(), json!(ctx.index.uuid)),
+            ("index".into(), json!(ctx.index.name)),
+        ];
+        return Err(e);
+    }
+    Ok(())
+}
+
+const NO_SORT_FIELD: &str = "No mapping found for [";
+const IN_ORDER: &str = "] in order to sort on";
+
+/// The fields every index has (`IndicesModule`).
+const META_FIELDS: &[&str] = &[
+    "_data_stream_timestamp",
+    "_doc_count",
+    "_field_names",
+    "_id",
+    "_ignored",
+    "_index",
+    "_nested_path",
+    "_routing",
+    "_seq_no",
+    "_source",
+    "_tier",
+    "_version",
+];
+
+/// Whether the error is that of [`check_sorts`], which another index of the same request may not have.
+fn is_unmapped_sort(e: &EsError) -> bool {
+    e.typ == "query_shard_exception" && e.reason.starts_with(NO_SORT_FIELD) && e.reason.ends_with(IN_ORDER)
 }
 
 /// Source of a sort key on a segment.
@@ -1439,7 +1559,7 @@ pub(crate) fn key_plan(s: &SortSpec, ctx: &ShardCtx<'_>, st: &SegState) -> EsRes
             }
         }
         SortField::Field(name) => match ctx.mapping.get(name) {
-            None => KeySrc::Missing(missing_num(s, false).unwrap_or(SK::S(None))),
+            None => KeySrc::Missing(unmapped_key(s)?),
             Some(f) if f.nested.is_some() && crate::nested::sort_needs_context(ctx, f) => {
                 return Err(EsError::new(
                     400,
@@ -1447,11 +1567,24 @@ pub(crate) fn key_plan(s: &SortSpec, ctx: &ShardCtx<'_>, st: &SegState) -> EsRes
                     format!("it is mandatory to set the [nested] context on the nested sort field: [{name}]."),
                 ))
             }
-            Some(f) if f.ty.is_text() => {
-                return Err(EsError::illegal(format!(
-                        "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [{name}] in order to load field data by uninverting the inverted index. Note that this can use significant memory."
-                    )));
+            Some(f) if crate::fielddata::enabled(f) => {
+                if matches!(s.mode, Some(SortMode::Sum | SortMode::Avg | SortMode::Median)) {
+                    return Err(EsError::new(
+                        400,
+                        "query_shard_exception",
+                        "we only support AVG, MEDIAN and SUM on number based fields",
+                    ));
+                }
+                let (dv, mv) = crate::fielddata::column(ctx, st, f)?;
+                let text = |v: &J| Arc::from(v.as_str().map_or_else(|| v.to_string(), String::from));
+                let missing = s.missing_value.as_ref().map(text);
+                if matches!(s.mode, Some(SortMode::Max)) || (s.mode.is_none() && s.desc) {
+                    KeySrc::SMax(dv, mv, missing)
+                } else {
+                    KeySrc::S(dv, missing)
+                }
             }
+            Some(f) if f.ty.is_text() => return Err(crate::fielddata::disabled(f, ctx)),
             Some(f) if matches!(f.ty, FType::Range(_)) => return Err(crate::ranges::no_sort(name)),
             Some(f) if matches!(f.ty, FType::DenseVector(_)) => return Err(crate::vectors::no_sort(name)),
             Some(f) => {
@@ -1988,6 +2121,10 @@ pub fn run_shard(
     if t.snap.segs.is_empty() {
         ctx.build_check(&req.query)?;
     }
+    check_sorts(&ctx, specs)?;
+    for n in &req.inner {
+        crate::nested::check_inner_sorts(&ctx, n)?;
+    }
     if let Some(dfs) = &req.dfs {
         ctx.stat_segs = dfs.0.get(&t.index.uuid).cloned();
     }
@@ -2074,6 +2211,7 @@ pub fn run_shard(
                 missing_first,
                 missing_value: None,
                 mode: None,
+                ..
             }),
             Some((sf, sdesc)),
         ) => *f == sf && *desc == sdesc && !*missing_first,
@@ -3665,13 +3803,27 @@ pub fn search_with(
     let mut shard_aggs = Vec::new();
     let mut max_score = f32::NEG_INFINITY;
     let mut failures: Vec<J> = Vec::new();
+    let mut failed = 0usize;
     let mut first_err: Option<EsError> = None;
+    // (a sort on a field some of the indices do not map fails their shards only)
+    let mut only_unmapped = true;
     let (mut terminated, mut timed_out) = (false, false);
     for (i, r) in results.into_iter().enumerate() {
         let r = match r {
             Ok(r) => r,
             Err(e) => {
                 let (index, shard, node) = exec.describe(i);
+                failed += 1;
+                if is_unmapped_sort(&e) {
+                    // the shards of one index are one entry
+                    let reason = J::Object(e.cause());
+                    if !failures.iter().any(|f| f["index"] == index && f["reason"] == reason) {
+                        failures.push(json!({"shard": shard, "index": index, "node": node, "reason": reason}));
+                    }
+                    first_err.get_or_insert(e);
+                    continue;
+                }
+                only_unmapped = false;
                 // (the request breaker's error keeps its details: `bytes_wanted`, `bytes_limit`, `durability`)
                 let reason = if e.typ == "circuit_breaking_exception" {
                     J::Object(e.cause())
@@ -3712,16 +3864,23 @@ pub fn search_with(
     }
     let page: Vec<Cand> = all.into_iter().skip(req.from).take(req.size).collect();
     if let Some(e) = first_err {
-        if !allow_partial || failures.len() == n {
+        if !allow_partial || failed == n {
             // (shards over the query memory: 429, the status of their error, with it as the cause)
             let breaker = e.typ == "circuit_breaking_exception";
             let mut err = EsError::new(
-                if breaker { 429 } else { 503 },
+                match (breaker, only_unmapped) {
+                    (true, _) => 429,
+                    (_, true) => 400,
+                    _ => 503,
+                },
                 "search_phase_execution_exception",
                 "all shards failed",
             );
-            if failures.len() < n {
-                err.reason = "Search rejected due to missing shards".into();
+            if failed < n {
+                err.reason = match only_unmapped {
+                    true => "Partial shards failure".into(),
+                    false => "Search rejected due to missing shards".into(),
+                };
             }
             err.extra = vec![
                 ("phase".into(), J::String("query".into())),
@@ -3792,7 +3951,7 @@ pub fn search_with(
         if failures.is_empty() {
             json!({"total": n, "successful": n, "skipped": 0, "failed": 0})
         } else {
-            json!({"total": n, "successful": n - failures.len(), "skipped": 0, "failed": failures.len(), "failures": failures})
+            json!({"total": n, "successful": n - failed, "skipped": 0, "failed": failed, "failures": failures})
         },
     );
     out.insert("hits".into(), J::Object(hits_obj));
@@ -4222,6 +4381,14 @@ fn fetch_part(
                 h.insert("_source".into(), src);
             } else if source_wanted {
                 match &req.source {
+                    // (the source of a nested object is written anew in Elasticsearch)
+                    SourceFilter::All if nest.is_some() => {
+                        let v = serde_json::from_slice(raw);
+                        h.insert(
+                            "_source".into(),
+                            v.map_err(|e| EsError::new(500, "exception", e.to_string()))?,
+                        );
+                    }
                     SourceFilter::All => {
                         // _source without parsing: the original bytes are inserted into the response as is (util::to_json_bytes)
                         let mut t = String::with_capacity(raw.len() + crate::util::raw_mark().len());
@@ -4253,31 +4420,12 @@ fn fetch_part(
             }
         }
         acc[1].lap(&mut lap_at);
-        let mut fields = Map::new();
-        // values of requested fields that cannot be presented
-        let mut ignored = Map::new();
+        let mut out = crate::hitfields::HitFields::default();
         if extras || !req.script_fields.is_empty() || req.collapse.is_some() || req.explain {
             let mapping = t.index.mapping();
             if let Some(src) = &parsed {
                 let scope = nest.map(|level| level.path);
-                crate::hitfields::source_fields_at(
-                    &mapping,
-                    src,
-                    &req.fields,
-                    false,
-                    scope,
-                    &mut fields,
-                    &mut ignored,
-                )?;
-                crate::hitfields::source_fields_at(
-                    &mapping,
-                    src,
-                    &req.docvalue_fields,
-                    true,
-                    scope,
-                    &mut fields,
-                    &mut ignored,
-                )?;
+                out.read(&mapping, src, &req.docvalue_fields, &req.fields, scope)?;
                 // the values of requested fields the document had ignored (`ignore_above`, `ignore_malformed`),
                 // as they are in `_source`
                 if nest.is_none() {
@@ -4294,10 +4442,21 @@ fn fetch_part(
                             let mut found = Vec::new();
                             crate::hitfields::source_values(src, path, &mut found);
                             if !found.is_empty() {
-                                ignored.insert(name.clone(), J::Array(found.into_iter().cloned().collect()));
+                                out.ignore(name, J::Array(found.into_iter().cloned().collect()));
                             }
                         }
                     }
+                }
+            }
+            if let (Some(col), Some(group)) = (&req.collapse, c.keys.get(specs.len())) {
+                let v = match (group, mapping.get(&col.field).map(|f| &f.ty)) {
+                    (SK::S(None), _) => J::Null,
+                    (SK::I(x), Some(FType::Boolean)) => J::Bool(*x != 0),
+                    (k, _) => sort_value_json(k),
+                };
+                // (a field of nested objects has no value in the document, and no entry here)
+                if !mapping.get(&col.field).is_some_and(|f| !f.in_scope(None)) {
+                    out.direct(&col.field, J::Array(vec![v]));
                 }
             }
             if !req.script_fields.is_empty() || req.explain {
@@ -4305,7 +4464,7 @@ fn fetch_part(
                     for (name, sc) in &req.script_fields {
                         let bind = crate::hitfields::SegBinding::new(&sc.prog.fields(), ctx, st)?;
                         let v = sc.prog.eval(&sc.params, &bind.row(c.row, c.score))?;
-                        fields.insert(name.clone(), J::Array(vec![v.to_json()]));
+                        out.direct(name, J::Array(vec![v.to_json()]));
                     }
                     if req.explain {
                         let mut ex = crate::hitfields::Explainer::new(ctx);
@@ -4318,18 +4477,8 @@ fn fetch_part(
                     None => at(&ShardCtx::new(t.index, t.snap, &mapping, true))?,
                 }
             }
-            if let (Some(col), Some(group)) = (&req.collapse, c.keys.get(specs.len())) {
-                let v = match (group, mapping.get(&col.field).map(|f| &f.ty)) {
-                    (SK::S(None), _) => J::Null,
-                    (SK::I(x), Some(FType::Boolean)) => J::Bool(*x != 0),
-                    (k, _) => sort_value_json(k),
-                };
-                // (a field of nested objects has no value in the document, and no entry here)
-                if !mapping.get(&col.field).is_some_and(|f| !f.in_scope(None)) {
-                    fields.insert(col.field.clone(), J::Array(vec![v]));
-                }
-            }
         }
+        let (fields, ignored) = out.finish();
         if !fields.is_empty() {
             h.insert("fields".into(), J::Object(fields));
         }
@@ -4379,7 +4528,8 @@ fn fetch_part(
                 None => at(&ShardCtx::new(t.index, t.snap, &mapping, false))?,
             }
             if !hm.is_empty() {
-                h.insert("highlight".into(), J::Object(hm));
+                let order = hm.keys().collect();
+                h.insert("highlight".into(), J::Object(crate::jmap::arrange(hm, order)));
             }
         }
         acc[3].lap(&mut lap_at);
@@ -4858,6 +5008,8 @@ fn highlight_field(
     } else {
         unified_passages(&content, &merged, frag_size, nfrags)
     };
+    let pre = highlight_tag(opts, "pre_tags").unwrap_or(&hl.pre);
+    let post = highlight_tag(opts, "post_tags").unwrap_or(&hl.post);
     let mut out = Vec::new();
     for (ps, pe, ms) in passages {
         let mut sn = String::new();
@@ -4868,9 +5020,9 @@ fn highlight_field(
                 continue;
             }
             sn.push_str(&content[pos..a]);
-            sn.push_str(&hl.pre);
+            sn.push_str(pre);
             sn.push_str(&content[a..b]);
-            sn.push_str(&hl.post);
+            sn.push_str(post);
             pos = b;
         }
         if pos < pe {
@@ -5148,6 +5300,7 @@ mod request_limit_tests {
             missing_first: false,
             missing_value: None,
             mode: None,
+            unmapped: None,
         }
     }
 

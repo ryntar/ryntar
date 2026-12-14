@@ -593,6 +593,16 @@ pub fn check_request(req: &crate::search::SearchReq, mapping: &Mapping) -> EsRes
     check_inner(&req.inner)
 }
 
+/// The sorts of the `inner_hits` of a nested query and of those inside it ([`crate::search::check_sorts`]).
+pub fn check_inner_sorts(ctx: &ShardCtx<'_>, n: &NestedQ) -> EsResult<()> {
+    let Some(ih) = &n.inner_hits else { return Ok(()) };
+    // (a nested object that is not there has no hits to sort)
+    if ctx.mapping.nested.contains_key(&n.path) {
+        crate::search::check_sorts(ctx, &ih.req.sort)?;
+    }
+    ih.req.inner.iter().try_for_each(|n| check_inner_sorts(ctx, n))
+}
+
 /// Checks the `inner_hits` of a request on a shard: names are unique at a level, windows are bounded.
 fn check_inner(list: &[Arc<NestedQ>]) -> EsResult<()> {
     let mut seen: Vec<&str> = Vec::new();
@@ -1079,7 +1089,7 @@ pub(crate) fn sort_prepare<'a>(
     }
     let last = ns.levels.last().map(|l| l.0.as_str()).unwrap_or_default();
     let Some(f) = ctx.mapping.get(&ns.field) else {
-        let m = missing_num(spec, false).unwrap_or(SK::S(None));
+        let m = crate::search::unmapped_key(spec)?;
         return Ok(NestedKeys {
             like: m.clone(),
             missing: m,
@@ -1102,12 +1112,7 @@ pub(crate) fn sort_prepare<'a>(
         ))
     };
     let (like, missing) = match &f.ty {
-        t if t.is_text() => {
-            return Err(EsError::illegal(format!(
-                "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [{}] in order to load field data by uninverting the inverted index. Note that this can use significant memory.",
-                ns.field
-            )))
-        }
+        t if t.is_text() => return Err(crate::fielddata::disabled(f, ctx)),
         FType::Range(_) => return Err(crate::ranges::no_sort(&ns.field)),
         FType::DenseVector(_) => return Err(crate::vectors::no_sort(&ns.field)),
         FType::Ip | FType::GeoPoint | FType::GeoShape => return Err(unsupported(f.ty.name())),

@@ -436,7 +436,7 @@ impl Mapping {
         c
     }
 
-    fn parse_type(path: &str, v: &J) -> EsResult<Option<FType>> {
+    pub(crate) fn parse_type(path: &str, v: &J) -> EsResult<Option<FType>> {
         let t = v.get("type").and_then(|t| t.as_str()).unwrap_or("object");
         let analyzer = v
             .get("analyzer")
