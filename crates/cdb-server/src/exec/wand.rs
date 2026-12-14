@@ -90,7 +90,8 @@ pub(crate) enum Node {
     /// BM25 (`ShardCtx::blended_res`)
     Blended {
         f: FieldDef,
-        terms: Arc<Vec<(String, Bm25)>>,
+        sims: Arc<Vec<Bm25>>,
+        exp: Arc<crate::query::Expansion>,
     },
     /// `dis_max` (`multi_match` of the field-centric types): the best part, plus `tie` times the others
     DisMax {
@@ -238,7 +239,7 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
             let mut parts = Vec::with_capacity(n);
             for alts in &graph {
                 let t = &alts[0][0];
-                let terms = ctx.blended_sims(
+                let (sims, exp) = ctx.blended_sims(
                     f,
                     t,
                     fuzz_edits(fuzz, t),
@@ -250,7 +251,8 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
                 )?;
                 parts.push(Node::Blended {
                     f: f.clone(),
-                    terms: Arc::new(terms),
+                    sims: Arc::new(sims),
+                    exp,
                 });
             }
             if n == 1 {
@@ -361,7 +363,7 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
             if let Some(f) = text_field(ctx, field) {
                 // (as `eval_fuzzy`: the value is not analyzed)
                 let need = scored && ctx.scores;
-                let terms = ctx.blended_sims(
+                let (sims, exp) = ctx.blended_sims(
                     f,
                     value,
                     fuzz_edits(fuzz, value),
@@ -373,7 +375,8 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
                 )?;
                 return Ok(Some(Node::Blended {
                     f: f.clone(),
-                    terms: Arc::new(terms),
+                    sims: Arc::new(sims),
+                    exp,
                 }));
             }
             let Some(f) = keyword_field(ctx, field) else {
@@ -632,9 +635,9 @@ pub(crate) fn bind(ctx: &ShardCtx, st: &SegState, n: &Node) -> EsResult<Option<B
             }
             Bound::Sum { parts: b, min: *min }
         }
-        Node::Blended { f, terms } => {
+        Node::Blended { f, sims, exp } => {
             let tf = ctx.seg_text_field(st, f)?;
-            let (docs, scores) = blend(&tf, terms, st)?;
+            let (docs, scores) = blend(&tf, sims, exp, st)?;
             Bound::Sparse { docs, scores }
         }
         Node::KnnDocs(d) => {
@@ -912,12 +915,18 @@ impl DocScorer for CodeScorer<'_> {
 /// `ShardCtx::blended_res` gives them: per row the `f64` sum of the terms' BM25 scores in the order of the terms,
 /// as `f32`. The postings of every term are read once; the (row, score) pairs, pushed term after term, are
 /// sorted by row (stably: the terms of a row stay in their order) and summed per row.
-fn blend(tf: &TextField, terms: &[(String, Bm25)], st: &SegState) -> EsResult<(Vec<u32>, Vec<f32>)> {
+fn blend(
+    tf: &TextField,
+    sims: &[Bm25],
+    exp: &crate::query::Expansion,
+    st: &SegState,
+) -> EsResult<(Vec<u32>, Vec<f32>)> {
     let norms: &[u8] = &tf.norms;
     let mut hits: Vec<(u32, f32)> = Vec::new();
-    for (term, sim) in terms {
-        let Some(ti) = tf.term_info(term)? else { continue };
-        let mut c = tf.postings(&ti)?;
+    let file = st.seg.reader.file_id();
+    for (n, ti) in exp.entries.get(&file).into_iter().flatten() {
+        let sim = &sims[*n as usize];
+        let mut c = tf.postings(ti)?;
         hits.reserve(ti.df as usize);
         while c.doc() != NO_MORE {
             let d = c.doc();

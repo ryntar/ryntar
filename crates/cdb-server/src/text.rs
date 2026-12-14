@@ -1232,6 +1232,11 @@ impl TextField {
         self.file.find(t.as_bytes())
     }
 
+    /// The dictionary entry of the term number `ord`.
+    pub fn entry(&self, ord: u32) -> EsResult<crate::textfmt::TermInfo> {
+        Ok(self.file.by_ord(ord)?.0)
+    }
+
     /// A cursor over the postings of a term.
     pub fn postings(&self, ti: &TermInfo) -> EsResult<PostingsCursor<'_>> {
         self.file.postings(ti)

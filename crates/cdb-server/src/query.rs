@@ -1892,7 +1892,14 @@ pub(crate) struct Expansion {
     sum_idf: f64,
     /// documents that have the field (for keyword fields; text fields take it from the field statistics)
     doc_count: u64,
+    /// for a fuzzy term of a text field: by segment file, the numbers in `terms` (ascending) of the terms its
+    /// dictionary has, with their entries. A segment left out has none of them.
+    pub(crate) entries: HashMap<u64, Vec<(u32, crate::textfmt::TermInfo)>>,
 }
+
+/// A term within the edits of a fuzzy term: the term, its weight, and where it was found (the number of the
+/// dictionary and the number of the term in it).
+type NearTerm = (String, f32, Vec<(u32, u32)>);
 
 /// The number ES expects in a field: f64 for numeric fields.
 pub(crate) fn num_value(v: &J) -> Option<f64> {
@@ -4023,7 +4030,7 @@ impl<'a> ShardCtx<'a> {
         prefix: usize,
         max: usize,
         transpositions: bool,
-    ) -> Vec<(String, f32)> {
+    ) -> Vec<NearTerm> {
         let q: Vec<char> = term.chars().collect();
         let pre: String = q.iter().take(prefix).collect();
         if q.len() < 64 && edits <= BitWalk::MAX {
@@ -4041,31 +4048,34 @@ impl<'a> ShardCtx<'a> {
         edits: u32,
         pre: &str,
         max: usize,
-    ) -> Vec<(String, f32)> {
+    ) -> Vec<NearTerm> {
         use crate::multiterm::run_by;
         let pre = pre.as_bytes();
         let len = term.chars().count();
-        let mut found: HashMap<String, f32> = HashMap::new();
-        let mut add = |t: &str, ed: u32, chars: usize| {
-            if !found.contains_key(t) {
-                let b = if ed == 0 {
-                    1.0
-                } else {
-                    1.0 - ed as f32 / chars.min(len) as f32
-                };
-                found.insert(t.to_string(), b);
+        let mut found: HashMap<String, (f32, Vec<(u32, u32)>)> = HashMap::new();
+        let mut add = |t: &str, ed: u32, chars: usize, at: (usize, usize)| {
+            let at = (at.0 as u32, at.1 as u32);
+            if let Some(x) = found.get_mut(t) {
+                x.1.push(at);
+                return;
             }
+            let b = if ed == 0 {
+                1.0
+            } else {
+                1.0 - ed as f32 / chars.min(len) as f32
+            };
+            found.insert(t.to_string(), (b, vec![at]));
         };
         let mut seek: Vec<u8> = Vec::new();
-        for dict in dicts {
+        for (di, dict) in dicts.enumerate() {
             let n = dict.len();
             let get = |i: usize| dict.get(i).as_bytes();
             let from = partition(0, n, |i| get(i) < pre);
             let to = partition(from, n, |i| get(i).starts_with(pre));
             walk.reset();
-            let by_letters = dict.near(from..to, term, edits, &mut |_, t| {
+            let by_letters = dict.near(from..to, term, edits, &mut |i, t| {
                 if let Step::Match(ed, chars) = walk.feed(t) {
-                    add(t, ed, chars);
+                    add(t, ed, chars, (di, i));
                 }
             });
             if by_letters {
@@ -4076,7 +4086,7 @@ impl<'a> ShardCtx<'a> {
                 let t = dict.get(i);
                 i += 1;
                 match walk.feed(t) {
-                    Step::Match(ed, chars) => add(t, ed, chars),
+                    Step::Match(ed, chars) => add(t, ed, chars, (di, i - 1)),
                     Step::Miss => {}
                     // no term starting with these bytes is within the budget: skip them all, and with them the
                     // terms whose next character after the live part is no better
@@ -4096,7 +4106,7 @@ impl<'a> ShardCtx<'a> {
                 }
             }
         }
-        let mut v: Vec<(String, f32)> = found.into_iter().collect();
+        let mut v: Vec<NearTerm> = found.into_iter().map(|(t, (b, at))| (t, b, at)).collect();
         v.sort_by(|a, b| {
             b.1.partial_cmp(&a.1)
                 .unwrap_or(std::cmp::Ordering::Equal)
@@ -4135,24 +4145,31 @@ impl<'a> ShardCtx<'a> {
                     sets: tf.letters(d)?,
                 });
             }
-            let terms = Self::fuzzy_terms(lettered.iter(), term, edits, prefix, max, transpositions);
-            // blended frequency: df = maximum over the selected terms
+            let near = Self::fuzzy_terms(lettered.iter(), term, edits, prefix, max, transpositions);
+            // the entries of the selected terms, only in the segments that have them (most terms near a word are
+            // rare: looking every one up in every segment costs more than finding them); blended frequency:
+            // df = maximum over the terms
             let mut df = 0u64;
-            if need {
-                // (from the dictionary entries: the postings are not decoded for their length)
-                for (t, _) in &terms {
-                    let mut n = 0u64;
-                    for tf in &tfs {
-                        n += tf.term_info(t)?.map_or(0, |ti| ti.df as u64);
-                    }
-                    df = df.max(n);
+            let mut terms = Vec::with_capacity(near.len());
+            let mut entries: HashMap<u64, Vec<(u32, crate::textfmt::TermInfo)>> = HashMap::new();
+            for (n, (t, b, at)) in near.into_iter().enumerate() {
+                let mut d = 0u64;
+                for (si, ord) in at {
+                    let si = si as usize;
+                    let ti = tfs[si].entry(ord)?;
+                    d += ti.df as u64;
+                    let file = self.snap.segs[si].seg.reader.file_id();
+                    entries.entry(file).or_default().push((n as u32, ti));
                 }
+                df = df.max(d);
+                terms.push((t, b));
             }
             Ok(Expansion {
                 terms,
-                df,
+                df: if need { df } else { 0 },
                 sum_idf: 0.0,
                 doc_count: 0,
+                entries,
             })
         })
     }
@@ -4170,14 +4187,15 @@ impl<'a> ShardCtx<'a> {
         transpositions: bool,
         boost: f32,
         need: bool,
-    ) -> EsResult<Vec<(String, Bm25)>> {
+    ) -> EsResult<(Vec<Bm25>, Arc<Expansion>)> {
         let (dc, ttf) = if need { self.field_stats(f)? } else { (0, 0) };
         let exp = self.fuzzy_expansion(f, term, edits, prefix, max, transpositions, need)?;
-        Ok(exp
+        let sims = exp
             .terms
             .iter()
-            .map(|(t, b)| (t.clone(), self.bm25(boost * b, idf(exp.df, dc), dc, ttf)))
-            .collect())
+            .map(|(_, b)| self.bm25(boost * b, idf(exp.df, dc), dc, ttf))
+            .collect();
+        Ok((sims, exp))
     }
 
     /// Documents containing any of the expanded terms; each term scores as BM25 with the blended frequency
@@ -4531,7 +4549,11 @@ impl<'a> ShardCtx<'a> {
                     });
                 }
             }
-            let terms = Self::fuzzy_terms(dicts.iter(), value, edits, prefix_length, max_exp, transpositions);
+            let terms: Vec<(String, f32)> =
+                Self::fuzzy_terms(dicts.iter(), value, edits, prefix_length, max_exp, transpositions)
+                    .into_iter()
+                    .map(|x| (x.0, x.1))
+                    .collect();
             let (mut df, mut doc_count) = (0u64, 0u64);
             if need {
                 for (t, _) in &terms {
@@ -4545,6 +4567,7 @@ impl<'a> ShardCtx<'a> {
                 df,
                 sum_idf: 0.0,
                 doc_count,
+                entries: HashMap::new(),
             })
         })?;
         // code → weight of the expanded terms present in this segment
@@ -4633,6 +4656,7 @@ impl<'a> ShardCtx<'a> {
                 df: 0,
                 sum_idf,
                 doc_count: 0,
+                entries: HashMap::new(),
             })
         })?;
         if toks.len() == 1 {
@@ -5866,6 +5890,29 @@ mod fuzzy_walk_tests {
     use super::*;
     use crate::multiterm::run_len;
 
+    /// `ShardCtx::fuzzy_terms` without the places, which are checked: each names the term in its dictionary, and
+    /// every dictionary that has the term is named.
+    fn near<'d, D: crate::multiterm::SortedTerms + ?Sized + 'd>(
+        dicts: impl Iterator<Item = &'d D> + Clone,
+        term: &str,
+        edits: u32,
+        prefix: usize,
+        max: usize,
+        trans: bool,
+    ) -> Vec<(String, f32)> {
+        let all: Vec<&D> = dicts.clone().collect();
+        ShardCtx::fuzzy_terms(dicts, term, edits, prefix, max, trans)
+            .into_iter()
+            .map(|(t, b, at)| {
+                let want: Vec<(u32, u32)> = (0..all.len())
+                    .filter_map(|d| Some((d as u32, (0..all[d].len()).find(|&i| all[d].get(i) == t)? as u32)))
+                    .collect();
+                assert_eq!(at, want, "{t:?} near {term:?}");
+                (t, b)
+            })
+            .collect()
+    }
+
     fn lettered(d: &crate::text::PackedTerms) -> crate::multiterm::Lettered<'_, crate::text::PackedTerms> {
         crate::multiterm::Lettered {
             terms: d,
@@ -5930,7 +5977,7 @@ mod fuzzy_walk_tests {
             for edits in 0..=3 {
                 for prefix in [0, 1, 2] {
                     for trans in [true, false] {
-                        let got = ShardCtx::fuzzy_terms(
+                        let got = near(
                             dicts.iter().map(|d| d.as_slice()),
                             &term,
                             edits,
@@ -5940,7 +5987,7 @@ mod fuzzy_walk_tests {
                         );
                         let packed: Vec<_> = dicts.iter().map(|d| crate::text::PackedTerms::of(d)).collect();
                         let packed: Vec<_> = packed.iter().map(lettered).collect();
-                        let by_letters = ShardCtx::fuzzy_terms(packed.iter(), &term, edits, prefix, usize::MAX, trans);
+                        let by_letters = near(packed.iter(), &term, edits, prefix, usize::MAX, trans);
                         assert_eq!(got, by_letters, "{term:?} edits {edits} prefix {prefix} trans {trans}");
                         let want = reference(&dicts, &term, edits, prefix, trans);
                         assert_eq!(
@@ -5989,13 +6036,12 @@ mod fuzzy_walk_tests {
             let dicts = vec![d];
             for edits in 0..=2 {
                 for trans in [true, false] {
-                    let got =
-                        ShardCtx::fuzzy_terms(dicts.iter().map(|d| d.as_slice()), &term, edits, 0, usize::MAX, trans);
+                    let got = near(dicts.iter().map(|d| d.as_slice()), &term, edits, 0, usize::MAX, trans);
                     let want = reference(&dicts, &term, edits, 0, trans);
                     assert_eq!(got, want, "{term:?} edits {edits} trans {trans}");
                     let packed = crate::text::PackedTerms::of(&dicts[0]);
                     let packed = [lettered(&packed)];
-                    let by_letters = ShardCtx::fuzzy_terms(packed.iter(), &term, edits, 0, usize::MAX, trans);
+                    let by_letters = near(packed.iter(), &term, edits, 0, usize::MAX, trans);
                     assert_eq!(by_letters, want, "{term:?} edits {edits} trans {trans}");
                 }
             }
