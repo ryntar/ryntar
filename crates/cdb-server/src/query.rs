@@ -4128,7 +4128,14 @@ impl<'a> ShardCtx<'a> {
                 tfs.push(st.seg.text_field(f, &self.index.analyzers)?);
             }
             let dicts = tfs.iter().map(|tf| tf.terms()).collect::<EsResult<Vec<_>>>()?;
-            let terms = Self::fuzzy_terms(dicts.iter().map(|d| &**d), term, edits, prefix, max, transpositions);
+            let mut lettered = Vec::with_capacity(dicts.len());
+            for (tf, d) in tfs.iter().zip(&dicts) {
+                lettered.push(crate::multiterm::Lettered {
+                    terms: &**d,
+                    sets: tf.letters(d)?,
+                });
+            }
+            let terms = Self::fuzzy_terms(lettered.iter(), term, edits, prefix, max, transpositions);
             // blended frequency: df = maximum over the selected terms
             let mut df = 0u64;
             if need {
@@ -4519,7 +4526,7 @@ impl<'a> ShardCtx<'a> {
             for (s, d) in self.snap.segs.iter().zip(&dvs) {
                 if let Dv::K { dict, .. } = &**d {
                     dicts.push(crate::multiterm::Lettered {
-                        terms: dict,
+                        terms: dict.as_slice(),
                         sets: s.seg.dict_letters(f.col, dict)?,
                     });
                 }
@@ -5859,6 +5866,13 @@ mod fuzzy_walk_tests {
     use super::*;
     use crate::multiterm::run_len;
 
+    fn lettered(d: &crate::text::PackedTerms) -> crate::multiterm::Lettered<'_, crate::text::PackedTerms> {
+        crate::multiterm::Lettered {
+            terms: d,
+            sets: Arc::new(d.iter().map(crate::multiterm::letters).collect()),
+        }
+    }
+
     /// The expansion as it was computed before the dictionary walk: every term on its own.
     fn reference(dicts: &[Vec<String>], term: &str, edits: u32, prefix: usize, trans: bool) -> Vec<(String, f32)> {
         let q: Vec<char> = term.chars().collect();
@@ -5925,6 +5939,7 @@ mod fuzzy_walk_tests {
                             trans,
                         );
                         let packed: Vec<_> = dicts.iter().map(|d| crate::text::PackedTerms::of(d)).collect();
+                        let packed: Vec<_> = packed.iter().map(lettered).collect();
                         let by_letters = ShardCtx::fuzzy_terms(packed.iter(), &term, edits, prefix, usize::MAX, trans);
                         assert_eq!(got, by_letters, "{term:?} edits {edits} prefix {prefix} trans {trans}");
                         let want = reference(&dicts, &term, edits, prefix, trans);
@@ -5978,7 +5993,8 @@ mod fuzzy_walk_tests {
                         ShardCtx::fuzzy_terms(dicts.iter().map(|d| d.as_slice()), &term, edits, 0, usize::MAX, trans);
                     let want = reference(&dicts, &term, edits, 0, trans);
                     assert_eq!(got, want, "{term:?} edits {edits} trans {trans}");
-                    let packed = [crate::text::PackedTerms::of(&dicts[0])];
+                    let packed = crate::text::PackedTerms::of(&dicts[0]);
+                    let packed = [lettered(&packed)];
                     let by_letters = ShardCtx::fuzzy_terms(packed.iter(), &term, edits, 0, usize::MAX, trans);
                     assert_eq!(by_letters, want, "{term:?} edits {edits} trans {trans}");
                 }

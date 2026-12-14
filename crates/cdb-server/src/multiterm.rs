@@ -678,20 +678,26 @@ impl<S: AsRef<str>> SortedTerms for [S] {
     }
 }
 
-/// The characters of a text as a set of 32 classes: the low five bits of a character, which tells the letters of
-/// an alphabet apart (Latin, Cyrillic and Greek lie in runs of at most 32). One edit changes the characters of a
-/// text by at most one added and one removed, a transposition by none, and so the classes.
-pub fn letters(t: &str) -> u32 {
+/// The characters of a text as two sets of 32 classes: the classes it holds (low half) and those it holds at least
+/// twice (high half). The class of a character is its low five bits, which tells the letters of an alphabet apart
+/// (Latin, Cyrillic and Greek lie in runs of at most 32). One edit adds at most one character and removes at most
+/// one, a transposition none; so the sets of two texts within `d` edits differ by at most `d` bits each way (a class
+/// held `n` times in one text and `m < n` times in the other differs in at most `n - m` bits).
+pub fn letters(t: &str) -> u64 {
+    let add = |m: u64, c: u32| {
+        let bit = 1u64 << (c & 31);
+        m | bit | (m & bit) << 32
+    };
     if t.is_ascii() {
-        t.bytes().fold(0, |m, b| m | 1 << (b & 31))
+        t.bytes().fold(0, |m, b| add(m, b as u32))
     } else {
-        t.chars().fold(0, |m, c| m | 1 << (c as u32 & 31))
+        t.chars().fold(0, |m, c| add(m, c as u32))
     }
 }
 
-/// `flags[i]`: whether the sets `sets[i]` and `q` each hold at most `D` classes the other does not.
+/// `flags[i]`: whether the [`letters`] `sets[i]` and `q` each hold at most `D` bits the other does not.
 #[inline]
-fn close_sets<const D: usize>(sets: &[u32], q: u32, flags: &mut [u8]) {
+fn close_sets<const D: usize>(sets: &[u64], q: u64, flags: &mut [u8]) {
     for (f, &t) in flags.iter_mut().zip(sets) {
         let (mut more, mut less) = (t & !q, q & !t);
         for _ in 0..D {
@@ -702,62 +708,50 @@ fn close_sets<const D: usize>(sets: &[u32], q: u32, flags: &mut [u8]) {
     }
 }
 
-/// [`SortedTerms::near`] for a dictionary that keeps the [`letters`] of its terms.
-pub fn near_by_letters<'a>(
-    sets: &[u32],
-    get: impl Fn(usize) -> &'a str,
-    range: std::ops::Range<usize>,
-    q: &str,
-    edits: u32,
-    hit: &mut dyn FnMut(usize, &str),
-) -> bool {
-    let scan = match edits {
-        1 => close_sets::<1>,
-        2 => close_sets::<2>,
-        _ => return false,
-    };
-    let set = letters(q);
-    // (a term has at least as many bytes as characters, and at most four for each)
-    let chars = q.chars().count();
-    let bytes = chars.saturating_sub(edits as usize)..=4 * (chars + edits as usize);
-    let mut flags = [0u8; 1024];
-    let mut at = range.start;
-    while at < range.end {
-        let n = (range.end - at).min(flags.len());
-        scan(&sets[at..at + n], set, &mut flags[..n]);
-        for (k, eight) in flags[..n].chunks(8).enumerate() {
-            if eight.iter().fold(0, |x, f| x | f) == 0 {
-                continue;
-            }
-            for (j, _) in eight.iter().enumerate().filter(|(_, f)| **f != 0) {
-                let i = at + k * 8 + j;
-                let t = get(i);
-                if bytes.contains(&t.len()) {
-                    hit(i, t);
-                }
-            }
-        }
-        at += n;
-    }
-    true
+/// A dictionary with the [`letters`] of its terms.
+pub struct Lettered<'a, D: ?Sized> {
+    pub terms: &'a D,
+    pub sets: std::sync::Arc<Vec<u64>>,
 }
 
-/// The values of a decoded keyword column with their [`letters`].
-pub struct Lettered<'a> {
-    pub terms: &'a [std::sync::Arc<str>],
-    pub sets: std::sync::Arc<Vec<u32>>,
-}
-
-impl SortedTerms for Lettered<'_> {
+impl<D: SortedTerms + ?Sized> SortedTerms for Lettered<'_, D> {
     fn len(&self) -> usize {
         self.terms.len()
     }
     #[inline]
     fn get(&self, i: usize) -> &str {
-        &self.terms[i]
+        self.terms.get(i)
     }
     fn near(&self, range: std::ops::Range<usize>, q: &str, edits: u32, hit: &mut dyn FnMut(usize, &str)) -> bool {
-        near_by_letters(&self.sets, |i| &*self.terms[i], range, q, edits, hit)
+        let scan = match edits {
+            1 => close_sets::<1>,
+            2 => close_sets::<2>,
+            _ => return false,
+        };
+        let set = letters(q);
+        // (a term has at least as many bytes as characters, and at most four for each)
+        let chars = q.chars().count();
+        let bytes = chars.saturating_sub(edits as usize)..=4 * (chars + edits as usize);
+        let mut flags = [0u8; 1024];
+        let mut at = range.start;
+        while at < range.end {
+            let n = (range.end - at).min(flags.len());
+            scan(&self.sets[at..at + n], set, &mut flags[..n]);
+            for (k, eight) in flags[..n].chunks(8).enumerate() {
+                if eight.iter().fold(0, |x, f| x | f) == 0 {
+                    continue;
+                }
+                for (j, _) in eight.iter().enumerate().filter(|(_, f)| **f != 0) {
+                    let i = at + k * 8 + j;
+                    let t = self.terms.get(i);
+                    if bytes.contains(&t.len()) {
+                        hit(i, t);
+                    }
+                }
+            }
+            at += n;
+        }
+        true
     }
 }
 

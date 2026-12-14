@@ -1099,8 +1099,6 @@ pub struct PackedTerms {
     /// the chunk being filled
     open: cdb_format::StrVec,
     n: usize,
-    /// the characters of every term as a set ([`crate::multiterm::letters`]), for a fuzzy search over the whole dictionary
-    letters: Vec<u32>,
 }
 
 impl PackedTerms {
@@ -1119,7 +1117,6 @@ impl PackedTerms {
     /// Adds the next term in dictionary order.
     fn push(&mut self, t: &str) {
         self.open.push(t.as_bytes());
-        self.letters.push(crate::multiterm::letters(t));
         self.n += 1;
         if self.open.len() == Self::CHUNK {
             self.seal();
@@ -1141,7 +1138,6 @@ impl PackedTerms {
         }
         self.open = cdb_format::StrVec::default();
         self.chunks.shrink_to_fit();
-        self.letters.shrink_to_fit();
     }
 
     /// The `i`-th term.
@@ -1175,7 +1171,7 @@ impl PackedTerms {
     }
 
     fn heap_bytes(&self) -> usize {
-        self.chunks.iter().map(|c| c.heap_bytes() + 64).sum::<usize>() + self.letters.capacity() * 4 + 64
+        self.chunks.iter().map(|c| c.heap_bytes() + 64).sum::<usize>() + 64
     }
 }
 
@@ -1186,10 +1182,6 @@ impl crate::multiterm::SortedTerms for PackedTerms {
     #[inline]
     fn get(&self, i: usize) -> &str {
         PackedTerms::get(self, i)
-    }
-
-    fn near(&self, range: std::ops::Range<usize>, q: &str, edits: u32, hit: &mut dyn FnMut(usize, &str)) -> bool {
-        crate::multiterm::near_by_letters(&self.letters, |i| self.get(i), range, q, edits, hit)
     }
 }
 
@@ -1267,6 +1259,20 @@ impl TextField {
         match self.cache_key.get() {
             Some(k) => crate::index::STRUCTS.get_or_build((k.0, 12, k.2), read),
             None => read().map(|x| std::sync::Arc::new(x.0)),
+        }
+    }
+
+    /// The characters of every one of `terms` ([`TextField::terms`]) as sets ([`crate::multiterm::letters`]), for fuzzy
+    /// searches; built on first use and kept like the terms.
+    pub fn letters(&self, terms: &PackedTerms) -> EsResult<std::sync::Arc<Vec<u64>>> {
+        let build = || -> EsResult<(Vec<u64>, usize)> {
+            let sets: Vec<u64> = terms.iter().map(crate::multiterm::letters).collect();
+            let w = sets.len() * 8 + 16;
+            Ok((sets, w))
+        };
+        match self.cache_key.get() {
+            Some(k) => crate::index::STRUCTS.get_or_build((k.0, 18, k.2), build),
+            None => build().map(|x| std::sync::Arc::new(x.0)),
         }
     }
 
