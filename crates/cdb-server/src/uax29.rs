@@ -348,8 +348,23 @@ pub fn scan(text: &str, max_len: usize, emit: impl FnMut(usize, usize, u32)) {
     scan_with(text, max_len, true, emit)
 }
 
-/// `scan`; `quick`: ASCII letters and digits up to a space or the end of the text are taken as one token
-/// without the scanner (what the grammar makes of them: a word, which nothing extends across a space).
+/// An ASCII character `next` after a run of ASCII letters and digits ending in `last` ends the run as a word,
+/// whatever follows: a space or a line break, a character of no word-break class of its own (`-`, `(`, `/`, ...,
+/// the controls), and `,` or `;` (`MidNum`) after a letter, which only digits on both sides keep inside a word.
+/// Left to the scanner: `_` (`ExtendNumLet`), `.` and `'` (`MidNumLet`, `Single_Quote`), `:` (`MidLetter`),
+/// `"` (`Double_Quote`), and `,` or `;` after a digit.
+#[inline]
+fn ends_ascii_word(last: u8, next: u8) -> bool {
+    match next {
+        b'_' | b'.' | b'\'' | b':' | b'"' => false,
+        b',' | b';' => last.is_ascii_alphabetic(),
+        _ => next.is_ascii() && !next.is_ascii_alphanumeric(),
+    }
+}
+
+/// `scan`; `quick`: ASCII letters and digits up to a space, a line break, a character that ends a word whatever
+/// follows ([`ends_ascii_word`]) or the end of the text are taken as one token without the scanner (what the
+/// grammar makes of them: a word, which nothing extends across such a character).
 fn scan_with(text: &str, max_len: usize, quick: bool, mut emit: impl FnMut(usize, usize, u32)) {
     let scanner = Scanner {
         text,
@@ -368,7 +383,7 @@ fn scan_with(text: &str, max_len: usize, quick: bool, mut emit: impl FnMut(usize
             while j < bytes.len() && bytes[j].is_ascii_alphanumeric() {
                 j += 1;
             }
-            if j - i <= max_len && (j == bytes.len() || matches!(bytes[j], b' ' | b'\n' | b'\t' | b'\r')) {
+            if j - i <= max_len && (j == bytes.len() || ends_ascii_word(bytes[j - 1], bytes[j])) {
                 emit(i, j, pos);
                 pos += 1;
                 i = j;
@@ -495,6 +510,8 @@ mod tests {
         let pieces = [
             "a", "Ab", "x9", "42", "3", "_", "'", "\"", ".", ",", ":", "-", "@", "#", "*", " ", "  ", "\n", "\t", "\r",
             "é", "日本", "ب", "🏥", "\u{200d}", "\u{301}", "\u{fe0f}", "\u{20e3}", "ä", "ﬁ", "ｱ", "ก", "a'b", "1.5",
+            ";", "(", ")", "/", "!", "&", "+", "=", "|", "~", "<", "$", "%", "\u{0}", "\u{7}", "\u{b}", "\u{c}", "\u{1f}",
+            "\u{7f}", "\u{85}", "\u{a0}", "\u{ad}", "\u{2060}", "a,1", "1,2", "1;2", "a;b", "9,a", "x-1", "4/5", "#",
         ];
         let mut seed = 0x2545F4914F6CDD1Du64;
         let mut next = || {
@@ -503,7 +520,7 @@ mod tests {
             seed ^= seed << 17;
             seed
         };
-        for round in 0..20_000 {
+        for round in 0..100_000 {
             let n = 1 + (next() % 12) as usize;
             let text: String = (0..n)
                 .map(|_| pieces[(next() % pieces.len() as u64) as usize])
