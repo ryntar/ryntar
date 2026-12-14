@@ -429,9 +429,9 @@ fn bind<'a>(
         SpanQ::Multi { matcher } => {
             let mut lists = Vec::new();
             let terms = tf.terms()?;
-            for i in matcher.matches(&terms) {
+            for i in terms.matching(matcher) {
                 crate::query::limits::check_clauses(lists.len() + 1)?;
-                lists.push(tf.try_posting(i)?);
+                lists.push(tf.try_posting(i as usize)?);
             }
             if lists.is_empty() {
                 Node::Empty

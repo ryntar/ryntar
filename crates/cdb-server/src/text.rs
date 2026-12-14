@@ -1090,6 +1090,92 @@ fn merge_field(
 /// Position gap between array values (default position_increment_gap).
 const POSITION_GAP: u32 = 100;
 
+/// The terms of a text index in dictionary order, packed into chunks of bytes and offsets (the layout of the
+/// keyword dictionaries): a few bytes per term instead of a string each, and the bytes of a chunk lie together
+/// for a search over many terms at once ([`crate::multiterm::TermMatcher::codes`]).
+#[derive(Default)]
+pub struct PackedTerms {
+    chunks: Vec<std::sync::Arc<cdb_format::StrVec>>,
+    /// the chunk being filled
+    open: cdb_format::StrVec,
+    n: usize,
+}
+
+impl PackedTerms {
+    /// Terms per chunk.
+    pub const CHUNK: usize = 1024;
+
+    /// Adds the next term in dictionary order.
+    fn push(&mut self, t: &str) {
+        self.open.push(t.as_bytes());
+        self.n += 1;
+        if self.open.len() == Self::CHUNK {
+            self.seal();
+        }
+    }
+
+    fn seal(&mut self) {
+        let c = std::mem::take(&mut self.open);
+        let (offsets, bytes) = c.arrow_buffers();
+        self.chunks.push(std::sync::Arc::new(cdb_format::StrVec::from_parts(
+            offsets.to_vec(),
+            bytes.to_vec(),
+        )));
+    }
+
+    fn finish(&mut self) {
+        if !self.open.is_empty() {
+            self.seal();
+        }
+        self.open = cdb_format::StrVec::default();
+        self.chunks.shrink_to_fit();
+    }
+
+    /// The `i`-th term.
+    #[inline]
+    pub fn get(&self, i: usize) -> &str {
+        let b = self.chunks[i / Self::CHUNK].get(i % Self::CHUNK);
+        // SAFETY: every chunk holds terms pushed as `&str`
+        unsafe { std::str::from_utf8_unchecked(b) }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &str> + '_ {
+        (0..self.n).map(|i| self.get(i))
+    }
+
+    /// The numbers of the terms a pattern matches, in order.
+    pub fn matching(&self, m: &crate::multiterm::TermMatcher) -> Vec<u32> {
+        let p = m.literal_prefix().as_bytes();
+        let lo = crate::multiterm::run_by(self.n, |i| self.get(i).as_bytes() < p);
+        let hi = lo + crate::multiterm::run_by(self.n - lo, |i| self.get(lo + i).as_bytes().starts_with(p));
+        let mut out = Vec::new();
+        let r = m.codes(
+            lo as u32..hi as u32,
+            Self::CHUNK,
+            |c| Ok::<_, std::convert::Infallible>(self.chunks[c].clone()),
+            |i| out.push(i),
+        );
+        match r {
+            Ok(()) => out,
+            Err(e) => match e {},
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.chunks.iter().map(|c| c.heap_bytes() + 64).sum::<usize>() + 64
+    }
+}
+
+impl crate::multiterm::SortedTerms for PackedTerms {
+    fn len(&self) -> usize {
+        self.n
+    }
+    #[inline]
+    fn get(&self, i: usize) -> &str {
+        PackedTerms::get(self, i)
+    }
+}
+
 impl TextField {
     /// Index memory estimate (cache weight): the presence bitmap and the postings decoded for legacy callers
     /// (the file itself is mapped). Postings decoded later are added to the weight as they come (see
@@ -1150,14 +1236,15 @@ impl TextField {
     /// All terms in dictionary order, for queries that look at the whole dictionary (fuzzy, wildcard, regexp,
     /// statistics). Read on first use and kept in the cache next to the index, under its own key, so the
     /// cache can drop it alone.
-    pub fn terms(&self) -> EsResult<std::sync::Arc<Vec<String>>> {
-        let read = || -> EsResult<(Vec<String>, usize)> {
-            let mut out = Vec::with_capacity(self.term_count());
+    pub fn terms(&self) -> EsResult<std::sync::Arc<PackedTerms>> {
+        let read = || -> EsResult<(PackedTerms, usize)> {
+            let mut out = PackedTerms::default();
             let mut it = self.file.all_terms();
             while it.next()? {
-                out.push(String::from_utf8_lossy(it.term()).into_owned());
+                out.push(&String::from_utf8_lossy(it.term()));
             }
-            let w = out.iter().map(|s| s.len() + 40).sum();
+            out.finish();
+            let w = out.heap_bytes();
             Ok((out, w))
         };
         match self.cache_key.get() {

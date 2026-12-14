@@ -68,7 +68,7 @@ pub fn column(ctx: &ShardCtx<'_>, st: &SegState, f: &FieldDef) -> EsResult<Colum
                 codes[row] = t;
             }
         })?;
-        let dict: Vec<Arc<str>> = terms.iter().map(|t| Arc::from(t.as_str())).collect();
+        let dict: Vec<Arc<str>> = terms.iter().map(Arc::from).collect();
         let weight = rows * 4 + vals.len() * 4 + dict.iter().map(|t| t.len() + 32).sum::<usize>();
         let data = MvData::K(vals);
         let dv = Dv::K {

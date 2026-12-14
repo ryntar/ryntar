@@ -4016,8 +4016,8 @@ impl<'a> ShardCtx<'a> {
 
     /// Terms of the field within `edits` of `term`, best first, at most `max` (Lucene's top-terms rewrite).
     /// `dicts` yields the sorted dictionary of every segment.
-    fn fuzzy_terms<'d, S: AsRef<str> + 'd>(
-        dicts: impl Iterator<Item = &'d [S]>,
+    fn fuzzy_terms<'d, D: crate::multiterm::SortedTerms + ?Sized + 'd>(
+        dicts: impl Iterator<Item = &'d D>,
         term: &str,
         edits: u32,
         prefix: usize,
@@ -4034,23 +4034,26 @@ impl<'a> ShardCtx<'a> {
     }
 
     /// [`ShardCtx::fuzzy_terms`] with the given walk over the dictionaries.
-    fn fuzzy_walk<'d, S: AsRef<str> + 'd, W: TermWalk>(
-        dicts: impl Iterator<Item = &'d [S]>,
+    fn fuzzy_walk<'d, D: crate::multiterm::SortedTerms + ?Sized + 'd, W: TermWalk>(
+        dicts: impl Iterator<Item = &'d D>,
         mut walk: W,
         q: &[char],
         pre: &str,
         max: usize,
     ) -> Vec<(String, f32)> {
+        use crate::multiterm::run_by;
+        let pre = pre.as_bytes();
         let mut found: HashMap<String, f32> = HashMap::new();
         let mut seek: Vec<u8> = Vec::new();
         for dict in dicts {
-            let from = dict.partition_point(|t| t.as_ref().as_bytes() < pre.as_bytes());
-            let len = dict[from..].partition_point(|t| t.as_ref().as_bytes().starts_with(pre.as_bytes()));
-            let terms = &dict[from..from + len];
+            let n = dict.len();
+            let get = |i: usize| dict.get(i).as_bytes();
+            let from = partition(0, n, |i| get(i) < pre);
+            let to = partition(from, n, |i| get(i).starts_with(pre));
             walk.reset();
-            let mut i = 0;
-            while i < terms.len() {
-                let t = terms[i].as_ref();
+            let mut i = from;
+            while i < to {
+                let t = dict.get(i);
                 i += 1;
                 match walk.feed(t) {
                     Step::Match(ed, chars) => {
@@ -4069,13 +4072,13 @@ impl<'a> ShardCtx<'a> {
                     Step::Dead(end) => {
                         let tb = t.as_bytes();
                         i += match walk.after_dead() {
-                            AfterDead::Run => crate::multiterm::run_len(&terms[i..], &tb[..end]),
-                            AfterDead::Past(p) => crate::multiterm::run_len(&terms[i..], &tb[..p]),
+                            AfterDead::Run => run_by(to - i, |k| get(i + k).starts_with(&tb[..end])),
+                            AfterDead::Past(p) => run_by(to - i, |k| get(i + k).starts_with(&tb[..p])),
                             AfterDead::To(p, c) => {
                                 seek.clear();
                                 seek.extend_from_slice(&tb[..p]);
                                 seek.extend_from_slice(c.encode_utf8(&mut [0u8; 4]).as_bytes());
-                                below(&terms[i..], &seek)
+                                run_by(to - i, |k| get(i + k) < seek.as_slice())
                             }
                         };
                     }
@@ -4114,14 +4117,7 @@ impl<'a> ShardCtx<'a> {
                 tfs.push(st.seg.text_field(f, &self.index.analyzers)?);
             }
             let dicts = tfs.iter().map(|tf| tf.terms()).collect::<EsResult<Vec<_>>>()?;
-            let terms = Self::fuzzy_terms(
-                dicts.iter().map(|d| d.as_slice()),
-                term,
-                edits,
-                prefix,
-                max,
-                transpositions,
-            );
+            let terms = Self::fuzzy_terms(dicts.iter().map(|d| &**d), term, edits, prefix, max, transpositions);
             // blended frequency: df = maximum over the selected terms
             let mut df = 0u64;
             if need {
@@ -4301,7 +4297,8 @@ impl<'a> ShardCtx<'a> {
         if f.ty.is_text() {
             let tf = st.seg.text_field(f, &self.index.analyzers)?;
             let terms = tf.terms()?;
-            let lists: Vec<&[u32]> = m.matches(&terms).map(|ti| tf.posting(ti).docs.as_slice()).collect();
+            let ids = terms.matching(m);
+            let lists: Vec<&[u32]> = ids.iter().map(|&ti| tf.posting(ti as usize).docs.as_slice()).collect();
             let mut docs = union_of_postings(&lists, st.seg.rows);
             if let Some(d) = &st.deletes {
                 docs -= &**d;
@@ -5040,17 +5037,18 @@ enum AfterDead {
     To(usize, char),
 }
 
-/// The number of leading terms of a sorted slice below `target` (an exponential search: the jump is usually
-/// short).
-fn below<S: AsRef<str>>(s: &[S], target: &[u8]) -> usize {
-    let lt = |t: &S| t.as_ref().as_bytes() < target;
-    let mut hi = 1;
-    while hi <= s.len() && lt(&s[hi - 1]) {
-        hi *= 2;
+/// The first index in `lo..hi` for which `pred` does not hold, when it holds for a run from `lo` on.
+fn partition(lo: usize, hi: usize, pred: impl Fn(usize) -> bool) -> usize {
+    let (mut a, mut b) = (lo, hi);
+    while a < b {
+        let m = a + (b - a) / 2;
+        if pred(m) {
+            a = m + 1;
+        } else {
+            b = m;
+        }
     }
-    let lo = hi / 2;
-    let hi = hi.min(s.len());
-    lo + s[lo..hi].partition_point(lt)
+    a
 }
 
 /// A walk over the sorted terms of a dictionary that tells which are within an edit budget of a query, keeping
@@ -5598,7 +5596,8 @@ pub fn highlight_terms(q: &Q, field: &str, ctx: &ShardCtx<'_>, out: &mut Vec<Str
                 for st in &ctx.snap.segs {
                     let tf = st.seg.text_field(fd, &ctx.index.analyzers)?;
                     let terms = tf.terms()?;
-                    out.extend(matcher.matches(&terms).take(1024).map(|i| terms[i].clone()));
+                    let ids = terms.matching(matcher).into_iter().take(1024);
+                    out.extend(ids.map(|i| terms.get(i as usize).to_string()));
                 }
             }
         }

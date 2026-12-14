@@ -48,7 +48,7 @@ pub struct TermMatcher {
     /// terms are lower-cased before matching (the pattern already is)
     fold: bool,
     /// a literal every matching term holds, to look for over many terms at once ([`TermMatcher::codes`])
-    need: Option<Need>,
+    need: Option<Box<Need>>,
 }
 
 /// A literal every matching term of a wildcard pattern holds, searched for over the packed bytes of a
@@ -79,7 +79,7 @@ const ODD: [&str; 2] = ["\u{130}", "\u{212a}"];
 
 impl Need {
     /// The literal of a wildcard pattern to search for (`None`: none worth it).
-    fn of(toks: &[Tok], fold: bool) -> Option<Need> {
+    fn of(toks: &[Tok], fold: bool) -> Option<Box<Need>> {
         let ascii_run = |l: &[u8]| -> Vec<u8> {
             // (under folding only ASCII text has its letters where the term has them)
             l.split(|b| !b.is_ascii())
@@ -118,12 +118,12 @@ impl Need {
             return None;
         }
         let finder = |l: &[u8]| memchr::memmem::Finder::new(l).into_owned();
-        Some(Need {
+        Some(Box::new(Need {
             len: lit.len(),
             find: finder(&lit),
             shape,
             odd: fold.then(|| ODD.map(|c| finder(c.as_bytes()))),
-        })
+        }))
     }
 }
 
@@ -626,9 +626,25 @@ pub(crate) fn run_len<S: AsRef<str>>(s: &[S], p: &[u8]) -> usize {
     run_by(s.len(), |i| s[i].as_ref().as_bytes().starts_with(p))
 }
 
+/// Sorted terms read by number: the dictionary of a segment, as a slice of strings or packed.
+pub trait SortedTerms {
+    fn len(&self) -> usize;
+    fn get(&self, i: usize) -> &str;
+}
+
+impl<S: AsRef<str>> SortedTerms for [S] {
+    fn len(&self) -> usize {
+        <[S]>::len(self)
+    }
+    #[inline]
+    fn get(&self, i: usize) -> &str {
+        self[i].as_ref()
+    }
+}
+
 /// The number of leading indexes below `n` for which `starts` holds, when it holds for a run from 0 on (an
 /// exponential search).
-fn run_by(n: usize, starts: impl Fn(usize) -> bool) -> usize {
+pub(crate) fn run_by(n: usize, starts: impl Fn(usize) -> bool) -> usize {
     let mut hi = 1;
     while hi <= n && starts(hi - 1) {
         hi *= 2;
