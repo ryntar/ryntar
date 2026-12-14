@@ -2786,6 +2786,9 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
         // no document has given the field its dimensions yet
         return Ok(out);
     }
+    // (stage timers read the clock only when the request is traced; the segments' jobs run on pool threads)
+    let trace = crate::obs::current();
+    let t_shard = crate::obs::clock(&trace);
     let qv = QueryVec::new(spec, &q.vector).map_err(query_error)?;
     let now = now_secs();
     if LAST_KNN.load(std::sync::atomic::Ordering::Relaxed) != now {
@@ -2833,6 +2836,7 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
         };
         Ok((Some(col), graph))
     };
+    let t_load = crate::obs::clock(&trace);
     // (vectors still to be read from their files — the first search of the segments — are read side by side)
     let loaded: Vec<(Option<Arc<VecCol>>, Option<Arc<VecGraph>>)> =
         match segs.len() > 1 && !segs.iter().all(|st| st.seg.vector_col_cached(f.col)) {
@@ -2842,6 +2846,7 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
             }
             false => segs.iter().map(load).collect::<EsResult<_>>()?,
         };
+    crate::obs::stage(&trace, 2, "knn.load", t_load, || json!({"segments": segs.len()}));
     // one segment searched for `ef` candidates: its best scored exactly, or — searched on int8 vectors — its
     // candidates by their approximate similarities (comparable across segments), scored after all segments
     let one = |si: usize, ef: usize, floor: Option<&hnsw::Floor>| -> EsResult<Part> {
@@ -2853,6 +2858,7 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
                 exact: Vec::new(),
             });
         };
+        let t_filter = crate::obs::clock(&trace);
         let mut allowed: Option<RoaringBitmap> = None;
         for fq in &q.filter {
             let docs = crate::exec::filter_docs(ctx, fq, st)?;
@@ -2871,6 +2877,10 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
                 }
             });
         }
+        if !q.filter.is_empty() || st.deletes.is_some() {
+            crate::obs::stage(&trace, 2, "knn.filter", t_filter, || json!({"seg": si}));
+        }
+        let t_search = crate::obs::clock(&trace);
         let mut top = TopK {
             k,
             heap: std::collections::BinaryHeap::with_capacity(k.min(1 << 16) + 1),
@@ -2916,10 +2926,17 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
         if let Some(Ok(mut counts)) = q.scored.as_ref().map(|c| c.lock()) {
             *counts.entry(Arc::as_ptr(&st.seg) as usize).or_default() += scored;
         }
+        crate::obs::stage(&trace, 2, "knn.search", t_search, || {
+            json!({"seg": si, "ef": ef, "scored": scored, "graph": cands.is_some()})
+        });
+        let t_exact = crate::obs::clock(&trace);
         let exact = match (&cands, quantized) {
             (Some(c), true) => exact_scores(&col, spec, sim, &qv, c),
             _ => Vec::new(),
         };
+        if quantized {
+            crate::obs::stage(&trace, 2, "knn.rescore", t_exact, || json!({"seg": si}));
+        }
         Ok(Part {
             best: top.heap.into_vec(),
             cands,
@@ -3004,6 +3021,7 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
         })
         .map(|((i, _), _)| (*i, ef))
         .collect();
+    let again_n = again.len();
     if !again.is_empty() {
         floor.raise(bar);
         for (i, p) in run(&again, &floor) {
@@ -3012,6 +3030,7 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
             }
         }
     }
+    let t_select = crate::obs::clock(&trace);
     parts.sort_by_key(|p| p.0);
     let mut top = TopK {
         k,
@@ -3050,6 +3069,10 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
         out.segs[w.seg].0.push(w.row);
         out.segs[w.seg].1.push(w.score);
     }
+    crate::obs::stage(&trace, 2, "knn.select", t_select, || J::Null);
+    crate::obs::stage(&trace, 1, "knn.shard", t_shard, || {
+        json!({"segments": segs.len(), "again": again_n})
+    });
     Ok(out)
 }
 
@@ -3288,7 +3311,10 @@ pub fn search(
         first.profile = req.profile;
         first.deadline = req.deadline;
         first.indices_boost = req.indices_boost.clone();
+        let trace = crate::obs::current();
+        let t_first = crate::obs::clock(&trace);
         let (first_out, nearest) = crate::search::search_with(exec, &first, pool, allow_partial)?;
+        crate::obs::stage(&trace, 1, "knn.first_pass", t_first, || json!({"hits": nearest.len()}));
         if let Some(scored) = scored {
             profiles.push((clause.clone(), first_out, scored));
         }
@@ -3333,7 +3359,10 @@ pub fn search(
             boost: 1.0,
         }
     };
+    let trace = crate::obs::current();
+    let t_second = crate::obs::clock(&trace);
     let (mut out, page) = crate::search::search_with(exec, &second, pool, allow_partial)?;
+    crate::obs::stage(&trace, 1, "knn.second_pass", t_second, || json!({"hits": page.len()}));
     if let Some(shards) = out.pointer_mut("/profile/shards").and_then(|s| s.as_array_mut()) {
         for (i, shard) in shards.iter_mut().enumerate() {
             let clauses: Vec<J> = profiles
