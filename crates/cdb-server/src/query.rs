@@ -4027,9 +4027,9 @@ impl<'a> ShardCtx<'a> {
         let q: Vec<char> = term.chars().collect();
         let pre: String = q.iter().take(prefix).collect();
         if q.len() < 64 && edits <= BitWalk::MAX {
-            Self::fuzzy_walk(dicts, BitWalk::new(&q, edits, transpositions), &q, &pre, max)
+            Self::fuzzy_walk(dicts, BitWalk::new(&q, edits, transpositions), term, edits, &pre, max)
         } else {
-            Self::fuzzy_walk(dicts, EditWalk::new(&q, edits, transpositions), &q, &pre, max)
+            Self::fuzzy_walk(dicts, EditWalk::new(&q, edits, transpositions), term, edits, &pre, max)
         }
     }
 
@@ -4037,13 +4037,25 @@ impl<'a> ShardCtx<'a> {
     fn fuzzy_walk<'d, D: crate::multiterm::SortedTerms + ?Sized + 'd, W: TermWalk>(
         dicts: impl Iterator<Item = &'d D>,
         mut walk: W,
-        q: &[char],
+        term: &str,
+        edits: u32,
         pre: &str,
         max: usize,
     ) -> Vec<(String, f32)> {
         use crate::multiterm::run_by;
         let pre = pre.as_bytes();
+        let len = term.chars().count();
         let mut found: HashMap<String, f32> = HashMap::new();
+        let mut add = |t: &str, ed: u32, chars: usize| {
+            if !found.contains_key(t) {
+                let b = if ed == 0 {
+                    1.0
+                } else {
+                    1.0 - ed as f32 / chars.min(len) as f32
+                };
+                found.insert(t.to_string(), b);
+            }
+        };
         let mut seek: Vec<u8> = Vec::new();
         for dict in dicts {
             let n = dict.len();
@@ -4051,21 +4063,20 @@ impl<'a> ShardCtx<'a> {
             let from = partition(0, n, |i| get(i) < pre);
             let to = partition(from, n, |i| get(i).starts_with(pre));
             walk.reset();
+            let by_letters = dict.near(from..to, term, edits, &mut |_, t| {
+                if let Step::Match(ed, chars) = walk.feed(t) {
+                    add(t, ed, chars);
+                }
+            });
+            if by_letters {
+                continue;
+            }
             let mut i = from;
             while i < to {
                 let t = dict.get(i);
                 i += 1;
                 match walk.feed(t) {
-                    Step::Match(ed, chars) => {
-                        if !found.contains_key(t) {
-                            let b = if ed == 0 {
-                                1.0
-                            } else {
-                                1.0 - ed as f32 / chars.min(q.len()) as f32
-                            };
-                            found.insert(t.to_string(), b);
-                        }
-                    }
+                    Step::Match(ed, chars) => add(t, ed, chars),
                     Step::Miss => {}
                     // no term starting with these bytes is within the budget: skip them all, and with them the
                     // terms whose next character after the live part is no better
@@ -5908,6 +5919,9 @@ mod fuzzy_walk_tests {
                             usize::MAX,
                             trans,
                         );
+                        let packed: Vec<_> = dicts.iter().map(|d| crate::text::PackedTerms::of(d)).collect();
+                        let by_letters = ShardCtx::fuzzy_terms(packed.iter(), &term, edits, prefix, usize::MAX, trans);
+                        assert_eq!(got, by_letters, "{term:?} edits {edits} prefix {prefix} trans {trans}");
                         let want = reference(&dicts, &term, edits, prefix, trans);
                         assert_eq!(
                             got.len(),
@@ -5959,6 +5973,9 @@ mod fuzzy_walk_tests {
                         ShardCtx::fuzzy_terms(dicts.iter().map(|d| d.as_slice()), &term, edits, 0, usize::MAX, trans);
                     let want = reference(&dicts, &term, edits, 0, trans);
                     assert_eq!(got, want, "{term:?} edits {edits} trans {trans}");
+                    let packed = [crate::text::PackedTerms::of(&dicts[0])];
+                    let by_letters = ShardCtx::fuzzy_terms(packed.iter(), &term, edits, 0, usize::MAX, trans);
+                    assert_eq!(by_letters, want, "{term:?} edits {edits} trans {trans}");
                 }
             }
         }

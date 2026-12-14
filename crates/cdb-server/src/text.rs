@@ -1099,15 +1099,51 @@ pub struct PackedTerms {
     /// the chunk being filled
     open: cdb_format::StrVec,
     n: usize,
+    /// the characters of every term as a set ([`letters`]), for a fuzzy search over the whole dictionary
+    letters: Vec<u32>,
+}
+
+/// The characters of a text as a set of 32 classes: the low five bits of a character, which tells the letters of
+/// an alphabet apart (Latin, Cyrillic and Greek lie in runs of at most 32). One edit changes the characters of a
+/// text by at most one added and one removed, a transposition by none, and so the classes.
+pub fn letters(t: &str) -> u32 {
+    if t.is_ascii() {
+        t.bytes().fold(0, |m, b| m | 1 << (b & 31))
+    } else {
+        t.chars().fold(0, |m, c| m | 1 << (c as u32 & 31))
+    }
+}
+
+/// `flags[i]`: whether the sets `sets[i]` and `q` each hold at most `D` classes the other does not.
+#[inline]
+fn close_sets<const D: usize>(sets: &[u32], q: u32, flags: &mut [u8]) {
+    for (f, &t) in flags.iter_mut().zip(sets) {
+        let (mut more, mut less) = (t & !q, q & !t);
+        for _ in 0..D {
+            more &= more.wrapping_sub(1);
+            less &= less.wrapping_sub(1);
+        }
+        *f = ((more | less) == 0) as u8;
+    }
 }
 
 impl PackedTerms {
     /// Terms per chunk.
     pub const CHUNK: usize = 1024;
 
+    /// The given sorted terms, packed.
+    #[cfg(test)]
+    pub fn of(terms: &[String]) -> PackedTerms {
+        let mut p = PackedTerms::default();
+        terms.iter().for_each(|t| p.push(t));
+        p.finish();
+        p
+    }
+
     /// Adds the next term in dictionary order.
     fn push(&mut self, t: &str) {
         self.open.push(t.as_bytes());
+        self.letters.push(letters(t));
         self.n += 1;
         if self.open.len() == Self::CHUNK {
             self.seal();
@@ -1129,6 +1165,7 @@ impl PackedTerms {
         }
         self.open = cdb_format::StrVec::default();
         self.chunks.shrink_to_fit();
+        self.letters.shrink_to_fit();
     }
 
     /// The `i`-th term.
@@ -1162,7 +1199,7 @@ impl PackedTerms {
     }
 
     fn heap_bytes(&self) -> usize {
-        self.chunks.iter().map(|c| c.heap_bytes() + 64).sum::<usize>() + 64
+        self.chunks.iter().map(|c| c.heap_bytes() + 64).sum::<usize>() + self.letters.capacity() * 4 + 64
     }
 }
 
@@ -1173,6 +1210,38 @@ impl crate::multiterm::SortedTerms for PackedTerms {
     #[inline]
     fn get(&self, i: usize) -> &str {
         PackedTerms::get(self, i)
+    }
+
+    fn near(&self, range: std::ops::Range<usize>, q: &str, edits: u32, hit: &mut dyn FnMut(usize, &str)) -> bool {
+        let scan = match edits {
+            1 => close_sets::<1>,
+            2 => close_sets::<2>,
+            _ => return false,
+        };
+        let set = letters(q);
+        // (a term has at least as many bytes as characters, and at most four for each)
+        let chars = q.chars().count();
+        let bytes = chars.saturating_sub(edits as usize)..=4 * (chars + edits as usize);
+        let mut flags = [0u8; 1024];
+        let mut at = range.start;
+        while at < range.end {
+            let n = (range.end - at).min(flags.len());
+            scan(&self.letters[at..at + n], set, &mut flags[..n]);
+            for (k, eight) in flags[..n].chunks(8).enumerate() {
+                if eight.iter().fold(0, |x, f| x | f) == 0 {
+                    continue;
+                }
+                for (j, _) in eight.iter().enumerate().filter(|(_, f)| **f != 0) {
+                    let i = at + k * 8 + j;
+                    let t = PackedTerms::get(self, i);
+                    if bytes.contains(&t.len()) {
+                        hit(i, t);
+                    }
+                }
+            }
+            at += n;
+        }
+        true
     }
 }
 

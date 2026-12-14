@@ -660,6 +660,12 @@ pub(crate) fn run_len<S: AsRef<str>>(s: &[S], p: &[u8]) -> usize {
 pub trait SortedTerms {
     fn len(&self) -> usize;
     fn get(&self, i: usize) -> &str;
+
+    /// Calls `hit` for every term of `range` that may be within `edits` edits of `q` (a superset, in order), when
+    /// the dictionary can tell without reading the terms; `false`: it cannot, and nothing was called.
+    fn near(&self, _range: std::ops::Range<usize>, _q: &str, _edits: u32, _hit: &mut dyn FnMut(usize, &str)) -> bool {
+        false
+    }
 }
 
 impl<S: AsRef<str>> SortedTerms for [S] {
