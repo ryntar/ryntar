@@ -233,6 +233,8 @@ pub fn slowlog(
     }
     cdb_common::metrics::METRICS.slow_queries_total.inc();
     count("slow_requests_total", &[("endpoint", endpoint)], 1);
+    // (a repository definition may hold credentials someone put there by mistake: it is refused, and not logged)
+    let body = if endpoint == "snapshot" { &[][..] } else { body };
     let src = String::from_utf8_lossy(&body[..body.len().min(4096)]).to_string();
     let stages: Vec<J> = trace
         .map(|t| {

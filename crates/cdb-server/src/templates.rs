@@ -140,6 +140,31 @@ fn layer(settings: &mut Map<String, J>, mappings: &mut J, aliases: &mut J, part:
     }
 }
 
+/// An answer of [`Templates::get`] with the settings as dotted names (`flat_settings=true`).
+pub fn flat(kind: Kind, mut answer: J) -> J {
+    let part = |t: &mut J| {
+        if let Some(s) = t.get_mut("settings").filter(|s| s.is_object()) {
+            let mut out = BTreeMap::new();
+            for (k, v) in flat_settings(s) {
+                crate::mapping::dotted(&k, &v, &mut out);
+            }
+            *s = J::Object(out.into_iter().collect());
+        }
+    };
+    let (list, body) = match kind {
+        Kind::Index => ("index_templates", "index_template"),
+        Kind::Component => ("component_templates", "component_template"),
+        Kind::Legacy => {
+            answer.as_object_mut().into_iter().flatten().for_each(|(_, t)| part(t));
+            return answer;
+        }
+    };
+    for t in answer[list].as_array_mut().into_iter().flatten() {
+        part(&mut t[body]["template"]);
+    }
+    answer
+}
+
 impl Templates {
     fn map(&self, kind: Kind) -> &BTreeMap<String, J> {
         match kind {

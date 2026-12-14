@@ -51,6 +51,37 @@ probes use. `/_prometheus/metrics` requires the `read` role when credentials are
 true). `RYNTAR_DESTRUCTIVE_REQUIRES_NAME=false` (Helm: `destructiveRequiresName: false`) restores deletion by
 pattern.
 
+## Snapshot repositories
+
+A client that may register repositories (role `admin`) makes the server read and write files and call other hosts,
+so where it may do that is set by the operator:
+
+* `fs`: only below the directories of `--path-repo` / `RYNTAR_PATH_REPO` (comma-separated). None by default.
+* `gcs`: only Google's endpoint and those of `--gcs-endpoints` / `RYNTAR_GCS_ENDPOINTS`.
+* `s3`: only Amazon's endpoints, the endpoint the operator gave to the client (below) and those of
+  `--s3-endpoints` / `RYNTAR_S3_ENDPOINTS` (`https://host:port`, comma-separated). HTTPS certificates are checked
+  against the built-in list of authorities; `http://` works for endpoints listed by the operator.
+
+**S3 credentials** come from the environment of the server or from files, per client name (the `client` setting of a
+repository, `default` if there is none). Every node of a cluster needs them.
+
+| variable | |
+|---|---|
+| `RYNTAR_S3_CLIENT_<NAME>_ACCESS_KEY`, `..._SECRET_KEY`, `..._SESSION_TOKEN` | the credentials; with `_FILE` appended the variable names a file that holds the value (a mounted secret; read again within a minute after a change) |
+| `RYNTAR_S3_CLIENT_<NAME>_ENDPOINT`, `..._REGION`, `..._PATH_STYLE_ACCESS` | where the client connects; a repository may say otherwise within the limits above |
+| `RYNTAR_S3_CLIENT_<NAME>_READ_TIMEOUT`, `..._MAX_RETRIES` | how long to wait for an answer, how often to repeat a request |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION` | used for the client `default` when it has none of its own |
+
+`<NAME>` is the client name in upper case with `-` as `_`. Credentials in repository settings (`access_key`,
+`secret_key` and the like) are refused, because settings are returned to every client and stored in the cluster
+state. Credentials are not logged and not part of any answer; requests are signed (Signature Version 4), the secret
+itself is never sent. Bodies of `_snapshot` requests do not go into the slow log.
+
+What a repository contains is treated as untrusted on restore: names, counts and sizes are checked before anything
+is written, and every file against the CRC-32 recorded when it was copied. That finds damage, not forgery: whoever
+can write into the repository can change what a restore brings back. Files are stored as they are, without
+encryption by ryntar (`server_side_encryption` asks S3 to encrypt them).
+
 ## Resource limits that double as protection
 
 | Limit | Default | Elasticsearch counterpart |

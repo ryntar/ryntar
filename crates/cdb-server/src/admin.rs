@@ -654,13 +654,24 @@ pub fn cluster_settings_put(srv: &Server, req: &Request) -> EsResult<Response> {
             }
         }
         srv.meta_put("cluster_settings", section, J::Object(current))?;
-        out[section] = nest(&J::Object(applied));
+        let applied = J::Object(applied);
+        out[section] = if req.flag("flat_settings") {
+            applied
+        } else {
+            nest(&applied)
+        };
     }
     ok(out)
 }
 
 /// `GET /_cluster/state[/{metrics}[/{indices}]]` of a single node.
-pub fn cluster_state(srv: &Server, metrics: Option<&str>, expr: Option<&str>) -> EsResult<Response> {
+pub fn cluster_state(
+    srv: &Server,
+    req: &Request,
+    metrics: Option<&str>,
+    expr: Option<&str>,
+) -> EsResult<Response> {
+    let flat = req.flag("flat_settings");
     let cat = srv.cat();
     let list = cat.resolve(expr.unwrap_or("_all"), true)?;
     let node = crate::obs::node_id();
@@ -690,7 +701,7 @@ pub fn cluster_state(srv: &Server, metrics: Option<&str>, expr: Option<&str>) ->
                 .filter(|(_, m)| m.contains_key(&i.name))
                 .map(|(a, _)| a)
                 .collect();
-            let settings = i.settings.read().map(|s| s.to_json(&i.name)).unwrap_or(J::Null);
+            let settings = i.settings.read().map(|s| s.shown(&i.name, flat)).unwrap_or(J::Null);
             indices.insert(
                 i.name.clone(),
                 json!({
@@ -826,7 +837,11 @@ pub fn cluster_stats(srv: &Server) -> EsResult<Response> {
 }
 
 /// `GET /_nodes[/...]`: description of this node.
-pub fn nodes_info(srv: &Server) -> EsResult<Response> {
+pub fn nodes_info(srv: &Server, req: &Request) -> EsResult<Response> {
+    let mut settings = json!({"cluster.name": srv.conf.cluster_name, "node.name": srv.conf.node_name});
+    if !req.flag("flat_settings") {
+        settings = nest(&settings);
+    }
     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
     ok(json!({
         "_nodes": {"total": 1, "successful": 1, "failed": 0},
@@ -835,7 +850,7 @@ pub fn nodes_info(srv: &Server) -> EsResult<Response> {
             "name": srv.conf.node_name, "transport_address": "127.0.0.1:9300", "host": "127.0.0.1", "ip": "127.0.0.1",
             "version": srv.conf.version, "build_flavor": "default", "build_type": "ryntar", "build_hash": "ryntar",
             "roles": ROLES, "attributes": {},
-            "settings": {"cluster": {"name": srv.conf.cluster_name}, "node": {"name": srv.conf.node_name}},
+            "settings": settings,
             "os": {"name": std::env::consts::OS, "arch": std::env::consts::ARCH, "available_processors": cpus, "allocated_processors": cpus},
             "process": {"id": std::process::id(), "mlockall": false},
             "jvm": {"pid": std::process::id(), "version": "n/a", "vm_name": "none (native)", "start_time_in_millis": STARTED.1 as u64, "mem": {"heap_max_in_bytes": srv.budget.limit()}},
@@ -1010,14 +1025,19 @@ fn sort_rows(req: &Request, cols: &[&str], rows: &mut [Vec<String>]) {
     });
 }
 
-fn table(req: &Request, cols: &[&str], mut rows: Vec<Vec<String>>) -> EsResult<Response> {
+fn table(req: &Request, cols: &[&str], rows: Vec<Vec<String>>) -> EsResult<Response> {
+    aligned(req, cols, cols.len(), rows)
+}
+
+/// A table whose columns from `right` on are aligned to the right.
+fn aligned(req: &Request, cols: &[&str], right: usize, mut rows: Vec<Vec<String>>) -> EsResult<Response> {
     if req.flag("help") {
         let width = cols.iter().map(|c| c.len()).max().unwrap_or(0);
         let text: String = cols.iter().map(|c| format!("{c:<width$} | | {c}\n")).collect();
         return Ok(Response::text(200, text));
     }
     sort_rows(req, cols, &mut rows);
-    Server::cat_table(req, cols, rows)
+    Server::cat_aligned(req, cols, right, rows)
 }
 
 /// `GET /_cat` and the `_cat/*` tables that describe a single node.
@@ -1173,8 +1193,8 @@ pub fn cat(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> {
             vec![],
         ),
         ["fielddata"] | ["fielddata", _] => table(req, &["id", "host", "ip", "node", "field", "size"], vec![]),
-        ["repositories"] => table(req, &["id", "type"], vec![]),
-        ["snapshots"] | ["snapshots", _] => table(
+        ["repositories"] => aligned(req, &["id", "type"], 1, crate::snapshot::cat_repositories(srv)),
+        ["snapshots"] | ["snapshots", _] => aligned(
             req,
             &[
                 "id",
@@ -1190,7 +1210,8 @@ pub fn cat(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> {
                 "failed_shards",
                 "total_shards",
             ],
-            vec![],
+            2,
+            crate::snapshot::cat_snapshots(srv, req, parts.get(1).copied().unwrap_or("_all"))?,
         ),
         ["thread_pool"] | ["thread_pool", _] => table(
             req,

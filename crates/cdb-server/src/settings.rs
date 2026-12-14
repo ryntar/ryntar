@@ -70,6 +70,9 @@ pub struct Config {
     pub path_repo: Vec<String>,
     /// Storage endpoints besides Google's that snapshot repositories may name. Default: none.
     pub gcs_endpoints: Vec<String>,
+    /// Endpoints of S3-compatible services that snapshot repositories of the type `s3` may name, besides those of
+    /// Amazon. Default: none. (Credentials come from the environment: `RYNTAR_S3_CLIENT_*`.)
+    pub s3_endpoints: Vec<String>,
     /// Requests that take at least this many milliseconds are written to the slow log (JSON lines on stderr).
     /// Default: off.
     pub slowlog_ms: Option<u64>,
@@ -117,6 +120,7 @@ impl Default for Config {
             cluster_secret: None,
             path_repo: Vec::new(),
             gcs_endpoints: Vec::new(),
+            s3_endpoints: Vec::new(),
             slowlog_ms: None,
             otlp_endpoint: None,
             trace_sample: 0.0,
@@ -329,6 +333,7 @@ impl Config {
             cluster_secret,
             path_repo: list("path-repo", "RYNTAR_PATH_REPO"),
             gcs_endpoints: list("gcs-endpoints", "RYNTAR_GCS_ENDPOINTS"),
+            s3_endpoints: list("s3-endpoints", "RYNTAR_S3_ENDPOINTS"),
             slowlog_ms: get("slowlog-ms", "RYNTAR_SLOWLOG_MS", "").parse().ok(),
             otlp_endpoint: Some(get(
                 "otlp-endpoint",

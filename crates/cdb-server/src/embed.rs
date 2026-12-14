@@ -2,7 +2,10 @@
 use crate::auth::{self, Credential, Role};
 use crate::routes::{self, Database, Found, Request, Response, Route, Routes};
 use crate::settings::{check_cluster_secret, hostname, Config, Error, Memory};
-use crate::{api, cluster, http, ilmrun, index, merge_policy, objstore, obs, search, tasks, util, vectors, ES_VERSION};
+use crate::{
+    api, cluster, http, ilmrun, index, merge_policy, objstore, obs, s3, search, snaprestore, snapshot, tasks,
+    util, vectors, ES_VERSION,
+};
 use cdb_common::log::{Level, Module};
 use std::collections::HashMap;
 use std::net::{SocketAddr, TcpListener};
@@ -320,7 +323,7 @@ fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> Result<JoinHandle<()>
 }
 
 /// Sleeps for `time`, or until `end` is raised; whether it is. A shutdown waits for the background threads.
-fn nap(time: Duration, end: &AtomicBool) -> bool {
+pub(crate) fn nap(time: Duration, end: &AtomicBool) -> bool {
     let until = Instant::now() + time;
     while !end.load(Ordering::Relaxed) {
         let left = until.saturating_duration_since(Instant::now());
@@ -336,9 +339,9 @@ fn nap(time: Duration, end: &AtomicBool) -> bool {
 fn start(mut cfg: Config, routes: Routes, reached: &mut Slot) -> Result<Server, Error> {
     let memory = Memory::of(&cfg)?;
     init_auth(&mut cfg)?;
-    // where snapshot repositories may live (ES `path.repo`) and which storage endpoints besides Google's are
-    // trusted with repository traffic; both are empty by default
-    objstore::configure_repo_policy(&cfg.path_repo, &cfg.gcs_endpoints)
+    // where snapshot repositories may live (ES `path.repo`) and which storage endpoints besides those of
+    // Google and Amazon are trusted with repository traffic; all are empty by default
+    objstore::configure_repo_policy(&cfg.path_repo, &cfg.gcs_endpoints, &cfg.s3_endpoints)
         .map_err(|e| Error::Config(format!("repository policy: {}", e.reason)))?;
 
     // the cache pool holds the block cache and the structure cache (index::STRUCTS, capped below)
@@ -513,11 +516,14 @@ impl Server {
                 .load_catalog()
                 .map_err(|e| Error::Start(format!("load catalog: {}", e.reason)))?;
             cdb_common::log!(Module::Core, Level::Info, "catalog loaded"; indices = n as u64, ms = t0.elapsed().as_millis() as u64);
+            // files of a restore that was cut short (before the first write of the catalog)
+            if let Err(e) = snaprestore::sweep_local(&core.api) {
+                snapshot::warn("cleaning up broken-off restores failed", &e);
+            }
             let (core, quit) = (core.clone(), self.quit.clone());
             self.threads.push(spawn("catalog-saver", move || {
-                let mut last = String::new();
                 while !nap(Duration::from_millis(500), &quit) {
-                    if let Err(e) = core.api.save_catalog(&mut last) {
+                    if let Err(e) = core.api.save_catalog() {
                         cdb_common::log!(Module::Core, Level::Warn, "catalog save failed"; error = e.reason.as_str());
                     }
                 }
@@ -556,6 +562,9 @@ impl Server {
         if single {
             self.background()?;
         }
+        snapshot::start(&self.core.api, self.stop.clone());
+        let (core, stop) = (self.core.clone(), self.stop.clone());
+        self.threads.push(spawn("snapshot-janitor", move || snapshot::janitor(&core.api, &stop))?);
         cdb_common::log!(Module::Core, Level::Info, "ryntar-server listening"; addr = cfg.http_addr.as_str(), version = ES_VERSION);
         let listen = |e: std::io::Error| Error::Listen(format!("listen {}: {e}", cfg.http_addr));
         let listener = TcpListener::bind(&cfg.http_addr).map_err(listen)?;
@@ -690,6 +699,7 @@ impl Server {
         self.core.closed.store(true, Ordering::SeqCst);
         settle("requests of the program", &|| self.core.calls.load(Ordering::SeqCst));
         settle("tasks", &tasks::running);
+        settle("snapshots and restores", &|| snapshot::in_flight(&self.core.api));
         self.quit.store(true, Ordering::Relaxed);
         if self.clustered {
             // (the threads of a cluster node are not joined: the process does not start another server)
@@ -713,6 +723,7 @@ impl Server {
         index::STRUCTS.reset();
         vectors::clear_fresh();
         tasks::clear();
+        s3::reset();
         http::set_gzip_pool(None);
         if let Ok(mut c) = search::REQ_CACHE.lock() {
             c.clear();
@@ -751,7 +762,7 @@ impl Core {
                 first.get_or_insert(format!("index [{}]: {}", i.name, e.reason));
             }
         }
-        if let Err(e) = self.api.save_catalog(&mut String::new()) {
+        if let Err(e) = self.api.save_catalog() {
             first.get_or_insert(format!("catalog: {}", e.reason));
         }
         first.map_or(Ok(()), Err)

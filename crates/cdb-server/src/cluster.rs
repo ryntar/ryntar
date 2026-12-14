@@ -56,7 +56,7 @@ impl Routing {
             .chain(self.replicas.iter().cloned())
             .collect()
     }
-    fn is_started(&self, n: &str) -> bool {
+    pub(crate) fn is_started(&self, n: &str) -> bool {
         self.started.iter().any(|x| x == n)
     }
 }
@@ -944,6 +944,22 @@ impl Node {
         Ok(r)
     }
 
+    /// The identifier of this run of the node.
+    pub(crate) fn incarnation(&self) -> &str {
+        &self.incarnation
+    }
+
+    /// The same internal request to every other live node: (node, answer).
+    pub(crate) fn ask_peers(&self, path: &str, body: &J) -> Vec<(String, EsResult<J>)> {
+        self.sm
+            .get()
+            .nodes
+            .iter()
+            .filter(|(id, n)| n.alive && **id != self.conf.id)
+            .map(|(id, n)| (id.clone(), self.post(&n.addr, path, body)))
+            .collect()
+    }
+
     /// Propose and wait until the local catalog applies the result.
     pub fn propose_sync(&self, cmd: J) -> EsResult<J> {
         let r = self.propose(cmd)?;
@@ -952,7 +968,7 @@ impl Node {
     }
 
     /// Acknowledgement as in ES (`acknowledged`): all live nodes have applied a state no lower than the current one.
-    fn catch_up(&self) {
+    pub(crate) fn catch_up(&self) {
         let target = self.remote_version();
         let end = Instant::now() + Duration::from_secs(10);
         while self.applied.load(Ordering::SeqCst) < target && Instant::now() < end {
@@ -1587,6 +1603,11 @@ impl Node {
             // a manifest that cannot be read: skip this round (never delete without the full reference set)
             let Ok(Some(b)) = self.store.get(m) else { return };
             let Ok(v) = serde_json::from_slice::<J>(&b) else { return };
+            // (the pin of a snapshot whose node died)
+            if crate::snapshot::dead_pin(m, &v) {
+                let _ = self.store.delete(m);
+                continue;
+            }
             for seg in v["segs"].as_array().into_iter().flatten() {
                 if let Some(b) = seg["base"].as_str() {
                     keep.insert(b.to_string());
@@ -1838,7 +1859,7 @@ impl Node {
     }
 }
 
-fn settings_for(im: &IndexMeta) -> EsResult<Settings> {
+pub(crate) fn settings_for(im: &IndexMeta) -> EsResult<Settings> {
     let mut s = Settings::parse(
         im.body.get("settings").unwrap_or(&J::Null),
         im.uuid.clone(),
@@ -2426,7 +2447,7 @@ fn body(req: &Request) -> J {
 /// Cluster mode routes. `None` — handle as on a single node.
 pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Response>> {
     if parts.first() == Some(&"_snapshot") {
-        return crate::snapshot::route(n, req, parts);
+        return crate::snapshot::route(&n.server, req, parts);
     }
     let m = req.method.as_str();
     let r = match (m, parts) {
@@ -2462,6 +2483,7 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
                 serde_json::to_vec(&json!({"ready": r})).unwrap_or_default(),
             ))
         }
+        ("POST", ["_internal", "snapshot", "verify"]) => crate::snapshot::verify_here(&body(req)).and_then(ok),
         ("POST", ["_internal", "shard", "query"]) => match n.shard_query(&body(req)) {
             Ok(r) => Ok(Response {
                 status: 200,
@@ -2734,6 +2756,7 @@ fn delete_index(n: &Node, expr: &str) -> EsResult<Response> {
     if list.is_empty() && !expr.contains('*') {
         return Err(EsError::index_not_found(expr));
     }
+    crate::snapshot::check_not_in_snapshot(&n.server, &list)?;
     for i in list {
         n.propose_sync(json!({"op": "delete_index", "name": i.name}))?;
         // objects of the deleted index in the object store — in the background (snapshots keep their own copies)

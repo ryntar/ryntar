@@ -1567,7 +1567,7 @@ pub fn flatten_settings(prefix: &str, v: &J, out: &mut BTreeMap<String, J>) {
         // no settings at all (an absent or null body)
         _ if prefix.is_empty() => {}
         _ => {
-            let key = if prefix.starts_with("index.") {
+            let key = if prefix.starts_with("index.") || prefix.starts_with("archived.") {
                 prefix.to_string()
             } else {
                 format!("index.{prefix}")
@@ -1685,35 +1685,66 @@ impl Settings {
         Ok(())
     }
 
-    pub fn to_json(&self, name: &str) -> J {
-        let mut idx: BTreeMap<String, J> = BTreeMap::new();
+    /// The settings as `GET _settings` shows them; `flat`: with dotted names (`flat_settings=true`).
+    pub fn shown(&self, name: &str, flat: bool) -> J {
+        let mut all: BTreeMap<String, J> = BTreeMap::new();
         if let J::Object(raw) = &self.raw {
             for (k, v) in raw {
-                let key = k.strip_prefix("index.").unwrap_or(k);
-                if key.is_empty() || key == "analysis" || key.starts_with("analysis.") {
+                if k == "index." || k == "index.analysis" || k.starts_with("index.analysis.") {
                     continue;
                 }
-                idx.insert(
-                    key.to_string(),
-                    match v {
-                        J::Number(n) => J::String(n.to_string()),
-                        J::Bool(b) => J::String(b.to_string()),
-                        J::Array(a) => J::Array(a.clone()),
-                        other => other.clone(),
-                    },
-                );
+                let v = match v {
+                    J::Number(n) => J::String(n.to_string()),
+                    J::Bool(b) => J::String(b.to_string()),
+                    other => other.clone(),
+                };
+                all.insert(k.clone(), v);
             }
         }
-        idx.insert("number_of_shards".into(), J::String(self.shards.to_string()));
-        idx.insert("number_of_replicas".into(), J::String(self.replicas.to_string()));
-        idx.insert("provided_name".into(), J::String(name.into()));
-        idx.insert("creation_date".into(), J::String(self.creation.clone()));
-        idx.insert("uuid".into(), J::String(self.uuid.clone()));
-        idx.insert("version".into(), json!({"created": crate::VERSION_ID}));
+        let mut put = |k: &str, v: &str| all.insert(format!("index.{k}"), J::String(v.into()));
+        put("number_of_shards", &self.shards.to_string());
+        put("number_of_replicas", &self.replicas.to_string());
+        put("creation_date", &self.creation);
+        put("uuid", &self.uuid);
+        put("version.created", crate::VERSION_ID);
+        // (a restored index keeps the name it was created with)
+        all.entry("index.provided_name".into())
+            .or_insert_with(|| J::String(name.into()));
+        // (what Elasticsearch gives every new index; here there is one tier only)
+        let tier = if name.starts_with(".ds-") {
+            "data_hot"
+        } else {
+            "data_content"
+        };
+        all.entry("index.routing.allocation.include._tier_preference".into())
+            .or_insert_with(|| tier.into());
         if !self.analysis.is_null() {
-            idx.insert("analysis".into(), self.analysis.clone());
+            all.insert("index.analysis".into(), self.analysis.clone());
         }
-        json!({ "index": nest_settings(&idx) })
+        if flat {
+            let mut out = BTreeMap::new();
+            all.iter().for_each(|(k, v)| dotted(k, v, &mut out));
+            J::Object(out.into_iter().collect())
+        } else {
+            nest_settings(&all)
+        }
+    }
+}
+
+/// A setting with its nested values as dotted names, every value a string (or a list of them).
+pub fn dotted(name: &str, v: &J, out: &mut BTreeMap<String, J>) {
+    let text = |v: &J| match v {
+        J::Number(_) | J::Bool(_) => J::String(v.to_string()),
+        _ => v.clone(),
+    };
+    match v {
+        J::Object(o) => o.iter().for_each(|(k, x)| dotted(&format!("{name}.{k}"), x, out)),
+        J::Array(a) => {
+            out.insert(name.into(), J::Array(a.iter().map(text).collect()));
+        }
+        _ => {
+            out.insert(name.into(), text(v));
+        }
     }
 }
 

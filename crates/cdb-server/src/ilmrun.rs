@@ -304,8 +304,14 @@ fn run_action(
         }
         "rollover" => rollover(srv, i, p, st),
         "delete" => {
-            srv.delete_index(&i.name)?;
-            Ok(Outcome::Deleted)
+            match srv.delete_index(&i.name) {
+                Ok(_) => Ok(Outcome::Deleted),
+                // (Elasticsearch tries again once the snapshot has finished)
+                Err(e) if e.typ == "snapshot_in_progress_exception" => {
+                    Ok(Outcome::Wait("delete", Some(json!({"message": e.reason}))))
+                }
+                Err(e) => Err(e),
+            }
         }
         other => Err(EsError::unsupported(format!("the ILM action [{other}]"))),
     }

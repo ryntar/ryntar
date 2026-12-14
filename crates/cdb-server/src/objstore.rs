@@ -1,4 +1,5 @@
-//! Object storage behind a trait: a local directory and GCS (JSON API; locally — fake-gcs-server).
+//! Object storage behind a trait: a local directory, GCS (JSON API; locally — fake-gcs-server) and S3 (`s3.rs`,
+//! snapshot repositories only).
 //! Failures: timeouts, retries with exponential backoff; errors — `EsError` 503 `storage_exception`.
 use crate::error::{EsError, EsResult};
 use std::collections::HashSet;
@@ -29,12 +30,32 @@ pub trait ObjectStore: Send + Sync {
             )
         }))
     }
-    /// Streaming write of `len` bytes from `r` (a single attempt: the stream cannot be rewound; `copy_object` retries).
+    /// Streaming write of `len` bytes from `r` (a single attempt: the stream cannot be rewound; the caller retries).
     fn put_stream(&self, name: &str, r: &mut dyn Read, len: u64) -> EsResult<()> {
         // `len` comes from the caller's metadata: never pre-allocate from it unchecked
         let mut b = Vec::with_capacity(len.min(1 << 20) as usize);
         r.read_to_end(&mut b).map_err(|e| unavailable(e.to_string()))?;
         self.put(name, &b)
+    }
+    /// The objects under a prefix with their sizes, sorted by name.
+    fn list_sized(&self, prefix: &str) -> EsResult<Vec<(String, u64)>> {
+        let mut out = Vec::new();
+        for n in self.list(prefix)? {
+            // (an object deleted since the listing is left out)
+            if let Some(size) = self.head(&n)? {
+                out.push((n, size));
+            }
+        }
+        Ok(out)
+    }
+    /// Memory one `put_stream` holds (for the memory budget).
+    fn buffer_bytes(&self) -> usize {
+        64 << 10
+    }
+    /// Frees what uploads broken off more than `older` ago left in the storage outside of any object; returns how
+    /// many there were.
+    fn sweep_abandoned(&self, _older: Duration) -> EsResult<u64> {
+        Ok(0)
     }
 }
 
@@ -80,7 +101,7 @@ pub fn validate_name(name: &str) -> EsResult<()> {
 }
 
 /// Listing prefix: complete components obey `validate_name`; the last one may be partial or empty.
-fn validate_prefix(prefix: &str) -> EsResult<()> {
+pub(crate) fn validate_prefix(prefix: &str) -> EsResult<()> {
     check_chars(prefix)?;
     let (dir, last) = prefix.rsplit_once('/').unwrap_or(("", prefix));
     if !dir.is_empty() || prefix.starts_with('/') {
@@ -106,34 +127,6 @@ impl<R: Read> Read for CrcReader<R> {
         self.len += n as u64;
         Ok(n)
     }
-}
-
-/// Copying an object between storages as a stream (memory — a buffer, not the whole file); retries with backoff.
-/// Returns (length, crc32) of the copied data; None — the source object does not exist.
-pub fn copy_object(
-    src: &dyn ObjectStore,
-    sname: &str,
-    dst: &dyn ObjectStore,
-    dname: &str,
-) -> EsResult<Option<(u64, u32)>> {
-    let mut last = None;
-    for n in 0..5u32 {
-        let Some((len, r)) = src.open(sname)? else {
-            return Ok(None);
-        };
-        let mut cr = CrcReader {
-            inner: r,
-            hasher: crc32fast::Hasher::new(),
-            len: 0,
-        };
-        match dst.put_stream(dname, &mut cr, len) {
-            Ok(()) if cr.len == len => return Ok(Some((len, cr.hasher.finalize()))),
-            Ok(()) => last = Some(unavailable(format!("short copy of {sname}: {} of {len} bytes", cr.len))),
-            Err(e) => last = Some(e),
-        }
-        std::thread::sleep(Duration::from_millis(200 << n));
-    }
-    Err(last.unwrap_or_else(|| unavailable("copy failed")))
 }
 
 /// Statistics for metrics.
@@ -404,12 +397,41 @@ impl ObjectStore for FsStore {
             Err(e) => Err(io_err(e)),
         }
     }
-    fn put_stream(&self, name: &str, r: &mut dyn Read, _len: u64) -> EsResult<()> {
+    /// The temporary files of writers that died (a live one touches its file all the time).
+    fn sweep_abandoned(&self, older: Duration) -> EsResult<u64> {
+        let mut n = 0;
+        let mut stack = vec![self.root.clone()];
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+            for e in rd.flatten() {
+                let Ok(ft) = e.file_type() else { continue };
+                if ft.is_dir() {
+                    stack.push(e.path());
+                } else if ft.is_file() && e.file_name().to_string_lossy().starts_with(TMP_PREFIX) {
+                    let age = e
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok());
+                    if age.is_some_and(|a| a > older) && std::fs::remove_file(e.path()).is_ok() {
+                        n += 1;
+                    }
+                }
+            }
+        }
+        Ok(n)
+    }
+    fn put_stream(&self, name: &str, r: &mut dyn Read, len: u64) -> EsResult<()> {
         let mut n = 0;
         self.write_with(
             name,
             &mut |f| {
                 n = std::io::copy(r, f)?;
+                if n != len {
+                    return Err(std::io::Error::other(format!(
+                        "short write of {name}: {n} of {len} bytes"
+                    )));
+                }
                 Ok(())
             },
             &publish_rename,
@@ -482,7 +504,12 @@ pub struct Endpoint {
 /// Strict endpoint parser: `http(s)://host[:port]` with an optional trailing slash. Credentials, paths, queries
 /// and fragments are rejected, and the host is compared exactly — no substring matching anywhere.
 pub fn parse_endpoint(s: &str) -> EsResult<Endpoint> {
-    let bad = |why: &str| EsError::illegal(format!("invalid gcs endpoint [{}]: {why}", s.escape_debug()));
+    parse_endpoint_of("gcs", s)
+}
+
+/// [`parse_endpoint`] for a storage service `kind` (`gcs`, `s3`), which errors name.
+pub fn parse_endpoint_of(kind: &str, s: &str) -> EsResult<Endpoint> {
+    let bad = |why: &str| EsError::illegal(format!("invalid {kind} endpoint [{}]: {why}", s.escape_debug()));
     let (scheme, rest) = s
         .split_once("://")
         .ok_or_else(|| bad("expected http(s)://host[:port]"))?;
@@ -919,6 +946,9 @@ pub struct RepoPolicy {
     pub path_repo: Vec<PathBuf>,
     /// Origins of GCS emulators allowed in repository settings, besides the real Google endpoint.
     pub gcs_endpoints: Vec<String>,
+    /// Origins of S3-compatible services allowed in repository settings, besides those of AWS and the endpoints
+    /// of the configured clients.
+    pub s3_endpoints: Vec<String>,
 }
 
 static POLICY: RwLock<Option<RepoPolicy>> = RwLock::new(None);
@@ -929,7 +959,7 @@ fn repo_err(msg: impl Into<String>) -> EsError {
     EsError::new(500, "repository_exception", msg)
 }
 
-fn build_policy(path_repo: &[String], gcs_endpoints: &[String]) -> EsResult<RepoPolicy> {
+fn build_policy(path_repo: &[String], gcs_endpoints: &[String], s3_endpoints: &[String]) -> EsResult<RepoPolicy> {
     let mut p = RepoPolicy::default();
     for r in path_repo.iter().map(|r| r.trim()).filter(|r| !r.is_empty()) {
         let r = Path::new(r);
@@ -945,13 +975,17 @@ fn build_policy(path_repo: &[String], gcs_endpoints: &[String]) -> EsResult<Repo
     for e in gcs_endpoints.iter().map(|e| e.trim()).filter(|e| !e.is_empty()) {
         p.gcs_endpoints.push(parse_endpoint(e)?.origin);
     }
+    for e in s3_endpoints.iter().map(|e| e.trim()).filter(|e| !e.is_empty()) {
+        p.s3_endpoints.push(s3_endpoint(e)?.origin);
+    }
     Ok(p)
 }
 
-/// Sets the repository policy; called once at startup from the server flags (`--path-repo`, `--gcs-endpoints`).
-/// Until it is called the policy is read from `RYNTAR_PATH_REPO` / `RYNTAR_GCS_ENDPOINTS` (comma-separated).
-pub fn configure_repo_policy(path_repo: &[String], gcs_endpoints: &[String]) -> EsResult<()> {
-    let p = build_policy(path_repo, gcs_endpoints)?;
+/// Sets the repository policy; called once at startup from the server flags (`--path-repo`, `--gcs-endpoints`,
+/// `--s3-endpoints`). Until it is called the policy is read from `RYNTAR_PATH_REPO` / `RYNTAR_GCS_ENDPOINTS` /
+/// `RYNTAR_S3_ENDPOINTS` (comma-separated).
+pub fn configure_repo_policy(path_repo: &[String], gcs_endpoints: &[String], s3_endpoints: &[String]) -> EsResult<()> {
+    let p = build_policy(path_repo, gcs_endpoints, s3_endpoints)?;
     *POLICY.write().unwrap_or_else(|p| p.into_inner()) = Some(p);
     Ok(())
 }
@@ -969,13 +1003,18 @@ fn repo_policy() -> RepoPolicy {
     // invalid environment entries are dropped one by one: a typo must not open the policy up
     let mut p = RepoPolicy::default();
     for r in env_list("RYNTAR_PATH_REPO") {
-        if let Ok(mut one) = build_policy(&[r], &[]) {
+        if let Ok(mut one) = build_policy(&[r], &[], &[]) {
             p.path_repo.append(&mut one.path_repo);
         }
     }
     for e in env_list("RYNTAR_GCS_ENDPOINTS") {
-        if let Ok(mut one) = build_policy(&[], &[e]) {
+        if let Ok(mut one) = build_policy(&[], &[e], &[]) {
             p.gcs_endpoints.append(&mut one.gcs_endpoints);
+        }
+    }
+    for e in env_list("RYNTAR_S3_ENDPOINTS") {
+        if let Ok(mut one) = build_policy(&[], &[], &[e]) {
+            p.s3_endpoints.append(&mut one.s3_endpoints);
         }
     }
     p
@@ -1018,7 +1057,198 @@ enum RepoTarget {
         bucket: String,
         prefix: String,
     },
+    S3(Box<crate::s3::Target>),
+    #[cfg(test)]
+    Test(Arc<dyn ObjectStore>),
 }
+
+/// The endpoint of an S3 service; without a scheme it is `https`, as in Elasticsearch.
+fn s3_endpoint(e: &str) -> EsResult<Endpoint> {
+    if e.contains("://") {
+        parse_endpoint_of("s3", e)
+    } else {
+        parse_endpoint_of("s3", &format!("https://{e}"))
+    }
+}
+
+/// The region of an endpoint of AWS itself (`Some(None)`: the global endpoint); `None` — another service.
+/// The name is compared as a whole: `s3[.dualstack][.region].amazonaws.com[.cn]`, over https.
+fn aws_region(origin: &str) -> Option<Option<String>> {
+    let host = origin.strip_prefix("https://")?;
+    let name = host
+        .strip_suffix(".amazonaws.com")
+        .or_else(|| host.strip_suffix(".amazonaws.com.cn"))?;
+    let mut parts: Vec<&str> = name.split('.').collect();
+    if parts.remove(0) != "s3" {
+        return None;
+    }
+    if parts.first() == Some(&"dualstack") {
+        parts.remove(0);
+    }
+    match parts.as_slice() {
+        [] => Some(None),
+        [r] => Some(Some(r.to_string())),
+        _ => None,
+    }
+}
+
+/// A setting as text: repository settings arrive as JSON strings, numbers or booleans.
+fn setting(settings: &serde_json::Value, key: &str) -> Option<String> {
+    match &settings[key] {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(s) if s.is_empty() => None,
+        serde_json::Value::String(s) => Some(s.clone()),
+        other => Some(other.to_string()),
+    }
+}
+
+fn s3_target(settings: &serde_json::Value, policy: &RepoPolicy) -> EsResult<crate::s3::Target> {
+    use crate::s3;
+    let get = |k: &str| setting(settings, k);
+    let bucket = get("bucket").ok_or_else(|| repo_err("No bucket defined for s3 repository"))?;
+    if !valid_bucket(&bucket) || bucket.len() > 63 || bucket.contains("..") {
+        return Err(repo_err(format!("invalid bucket name [{}]", bucket.escape_debug())));
+    }
+    let prefix = get("base_path").unwrap_or_default().trim_matches('/').to_string();
+    if !prefix.is_empty() {
+        validate_name(&prefix).map_err(|e| repo_err(format!("invalid base_path: {}", e.reason)))?;
+    }
+    let client = get("client").unwrap_or_else(|| "default".into());
+    if client.len() > 64
+        || !client
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(repo_err(format!("invalid client name [{}]", client.escape_debug())));
+    }
+    let conf = s3::client_conf(&client)?;
+    if conf.creds.is_none() {
+        return Err(repo_err(s3::no_credentials(&client)));
+    }
+    let own = match &conf.endpoint {
+        Some(e) => Some(s3_endpoint(e).map_err(|e| repo_err(e.reason))?.origin),
+        None => None,
+    };
+    let origin = match get("endpoint") {
+        Some(e) => {
+            let origin = s3_endpoint(&e).map_err(|e| repo_err(e.reason))?.origin;
+            if own.as_ref() != Some(&origin) && !policy.s3_endpoints.contains(&origin) && aws_region(&origin).is_none()
+            {
+                return Err(repo_err(format!(
+                    "endpoint [{origin}] is not allowed: only the endpoints of Amazon S3, the endpoint of the client and the endpoints listed in s3.endpoints may be used"
+                )));
+            }
+            Some(origin)
+        }
+        None => own,
+    };
+    let region = get("region")
+        .or(conf.region)
+        .or_else(|| origin.as_deref().and_then(aws_region).flatten())
+        .unwrap_or_else(|| "us-east-1".into());
+    if region.len() > 64 || !region.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return Err(repo_err(format!("invalid region [{}]", region.escape_debug())));
+    }
+    let origin = origin.unwrap_or_else(|| {
+        let cn = if region.starts_with("cn-") { ".cn" } else { "" };
+        format!("https://s3.{region}.amazonaws.com{cn}")
+    });
+    let path_style = match get("path_style_access").as_deref() {
+        Some("true") => true,
+        Some("false") => false,
+        Some(v) => {
+            return Err(repo_err(format!(
+                "Failed to parse value [{}] as only [true] or [false] are allowed.",
+                v.escape_debug()
+            )))
+        }
+        // (a bucket is a host name of AWS only; a name with dots does not match the certificate)
+        None => conf
+            .path_style
+            .unwrap_or_else(|| aws_region(&origin).is_none() || bucket.contains('.')),
+    };
+    let mut put_headers = Vec::new();
+    match get("server_side_encryption").as_deref() {
+        None | Some("false") => {}
+        Some("true") => put_headers.push(("x-amz-server-side-encryption", "AES256".to_string())),
+        Some(v) => {
+            return Err(repo_err(format!(
+                "Failed to parse value [{}] as only [true] or [false] are allowed.",
+                v.escape_debug()
+            )))
+        }
+    }
+    if let Some(acl) = get("canned_acl") {
+        const ACLS: [&str; 7] = [
+            "private",
+            "public-read",
+            "public-read-write",
+            "authenticated-read",
+            "log-delivery-write",
+            "bucket-owner-read",
+            "bucket-owner-full-control",
+        ];
+        if !ACLS.contains(&acl.as_str()) {
+            return Err(repo_err(format!("cannedACL is not valid: [{}]", acl.escape_debug())));
+        }
+        put_headers.push(("x-amz-acl", acl));
+    }
+    if let Some(class) = get("storage_class") {
+        const CLASSES: [&str; 5] = [
+            "STANDARD",
+            "REDUCED_REDUNDANCY",
+            "STANDARD_IA",
+            "ONEZONE_IA",
+            "INTELLIGENT_TIERING",
+        ];
+        let class = class.to_ascii_uppercase();
+        if !CLASSES.contains(&class.as_str()) {
+            return Err(repo_err(format!(
+                "`{}` is not a known S3 Storage Class.",
+                class.escape_debug()
+            )));
+        }
+        put_headers.push(("x-amz-storage-class", class));
+    }
+    let part = match get("buffer_size") {
+        None => s3::DEFAULT_PART,
+        Some(v) => cdb_common::config::parse_size(&v)
+            .map(|n| n as usize)
+            .filter(|n| (s3::MIN_PART..=s3::MAX_PART).contains(n))
+            .ok_or_else(|| {
+                repo_err(format!(
+                    "failed to parse value [{}] for setting [buffer_size], must be >= [5mb] and <= [{}mb]",
+                    v.escape_debug(),
+                    s3::MAX_PART >> 20
+                ))
+            })?,
+    };
+    Ok(s3::Target {
+        origin,
+        region,
+        bucket,
+        prefix,
+        path_style,
+        client,
+        put_headers,
+        part,
+        read_timeout: conf.read_timeout.unwrap_or(Duration::from_secs(50)),
+        retries: conf.max_retries.unwrap_or(8),
+    })
+}
+
+/// Stores of the repository type `test`, by `location`.
+#[cfg(test)]
+pub static TEST_STORES: Mutex<Vec<(String, Arc<dyn ObjectStore>)>> = Mutex::new(Vec::new());
+
+/// The types of repositories there are.
+pub const REPO_TYPES: &[&str] = &[
+    "fs",
+    "gcs",
+    "s3",
+    #[cfg(test)]
+    "test",
+];
 
 fn resolve_repo(kind: &str, settings: &serde_json::Value, policy: &RepoPolicy) -> EsResult<RepoTarget> {
     match kind {
@@ -1029,12 +1259,12 @@ fn resolve_repo(kind: &str, settings: &serde_json::Value, policy: &RepoPolicy) -
                 .ok_or_else(|| repo_err("missing location"))?;
             let denied = || {
                 let why = if policy.path_repo.is_empty() {
-                    "because this setting is empty".to_string()
+                    " because this setting is empty"
                 } else {
-                    format!("{:?}", policy.path_repo)
+                    ""
                 };
                 repo_err(format!(
-                    "location [{loc}] doesn't match any of the locations specified by path.repo {why}"
+                    "location [{loc}] doesn't match any of the locations specified by path.repo{why}"
                 ))
             };
             let first = policy.path_repo.first().ok_or_else(denied)?;
@@ -1090,14 +1320,17 @@ fn resolve_repo(kind: &str, settings: &serde_json::Value, policy: &RepoPolicy) -
                 prefix: prefix.to_string(),
             })
         }
+        "s3" => Ok(RepoTarget::S3(Box::new(s3_target(settings, policy)?))),
+        #[cfg(test)]
+        "test" => TEST_STORES
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .find(|(n, _)| settings["location"].as_str() == Some(n))
+            .map(|(_, st)| RepoTarget::Test(st.clone()))
+            .ok_or_else(|| repo_err("no such test store")),
         other => Err(repo_err(format!("repository type [{other}] does not exist"))),
     }
-}
-
-/// Checks repository settings against the policy without touching the storage (used before the
-/// definition is written into the cluster state).
-pub fn validate_repo(kind: &str, settings: &serde_json::Value) -> EsResult<()> {
-    resolve_repo(kind, settings, &repo_policy()).map(|_| ())
 }
 
 /// Opens a client-registered snapshot repository. The policy is enforced on every open, so a definition
@@ -1110,6 +1343,9 @@ pub fn open_repo(kind: &str, settings: &serde_json::Value) -> EsResult<Arc<dyn O
             bucket,
             prefix,
         } => Arc::new(GcsStore::new(&endpoint, &bucket, &prefix)?),
+        RepoTarget::S3(t) => Arc::new(crate::s3::S3Store::new(*t)),
+        #[cfg(test)]
+        RepoTarget::Test(st) => st,
     })
 }
 
@@ -1316,7 +1552,7 @@ mod tests {
         let none = RepoPolicy::default();
         let e = resolve_repo("fs", &loc(format!("{root}/a")), &none).err().unwrap();
         assert!(e.reason.contains("because this setting is empty"), "{}", e.reason);
-        let p = build_policy(std::slice::from_ref(&root), &[]).unwrap();
+        let p = build_policy(std::slice::from_ref(&root), &[], &[]).unwrap();
         assert!(matches!(
             resolve_repo("fs", &loc(format!("{root}/a/b")), &p),
             Ok(RepoTarget::Fs(_))
@@ -1344,13 +1580,13 @@ mod tests {
         }
         assert!(resolve_repo("fs", &serde_json::json!({}), &p).is_err());
         assert!(resolve_repo("s3", &serde_json::json!({}), &p).is_err());
-        assert!(build_policy(&["relative/root".into()], &[]).is_err());
+        assert!(build_policy(&["relative/root".into()], &[], &[]).is_err());
         let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]
     fn gcs_repositories_may_only_use_allowed_endpoints() {
-        let p = build_policy(&[], &["http://fake-gcs:4443/".into()]).unwrap();
+        let p = build_policy(&[], &["http://fake-gcs:4443/".into()], &[]).unwrap();
         let repo = |e: &str| serde_json::json!({"bucket": "snapshots", "base_path": "prod", "endpoint": e});
         assert!(resolve_repo("gcs", &repo("http://fake-gcs:4443"), &p).is_ok());
         assert!(resolve_repo("gcs", &repo("https://storage.googleapis.com"), &p).is_ok());
@@ -1370,5 +1606,63 @@ mod tests {
         )
         .is_err());
         assert!(resolve_repo("gcs", &serde_json::json!({"base_path": "a"}), &p).is_err());
+    }
+
+    #[test]
+    fn s3_repositories_are_checked_against_the_policy() {
+        let creds = crate::s3::Creds::new("ak", "sk", None);
+        crate::s3::TEST_CLIENTS.lock().unwrap().extend([
+            (
+                "pol".to_string(),
+                crate::s3::ClientConf {
+                    creds: Some(creds.clone()),
+                    endpoint: Some("http://minio:9000".into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "aws".to_string(),
+                crate::s3::ClientConf {
+                    creds: Some(creds),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let p = build_policy(&[], &[], &["http://other:9000".into()]).unwrap();
+        let target = |v: serde_json::Value| s3_target(&v, &p);
+        let t = target(serde_json::json!({"bucket": "snaps", "client": "pol", "base_path": "/a/b/"})).unwrap();
+        assert_eq!(
+            (t.origin.as_str(), t.prefix.as_str(), t.region.as_str(), t.path_style),
+            ("http://minio:9000", "a/b", "us-east-1", true)
+        );
+        let t = target(serde_json::json!({"bucket": "snaps", "client": "aws", "region": "eu-west-1"})).unwrap();
+        assert_eq!(
+            (t.origin.as_str(), t.path_style),
+            ("https://s3.eu-west-1.amazonaws.com", false)
+        );
+        // the region comes from the endpoint; an endpoint without a scheme is https
+        let t =
+            target(serde_json::json!({"bucket": "snaps", "client": "aws", "endpoint": "s3.eu-north-1.amazonaws.com"}))
+                .unwrap();
+        assert_eq!(
+            (t.origin.as_str(), t.region.as_str()),
+            ("https://s3.eu-north-1.amazonaws.com", "eu-north-1")
+        );
+        target(serde_json::json!({"bucket": "snaps", "client": "aws", "endpoint": "http://other:9000"})).unwrap();
+        for bad in [
+            serde_json::json!({"client": "aws"}),
+            serde_json::json!({"bucket": "../x", "client": "aws"}),
+            serde_json::json!({"bucket": "snaps", "client": "nobody"}),
+            serde_json::json!({"bucket": "snaps", "client": "aws", "base_path": "a/../b"}),
+            serde_json::json!({"bucket": "snaps", "client": "aws", "endpoint": "http://attacker:80"}),
+            serde_json::json!({"bucket": "snaps", "client": "aws", "endpoint": "https://s3.amazonaws.com.evil.net"}),
+            serde_json::json!({"bucket": "snaps", "client": "aws", "endpoint": "https://s3-evil.amazonaws.com"}),
+            serde_json::json!({"bucket": "snaps", "client": "aws", "endpoint": "http://s3.amazonaws.com"}),
+            serde_json::json!({"bucket": "snaps", "client": "aws", "buffer_size": "1mb"}),
+            serde_json::json!({"bucket": "snaps", "client": "aws", "canned_acl": "x"}),
+            serde_json::json!({"bucket": "snaps", "client": "aws", "region": "a/b"}),
+        ] {
+            assert!(target(bad.clone()).is_err(), "{bad}");
+        }
     }
 }

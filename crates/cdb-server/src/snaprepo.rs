@@ -1,0 +1,775 @@
+//! The contents of a snapshot repository and the protocol of its users. A repository is an object store
+//! (`objstore`) that several servers may use at once, and that no server locks as a whole.
+//!
+//! Objects:
+//! * `snap-<name>.json` — a snapshot. While it is made: a marker in state `IN_PROGRESS` with a heartbeat. When it
+//!   is finished: the whole description, with name, size and CRC-32 of every file (`payload`).
+//! * `blobs/<uuid>~<snapshot uuid>_<shard>_seg-<id>.<suffix>` — a segment file. The name has the uuid of the
+//!   snapshot that uploaded it, so a blob is written by one creator, once, and never replaced. (Version 1 wrote
+//!   names without `~...`; they are read the same way.)
+//! * `gc.lock`, `takeover-*`, `abort-<snapshot uuid>`, `repository.json` (the uuid of the repository).
+//!
+//! Protocol (it needs create-if-absent, and that a write is seen by every later read and listing):
+//! 1. A name is claimed by creating its marker with `put_if_absent`: two creations cannot both succeed.
+//! 2. The creator puts its marker, *then* waits until there is no `gc.lock`, *then* reads the finished snapshots
+//!    to see which blobs it can use again. Only blobs of finished snapshots are used again: what a creator that
+//!    died left behind is garbage for good.
+//! 3. The blobs of the snapshot are durable before its description replaces the marker: that one atomic write is
+//!    what makes the snapshot. A creator that dies before it leaves a marker and garbage, nothing else.
+//! 4. A deletion takes `gc.lock`, removes the descriptions, lists the blobs, and *then* reads the remaining
+//!    descriptions. A blob is deleted when none of them names it. If there is a live marker or a description that
+//!    cannot be read, nothing is deleted: the next collection does it. Whatever the interleaving of 2 and 4,
+//!    either the collector sees the marker or the creator does not see the deleted snapshot.
+//! 5. Markers and the lock carry a heartbeat. A file whose heartbeat is older than [`STALE_MS`] belongs to a dead
+//!    server and is removed by whoever wins `takeover-<hash of the file>`. A live holder checks that the file is
+//!    still its own, and gives up when it could not write its heartbeat for [`FENCE`], long before that.
+//!
+//! So the clocks of the servers must agree to within minutes, and a server must not be frozen for a quarter of
+//! an hour between its last check and the write that follows it ([`Claim::finish`] checks again afterwards).
+use crate::error::{EsError, EsResult};
+use crate::objstore::ObjectStore;
+use crate::util;
+use serde_json::{json, Value as J};
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+pub type Store = Arc<dyn ObjectStore>;
+
+/// Holders of a marker or the lock write their heartbeat this often…
+pub const HEARTBEAT: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 10_000 });
+/// …give up when none succeeded for so long…
+const FENCE: Duration = Duration::from_secs(5 * 60);
+/// …and are taken for dead by others after this.
+pub const STALE_MS: u64 = 15 * 60 * 1000;
+/// How long a snapshot creation waits for a running blob collection to finish.
+const GC_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
+pub const GC_LOCK: &str = "gc.lock";
+const REPO_FILE: &str = "repository.json";
+/// Descriptions read side by side (each is a request to the object store).
+const READERS: usize = 8;
+
+/// Who holds a marker: the data directory it belongs to, and the run of the process.
+#[derive(Clone, Default)]
+pub struct Identity {
+    pub server: String,
+    pub run: String,
+}
+
+pub fn snap_key(snap: &str) -> String {
+    format!("snap-{snap}.json")
+}
+
+pub fn blob_name(base: &str, ext: &str) -> String {
+    format!("blobs/{}.{ext}", base.replace('/', "_"))
+}
+
+/// Segment file names as they appear in manifests and snapshot payloads. They end up in object names of
+/// both the repository and the node's store, so they are validated wherever such metadata is read.
+pub fn validate_seg_file(base: &str, ext: &str) -> EsResult<()> {
+    if ext.is_empty() || ext.len() > 16 || !ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(EsError::illegal(format!(
+            "invalid segment file suffix [{}]",
+            ext.escape_debug()
+        )));
+    }
+    crate::objstore::validate_name(&format!("idx/{base}.{ext}"))
+}
+
+pub fn concurrent(r: &str, s: &str, why: &str) -> EsError {
+    EsError::new(
+        503,
+        "concurrent_snapshot_execution_exception",
+        format!("[{r}:{s}] {why}"),
+    )
+}
+
+fn heartbeat_of(v: &J) -> u64 {
+    v["heartbeat_ms"]
+        .as_u64()
+        .or_else(|| v["start_time_in_millis"].as_u64())
+        .unwrap_or(0)
+}
+
+pub fn is_stale(v: &J) -> bool {
+    (util::now_ms() as u64).saturating_sub(heartbeat_of(v)) > STALE_MS
+}
+
+pub fn in_progress(v: &J) -> bool {
+    v["state"].as_str() == Some("IN_PROGRESS")
+}
+
+// ------------------------------------------------------------------ markers and the lock
+
+struct ClaimInner {
+    st: Store,
+    key: String,
+    uuid: String,
+    doc: Mutex<J>,
+    last_ok: Mutex<Instant>,
+    lost: AtomicBool,
+    /// another server asked for the snapshot to be aborted (`abort-<uuid>`)
+    abort: AtomicBool,
+    watch_abort: bool,
+    stop: (Mutex<bool>, Condvar),
+}
+
+/// A repository file this process owns while it works (a snapshot marker or the gc lock). A thread of its own
+/// writes the heartbeat, so a long upload does not delay it. The file is removed on drop unless [`Claim::finish`]
+/// replaced it.
+pub struct Claim {
+    i: Arc<ClaimInner>,
+    beat: Option<std::thread::JoinHandle<()>>,
+    done: bool,
+}
+
+/// Removes the file of a dead holder, whose contents are `seen`. `false` — someone else does it, or the file is
+/// not that one any more.
+pub fn remove_dead(st: &dyn ObjectStore, key: &str, seen: &[u8]) -> EsResult<bool> {
+    use sha2::Digest;
+    let id = crate::s3::hex(&sha2::Sha256::digest(seen)[..12]);
+    for n in 0..1000 {
+        let name = format!("takeover-{id}-{n}.json");
+        let now = util::now_ms() as u64;
+        if st.put_if_absent(&name, json!({"heartbeat_ms": now}).to_string().as_bytes())? {
+            break;
+        }
+        // (whoever won before may have died as well)
+        let old = st.get(&name)?.and_then(|b| serde_json::from_slice::<J>(&b).ok());
+        if old.is_some_and(|v| !is_stale(&v)) {
+            return Ok(false);
+        }
+    }
+    if st.get(key)?.as_deref() != Some(seen) {
+        return Ok(false);
+    }
+    st.delete(key)?;
+    Ok(true)
+}
+
+impl Claim {
+    /// Claims `key` with create-if-absent. The file of a dead holder is replaced; a live one (or a finished
+    /// snapshot) → `None`. `doc` needs a `uuid` of its own.
+    pub fn acquire(st: &Store, key: &str, mut doc: J, me: &Identity, watch_abort: bool) -> EsResult<Option<Claim>> {
+        doc["server"] = json!(me.server);
+        doc["run"] = json!(me.run);
+        for _ in 0..3 {
+            let t = Instant::now();
+            doc["heartbeat_ms"] = json!(util::now_ms() as u64);
+            if st.put_if_absent(key, doc.to_string().as_bytes())? {
+                let i = Arc::new(ClaimInner {
+                    st: st.clone(),
+                    key: key.to_string(),
+                    uuid: doc["uuid"].as_str().unwrap_or("").to_string(),
+                    doc: Mutex::new(doc),
+                    last_ok: Mutex::new(t),
+                    lost: AtomicBool::new(false),
+                    abort: AtomicBool::new(false),
+                    watch_abort,
+                    stop: (Mutex::new(false), Condvar::new()),
+                });
+                let j = i.clone();
+                let mut claim = Claim {
+                    i,
+                    beat: None,
+                    done: false,
+                };
+                claim.beat = Some(
+                    std::thread::Builder::new()
+                        .name("snapshot-beat".into())
+                        .spawn(move || j.run())
+                        .map_err(|e| EsError::new(500, "exception", format!("cannot start a thread: {e}")))?,
+                );
+                return Ok(Some(claim));
+            }
+            let Some(b) = st.get(key)? else { continue };
+            let dead = match serde_json::from_slice::<J>(&b) {
+                Ok(v) => in_progress(&v) && is_stale(&v),
+                // writes are atomic: a description that cannot be read is damaged, and not ours to remove
+                Err(_) => key == GC_LOCK,
+            };
+            if !dead || !remove_dead(&**st, key, &b)? {
+                return Ok(None);
+            }
+        }
+        Ok(None)
+    }
+
+    /// An error when the file is not ours any more, or may not be.
+    pub fn check(&self) -> EsResult<()> {
+        let silent = self.i.last_ok.lock().unwrap_or_else(|p| p.into_inner()).elapsed();
+        if self.i.lost.load(Ordering::SeqCst) || silent > FENCE {
+            return Err(EsError::new(
+                500,
+                "repository_exception",
+                format!(
+                    "[{}] was taken over by another server, or the repository could not be written for {} s",
+                    self.i.key,
+                    silent.as_secs()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether another server asked for the snapshot to be aborted.
+    pub fn aborted(&self) -> bool {
+        self.i.abort.load(Ordering::SeqCst)
+    }
+
+    /// Changes the marker and writes it now.
+    #[cfg(test)]
+    pub fn update(&self, f: impl FnOnce(&mut J)) -> EsResult<()> {
+        f(&mut self.i.doc.lock().unwrap_or_else(|p| p.into_inner()));
+        self.i.beat()
+    }
+
+    fn halt(&mut self) {
+        *self.i.stop.0.lock().unwrap_or_else(|p| p.into_inner()) = true;
+        self.i.stop.1.notify_all();
+        if let Some(t) = self.beat.take() {
+            let _ = t.join();
+        }
+    }
+
+    /// Replaces the marker by the description of the finished snapshot. `blobs`: the blobs it names, looked for
+    /// once more when the write was so late that the marker may have been taken for dead.
+    pub fn finish(mut self, doc: &J, blobs: &HashSet<String>) -> EsResult<()> {
+        self.halt();
+        self.i.beat()?;
+        self.check()?;
+        let t = Instant::now();
+        self.i.st.put(&self.i.key, doc.to_string().as_bytes())?;
+        if t.elapsed() > FENCE {
+            let have: HashSet<String> = self.i.st.list("blobs/")?.into_iter().collect();
+            if !blobs.is_subset(&have) {
+                // (dropping the claim removes the description)
+                return Err(EsError::new(
+                    500,
+                    "repository_exception",
+                    "files of the snapshot were deleted by another server while this one was suspended",
+                ));
+            }
+        }
+        self.done = true;
+        Ok(())
+    }
+}
+
+impl ClaimInner {
+    fn run(&self) {
+        let mut stopped = self.stop.0.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            stopped = self
+                .stop
+                .1
+                .wait_timeout(stopped, HEARTBEAT)
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+            if *stopped || self.lost.load(Ordering::SeqCst) {
+                return;
+            }
+            drop(stopped);
+            // (a failure is counted by `last_ok` standing still)
+            let _ = self.beat();
+            if self.watch_abort && matches!(self.st.head(&format!("abort-{}", self.uuid)), Ok(Some(_))) {
+                self.abort.store(true, Ordering::SeqCst);
+            }
+            stopped = self.stop.0.lock().unwrap_or_else(|p| p.into_inner());
+        }
+    }
+
+    fn mine(&self) -> EsResult<bool> {
+        Ok(self
+            .st
+            .get(&self.key)?
+            .and_then(|b| serde_json::from_slice::<J>(&b).ok())
+            .is_some_and(|v| v["uuid"].as_str() == Some(self.uuid.as_str())))
+    }
+
+    fn beat(&self) -> EsResult<()> {
+        // (held over the writes: an update must not be overwritten by an older state)
+        let mut doc = self.doc.lock().unwrap_or_else(|p| p.into_inner());
+        let t = Instant::now();
+        if !self.mine()? {
+            self.lost.store(true, Ordering::SeqCst);
+            return Ok(());
+        }
+        doc["heartbeat_ms"] = json!(util::now_ms() as u64);
+        self.st.put(&self.key, doc.to_string().as_bytes())?;
+        *self.last_ok.lock().unwrap_or_else(|p| p.into_inner()) = t;
+        Ok(())
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        self.halt();
+        if self.i.watch_abort {
+            let name = format!("abort-{}", self.i.uuid);
+            if self.aborted() || matches!(self.i.st.head(&name), Ok(Some(_))) {
+                let _ = self.i.st.delete(&name);
+            }
+        }
+        if !self.done && matches!(self.i.mine(), Ok(true)) {
+            let _ = self.i.st.delete(&self.i.key);
+        }
+    }
+}
+
+/// Waits (bounded) until no live blob collection holds the repository; the lock of a dead one is removed.
+pub fn wait_no_gc(st: &dyn ObjectStore, repo: &str, snap: &str) -> EsResult<()> {
+    let end = Instant::now() + GC_WAIT;
+    loop {
+        match st.get(GC_LOCK)? {
+            None => return Ok(()),
+            Some(b) => {
+                if serde_json::from_slice::<J>(&b).map_or(true, |v| is_stale(&v)) && remove_dead(st, GC_LOCK, &b)? {
+                    return Ok(());
+                }
+            }
+        }
+        if Instant::now() >= end {
+            return Err(concurrent(
+                repo,
+                snap,
+                "cannot snapshot while a snapshot deletion is in-progress",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(if cfg!(test) { 5 } else { 200 }));
+    }
+}
+
+// ------------------------------------------------------------------ descriptions
+
+/// One description: `None` — there is none; `Err` inside — it cannot be parsed.
+pub fn read_doc(st: &dyn ObjectStore, snap: &str) -> EsResult<Option<Result<J, String>>> {
+    Ok(st
+        .get(&snap_key(snap))?
+        .map(|b| serde_json::from_slice::<J>(&b).map_err(|e| e.to_string())))
+}
+
+/// Applies `f` to every description and marker of the repository (a few at a time: they can be large) and
+/// returns the results, oldest first. Unreadable files are skipped: listing must keep working.
+pub fn read_docs<T: Send>(st: &dyn ObjectStore, f: impl Fn(J) -> Option<T> + Sync) -> EsResult<Vec<T>> {
+    let names = st.list("snap-")?;
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let out = Mutex::new(Vec::new());
+    let read = || -> EsResult<()> {
+        while let Some(name) = names.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let Some(b) = st.get(name)? else { continue };
+            match serde_json::from_slice::<J>(&b) {
+                Ok(v) => {
+                    let key = (
+                        v["start_time_in_millis"].as_u64().unwrap_or(0),
+                        v["snapshot"].as_str().unwrap_or("").to_string(),
+                    );
+                    if let Some(t) = f(v) {
+                        out.lock().unwrap_or_else(|p| p.into_inner()).push((key, t));
+                    }
+                }
+                Err(e) => {
+                    cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "unreadable snapshot file"; file = name.as_str(), error = e.to_string().as_str())
+                }
+            }
+        }
+        Ok(())
+    };
+    if names.len() < 2 {
+        read()?;
+    } else {
+        std::thread::scope(|s| {
+            let hs: Vec<_> = (0..READERS.min(names.len())).map(|_| s.spawn(read)).collect();
+            hs.into_iter().try_for_each(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(EsError::new(500, "exception", "reading the repository panicked")))
+            })
+        })?;
+    }
+    let mut v = out.into_inner().unwrap_or_else(|p| p.into_inner());
+    v.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(v.into_iter().map(|x| x.1).collect())
+}
+
+/// Blobs named by a snapshot description; `None` — it is not a well-formed finished snapshot.
+pub fn referenced(v: &J, used: &mut HashSet<String>) -> Option<()> {
+    if v["state"]
+        .as_str()
+        .is_some_and(|s| !matches!(s, "SUCCESS" | "PARTIAL" | "FAILED"))
+    {
+        return None;
+    }
+    for idx in v["payload"].as_object()?.values() {
+        for sh in idx["shards"].as_array()? {
+            for f in sh["segs"].as_array()? {
+                let base = f["base"].as_str()?;
+                for x in f["files"].as_array()? {
+                    used.insert(blob_name(base, x[0].as_str()?));
+                }
+            }
+        }
+    }
+    Some(())
+}
+
+/// What a collection did.
+#[derive(Debug, Default, PartialEq)]
+pub struct Collected {
+    pub blobs: u64,
+    pub bytes: u64,
+    /// nothing was deleted because a snapshot is being made or a description cannot be read
+    pub skipped: bool,
+}
+
+/// Deletes blobs that no snapshot names. Must be called under the gc lock. Fails closed: if any description
+/// cannot be read, or a snapshot is being created, nothing is deleted.
+fn collect_blobs(st: &dyn ObjectStore, lock: &Claim) -> EsResult<Collected> {
+    // the blobs first, the descriptions after: a blob of this list is named by a description read below, or
+    // belongs to a creator whose marker is seen below, or is garbage nobody will ever use again
+    let blobs = st.list_sized("blobs/")?;
+    let skipped = Collected {
+        skipped: true,
+        ..Default::default()
+    };
+    let mut used = HashSet::new();
+    for name in st.list("snap-")? {
+        // the file may have been deleted between list and get; every other failure aborts the collection
+        let Some(b) = st.get(&name)? else { continue };
+        let doc = serde_json::from_slice::<J>(&b).ok();
+        // the marker of a creator that died: it references nothing and would block collection forever
+        if doc.as_ref().is_some_and(|v| in_progress(v) && is_stale(v)) && remove_dead(st, &name, &b)? {
+            continue;
+        }
+        if doc.and_then(|v| referenced(&v, &mut used)).is_none() {
+            cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Info, "blob collection skipped: a snapshot is in progress or unreadable"; file = name.as_str());
+            return Ok(skipped);
+        }
+    }
+    let mut out = Collected::default();
+    for (b, size) in blobs {
+        if !used.contains(&b) {
+            lock.check()?;
+            st.delete(&b)?;
+            out.blobs += 1;
+            out.bytes += size;
+        }
+    }
+    // the leftovers of take-overs and aborts
+    for prefix in ["takeover-", "abort-"] {
+        for n in st.list(prefix)? {
+            let old = st.get(&n)?.is_none_or(|b| {
+                serde_json::from_slice::<J>(&b).map_or(true, |v| {
+                    (util::now_ms() as u64).saturating_sub(heartbeat_of(&v)) > 4 * STALE_MS
+                })
+            });
+            if old {
+                st.delete(&n)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Removes the descriptions of `snaps` and the files only they used. The names are removed one after another,
+/// then the blobs: a crash leaves the other snapshots whole, and at most garbage.
+pub fn delete_snapshots(st: &Store, repo: &str, snaps: &[String], me: &Identity) -> EsResult<Collected> {
+    let label = snaps.first().map_or("_cleanup", String::as_str);
+    let doc = json!({"state": "IN_PROGRESS", "snapshot": label, "uuid": util::uuid()});
+    // (two deletions follow each other, as in Elasticsearch, instead of one of them failing)
+    let end = Instant::now() + GC_WAIT;
+    let lock = loop {
+        if let Some(l) = Claim::acquire(st, GC_LOCK, doc.clone(), me, false)? {
+            break l;
+        }
+        if Instant::now() >= end {
+            return Err(concurrent(repo, label, "another snapshot deletion is in progress"));
+        }
+        std::thread::sleep(Duration::from_millis(if cfg!(test) { 5 } else { 200 }));
+    };
+    for s in snaps {
+        lock.check()?;
+        st.delete(&snap_key(s))?;
+    }
+    collect_blobs(&**st, &lock)
+}
+
+// ------------------------------------------------------------------ the repository itself
+
+/// The uuid of the repository, if a snapshot was ever made in it.
+pub fn repo_uuid(st: &dyn ObjectStore) -> EsResult<Option<String>> {
+    Ok(st
+        .get(REPO_FILE)?
+        .and_then(|b| serde_json::from_slice::<J>(&b).ok())
+        .and_then(|v| v["uuid"].as_str().map(String::from)))
+}
+
+/// [`repo_uuid`], given to the repository when it has none.
+pub fn ensure_repo_uuid(st: &dyn ObjectStore) -> EsResult<String> {
+    if let Some(u) = repo_uuid(st)? {
+        return Ok(u);
+    }
+    let u = util::uuid();
+    if st.put_if_absent(REPO_FILE, json!({"uuid": u}).to_string().as_bytes())? {
+        return Ok(u);
+    }
+    Ok(repo_uuid(st)?.unwrap_or(u))
+}
+
+/// Checks that the storage does what the protocol needs: it writes, reads back, lists, refuses to create what
+/// exists, and deletes. Leaves `tests-<seed>/master.dat` behind for `check_peer`, until [`end_verify`].
+pub fn verify(st: &dyn ObjectStore, seed: &str) -> EsResult<()> {
+    let name = format!("tests-{seed}/master.dat");
+    let fail = |why: &str| Err(EsError::new(500, "repository_exception", why.to_string()));
+    if !st.put_if_absent(&name, seed.as_bytes())? {
+        return fail("a new object was reported to exist");
+    }
+    if st.get(&name)?.as_deref() != Some(seed.as_bytes()) {
+        return fail("an object just written could not be read back");
+    }
+    if st.put_if_absent(&name, b"x")? || st.get(&name)?.as_deref() != Some(seed.as_bytes()) {
+        return fail(
+            "the storage does not support conditional writes (creating an object only if it does not exist), which keep two servers from damaging a repository",
+        );
+    }
+    if !st.list(&format!("tests-{seed}/"))?.contains(&name) {
+        return fail("an object just written is missing in the listing");
+    }
+    Ok(())
+}
+
+pub fn end_verify(st: &dyn ObjectStore, seed: &str) -> EsResult<()> {
+    st.delete(&format!("tests-{seed}/master.dat"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::objstore::FsStore;
+
+    fn store() -> (Store, std::path::PathBuf) {
+        let d = std::env::temp_dir().join(format!("snap-{}", util::new_id()));
+        (Arc::new(FsStore::new(&d).unwrap()), d)
+    }
+
+    fn marker() -> J {
+        json!({"state": "IN_PROGRESS", "uuid": util::uuid()})
+    }
+
+    fn acquire(st: &Store, key: &str) -> Option<Claim> {
+        Claim::acquire(st, key, marker(), &Identity::default(), true).unwrap()
+    }
+
+    fn delete(st: &Store, snap: &str) -> EsResult<Collected> {
+        delete_snapshots(st, "r", &[snap.to_string()], &Identity::default())
+    }
+
+    fn snap_doc(name: &str, base: &str) -> J {
+        json!({"snapshot": name, "state": "SUCCESS", "start_time_in_millis": 1,
+               "payload": {"i": {"shards": [{"seq": 1, "segs": [{"id": 1, "base": base, "files": [["seg", 3, 7]], "deletes": null}]}]}}})
+    }
+
+    #[test]
+    fn a_snapshot_name_is_claimed_exactly_once() {
+        let (st, d) = store();
+        let wins: Vec<Claim> = std::thread::scope(|s| {
+            let hs: Vec<_> = (0..8).map(|_| s.spawn(|| acquire(&st, "snap-x.json"))).collect();
+            hs.into_iter().filter_map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(wins.len(), 1);
+        // a finished snapshot is never replaced, however old it is, nor is a damaged one
+        st.put("snap-done.json", snap_doc("done", "u/0/seg-1").to_string().as_bytes())
+            .unwrap();
+        assert!(acquire(&st, "snap-done.json").is_none());
+        st.put("snap-bad.json", b"{ torn").unwrap();
+        assert!(acquire(&st, "snap-bad.json").is_none());
+        drop(wins);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn stale_marker_is_replaced_and_guard_removes_its_file() {
+        let (st, d) = store();
+        st.put(
+            "snap-x.json",
+            json!({"state": "IN_PROGRESS", "heartbeat_ms": 1})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+        let h = acquire(&st, "snap-x.json").expect("stale marker replaced");
+        // a live marker blocks a second claim
+        assert!(acquire(&st, "snap-x.json").is_none());
+        drop(h);
+        assert_eq!(st.head("snap-x.json").unwrap(), None);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn many_servers_take_over_one_dead_marker_once() {
+        for _ in 0..20 {
+            let (st, d) = store();
+            st.put(
+                "snap-x.json",
+                json!({"state": "IN_PROGRESS", "heartbeat_ms": 1})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap();
+            let wins: Vec<Claim> = std::thread::scope(|s| {
+                let hs: Vec<_> = (0..6).map(|_| s.spawn(|| acquire(&st, "snap-x.json"))).collect();
+                hs.into_iter().filter_map(|h| h.join().unwrap()).collect()
+            });
+            assert!(wins.len() <= 1, "{}", wins.len());
+            for w in &wins {
+                w.update(|_| {}).unwrap();
+                w.check().unwrap();
+            }
+            drop(wins);
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn a_holder_whose_marker_was_taken_cannot_finish() {
+        let (st, d) = store();
+        let a = acquire(&st, "snap-x.json").unwrap();
+        let other = json!({"state": "IN_PROGRESS", "uuid": "other", "heartbeat_ms": util::now_ms() as u64});
+        st.put("snap-x.json", other.to_string().as_bytes()).unwrap();
+        assert!(a.finish(&snap_doc("x", "u/0/seg-1"), &HashSet::new()).is_err());
+        // nor does it remove the file of the new holder
+        let v: J = serde_json::from_slice(&st.get("snap-x.json").unwrap().unwrap()).unwrap();
+        assert_eq!(v["uuid"], "other");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn the_heartbeat_runs_by_itself_and_sees_an_abort() {
+        let (st, d) = store();
+        let a = acquire(&st, "snap-x.json").unwrap();
+        let beat = |st: &Store| {
+            let v: J = serde_json::from_slice(&st.get("snap-x.json").unwrap().unwrap()).unwrap();
+            (
+                v["heartbeat_ms"].as_u64().unwrap(),
+                v["uuid"].as_str().unwrap().to_string(),
+            )
+        };
+        let (t0, uuid) = beat(&st);
+        st.put(&format!("abort-{uuid}"), b"{}").unwrap();
+        let end = Instant::now() + Duration::from_secs(10);
+        while (beat(&st).0 == t0 || !a.aborted()) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(beat(&st).0 > t0 && a.aborted());
+        drop(a);
+        assert!(st.list("").unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn collection_deletes_only_unreferenced_blobs() {
+        let (st, d) = store();
+        st.put("snap-a.json", snap_doc("a", "u/0/seg-1").to_string().as_bytes())
+            .unwrap();
+        st.put(&blob_name("u/0/seg-1", "seg"), b"abc").unwrap();
+        st.put(&blob_name("u/0/seg-2", "seg"), b"old").unwrap();
+        let c = delete(&st, "missing").unwrap();
+        assert_eq!((c.blobs, c.bytes, c.skipped), (1, 3, false));
+        assert_eq!(st.list("blobs/").unwrap(), vec![blob_name("u/0/seg-1", "seg")]);
+        assert_eq!(st.head(GC_LOCK).unwrap(), None, "the lock is released");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn collection_fails_closed_on_corrupt_or_in_progress_snapshots() {
+        for other in [
+            "{ not json".to_string(),
+            json!({"state": "IN_PROGRESS", "heartbeat_ms": util::now_ms() as u64}).to_string(),
+            json!({"snapshot": "b", "state": "SUCCESS", "payload": {"i": {"shards": "oops"}}}).to_string(),
+        ] {
+            let (st, d) = store();
+            st.put("snap-a.json", snap_doc("a", "u/0/seg-1").to_string().as_bytes())
+                .unwrap();
+            st.put("snap-b.json", other.as_bytes()).unwrap();
+            st.put(&blob_name("u/0/seg-1", "seg"), b"abc").unwrap();
+            st.put(&blob_name("u/0/seg-9", "seg"), b"zzz").unwrap();
+            assert!(delete(&st, "a").unwrap().skipped);
+            assert_eq!(st.head("snap-a.json").unwrap(), None);
+            assert_eq!(st.list("blobs/").unwrap().len(), 2, "no blob may be deleted: {other}");
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn collection_removes_markers_of_crashed_creators() {
+        let (st, d) = store();
+        st.put(
+            "snap-dead.json",
+            json!({"state": "IN_PROGRESS", "heartbeat_ms": 1})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+        st.put(&blob_name("u/0/seg-9", "seg"), b"zzz").unwrap();
+        delete(&st, "whatever").unwrap();
+        assert!(st.list("snap-").unwrap().is_empty() && st.list("blobs/").unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_running_collection_blocks_a_second_one_and_a_stale_lock_does_not() {
+        let (st, d) = store();
+        let live = acquire(&st, GC_LOCK).unwrap();
+        assert_eq!(
+            delete(&st, "a").unwrap_err().typ,
+            "concurrent_snapshot_execution_exception"
+        );
+        drop(live);
+        st.put(
+            GC_LOCK,
+            json!({"state": "IN_PROGRESS", "heartbeat_ms": 1})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+        delete(&st, "a").unwrap();
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn verification_needs_conditional_writes() {
+        struct Plain(FsStore);
+        impl ObjectStore for Plain {
+            fn put(&self, n: &str, d: &[u8]) -> EsResult<()> {
+                self.0.put(n, d)
+            }
+            fn get(&self, n: &str) -> EsResult<Option<Vec<u8>>> {
+                self.0.get(n)
+            }
+            fn list(&self, p: &str) -> EsResult<Vec<String>> {
+                self.0.list(p)
+            }
+            fn delete(&self, n: &str) -> EsResult<()> {
+                self.0.delete(n)
+            }
+            fn describe(&self) -> String {
+                String::new()
+            }
+            // a service that ignores the condition
+            fn put_if_absent(&self, n: &str, d: &[u8]) -> EsResult<bool> {
+                self.0.put(n, d).map(|()| true)
+            }
+            fn head(&self, n: &str) -> EsResult<Option<u64>> {
+                self.0.head(n)
+            }
+        }
+        let (st, d) = store();
+        verify(&*st, "a").unwrap();
+        end_verify(&*st, "a").unwrap();
+        assert!(st.list("").unwrap().is_empty());
+        let e = verify(&Plain(FsStore::new(&d).unwrap()), "b").unwrap_err();
+        assert!(e.reason.contains("conditional writes"), "{}", e.reason);
+        assert_eq!(ensure_repo_uuid(&*st).unwrap(), ensure_repo_uuid(&*st).unwrap());
+        let _ = std::fs::remove_dir_all(d);
+    }
+}

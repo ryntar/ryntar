@@ -49,6 +49,7 @@ const API_ROOTS: &[&str] = &[
     "_search_shards",
     "_segments",
     "_settings",
+    "_slm",
     "_snapshot",
     "_sql",
     "_stats",

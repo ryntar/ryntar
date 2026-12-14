@@ -75,12 +75,12 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | `_aliases` (add / remove / remove_index, atomic), `/{index}/_alias/{name}`, `GET _alias` | yes, with filters and `routing` / `index_routing` / `search_routing` |
 | custom `routing` | a document with a routing lives on the shard of its routing (Elasticsearch's murmur3 placement); `GET` / `_update` / `DELETE` take `routing`; a search `routing` (or an alias's `search_routing`) searches only the shards it leads to (`scripts/compat/dfs.txt`). Indices made by versions before 2026-12-04 place every document by `_id` and refuse search routing over several shards |
 | `search_type` | `query_then_fetch`, `dfs_query_then_fetch` (term statistics of all shards; in cluster mode a DFS phase between nodes, also for a search with a `knn` section and a query) |
-| `_cat/indices`, `_cat/aliases`, `_cat/health`, `_cat/count`, `_cat/shards`, `_cat/segments`, `_cat/nodes`, `_cat/master`, `_cat/allocation`, `_cat/templates`, `_cat/component_templates`, `_cat/recovery`, `_cat/thread_pool` and the empty tables (`plugins`, `tasks`, `pending_tasks`, `nodeattrs`, `fielddata`, `repositories`, `snapshots`); `format=json`, `h=`, `v`, `s=`, `help` | yes |
+| `_cat/indices`, `_cat/aliases`, `_cat/health`, `_cat/count`, `_cat/shards`, `_cat/segments`, `_cat/nodes`, `_cat/master`, `_cat/allocation`, `_cat/templates`, `_cat/component_templates`, `_cat/recovery`, `_cat/thread_pool`, `_cat/repositories`, `_cat/snapshots[/{repo}]` and the empty tables (`plugins`, `tasks`, `pending_tasks`, `nodeattrs`, `fielddata`); `format=json`, `h=`, `v`, `s=`, `help` | yes |
 | `_mget` (`docs` / `ids`, per-document `_source`), `/{index}/_explain/{id}`, `_validate/query` (`explain`, `?q=`), `_field_caps` (`fields`, `types`, `index_filter`, `include_unmapped`), `/{index}/_terms_enum`, `/{index}/_termvectors[/{id}]` (stored or artificial document, `positions`, `offsets`, `term_statistics`, `field_statistics`) | yes |
 | `_stats` and `/{index}/_stats[/{metric}]` (`level=cluster\|indices\|shards`; a shard entry has `routing` and the statistics, without `commit`, `seq_no`, `retention_leases`, `shard_path`), `_segments`, `_recovery`, `_search_shards`, `_flush`, `_cache/clear`, `_resolve/index` | yes; `docs`, `store` and `segments` are measured, the operation counters this server does not keep are zero; `_flush` and `_cache/clear` are acknowledgements (segments are durable when published) |
 | `_cluster/settings` (persistent / transient, `flat_settings`, `include_defaults`, `null` resets), `_cluster/state[/{metrics}[/{index}]]`, `_cluster/stats`, `_cluster/pending_tasks`, `_cluster/allocation/explain`, `_nodes`, `_nodes/stats`, `_license`, `_xpack` | yes; cluster settings are stored and returned but do not change limits yet |
 | `_cluster/health` (`wait_for_status`, per index) | yes; in cluster mode `_cluster/state`, `_cat/nodes` and `_cat/shards` print the cluster's own routing state |
-| snapshots: `_snapshot/{repo}` (`fs` under `path.repo`, `gcs`), create / list / delete / `_restore` | cluster mode only |
+| snapshots: `_snapshot/{repo}` (`fs` under `path.repo`, `gcs`, `s3`), `_verify`, `_cleanup`, create / list / `_status` / delete / `_restore` | yes, on a single node and in cluster mode; see "Snapshots" |
 | `_search` GET/POST, `_count`, `_msearch` | yes |
 | PIT: `POST /{index}/_pit?keep_alive`, search with `pit`, `DELETE /_pit` | yes |
 | scroll: `?scroll=`, `POST /_search/scroll`, `DELETE /_search/scroll` (including `_all`) | yes; pages are continued by cursor, so a deep scroll costs the same per page as a shallow one |
@@ -169,6 +169,43 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 * sharding: `_id` → shard via murmur3 as in ES 9.5.7; results do not depend on the number of shards where they do not
   in ES either (exact aggregations); where ES does depend (terms estimates with `shard_size`, BM25 from shard statistics) —
   the same dependence is reproduced.
+
+## Snapshots
+
+**The stored format is ryntar's own.** A repository written by Elasticsearch cannot be read by ryntar, nor the
+other way round; do not point both at one location. Snapshots made on a single node can be restored in a cluster
+and back (except data streams, see below), and those made by version 1.0.0 stay readable. Version 1.0.0 must not
+write into a repository that a newer version uses: it does not know the newer one's locks. How it works and what it
+guarantees: `docs/adr/0043-snapshots.md`.
+
+| request | options that work | refused or different |
+|---|---|---|
+| `PUT/POST /_snapshot/{repo}` | `verify`; types `fs`, `gcs`, `s3`; settings `readonly`, `max_snapshot_bytes_per_sec` (40 MB by default), `max_restore_bytes_per_sec`, `location`, and those of S3 below; `compress` is kept and has no effect | `url`, `azure`, `hdfs`, `source`: unknown type; `chunk_size`, `max_number_of_snapshots`: refused; credentials in the settings: refused. An extension: `max_snapshots` keeps the last N |
+| `GET`, `DELETE /_snapshot/{repo}`, `_verify`, `_cleanup` | names, lists, wildcards, `_all` | `_analyze`, `_verify_integrity`: refused |
+| `PUT/POST /_snapshot/{repo}/{snapshot}` | `wait_for_completion`, `indices` (with data streams), `ignore_unavailable`, `expand_wildcards`, `allow_no_indices`, `include_global_state`, `metadata`, `partial`, `feature_states: []` / `["none"]` | other `feature_states`: refused. In cluster mode the captured shards are refreshed |
+| `GET /_snapshot/{repo}/{snapshot}` | names, lists, wildcards, exclusions, `_all`, `_current`, several repositories; `verbose`, `ignore_unavailable`, `index_names`, `index_details`, `include_repository`, `sort`, `order`, `size`, `offset`, `after`, `from_sort_value`, `slm_policy_filter`, `state` | `index_details` counts ryntar's files and segments |
+| `_status` | `/_snapshot/_status`, `/_snapshot/{repo}/_status`, `/_snapshot/{repo}/{snapshot}/_status`, `ignore_unavailable` | files and sizes are those of ryntar's segments |
+| `DELETE /_snapshot/{repo}/{snapshot}` | names, lists, wildcards; a running snapshot is aborted | |
+| `_restore` | `wait_for_completion`, `indices`, `ignore_unavailable`, `rename_pattern`, `rename_replacement`, `include_aliases`, `include_global_state`, `partial`, `index_settings`, `ignore_index_settings` | `rename_pattern` with look-around or backreferences, changes of `index.sort.*` and `index.analysis.*`: refused. Data streams: refused in cluster mode. A closed index cannot be restored over (there are no closed indices) |
+| `_clone`, `_mount`, `_slm/*` | | refused |
+
+* A restored index appears when all of it is there. Without `wait_for_completion` the answer is `accepted` after the
+  request, the snapshot and the presence of every file are checked; until the copy is finished the index does not
+  exist (Elasticsearch shows it at once, with shards that recover). If the copy fails nothing appears, and the
+  reason is in the server's log; with `wait_for_completion=true` it is the answer.
+* `include_global_state` covers the persistent cluster settings, index and component templates, legacy templates,
+  ingest pipelines, ILM policies and stored scripts.
+* An index that is being copied cannot be deleted (`snapshot_in_progress_exception`) unless the snapshot has
+  `partial: true`, as in Elasticsearch.
+* A shard whose files cannot be read makes the snapshot `PARTIAL` and is listed under `failures`.
+* Servers that share a repository need clocks that agree to within a few minutes.
+
+S3 settings: `bucket`, `base_path`, `client`, `endpoint`, `region`, `path_style_access`, `buffer_size` (the part of
+a multipart upload, 5–64 MB, 8 MB by default), `server_side_encryption`, `storage_class`, `canned_acl`. Differences:
+`endpoint`, `region` and `path_style_access` may be given in the repository and not only for the client (an endpoint
+has to be allowed, see `docs/security.md`); `path_style_access` is true by default for endpoints that are not
+Amazon's. The service must support conditional writes (`If-None-Match: *`), which the verification checks. Not
+supported: credentials from instance metadata or a web identity, a certificate authority of one's own.
 
 ## Visibility and refresh
 

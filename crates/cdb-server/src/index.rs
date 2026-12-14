@@ -1679,7 +1679,8 @@ static BUILD_SLOTS: std::sync::OnceLock<(Mutex<usize>, std::sync::Condvar)> = st
 /// Another batch of this shard may be written out without the lock now: batches being written out hold memory
 /// too, their bytes at most half the indexing buffer budget of the node ([`inflight_bytes_room`]).
 fn inflight_room(w: &ShardWrite) -> bool {
-    w.inflight.len() < MAX_INFLIGHT
+    w.holds == 0
+        && w.inflight.len() < MAX_INFLIGHT
         && INFLIGHT_TOTAL.load(Ordering::Relaxed) < inflight_cap()
         && inflight_bytes_room(
             INFLIGHT_BYTES.load(Ordering::Relaxed),
@@ -1837,6 +1838,8 @@ pub struct ShardWrite {
     build_failures: u64,
     /// the buffer size at which it is written out ([`FLUSH_BYTES`]; tests lower it)
     flush_bytes: usize,
+    /// repository snapshots waiting for the batches in flight: no new batch is started (`capture_shard`)
+    holds: usize,
 }
 
 impl ShardWrite {
@@ -2250,6 +2253,7 @@ impl Index {
                     batches_taken: 0,
                     build_failures: 0,
                     flush_bytes: FLUSH_BYTES,
+                    holds: 0,
                     ids: HashMap::new(),
                     next_seq: 0,
                     dirty: false,
@@ -4138,6 +4142,14 @@ impl Index {
                 self.flush_locked(&mut w, shard.id)?;
                 return self.publish_locked(shard, &mut w);
             }
+            while w.holds > 0 {
+                // a repository snapshot waits for the batches in flight: no further one is started meanwhile
+                w = shard
+                    .settled
+                    .wait_timeout(w, std::time::Duration::from_millis(10))
+                    .map_err(|_| EsError::new(500, "exception", "shard lock"))?
+                    .0;
+            }
             let failures = w.build_failures;
             let mut upto = w.batches_taken;
             if !w.pending.is_empty() {
@@ -4190,13 +4202,13 @@ impl Index {
         self.publish_locked(shard, &mut w)
     }
 
-    /// Publishes the segments written out so far (`flushed`) and the queued deletes. Documents still buffered or
-    /// in a batch being written out stay unpublished, and so do the deletes of the rows they replace.
-    fn publish_locked(&self, shard: &Shard, w: &mut ShardWrite) -> EsResult<()> {
+    /// What a publication of the shard would make of it now: the segments of the snapshot and those written out so
+    /// far (`flushed`) with the queued deletes applied, the highest seq_no given out, and the deletes kept back
+    /// because the document that replaces the row is still buffered. Changes nothing.
+    fn staged(&self, shard: &Shard, w: &ShardWrite) -> (Vec<SegState>, u64, Vec<(u64, u32)>) {
         // (with documents left unpublished this is the highest seq_no given out, not a bound below which
         // everything is in segments: a restart must not give a seq_no out twice)
         let published = w.next_seq.saturating_sub(1);
-        // (the buffered state is cleared only once the manifest is written: a storage error keeps it)
         let unpublished: Option<std::collections::HashSet<u64>> =
             (!w.replaced_by.is_empty() && (!w.inflight.is_empty() || !w.pending.is_empty())).then(|| {
                 w.inflight
@@ -4214,11 +4226,11 @@ impl Index {
                 .partition(|d| w.replaced_by.get(d).is_some_and(|by| u.contains(by))),
             None => (Vec::new(), w.pending_deletes.clone()),
         };
-        let cur = shard.snapshot();
-        let mut segs = cur.segs.clone();
+        let mut segs = shard.snapshot().segs.clone();
         // (batches written out side by side are installed as they finish: in the order they were taken)
-        w.flushed.sort_by_key(|st| st.seg.id);
-        segs.extend(w.flushed.iter().cloned());
+        let mut flushed = w.flushed.clone();
+        flushed.sort_by_key(|st| st.seg.id);
+        segs.extend(flushed);
         // deletes in published segments
         let mut by_seg: HashMap<u64, Vec<u32>> = HashMap::new();
         for (s, r) in deletes {
@@ -4232,6 +4244,52 @@ impl Index {
             }
         }
         segs.retain(|s| s.live_count() > 0);
+        (segs, published, kept)
+    }
+
+    /// The contents of a shard at one moment, for a repository snapshot: every operation acknowledged before the
+    /// call, and of the later ones those and only those that came before that moment. Nothing is published:
+    /// searches see what they saw (as a snapshot in Elasticsearch, which commits and does not refresh). The
+    /// returned segments keep their files on disk for as long as they are held, whatever merges and deletes do.
+    ///
+    /// The moment is one at which no batch is being written out. Under a steady bulk stream there is none, so
+    /// the writers start no new batch meanwhile (`ShardWrite::holds`): they go on filling the buffer.
+    pub fn capture_shard(&self, id: u32) -> EsResult<(Vec<SegState>, u64)> {
+        let shard = &self.shards[id as usize];
+        let poisoned = || EsError::new(500, "exception", "shard lock");
+        struct Hold<'a>(&'a Shard);
+        impl Drop for Hold<'_> {
+            fn drop(&mut self) {
+                let mut w = self.0.write.lock().unwrap_or_else(|p| p.into_inner());
+                w.holds -= 1;
+                drop(w);
+                self.0.settled.notify_all();
+            }
+        }
+        shard.write.lock().map_err(|_| poisoned())?.holds += 1;
+        let _hold = Hold(shard);
+        let mut w = shard.lock_settled()?;
+        // the large part of the buffer is written out without the lock, only the rest under it
+        for _ in 0..2 {
+            if w.pending_bytes < REFRESH_LOCKED_BYTES || w.base >= u32::MAX / 2 {
+                break;
+            }
+            self.flush_unlocked(shard, w)?;
+            w = shard.lock_settled()?;
+        }
+        self.flush_locked(&mut w, shard.id)?;
+        let (segs, seq, kept) = self.staged(shard, &w);
+        debug_assert!(kept.is_empty());
+        drop(w);
+        Ok((segs, seq))
+    }
+
+    /// Publishes the segments written out so far (`flushed`) and the queued deletes. Documents still buffered or
+    /// in a batch being written out stay unpublished, and so do the deletes of the rows they replace.
+    fn publish_locked(&self, shard: &Shard, w: &mut ShardWrite) -> EsResult<()> {
+        // (the buffered state is cleared only once the manifest is written: a storage error keeps it)
+        let (segs, published, kept) = self.staged(shard, w);
+        let version = shard.snapshot().version;
         // manifest — before swapping the snapshot: deleting old files (segment Drop) does not get ahead of it
         self.write_local_manifest(shard.id, &segs, published)?;
         w.published_seq = published;
@@ -4244,7 +4302,7 @@ impl Index {
         w.pending_deletes = kept;
         w.flushed.clear();
         w.dirty = !(w.inflight.is_empty() && w.pending.is_empty() && w.pending_deletes.is_empty());
-        let snap = Arc::new(ShardSnapshot::new(segs, cur.version + 1));
+        let snap = Arc::new(ShardSnapshot::new(segs, version + 1));
         *shard
             .snap
             .write()

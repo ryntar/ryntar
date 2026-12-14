@@ -1389,8 +1389,7 @@ mod server_tests {
         for c in seg.multi.keys() {
             assert!(!storage.exists(&format!("{}.mv{c}", seg.base)).unwrap());
         }
-        let mut last = String::new();
-        s.save_catalog(&mut last).unwrap();
+        s.save_catalog().unwrap();
         let old = server(storage.clone());
         old.load_catalog().unwrap();
         let reopened = old.cat().write_index("mv").unwrap().unwrap().shard_segments(0);

@@ -45,6 +45,10 @@ pub struct Server {
     /// cluster node (cluster mode)
     pub node: std::sync::OnceLock<Arc<crate::cluster::Node>>,
     pub cluster_uuid: String,
+    /// snapshots and restores under way
+    pub snaps: crate::snapshot::State,
+    /// the catalog as it was last written to disk
+    saved: Mutex<String>,
 }
 
 pub(crate) fn ok(v: J) -> EsResult<Response> {
@@ -180,7 +184,7 @@ pub(crate) fn enforce_result_window(max: usize, req: &SearchReq, scroll: bool) -
 }
 
 /// Shards a single node may hold (ES `cluster.max_shards_per_node`).
-const MAX_SHARDS: u64 = 1000;
+pub(crate) const MAX_SHARDS: u64 = 1000;
 
 pub fn valid_index_name(n: &str) -> EsResult<()> {
     let bad = n.is_empty()
@@ -214,6 +218,8 @@ impl Server {
             scrolls: Mutex::new(HashMap::new()),
             node: std::sync::OnceLock::new(),
             cluster_uuid: util::uuid(),
+            snaps: Default::default(),
+            saved: Mutex::new(String::new()),
         }
         .started()
     }
@@ -455,7 +461,9 @@ impl Server {
     }
 
     /// Write the catalog (atomically: temp file + rename) if it changed since the last write.
-    pub fn save_catalog(&self, last: &mut String) -> EsResult<()> {
+    pub fn save_catalog(&self) -> EsResult<()> {
+        // (one writer at a time, from reading the state to the rename: an older state never replaces a newer one)
+        let mut last = self.saved.lock().unwrap_or_else(|p| p.into_inner());
         let s = self.catalog_json().to_string();
         if s == *last {
             return Ok(());
@@ -545,9 +553,9 @@ impl Server {
             ("GET", ["_cat", rest @ ..]) => crate::admin::cat(self, req, rest),
             ("GET", ["_cluster", "settings"]) => crate::admin::cluster_settings_get(self, req),
             ("PUT", ["_cluster", "settings"]) => crate::admin::cluster_settings_put(self, req),
-            ("GET", ["_cluster", "state"]) => crate::admin::cluster_state(self, None, None),
-            ("GET", ["_cluster", "state", metrics]) => crate::admin::cluster_state(self, Some(metrics), None),
-            ("GET", ["_cluster", "state", metrics, idx]) => crate::admin::cluster_state(self, Some(metrics), Some(idx)),
+            ("GET", ["_cluster", "state"]) => crate::admin::cluster_state(self, req, None, None),
+            ("GET", ["_cluster", "state", metrics]) => crate::admin::cluster_state(self, req, Some(metrics), None),
+            ("GET", ["_cluster", "state", metrics, idx]) => crate::admin::cluster_state(self, req, Some(metrics), Some(idx)),
             ("GET", ["_cluster", "stats"] | ["_cluster", "stats", "nodes", _]) => crate::admin::cluster_stats(self),
             ("GET", ["_cluster", "pending_tasks"]) => crate::admin::pending_tasks(),
             ("GET", ["_tasks"]) => crate::tasks::list(self, req),
@@ -566,6 +574,8 @@ impl Server {
             ("GET", [idx, "_recovery"]) => crate::admin::recovery(self, Some(idx)),
             ("GET" | "POST", ["_search_shards"]) => crate::admin::search_shards(self, None),
             ("GET" | "POST", [idx, "_search_shards"]) => crate::admin::search_shards(self, Some(idx)),
+            (_, ["_snapshot" | "_slm", ..]) => crate::snapshot::route(self, req, &parts)
+                .unwrap_or_else(|| Err(EsError::unsupported(format!("[{m} {}]", req.path)))),
             ("GET" | "POST", ["_flush"]) => {
                 self.refresh(None)?;
                 crate::admin::acknowledge_shards(self, None)
@@ -619,8 +629,8 @@ impl Server {
             ("GET", [idx, "_mapping"]) => self.get_mapping(idx),
             ("GET", ["_mapping"]) => self.get_mapping("_all"),
             ("PUT" | "POST", [idx, "_mapping"]) => self.put_mapping(idx, req),
-            ("GET", [idx, "_settings"]) => self.get_settings(idx),
-            ("GET", ["_settings"]) => self.get_settings("_all"),
+            ("GET", [idx, "_settings"]) => self.get_settings(req, idx),
+            ("GET", ["_settings"]) => self.get_settings(req, "_all"),
             ("PUT", [idx, "_settings"]) => self.put_settings(idx, req),
             ("PUT", [idx, "_block", block]) => self.set_block(idx, block, true),
             ("DELETE", [idx, "_block", block]) => self.set_block(idx, block, false),
@@ -673,7 +683,7 @@ impl Server {
             (_, ["_template"]) => self.template_api(req, crate::templates::Kind::Legacy, None),
             (_, ["_template", name]) => self.template_api(req, crate::templates::Kind::Legacy, Some(name)),
             ("GET", ["_nodes", "stats", ..] | ["_nodes", _, "stats", ..]) => crate::admin::nodes_stats(self),
-            ("GET", ["_nodes"] | ["_nodes", ..]) => crate::admin::nodes_info(self),
+            ("GET", ["_nodes"] | ["_nodes", ..]) => crate::admin::nodes_info(self, req),
             ("GET", [idx, "_ryntar", "termstats"]) => self.term_stats(req, idx),
             ("PUT", [idx]) => self.create_index(req, idx),
             ("DELETE", [idx]) if req.flag("ignore_unavailable") => {
@@ -691,7 +701,7 @@ impl Server {
             }
             ("DELETE", [idx]) => self.delete_index(idx),
             ("HEAD", [idx]) => self.exists_index(idx),
-            ("GET", [idx]) => self.get_index(idx),
+            ("GET", [idx]) => self.get_index(req, idx),
             (_, [p, ..]) if p.starts_with('_') => Err(EsError::new(
                 400,
                 "illegal_argument_exception",
@@ -765,6 +775,16 @@ impl Server {
     }
 
     pub(crate) fn cat_table(req: &Request, cols: &[&str], rows: Vec<Vec<String>>) -> EsResult<Response> {
+        Self::cat_aligned(req, cols, cols.len(), rows)
+    }
+
+    /// `cat_table` whose columns from `right` on are aligned to the right.
+    pub(crate) fn cat_aligned(
+        req: &Request,
+        cols: &[&str],
+        right: usize,
+        rows: Vec<Vec<String>>,
+    ) -> EsResult<Response> {
         let wanted: Vec<&str> = match req.param("h") {
             Some(h) => h.split(',').collect(),
             None => cols.to_vec(),
@@ -796,7 +816,12 @@ impl Server {
             })
             .collect();
         let mut line = |cells: Vec<&str>| {
-            let l: Vec<String> = cells.iter().zip(&widths).map(|(c, w)| format!("{c:<w$}")).collect();
+            let l: Vec<String> = cells
+                .iter()
+                .zip(&widths)
+                .zip(&idx)
+                .map(|((c, w), i)| if *i < right { format!("{c:<w$}") } else { format!("{c:>w$}") })
+                .collect();
             s.push_str(l.join(" ").trim_end());
             s.push('\n');
         };
@@ -1026,6 +1051,7 @@ impl Server {
         let missing_name = || EsError::illegal("a template name is required");
         match req.method.as_str() {
             "GET" => match self.templates().get(kind, name) {
+                Ok(v) if req.flag("flat_settings") => ok(crate::templates::flat(kind, v)),
                 Ok(v) => ok(v),
                 // the legacy API answers a missing template with 404 and an empty object
                 Err(e) if kind == crate::templates::Kind::Legacy && e.status == 404 => {
@@ -1322,6 +1348,7 @@ impl Server {
         for i in &list {
             i.check_delete_block()?;
         }
+        crate::snapshot::check_not_in_snapshot(self, &list)?;
         for i in list {
             cat.indices.remove(&i.name);
             for m in cat.aliases.values_mut() {
@@ -1337,7 +1364,8 @@ impl Server {
         Ok(Response::json(if found { 200 } else { 404 }, Vec::new()))
     }
 
-    fn get_index(&self, expr: &str) -> EsResult<Response> {
+    fn get_index(&self, req: &Request, expr: &str) -> EsResult<Response> {
+        let flat = req.flag("flat_settings");
         let cat = self.cat();
         let mut out = Map::new();
         for i in cat.resolve(expr, false)? {
@@ -1347,7 +1375,7 @@ impl Server {
                     am.insert(a.clone(), json!({}));
                 }
             }
-            let settings = i.settings.read().map(|s| s.to_json(&i.name)).unwrap_or(J::Null);
+            let settings = i.settings.read().map(|s| s.shown(&i.name, flat)).unwrap_or(J::Null);
             out.insert(
                 i.name.clone(),
                 json!({"aliases": am, "mappings": i.mapping().to_json(), "settings": settings}),
@@ -1388,11 +1416,12 @@ impl Server {
         ok(json!({"acknowledged": true}))
     }
 
-    fn get_settings(&self, expr: &str) -> EsResult<Response> {
+    fn get_settings(&self, req: &Request, expr: &str) -> EsResult<Response> {
+        let flat = req.flag("flat_settings");
         let mut out = Map::new();
         for i in self.cat().resolve(expr, true)? {
             i.check_metadata_read_block()?;
-            let s = i.settings.read().map(|s| s.to_json(&i.name)).unwrap_or(J::Null);
+            let s = i.settings.read().map(|s| s.shown(&i.name, flat)).unwrap_or(J::Null);
             out.insert(i.name.clone(), json!({ "settings": s }));
         }
         ok(J::Object(out))
@@ -3939,8 +3968,7 @@ mod server_tests {
         assert_eq!(r["hits"]["total"]["value"], json!(1), "{r}");
         // the same data directory opened again: versions come from the id files of the segments (the first
         // server stays alive: a segment that is dropped takes its files with it)
-        let mut last = String::new();
-        s.save_catalog(&mut last).unwrap();
+        s.save_catalog().unwrap();
         let first = s;
         let storage: Arc<dyn Storage> = Arc::new(cdb_format::storage::LocalFs::new(&dir).expect("fs"));
         let budget = cdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
@@ -5795,9 +5823,13 @@ mod server_tests {
             json!("3")
         );
         // templates survive a restart
-        let mut last = String::new();
-        s.save_catalog(&mut last).unwrap();
-        assert!(last.contains("\"old\""));
+        s.save_catalog().unwrap();
+        assert!(s
+            .storage
+            .read_all("catalog.json")
+            .unwrap()
+            .windows(5)
+            .any(|w| w == b"\"old\""));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -8728,8 +8760,7 @@ mod server_tests {
 
         // the same data directory opened again: vectors come from the segment files (the first server stays
         // alive: a segment that is dropped takes its files with it)
-        let mut last = String::new();
-        s.save_catalog(&mut last).unwrap();
+        s.save_catalog().unwrap();
         let first = s;
         let storage: Arc<dyn Storage> = Arc::new(cdb_format::storage::LocalFs::new(&dir).expect("fs"));
         let budget = cdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
@@ -9000,8 +9031,7 @@ mod server_tests {
 
         // the same data directory opened again (the first server stays alive: a segment that is dropped
         // takes its files with it)
-        let mut last = String::new();
-        s.save_catalog(&mut last).unwrap();
+        s.save_catalog().unwrap();
         let first = s;
         let storage: Arc<dyn Storage> = Arc::new(cdb_format::storage::LocalFs::new(&dir).expect("fs"));
         let budget = cdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);

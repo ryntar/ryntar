@@ -1267,8 +1267,7 @@ mod tests {
             drop(segs);
             drop(index);
             // restart: the segments are opened from storage
-            let mut last = String::new();
-            s.save_catalog(&mut last).expect("save");
+            s.save_catalog().expect("save");
             let s2 = server(storage.clone());
             s2.load_catalog().expect("load");
             // (the first server's handles go: the merged-away files are deleted with the last handle)

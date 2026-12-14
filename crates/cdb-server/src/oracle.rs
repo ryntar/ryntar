@@ -3921,8 +3921,7 @@ mod tests {
             assert!(pages >= 3, "{stage}: {pages} scroll pages");
         };
         let restart = |s: Server, st: &Arc<dyn cdb_format::storage::Storage>| {
-            let mut last = String::new();
-            s.save_catalog(&mut last).expect("save");
+            s.save_catalog().expect("save");
             let s2 = server_on(st.clone());
             s2.load_catalog().expect("load");
             drop(s);
