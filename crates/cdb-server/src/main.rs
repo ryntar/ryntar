@@ -94,13 +94,13 @@ fn main() {
             limit = open_files.to_string().as_str());
     }
     let config = Config::from_args(&args).unwrap_or_else(|e| fail(e));
-    let server = Server::builder(config).start().unwrap_or_else(|e| fail(e));
-
-    // SIGTERM/SIGINT: the server stops only after the node has left the cluster
+    // SIGTERM/SIGINT: the server stops only after the node has left the cluster. Registered before the start: a
+    // signal that arrives during it stops the server as soon as it has started
     let term = Arc::new(AtomicBool::new(false));
     for sig in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
         let _ = signal_hook::flag::register(sig, term.clone());
     }
+    let server = Server::builder(config).start().unwrap_or_else(|e| fail(e));
     let stop = server.stop_handle();
     std::thread::spawn(move || {
         while !term.load(Ordering::Relaxed) {

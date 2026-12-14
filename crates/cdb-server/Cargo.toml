@@ -7,6 +7,8 @@ edition.workspace = true
 [[bin]]
 name = "ryntar-server"
 path = "src/main.rs"
+# no tests there: its test harness would be one more link of the whole server
+test = false
 
 [dependencies]
 libm = "0.2"
