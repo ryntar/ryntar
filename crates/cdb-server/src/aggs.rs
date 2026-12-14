@@ -22,7 +22,9 @@ pub(crate) fn block_cov_report() -> String {
 mod ext;
 mod geoagg;
 mod geoblock;
+mod rsampler;
 mod sig;
+mod vwh;
 mod xstats;
 
 /// Compensated sum like `CompensatedSum` in ES.
@@ -707,6 +709,24 @@ pub enum PctShape {
 }
 
 type ShapeCol = Arc<Vec<Option<Arc<Vec<Vec<Vec<(f64, f64)>>>>>>>;
+
+/// The number of rows of a segment of `max_doc` rows Elasticsearch's sampling query matches.
+#[cfg(test)]
+pub(crate) fn sample_len(p: f64, seed: i32, hash: i32, max_doc: u32) -> u64 {
+    rsampler::RsDef {
+        p,
+        seed,
+        shard_seed: Some(hash),
+    }
+    .sample(hash, max_doc)
+    .len()
+}
+
+/// Java's `String.compareTo`: by UTF-16 code units (differs from the order of `str` where a character beyond
+/// U+FFFF meets one from U+E000 to U+FFFF).
+fn utf16_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    a.encode_utf16().cmp(b.encode_utf16())
+}
 
 /// Whether an aggregation is computed from the output of others (nothing is collected for it).
 fn is_pipeline(kind: &Kind) -> bool {
@@ -2236,21 +2256,57 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                 "adjacency_matrix" => {
                     // ES `AdjacencyMatrixAggregator`: the filters sorted by name, then the intersection of every
                     // pair `i < j` keyed `name_i + separator + name_j`
-                    let m = match v.get("filters") {
-                        Some(J::Object(m)) => m,
-                        Some(_) => return Err(EsError::parsing("[adjacency_matrix] filters must be an object")),
-                        None => return Err(EsError::parsing("[adjacency_matrix] requires filters")),
+                    // (`AdjacencyMatrixAggregationBuilder.PARSER`, an `ObjectParser`: `separator` a string,
+                    // `filters` named objects that refuse the array form; `checkConsistency` after it)
+                    const AM: &str = "adjacency_matrix";
+                    let wrong_type = |key: &str, x: &J| {
+                        EsError::x_content(format!(
+                            "[{{pos}}] [{AM}] {key} doesn't support values of type: {}",
+                            crate::vectors::token_name(x)
+                        ))
+                        .at_value(key)
                     };
-                    let sep = match v.get("separator") {
-                        None => "&".to_string(),
-                        Some(J::String(x)) => x.clone(),
-                        Some(_) => return Err(EsError::parsing("[adjacency_matrix] separator must be a string")),
+                    let mut sep = "&".to_string();
+                    let mut m: Option<&Map<String, J>> = None;
+                    for (key, x) in v.as_object().into_iter().flat_map(|o| o.iter()) {
+                        match (key.as_str(), x) {
+                            ("separator", J::String(x)) => sep = x.clone(),
+                            ("separator", x) => return Err(wrong_type(key, x)),
+                            ("filters", J::Object(o)) => m = Some(o),
+                            ("filters", J::Array(_)) => {
+                                let mut e =
+                                    EsError::x_content(format!("[{{pos}}] [{AM}] failed to parse field [filters]"));
+                                e.extra = vec![(
+                                    "caused_by".into(),
+                                    json!({"type": "illegal_argument_exception",
+                                        "reason": "[filters] doesn't support arrays. Use a single object with multiple fields."}),
+                                )];
+                                return Err(e.at_value(key));
+                            }
+                            ("filters", x) => return Err(wrong_type(key, x)),
+                            _ => {
+                                return Err(
+                                    EsError::x_content(format!("[{{pos}}] [{AM}] unknown field [{key}]")).at_key(key)
+                                )
+                            }
+                        }
+                    }
+                    let Some(m) = m.filter(|m| !m.is_empty()) else {
+                        // (thrown by the parser: the request fails, not its shards)
+                        let mut e = EsError::new(
+                            500,
+                            "illegal_state_exception",
+                            format!("[{name}] is missing : filters parameter"),
+                        );
+                        e.at_request = true;
+                        return Err(e);
                     };
                     let mut singles: Vec<(String, Q)> = m
                         .iter()
                         .map(|(n, q)| Ok((n.clone(), query::parse(q)?)))
                         .collect::<EsResult<_>>()?;
-                    singles.sort_by(|a, b| a.0.cmp(&b.0));
+                    // (`Comparator.comparing(KeyedFilter::key)`: Java strings compare by UTF-16 units)
+                    singles.sort_by(|a, b| utf16_cmp(&a.0, &b.0));
                     let mut named = singles.clone();
                     for i in 0..singles.len() {
                         for j in i + 1..singles.len() {
@@ -5217,6 +5273,7 @@ impl ShardAggs {
                 e
             }
         })?;
+        ext::check_shard(&defs, ctx, false).map_err(|e| EsError::shard_failure(e, &ctx.index.name))?;
         let states = defs.iter().map(new_state).collect();
         let mut a = ShardAggs {
             wants_zero: wants_zero(&defs),
@@ -6582,7 +6639,7 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                 out.push((n.clone(), J::Object(o)));
             }
             cx.budget.add(out.len())?;
-            out.sort_by(|a, b| a.0.cmp(&b.0));
+            out.sort_by(|a, b| utf16_cmp(&a.0, &b.0));
             json!({"buckets": out.into_iter().map(|x| x.1).collect::<Vec<_>>()})
         }
         (Kind::Filters { named, keyed, .. }, St::Many(bs)) => {

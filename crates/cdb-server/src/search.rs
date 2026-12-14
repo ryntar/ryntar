@@ -3680,8 +3680,8 @@ pub fn search_with(
                 };
                 failures.push(json!({"shard": shard, "index": index, "node": node, "reason": reason}));
                 // query errors (an invalid query, a feature the licence does not cover) are the same on all
-                // shards — returned immediately
-                if e.status == 400 || e.status == 403 {
+                // shards — returned immediately; so are the errors of the request's parser (`at_request`)
+                if e.status == 400 || e.status == 403 || e.at_request {
                     return Err(e);
                 }
                 first_err.get_or_insert(e);

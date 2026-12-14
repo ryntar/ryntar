@@ -6,6 +6,8 @@
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod admin;
+#[cfg(test)]
+mod agg_shape_tests;
 mod aggmath;
 mod aggs;
 mod analysis;

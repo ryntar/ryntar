@@ -375,9 +375,20 @@ pub(super) fn parse(kind: &str, name: &str, v: &J, subs: &[AggDef]) -> EsResult<
                 Some(x) if !x.is_null() => Some(script("init_script", "initScript")?),
                 _ => None,
             };
+            // (`map_script` is an argument of the constructing parser; the other two are checked when the
+            // shard builds the aggregation: `check_scripted`)
+            if v.get("map_script").is_none_or(|x| x.is_null()) {
+                return Err(EsError::request("Required [map_script]"));
+            }
             let map = script("map_script", "mapScript")?;
-            let combine = script("combine_script", "combineScript")?;
-            let reduce = script("reduce_script", "reduceScript")?;
+            let optional = |key: &str, java: &str| -> EsResult<J> {
+                match v.get(key) {
+                    Some(x) if !x.is_null() => script(key, java),
+                    _ => Ok(J::Null),
+                }
+            };
+            let combine = optional("combine_script", "combineScript")?;
+            let reduce = optional("reduce_script", "reduceScript")?;
             let params = match v.get("params") {
                 None | Some(J::Null) => J::Object(Map::new()),
                 Some(p @ J::Object(_)) => p.clone(),
@@ -398,6 +409,36 @@ pub(super) fn parse(kind: &str, name: &str, v: &J, subs: &[AggDef]) -> EsResult<
         }
         _ => return Ok(None),
     }))
+}
+
+/// What `ScriptedMetricAggregationBuilder.doBuild` and `ScriptedMetricAggregatorFactory` refuse when a shard
+/// builds a `scripted_metric`: a missing combine or reduce script, then a parameter of the aggregation that a
+/// script names too (the reduce script is checked first, then the map, combine and init scripts, as
+/// Elasticsearch merges their parameters).
+pub(super) fn check_scripted(x: &SDef, name: &str) -> EsResult<()> {
+    let SDef::Scripted(def) = x else { return Ok(()) };
+    for (s, key) in [(&def.combine, "combine_script"), (&def.reduce, "reduce_script")] {
+        if s.is_null() {
+            return Err(EsError::illegal(format!("[{key}] must not be null: [{name}]")));
+        }
+    }
+    let Some(agg) = def.params.as_object() else {
+        return Ok(());
+    };
+    for s in [Some(&def.reduce), Some(&def.map), Some(&def.combine), def.init.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        let Some(own) = s.get("params").and_then(|p| p.as_object()) else {
+            continue;
+        };
+        if let Some(k) = agg.keys().find(|k| own.contains_key(*k)) {
+            return Err(EsError::illegal(format!(
+                "Parameter name \"{k}\" used in both aggregation and script parameters"
+            )));
+        }
+    }
+    Ok(())
 }
 
 impl SDef {

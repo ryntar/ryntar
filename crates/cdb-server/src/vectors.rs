@@ -571,7 +571,7 @@ fn hex(s: &str) -> Result<Vec<u8>, HexError> {
         .collect()
 }
 
-fn token_name(v: &J) -> &'static str {
+pub(crate) fn token_name(v: &J) -> &'static str {
     match v {
         J::Null => "VALUE_NULL",
         J::Bool(_) => "VALUE_BOOLEAN",

@@ -45,10 +45,12 @@ pub(super) fn mark_many(defs: &mut [AggDef], many: bool) {
                     | Kind::Global
                     | Kind::Nested { .. }
                     | Kind::ReverseNested { .. }
-            ) && !matches!(&d.kind, Kind::X(x) if matches!(**x, XDef::Sampler { .. }));
+            ) && !matches!(&d.kind, Kind::X(x) if matches!(**x, XDef::Sampler { .. } | XDef::Random(_)));
         if let Kind::X(x) = &mut d.kind {
-            if let Some(XDef::AutoDate(def)) = Arc::get_mut(x) {
-                def.many = many;
+            match Arc::get_mut(x) {
+                Some(XDef::AutoDate(def)) => def.many = many,
+                Some(XDef::Vwh(def)) => def.many = many,
+                _ => {}
             }
         }
         mark_many(&mut d.subs, below);
@@ -85,11 +87,30 @@ fn zero_deltas(defs: &[AggDef], states: &mut [St]) {
                     }
                 }
                 XSt::Auto(auto) => auto.buckets_mut().for_each(|b| zero_deltas(&d.subs, &mut b.subs)),
+                XSt::Vwh(v) => v.buckets_mut().for_each(|b| zero_deltas(&d.subs, &mut b.subs)),
+                XSt::Random(b) => zero_deltas(&d.subs, &mut b.subs),
                 XSt::TopM { .. } | XSt::Stats(_) => {}
             },
             _ => {}
         }
     }
+}
+
+/// What Elasticsearch refuses when it builds the aggregations of a request on a shard, documents or not, for
+/// the aggregations of this module that check there (`parent`: below another aggregation).
+pub(super) fn check_shard(defs: &[AggDef], ctx: &ShardCtx<'_>, parent: bool) -> EsResult<()> {
+    for d in defs {
+        if let Kind::X(x) = &d.kind {
+            match &**x {
+                XDef::Random(_) => rsampler::check(d, parent)?,
+                XDef::Vwh(def) => def.check(ctx)?,
+                XDef::Stats(def) => xstats::check_scripted(def, &d.name)?,
+                _ => {}
+            }
+        }
+        check_shard(&d.subs, ctx, true)?;
+    }
+    Ok(())
 }
 
 /// Called before a segment is collected, when the request has an aggregation that remembers documents.
@@ -127,6 +148,10 @@ pub enum XDef {
     GeoGrid(geoagg::GridDef),
     /// `string_stats`, `matrix_stats`, `rate`
     Stats(xstats::SDef),
+    /// `variable_width_histogram`
+    Vwh(vwh::VwhDef),
+    /// `random_sampler`
+    Random(rsampler::RsDef),
 }
 
 /// `significant_terms`: the terms that are more frequent in the documents of the bucket than in the
@@ -186,6 +211,8 @@ impl XDef {
             XDef::GeoDistance(def) => vec![&def.field],
             XDef::GeoGrid(def) => vec![&def.field],
             XDef::Stats(def) => def.fields(),
+            XDef::Vwh(def) => vec![&def.field],
+            XDef::Random(_) => Vec::new(),
         }
     }
 
@@ -197,7 +224,7 @@ impl XDef {
         }
     }
 
-    fn type_name(&self) -> &'static str {
+    pub(super) fn type_name(&self) -> &'static str {
         match self {
             XDef::RareTerms { .. } => "rare_terms",
             XDef::TopMetrics { .. } => "top_metrics",
@@ -210,6 +237,8 @@ impl XDef {
             XDef::GeoGrid(def) if def.hex => "geohex_grid",
             XDef::GeoGrid(_) => "geohash_grid",
             XDef::Stats(def) => def.type_name(),
+            XDef::Vwh(_) => "variable_width_histogram",
+            XDef::Random(_) => "random_sampler",
         }
     }
 }
@@ -276,6 +305,10 @@ pub enum XSt {
     Auto(autodate::AutoSt),
     /// `string_stats`, `matrix_stats`, `rate`
     Stats(xstats::SSt),
+    /// `variable_width_histogram`
+    Vwh(vwh::VwhSt),
+    /// `random_sampler`: its bucket
+    Random(Bucket),
 }
 
 /// The state of a `significant_terms`.
@@ -293,6 +326,13 @@ pub struct SigSt {
     /// frequencies, and the number of terms the first shard sent
     merged: Vec<(TKey, Bucket, u64)>,
     first_len: usize,
+}
+
+impl SigSt {
+    /// The buckets after the reduce.
+    pub(super) fn buckets_mut(&mut self) -> impl Iterator<Item = &mut Bucket> {
+        self.merged.iter_mut().map(|(_, b, _)| b)
+    }
 }
 
 /// The terms a shard found significant, the best first.
@@ -329,6 +369,8 @@ pub(super) fn new_state(x: &XDef, d: &AggDef) -> XSt {
         ),
         XDef::GeoGrid(_) => XSt::Buckets(BMap::default()),
         XDef::Stats(def) => XSt::Stats(xstats::new_state(def)),
+        XDef::Vwh(_) => XSt::Vwh(vwh::VwhSt::default()),
+        XDef::Random(_) => XSt::Random(new_bucket(d)),
     }
 }
 
@@ -342,7 +384,7 @@ fn new_bucket(d: &AggDef) -> Bucket {
 /// Whether some aggregation of the tree collects its sub-aggregations in [`replay_all`].
 fn any_deferred(defs: &[AggDef]) -> bool {
     defs.iter().any(|d| {
-        matches!(&d.kind, Kind::X(x) if matches!(**x, XDef::Sampler { .. } | XDef::SigTerms(_) | XDef::AutoDate(_)))
+        matches!(&d.kind, Kind::X(x) if matches!(**x, XDef::Sampler { .. } | XDef::SigTerms(_) | XDef::AutoDate(_) | XDef::Vwh(_)))
             || any_deferred(&d.subs)
     })
 }
@@ -524,6 +566,8 @@ pub(super) fn parse(kind: &str, name: &str, v: &J, subs: &[AggDef]) -> EsResult<
             }
         }
         "auto_date_histogram" => XDef::AutoDate(autodate::AutoDef::parse(name, v)?),
+        "variable_width_histogram" => XDef::Vwh(vwh::VwhDef::parse(name, v)?),
+        "random_sampler" => XDef::Random(rsampler::RsDef::parse(v)?),
         "geo_distance" => XDef::GeoDistance(geoagg::DistDef::parse(name, v)?),
         "geohash_grid" | "geotile_grid" | "geohex_grid" => XDef::GeoGrid(geoagg::GridDef::parse(kind, name, v)?),
         "significant_terms" => {
@@ -653,6 +697,12 @@ pub struct XPrep {
     cols: Vec<Option<(Arc<Dv>, Option<Arc<crate::index::MultiCol>>)>>,
     /// per field of `cols`: mapped as a boolean
     bools: Vec<bool>,
+    /// `variable_width_histogram`: the value of the documents without one
+    missing_f64: Option<f64>,
+    /// `random_sampler`: the rows of the sample (`None`: every row) and whether the sub-aggregations collect
+    /// nothing here (the sampler counts nothing then)
+    sample: Option<RoaringBitmap>,
+    noop: bool,
 }
 
 pub(super) fn fielddata_error(f: &FieldDef, ctx: &ShardCtx<'_>) -> EsError {
@@ -720,6 +770,9 @@ pub(super) fn prep(d: &AggDef, x: &XDef, ctx: &ShardCtx<'_>, st: &SegState) -> E
         missing_instant: None,
         cols: Vec::new(),
         bools: Vec::new(),
+        missing_f64: None,
+        sample: None,
+        noop: false,
     };
     let column = |p: &mut XPrep, f: &FieldDef| -> EsResult<()> {
         p.dv = Some(st.seg.dv(f.col)?);
@@ -861,6 +914,22 @@ pub(super) fn prep(d: &AggDef, x: &XDef, ctx: &ShardCtx<'_>, st: &SegState) -> E
                 p.unmapped = false;
                 column(&mut p, f)?;
                 p.missing_instant = def.missing_value(Some(&f.ty))?;
+            }
+        }
+        XDef::Vwh(def) => {
+            def.check(ctx)?;
+            p.missing_f64 = def.missing_value()?;
+            p.unmapped = true;
+            if let Some(f) = ctx.mapping.get(&def.field) {
+                p.unmapped = false;
+                column(&mut p, f)?;
+            }
+        }
+        XDef::Random(def) => {
+            p.noop = rsampler::subs_no_op(&d.subs, ctx);
+            if def.sampled().is_some() {
+                let hash = def.shard_seed.unwrap_or_else(|| rsampler::shard_random_seed(ctx));
+                p.sample = Some(def.sample(hash, st.seg.rows as u32));
             }
         }
         XDef::SigTerms(def) => {
@@ -1127,6 +1196,30 @@ pub(super) fn collect(
                 });
             } else {
                 auto.collect(def, &values, None, doc);
+            }
+        }
+        (XDef::Vwh(def), XSt::Vwh(v)) => {
+            let values = match xp.dv.as_deref() {
+                Some(dv) => vwh::row_values(dv, xp.multi.as_deref(), row),
+                None => Vec::new(),
+            };
+            let doc = (!d.subs.is_empty()).then_some((xp.seg, row, score));
+            if values.is_empty() {
+                if let Some(m) = xp.missing_f64 {
+                    v.collect(def, m, doc);
+                }
+            }
+            for val in values {
+                v.collect(def, val, doc);
+            }
+        }
+        (XDef::Random(_), XSt::Random(b)) => {
+            if xp.noop || xp.sample.as_ref().is_some_and(|s| !s.contains(row)) {
+                return Ok(());
+            }
+            b.count += 1;
+            for (i, sd) in d.subs.iter().enumerate() {
+                collect_one(sd, &mut subs[i], &mut b.subs[i], row, score, ctx, st)?;
             }
         }
         (XDef::SigTerms(_), XSt::Sig(sig)) => {
@@ -1424,6 +1517,16 @@ impl Targets for OneBucket<'_> {
     }
 }
 
+/// The `i`-th document goes into the bucket at the `i`-th position.
+struct ByOrd<'a>(&'a [u32], &'a mut [vwh::VBucket]);
+
+impl Targets for ByOrd<'_> {
+    fn bucket(&mut self, i: usize) -> Option<&mut Bucket> {
+        let at = *self.0.get(i)? as usize;
+        self.1.get_mut(at).map(|b| b.bucket_mut())
+    }
+}
+
 /// The `i`-th document goes into the bucket of the `i`-th key.
 struct ByKey<'a>(&'a [i64], &'a mut BTreeMap<i64, Bucket>);
 
@@ -1535,6 +1638,15 @@ pub(super) fn replay_all<'d>(
                         auto.set_part(buckets);
                     }
                 }
+                if let (Kind::X(def), XSt::Vwh(v)) = (&d.kind, &mut **x) {
+                    if let XDef::Vwh(def) = &**def {
+                        // the clusters of the shard are final: the documents go into their buckets
+                        let (mut buckets, ords) = v.finish(d, def);
+                        let docs = std::mem::take(&mut v.docs);
+                        replay(d, &docs, ctx, &w.hops, &mut ByOrd(&ords, &mut buckets))?;
+                        v.set_part(buckets);
+                    }
+                }
                 if let (Kind::X(def), XSt::Sig(sig)) = (&d.kind, &mut **x) {
                     if let XDef::SigTerms(def) = &**def {
                         sig_shard(d, def, sig, ctx, w)?;
@@ -1573,7 +1685,13 @@ pub(super) fn replay_all<'d>(
                             replay_all(&d.subs, &mut b.subs, ctx, w)?;
                         }
                     }
-                    XSt::Sampler { bucket, .. } => replay_all(&d.subs, &mut bucket.subs, ctx, w)?,
+                    XSt::Vwh(v) => {
+                        w.many = true;
+                        for b in v.buckets_mut() {
+                            replay_all(&d.subs, &mut b.subs, ctx, w)?;
+                        }
+                    }
+                    XSt::Sampler { bucket, .. } | XSt::Random(bucket) => replay_all(&d.subs, &mut bucket.subs, ctx, w)?,
                     XSt::TopM { .. } | XSt::Stats(_) => {}
                 }
             }
@@ -1754,6 +1872,8 @@ pub(super) fn finish_shard(_d: &AggDef, x: &XDef, s: &mut XSt, _single: bool, wa
             }
         }
         (_, XSt::Auto(auto)) => auto.buckets_mut().for_each(|b| walk(&mut b.subs)),
+        (_, XSt::Vwh(v)) => v.buckets_mut().for_each(|b| walk(&mut b.subs)),
+        (_, XSt::Random(b)) => walk(&mut b.subs),
         (XDef::Stats(def), XSt::Stats(st)) => xstats::finish_shard(def, st),
         (XDef::TopMetrics { sort, .. }, XSt::TopM { rows, heap, .. }) => {
             // the array as Elasticsearch holds it, sorted stably
@@ -1782,6 +1902,8 @@ pub(super) fn merge(d: &AggDef, into: &mut XSt, from: XSt) {
         (XSt::Sampler { bucket: a, .. }, XSt::Sampler { bucket: b, .. }) => merge_bucket(&d.subs, a, b, false),
         (XSt::Sig(a), XSt::Sig(b)) => a.parts.extend(b.parts),
         (XSt::Auto(a), XSt::Auto(b)) => a.merge(b),
+        (XSt::Vwh(a), XSt::Vwh(b)) => a.merge(b),
+        (XSt::Random(a), XSt::Random(b)) => merge_bucket(&d.subs, a, b, false),
         (XSt::Stats(a), XSt::Stats(b)) => xstats::merge(a, b),
         (
             XSt::TopM { rows, parts, .. },
@@ -1921,6 +2043,12 @@ pub(super) fn finalize(d: &AggDef, s: &mut XSt) {
             let XDef::AutoDate(def) = &**x else { return };
             auto.reduce(d, def);
         }
+        XSt::Vwh(v) => {
+            let Kind::X(x) = &d.kind else { return };
+            let XDef::Vwh(def) = &**x else { return };
+            v.reduce(d, def);
+        }
+        XSt::Random(bucket) => finalize_subs(&d.subs, &mut bucket.subs),
         XSt::Stats(_) => {}
         XSt::TopM { rows, parts, .. } => {
             let Kind::X(x) = &d.kind else { return };
@@ -2111,6 +2239,37 @@ pub(super) fn render(d: &AggDef, x: &XDef, s: XSt, cx: &RenderCx<'_>) -> EsResul
             }
             apply_pipelines(&d.subs, &mut out)?;
             json!({"buckets": out, "interval": interval})
+        }
+        (XDef::Vwh(_), XSt::Vwh(v)) => {
+            let buckets = v.take();
+            cx.budget.add(buckets.len())?;
+            let format = d.format.as_deref().and_then(|f| crate::decfmt::DecFmt::parse(f).ok());
+            let mut out = Vec::with_capacity(buckets.len());
+            for b in buckets {
+                out.push(b.render(d, format.as_ref(), cx)?);
+            }
+            apply_pipelines(&d.subs, &mut out)?;
+            json!({ "buckets": out })
+        }
+        (XDef::Random(def), XSt::Random(mut bucket)) => {
+            let mut o = Map::new();
+            o.insert("seed".into(), json!(def.seed));
+            if let Some(s) = def.shard_seed {
+                o.insert("shard_seed".into(), json!(s));
+            }
+            o.insert("probability".into(), num_json(def.p));
+            o.insert("doc_count".into(), json!(bucket.count));
+            match def.sampled() {
+                Some(p) => {
+                    rsampler::scale_states(&d.subs, &mut bucket.subs, p);
+                    let mut subs = Map::new();
+                    render_subs(&d.subs, bucket.subs, cx, &mut subs, SubOrder::Reduced)?;
+                    rsampler::scale_rendered(&d.subs, &mut subs, p);
+                    o.extend(subs);
+                }
+                None => render_subs(&d.subs, bucket.subs, cx, &mut o, SubOrder::Reduced)?,
+            }
+            J::Object(o)
         }
         (XDef::SigTerms(def), XSt::Sig(sig)) => {
             let Some(fty) = ty(&def.field) else {
