@@ -351,6 +351,18 @@ impl EsError {
         e
     }
 
+    /// An error of the reduce of a search, after all shards answered.
+    pub fn reduce_failure(cause: EsError) -> EsError {
+        let mut e = EsError::new(cause.status, "search_phase_execution_exception", "");
+        e.extra = vec![
+            ("phase".into(), J::String("fetch".into())),
+            ("grouped".into(), J::Bool(true)),
+            ("failed_shards".into(), json!([])),
+            ("caused_by".into(), J::Object(cause.cause())),
+        ];
+        e
+    }
+
     pub(crate) fn cause(&self) -> serde_json::Map<String, J> {
         let mut cause = serde_json::Map::new();
         cause.insert("type".into(), J::String(self.typ.clone()));
@@ -391,7 +403,10 @@ impl EsError {
         // (top-level-only details of a request failure)
         root.remove("failure_store");
         let mut top = serde_json::Map::new();
+        // (no shard failed: the reduce did)
+        let no_shard = |(k, v): &(String, J)| k == "failed_shards" && v.as_array().is_some_and(|a| a.is_empty());
         let roots = match groups {
+            [] if self.extra.iter().any(no_shard) => Vec::new(),
             [] => vec![J::Object(root)],
             _ => groups.iter().map(|g| g["reason"].clone()).collect(),
         };

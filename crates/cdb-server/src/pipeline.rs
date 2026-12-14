@@ -5,7 +5,7 @@
 //! a multi-bucket aggregation and summarize one of its metrics (`avg_bucket`, `max_bucket`, `min_bucket`,
 //! `sum_bucket`, `stats_bucket`, `extended_stats_bucket`, `percentiles_bucket`).
 use crate::error::{EsError, EsResult};
-use crate::script::{NoDoc, Script, Val};
+use crate::script::{NoDoc, Program, Source, Val};
 use serde_json::{json, Map, Value as J};
 
 #[derive(Debug)]
@@ -83,7 +83,7 @@ pub enum Op {
         shift: i64,
         func: MovFn,
     },
-    Selector(Script),
+    Selector(Program, Source),
     Normalize(Norm),
     Sibling(Sibling),
 }
@@ -205,8 +205,9 @@ pub fn parse(kind: &str, v: &J) -> EsResult<Option<Pipe>> {
                 Some(J::String(p)) => vec![("_value".to_string(), p.clone())],
                 _ => return Err(EsError::parsing("[bucket_selector] requires [buckets_path]")),
             };
+            let script = Source::parse(script)?;
             return Ok(Some(Pipe {
-                op: Op::Selector(Script::parse(script)?),
+                op: Op::Selector(script.compile()?, script),
                 path: String::new(),
                 paths,
                 gap,
@@ -290,6 +291,13 @@ fn moving_function(src: &str, params: Option<&J>) -> EsResult<MovFn> {
                 .or_else(|| {
                     alpha
                         .strip_prefix("params.")
+                        .or_else(|| {
+                            alpha
+                                .strip_prefix("params[")?
+                                .strip_suffix(']')?
+                                .get(1..)?
+                                .strip_suffix(['\'', '"'])
+                        })
                         .and_then(|p| params.and_then(|m| m.get(p)).and_then(|x| x.as_f64()))
                 })
                 .ok_or_else(|| EsError::parsing("[moving_fn] ewma requires a numeric alpha"))?;
@@ -348,25 +356,32 @@ fn num(v: f64) -> J {
 
 /// Applies a parent pipeline to the buckets of its aggregation. `value_of(bucket, path)` reads a metric.
 pub fn apply_parent(p: &Pipe, name: &str, buckets: &mut Vec<Map<String, J>>) -> EsResult<()> {
-    if let Op::Selector(script) = &p.op {
-        let mut keep = Vec::with_capacity(buckets.len());
-        for b in buckets.iter() {
-            // (the script sees the gaps: no bucket is left out because of one)
-            let mut params = script.params.clone();
+    if let Op::Selector(prog, script) = &p.op {
+        // (the script sees the gaps: no bucket is left out because of one; a path replaces the parameter of
+        // its name)
+        let vars = |b: &Map<String, J>| {
+            let mut vars = script.params.clone();
             for (var, path) in &p.paths {
-                params.insert(var.clone(), p.gap.value(b, path).map_or(Val::Null, Val::Num));
+                vars.insert(var.clone(), p.gap.value(b, path).map_or(Val::Null, Val::Num));
             }
-            keep.push(match script.prog.eval(&params, &NoDoc)? {
+            vars
+        };
+        let mut keep = Vec::with_capacity(buckets.len());
+        for (i, b) in buckets.iter().enumerate() {
+            let kept = prog
+                .eval(&vars(b), &NoDoc)
+                .map_err(|e| EsError::reduce_failure(script.runtime_error(buckets[..=i].iter().map(vars), e)))?;
+            keep.push(match kept {
                 Val::Bool(b) => b,
                 other => {
-                    return Err(EsError::new(
+                    return Err(EsError::reduce_failure(EsError::new(
                         400,
                         "aggregation_execution_exception",
                         format!(
                             "bucket_selector script must return a boolean, got [{}]",
                             other.to_json()
                         ),
-                    ))
+                    )))
                 }
             });
         }
@@ -456,7 +471,7 @@ pub fn apply_parent(p: &Pipe, name: &str, buckets: &mut Vec<Map<String, J>>) -> 
                 set(i, json!({ "value": num(x) }));
             }
         }
-        Op::Selector(_) | Op::Sibling(_) => {}
+        Op::Selector(..) | Op::Sibling(_) => {}
     }
     Ok(())
 }
@@ -801,6 +816,25 @@ mod tests {
             apply_sibling(&p.unwrap().unwrap(), siblings.as_object().unwrap()).unwrap()["value"].clone()
         };
         assert_eq!((min("skip"), min("keep_values")), (json!(1.0), json!(0.0)));
+    }
+
+    /// `params` of the scripts of pipelines; a path takes the place of the parameter of its name, as in
+    /// `BucketSelectorPipelineAggregator`.
+    #[test]
+    fn script_params() {
+        let run = |kind: &str, def: J| {
+            let mut bs = buckets(&[Some(1.0), Some(4.0), Some(9.0)]);
+            apply_parent(&parse(kind, &def).unwrap().unwrap(), "out", &mut bs).unwrap();
+            bs
+        };
+        let script = json!({"source": "params.v > params.min", "params": {"min": 3, "v": 0}});
+        let kept = run("bucket_selector", json!({"buckets_path": {"v": "m"}, "script": script}));
+        assert_eq!(kept.len(), 2);
+        for a in ["params.a", "params['a']"] {
+            let script = json!({"source": format!("MovingFunctions.ewma(values, {a})"), "params": {"a": 0.5}});
+            let moved = run("moving_fn", json!({"buckets_path": "m", "window": 2, "script": script}));
+            assert_eq!(moved[2]["out"]["value"], 2.5);
+        }
     }
 
     #[test]

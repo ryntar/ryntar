@@ -373,7 +373,7 @@ pub enum Kind {
     },
     BucketScript {
         paths: Vec<(String, String)>,
-        script: String,
+        script: script::Source,
         gap: crate::pipeline::Gap,
     },
     BucketSort {
@@ -2789,9 +2789,8 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                         _ => return Err(EsError::parsing("[bucket_script] requires buckets_path object")),
                     };
                     let script = match v.get("script") {
-                        Some(J::String(s)) => s.clone(),
-                        Some(J::Object(o)) => o.get("source").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-                        _ => return Err(EsError::parsing("[bucket_script] requires script")),
+                        Some(s) => script::Source::parse(s)?,
+                        None => return Err(EsError::parsing("[bucket_script] requires script")),
                     };
                     Kind::BucketScript {
                         paths,
@@ -7372,26 +7371,33 @@ fn apply_pipeline(d: &AggDef, buckets: &mut Vec<Map<String, J>>) -> EsResult<()>
     {
         match &d.kind {
             Kind::BucketScript { paths, script, gap } => {
-                let prog = script::compile(script)?;
-                for b in buckets.iter_mut() {
-                    let mut params = HashMap::new();
-                    let mut skip = false;
+                let prog = script.compile()?;
+                // (`None`: the gap policy leaves the bucket out; a path replaces the parameter of its name)
+                let vars = |b: &Map<String, J>| {
+                    let mut vars = script.params.clone();
                     for (var, p) in paths {
                         let v = gap.value(b, p);
-                        skip |= gap.skips(v);
-                        params.insert(var.clone(), v.map_or(script::Val::Null, script::Val::Num));
+                        if gap.skips(v) {
+                            return None;
+                        }
+                        vars.insert(var.clone(), v.map_or(script::Val::Null, script::Val::Num));
                     }
-                    if skip {
-                        continue;
-                    }
-                    let v = prog.eval(&params, &script::NoDoc)?;
+                    Some(vars)
+                };
+                for i in 0..buckets.len() {
+                    let Some(v) = vars(&buckets[i]) else { continue };
+                    let v = prog.eval(&v, &script::NoDoc).map_err(|e| {
+                        let runs = buckets[..=i].iter().filter_map(vars);
+                        EsError::reduce_failure(script.runtime_error(runs, e))
+                    })?;
                     let x = match v {
                         script::Val::Num(x) => x,
-                        script::Val::Bool(_) | script::Val::Null | script::Val::Str(_) | script::Val::List(_) => {
-                            return Err(EsError::new(400, "aggregation_execution_exception", "buckets_path must reference either a number value or a single value numeric metric aggregation, got: [Boolean]"));
+                        script::Val::Null => continue,
+                        script::Val::Bool(_) | script::Val::Str(_) | script::Val::List(_) => {
+                            return Err(EsError::reduce_failure(EsError::new(400, "aggregation_execution_exception", "buckets_path must reference either a number value or a single value numeric metric aggregation, got: [Boolean]")));
                         }
                     };
-                    b.insert(d.name.clone(), json!({"value": num_json(x)}));
+                    buckets[i].insert(d.name.clone(), json!({"value": num_json(x)}));
                 }
             }
             Kind::Pipe(p) if !p.is_sibling() => {
