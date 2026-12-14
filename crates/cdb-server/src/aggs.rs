@@ -440,14 +440,14 @@ pub enum Kind {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum NumsOp {
-    /// [Σ value·weight, Σ weight]
+    /// [Σ value·weight, Σ weight, their compensations]
     WeightedAvg,
     /// [top, bottom, positive left, positive right, negative left, negative right]
     GeoBounds,
-    /// [Σ lat, Σ lon, count]
+    /// Σ lat, Σ lon, count and more: see [`NumsOp::start`]
     GeoCentroid,
     /// `t_test`: type (0 paired, 1 homoscedastic, 2 heteroscedastic) and tails; paired [n, Σd, Σd²],
-    /// otherwise [n, Σ, Σ²] of `a` then of `b`
+    /// otherwise [n, Σ, Σ²] of `a` then of `b`; then the compensations of the sums
     TTest(u8, u8),
 }
 
@@ -545,14 +545,26 @@ fn t_p_value(t: f64, df: f64, tails: u8) -> f64 {
 
 /// The value of a `t_test` from its sums.
 fn t_test_value(kind: u8, tails: u8, acc: &[f64]) -> J {
-    let var = |n: f64, s: f64, q: f64| (q - s * s / n) / (n - 1.0);
+    // (the steps in the order of `PairedTTestState` and `UnpairedTTestState`, for the same last digits)
+    let var = |n: f64, s: f64, q: f64| {
+        let v = (q - s * s / n) / (n - 1.0);
+        if v < 0.0 {
+            0.0
+        } else {
+            v
+        }
+    };
     let (t, df) = if kind == 0 {
         let (n, s, q) = (acc[0], acc[1], acc[2]);
         if n < 2.0 {
             return J::Null;
         }
         let m = s / n;
-        (m / (var(n, s, q) / n).sqrt(), n - 1.0)
+        let variance = (q - s * s / n) / n;
+        if variance <= 0.0 {
+            return if m == 0.0 { J::Null } else { json!(0.0) };
+        }
+        (m / (variance.sqrt() / (n - 1.0).sqrt()), n - 1.0)
     } else {
         let (n1, s1, q1, n2, s2, q2) = (acc[0], acc[1], acc[2], acc[3], acc[4], acc[5]);
         if n1 < 2.0 || n2 < 2.0 {
@@ -589,16 +601,28 @@ fn compensated_add(s: &mut [f64], v: f64) {
     s[0] = t;
 }
 
+/// [`compensated_add`] to the sum at `sum` whose compensation is at `comp`.
+#[inline]
+fn compensated_at(acc: &mut [f64], sum: usize, comp: usize, v: f64) {
+    let mut s = [acc[sum], acc[comp]];
+    compensated_add(&mut s, v);
+    acc[sum] = s[0];
+    acc[comp] = s[1];
+}
+
 impl NumsOp {
     fn start(self) -> Vec<f64> {
         let (hi, lo) = (f64::INFINITY, f64::NEG_INFINITY);
         match self {
-            NumsOp::WeightedAvg => vec![0.0, 0.0],
-            NumsOp::TTest(..) => vec![0.0; 6],
+            // the sum of the weighted values, the sum of the weights, and the compensation of each
+            NumsOp::WeightedAvg => vec![0.0; 4],
+            // count, sum and sum of squares of both sides, then the compensations of these sums
+            NumsOp::TTest(..) => vec![0.0; 10],
             NumsOp::GeoBounds => vec![lo, hi, hi, lo, hi, lo],
             // latitude sum and its compensation, longitude sum and its compensation, count
             // (and the dimension the sums are of, and the sum of the weights: a shape field weighs its lines
-            // by length and its polygons by area, and only the highest dimension counts)
+            // by length and its polygons by area, and only the highest dimension counts; `centroid_add` appends
+            // the compensation of the weights, which also tells the states of a shape field from those of points)
             NumsOp::GeoCentroid => vec![0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0],
         }
     }
@@ -608,26 +632,26 @@ impl NumsOp {
     fn add(self, acc: &mut [f64], a: f64, b: f64) {
         match self {
             NumsOp::WeightedAvg => {
-                acc[0] += a * b;
-                acc[1] += b;
+                compensated_at(acc, 0, 2, a * b);
+                compensated_at(acc, 1, 3, b);
             }
             NumsOp::TTest(0, _) => {
                 let d = a - b;
                 acc[0] += 1.0;
-                acc[1] += d;
-                acc[2] += d * d;
+                compensated_at(acc, 1, 6, d);
+                compensated_at(acc, 2, 7, d * d);
             }
             NumsOp::TTest(..) => {
                 // (a missing side comes as NaN)
                 if !a.is_nan() {
                     acc[0] += 1.0;
-                    acc[1] += a;
-                    acc[2] += a * a;
+                    compensated_at(acc, 1, 6, a);
+                    compensated_at(acc, 2, 7, a * a);
                 }
                 if !b.is_nan() {
                     acc[3] += 1.0;
-                    acc[4] += b;
-                    acc[5] += b * b;
+                    compensated_at(acc, 4, 8, b);
+                    compensated_at(acc, 5, 9, b * b);
                 }
             }
             NumsOp::GeoBounds => {
@@ -655,19 +679,51 @@ impl NumsOp {
         }
     }
 
-    fn merge(self, acc: &mut [f64], other: &[f64]) {
+    /// Adds the state of another shard as Elasticsearch's reducers do: compensated sums of what the shards sent,
+    /// which is without their compensations ([`NumsOp::sent`]), and for a centroid plain sums.
+    fn merge(self, acc: &mut Vec<f64>, other: &[f64]) {
         match self {
-            NumsOp::WeightedAvg | NumsOp::TTest(..) => acc.iter_mut().zip(other).for_each(|(x, y)| *x += y),
-            NumsOp::GeoCentroid => {
-                let count = acc[4] + other[4];
-                if other[5] > acc[5] {
-                    acc.copy_from_slice(other);
-                } else if other[5] == acc[5] {
-                    compensated_add(&mut acc[0..2], other[0]);
-                    compensated_add(&mut acc[2..4], other[2]);
-                    acc[6] += other[6];
+            NumsOp::WeightedAvg => {
+                compensated_at(acc, 0, 2, other[0]);
+                compensated_at(acc, 1, 3, other[1]);
+            }
+            NumsOp::TTest(..) => {
+                acc[0] += other[0];
+                acc[3] += other[3];
+                for (sum, comp) in [(1, 6), (2, 7), (4, 8), (5, 9)] {
+                    compensated_at(acc, sum, comp, other[sum]);
                 }
-                acc[4] = count;
+            }
+            NumsOp::GeoCentroid if other.len() > 7 => {
+                // shapes: only those of the highest dimension count, also in `count`
+                if other[4] == 0.0 || other[6] <= 0.0 || other[5] < acc[5] {
+                    return;
+                }
+                if other[5] > acc[5] {
+                    *acc = other.to_vec();
+                } else {
+                    for i in [0, 2, 4, 6] {
+                        acc[i] += other[i];
+                    }
+                }
+            }
+            NumsOp::GeoCentroid => {
+                // points: a shard sent its centroid and its count
+                if other[4] == 0.0 {
+                    return;
+                }
+                let mut other = other.to_vec();
+                for s in [&mut *acc, &mut other] {
+                    if s[6] == 1.0 {
+                        s[0] *= s[4];
+                        s[2] *= s[4];
+                        s[6] = s[4];
+                    }
+                }
+                for i in [0, 2, 4, 6] {
+                    acc[i] += other[i];
+                }
+                acc[5] = other[5];
             }
             NumsOp::GeoBounds => {
                 for (i, (x, y)) in acc.iter_mut().zip(other).enumerate() {
@@ -677,20 +733,51 @@ impl NumsOp {
             }
         }
     }
+
+    /// Leaves of the state what Elasticsearch sends to the next reduce: sums without their compensations, and of
+    /// the points of a `geo_centroid` the centroid itself (as sums of weight 1) with the count.
+    fn sent(self, acc: &mut [f64]) {
+        match self {
+            NumsOp::WeightedAvg => acc[2..].fill(0.0),
+            NumsOp::TTest(..) => acc[6..].fill(0.0),
+            NumsOp::GeoCentroid => {
+                acc[1] = 0.0;
+                acc[3] = 0.0;
+                if acc.len() > 7 {
+                    acc[7] = 0.0;
+                } else if acc[6] > 0.0 {
+                    acc[0] /= acc[6];
+                    acc[2] /= acc[6];
+                    acc[6] = 1.0;
+                }
+            }
+            NumsOp::GeoBounds => {}
+        }
+    }
+
+    /// A reduce that had this state alone: Elasticsearch multiplies the centroid of points by the count and
+    /// divides it again, which can change its last digit.
+    fn alone(self, acc: &mut [f64]) {
+        if self == NumsOp::GeoCentroid && acc.len() == 7 && acc[6] == 1.0 {
+            acc[0] = acc[0] * acc[4] / acc[4];
+            acc[2] = acc[2] * acc[4] / acc[4];
+        }
+    }
 }
 
 /// One shape of a `geo_centroid`: `lat`, `lon` are its weighted sums, `w` their weight, of dimension `dim`.
-fn centroid_add(acc: &mut [f64], dim: u8, w: f64, lat: f64, lon: f64) {
+fn centroid_add(acc: &mut Vec<f64>, dim: u8, w: f64, lat: f64, lon: f64) {
     let dim = dim as f64;
+    acc.resize(8, 0.0);
     if dim > acc[5] {
         acc[0..4].fill(0.0);
-        acc[6] = 0.0;
+        acc[6..8].fill(0.0);
         acc[5] = dim;
     }
     if dim == acc[5] {
         compensated_add(&mut acc[0..2], lat);
         compensated_add(&mut acc[2..4], lon);
-        acc[6] += w;
+        compensated_add(&mut acc[6..8], w);
     }
     acc[4] += 1.0;
 }
@@ -5883,6 +5970,7 @@ impl ShardAggs {
                         m.sum.delta = 0.0;
                         m.sum_sq.delta = 0.0;
                     }
+                    (Kind::Nums { op, .. }, St::Nums(acc)) => op.sent(acc),
                     _ => {}
                 }
             }
@@ -7524,6 +7612,8 @@ pub fn reduce(spec: &J, mut shards: Vec<ShardAggs>) -> EsResult<J> {
         for (i, st) in s.states.into_iter().enumerate() {
             match (&mut card_parts[i], st) {
                 (Some(parts), St::Card(set)) => parts.push(set),
+                // (the reduce of one answer leaves its metrics as they are)
+                (_, st @ St::Nums(_)) if n == 1 => states[i] = st,
                 (_, st) => merge_state(&defs[i], &mut states[i], st, false),
             }
         }
@@ -7664,6 +7754,71 @@ impl ShardAggs {
 #[cfg(test)]
 mod limit_tests {
     use super::*;
+
+    #[test]
+    fn states_of_nums_over_shards() {
+        let vals: Vec<f64> = (0..500u32)
+            .map(|i| f64::from(i.wrapping_mul(7919) % 10_007) / 100.0)
+            .collect();
+        // `t_test`: the sums of an `extended_stats` of each side
+        let op = NumsOp::TTest(2, 2);
+        let (mut all, mut a, mut b) = (
+            op.start(),
+            crate::aggmath::ExtMet::default(),
+            crate::aggmath::ExtMet::default(),
+        );
+        for shard in vals.chunks(130) {
+            let mut acc = op.start();
+            let (mut x, mut y) = (crate::aggmath::ExtMet::default(), crate::aggmath::ExtMet::default());
+            for v in shard {
+                op.add(&mut acc, *v, v * 0.7);
+                x.add(*v);
+                y.add(v * 0.7);
+            }
+            op.sent(&mut acc);
+            op.merge(&mut all, &acc);
+            a.merge(&x);
+            b.merge(&y);
+        }
+        let want = [500.0, a.sum.value, a.sum_sq.value, 500.0, b.sum.value, b.sum_sq.value];
+        assert_eq!(all[..6], want);
+        // shapes: the shards of a lower dimension do not count, the weights are compensated sums
+        let op = NumsOp::GeoCentroid;
+        let state = |shapes: &[(u8, f64, f64)]| {
+            let mut acc = op.start();
+            for &(dim, w, lat) in shapes {
+                centroid_add(&mut acc, dim, w, w * lat, w);
+            }
+            op.sent(&mut acc);
+            acc
+        };
+        let mut all = op.start();
+        for s in [
+            state(&[(0, 1.0, 5.0)]),
+            state(&[]),
+            state(&[(1, 2.0, 3.0), (0, 1.0, 9.0)]),
+            state(&[(0, 1.0, 1.0)]),
+            state(&[(1, 2.0, 5.0)]),
+        ] {
+            op.merge(&mut all, &s);
+        }
+        assert_eq!((all[0] / all[6], all[4]), (4.0, 3.0));
+        let mut w = crate::aggs::Kahan::default();
+        (0..10).for_each(|_| w.add(0.1));
+        assert_eq!(state(&[(1, 0.1, 1.0); 10])[6], w.value);
+        // points: one shard keeps its centroid, a reduce of it alone multiplies and divides
+        let mut acc = op.start();
+        vals.iter().take(49).for_each(|v| op.add(&mut acc, *v / 2.0, *v));
+        let q = acc[0] / acc[6];
+        op.sent(&mut acc);
+        op.sent(&mut acc);
+        assert_eq!((acc[0], acc[4], acc[6]), (q, 49.0, 1.0));
+        let mut one = op.start();
+        op.merge(&mut one, &acc);
+        op.alone(&mut acc);
+        assert_eq!(one[0] / one[6], acc[0]);
+        assert_eq!(acc[0], q * 49.0 / 49.0);
+    }
 
     #[test]
     fn cardinality_of_shard_sets_equals_that_of_their_union() {

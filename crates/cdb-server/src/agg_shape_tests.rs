@@ -963,3 +963,56 @@ fn places_of_aggregation_errors() {
         );
     }
 }
+
+/// How the results of several shards add up: compensated sums of the shards' plain doubles for `sum`, `rate`,
+/// `weighted_avg`, and for a `geo_centroid` plain sums of every shard's centroid times its count.
+#[test]
+fn sums_over_shards_as_elasticsearch_adds_them() {
+    let docs: Vec<J> = (0..900u32)
+        .map(|i| {
+            let x = i.wrapping_mul(2_654_435_761);
+            let (v, w) = (f64::from(x % 100_003) / 100.0, f64::from(x / 7 % 97) / 10.0);
+            json!({"v": v, "w": w, "vw": v * w, "k": format!("k{}", x % 5),
+                "g": {"lat": f64::from(x % 17_001) / 100.0 - 85.0, "lon": f64::from(x / 3 % 35_001) / 100.0 - 175.0},
+                "d": format!("2024-{:02}-11T00:00:00Z", x / 11 % 12 + 1)})
+        })
+        .collect();
+    let double = json!({"type": "double"});
+    let props = json!({"v": double, "w": double, "vw": double, "k": {"type": "keyword"}, "g": {"type": "geo_point"},
+        "d": {"type": "date"}});
+    let s = index("ix", 4, props, &docs);
+    let metrics = json!({
+        "wa": {"weighted_avg": {"value": {"field": "v"}, "weight": {"field": "w"}}},
+        "vw": {"sum": {"field": "vw"}}, "sw": {"sum": {"field": "w"}}, "sv": {"sum": {"field": "v"}},
+        "g": {"geo_centroid": {"field": "g"}}});
+    let mut monthly = metrics.clone();
+    monthly["r"] = json!({"rate": {"field": "v", "unit": "month"}});
+    let mut aggs = metrics.clone();
+    aggs["k"] = json!({"terms": {"field": "k", "order": {"_key": "asc"}}, "aggs": metrics});
+    aggs["m"] = json!({"date_histogram": {"field": "d", "calendar_interval": "month"}, "aggs": monthly});
+    let body = json!({"size": 0, "aggs": aggs});
+    let all = ok(&s, "ix", body.clone());
+    let f = |x: &J| x.as_f64().unwrap();
+    let weighted = |b: &J| assert_eq!(f(&b["wa"]["value"]), f(&b["vw"]["value"]) / f(&b["sw"]["value"]), "{b}");
+    weighted(&all);
+    for b in all["k"]["buckets"].as_array().unwrap() {
+        weighted(b);
+    }
+    for b in all["m"]["buckets"].as_array().unwrap() {
+        weighted(b);
+        assert_eq!(b["r"]["value"], b["sv"]["value"], "{b}");
+    }
+    let (mut sum, mut lat, mut n) = (crate::aggs::Kahan::default(), 0.0, 0.0);
+    for shard in 0..4 {
+        let path = format!("/ix/_search?preference=_shards:{shard}");
+        let (st, r) = http(&s, "POST", &path, body.to_string().as_bytes());
+        assert_eq!(st, 200, "{r}");
+        let a = &r["aggregations"];
+        sum.add(f(&a["sv"]["value"]));
+        lat += f(&a["g"]["count"]) * f(&a["g"]["location"]["lat"]);
+        n += f(&a["g"]["count"]);
+    }
+    assert_eq!(n, 900.0);
+    assert_eq!(f(&all["sv"]["value"]), sum.value);
+    assert_eq!(f(&all["g"]["location"]["lat"]), lat / n);
+}

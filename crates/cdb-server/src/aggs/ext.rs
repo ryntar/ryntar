@@ -72,6 +72,11 @@ fn zero_deltas(defs: &[AggDef], states: &mut [St]) {
                 m.sum.delta = 0.0;
                 m.sum_sq.delta = 0.0;
             }
+            St::Nums(acc) => {
+                if let Kind::Nums { op, .. } = &d.kind {
+                    op.sent(acc);
+                }
+            }
             St::Terms { buckets, .. } => buckets.values_mut().for_each(|b| zero_deltas(&d.subs, &mut b.subs)),
             St::One(b) | St::Rev(b, _) => zero_deltas(&d.subs, &mut b.subs),
             St::Many(bs) => bs.iter_mut().for_each(|b| zero_deltas(&d.subs, &mut b.subs)),
@@ -89,6 +94,7 @@ fn zero_deltas(defs: &[AggDef], states: &mut [St]) {
                 XSt::Auto(auto) => auto.buckets_mut().for_each(|b| zero_deltas(&d.subs, &mut b.subs)),
                 XSt::Vwh(v) => v.buckets_mut().for_each(|b| zero_deltas(&d.subs, &mut b.subs)),
                 XSt::Random(b) => zero_deltas(&d.subs, &mut b.subs),
+                XSt::Stats(super::xstats::SSt::Rate { sum }) => sum.delta = 0.0,
                 XSt::TopM { .. } | XSt::Stats(_) => {}
             },
             _ => {}

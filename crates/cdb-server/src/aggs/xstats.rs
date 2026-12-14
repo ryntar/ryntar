@@ -505,6 +505,11 @@ fn script_init(def: &ScriptDef, state: &mut J, init: &mut bool) -> EsResult<()> 
 
 /// `scripted_metric` at the end of a shard: the combine script's result is what the shard sends.
 pub(super) fn finish_shard(x: &SDef, s: &mut SSt) {
+    if let SSt::Rate { sum } = s {
+        // only the sum goes to the coordinator, without its compensation
+        sum.delta = 0.0;
+        return;
+    }
     let (
         SDef::Scripted(def),
         SSt::Scripted {
