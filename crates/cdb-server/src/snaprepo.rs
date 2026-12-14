@@ -43,6 +43,8 @@ pub const HEARTBEAT: Duration = Duration::from_millis(if cfg!(test) { 50 } else 
 const FENCE: Duration = Duration::from_secs(5 * 60);
 /// …and are taken for dead by others after this.
 pub const STALE_MS: u64 = 15 * 60 * 1000;
+/// The same for the snapshots that version 1.0.0 makes.
+const OLD_STALE_MS: u64 = 24 * 3600 * 1000;
 /// How long a snapshot creation waits for a running blob collection to finish.
 const GC_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
 pub const GC_LOCK: &str = "gc.lock";
@@ -93,7 +95,11 @@ fn heartbeat_of(v: &J) -> u64 {
 }
 
 pub fn is_stale(v: &J) -> bool {
-    (util::now_ms() as u64).saturating_sub(heartbeat_of(v)) > STALE_MS
+    // Version 1.0.0 writes the heartbeat of a snapshot's marker (it has no `run`) only between two files: while a
+    // large one is copied over a slow line the marker stands still, and its files must not be collected.
+    let old = v["run"].is_null() && v["snapshot"].is_string() && v["start_time_in_millis"].is_u64();
+    let limit = if old { OLD_STALE_MS } else { STALE_MS };
+    (util::now_ms() as u64).saturating_sub(heartbeat_of(v)) > limit
 }
 
 pub fn in_progress(v: &J) -> bool {
@@ -567,6 +573,21 @@ mod tests {
     fn snap_doc(name: &str, base: &str) -> J {
         json!({"snapshot": name, "state": "SUCCESS", "start_time_in_millis": 1,
                "payload": {"i": {"shards": [{"seq": 1, "segs": [{"id": 1, "base": base, "files": [["seg", 3, 7]], "deletes": null}]}]}}})
+    }
+
+    #[test]
+    fn markers_of_the_first_release_get_more_time() {
+        let hour = |h: u64| util::now_ms() as u64 - h * 3600 * 1000;
+        let v1 =
+            |h| json!({"snapshot": "s", "state": "IN_PROGRESS", "start_time_in_millis": 1, "heartbeat_ms": hour(h)});
+        assert!(!is_stale(&v1(2)) && is_stale(&v1(25)));
+        // its collection lock is refreshed with every file it deletes, and ours by a thread
+        assert!(is_stale(
+            &json!({"snapshot": "s", "state": "IN_PROGRESS", "heartbeat_ms": hour(1)})
+        ));
+        let mut own = v1(1);
+        own["run"] = json!("r");
+        assert!(is_stale(&own));
     }
 
     #[test]

@@ -847,6 +847,10 @@ impl ObjectStore for GcsStore {
         Ok(r)
     }
     fn list(&self, prefix: &str) -> EsResult<Vec<String>> {
+        Ok(self.list_sized(prefix)?.into_iter().map(|x| x.0).collect())
+    }
+    /// The listing has the sizes: no request per object.
+    fn list_sized(&self, prefix: &str) -> EsResult<Vec<(String, u64)>> {
         validate_prefix(prefix)?;
         let mut out = Vec::new();
         let mut token: Option<String> = None;
@@ -868,7 +872,12 @@ impl ObjectStore for GcsStore {
                     } else {
                         n.strip_prefix(&format!("{}/", self.prefix)).unwrap_or(n)
                     };
-                    out.push(n.to_string());
+                    let size = it["size"]
+                        .as_str()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .or_else(|| it["size"].as_u64())
+                        .ok_or_else(|| unavailable(format!("list {prefix}: object without size")))?;
+                    out.push((n.to_string(), size));
                 }
             }
             token = v["nextPageToken"].as_str().map(String::from);

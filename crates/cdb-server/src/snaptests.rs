@@ -1199,6 +1199,57 @@ struct FakeS3 {
     log: Mutex<Vec<String>>,
 }
 
+type Parts = (String, String, BTreeMap<String, String>, Vec<u8>);
+
+/// One HTTP request: method, target, headers with lower-case names, body. `None` — the connection ended.
+fn read_request(c: &std::net::TcpStream) -> Option<Parts> {
+    // (requests are not pipelined: nothing is read ahead)
+    let mut r = BufReader::new(c.try_clone().ok()?);
+    let mut line = String::new();
+    if r.read_line(&mut line).ok()? == 0 {
+        return None;
+    }
+    let mut it = line.split_whitespace();
+    let (method, target) = (it.next()?.to_string(), it.next()?.to_string());
+    let mut headers: BTreeMap<String, String> = BTreeMap::new();
+    loop {
+        let mut h = String::new();
+        r.read_line(&mut h).ok()?;
+        let Some((k, v)) = h.trim_end().split_once(':') else {
+            break;
+        };
+        headers.insert(k.to_ascii_lowercase(), v.trim().to_string());
+    }
+    let len: usize = headers.get("content-length").and_then(|x| x.parse().ok()).unwrap_or(0);
+    let mut body = vec![0u8; len];
+    r.read_exact(&mut body).ok()?;
+    Some((method, target, headers, body))
+}
+
+fn decode(s: &str) -> String {
+    let (b, mut out, mut i) = (s.as_bytes(), Vec::new(), 0);
+    while i < b.len() {
+        if b[i] == b'%' {
+            out.push(u8::from_str_radix(&s[i + 1..i + 3], 16).unwrap());
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap()
+}
+
+fn parse_query(q: &str) -> BTreeMap<String, String> {
+    q.split('&')
+        .filter(|x| !x.is_empty())
+        .map(|kv| {
+            let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+            (decode(k), decode(v))
+        })
+        .collect()
+}
+
 fn take(n: &AtomicU64) -> bool {
     n.try_update(Ordering::SeqCst, Ordering::SeqCst, |x| x.checked_sub(1))
         .is_ok()
@@ -1221,26 +1272,7 @@ impl FakeS3 {
 
     /// One request of a connection; `None` — the connection ends.
     fn serve(&self, c: &std::net::TcpStream, secret: &str) -> Option<()> {
-        // (requests are not pipelined: nothing is read ahead)
-        let mut r = BufReader::new(c.try_clone().ok()?);
-        let mut line = String::new();
-        if r.read_line(&mut line).ok()? == 0 {
-            return None;
-        }
-        let mut it = line.split_whitespace();
-        let (method, target) = (it.next()?.to_string(), it.next()?.to_string());
-        let mut headers: BTreeMap<String, String> = BTreeMap::new();
-        loop {
-            let mut h = String::new();
-            r.read_line(&mut h).ok()?;
-            let Some((k, v)) = h.trim_end().split_once(':') else {
-                break;
-            };
-            headers.insert(k.to_ascii_lowercase(), v.trim().to_string());
-        }
-        let len: usize = headers.get("content-length").and_then(|x| x.parse().ok()).unwrap_or(0);
-        let mut body = vec![0u8; len];
-        r.read_exact(&mut body).ok()?;
+        let (method, target, headers, body) = read_request(c)?;
         let n = self.requests.fetch_add(1, Ordering::SeqCst) + 1;
         self.log.lock().unwrap().push(format!("{method} {target}"));
         let mut w = c;
@@ -1298,29 +1330,7 @@ impl FakeS3 {
             return answer("503 Slow Down", "", &error("SlowDown"), all);
         }
 
-        let decode = |s: &str| -> String {
-            let mut out = Vec::new();
-            let b = s.as_bytes();
-            let mut i = 0;
-            while i < b.len() {
-                if b[i] == b'%' {
-                    out.push(u8::from_str_radix(&s[i + 1..i + 3], 16).unwrap());
-                    i += 3;
-                } else {
-                    out.push(b[i]);
-                    i += 1;
-                }
-            }
-            String::from_utf8(out).unwrap()
-        };
-        let q: BTreeMap<String, String> = query
-            .split('&')
-            .filter(|x| !x.is_empty())
-            .map(|kv| {
-                let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
-                (decode(k), decode(v))
-            })
-            .collect();
+        let q = parse_query(query);
         let Some(rest) = path.strip_prefix(&format!("/{BUCKET}")) else {
             return answer("404 Not Found", "", &error("NoSuchBucket"), all);
         };
@@ -1620,4 +1630,171 @@ fn snapshots_in_s3() {
         .unwrap()
         .iter()
         .all(|l| !l.contains("test-access") && !l.contains("Signature")));
+}
+
+// ------------------------------------------------------------------ GCS
+
+/// The calls of the JSON API of Google Cloud Storage that `GcsStore` makes, with the same kinds of trouble.
+#[derive(Default)]
+struct FakeGcs {
+    objects: Mutex<BTreeMap<String, Vec<u8>>>,
+    requests: AtomicU64,
+    /// every n-th request is answered with 503 (0 — none)
+    throttle: AtomicU64,
+    throttled: AtomicU64,
+    /// so many downloads are cut in the middle
+    cut: AtomicU64,
+    /// so many uploads are done, but the connection closes without an answer
+    lose: AtomicU64,
+    unknown: AtomicU64,
+}
+
+impl FakeGcs {
+    fn start() -> (Arc<FakeGcs>, String) {
+        let me = Arc::new(FakeGcs::default());
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let m = me.clone();
+        std::thread::spawn(move || {
+            for c in l.incoming().flatten() {
+                let m = m.clone();
+                std::thread::spawn(move || while m.serve(&c).is_some() {});
+            }
+        });
+        (me, format!("http://{addr}"))
+    }
+
+    fn serve(&self, c: &std::net::TcpStream) -> Option<()> {
+        let (method, target, _, body) = read_request(c)?;
+        let mut w = c;
+        let mut answer = |status: &str, body: &[u8], sent: usize| -> Option<()> {
+            let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n", body.len());
+            w.write_all(head.as_bytes()).ok()?;
+            w.write_all(&body[..sent.min(body.len())]).ok()?;
+            if sent < body.len() {
+                let _ = c.shutdown(std::net::Shutdown::Both);
+                return None;
+            }
+            Some(())
+        };
+        let all = usize::MAX;
+        let n = self.requests.fetch_add(1, Ordering::SeqCst) + 1;
+        let every = self.throttle.load(Ordering::SeqCst);
+        if every > 0 && n.is_multiple_of(every) {
+            self.throttled.fetch_add(1, Ordering::SeqCst);
+            return answer("503 Service Unavailable", b"{}", all);
+        }
+        let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+        let q = parse_query(query);
+        let mut objects = self.objects.lock().unwrap();
+        let listing = format!("/storage/v1/b/{BUCKET}/o");
+        if method == "POST" && path == "/storage/v1/b" {
+            return answer("409 Conflict", b"{}", all);
+        }
+        if method == "POST" && path == format!("/upload{listing}") {
+            let name = q["name"].clone();
+            if q.get("ifGenerationMatch").is_some_and(|g| g == "0") && objects.contains_key(&name) {
+                return answer("412 Precondition Failed", b"{}", all);
+            }
+            objects.insert(name, body);
+            if take(&self.lose) {
+                let _ = c.shutdown(std::net::Shutdown::Both);
+                return None;
+            }
+            return answer("200 OK", b"{}", all);
+        }
+        if method == "GET" && path == listing {
+            // pages of three, whatever was asked for
+            let after = q.get("pageToken").cloned().unwrap_or_default();
+            let mut left = objects
+                .iter()
+                .filter(|(k, _)| k.starts_with(&q["prefix"]) && **k > after)
+                .peekable();
+            let items: Vec<J> = left
+                .by_ref()
+                .take(3)
+                .map(|(k, v)| json!({"name": k, "size": v.len().to_string()}))
+                .collect();
+            let mut v = json!({});
+            if left.peek().is_some() {
+                v["nextPageToken"] = items[2]["name"].clone();
+            }
+            if !items.is_empty() {
+                v["items"] = json!(items);
+            }
+            return answer("200 OK", v.to_string().as_bytes(), all);
+        }
+        let Some(name) = path.strip_prefix(&format!("{listing}/")).map(decode) else {
+            self.unknown.fetch_add(1, Ordering::SeqCst);
+            return answer("400 Bad Request", b"{}", all);
+        };
+        let Some(b) = objects.get(&name) else {
+            return answer("404 Not Found", b"{}", all);
+        };
+        match method.as_str() {
+            "DELETE" => {
+                objects.remove(&name);
+                answer("204 No Content", b"", all)
+            }
+            "GET" if q.get("alt").is_some_and(|a| a == "media") => {
+                let sent = if b.len() > 1 && take(&self.cut) {
+                    b.len() / 2
+                } else {
+                    all
+                };
+                answer("200 OK", b, sent)
+            }
+            "GET" => answer(
+                "200 OK",
+                json!({"size": b.len().to_string()}).to_string().as_bytes(),
+                all,
+            ),
+            _ => {
+                self.unknown.fetch_add(1, Ordering::SeqCst);
+                answer("400 Bad Request", b"{}", all)
+            }
+        }
+    }
+}
+
+#[test]
+fn snapshots_in_gcs() {
+    let (fake, endpoint) = FakeGcs::start();
+    let d = Dir::new("gcs");
+    let s = server(&d.0);
+    let st: Arc<dyn ObjectStore> = Arc::new(crate::objstore::GcsStore::new(&endpoint, BUCKET, "some/where").unwrap());
+    let reg = Reg::new(st.clone());
+    good(&s, "PUT", "/_snapshot/r", reg.def());
+    bulk(&s, "a", 0..500, "one");
+    // every fifth request fails; an upload is not repeated by the store (its source cannot be rewound) but by the
+    // copy, which opens the source again
+    fake.throttle.store(5, Ordering::SeqCst);
+    good(&s, "PUT", "/_snapshot/r/s1?wait_for_completion=true", J::Null);
+    let one = contents(&s, "a");
+    bulk(&s, "a", 100..200, "two");
+    // uploads whose answer is lost: the marker of the snapshot is the first of them, and still this server's
+    fake.lose.store(3, Ordering::SeqCst);
+    good(&s, "PUT", "/_snapshot/r/s2?wait_for_completion=true", J::Null);
+    assert_eq!(fake.lose.load(Ordering::SeqCst), 0);
+    let two = contents(&s, "a");
+    let v: J = serde_json::from_slice(&st.get("snap-s2.json").unwrap().unwrap()).unwrap();
+    assert!(v["stats"]["files_reused"].as_u64().unwrap() > 0 && v["stats"]["files_copied"].as_u64().unwrap() > 0);
+    fake.cut.store(4, Ordering::SeqCst);
+    assert_eq!(restored(&s, "r", "s1", "a"), one);
+    assert_eq!(fake.cut.load(Ordering::SeqCst), 0);
+    good(&s, "DELETE", "/_snapshot/r/s1", J::Null);
+    no_garbage(&*st);
+    assert_eq!(restored(&s, "r", "s2", "a"), two);
+    good(&s, "DELETE", "/_snapshot/r/s2", J::Null);
+    let left: Vec<String> = fake.objects.lock().unwrap().keys().cloned().collect();
+    assert_eq!(left, ["some/where/repository.json"]);
+    assert!(fake.throttled.load(Ordering::SeqCst) > 20);
+    assert_eq!(fake.unknown.load(Ordering::SeqCst), 0, "a call the fake does not know");
+    // the service stays down: an error, no snapshot, and nothing that blocks the next one
+    fake.throttle.store(1, Ordering::SeqCst);
+    let (status, v) = call(&s, "PUT", "/_snapshot/r/s3?wait_for_completion=true", J::Null);
+    assert_eq!(status, 503, "{v}");
+    fake.throttle.store(0, Ordering::SeqCst);
+    good(&s, "PUT", "/_snapshot/r/s3?wait_for_completion=true", J::Null);
+    no_garbage(&*st);
 }
