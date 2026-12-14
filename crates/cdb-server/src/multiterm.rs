@@ -678,6 +678,89 @@ impl<S: AsRef<str>> SortedTerms for [S] {
     }
 }
 
+/// The characters of a text as a set of 32 classes: the low five bits of a character, which tells the letters of
+/// an alphabet apart (Latin, Cyrillic and Greek lie in runs of at most 32). One edit changes the characters of a
+/// text by at most one added and one removed, a transposition by none, and so the classes.
+pub fn letters(t: &str) -> u32 {
+    if t.is_ascii() {
+        t.bytes().fold(0, |m, b| m | 1 << (b & 31))
+    } else {
+        t.chars().fold(0, |m, c| m | 1 << (c as u32 & 31))
+    }
+}
+
+/// `flags[i]`: whether the sets `sets[i]` and `q` each hold at most `D` classes the other does not.
+#[inline]
+fn close_sets<const D: usize>(sets: &[u32], q: u32, flags: &mut [u8]) {
+    for (f, &t) in flags.iter_mut().zip(sets) {
+        let (mut more, mut less) = (t & !q, q & !t);
+        for _ in 0..D {
+            more &= more.wrapping_sub(1);
+            less &= less.wrapping_sub(1);
+        }
+        *f = ((more | less) == 0) as u8;
+    }
+}
+
+/// [`SortedTerms::near`] for a dictionary that keeps the [`letters`] of its terms.
+pub fn near_by_letters<'a>(
+    sets: &[u32],
+    get: impl Fn(usize) -> &'a str,
+    range: std::ops::Range<usize>,
+    q: &str,
+    edits: u32,
+    hit: &mut dyn FnMut(usize, &str),
+) -> bool {
+    let scan = match edits {
+        1 => close_sets::<1>,
+        2 => close_sets::<2>,
+        _ => return false,
+    };
+    let set = letters(q);
+    // (a term has at least as many bytes as characters, and at most four for each)
+    let chars = q.chars().count();
+    let bytes = chars.saturating_sub(edits as usize)..=4 * (chars + edits as usize);
+    let mut flags = [0u8; 1024];
+    let mut at = range.start;
+    while at < range.end {
+        let n = (range.end - at).min(flags.len());
+        scan(&sets[at..at + n], set, &mut flags[..n]);
+        for (k, eight) in flags[..n].chunks(8).enumerate() {
+            if eight.iter().fold(0, |x, f| x | f) == 0 {
+                continue;
+            }
+            for (j, _) in eight.iter().enumerate().filter(|(_, f)| **f != 0) {
+                let i = at + k * 8 + j;
+                let t = get(i);
+                if bytes.contains(&t.len()) {
+                    hit(i, t);
+                }
+            }
+        }
+        at += n;
+    }
+    true
+}
+
+/// The values of a decoded keyword column with their [`letters`].
+pub struct Lettered<'a> {
+    pub terms: &'a [std::sync::Arc<str>],
+    pub sets: std::sync::Arc<Vec<u32>>,
+}
+
+impl SortedTerms for Lettered<'_> {
+    fn len(&self) -> usize {
+        self.terms.len()
+    }
+    #[inline]
+    fn get(&self, i: usize) -> &str {
+        &self.terms[i]
+    }
+    fn near(&self, range: std::ops::Range<usize>, q: &str, edits: u32, hit: &mut dyn FnMut(usize, &str)) -> bool {
+        near_by_letters(&self.sets, |i| &*self.terms[i], range, q, edits, hit)
+    }
+}
+
 /// The number of leading indexes below `n` for which `starts` holds, when it holds for a run from 0 on (an
 /// exponential search).
 pub(crate) fn run_by(n: usize, starts: impl Fn(usize) -> bool) -> usize {

@@ -4515,11 +4515,16 @@ impl<'a> ShardCtx<'a> {
             for s in &self.snap.segs {
                 dvs.push(s.seg.dv(f.col)?);
             }
-            let dicts = dvs.iter().filter_map(|d| match &**d {
-                Dv::K { dict, .. } => Some(dict.as_slice()),
-                _ => None,
-            });
-            let terms = Self::fuzzy_terms(dicts, value, edits, prefix_length, max_exp, transpositions);
+            let mut dicts = Vec::with_capacity(dvs.len());
+            for (s, d) in self.snap.segs.iter().zip(&dvs) {
+                if let Dv::K { dict, .. } = &**d {
+                    dicts.push(crate::multiterm::Lettered {
+                        terms: dict,
+                        sets: s.seg.dict_letters(f.col, dict)?,
+                    });
+                }
+            }
+            let terms = Self::fuzzy_terms(dicts.iter(), value, edits, prefix_length, max_exp, transpositions);
             let (mut df, mut doc_count) = (0u64, 0u64);
             if need {
                 for (t, _) in &terms {

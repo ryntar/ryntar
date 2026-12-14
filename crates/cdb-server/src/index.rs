@@ -1119,6 +1119,16 @@ impl Seg {
             .map(Some)
     }
 
+    /// The characters of every value of a keyword column's dictionary `dict` as sets
+    /// ([`crate::multiterm::letters`]), for fuzzy searches over it.
+    pub fn dict_letters(&self, col: u32, dict: &[Arc<str>]) -> EsResult<Arc<Vec<u32>>> {
+        STRUCTS.get_or_build((self.reader.file_id(), 18, col), || {
+            let sets: Vec<u32> = dict.iter().map(|t| crate::multiterm::letters(t)).collect();
+            let w = sets.len() * 4 + 16;
+            Ok((sets, w))
+        })
+    }
+
     /// Column without putting it into the cache (merge: each column is needed once).
     pub fn dv_uncached(&self, col: u32) -> EsResult<Arc<Dv>> {
         match STRUCTS.get::<Dv>((self.reader.file_id(), 10, col)) {
