@@ -53,7 +53,6 @@ impl Col {
     pub fn id(&self) -> u32 {
         self.meta.id
     }
-    #[cfg(test)]
     pub fn rows(&self) -> u32 {
         self.rows
     }
@@ -124,6 +123,46 @@ impl Col {
         Ok(())
     }
 
+    /// The values of the rows `rows` (ascending offsets in the block) of block `b` of an integer column, each in
+    /// the slot of its row, and their bits in `valid`, as [`Col::decode_i64`] gives them for these rows; the
+    /// slots and bits of other rows hold anything. The buffers only grow.
+    pub fn gather_i64(&self, b: usize, rows: &[u32], out: &mut Vec<i64>, valid: &mut Vec<u64>) -> EsResult<()> {
+        if self.ty != ColType::I64 {
+            return Err(self.wrong("gather_i64"));
+        }
+        self.slots(b, out, valid);
+        Ok(self.block(b)?.gather_int(rows, out, valid, |v| v)?)
+    }
+
+    /// [`Col::gather_i64`] of a double or integer column, as [`Col::decode_f64`].
+    pub fn gather_f64(&self, b: usize, rows: &[u32], out: &mut Vec<f64>, valid: &mut Vec<u64>) -> EsResult<()> {
+        if self.ty == ColType::Keyword {
+            return Err(self.wrong("gather_f64"));
+        }
+        self.slots(b, out, valid);
+        Ok(self.block(b)?.gather_f64(rows, out, valid)?)
+    }
+
+    /// [`Col::gather_i64`] of a keyword column, as [`Col::decode_codes`].
+    pub fn gather_codes(&self, b: usize, rows: &[u32], out: &mut Vec<u32>, valid: &mut Vec<u64>) -> EsResult<()> {
+        if self.ty != ColType::Keyword {
+            return Err(self.wrong("gather_codes"));
+        }
+        self.slots(b, out, valid);
+        Ok(self.block(b)?.gather_int(rows, out, valid, |v| v as u32)?)
+    }
+
+    /// A slot and a bit for every row of block `b`.
+    fn slots<T: Copy + Default>(&self, b: usize, out: &mut Vec<T>, valid: &mut Vec<u64>) {
+        let n = self.rows_in_block(b);
+        if out.len() < n {
+            out.resize(n, T::default());
+        }
+        if valid.len() < n.div_ceil(64) {
+            valid.resize(n.div_ceil(64), 0);
+        }
+    }
+
     /// The validity words of block `b` (as the decode functions give them), without decoding its values.
     pub fn validity(&self, b: usize, valid: &mut Vec<u64>) -> EsResult<()> {
         let blk = self.block(b)?;
@@ -157,7 +196,12 @@ pub struct ColCursor<'a> {
     blk: Option<Arc<EncodedBlock>>,
 }
 
-impl ColCursor<'_> {
+impl<'a> ColCursor<'a> {
+    /// The column read.
+    pub fn col(&self) -> &'a Col {
+        self.col
+    }
+
     /// The block holding `row` and the row's index in it; `None` — the block is all null.
     #[inline]
     fn seek(&mut self, row: u32) -> EsResult<Option<(&EncodedBlock, usize)>> {

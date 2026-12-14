@@ -3076,11 +3076,20 @@ impl Card {
 
     /// [`Card::add_arc`] of a borrowed value.
     pub fn add_str(&mut self, precision: u32, s: &str) {
-        if crate::ip::key_addr(s).is_some() {
-            self.keys.insert(TKey::S(Arc::from(s)));
-        } else {
-            self.add_hash(precision, crate::hll::murmur3_128_h1(s.as_bytes()));
+        match Card::hash_of(s) {
+            Some(h) => self.add_hash(precision, h),
+            None => {
+                self.keys.insert(TKey::S(Arc::from(s)));
+            }
         }
+    }
+
+    /// The hash [`Card::add_str`] takes of a value now, `None` for the form of a stored `ip` key.
+    #[inline]
+    fn hash_of(s: &str) -> Option<u64> {
+        crate::ip::key_addr(s)
+            .is_none()
+            .then(|| crate::hll::murmur3_128_h1(s.as_bytes()))
     }
 
     /// A number by the bits of its key (`TKey::I` of a long, `TKey::F` of a double): hashed as the estimate
@@ -5546,7 +5555,7 @@ impl ShardAggs {
             if matches!(d.kind, Kind::Global(_)) {
                 return Ok(false);
             }
-            let Some(p) = block::plan_root(d, ctx, st)? else {
+            let Some(p) = block::plan_root(d, ctx, st, u64::MAX)? else {
                 return Ok(false);
             };
             match block::count_key_range(p, st, kr, n)? {
@@ -5582,7 +5591,13 @@ impl ShardAggs {
         let mut plans: Vec<Option<block::Planned>> = Vec::with_capacity(self.defs.len());
         for d in &self.defs {
             plans.push(match ctx.new_exec && !self.wants_zero {
-                true => block::plan_root(d, ctx, st)?,
+                true => {
+                    let sel = match d.kind {
+                        Kind::Global(_) => u64::MAX,
+                        _ => docs.len(),
+                    };
+                    block::plan_root(d, ctx, st, sel)?
+                }
                 false => None,
             });
         }
@@ -5614,6 +5629,28 @@ impl ShardAggs {
         }
         // (`global`: every live row of the segment, not only those the query matched)
         let mut live: Option<RoaringBitmap> = None;
+        let picked = block::Rows::new(docs);
+        // root aggregations do not depend on each other: those of a large selection run on the current pool,
+        // each over the rows in order
+        let n = plans.iter().flatten().count();
+        let threads = rayon::current_num_threads();
+        if n > 1 && threads > 1 && docs.len().saturating_mul(n as u64) >= block::PAR_VALUES {
+            use rayon::prelude::*;
+            let mode = crate::exec::Mode::current();
+            let mut work = Vec::with_capacity(n);
+            for ((b, d), s) in plans.iter_mut().zip(&self.defs).zip(self.states.iter_mut()) {
+                if !matches!(d.kind, Kind::Global(_)) {
+                    work.extend(b.take().map(|b| (b, d, s)));
+                }
+            }
+            let each = work.len().div_ceil(threads);
+            let done: Vec<EsResult<()>> = work
+                .into_par_iter()
+                .with_min_len(each)
+                .map(|(b, d, s)| mode.run(|| block::run_root(b, d, s, ctx, st, &picked, kr)))
+                .collect();
+            done.into_iter().collect::<EsResult<()>>()?;
+        }
         for (i, b) in plans.into_iter().enumerate() {
             if let Some(b) = b {
                 if matches!(self.defs[i].kind, Kind::Global(_)) {
@@ -5621,10 +5658,10 @@ impl ShardAggs {
                         Some(l) => l,
                         l => l.insert(global_rows(&self.defs[i], ctx, st)?),
                     };
-                    block::run_root(b, &self.defs[i], &mut self.states[i], ctx, st, all, None)?;
+                    block::run_root(b, &self.defs[i], &mut self.states[i], ctx, st, &block::Rows::new(all), None)?;
                     continue;
                 }
-                block::run_root(b, &self.defs[i], &mut self.states[i], ctx, st, docs, kr)?;
+                block::run_root(b, &self.defs[i], &mut self.states[i], ctx, st, &picked, kr)?;
             }
         }
         for (i, g) in geo.into_iter().enumerate() {
