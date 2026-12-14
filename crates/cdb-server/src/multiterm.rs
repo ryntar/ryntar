@@ -95,12 +95,10 @@ impl Need {
         let (lit, shape) = match exact {
             Some((l, shape)) if !fold || l.is_ascii() => (l.clone(), shape),
             _ => {
-                // (the literal a case-sensitive pattern starts with is the prefix range already: another one is
-                // taken when there is one)
-                let more = !fold
-                    && matches!(toks.first(), Some(Tok::Lit(..)))
-                    && toks[1..].iter().any(|t| matches!(t, Tok::Lit(l, _) if l.len() >= 2));
-                let best = toks[more as usize..]
+                // (the literal a case-sensitive pattern starts with is the prefix range already: every term there
+                // holds it, so only another one is worth a search)
+                let skip = (!fold && matches!(toks.first(), Some(Tok::Lit(..)))) as usize;
+                let best = toks[skip..]
                     .iter()
                     .filter_map(|t| match t {
                         Tok::Lit(l, _) if fold => Some(ascii_run(l)),
@@ -182,6 +180,15 @@ fn starts<const FOLD: bool>(s: &[u8], l: &[u8]) -> bool {
         s.len() >= l.len() && s[..l.len()].eq_ignore_ascii_case(l)
     } else {
         s.starts_with(l)
+    }
+}
+
+/// Whether `s` ends as a pattern that ends with a literal needs (cheaper than the glob for a term that does not).
+#[inline]
+fn ends<const FOLD: bool>(toks: &[Tok], s: &[u8]) -> bool {
+    match toks.last() {
+        Some(Tok::Lit(l, _)) => s.len() >= l.len() && starts::<FOLD>(&s[s.len() - l.len()..], l),
+        _ => true,
     }
 }
 
@@ -380,12 +387,12 @@ impl TermMatcher {
                 // an ASCII term is matched in place with the literals folded: `to_lowercase` of ASCII text is the
                 // ASCII mapping
                 if term.is_ascii() {
-                    glob::<true>(toks, term.as_bytes())
+                    ends::<true>(toks, term.as_bytes()) && glob::<true>(toks, term.as_bytes())
                 } else {
                     glob::<false>(toks, term.to_lowercase().as_bytes())
                 }
             }
-            Kind::Glob(toks) => glob::<false>(toks, term.as_bytes()),
+            Kind::Glob(toks) => ends::<false>(toks, term.as_bytes()) && glob::<false>(toks, term.as_bytes()),
             Kind::Regex(re, _) => re.is_match(term),
         }
     }
