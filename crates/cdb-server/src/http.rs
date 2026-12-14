@@ -21,6 +21,16 @@ pub struct Request {
     pub body: Vec<u8>,
 }
 
+/// A request read from a connection.
+struct Read1 {
+    req: Request,
+    http10: bool,
+    /// when its first byte arrived
+    started: Instant,
+    /// the room its body takes (`memgov`), until it is answered
+    _room: Option<crate::memgov::BodyRoom>,
+}
+
 impl Request {
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
@@ -365,6 +375,8 @@ enum ReadErr {
     /// The request is in progress but the peer is too slow: answered with 408.
     Timeout,
     Bad(u16, String),
+    /// No memory for the body: answered with the error (429); the body was read and dropped.
+    Busy(Box<crate::error::EsError>),
 }
 
 /// Socket reader with deadlines. The socket itself has a short read timeout (`tick`); every wake-up and every
@@ -487,9 +499,7 @@ fn chunk_size(line: &[u8]) -> Option<usize> {
 /// Reads one request. Framing is strict where leniency enables request smuggling behind a proxy
 /// (RFC 9112 §6): a header name with whitespace, obsolete line folding, Transfer-Encoding other than `chunked`,
 /// Transfer-Encoding together with Content-Length, and conflicting Content-Length values are all rejected.
-/// Returns the request and whether the client speaks HTTP/1.0.
-/// The request, whether it is HTTP/1.0, and when its first byte arrived.
-fn read_request(r: &mut Reader, limits: &Limits) -> Result<(Request, bool, Instant), ReadErr> {
+fn read_request(r: &mut Reader, limits: &Limits) -> Result<Read1, ReadErr> {
     // idle phase: wait (up to idle_timeout) for the first byte of the next request
     {
         let t = r.get_mut();
@@ -586,6 +596,7 @@ fn read_request(r: &mut Reader, limits: &Limits) -> Result<(Request, bool, Insta
 
     let body_start = Instant::now();
     let mut body = Vec::new();
+    let mut room = None;
     if chunked {
         loop {
             r.get_mut().deadline = Some(body_deadline(body_start, body.len(), limits));
@@ -627,7 +638,17 @@ fn read_request(r: &mut Reader, limits: &Limits) -> Result<(Request, bool, Insta
             // the body would have to be read to the end to keep the connection; it is closed instead
             return Err(too_large(limits));
         }
-        r.get_mut().deadline = Some(body_deadline(body_start, n, limits));
+        match crate::memgov::admit_body(n) {
+            Ok(x) => room = x,
+            Err(e) => {
+                // the body is read to its end first: a client that is still sending would not see the answer
+                r.get_mut().deadline = Some(body_deadline(Instant::now(), n, limits));
+                let _ = std::io::copy(&mut r.by_ref().take(n as u64), &mut std::io::sink());
+                return Err(ReadErr::Busy(Box::new(e)));
+            }
+        }
+        // (from here on: the wait for memory is not the client's)
+        r.get_mut().deadline = Some(body_deadline(Instant::now(), n, limits));
         read_body(r, &mut body, n)?;
     }
     let gzip = all("content-encoding").any(|v| v.eq_ignore_ascii_case("gzip"));
@@ -642,8 +663,8 @@ fn read_request(r: &mut Reader, limits: &Limits) -> Result<(Request, bool, Insta
         body = out;
     }
     let (path, query) = parse_target(&target);
-    Ok((
-        Request {
+    Ok(Read1 {
+        req: Request {
             method,
             path,
             query,
@@ -652,7 +673,8 @@ fn read_request(r: &mut Reader, limits: &Limits) -> Result<(Request, bool, Insta
         },
         http10,
         started,
-    ))
+        _room: room,
+    })
 }
 
 /// The path and the query parameters of a request target, decoded as [`Request`] has them.
@@ -1024,12 +1046,17 @@ fn handle_conn(stream: TcpStream, handler: Handler, gate: Arc<Gate>, limits: Lim
         },
     );
     loop {
-        let (req, http10) = match read_request(&mut r, &limits) {
-            Ok((q, http10, started)) => {
-                READ_START.with(|c| c.set(Some(started)));
-                (q, http10)
+        let Read1 { req, http10, _room, .. } = match read_request(&mut r, &limits) {
+            Ok(q) => {
+                READ_START.with(|c| c.set(Some(q.started)));
+                q
             }
             Err(ReadErr::Closed) => return,
+            Err(ReadErr::Busy(e)) => {
+                let body = serde_json::to_vec(&e.to_json()).unwrap_or_default();
+                let _ = write_response(&mut w, "GET", false, None, Response::json(e.status, body), false);
+                return;
+            }
             Err(e) => {
                 let (code, typ, msg) = match e {
                     ReadErr::Timeout => (
@@ -1039,7 +1066,7 @@ fn handle_conn(stream: TcpStream, handler: Handler, gate: Arc<Gate>, limits: Lim
                     ),
                     ReadErr::Bad(413, msg) => (413, "content_too_long_exception", msg),
                     ReadErr::Bad(code, msg) => (code, "illegal_argument_exception", msg),
-                    ReadErr::Closed => return,
+                    ReadErr::Closed | ReadErr::Busy(_) => return,
                 };
                 let _ = write_response(
                     &mut w,

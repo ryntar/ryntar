@@ -47,15 +47,12 @@ use roaring::RoaringBitmap;
 use serde_json::Value as J;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
-use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 /// The value indexes a segment has opened, by column (`None`: the segment has no index of that column).
 pub type VixCache = Mutex<HashMap<u32, Option<Arc<ValueIndex>>>>;
-
-/// Entries a sorter keeps in memory before it spills a sorted run (16 bytes each, twice for the radix sort:
-/// 32 MB; columns are built in parallel, one sorter per column in flight).
-static SPILL_ENTRIES: AtomicUsize = AtomicUsize::new((16 << 20) / 16);
 
 /// Rows of one key gathered in a vector before they move to a bitmap (non-monotone merges).
 const GROUP_VEC: usize = 1 << 16;
@@ -172,7 +169,7 @@ impl Drop for Timed {
 // ---------------------------------------------------------------------------------------------------------------
 // Sorter with spill
 
-/// Sorts (key, row) pairs for a writer in bounded memory: up to `SPILL_ENTRIES` pairs in memory (and as many in
+/// Sorts (key, row) pairs for a writer in bounded memory: up to `memgov::Sizes::sort_entries` pairs (1M, less with little memory) in memory (and as many in
 /// the radix sort's second buffer), sorted runs of 12-byte records in temporary files `{path}.r{i}.tmp` beyond
 /// that, merged at the end.
 pub(crate) struct Sorter<'a> {
@@ -248,7 +245,7 @@ impl<'a> Sorter<'a> {
             path: path.to_string(),
             buf: Vec::new(),
             tmp: Vec::new(),
-            cap: SPILL_ENTRIES.load(Ordering::Relaxed).max(1),
+            cap: crate::memgov::sizes().sort_entries,
             runs: Vec::new(),
             rows_sorted: true,
             last_row: 0,
@@ -844,7 +841,7 @@ impl SegPart for VixPart {
         #[cfg(test)]
         let _t = Timed::new();
         // the columns in parallel on the global pool (the flush holds the shard lock: bulk requests wait for
-        // it); each sorter holds at most `SPILL_ENTRIES` pairs and spills beyond
+        // it); each sorter holds a bounded number of pairs and spills beyond
         use rayon::prelude::*;
         columns(cx.defs, cx.reader)
             .par_iter()
@@ -861,9 +858,18 @@ impl SegPart for VixPart {
         // the columns in parallel; the row map is built once, before
         use rayon::prelude::*;
         cx.row_map();
-        columns(cx.defs, cx.reader)
-            .par_iter()
-            .try_for_each(|&(col, kind)| merge_col(cx, col, kind))?;
+        // (with little memory a few at a time: each holds a number per value of the sources' dictionaries)
+        let cols = columns(cx.defs, cx.reader);
+        let full = crate::memgov::Sizes::is_full();
+        let at_once = if full {
+            cols.len()
+        } else {
+            crate::memgov::sizes().merge_cols
+        };
+        for wave in cols.chunks(at_once.max(1)) {
+            crate::memgov::settle();
+            wave.par_iter().try_for_each(|&(col, kind)| merge_col(cx, col, kind))?;
+        }
         Ok(PartOut::default())
     }
 

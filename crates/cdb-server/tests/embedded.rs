@@ -464,3 +464,34 @@ fn sigterm_during_the_start_of_the_program_stops_it_cleanly() {
     }
     server.shutdown().unwrap();
 }
+
+/// The memory governor follows the server: it measures while one runs, and the next one starts with sizes of its own.
+#[test]
+fn memory_is_governed_while_a_server_runs() {
+    let _one = alone();
+    let dir = Dir::new("memory");
+    for limit in [64 << 20, 1500 << 20, 64 << 20] {
+        let mut c = config(&dir.0);
+        c.memory_limit = Some(limit);
+        c.release_memory = Some(|| {});
+        let server = Server::builder(c).start().unwrap();
+        let bulk: String = (0..5000)
+            .map(|i| format!("{{\"index\":{{\"_id\":\"{i}\"}}}}\n{{\"n\":{i},\"k\":\"key {i}\"}}\n"))
+            .collect();
+        let (s, r) = call(&server, None, "POST", "/m/_bulk?refresh=true", &bulk);
+        assert_eq!((s, r["errors"].clone()), (200, json!(false)));
+        assert_eq!(r["items"].as_array().unwrap().len(), 5000);
+        assert_eq!(r["items"][4999]["index"]["_id"], json!("4999"));
+        assert_eq!(count(&server, "m"), json!(5000));
+        if cfg!(target_os = "linux") {
+            let (_, _, text) = raw(&server, None, "GET", "/_prometheus/metrics", "");
+            let gauge = |name: &str| -> f64 {
+                let l = text.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(' '));
+                l.unwrap_or_else(|| panic!("no {name}")).parse().unwrap()
+            };
+            assert!(gauge("ryntar_memory_process_bytes") > 0.0);
+            assert!(gauge("ryntar_memory_ceiling_bytes") > gauge("ryntar_memory_process_bytes"));
+        }
+        server.shutdown().unwrap();
+    }
+}

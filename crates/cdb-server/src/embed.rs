@@ -3,8 +3,8 @@ use crate::auth::{self, Credential, Role};
 use crate::routes::{self, Database, Found, Request, Response, Route, Routes};
 use crate::settings::{check_cluster_secret, hostname, Config, Error, Memory};
 use crate::{
-    api, cluster, http, ilmrun, index, merge_policy, objstore, obs, s3, search, snaprestore, snapshot, tasks, util,
-    vectors, ES_VERSION,
+    api, cluster, http, ilmrun, index, memgov, merge_policy, objstore, obs, s3, search, snaprestore, snapshot, tasks,
+    util, vectors, ES_VERSION,
 };
 use cdb_common::log::{Level, Module};
 use std::collections::HashMap;
@@ -344,6 +344,8 @@ fn start(mut cfg: Config, routes: Routes, reached: &mut Slot) -> Result<Server, 
     objstore::configure_repo_policy(&cfg.path_repo, &cfg.gcs_endpoints, &cfg.s3_endpoints)
         .map_err(|e| Error::Config(format!("repository policy: {}", e.reason)))?;
 
+    // buffer sizes and parallelism for this much memory, before anything is opened or built
+    let sizes = memgov::init(memory.limit, cdb_common::sysinfo::total_memory() as usize);
     // the cache pool holds the block cache and the structure cache (index::STRUCTS, capped below)
     let budget = cdb_common::mem::MemoryBudget::new(
         memory.limit,
@@ -363,8 +365,8 @@ fn start(mut cfg: Config, routes: Routes, reached: &mut Slot) -> Result<Server, 
     // the raw block cache at most 15% (it is needed mainly for _source and one-off decoding)
     index::STRUCTS.cap.store(memory.limit * 45 / 100, Ordering::Relaxed);
     index::STRUCTS.set_budget(budget.clone());
-    // indexing buffers of all shards: 10% of the memory limit (each shard still flushes at 48 MiB)
-    index::PENDING_BUDGET.store(memory.limit / 10, Ordering::Relaxed);
+    // indexing buffers of all shards: 10% of the memory limit
+    index::PENDING_BUDGET.store(sizes.pending, Ordering::Relaxed);
     let cache = cdb_format::BlockCache::new(memory.block_cache, budget.clone());
     let threads = if cfg.threads == 0 {
         std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
@@ -507,6 +509,12 @@ impl Server {
 
     /// Loads the data and starts the threads, the accepting one last.
     fn run(&mut self, cfg: &Config, memory_limit: usize) -> Result<(), Error> {
+        // what is measured from here on keeps the process under its memory
+        if let Some(mut governor) = memgov::Governor::new(cfg.release_memory) {
+            let (relief, quit) = (Relief(Arc::downgrade(&self.core)), self.quit.clone());
+            self.threads
+                .push(spawn("memory", move || governor.run(&relief, &quit))?);
+        }
         let core = &self.core;
         let single = cfg.cluster.is_none();
         if single {
@@ -660,7 +668,7 @@ impl Server {
                         }
                     }
                 };
-                if due.len() > 1 {
+                if due.len() > 1 && memgov::sizes().merge_shards > 1 {
                     std::thread::scope(|sc| {
                         sc.spawn(work);
                         work();
@@ -767,6 +775,30 @@ impl Core {
             first.get_or_insert(format!("catalog: {}", e.reason));
         }
         first.map_or(Ok(()), Err)
+    }
+}
+
+/// What the memory governor may ask of the server.
+struct Relief(std::sync::Weak<Core>);
+
+impl memgov::Relief for Relief {
+    fn evict(&self, bytes: usize) -> usize {
+        let Some(core) = self.0.upgrade() else { return 0 };
+        let n = core.api.cache.shrink(bytes);
+        if n >= bytes {
+            return n;
+        }
+        n + index::STRUCTS.shrink(bytes - n)
+    }
+
+    fn flush(&self) {
+        let Some(core) = self.0.upgrade() else { return };
+        // (never waits for the catalog: the thread has to go on measuring)
+        let list: Vec<_> = match core.api.catalog.try_read() {
+            Ok(c) => c.indices.values().cloned().collect(),
+            Err(_) => return,
+        };
+        list.iter().for_each(|i| i.flush_for_memory());
     }
 }
 

@@ -908,6 +908,7 @@ fn copy_files(
             if quit() {
                 return;
             }
+            crate::memgov::settle();
             let source = || {
                 st.open(&j.blob)?
                     .ok_or_else(|| restore_err(format!("{} missing blob [{}]", plan.at, j.blob)))

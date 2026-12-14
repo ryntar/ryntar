@@ -407,6 +407,7 @@ fn walk(
             }
             continue;
         }
+        crate::memgov::check_search("<agg>")?;
         if n == (hi - lo) as u64 {
             f(
                 b,

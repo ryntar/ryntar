@@ -5556,6 +5556,7 @@ impl ShardAggs {
         scores: Option<&[f32]>,
         kr: Option<crate::exec::KeyRange>,
     ) -> EsResult<()> {
+        crate::memgov::check_search("<agg>")?;
         if self.deferred {
             ext::enter_segment(ctx, st);
         }
@@ -5634,7 +5635,11 @@ impl ShardAggs {
             }
         }
         if !generic.is_empty() {
-            for row in docs {
+            for (k, row) in docs.iter().enumerate() {
+                // (buckets take memory as rows come: looked at now and then)
+                if k % 4096 == 0 {
+                    crate::memgov::check_search("<agg>")?;
+                }
                 let score = scores.map_or(0.0, |s| s[row as usize]);
                 for &i in &generic {
                     collect_one(&self.defs[i], &mut preps[i], &mut self.states[i], row, score, ctx, st)?;
@@ -7457,8 +7462,8 @@ pub fn reduce(spec: &J, mut shards: Vec<ShardAggs>) -> EsResult<J> {
         .map(|d| matches!(d.kind, Kind::Cardinality { .. }).then(Vec::new))
         .collect();
     let mut types: HashMap<String, FType> = HashMap::new();
-    for (si, s) in shards.into_iter().enumerate() {
-        let _ = si;
+    for s in shards {
+        crate::memgov::check_search("<reduce_aggs>")?;
         for (i, st) in s.states.into_iter().enumerate() {
             match (&mut card_parts[i], st) {
                 (Some(parts), St::Card(set)) => parts.push(set),

@@ -935,7 +935,8 @@ pub(crate) fn copy<'s>(
 /// Reserves the buffers of the copy threads in the memory budget; with little room there are fewer threads.
 pub(crate) fn copiers(srv: &Server, dst: &dyn ObjectStore) -> EsResult<(usize, cdb_common::mem::Reservation)> {
     let each = dst.buffer_bytes() + CHUNK;
-    let mut n = COPIERS;
+    // (fewer with little memory: each holds an upload part)
+    let mut n = COPIERS.min(crate::memgov::sizes().merges);
     loop {
         match srv.budget.reserve(cdb_common::mem::Pool::Ingest, n * each) {
             Ok(r) => return Ok((n, r)),
@@ -1645,6 +1646,8 @@ fn upload(
             if stop() || locked(&fatal).is_some() {
                 return;
             }
+            // (a copy waits while memory is short, as a merge does)
+            crate::memgov::settle();
             {
                 let mut g = locked(&run.shards);
                 if g[u.stat].stage == Stage::Failed {

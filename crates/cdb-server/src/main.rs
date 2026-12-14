@@ -13,6 +13,8 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 /// request every half second otherwise faulted in its score columns afresh each time: the 90th percentile of a
 /// phrase query went from 3 to 7 ms. `MIMALLOC_PURGE_DELAY` still overrides it.
 fn tune_allocator() {
+    // (a second of freed memory is a fifth of a small container)
+    let delay = if small_memory() { 50 } else { 1000 };
     unsafe extern "C" {
         fn mi_option_set(option: i32, value: std::ffi::c_long);
     }
@@ -20,8 +22,33 @@ fn tune_allocator() {
     const PURGE_DELAY: i32 = 15;
     if std::env::var_os("MIMALLOC_PURGE_DELAY").is_none() {
         // SAFETY: sets a numeric option; mimalloc reads it on its next purge
-        unsafe { mi_option_set(PURGE_DELAY, 1000) };
+        unsafe { mi_option_set(PURGE_DELAY, delay) };
     }
+}
+
+/// Less than 2 GB of memory, of the machine or the container.
+fn small_memory() -> bool {
+    cdb_common::sysinfo::total_memory() < 2 << 30
+}
+
+/// Huge pages off in a small container: the kernel charges a huge page whole while any part of it is in use, also
+/// after the allocator gave the rest back (90 to 170 MB of a 512 MB container after a load). To be called before
+/// threads start and anything large is allocated.
+fn tune_huge_pages() {
+    #[cfg(target_os = "linux")]
+    if small_memory() {
+        // SAFETY: sets an attribute of the process, no pointers involved
+        unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0) };
+    }
+}
+
+/// Returns the freed memory the allocator keeps to the system.
+fn release_memory() {
+    unsafe extern "C" {
+        fn mi_collect(force: bool);
+    }
+    // SAFETY: may be called from any thread at any time; works on memory that is free already
+    unsafe { mi_collect(true) };
 }
 
 /// Raises the soft limit of open files to the hard limit (on macOS also capped by `kern.maxfilesperproc`),
@@ -82,6 +109,7 @@ fn fail(e: Error) -> ! {
 }
 
 fn main() {
+    tune_huge_pages();
     tune_allocator();
     let args: Vec<String> = std::env::args().skip(1).collect();
     cdb_server::init_logging(&args).unwrap_or_else(|e| fail(e));
@@ -93,7 +121,8 @@ fn main() {
             "the open files limit is low: segments may fail to open under load; raise it (ulimit -n 65535)";
             limit = open_files.to_string().as_str());
     }
-    let config = Config::from_args(&args).unwrap_or_else(|e| fail(e));
+    let mut config = Config::from_args(&args).unwrap_or_else(|e| fail(e));
+    config.release_memory = Some(release_memory);
     // SIGTERM/SIGINT: the server stops only after the node has left the cluster. Registered before the start: a
     // signal that arrives during it stops the server as soon as it has started
     let term = Arc::new(AtomicBool::new(false));

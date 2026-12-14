@@ -50,6 +50,10 @@ pub struct Config {
     /// Memory limit in bytes for caches, searches and indexing buffers. Default: 75% of the memory of the machine
     /// or the container; a program with memory needs of its own should set it.
     pub memory_limit: Option<usize>,
+    /// Returns memory that is free, but kept by the allocator of the program, to the system (`mi_collect(true)` of
+    /// mimalloc, `malloc_trim(0)` of glibc). Called from a thread of the server, up to 100 times a second, while the
+    /// process is close to the memory of the machine or the container. Default: none.
+    pub release_memory: Option<fn()>,
     /// Block cache in bytes; at most 15% of the memory limit is used. Default: 40% of the memory limit.
     pub block_cache_size: Option<usize>,
     /// Memory for what running searches hold, in bytes. Default: 40% of the memory limit.
@@ -109,6 +113,7 @@ impl Default for Config {
             http_addr: "127.0.0.1:9200".into(),
             data_dir: "./data".into(),
             memory_limit: None,
+            release_memory: None,
             block_cache_size: None,
             query_memory: None,
             ingest_memory: None,
@@ -322,6 +327,7 @@ impl Config {
             http_addr: get("http-addr", "RYNTAR_HTTP_ADDR", &d.http_addr),
             data_dir: core.data_dir,
             memory_limit: Some(core.memory_limit),
+            release_memory: None,
             block_cache_size: Some(core.block_cache_size),
             query_memory: Some(core.query_memory),
             ingest_memory: Some(core.ingest_memory),

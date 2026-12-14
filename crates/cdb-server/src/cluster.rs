@@ -3441,6 +3441,7 @@ fn bulk(n: &Node, req: &Request, default_index: Option<&&str>) -> EsResult<Respo
     let t0 = Instant::now();
     // parsing, source copies and the replica journal — roughly triple the body size
     let _press = util::PRESSURE.acquire(req.body.len() * 3)?;
+    crate::memgov::admit_write(req.body.len())?;
     let refresh = matches!(req.param("refresh"), Some("" | "true" | "wait_for"));
     let (ops, errs) = parse_bulk(n, req, default_index)?;
     let mut all = send_ops(n, ops, refresh)?;

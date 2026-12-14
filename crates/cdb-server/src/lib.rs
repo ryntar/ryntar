@@ -39,7 +39,9 @@
 //! # What the library leaves to the program
 //!
 //! It installs no global allocator, no signal handlers and no panic hook, and does not change the limit of open
-//! files; the `ryntar-server` binary does these in its `main.rs`. It writes its log to stderr (level `info`);
+//! files; the `ryntar-server` binary does these in its `main.rs`. In a small container it also turns transparent huge
+//! pages off and gives [`Config::release_memory`], without which memory the program's allocator keeps after it was
+//! freed counts as used. It writes its log to stderr (level `info`);
 //! [`init_logging`] changes the level and format and is never called by the library. Its threads for vector graph
 //! builds, segment builds, the slow log and trace export, once started, stay for the life of the process, and
 //! it uses rayon's global thread pool. Some rarely used settings are read from the environment only
@@ -95,6 +97,7 @@ mod kuromoji;
 mod langstem;
 mod lattice;
 mod mapping;
+mod memgov;
 mod merge_policy;
 mod mlt;
 mod multiterm;

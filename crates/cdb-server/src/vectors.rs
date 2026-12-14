@@ -1528,9 +1528,6 @@ fn build_later(storage: &dyn Storage, base: &str, fields: &[(FieldBuf, Option<hn
 /// segment merged away before any search is dropped with the next one.
 static FRESH: Mutex<Vec<(String, u32, VecGraph)>> = Mutex::new(Vec::new());
 
-/// At most this many bytes of graphs wait in [`FRESH`].
-const FRESH_BYTES: usize = 128 << 20;
-
 fn stage_fresh(base: &str, col: u32, g: VecGraph) {
     if !searched_lately() {
         return;
@@ -1538,7 +1535,8 @@ fn stage_fresh(base: &str, col: u32, g: VecGraph) {
     let Ok(mut fresh) = FRESH.lock() else { return };
     fresh.push((base.to_string(), col, g));
     let mut total: usize = fresh.iter().map(|e| e.2.bytes()).sum();
-    while total > FRESH_BYTES && !fresh.is_empty() {
+    // (128 MB at most, less with little memory)
+    while total > crate::memgov::sizes().fresh_graphs && !fresh.is_empty() {
         total -= fresh.remove(0).2.bytes();
     }
 }

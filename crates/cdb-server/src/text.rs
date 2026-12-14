@@ -323,8 +323,6 @@ fn analyze_range(
     Ok(part)
 }
 
-/// Postings collected in memory up to this size before they are written out as a sorted run.
-const RUN_BYTES: usize = 128 << 20;
 /// Rows analysed at a time (their text is in memory together).
 const WINDOW_ROWS: u32 = 2048;
 
@@ -449,7 +447,8 @@ impl<'a> Run<'a> {
 impl TextField {
     /// Builds the index of a field of `rows` rows straight into the index file at `path`, with bounded
     /// memory: rows are analysed a window at a time (in parallel), the postings are written out as sorted runs
-    /// whenever they grow past [`RUN_BYTES`], and the runs are merged term by term into the file. Only the term
+    /// whenever they grow past `memgov::Sizes::text_run` (128 MB, less with little memory), and the runs are
+    /// merged term by term into the file. Only the term
     /// dictionary and the per-row norms stay in memory. (Building a whole shard's index in memory took many
     /// gigabytes on large text corpora.)
     pub fn build_to(
@@ -460,7 +459,16 @@ impl TextField {
         storage: &std::sync::Arc<dyn cdb_format::storage::Storage>,
         path: &str,
     ) -> EsResult<()> {
-        Self::build_to_with(f, reg, rows, get, storage, path, RUN_BYTES, WINDOW_ROWS)
+        Self::build_to_with(
+            f,
+            reg,
+            rows,
+            get,
+            storage,
+            path,
+            crate::memgov::sizes().text_run,
+            WINDOW_ROWS,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -963,30 +971,37 @@ pub(crate) fn merge_indexes(cx: &crate::segparts::MergeCx<'_>) -> EsResult<()> {
     }
     let scope = cx.child.map(|c| c.path.as_str());
     let fields = fields_in_scope(cx.index, scope);
-    fields
-        .par_iter()
-        .map(|f| -> EsResult<()> {
-            let mut srcs = Vec::with_capacity(cx.sources.len());
-            for st in cx.sources {
-                let p = st.seg.text_path(f.col);
-                if cx.storage.size(&p).is_err() {
-                    return Ok(());
-                }
-                match TextFile::open(&**cx.storage, &p) {
-                    Ok(Some(t)) if t.rows == st.seg.rows => srcs.push(t),
-                    _ => return Ok(()),
-                }
+    let merge_one = |f: &FieldDef| -> EsResult<()> {
+        let mut srcs = Vec::with_capacity(cx.sources.len());
+        for st in cx.sources {
+            let p = st.seg.text_path(f.col);
+            if cx.storage.size(&p).is_err() {
+                return Ok(());
             }
-            let approximate = analyzer_of(f, &cx.index.analyzers)?.approximate;
-            merge_field(
-                &**cx.storage,
-                &cx.file(&format!("tx{}c", f.col)),
-                &srcs,
-                rm,
-                approximate,
-            )
-        })
-        .collect::<EsResult<Vec<()>>>()?;
+            match TextFile::open(&**cx.storage, &p) {
+                Ok(Some(t)) if t.rows == st.seg.rows => srcs.push(t),
+                _ => return Ok(()),
+            }
+        }
+        let approximate = analyzer_of(f, &cx.index.analyzers)?.approximate;
+        merge_field(
+            &**cx.storage,
+            &cx.file(&format!("tx{}c", f.col)),
+            &srcs,
+            rm,
+            approximate,
+        )
+    };
+    // the fields side by side; with little memory a few at a time
+    let full = crate::memgov::Sizes::is_full();
+    let at_once = if full {
+        fields.len()
+    } else {
+        crate::memgov::sizes().merge_cols
+    };
+    for wave in fields.chunks(at_once.max(1)) {
+        wave.par_iter().map(merge_one).collect::<EsResult<Vec<()>>>()?;
+    }
     Ok(())
 }
 
@@ -1002,7 +1017,7 @@ fn merge_field(
 ) -> EsResult<()> {
     let rows = rm.rows() as usize;
     let mut norms = vec![0u8; rows];
-    let mut present_rows: Vec<u32> = Vec::new();
+    let mut present = roaring::RoaringBitmap::new();
     let mut doc_count = 0u64;
     for (s, f) in srcs.iter().enumerate() {
         let map = rm.source(s);
@@ -1013,17 +1028,15 @@ fn merge_field(
                 doc_count += (v != 0) as u64;
             }
         }
-        for old in f.present()? {
-            if let Some(&nr) = map
-                .get(old as usize)
-                .filter(|n| **n != crate::segparts::RowMap::DROPPED)
-            {
-                present_rows.push(nr);
-            }
-        }
+        let kept = f.present()?.into_iter().filter_map(|old| {
+            map.get(old as usize)
+                .copied()
+                .filter(|n| *n != crate::segparts::RowMap::DROPPED)
+        });
+        present.append(kept).map_err(|e| {
+            crate::error::EsError::new(500, "exception", format!("{path}: merged rows out of order: {e}"))
+        })?;
     }
-    let present = roaring::RoaringBitmap::from_sorted_iter(present_rows)
-        .map_err(|e| crate::error::EsError::new(500, "exception", format!("{path}: merged rows out of order: {e}")))?;
     let mut w = TextWriter::create(storage, path, &norms, &present, approximate)?;
     let mut iters: Vec<crate::textfmt::TermIter<'_>> = srcs.iter().map(|f| f.all_terms()).collect();
     // the sources that still have terms; each step takes the smallest term and the sources that have it, in

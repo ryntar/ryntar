@@ -3666,6 +3666,22 @@ impl ReqCache {
     }
 }
 
+/// Bytes written up to a size; a write past it fails.
+struct AtMost(Vec<u8>, usize);
+
+impl std::io::Write for AtMost {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        if self.0.len() + b.len() > self.1 {
+            return Err(std::io::ErrorKind::OutOfMemory.into());
+        }
+        self.0.extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 impl ShardExec for Local<'_> {
     fn shards(&self) -> usize {
         self.0.len()
@@ -3697,9 +3713,12 @@ impl ShardExec for Local<'_> {
             }
         }
         let r = run_shard(t, i, req, specs, k, after)?;
-        if let Ok(b) = bincode::serialize(&r) {
+        // (a result too large for the cache is not serialized to its end)
+        let largest = REQ_CACHE.lock().map_or(0, |c| c.cap / 8);
+        let mut b = AtMost(Vec::new(), largest);
+        if bincode::serialize_into(&mut b, &r).is_ok() {
             if let Ok(mut c) = REQ_CACHE.lock() {
-                c.put(key, b);
+                c.put(key, b.0);
             }
         }
         Ok(r)

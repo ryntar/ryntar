@@ -91,11 +91,20 @@ fn size_text(bytes: usize) -> String {
 
 /// Elasticsearch's error of the request circuit breaker: `wanted` bytes would be in use, over `limit`.
 pub fn breaker_error(what: &str, wanted: usize, limit: usize) -> EsError {
+    tripped("request", what, wanted, limit)
+}
+
+/// The same of its parent circuit breaker, which looks at the memory really in use (see `memgov`).
+pub fn parent_error(what: &str, wanted: usize, limit: usize) -> EsError {
+    tripped("parent", what, wanted, limit)
+}
+
+fn tripped(breaker: &str, what: &str, wanted: usize, limit: usize) -> EsError {
     let mut e = EsError::new(
         429,
         "circuit_breaking_exception",
         format!(
-            "[request] Data too large, data for [{what}] would be [{wanted}/{}], which is larger than the limit of [{limit}/{}]",
+            "[{breaker}] Data too large, data for [{what}] would be [{wanted}/{}], which is larger than the limit of [{limit}/{}]",
             size_text(wanted),
             size_text(limit)
         ),

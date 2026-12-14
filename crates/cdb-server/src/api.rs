@@ -51,6 +51,25 @@ pub struct Server {
     saved: Mutex<String>,
 }
 
+/// Consecutive parts of a bulk request of about `max` bytes of documents each (one at least): the documents of a
+/// part are parsed and applied before the next one is parsed. Parsed documents take several times the memory of
+/// their JSON; with normal memory the request is one part.
+fn bulk_windows(sizes: impl Iterator<Item = usize>, max: usize) -> Vec<std::ops::Range<usize>> {
+    let (mut out, mut start, mut held, mut n) = (Vec::new(), 0, 0usize, 0);
+    for s in sizes {
+        if n > start && held.saturating_add(s) > max {
+            out.push(start..n);
+            (start, held) = (n, 0);
+        }
+        held += s;
+        n += 1;
+    }
+    if n > start {
+        out.push(start..n);
+    }
+    out
+}
+
 pub(crate) fn ok(v: J) -> EsResult<Response> {
     let trace = crate::obs::current();
     let c = crate::obs::clock(&trace);
@@ -339,6 +358,7 @@ impl Server {
                 .load(std::sync::atomic::Ordering::Relaxed)
                 .min(1 << 50) as f64,
         ));
+        g.extend(crate::memgov::gauges());
         let p = &*crate::util::PRESSURE;
         g.push(("indexing_pressure_bytes", vec![], p.used() as f64));
         g.push((
@@ -2054,6 +2074,7 @@ impl Server {
     fn bulk(&self, req: &Request, default_index: Option<&&str>) -> EsResult<Response> {
         let t0 = Instant::now();
         let _press = util::PRESSURE.acquire(req.body.len() * 3)?;
+        crate::memgov::admit_write(req.body.len())?;
         let body = &req.body;
         let mut lines = body
             .split(|b| *b == b'\n')
@@ -2197,7 +2218,10 @@ impl Server {
                 },
             )
             .collect();
-        let skipped = |i: usize| dropped.get(i) == Some(&true) || ingest_errors.get(i).is_some_and(|e| e.is_some());
+        let skip: Vec<bool> = (0..ops.len())
+            .map(|i| dropped.get(i) == Some(&true) || ingest_errors.get(i).is_some_and(|e| e.is_some()))
+            .collect();
+        let skipped = |i: usize| skip[i];
         // the write targets that are an index or an alias of the catalog (not a data stream, which looks at each
         // document) are resolved once per request, with their blocks and whether their mapping has a join field
         let mut targets: HashMap<&str, Option<EsResult<(Arc<Index>, bool)>>> = HashMap::new();
@@ -2223,182 +2247,198 @@ impl Server {
         }
         // parse documents in parallel; apply in order
         type Prepared = EsResult<(Arc<Index>, Option<crate::index::ParsedDoc>)>;
-        let prepared: Vec<Prepared> = self.pool.install(|| {
-            use rayon::prelude::*;
-            ops.par_iter()
-                .enumerate()
-                .map(|(i, (action, idx, _, src, _, _))| {
-                    let (index, join) = match targets.get(idx.as_str()) {
-                        Some(Some(r)) => r.clone()?,
-                        _ => (self.write_target_op(idx, action == "create", src.as_deref())?, true),
-                    };
-                    let parsed = match (action.as_str(), src) {
-                        // dropped or failed in a pipeline: nothing to parse
-                        _ if skipped(i) => None,
-                        ("index" | "create", Some(s)) => {
-                            let v: J = serde_json::from_slice(s).map_err(|e| {
-                                EsError::document_parsing(format!("[1:{}] failed to parse: {e}", e.column()))
-                            })?;
-                            if !v.is_object() {
-                                return Err(EsError::document_parsing(
-                                    "[1:1] failed to parse: root must be an object",
-                                ));
-                            }
-                            // (only a join field asks for a routing)
-                            if join {
-                                crate::join::routing_check(&index, &v, routings[i].is_some()).map_err(|mut e| {
+        let only_index = ops.iter().all(|(a, ..)| a == "index" || a == "create");
+        let windows = bulk_windows(
+            ops.iter().map(|op| op.3.map_or(0, |s| s.len())),
+            crate::memgov::sizes().bulk_window,
+        );
+        for window in windows {
+            if window.start > 0 {
+                crate::memgov::settle();
+            }
+            let prepared: Vec<Prepared> = self.pool.install(|| {
+                use rayon::prelude::*;
+                ops[window.clone()]
+                    .par_iter()
+                    .enumerate()
+                    .map(|(k, (action, idx, _, src, _, _))| {
+                        let i = window.start + k;
+                        let (index, join) = match targets.get(idx.as_str()) {
+                            Some(Some(r)) => r.clone()?,
+                            _ => (self.write_target_op(idx, action == "create", src.as_deref())?, true),
+                        };
+                        let parsed = match (action.as_str(), src) {
+                            // dropped or failed in a pipeline: nothing to parse
+                            _ if skipped(i) => None,
+                            ("index" | "create", Some(s)) => {
+                                let v: J = serde_json::from_slice(s).map_err(|e| {
+                                    EsError::document_parsing(format!("[1:{}] failed to parse: {e}", e.column()))
+                                })?;
+                                if !v.is_object() {
+                                    return Err(EsError::document_parsing(
+                                        "[1:1] failed to parse: root must be an object",
+                                    ));
+                                }
+                                // (only a join field asks for a routing)
+                                if join {
+                                    crate::join::routing_check(&index, &v, routings[i].is_some()).map_err(
+                                        |mut e| {
+                                            e.fill_doc(Some(s), ops[i].2.as_deref().unwrap_or(""));
+                                            e
+                                        },
+                                    )?;
+                                }
+                                let mut d = index.parse_doc(&v).map_err(|mut e| {
                                     e.fill_doc(Some(s), ops[i].2.as_deref().unwrap_or(""));
                                     e
                                 })?;
+                                d.routing = routings[i].clone();
+                                Some(d)
                             }
-                            let mut d = index.parse_doc(&v).map_err(|mut e| {
-                                e.fill_doc(Some(s), ops[i].2.as_deref().unwrap_or(""));
-                                e
-                            })?;
-                            d.routing = routings[i].clone();
-                            Some(d)
-                        }
-                        _ => None,
+                            _ => None,
+                        };
+                        Ok((index, parsed))
+                    })
+                    .collect()
+            });
+            // a bulk of only index/create operations takes each shard's lock once (see `Index::index_docs`); with
+            // deletes or updates among them the operations stay one by one, in order
+            type Applied = EsResult<(Arc<Index>, String, crate::index::OpOutcome, u16)>;
+            let mut applied: Vec<Option<Applied>> = window.clone().map(|_| None).collect();
+            let mut prepared: Vec<Option<Prepared>> = prepared.into_iter().map(Some).collect();
+            if only_index {
+                let mut groups: Vec<(Arc<Index>, Vec<usize>, Vec<crate::index::NewDoc>)> = Vec::new();
+                for (k, (action, _, id, src, _, cas)) in ops[window.clone()].iter().enumerate() {
+                    if skipped(window.start + k) || !matches!(prepared[k], Some(Ok(_))) {
+                        continue;
+                    }
+                    let Some(Ok((index, parsed))) = prepared[k].take() else {
+                        continue;
                     };
-                    Ok((index, parsed))
-                })
-                .collect()
-        });
-        // a bulk of only index/create operations takes each shard's lock once (see `Index::index_docs`); with
-        // deletes or updates among them the operations stay one by one, in order
-        type Applied = EsResult<(Arc<Index>, String, crate::index::OpOutcome, u16)>;
-        let mut applied: Vec<Option<Applied>> = (0..ops.len()).map(|_| None).collect();
-        let mut prepared: Vec<Option<Prepared>> = prepared.into_iter().map(Some).collect();
-        if ops.iter().all(|(a, ..)| a == "index" || a == "create") {
-            let mut groups: Vec<(Arc<Index>, Vec<usize>, Vec<crate::index::NewDoc>)> = Vec::new();
-            for (i, (action, _, id, src, _, cas)) in ops.iter().enumerate() {
-                if skipped(i) || !matches!(prepared[i], Some(Ok(_))) {
-                    continue;
-                }
-                let Some(Ok((index, parsed))) = prepared[i].take() else {
-                    continue;
-                };
-                let doc = crate::index::NewDoc {
-                    id: id.clone().unwrap_or_else(util::new_id),
-                    source: Arc::from(src.unwrap_or(&[])),
-                    doc: parsed.unwrap_or_default(),
-                    create: action == "create",
-                    if_seq: *cas,
-                    auto_id: id.is_none(),
-                };
-                match groups.iter_mut().find(|g| Arc::ptr_eq(&g.0, &index)) {
-                    Some(g) => {
-                        g.1.push(i);
-                        g.2.push(doc);
+                    let doc = crate::index::NewDoc {
+                        id: id.clone().unwrap_or_else(util::new_id),
+                        source: Arc::from(src.unwrap_or(&[])),
+                        doc: parsed.unwrap_or_default(),
+                        create: action == "create",
+                        if_seq: *cas,
+                        auto_id: id.is_none(),
+                    };
+                    match groups.iter_mut().find(|g| Arc::ptr_eq(&g.0, &index)) {
+                        Some(g) => {
+                            g.1.push(k);
+                            g.2.push(doc);
+                        }
+                        None => groups.push((index, vec![k], vec![doc])),
                     }
-                    None => groups.push((index, vec![i], vec![doc])),
+                }
+                for (index, at, docs) in groups {
+                    let ids: Vec<String> = docs.iter().map(|d| d.id.clone()).collect();
+                    for ((i, id), r) in at.into_iter().zip(ids).zip(index.index_docs(docs)) {
+                        applied[i] = Some(r.map(|o| {
+                            let st = if matches!(o.result, OpResult::Created) {
+                                201
+                            } else {
+                                200
+                            };
+                            (index.clone(), id, o, st)
+                        }));
+                    }
                 }
             }
-            for (index, at, docs) in groups {
-                let ids: Vec<String> = docs.iter().map(|d| d.id.clone()).collect();
-                for ((i, id), r) in at.into_iter().zip(ids).zip(index.index_docs(docs)) {
-                    applied[i] = Some(r.map(|o| {
-                        let st = if matches!(o.result, OpResult::Created) {
-                            201
-                        } else {
-                            200
-                        };
-                        (index.clone(), id, o, st)
-                    }));
-                }
-            }
-        }
-        for (i, ((action, idx, id, src, retry, cas), prep)) in ops.iter().zip(prepared).enumerate() {
-            if dropped.get(i) == Some(&true) {
-                // a `drop` processor: the item is acknowledged and nothing is written
-                push_item(
-                    &mut items,
-                    &json!({ action.as_str(): {
-                        "_index": idx, "_id": id.as_deref().unwrap_or("auto-generated"), "_version": -3, "result": "noop",
-                        "_shards": {"total": 0, "successful": 0, "failed": 0}, "status": 200
-                    }}),
-                );
-                continue;
-            }
-            let res: Applied = (|| {
-                if let Some(r) = applied[i].take() {
-                    return r;
-                }
-                if let Some(e) = ingest_errors.get_mut(i).and_then(|e| e.take()) {
-                    return Err(e);
-                }
-                let (index, parsed) =
-                    prep.ok_or_else(|| EsError::new(500, "exception", "bulk item applied twice"))??;
-                match action.as_str() {
-                    "index" | "create" => {
-                        let id = id.clone().unwrap_or_else(util::new_id);
-                        let src = src.unwrap_or(&[]);
-                        let o = index.index_doc(
-                            id.clone(),
-                            Arc::from(src),
-                            parsed.unwrap_or_default(),
-                            action == "create",
-                            *cas,
-                        )?;
-                        let st = if matches!(o.result, OpResult::Created) {
-                            201
-                        } else {
-                            200
-                        };
-                        Ok((index, id, o, st))
-                    }
-                    "delete" => {
-                        let id = id.clone().ok_or_else(|| {
-                            EsError::new(
-                                400,
-                                "action_request_validation_exception",
-                                "Validation Failed: 1: id is missing;",
-                            )
-                        })?;
-                        let o = index.delete_doc_cas(&id, routings[i].as_deref(), *cas)?;
-                        let st = if matches!(o.result, OpResult::NotFound) {
-                            404
-                        } else {
-                            200
-                        };
-                        Ok((index, id, o, st))
-                    }
-                    _ => {
-                        let id = id.clone().ok_or_else(|| {
-                            EsError::new(
-                                400,
-                                "action_request_validation_exception",
-                                "Validation Failed: 1: id is missing;",
-                            )
-                        })?;
-                        let body: J = serde_json::from_slice(src.unwrap_or(b"{}"))
-                            .map_err(|e| EsError::x_content(e.to_string()))?;
-                        let o = self.do_update(&index, &id, routings[i].as_deref(), &body, *retry)?;
-                        let st = if matches!(o.result, OpResult::Created) {
-                            201
-                        } else {
-                            200
-                        };
-                        Ok((index, id, o, st))
-                    }
-                }
-            })();
-            match res {
-                Ok((index, id, o, st)) => {
-                    if !items.is_empty() {
-                        items.push(b',');
-                    }
-                    Self::write_item_ok(&mut items, action.as_str(), &index, &id, &o, st, Self::forced(req));
-                    if !touched.iter().any(|t| t.name == index.name) {
-                        touched.push(index);
-                    }
-                }
-                Err(e) => {
-                    errors = true;
+            for (k, ((action, idx, id, src, retry, cas), prep)) in ops[window.clone()].iter().zip(prepared).enumerate()
+            {
+                let i = window.start + k;
+                if dropped.get(i) == Some(&true) {
+                    // a `drop` processor: the item is acknowledged and nothing is written
                     push_item(
                         &mut items,
-                        &json!({ action.as_str(): Self::item_err(idx, id.as_deref().unwrap_or(""), &e) }),
+                        &json!({ action.as_str(): {
+                            "_index": idx, "_id": id.as_deref().unwrap_or("auto-generated"), "_version": -3, "result": "noop",
+                            "_shards": {"total": 0, "successful": 0, "failed": 0}, "status": 200
+                        }}),
                     );
+                    continue;
+                }
+                let res: Applied = (|| {
+                    if let Some(r) = applied[k].take() {
+                        return r;
+                    }
+                    if let Some(e) = ingest_errors.get_mut(i).and_then(|e| e.take()) {
+                        return Err(e);
+                    }
+                    let (index, parsed) =
+                        prep.ok_or_else(|| EsError::new(500, "exception", "bulk item applied twice"))??;
+                    match action.as_str() {
+                        "index" | "create" => {
+                            let id = id.clone().unwrap_or_else(util::new_id);
+                            let src = src.unwrap_or(&[]);
+                            let o = index.index_doc(
+                                id.clone(),
+                                Arc::from(src),
+                                parsed.unwrap_or_default(),
+                                action == "create",
+                                *cas,
+                            )?;
+                            let st = if matches!(o.result, OpResult::Created) {
+                                201
+                            } else {
+                                200
+                            };
+                            Ok((index, id, o, st))
+                        }
+                        "delete" => {
+                            let id = id.clone().ok_or_else(|| {
+                                EsError::new(
+                                    400,
+                                    "action_request_validation_exception",
+                                    "Validation Failed: 1: id is missing;",
+                                )
+                            })?;
+                            let o = index.delete_doc_cas(&id, routings[i].as_deref(), *cas)?;
+                            let st = if matches!(o.result, OpResult::NotFound) {
+                                404
+                            } else {
+                                200
+                            };
+                            Ok((index, id, o, st))
+                        }
+                        _ => {
+                            let id = id.clone().ok_or_else(|| {
+                                EsError::new(
+                                    400,
+                                    "action_request_validation_exception",
+                                    "Validation Failed: 1: id is missing;",
+                                )
+                            })?;
+                            let body: J = serde_json::from_slice(src.unwrap_or(b"{}"))
+                                .map_err(|e| EsError::x_content(e.to_string()))?;
+                            let o = self.do_update(&index, &id, routings[i].as_deref(), &body, *retry)?;
+                            let st = if matches!(o.result, OpResult::Created) {
+                                201
+                            } else {
+                                200
+                            };
+                            Ok((index, id, o, st))
+                        }
+                    }
+                })();
+                match res {
+                    Ok((index, id, o, st)) => {
+                        if !items.is_empty() {
+                            items.push(b',');
+                        }
+                        Self::write_item_ok(&mut items, action.as_str(), &index, &id, &o, st, Self::forced(req));
+                        if !touched.iter().any(|t| t.name == index.name) {
+                            touched.push(index);
+                        }
+                    }
+                    Err(e) => {
+                        errors = true;
+                        push_item(
+                            &mut items,
+                            &json!({ action.as_str(): Self::item_err(idx, id.as_deref().unwrap_or(""), &e) }),
+                        );
+                    }
                 }
             }
         }
@@ -2420,6 +2460,7 @@ impl Server {
     }
 
     fn index_one(&self, req: &Request, idx: &str, id: Option<&&str>, create: bool) -> EsResult<Response> {
+        crate::memgov::admit_write(req.body.len())?;
         let create = create || req.param("op_type") == Some("create");
         let routing = self.write_routing(idx, req.param("routing"))?;
         // an ingest pipeline may rewrite the document, send it elsewhere or drop it
@@ -3621,6 +3662,16 @@ mod fp_tests {
 #[cfg(test)]
 mod server_tests {
     use super::*;
+
+    #[test]
+    fn a_bulk_request_is_cut_into_parts_of_bounded_size() {
+        let cut = |sizes: &[usize], max| super::bulk_windows(sizes.iter().copied(), max);
+        assert!(cut(&[], 10).is_empty());
+        assert_eq!(cut(&[4, 4, 4], usize::MAX), vec![0..3]);
+        assert_eq!(cut(&[4, 4, 4, 0, 0], 8), vec![0..2, 2..5]);
+        // a document larger than a part is one by itself
+        assert_eq!(cut(&[50, 4, 50, 50], 10), vec![0..1, 1..2, 2..3, 3..4]);
+    }
 
     fn server() -> (Server, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("cdbs-test-{}", util::new_id()));
