@@ -47,6 +47,84 @@ pub struct TermMatcher {
     kind: Kind,
     /// terms are lower-cased before matching (the pattern already is)
     fold: bool,
+    /// a literal every matching term holds, to look for over many terms at once ([`TermMatcher::codes`])
+    need: Option<Need>,
+}
+
+/// A literal every matching term of a wildcard pattern holds, searched for over the packed bytes of a
+/// dictionary chunk.
+#[derive(Clone, Debug)]
+struct Need {
+    find: memchr::memmem::Finder<'static>,
+    len: usize,
+    shape: Shape,
+    /// terms that hold one of these characters are always tested: their lower case holds ASCII letters that
+    /// their own bytes do not (`İ` and the Kelvin sign; no other character, see the tests)
+    odd: Option<[memchr::memmem::Finder<'static>; 2]>,
+}
+
+/// What the literal of a [`Need`] decides about a term that holds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shape {
+    /// `*literal*`: the term matches
+    Contains,
+    /// `*literal`: the term matches when it ends with the literal
+    EndsWith,
+    /// anything else: the term is tested
+    Test,
+}
+
+/// The characters whose lower case holds an ASCII letter although they are not ASCII themselves.
+const ODD: [&str; 2] = ["\u{130}", "\u{212a}"];
+
+impl Need {
+    /// The literal of a wildcard pattern to search for (`None`: none worth it).
+    fn of(toks: &[Tok], fold: bool) -> Option<Need> {
+        let ascii_run = |l: &[u8]| -> Vec<u8> {
+            // (under folding only ASCII text has its letters where the term has them)
+            l.split(|b| !b.is_ascii())
+                .max_by_key(|r| r.len())
+                .unwrap_or_default()
+                .to_vec()
+        };
+        let exact = match toks {
+            [Tok::Many, Tok::Lit(l, _), Tok::Many] => Some((l, Shape::Contains)),
+            [Tok::Many, Tok::Lit(l, _)] => Some((l, Shape::EndsWith)),
+            _ => None,
+        };
+        let (lit, shape) = match exact {
+            Some((l, shape)) if !fold || l.is_ascii() => (l.clone(), shape),
+            _ => {
+                // (the literal a case-sensitive pattern starts with is the prefix range already: another one is
+                // taken when there is one)
+                let more = !fold
+                    && matches!(toks.first(), Some(Tok::Lit(..)))
+                    && toks[1..].iter().any(|t| matches!(t, Tok::Lit(l, _) if l.len() >= 2));
+                let best = toks[more as usize..]
+                    .iter()
+                    .filter_map(|t| match t {
+                        Tok::Lit(l, _) if fold => Some(ascii_run(l)),
+                        Tok::Lit(l, _) => Some(l.clone()),
+                        _ => None,
+                    })
+                    .max_by_key(|l| l.len())?;
+                if best.len() < 2 {
+                    return None;
+                }
+                (best, Shape::Test)
+            }
+        };
+        if lit.is_empty() {
+            return None;
+        }
+        let finder = |l: &[u8]| memchr::memmem::Finder::new(l).into_owned();
+        Some(Need {
+            len: lit.len(),
+            find: finder(&lit),
+            shape,
+            odd: fold.then(|| ODD.map(|c| finder(c.as_bytes()))),
+        })
+    }
 }
 
 fn utf8_len(first: u8) -> usize {
@@ -155,6 +233,7 @@ impl TermMatcher {
             toks.push(Tok::Many);
             return TermMatcher {
                 prefix: String::new(),
+                need: Need::of(&toks, true),
                 kind: Kind::Glob(toks),
                 fold: true,
             };
@@ -163,6 +242,7 @@ impl TermMatcher {
             prefix: value.to_string(),
             kind: Kind::Prefix,
             fold: false,
+            need: None,
         }
     }
 
@@ -207,6 +287,7 @@ impl TermMatcher {
         };
         TermMatcher {
             prefix,
+            need: Need::of(&toks, case_insensitive),
             kind: Kind::Glob(toks),
             fold: case_insensitive,
         }
@@ -240,6 +321,7 @@ impl TermMatcher {
                 };
                 return Ok(TermMatcher {
                     prefix,
+                    need: Need::of(&toks, false),
                     kind: Kind::Glob(toks),
                     fold: false,
                 });
@@ -281,6 +363,7 @@ impl TermMatcher {
             prefix,
             kind: Kind::Regex(re, dfa),
             fold: false,
+            need: None,
         })
     }
 
@@ -305,6 +388,127 @@ impl TermMatcher {
             Kind::Glob(toks) => glob::<false>(toks, term.as_bytes()),
             Kind::Regex(re, _) => re.is_match(term),
         }
+    }
+
+    /// Calls `hit` with the code of every matching value of a sorted dictionary kept in packed chunks, in code
+    /// order. `chunk(c)` gives the values of codes `c * chunk_len ..`; `range` is the code range of the values
+    /// that start with [`TermMatcher::literal_prefix`] (all of them without one). The values are UTF-8.
+    ///
+    /// A wildcard pattern with a literal looks for it over the bytes of a whole chunk at once and tests only the
+    /// terms that hold it (none for `*literal*` and `*literal`, which the literal decides): matching costs the
+    /// search, not a call per term.
+    pub fn codes<E>(
+        &self,
+        range: std::ops::Range<u32>,
+        chunk_len: usize,
+        mut chunk: impl FnMut(usize) -> Result<std::sync::Arc<cdb_format::StrVec>, E>,
+        mut hit: impl FnMut(u32),
+    ) -> Result<(), E> {
+        if range.is_empty() {
+            return Ok(());
+        }
+        let test = |b: &[u8]| match std::str::from_utf8(b) {
+            Ok(t) => self.is_match(t),
+            Err(_) => self.is_match(&String::from_utf8_lossy(b)),
+        };
+        let mut walk = match &self.kind {
+            Kind::Regex(_, Some(dfa)) => Some(DfaWalk::new(dfa)),
+            _ => None,
+        };
+        let mut lower: Vec<u8> = Vec::new();
+        let mut cands: Vec<(usize, bool)> = Vec::new();
+        let (first, last) = (range.start as usize / chunk_len, (range.end as usize - 1) / chunk_len);
+        for c in first..=last {
+            let ch = chunk(c)?;
+            let base = c * chunk_len;
+            let a = (range.start as usize).saturating_sub(base);
+            let b = ch.len().min(range.end as usize - base);
+            if a >= b {
+                continue;
+            }
+            if matches!(self.kind, Kind::Prefix) {
+                (a..b).for_each(|i| hit((base + i) as u32));
+                continue;
+            }
+            let Some(need) = &self.need else {
+                let mut i = a;
+                while i < b {
+                    let t = ch.get(i);
+                    i += 1;
+                    let m = match walk.as_mut().map(|w| w.feed(t)) {
+                        None | Some(Walked::Unknown) => test(t),
+                        Some(Walked::Match) => true,
+                        Some(Walked::Miss) => false,
+                        Some(Walked::Dead(end)) => {
+                            i += run_by(b - i, |k| ch.get(i + k).starts_with(&t[..end]));
+                            false
+                        }
+                    };
+                    if m {
+                        hit((base + i - 1) as u32);
+                    }
+                }
+                continue;
+            };
+            let (offs, bytes) = ch.arrow_buffers();
+            let (from, to) = (offs[a] as usize, offs[b] as usize);
+            let hay: &[u8] = if self.fold {
+                lower.clear();
+                lower.extend_from_slice(&bytes[..to]);
+                lower.make_ascii_lowercase();
+                &lower
+            } else {
+                &bytes[..to]
+            };
+            cands.clear();
+            let mut t = a;
+            let mut at = from;
+            while let Some(o) = need.find.find(&hay[at..]) {
+                let p = at + o;
+                // the term that holds byte `p`
+                t += offs[t + 1..=b].partition_point(|&e| e as usize <= p);
+                let end = offs[t + 1] as usize;
+                // (a literal that runs into the next term: no later one starts in this term and ends in it)
+                if p + need.len <= end {
+                    match need.shape {
+                        Shape::Contains => cands.push((t, true)),
+                        Shape::EndsWith => {
+                            if &hay[end - need.len..end] == need.find.needle() {
+                                cands.push((t, true));
+                            }
+                        }
+                        Shape::Test => cands.push((t, false)),
+                    }
+                }
+                at = end;
+                if at >= to {
+                    break;
+                }
+            }
+            if let Some(odd) = &need.odd {
+                let before = cands.len();
+                for f in odd {
+                    let (mut t, mut at) = (a, from);
+                    while let Some(o) = f.find(&bytes[at..to]) {
+                        let p = at + o;
+                        t += offs[t + 1..=b].partition_point(|&e| e as usize <= p);
+                        cands.push((t, false));
+                        at = offs[t + 1] as usize;
+                    }
+                }
+                if cands.len() > before {
+                    // (a term found both ways is tested: both answers are the same)
+                    cands.sort_unstable();
+                    cands.dedup_by_key(|c| c.0);
+                }
+            }
+            for &(i, sure) in &cands {
+                if sure || test(ch.get(i)) {
+                    hit((base + i) as u32);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Indexes of the matching terms of a dictionary sorted in byte order.
@@ -419,14 +623,26 @@ impl<'d> DfaWalk<'d> {
 /// The number of leading terms of a sorted slice that start with `p` (an exponential search: the run is
 /// usually short).
 pub(crate) fn run_len<S: AsRef<str>>(s: &[S], p: &[u8]) -> usize {
-    let starts = |t: &S| t.as_ref().as_bytes().starts_with(p);
+    run_by(s.len(), |i| s[i].as_ref().as_bytes().starts_with(p))
+}
+
+/// The number of leading indexes below `n` for which `starts` holds, when it holds for a run from 0 on (an
+/// exponential search).
+fn run_by(n: usize, starts: impl Fn(usize) -> bool) -> usize {
     let mut hi = 1;
-    while hi <= s.len() && starts(&s[hi - 1]) {
+    while hi <= n && starts(hi - 1) {
         hi *= 2;
     }
-    let lo = hi / 2;
-    let hi = hi.min(s.len());
-    lo + s[lo..hi].partition_point(starts)
+    let (mut lo, mut hi) = (hi / 2, hi.min(n));
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if starts(mid) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
 }
 
 // ------------------------------------------------------------------ Lucene regular expressions
@@ -937,6 +1153,87 @@ mod tests {
                     assert_eq!(glob::<false>(toks, folded.as_bytes()), want, "{pattern:?} {term:?}");
                     assert_eq!(m.is_match(&term), want, "{pattern:?} {term:?} ci {ci}");
                 }
+            }
+        }
+    }
+
+    /// Only `İ` and the Kelvin sign have ASCII letters in their lower case without being ASCII: the literal search
+    /// over folded chunks tests every term that holds one of them.
+    #[test]
+    fn odd_lower_cases() {
+        let odd: Vec<char> = (0x80..=0x10ffff)
+            .filter_map(char::from_u32)
+            .filter(|c| c.to_lowercase().any(|l| l.is_ascii()))
+            .collect();
+        assert_eq!(odd, ['\u{130}', '\u{212a}']);
+    }
+
+    /// [`TermMatcher::codes`] over packed chunks gives the codes [`TermMatcher::matches`] gives over the whole
+    /// dictionary: wildcards of every shape, case-insensitive ones, regular expressions, prefixes.
+    #[test]
+    fn packed_chunks_match_as_the_walk_of_the_dictionary() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let alphabet = ["a", "b", "ab", "A", "B", "é", "É", "\u{130}", "\u{212a}", "k", "ß", "-"];
+        let patterns: &[(&str, bool)] = &[
+            ("*ab*", false),
+            ("*ab*", true),
+            ("*ab", false),
+            ("*ab", true),
+            ("*k*", true),
+            ("*k", true),
+            ("*éa*", true),
+            ("*É*", true),
+            ("ab*a*", false),
+            ("a*b", false),
+            ("a*b", true),
+            ("*a?b*", false),
+            ("*a?b*", true),
+            ("ab", false),
+            ("ab", true),
+            ("*", false),
+            ("*\\**", false),
+            ("", true),
+            ("*i*", true),
+        ];
+        let regexes = [".*ab", "a.*b", "[ab]+k", ".*(ab|ba).*", "ab.*", "(a|b)*", ".*b.*a.*"];
+        for round in 0..60 {
+            let len = 1 + next(40);
+            let mut dict: Vec<String> = (0..len)
+                .map(|_| (0..next(7)).map(|_| alphabet[next(alphabet.len())]).collect::<String>())
+                .collect();
+            dict.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+            dict.dedup();
+            let chunk_len = 1 + next(5);
+            let chunks: Vec<std::sync::Arc<cdb_format::StrVec>> = dict
+                .chunks(chunk_len)
+                .map(|c| std::sync::Arc::new(cdb_format::StrVec::from_iter(c.iter().map(|s| s.as_bytes()))))
+                .collect();
+            let mut ms: Vec<(String, TermMatcher)> = patterns
+                .iter()
+                .map(|(p, ci)| (format!("wildcard {p} {ci}"), TermMatcher::wildcard(p, *ci)))
+                .collect();
+            for r in regexes {
+                for ci in [false, true] {
+                    ms.push((format!("regexp {r} {ci}"), TermMatcher::regexp(r, ci).unwrap()));
+                }
+            }
+            ms.push(("prefix a".into(), TermMatcher::prefix("a", false)));
+            ms.push(("prefix ab ci".into(), TermMatcher::prefix("ab", true)));
+            for (name, m) in &ms {
+                let want: Vec<u32> = m.matches(&dict).map(|i| i as u32).collect();
+                let p = m.literal_prefix().as_bytes();
+                let lo = dict.partition_point(|t| t.as_bytes() < p) as u32;
+                let hi = dict.partition_point(|t| t.as_bytes() < p || t.as_bytes().starts_with(p)) as u32;
+                let mut got = Vec::new();
+                m.codes(lo..hi, chunk_len, |c| Ok::<_, ()>(chunks[c].clone()), |c| got.push(c))
+                    .unwrap();
+                assert_eq!(got, want, "round {round} {name} {dict:?}");
             }
         }
     }

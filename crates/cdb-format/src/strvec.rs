@@ -21,6 +21,12 @@ impl StrVec {
             bytes: Vec::with_capacity(bytes),
         }
     }
+    /// From the offsets (`0` first, ascending) and the bytes they point into.
+    pub fn from_parts(offsets: Vec<u32>, bytes: Vec<u8>) -> Self {
+        debug_assert!(offsets.first() == Some(&0) && offsets.windows(2).all(|w| w[0] <= w[1]));
+        debug_assert!(offsets.last().is_some_and(|&e| e as usize <= bytes.len()));
+        StrVec { offsets, bytes }
+    }
     pub fn from_iter<'a>(it: impl IntoIterator<Item = &'a [u8]>) -> Self {
         let mut s = Self::new();
         for x in it {

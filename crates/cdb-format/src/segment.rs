@@ -1044,12 +1044,18 @@ impl SegmentReader {
         if n != expect {
             return Err(Error::corrupt("dictionary chunk entry count mismatch"));
         }
-        let lens: Vec<usize> = (0..n).map(|_| r.u32().map(|v| v as usize)).collect::<Result<_>>()?;
-        let mut sv = StrVec::with_capacity(n, r.remaining());
-        for l in lens {
-            sv.push(r.take(l)?);
+        let lens = r.take(n * 4)?;
+        let mut offsets = Vec::with_capacity(n + 1);
+        offsets.push(0u32);
+        let mut end = 0u32;
+        for l in lens.chunks_exact(4) {
+            let l = u32::from_le_bytes([l[0], l[1], l[2], l[3]]);
+            end = end
+                .checked_add(l)
+                .ok_or_else(|| Error::corrupt("dictionary chunk lengths overflow"))?;
+            offsets.push(end);
         }
-        let sv = Arc::new(sv);
+        let sv = Arc::new(StrVec::from_parts(offsets, r.take(end as usize)?.to_vec()));
         self.cache.insert(key, sv.clone(), 64 + sv.heap_bytes());
         Ok(sv)
     }
