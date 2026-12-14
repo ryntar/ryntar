@@ -713,7 +713,11 @@ impl TextPicker {
             for (k, i) in f.iter().enumerate() {
                 let Some(i) = *i else { continue };
                 uses[i] -= 1;
-                let more = if uses[i] == 0 { taken[i].take() } else { taken[i].clone() };
+                let more = if uses[i] == 0 {
+                    taken[i].take()
+                } else {
+                    taken[i].clone()
+                };
                 let Some(more) = more else { continue };
                 if k == 0 {
                     values = Some(more);
@@ -1454,8 +1458,10 @@ mod tests {
         let mut answered = 0;
         for d in docs {
             let v: serde_json::Value = serde_json::from_slice(d.as_bytes()).unwrap();
-            let want: Vec<Option<Vec<String>>> =
-                fields.iter().map(|f| crate::index::text_values_in(None, f, &v)).collect();
+            let want: Vec<Option<Vec<String>>> = fields
+                .iter()
+                .map(|f| crate::index::text_values_in(None, f, &v))
+                .collect();
             if let Some(got) = picker.pick(d.as_bytes()) {
                 assert_eq!(got, want, "{d}");
                 answered += 1;
@@ -1472,8 +1478,10 @@ mod tests {
         let picker = TextPicker::new(Some(&child), &inner).unwrap();
         for d in [r#"{"t": "nested one"}"#, r#"{"t": ["a", 2]}"#, r#"{"u": "x"}"#] {
             let v: serde_json::Value = serde_json::from_slice(d.as_bytes()).unwrap();
-            let want: Vec<Option<Vec<String>>> =
-                inner.iter().map(|f| crate::index::text_values_in(Some(&child), f, &v)).collect();
+            let want: Vec<Option<Vec<String>>> = inner
+                .iter()
+                .map(|f| crate::index::text_values_in(Some(&child), f, &v))
+                .collect();
             assert_eq!(picker.pick(d.as_bytes()), Some(want), "{d}");
         }
     }

@@ -346,7 +346,13 @@ impl SegmentWriter {
         drop(order);
         let card = sorted.len();
         let codes: Vec<i64> = (0..n)
-            .map(|i| if is_valid(i) { code_of[row_val[i] as usize] as i64 } else { 0 })
+            .map(|i| {
+                if is_valid(i) {
+                    code_of[row_val[i] as usize] as i64
+                } else {
+                    0
+                }
+            })
             .collect();
         drop(row_val);
 

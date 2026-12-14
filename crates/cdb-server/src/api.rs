@@ -3462,7 +3462,9 @@ fn simple_action_line(line: &[u8]) -> Option<(&'static str, Option<&str>, Option
             return None;
         }
         let start = *p + 1;
-        let len = line[start..].iter().position(|&b| b == b'"' || b == b'\\' || b < 0x20)?;
+        let len = line[start..]
+            .iter()
+            .position(|&b| b == b'"' || b == b'\\' || b < 0x20)?;
         if line[start + len] != b'"' {
             return None;
         }

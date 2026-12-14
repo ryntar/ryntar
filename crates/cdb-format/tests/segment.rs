@@ -662,12 +662,20 @@ fn keyword_column_bytes_are_pinned() {
         s.push(v.as_bytes());
     }
     let valid = Bitmap::from_fn(n, |i| i % 7 != 3);
-    let extra: Vec<&[u8]> = vec![b"zz-extra", WORDS[0].as_bytes(), b"", "clinic-1".as_bytes(), b"zz-extra"];
+    let extra: Vec<&[u8]> = vec![
+        b"zz-extra",
+        WORDS[0].as_bytes(),
+        b"",
+        "clinic-1".as_bytes(),
+        b"zz-extra",
+    ];
     let opts = |inv, bloom| KeywordOpts { inverted: inv, bloom };
     w.write_keyword(1, &s, None, opts(None, true)).unwrap();
     w.write_keyword(2, &s, Some(&valid), opts(Some(true), false)).unwrap();
-    w.write_keyword_with_dict(3, &s, Some(&valid), &extra, opts(Some(false), true)).unwrap();
-    w.write_keyword_with_dict(4, &s, None, &extra, opts(None, false)).unwrap();
+    w.write_keyword_with_dict(3, &s, Some(&valid), &extra, opts(Some(false), true))
+        .unwrap();
+    w.write_keyword_with_dict(4, &s, None, &extra, opts(None, false))
+        .unwrap();
     w.finish().unwrap();
     let b = st.read_at("k", 0, st.size("k").unwrap() as usize).unwrap();
     assert_eq!((b.len(), crc32fast::hash(&b)), (168091, 2886322316));
