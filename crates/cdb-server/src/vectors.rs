@@ -3843,10 +3843,6 @@ impl FastVec {
     }
 
     fn score(&self, ords: &[usize], out: &mut [f64]) {
-        #[cfg(target_arch = "x86_64")]
-        if matches!(self.func, VecFn::Dot | VecFn::Cosine | VecFn::L2) {
-            return self.score_sse(ords, out);
-        }
         let VecData::F32(data) = &self.col.data else { return };
         let w = self.col.width;
         let q = &self.q[..];
@@ -3915,88 +3911,6 @@ impl FastVec {
                     }
                 }
                 VecFn::Hamming => {}
-            }
-        }
-    }
-
-    /// [`FastVec::score`] with SSE (part of every x86_64 target), four rows at a time: blocks of 4 × 4 elements
-    /// are transposed so that each register holds one element of four rows, and each row's sums take the
-    /// same operations in the same order as above (element by element, a product then a sum, no fused
-    /// multiply-add): the same bits.
-    #[cfg(target_arch = "x86_64")]
-    fn score_sse(&self, ords: &[usize], out: &mut [f64]) {
-        use std::arch::x86_64::*;
-        let VecData::F32(data) = &self.col.data else { return };
-        let w = self.col.width;
-        let q = &self.q[..w];
-        let scaled = self.col.mags.is_some();
-        let full = w / 4 * 4;
-        for (os, outs) in ords.chunks(4).zip(out.chunks_mut(4)) {
-            let n = os.len();
-            let mut docs: [&[f32]; 4] = [&[]; 4];
-            let mut mags = [1f32; 4];
-            for j in 0..n {
-                docs[j] = &data[os[j] * w..(os[j] + 1) * w];
-                mags[j] = self.col.mag(os[j]);
-            }
-            for j in n..4 {
-                docs[j] = docs[0];
-            }
-            let docs = docs.map(|d| &d[..w]);
-            let (mut s, mut t) = ([0f32; 4], [0f32; 4]);
-            // SAFETY: SSE is part of the x86_64 baseline; the loads read 4 floats at offsets `i < full <= w`
-            // of slices of length `w`, and the stores write arrays of 4.
-            unsafe {
-                let mv = _mm_loadu_ps(mags.as_ptr());
-                let (mut sv, mut tv) = (_mm_setzero_ps(), _mm_setzero_ps());
-                let mut i = 0;
-                while i < full {
-                    let mut r0 = _mm_loadu_ps(docs[0].as_ptr().add(i));
-                    let mut r1 = _mm_loadu_ps(docs[1].as_ptr().add(i));
-                    let mut r2 = _mm_loadu_ps(docs[2].as_ptr().add(i));
-                    let mut r3 = _mm_loadu_ps(docs[3].as_ptr().add(i));
-                    #[allow(deprecated)]
-                    _MM_TRANSPOSE4_PS(&mut r0, &mut r1, &mut r2, &mut r3);
-                    for (k, c) in [r0, r1, r2, r3].into_iter().enumerate() {
-                        let b = if scaled { _mm_mul_ps(c, mv) } else { c };
-                        let qi = _mm_set1_ps(q[i + k]);
-                        match self.func {
-                            VecFn::Dot => sv = _mm_add_ps(sv, _mm_mul_ps(qi, b)),
-                            VecFn::Cosine => {
-                                sv = _mm_add_ps(sv, _mm_mul_ps(qi, b));
-                                tv = _mm_add_ps(tv, _mm_mul_ps(b, b));
-                            }
-                            _ => {
-                                let d = _mm_sub_ps(qi, b);
-                                sv = _mm_add_ps(sv, _mm_mul_ps(d, d));
-                            }
-                        }
-                    }
-                    i += 4;
-                }
-                _mm_storeu_ps(s.as_mut_ptr(), sv);
-                _mm_storeu_ps(t.as_mut_ptr(), tv);
-            }
-            for j in 0..n {
-                for i in full..w {
-                    let b = if scaled { docs[j][i] * mags[j] } else { docs[j][i] };
-                    match self.func {
-                        VecFn::Dot => s[j] += q[i] * b,
-                        VecFn::Cosine => {
-                            s[j] += q[i] * b;
-                            t[j] += b * b;
-                        }
-                        _ => {
-                            let d = q[i] - b;
-                            s[j] += d * d;
-                        }
-                    }
-                }
-                outs[j] = match self.func {
-                    VecFn::Dot => s[j] as f64,
-                    VecFn::Cosine => (s[j] as f64) / ((self.qq as f64).sqrt() * (t[j] as f64).sqrt()),
-                    _ => (s[j] as f64).sqrt(),
-                };
             }
         }
     }
