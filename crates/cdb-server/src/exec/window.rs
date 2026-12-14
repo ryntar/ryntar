@@ -47,10 +47,16 @@ thread_local! {
 
 /// Runs `f` (a shard's query phase) with the request's shared count visible to it.
 pub fn with_total<R>(t: Option<SharedTotal>, f: impl FnOnce() -> R) -> R {
-    let prev = TOTAL.with(|x| x.replace(t));
-    let r = f();
-    TOTAL.with(|x| *x.borrow_mut() = prev);
-    r
+    /// (puts the thread's previous count back also when `f` panics: the count of a dead request must not stop
+    /// a later one that runs on this thread)
+    struct Back(Option<SharedTotal>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            TOTAL.with(|x| *x.borrow_mut() = self.0.take());
+        }
+    }
+    let _back = Back(TOTAL.with(|x| x.replace(t)));
+    f()
 }
 
 /// The shared count of the request whose shard runs on this thread.
@@ -319,5 +325,20 @@ impl<'a> Matches<'a> {
             a = b;
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod shared_total_tests {
+    use super::*;
+
+    #[test]
+    fn a_panic_leaves_no_count_on_the_thread() {
+        let t: SharedTotal = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(7));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with_total(Some(t), || -> () { panic!("a shard that fails") })
+        }));
+        assert!(r.is_err());
+        assert!(current_total().is_none());
     }
 }
