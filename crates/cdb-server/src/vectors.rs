@@ -3180,6 +3180,17 @@ pub fn seg_docs(d: &KnnDocs, st: &SegState) -> (Vec<u32>, Vec<f32>) {
     }
 }
 
+/// The rows of a segment among the nearest documents of the shard to a `knn` query, ascending, with the
+/// scores [`eval_knn`] gives them (for the scorers of `exec::wand`).
+pub fn seg_knn(ctx: &ShardCtx<'_>, q: &KnnQ, st: &SegState) -> EsResult<(Vec<u32>, Vec<f32>)> {
+    let hits = shard_hits(ctx, q)?;
+    let si = ctx.snap.segs.iter().position(|s| Arc::ptr_eq(&s.seg, &st.seg));
+    Ok(match si.and_then(|i| hits.segs.get(i)) {
+        Some((rows, scores)) => (rows.clone(), scores.iter().map(|x| x * q.boost).collect()),
+        None => (Vec::new(), Vec::new()),
+    })
+}
+
 #[cold]
 #[inline(never)]
 pub fn eval_docs(d: &KnnDocs, st: &SegState, need: bool) -> Res {
@@ -4463,6 +4474,23 @@ mod tests {
         let (st, r) = http(&s, "POST", "/kq/_delete_by_query?refresh=true", br#"{"query":{"term":{"tag":"t3"}}}"#);
         assert_eq!(st, 200, "{r}");
         let knn = json!({"field": "v", "query_vector": [1.0, 2.5, 0.5, 7.0], "k": 25, "num_candidates": 60});
+        // the `knn` query inside a `bool`, next to other queries
+        for query in [
+            json!({"bool": {"should": [{"knn": knn}, {"term": {"tag": "t2"}}]}}),
+            json!({"bool": {"should": [{"knn": {"field": "v", "query_vector": [3.0, 1.0, 9.0, 2.0], "k": 15,
+                "num_candidates": 40, "boost": 2.5, "filter": {"term": {"tag": "t4"}}}}, {"match": {"t": "w1"}}]}}),
+            json!({"bool": {"must": [{"match": {"t": "w6"}}], "should": [{"knn": knn}]}}),
+        ] {
+            for size in [3, 10, 40] {
+                let body = json!({"query": query, "size": size, "_source": false});
+                let b = body.to_string();
+                let (st, new) = http(&s, "POST", "/kq/_search", b.as_bytes());
+                assert_eq!(st, 200, "{new}");
+                let (_, old) = crate::exec::with_legacy(true, || http(&s, "POST", "/kq/_search", b.as_bytes()));
+                assert_eq!(new["hits"], old["hits"], "{body}");
+                assert!(new["hits"]["hits"].as_array().is_some_and(|h| !h.is_empty()), "{body}");
+            }
+        }
         for query in [
             json!({"term": {"tag": {"value": "t2", "boost": 0.1}}}),
             json!({"match": {"t": "w3 w7"}}),
