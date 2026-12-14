@@ -680,3 +680,133 @@ fn keyword_column_bytes_are_pinned() {
     let b = st.read_at("k", 0, st.size("k").unwrap() as usize).unwrap();
     assert_eq!((b.len(), crc32fast::hash(&b)), (168091, 2886322316));
 }
+
+/// Columns gathered from other segments without their values in memory (`merge_dicts`,
+/// `prepare_keyword_merged`, `prepare_*_with`) give the same file, byte for byte, as the gathered values.
+#[test]
+fn merged_columns_have_the_bytes_of_the_gathered_values() {
+    use cdb_format::segment::{merge_dicts, DictInput};
+    let mut seed = 11u64;
+    let mut below = |n: u64| {
+        seed = hash_u64(seed);
+        (seed >> 16) % n
+    };
+    // (sources, rows of each, distinct values, rows in 1000 with a value, interleaved)
+    for (srcs, rows, distinct, filled, mixed) in [
+        (1usize, 50usize, 10u64, 1000u64, false),
+        (3, 4000, 12, 700, false),
+        (4, 3000, 100_000, 1000, false),
+        (5, 2500, 3000, 900, true),
+        (3, 1500, 2000, 10, false),
+        (2, 300, 5, 0, false),
+    ] {
+        let st = Arc::new(MemStorage::new());
+        let opts = WriteOpts {
+            block_rows: 512,
+            compression: Compression::Lz4,
+        };
+        let mut vals: Vec<Vec<Option<String>>> = Vec::new();
+        let mut segs = Vec::new();
+        for s in 0..srcs {
+            let v: Vec<Option<String>> = (0..rows)
+                .map(|_| {
+                    let k = below(distinct);
+                    (below(1000) < filled).then(|| {
+                        if k == 0 {
+                            String::new()
+                        } else {
+                            format!("{}värde{k}", k % 7)
+                        }
+                    })
+                })
+                .collect();
+            let sv = StrVec::from_iter(v.iter().map(|x| x.as_deref().unwrap_or("").as_bytes()));
+            let valid = Bitmap::from_fn(rows, |i| v[i].is_some());
+            let mut w = SegmentWriter::create(&*st, &format!("s{s}"), opts).unwrap();
+            // a value only the dictionary has, as the further values of multi-valued rows
+            w.write_keyword_with_dict(1, &sv, Some(&valid), &[b"zzz extra"], KeywordOpts::default())
+                .unwrap();
+            w.finish().unwrap();
+            segs.push(SegmentReader::open(st.clone(), &format!("s{s}"), BlockCache::unbounded(1 << 20)).unwrap());
+            vals.push(v);
+        }
+        // the kept rows; the extra value of source 0 is used by one of them
+        let mut gather: Vec<(usize, usize)> = (0..srcs)
+            .flat_map(|s| (0..rows).map(move |r| (s, r)))
+            .filter(|_| below(10) < 8)
+            .collect();
+        if mixed {
+            gather.sort_by_key(|(s, r)| (r * 7919 % 101, *s, *r));
+        }
+        let n = gather.len();
+        let at = |i: usize| vals[gather[i].0][gather[i].1].as_deref();
+        let valid = Bitmap::from_fn(n, |i| at(i).is_some());
+        let vref = (!valid.all()).then_some(&valid);
+        let nums: Vec<i64> = (0..n).map(|i| at(i).map_or(0, |s| s.len() as i64 * 31)).collect();
+        let floats: Vec<f64> = nums.iter().map(|x| *x as f64 / 3.0).collect();
+
+        let sv = StrVec::from_iter((0..n).map(|i| at(i).unwrap_or("").as_bytes()));
+        let mut w = SegmentWriter::create(&*st, "plain", opts).unwrap();
+        let has_col = segs[0].column(1).unwrap().is_some();
+        let extra: &[&[u8]] = if has_col { &[b"zzz extra"] } else { &[] };
+        w.write_keyword_with_dict(1, &sv, vref, extra, KeywordOpts::default())
+            .unwrap();
+        w.write_i64(2, &nums, vref).unwrap();
+        w.write_f64(3, &floats, vref).unwrap();
+        w.finish().unwrap();
+
+        let mut w = SegmentWriter::create(&*st, "merged", opts).unwrap();
+        let metas: Vec<_> = segs.iter().map(|s| s.column(1).unwrap()).collect();
+        if metas.iter().all(|m| m.is_some()) {
+            let metas: Vec<_> = metas.into_iter().flatten().collect();
+            let codes: Vec<Vec<u32>> = segs
+                .iter()
+                .zip(&metas)
+                .map(|(s, m)| {
+                    let mut out = Vec::new();
+                    let mut tmp = Vec::new();
+                    for b in 0..s.num_blocks() {
+                        s.block(m, b).unwrap().decode_u32(&mut tmp).unwrap();
+                        out.extend_from_slice(&tmp);
+                    }
+                    out
+                })
+                .collect();
+            let mut used: Vec<Bitmap> = metas
+                .iter()
+                .map(|m| Bitmap::new(m.kw.unwrap().dict_count as usize, false))
+                .collect();
+            for (i, &(s, r)) in gather.iter().enumerate() {
+                if valid.get(i) {
+                    used[s].set(codes[s][r] as usize);
+                }
+            }
+            let last = used[0].len() - 1;
+            used[0].set(last);
+            let inputs: Vec<DictInput<'_>> = (0..srcs)
+                .map(|s| DictInput {
+                    reader: &segs[s],
+                    meta: &metas[s],
+                    used: &used[s],
+                })
+                .collect();
+            let (dict, remap) = merge_dicts(&opts, &inputs).unwrap();
+            assert_eq!(remap[0][last] as usize, dict.len() - 1);
+            let code = |i: usize| remap[gather[i].0][codes[gather[i].0][gather[i].1] as usize];
+            let p = SegmentWriter::prepare_keyword_merged(&opts, n, vref, dict, code, KeywordOpts::default()).unwrap();
+            w.write_prepared(1, p).unwrap();
+        } else {
+            let p = SegmentWriter::prepare_keyword(&opts, &sv, vref, &[], KeywordOpts::default()).unwrap();
+            w.write_prepared(1, p).unwrap();
+        }
+        w.write_prepared(2, SegmentWriter::prepare_i64_with(&opts, n, vref, |i| nums[i]))
+            .unwrap();
+        w.write_prepared(3, SegmentWriter::prepare_f64_with(&opts, n, vref, |i| floats[i]))
+            .unwrap();
+        w.finish().unwrap();
+        assert!(
+            st.read_all("plain").unwrap() == st.read_all("merged").unwrap(),
+            "{srcs} sources, {distinct} values: the files differ"
+        );
+    }
+}

@@ -226,6 +226,18 @@ impl BlockCache {
         }
     }
 
+    /// Evicts blocks until about `bytes` are free or nothing is left; returns the bytes evicted.
+    pub fn shrink(&self, bytes: usize) -> usize {
+        let before = self.bytes();
+        let per_shard = bytes.div_ceil(SHARDS);
+        for sh in &self.shards {
+            let Ok(mut s) = sh.lock() else { continue };
+            let keep = s.bytes.saturating_sub(per_shard);
+            while s.bytes > keep && self.evict_one(&mut s) {}
+        }
+        before.saturating_sub(self.bytes())
+    }
+
     pub fn clear(&self) {
         for sh in &self.shards {
             if let Ok(mut s) = sh.lock() {

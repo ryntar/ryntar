@@ -201,6 +201,32 @@ impl SegmentWriter {
         out
     }
 
+    /// [`Self::encode_blocks`] of a column given by a function: only the values of one block are in memory.
+    fn encode_blocks_with<T: Copy>(
+        opts: &WriteOpts,
+        n: usize,
+        validity: Option<&Bitmap>,
+        get: impl Fn(usize) -> T,
+        enc: impl Fn(&[T], Option<&Bitmap>, Compression, &mut Vec<u8>) -> BlockStats,
+    ) -> Vec<(Vec<u8>, BlockStats)> {
+        let br = opts.block_rows as usize;
+        let mut vals: Vec<T> = Vec::with_capacity(br.min(n));
+        let mut buf = Vec::new();
+        let mut out = Vec::with_capacity(n.div_ceil(br));
+        for s in (0..n).step_by(br) {
+            let e = (s + br).min(n);
+            vals.clear();
+            vals.extend((s..e).map(&get));
+            let sub = validity.map(|v| Bitmap::from_fn(e - s, |i| v.get(s + i)));
+            let sub = sub.as_ref().filter(|m| !m.all());
+            buf.clear();
+            let st = enc(&vals, sub, opts.compression, &mut buf);
+            // (a copy of the exact size: the blocks of the whole column are held until it is written)
+            out.push((buf.as_slice().to_vec(), st));
+        }
+        out
+    }
+
     /// Emits encoded blocks; their count and entries go to `meta`.
     fn write_blocks(&mut self, blocks: &[(Vec<u8>, BlockStats)], meta: &mut Vec<u8>) -> Result<()> {
         meta.extend_from_slice(&(blocks.len() as u32).to_le_bytes());
@@ -300,6 +326,136 @@ impl SegmentWriter {
         }
     }
 
+    /// [`Self::prepare_f64`] of `n` values given by a function (a merge gathers them from its sources): the
+    /// same bytes, without the values in memory. `get` is asked for rows without a value too.
+    pub fn prepare_f64_with(
+        opts: &WriteOpts,
+        n: usize,
+        validity: Option<&Bitmap>,
+        get: impl Fn(usize) -> f64,
+    ) -> PreparedCol {
+        let body = if Self::all_null(validity, n) {
+            Prepared::Empty
+        } else {
+            let blocks = Self::encode_blocks_with(opts, n, validity, get, encode_block_f64);
+            Prepared::Num(ColType::F64, blocks)
+        };
+        PreparedCol { rows: n, body }
+    }
+
+    /// [`Self::prepare_i64`] of `n` values given by a function (see [`Self::prepare_f64_with`]).
+    pub fn prepare_i64_with(
+        opts: &WriteOpts,
+        n: usize,
+        validity: Option<&Bitmap>,
+        get: impl Fn(usize) -> i64,
+    ) -> PreparedCol {
+        let body = if Self::all_null(validity, n) {
+            Prepared::Empty
+        } else {
+            let blocks = Self::encode_blocks_with(opts, n, validity, get, encode_block_i64);
+            Prepared::Num(ColType::I64, blocks)
+        };
+        PreparedCol { rows: n, body }
+    }
+
+    /// The keyword column of `n` rows gathered from columns of other segments, encoded without writing it: the
+    /// same bytes as [`Self::prepare_keyword`] gives for the strings, which are never in memory together. The
+    /// dictionaries of the inputs are merged chunk by chunk into `dict` ([`merge_dicts`]); `code(row)` is the
+    /// code of a row's value in it (asked only for rows that have one).
+    pub fn prepare_keyword_merged(
+        opts: &WriteOpts,
+        n: usize,
+        validity: Option<&Bitmap>,
+        dict: MergedDict,
+        code: impl Fn(usize) -> u32,
+        kopts: KeywordOpts,
+    ) -> Result<PreparedCol> {
+        if Self::all_null(validity, n) {
+            return Ok(PreparedCol {
+                rows: n,
+                body: Prepared::Empty,
+            });
+        }
+        let MergedDict { card, chunks } = dict;
+        let bloom = if kopts.bloom && card > 0 {
+            let mut b = Bloom::empty(card);
+            for (stored, _) in &chunks {
+                for s in parse_dict_chunk(stored)?.iter() {
+                    b.add(s);
+                }
+            }
+            Some(b.to_bytes())
+        } else {
+            None
+        };
+        Self::keyword_of_codes(opts, n, validity, (card, chunks), bloom, code, kopts)
+    }
+
+    /// The rest of a keyword column once its dictionary is known: the inverted index and the code blocks.
+    fn keyword_of_codes(
+        opts: &WriteOpts,
+        n: usize,
+        validity: Option<&Bitmap>,
+        (card, dict): (usize, DictChunks),
+        bloom: Option<Vec<u8>>,
+        code: impl Fn(usize) -> u32,
+        kopts: KeywordOpts,
+    ) -> Result<PreparedCol> {
+        let is_valid = |i: usize| validity.is_none_or(|v| v.get(i));
+        // inverted index: code → Roaring bitmap of rows
+        let want_inv = kopts.inverted.unwrap_or(card <= 1024.max(n / 16));
+        let mut inverted = None;
+        if want_inv && card > 0 {
+            // the rows of every code, grouped by a counting sort (rows ascending within a code); each bitmap is
+            // built from its sorted rows in one pass (`RoaringBitmap::push` looks for the maximum of a bitmap
+            // container from its end on every call)
+            let mut start_of = vec![0u32; card + 1];
+            for i in (0..n).filter(|i| is_valid(*i)) {
+                start_of[code(i) as usize + 1] += 1;
+            }
+            for c in 0..card {
+                start_of[c + 1] += start_of[c];
+            }
+            let mut next = start_of.clone();
+            let mut grouped = vec![0u32; start_of[card] as usize];
+            for i in (0..n).filter(|i| is_valid(*i)) {
+                let c = code(i) as usize;
+                grouped[next[c] as usize] = i as u32;
+                next[c] += 1;
+            }
+            drop(next);
+            let mut blob = vec![0u8; (card + 1) * 8];
+            for c in 0..card {
+                let rows = &grouped[start_of[c] as usize..start_of[c + 1] as usize];
+                let bm = RoaringBitmap::from_sorted_iter(rows.iter().copied())
+                    .map_err(|_| Error::invalid("inverted index rows out of order"))?;
+                let start = blob.len() as u64;
+                blob[c * 8..c * 8 + 8].copy_from_slice(&start.to_le_bytes());
+                let mut ser = Vec::with_capacity(bm.serialized_size());
+                bm.serialize_into(&mut ser)
+                    .map_err(|e| Error::io("serialize roaring", e))?;
+                blob.extend_from_slice(&crc(&ser).to_le_bytes());
+                blob.extend_from_slice(&ser);
+            }
+            let end = blob.len() as u64;
+            blob[card * 8..card * 8 + 8].copy_from_slice(&end.to_le_bytes());
+            inverted = Some(blob);
+        }
+        let get = |i: usize| if is_valid(i) { code(i) as i64 } else { 0 };
+        let blocks = Self::encode_blocks_with(opts, n, validity, get, encode_block_i64);
+        Ok(PreparedCol {
+            rows: n,
+            body: Prepared::Keyword(Box::new(PreparedKw {
+                card,
+                dict,
+                inverted,
+                bloom,
+                blocks,
+            })),
+        })
+    }
+
     /// A keyword column encoded without writing it (see [`Self::prepare_f64`] and
     /// [`Self::write_keyword_with_dict`]).
     pub fn prepare_keyword(
@@ -345,87 +501,16 @@ impl SegmentWriter {
         }
         drop(order);
         let card = sorted.len();
-        let codes: Vec<i64> = (0..n)
-            .map(|i| {
-                if is_valid(i) {
-                    code_of[row_val[i] as usize] as i64
-                } else {
-                    0
-                }
-            })
-            .collect();
-        drop(row_val);
-
         // dictionary in chunks
         let mut dict = Vec::with_capacity(card.div_ceil(DICT_CHUNK));
         let mut raw = Vec::new();
         for chunk in sorted.chunks(DICT_CHUNK) {
-            raw.clear();
-            raw.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
-            for s in chunk {
-                raw.extend_from_slice(&(s.len() as u32).to_le_bytes());
-            }
-            for s in chunk {
-                raw.extend_from_slice(s);
-            }
-            let mut stored = Vec::new();
-            compress::wrap(opts.compression, &raw, &mut stored);
-            dict.push((stored, chunk[0].to_vec()));
+            dict.push((dict_chunk_bytes(opts, chunk, &mut raw), chunk[0].to_vec()));
         }
-
-        // inverted index: code → Roaring bitmap of rows
-        let want_inv = kopts.inverted.unwrap_or(card <= 1024.max(n / 16));
-        let mut inverted = None;
-        if want_inv && card > 0 {
-            // the rows of every code, grouped by a counting sort (rows ascending within a code); each bitmap is
-            // built from its sorted rows in one pass (`RoaringBitmap::push` looks for the maximum of a bitmap
-            // container from its end on every call)
-            let mut start_of = vec![0u32; card + 1];
-            for i in (0..n).filter(|i| is_valid(*i)) {
-                start_of[codes[i] as usize + 1] += 1;
-            }
-            for c in 0..card {
-                start_of[c + 1] += start_of[c];
-            }
-            let mut next = start_of.clone();
-            let mut grouped = vec![0u32; start_of[card] as usize];
-            for i in (0..n).filter(|i| is_valid(*i)) {
-                let c = codes[i] as usize;
-                grouped[next[c] as usize] = i as u32;
-                next[c] += 1;
-            }
-            drop(next);
-            let mut blob = vec![0u8; (card + 1) * 8];
-            for c in 0..card {
-                let rows = &grouped[start_of[c] as usize..start_of[c + 1] as usize];
-                let bm = RoaringBitmap::from_sorted_iter(rows.iter().copied())
-                    .map_err(|_| Error::invalid("inverted index rows out of order"))?;
-                let start = blob.len() as u64;
-                blob[c * 8..c * 8 + 8].copy_from_slice(&start.to_le_bytes());
-                let mut ser = Vec::with_capacity(bm.serialized_size());
-                bm.serialize_into(&mut ser)
-                    .map_err(|e| Error::io("serialize roaring", e))?;
-                blob.extend_from_slice(&crc(&ser).to_le_bytes());
-                blob.extend_from_slice(&ser);
-            }
-            let end = blob.len() as u64;
-            blob[card * 8..card * 8 + 8].copy_from_slice(&end.to_le_bytes());
-            inverted = Some(blob);
-        }
-
         // bloom over dictionary values
         let bloom = (kopts.bloom && card > 0).then(|| Bloom::build(sorted.iter().copied(), card).to_bytes());
-        let blocks = Self::encode_blocks(opts, &codes, validity, encode_block_i64);
-        Ok(PreparedCol {
-            rows: n,
-            body: Prepared::Keyword(Box::new(PreparedKw {
-                card,
-                dict,
-                inverted,
-                bloom,
-                blocks,
-            })),
-        })
+        let code = |i: usize| code_of[row_val[i] as usize];
+        Self::keyword_of_codes(opts, n, validity, (card, dict), bloom, code, kopts)
     }
 
     /// Writes a column encoded by one of the `prepare_*` functions (with these writer options).
@@ -529,6 +614,187 @@ impl SegmentWriter {
     }
 }
 
+// ============================================================ dictionaries
+
+/// A dictionary chunk as it is stored; `raw` is scratch space.
+fn dict_chunk_bytes(opts: &WriteOpts, values: &[&[u8]], raw: &mut Vec<u8>) -> Vec<u8> {
+    raw.clear();
+    raw.extend_from_slice(&(values.len() as u32).to_le_bytes());
+    for s in values {
+        raw.extend_from_slice(&(s.len() as u32).to_le_bytes());
+    }
+    for s in values {
+        raw.extend_from_slice(s);
+    }
+    let mut stored = Vec::new();
+    compress::wrap(opts.compression, raw, &mut stored);
+    stored.shrink_to_fit();
+    stored
+}
+
+/// The values of a stored dictionary chunk.
+fn parse_dict_chunk(stored: &[u8]) -> Result<StrVec> {
+    let raw = compress::unwrap(stored)?;
+    let mut r = Rd::new(&raw);
+    let n = r.u32()? as usize;
+    let lens: Vec<usize> = (0..n).map(|_| r.u32().map(|v| v as usize)).collect::<Result<_>>()?;
+    let mut sv = StrVec::with_capacity(n, r.remaining());
+    for l in lens {
+        sv.push(r.take(l)?);
+    }
+    Ok(sv)
+}
+
+/// The chunks of a dictionary: the encoded bytes and the first value of each.
+type DictChunks = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// The dictionary of a merged keyword column, encoded (see [`merge_dicts`]).
+pub struct MergedDict {
+    card: usize,
+    /// stored chunks with their first keys
+    chunks: DictChunks,
+}
+
+impl MergedDict {
+    /// Number of values.
+    pub fn len(&self) -> usize {
+        self.card
+    }
+    pub fn is_empty(&self) -> bool {
+        self.card == 0
+    }
+}
+
+/// A keyword column whose dictionary is merged: its segment, its metadata and the codes that are used (the
+/// other values do not get into the merged dictionary).
+pub struct DictInput<'a> {
+    pub reader: &'a SegmentReader,
+    pub meta: &'a ColumnMeta,
+    pub used: &'a Bitmap,
+}
+
+/// Where the merge of the dictionaries is in one of them.
+struct DictCursor<'a> {
+    input: &'a DictInput<'a>,
+    chunk: Arc<StrVec>,
+    /// number of the chunk, the value in it, and the value's prefix
+    c: usize,
+    i: usize,
+    pfx: u64,
+}
+
+impl<'a> DictCursor<'a> {
+    fn value(&self) -> &[u8] {
+        self.chunk.get(self.i)
+    }
+
+    fn code(&self) -> usize {
+        self.c * DICT_CHUNK + self.i
+    }
+
+    /// Moves to the first used value at `(c, i)` or after it; `false` at the end of the dictionary.
+    fn seek(&mut self) -> Result<bool> {
+        let count = self.input.used.len();
+        loop {
+            if self.code() >= count {
+                return Ok(false);
+            }
+            if self.i >= self.chunk.len() {
+                self.c += 1;
+                self.i = 0;
+                self.chunk = self.input.reader.dict_chunk_at(self.input.meta, self.c)?;
+                continue;
+            }
+            if self.input.used.get(self.code()) {
+                self.pfx = prefix8(self.value());
+                return Ok(true);
+            }
+            self.i += 1;
+        }
+    }
+}
+
+/// Merges the used values of sorted dictionaries into one, a chunk of each in memory at a time. Returns it with
+/// the new code of every old one per input (0 for codes that are not used).
+pub fn merge_dicts(opts: &WriteOpts, inputs: &[DictInput<'_>]) -> Result<(MergedDict, Vec<Vec<u32>>)> {
+    let mut remaps: Vec<Vec<u32>> = inputs.iter().map(|x| vec![0u32; x.used.len()]).collect();
+    let mut curs: Vec<Option<DictCursor<'_>>> = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        let mut cur = None;
+        if !input.used.is_empty() {
+            let mut c = DictCursor {
+                input,
+                chunk: input.reader.dict_chunk_at(input.meta, 0)?,
+                c: 0,
+                i: 0,
+                pfx: 0,
+            };
+            if c.seek()? {
+                cur = Some(c);
+            }
+        }
+        curs.push(cur);
+    }
+    // a binary heap of input numbers by their current value
+    fn less(curs: &[Option<DictCursor<'_>>], a: usize, b: usize) -> bool {
+        match (&curs[a], &curs[b]) {
+            (Some(x), Some(y)) => cmp_prefixed(x.value(), x.pfx, y.value(), y.pfx) == Ordering::Less,
+            _ => false,
+        }
+    }
+    fn down(curs: &[Option<DictCursor<'_>>], heap: &mut [usize], mut at: usize) {
+        loop {
+            let mut least = at;
+            for k in [2 * at + 1, 2 * at + 2] {
+                if k < heap.len() && less(curs, heap[k], heap[least]) {
+                    least = k;
+                }
+            }
+            if least == at {
+                return;
+            }
+            heap.swap(at, least);
+            at = least;
+        }
+    }
+    let mut heap: Vec<usize> = (0..curs.len()).filter(|i| curs[*i].is_some()).collect();
+    for at in (0..heap.len() / 2).rev() {
+        down(&curs, &mut heap, at);
+    }
+    let mut card = 0usize;
+    let mut chunks: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut pending = StrVec::with_capacity(DICT_CHUNK, DICT_CHUNK * 16);
+    let mut raw = Vec::new();
+    let mut close = |pending: &mut StrVec| {
+        let vals: Vec<&[u8]> = pending.iter().collect();
+        chunks.push((dict_chunk_bytes(opts, &vals, &mut raw), vals[0].to_vec()));
+        *pending = StrVec::with_capacity(DICT_CHUNK, pending.data_len());
+    };
+    while let Some(&k) = heap.first() {
+        let Some(cur) = curs[k].as_mut() else { break };
+        let v = cur.value();
+        // the same value may be at the top several times: once per input that has it
+        if pending.is_empty() || pending.get(pending.len() - 1) != v {
+            if pending.len() == DICT_CHUNK {
+                close(&mut pending);
+            }
+            pending.push(v);
+            card += 1;
+        }
+        remaps[k][cur.code()] = (card - 1) as u32;
+        cur.i += 1;
+        if !cur.seek()? {
+            curs[k] = None;
+            heap.swap_remove(0);
+        }
+        down(&curs, &mut heap, 0);
+    }
+    if !pending.is_empty() {
+        close(&mut pending);
+    }
+    Ok((MergedDict { card, chunks }, remaps))
+}
+
 // ============================================================ bloom
 
 /// Bloom filter: ~10 bits per value, 7 hashes (double hashing), ~1% false positives.
@@ -538,21 +804,26 @@ pub struct Bloom {
     words: Vec<u64>,
 }
 impl Bloom {
-    fn build<'a>(keys: impl Iterator<Item = &'a [u8]>, n: usize) -> Self {
+    /// A filter sized for `n` values, without any yet.
+    fn empty(n: usize) -> Self {
         let nbits = ((n as u64 * 10).max(64)).div_ceil(64) * 64;
-        let mut b = Bloom {
+        Bloom {
             nbits,
             k: 7,
             words: vec![0; (nbits / 64) as usize],
-        };
-        for key in keys {
-            let h = hash_bytes(key);
-            let (h1, h2) = (h, (h >> 32) | 1);
-            for i in 0..b.k as u64 {
-                let bit = h1.wrapping_add(i.wrapping_mul(h2)) % nbits;
-                b.words[(bit / 64) as usize] |= 1 << (bit % 64);
-            }
         }
+    }
+    fn add(&mut self, key: &[u8]) {
+        let h = hash_bytes(key);
+        let (h1, h2) = (h, (h >> 32) | 1);
+        for i in 0..self.k as u64 {
+            let bit = h1.wrapping_add(i.wrapping_mul(h2)) % self.nbits;
+            self.words[(bit / 64) as usize] |= 1 << (bit % 64);
+        }
+    }
+    fn build<'a>(keys: impl Iterator<Item = &'a [u8]>, n: usize) -> Self {
+        let mut b = Bloom::empty(n);
+        keys.for_each(|k| b.add(k));
         b
     }
     fn to_bytes(&self) -> Vec<u8> {
