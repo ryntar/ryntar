@@ -2493,6 +2493,12 @@ pub(crate) fn server_on(storage: Arc<dyn cdb_format::storage::Storage>) -> Serve
 }
 
 pub(crate) fn http(s: &Server, method: &str, path_q: &str, body: &[u8]) -> (u16, J) {
+    let (status, text) = http_text(s, method, path_q, body);
+    (status, serde_json::from_str(&text).unwrap_or(J::Null))
+}
+
+/// The answer as the text a client gets.
+pub(crate) fn http_text(s: &Server, method: &str, path_q: &str, body: impl AsRef<[u8]>) -> (u16, String) {
     let (path, q) = path_q.split_once('?').unwrap_or((path_q, ""));
     let query = q
         .split('&')
@@ -2507,10 +2513,10 @@ pub(crate) fn http(s: &Server, method: &str, path_q: &str, body: &[u8]) -> (u16,
         path: path.into(),
         query,
         headers: vec![("content-type".into(), "application/json".into())],
-        body: body.to_vec(),
+        body: body.as_ref().to_vec(),
     };
     let r = s.handle(&req);
-    (r.status, serde_json::from_slice(&r.body).unwrap_or(J::Null))
+    (r.status, String::from_utf8_lossy(&r.body).into_owned())
 }
 
 /// Creates the index of the schema and runs the load.

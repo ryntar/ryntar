@@ -3513,7 +3513,7 @@ fn single_result(r: Vec<(usize, String, J)>) -> EsResult<Response> {
     if let Some(o) = it.as_object_mut() {
         o.remove("status");
     }
-    Ok(Response::json(st, serde_json::to_vec(&it).unwrap_or_default()))
+    Ok(Response::json(st, crate::util_fmt::to_vec(&it)))
 }
 
 fn get_doc(n: &Node, idx: &str, id: &str, routing: Option<&str>, no_source: bool) -> EsResult<Response> {
@@ -3543,7 +3543,7 @@ fn get_doc(n: &Node, idx: &str, id: &str, routing: Option<&str>, no_source: bool
                 &json!({"uuid": index.uuid, "id": id, "routing": routing}),
             ) {
                 if v["found"].as_bool() == Some(true) {
-                    let src: J = serde_json::from_str(v["source"].as_str().unwrap_or("null")).unwrap_or(J::Null);
+                    let src = util::raw_json(v["source"].as_str().unwrap_or("null").trim());
                     let mut out = json!({"_index": index.name, "_id": id, "_version": v["version"], "_seq_no": v["seq"], "_primary_term": 1});
                     // (without `_source` Elasticsearch loads no stored metadata fields)
                     if let Some(r) = v["routing"].as_str().filter(|_| !no_source) {
@@ -3562,7 +3562,7 @@ fn get_doc(n: &Node, idx: &str, id: &str, routing: Option<&str>, no_source: bool
     let name = list.first().map(|i| i.name.clone()).unwrap_or_else(|| idx.to_string());
     Ok(Response::json(
         404,
-        serde_json::to_vec(&json!({"_index": name, "_id": id, "found": false})).unwrap_or_default(),
+        crate::util_fmt::to_vec(&json!({"_index": name, "_id": id, "found": false})),
     ))
 }
 

@@ -2,8 +2,8 @@
 //! most `buckets` buckets, done as `VariableWidthHistogramAggregator` and `InternalVariableWidthHistogram` of
 //! Elasticsearch 9.5.7 do it, step for step.
 //!
-//! A shard collects its values in document order (segment by segment, row by row; every distinct value of a
-//! document once). The first `initial_buffer` values are only buffered; then (or after the last document, when
+//! A shard collects its values in document order (segment by segment, row by row; every value of a
+//! document, repeated ones too). The first `initial_buffer` values are only buffered; then (or after the last document, when
 //! fewer came) the buffer is sorted and cut into `shard_size * 3 / 4` runs of equal length, each a cluster
 //! (`MergeBucketsPhase.bucketBufferedDocs`). Every later value goes to the cluster with the nearest centroid,
 //! or starts a cluster of its own when it is further than twice the average distance between the centroids
@@ -21,8 +21,8 @@
 //!   (`sorted[b]`: the slot of the `b`-th smallest value) instead of to the cluster of its own value: the doc
 //!   counts are those of the clusters, but the sub-aggregations of a bucket see other documents of the buffer
 //!   unless the values came in ascending order;
-//! - a value of a document with several values is collected once per distinct value, so the sub-aggregations
-//!   see that document once per value;
+//! - every value of a document with several values is collected, so the document counts once per value in the
+//!   doc counts and in the sub-aggregations (the check meant to skip a repeated value never does);
 //! - the final reduce does not re-sort the merged buckets by their minimum (it sorts a list it then drops).
 use super::*;
 
@@ -576,7 +576,10 @@ impl VwhSt {
                     out.push(slots[start].take().unwrap_or_else(|| unreachable!()));
                     continue;
                 }
-                let group: Vec<VBucket> = (start..=end).rev().filter_map(|i| slots[i].take()).collect();
+                let mut group: Vec<VBucket> = (start..=end).rev().filter_map(|i| slots[i].take()).collect();
+                for b in group.iter_mut() {
+                    suborder::again(&d.subs, &mut b.bucket);
+                }
                 out.push(reduce_bucket(group));
             }
             out.reverse();
@@ -637,8 +640,9 @@ impl VwhSt {
     }
 }
 
-/// The values of a row as Elasticsearch's `SortedNumericDoubleValues` give them: ascending, each distinct
-/// value once (`val == prevVal` is skipped).
+/// The values of a row as Elasticsearch's `SortedNumericDoubleValues` give them: ascending, repeated ones too.
+/// (The aggregator compares each value with a `prevVal` to skip repeats, but never assigns it: every value
+/// takes part with a document count of its own, and the sub-aggregations get the document once per value.)
 pub fn row_values(dv: &Dv, multi: Option<&crate::index::MultiCol>, row: u32) -> Vec<f64> {
     let mut vals: Vec<f64> = ext::row_terms(dv, multi, row)
         .into_iter()
@@ -650,12 +654,6 @@ pub fn row_values(dv: &Dv, multi: Option<&crate::index::MultiCol>, row: u32) -> 
         .collect();
     if vals.len() > 1 {
         vals.sort_by(|a, b| java_cmp(*a, *b));
-        let mut prev = f64::NEG_INFINITY;
-        vals.retain(|v| {
-            let keep = *v != prev;
-            prev = *v;
-            keep
-        });
     }
     vals
 }
@@ -681,7 +679,7 @@ impl VBucket {
             }
         }
         o.insert("doc_count".into(), json!(self.bucket.count));
-        render_subs(&d.subs, self.bucket.subs, cx, &mut o, SubOrder::Reduced)?;
+        render_subs(d, self.bucket.subs, cx, &mut o)?;
         Ok(o)
     }
 }

@@ -194,6 +194,16 @@ enum Hint {
 }
 
 impl XDef {
+    /// See [`suborder::Buckets`].
+    pub(super) fn bucket_order(&self) -> suborder::Buckets {
+        use suborder::Buckets;
+        match self {
+            XDef::RareTerms { .. } => Buckets::Terms,
+            XDef::GeoGrid(_) | XDef::AutoDate(_) | XDef::Vwh(_) | XDef::SigTerms(_) => Buckets::Keyed,
+            _ => Buckets::Fixed,
+        }
+    }
+
     /// The fields whose types the rendering needs.
     pub(super) fn fields(&self) -> Vec<&str> {
         match self {
@@ -2154,9 +2164,7 @@ pub(super) fn render(d: &AggDef, x: &XDef, s: XSt, cx: &RenderCx<'_>) -> EsResul
                 let mut o = Map::new();
                 key_into(&mut o, &k, fty, format);
                 o.insert("doc_count".into(), json!(b.count));
-                // (a rare term reduces as a terms bucket does: reordered only when merged from two or more
-                // shards, which is not tracked here; a rare term is mostly in one shard)
-                render_subs(&d.subs, b.subs, cx, &mut o, SubOrder::Request)?;
+                render_subs(d, b.subs, cx, &mut o)?;
                 out.push(o);
             }
             apply_pipelines(&d.subs, &mut out)?;
@@ -2181,7 +2189,7 @@ pub(super) fn render(d: &AggDef, x: &XDef, s: XSt, cx: &RenderCx<'_>) -> EsResul
                     o.insert("to".into(), json!(to));
                 }
                 o.insert("doc_count".into(), json!(b.count));
-                render_subs(&d.subs, b.subs, cx, &mut o, SubOrder::Reduced)?;
+                render_subs(d, b.subs, cx, &mut o)?;
                 if def.keyed {
                     keyed.insert(key, J::Object(o));
                 } else {
@@ -2204,7 +2212,7 @@ pub(super) fn render(d: &AggDef, x: &XDef, s: XSt, cx: &RenderCx<'_>) -> EsResul
                 let mut o = Map::new();
                 o.insert("key".into(), J::String(def.key(cell)));
                 o.insert("doc_count".into(), json!(b.count));
-                render_subs(&d.subs, b.subs, cx, &mut o, SubOrder::Reduced)?;
+                render_subs(d, b.subs, cx, &mut o)?;
                 out.push(o);
             }
             apply_pipelines(&d.subs, &mut out)?;
@@ -2234,7 +2242,7 @@ pub(super) fn render(d: &AggDef, x: &XDef, s: XSt, cx: &RenderCx<'_>) -> EsResul
                 }
                 o.insert("key".into(), json!(instant));
                 o.insert("doc_count".into(), json!(b.count));
-                render_subs(&d.subs, b.subs, cx, &mut o, SubOrder::Reduced)?;
+                render_subs(d, b.subs, cx, &mut o)?;
                 out.push(o);
             }
             apply_pipelines(&d.subs, &mut out)?;
@@ -2263,11 +2271,11 @@ pub(super) fn render(d: &AggDef, x: &XDef, s: XSt, cx: &RenderCx<'_>) -> EsResul
                 Some(p) => {
                     rsampler::scale_states(&d.subs, &mut bucket.subs, p);
                     let mut subs = Map::new();
-                    render_subs(&d.subs, bucket.subs, cx, &mut subs, SubOrder::Reduced)?;
+                    render_subs(d, bucket.subs, cx, &mut subs)?;
                     rsampler::scale_rendered(&d.subs, &mut subs, p);
                     o.extend(subs);
                 }
-                None => render_subs(&d.subs, bucket.subs, cx, &mut o, SubOrder::Reduced)?,
+                None => render_subs(d, bucket.subs, cx, &mut o)?,
             }
             J::Object(o)
         }
@@ -2321,7 +2329,7 @@ pub(super) fn render(d: &AggDef, x: &XDef, s: XSt, cx: &RenderCx<'_>) -> EsResul
                 o.insert("doc_count".into(), json!(b.count));
                 o.insert("score".into(), num_json(score));
                 o.insert("bg_count".into(), json!(freq));
-                render_subs(&d.subs, b.subs, cx, &mut o, SubOrder::Reduced)?;
+                render_subs(d, b.subs, cx, &mut o)?;
                 out.push(o);
             }
             apply_pipelines(&d.subs, &mut out)?;
@@ -2334,7 +2342,7 @@ pub(super) fn render(d: &AggDef, x: &XDef, s: XSt, cx: &RenderCx<'_>) -> EsResul
             if diverse.as_ref().is_some_and(|d| ty(&d.field).is_none()) {
                 return Ok(J::Object(o));
             }
-            render_subs(&d.subs, bucket.subs, cx, &mut o, SubOrder::Reduced)?;
+            render_subs(d, bucket.subs, cx, &mut o)?;
             J::Object(o)
         }
         (XDef::TopMetrics { metrics, sort, .. }, XSt::TopM { rows, .. }) => {

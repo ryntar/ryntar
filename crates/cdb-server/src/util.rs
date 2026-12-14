@@ -223,6 +223,11 @@ pub fn raw_mark() -> &'static str {
     &MARK
 }
 
+/// JSON text to be written into a response under `_source` as it is ([`raw_mark`]).
+pub fn raw_json(text: &str) -> serde_json::Value {
+    serde_json::Value::String(format!("{}{text}", raw_mark()))
+}
+
 /// Response serialization: like serde_json (with the doubles of `util_fmt::java_double`), but a string carrying the [`raw_mark`] marker under the `_source` key
 /// (a stored document) or as an element of an array (a hit serialized by `search::fetch_serialized`) is
 /// inserted as the bytes after the marker.
@@ -236,7 +241,7 @@ pub fn to_json_bytes(v: &serde_json::Value) -> Vec<u8> {
                     if i > 0 {
                         out.push(b',');
                     }
-                    let _ = serde_json::to_writer(&mut *out, k);
+                    let _ = crate::util_fmt::to_writer(&mut *out, k);
                     out.push(b':');
                     match x {
                         J::String(s) if k == "_source" && s.starts_with(mark) => {

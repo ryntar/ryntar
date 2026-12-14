@@ -1,7 +1,7 @@
 //! End-to-end checks of `variable_width_histogram`, `random_sampler`, `scripted_metric` and
 //! `adjacency_matrix` against the rules of Elasticsearch 9.5.7's code (see `aggs/vwh.rs`, `aggs/rsampler.rs`).
 
-use crate::oracle::{http, server};
+use crate::oracle::{http, http_text, server};
 use serde_json::{json, Value as J};
 
 /// A server with the index `ix` of `shards` shards holding `docs` (ids 0, 1, ...), written in one bulk
@@ -134,7 +134,7 @@ fn vwh_missing_unmapped_format_and_multi_values() {
     docs.push(json!({"k": "b"}));
     docs.push(json!({"v": [7.0, 7.0, 9.0]}));
     let s = index("vm", 1, props(), &docs);
-    // a document collects each distinct value once
+    // every value of a document counts, a repeated one again
     let a = ok(
         &s,
         "vm",
@@ -145,7 +145,7 @@ fn vwh_missing_unmapped_format_and_multi_values() {
         vec![
             (1.0, 1.0, 1.0, 1),
             (5.0, 5.0, 5.0, 1),
-            (7.0, 7.0, 7.0, 1),
+            (7.0, 7.0, 7.0, 2),
             (9.0, 9.0, 9.0, 1)
         ]
     );
@@ -304,7 +304,7 @@ fn random_sampler_probability_one_counts_every_document() {
             "aggs": {"avg": {"avg": {"field": "v"}}, "c": {"value_count": {"field": "v"}}}}}}),
     );
     let keys: Vec<&String> = a["r"].as_object().unwrap().keys().collect();
-    assert_eq!(keys, ["seed", "probability", "doc_count", "avg", "c"]);
+    assert_eq!(keys, ["seed", "probability", "doc_count", "c", "avg"]);
     assert_eq!(a["r"]["seed"], json!(42));
     assert_eq!(a["r"]["probability"], json!(1.0));
     assert_eq!(a["r"]["doc_count"], json!(25));
@@ -525,4 +525,145 @@ fn random_sampler_scales_the_counts_of_centroids_and_matrices() {
     assert_eq!(a["r"]["g"]["count"], twice, "{a}");
     assert_eq!(a["r"]["m"]["doc_count"], twice, "{a}");
     assert_eq!(a["r"]["m"]["fields"][0]["count"], twice, "{a}");
+}
+
+/// The requests of `testdata/es_recorded_aggs.json` get the recorded answers of Elasticsearch 9.5.7, byte for byte.
+#[test]
+fn es_recorded_answers() {
+    let data: J = serde_json::from_str(include_str!("testdata/es_recorded_aggs.json")).unwrap();
+    let s = server();
+    for ix in data["indices"].as_array().unwrap() {
+        let cycle = ix["docs"].as_array().unwrap();
+        let count = ix["count"].as_u64().map_or(cycle.len(), |n| n as usize);
+        let docs: Vec<J> = cycle.iter().cycle().take(count).cloned().collect();
+        let name = ix["index"].as_str().unwrap();
+        add(
+            &s,
+            name,
+            ix["shards"].as_u64().unwrap() as u32,
+            ix["properties"].clone(),
+            &docs,
+        );
+        let (st, r) = http(&s, "POST", &format!("/{name}/_forcemerge?max_num_segments=1"), b"");
+        assert_eq!(st, 200, "{r}");
+    }
+    let blank = |text: &str| -> String {
+        let took = regex::Regex::new(r#""took":\d+"#).unwrap();
+        let node = regex::Regex::new(r#""node":"[^"]*""#).unwrap();
+        let text = took.replace_all(text, r#""took":0"#);
+        node.replace_all(&text, r#""node":"""#).into_owned()
+    };
+    let mut wrong = Vec::new();
+    for a in data["answers"].as_array().unwrap() {
+        let path = format!("/{}/_search", a["index"].as_str().unwrap());
+        let (st, text) = http_text(&s, "POST", &path, a["request"].as_str().unwrap());
+        let text = blank(&text);
+        if a["status"] != json!(st) || a["response"] != json!(text) {
+            wrong.push(format!(
+                "{}\n  es     {} {}\n  ryntar {st} {text}",
+                a["name"], a["status"], a["response"]
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The text of a search response.
+fn raw(s: &crate::api::Server, ix: &str, body: J) -> String {
+    let (st, r) = http_text(s, "POST", &format!("/{ix}/_search"), body.to_string());
+    assert_eq!(st, 200, "{r}");
+    r
+}
+
+/// Characters beyond the BMP: escaped wherever Elasticsearch writes a Java string (keys, names, ids, a filtered
+/// source), as they were sent in a whole `_source`, whose bytes it copies.
+#[test]
+fn strings_beyond_the_bmp_as_elasticsearch_writes_them() {
+    let s = server();
+    add(&s, "em", 1, json!({"k": {"type": "keyword"}}), &[]);
+    let (smile, esc) = ("\u{1F600}", r"\uD83D\uDE00");
+    let doc = format!(r#"{{"k":"{smile}", "o": {{"{smile}":1}}}}"#);
+    let path = format!("/em/_doc/{}", crate::util::url_encode(smile));
+    let (st, r) = http_text(&s, "PUT", &format!("{path}?refresh=true"), &doc);
+    assert_eq!(st, 201, "{r}");
+    assert!(r.contains(&format!(r#""_id":"{esc}""#)), "{r}");
+    let r = raw(
+        &s,
+        "em",
+        json!({"sort": ["k"], "aggs": {smile: {"terms": {"field": "k"}, "aggs": {
+            "w": {"top_hits": {}}, "f": {"top_hits": {"_source": ["k"]}}}},
+            "n": {"filters": {"filters": {smile: {"match_all": {}}}}}}}),
+    );
+    let whole = format!(r#""_source":{doc}"#);
+    let filtered = format!(r#""_source":{{"k":"{esc}"}}"#);
+    assert!(r.contains(&format!(r#""{esc}":{{"doc_count_error"#)), "{r}");
+    assert!(r.contains(&format!(r#""key":"{esc}""#)), "{r}");
+    assert!(
+        r.contains(&format!(r#""buckets":{{"{esc}":{{"doc_count":1}}}}"#)),
+        "{r}"
+    );
+    assert!(r.contains(&format!(r#""sort":["{esc}"]"#)), "{r}");
+    assert!(r.contains(&whole), "{r}");
+    assert!(r.contains(&filtered), "{r}");
+    let r = raw(&s, "em", json!({"_source": ["k"]}));
+    assert!(r.contains(&filtered) && !r.contains(smile), "{r}");
+    // a document by id
+    let (_, r) = http_text(&s, "GET", &path, "");
+    assert!(r.contains(&whole) && r.contains(&format!(r#""_id":"{esc}""#)), "{r}");
+    let (_, r) = http_text(&s, "GET", "/em/_mget", json!({"ids": [smile]}).to_string());
+    assert!(r.contains(&format!(r#""k":"{smile}""#)), "{r}");
+    // an error text
+    let (st, r) = http_text(
+        &s,
+        "POST",
+        "/em/_search",
+        json!({"aggs": {"a": {smile: {}}}}).to_string(),
+    );
+    assert_eq!(st, 400, "{r}");
+    assert!(r.contains(esc) && !r.contains(smile), "{r}");
+}
+
+/// Sub-aggregations after several reduces of a bucket, below a bucket that keeps its order, and in the gaps of a
+/// histogram (see `aggs/suborder.rs`).
+#[test]
+fn sub_aggregation_order_below_other_aggregations() {
+    let docs: Vec<J> = [1.0, 2.0, 3.0, 4.0, 40.0]
+        .iter()
+        .map(|v| json!({"v": v, "k": "a"}))
+        .collect();
+    let s = index("so", 1, props(), &docs);
+    let two = json!({"avg": {"avg": {"field": "v"}}, "c": {"value_count": {"field": "v"}}});
+    let names = |v: &J| -> Vec<String> {
+        let o = v.as_object().unwrap();
+        o.keys()
+            .filter(|k| ["avg", "c"].contains(&k.as_str()))
+            .cloned()
+            .collect()
+    };
+    let a = ok(
+        &s,
+        "so",
+        json!({"size": 0, "aggs": {
+            "t": {"terms": {"field": "k"}, "aggs": {"avg": two["avg"], "c": two["c"],
+                "f": {"filter": {"match_all": {}}, "aggs": two}}},
+            "h": {"histogram": {"field": "v", "interval": 10}, "aggs": two},
+            "v": {"variable_width_histogram": {"field": "v", "buckets": 2}, "aggs": two}}}),
+    );
+    // one shard: a terms bucket keeps its order, the filter in it does not
+    assert_eq!(names(&a["t"]["buckets"][0]), ["avg", "c"]);
+    assert_eq!(names(&a["t"]["buckets"][0]["f"]), ["c", "avg"]);
+    // the buckets with documents went through a map, the gaps between them did not
+    let h = a["h"]["buckets"].as_array().unwrap();
+    assert_eq!(h.len(), 5);
+    assert_eq!(names(&h[0]), ["c", "avg"]);
+    assert_eq!(names(&h[1]), ["avg", "c"]);
+    assert_eq!(names(&h[4]), ["c", "avg"]);
+    // four clusters were merged after their own reduce, the fifth was not
+    let v = a["v"]["buckets"].as_array().unwrap();
+    assert_eq!(
+        (v[0]["doc_count"].clone(), v[1]["doc_count"].clone()),
+        (json!(4), json!(1))
+    );
+    assert_eq!(names(&v[0]), ["avg", "c"]);
+    assert_eq!(names(&v[1]), ["c", "avg"]);
 }

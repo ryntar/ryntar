@@ -175,6 +175,45 @@ impl serde_json::ser::Formatter for EsFormatter {
         let v = value.to_string().parse::<f64>().unwrap_or(value as f64);
         self.write_f64(w, v)
     }
+    /// (a control character without a short escape has its digits in upper case)
+    fn write_char_escape<W: ?Sized + std::io::Write>(
+        &mut self,
+        w: &mut W,
+        escape: serde_json::ser::CharEscape,
+    ) -> std::io::Result<()> {
+        use serde_json::ser::{CharEscape, CompactFormatter};
+        match escape {
+            CharEscape::AsciiControl(b) => write!(w, "\\u{b:04X}"),
+            other => CompactFormatter.write_char_escape(w, other),
+        }
+    }
+    /// A character beyond the BMP is written as its two UTF-16 units, escaped (`\uD83D\uDE00`), any other as it
+    /// is: Jackson's `UTF8JsonGenerator` does so for every Java string and field name (`_outputMultiByteChar`),
+    /// and Elasticsearch leaves its `COMBINE_UNICODE_SURROGATES_IN_UTF8` off. Not so where Elasticsearch copies
+    /// bytes: a whole `_source` (see `util::raw_mark`).
+    fn write_string_fragment<W: ?Sized + std::io::Write>(&mut self, w: &mut W, fragment: &str) -> std::io::Result<()> {
+        // (the first byte of such a character, and of no other)
+        let wide = |b: &u8| *b >= 0xF0;
+        let mut rest = fragment;
+        while let Some(at) = rest.as_bytes().iter().position(wide) {
+            let (before, from) = rest.split_at(at);
+            w.write_all(before.as_bytes())?;
+            let Some(c) = from.chars().next() else { break };
+            let mut units = [0u16; 2];
+            for u in c.encode_utf16(&mut units) {
+                write!(w, "\\u{u:04X}")?;
+            }
+            rest = &from[c.len_utf8()..];
+        }
+        w.write_all(rest.as_bytes())
+    }
+}
+
+/// `serde_json::to_vec` with [`EsFormatter`].
+pub fn to_vec<T: serde::Serialize + ?Sized>(v: &T) -> Vec<u8> {
+    let mut out = Vec::with_capacity(256);
+    let _ = to_writer(&mut out, v);
+    out
 }
 
 /// `serde_json::to_writer` with [`EsFormatter`].
@@ -191,6 +230,24 @@ mod tests {
         let mut s = String::new();
         java_double(d, &mut s);
         s
+    }
+
+    #[test]
+    fn strings_as_jackson_writes_them() {
+        for (text, want) in [
+            ("a", r#""a""#),
+            ("\n\u{1f}", r#""\n\u001F""#),
+            ("\u{1F600}", r#""\uD83D\uDE00""#),
+            (
+                "x\u{1F600}\"\u{1F468}\u{200D}\u{1F469}\u{FF5E}y",
+                "\"x\\uD83D\\uDE00\\\"\\uD83D\\uDC68\u{200D}\\uD83D\\uDC69\u{FF5E}y\"",
+            ),
+            ("\u{10FFFF}\u{FFFF}\u{e9}", "\"\\uDBFF\\uDFFF\u{FFFF}\u{e9}\""),
+        ] {
+            assert_eq!(String::from_utf8(to_vec(text)).unwrap(), want);
+        }
+        // field names too
+        assert_eq!(to_vec(&serde_json::json!({"\u{1F600}": 1})), br#"{"\uD83D\uDE00":1}"#);
     }
 
     #[test]

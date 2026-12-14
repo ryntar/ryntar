@@ -128,9 +128,17 @@ pub fn mget(srv: &Server, req: &Request, default_index: Option<&str>) -> EsResul
             ));
         };
         let path = format!("/{}/_doc/{}", index, crate::util::url_encode(&id));
-        let (status, v) = srv.call("GET", &path, source_params(source.as_ref(), req)?, &J::Null);
+        let params = source_params(source.as_ref(), req)?;
+        let whole = !params.iter().any(|(k, _)| k.starts_with("_source"));
+        let (status, v) = srv.call("GET", &path, params, &J::Null);
         docs.push(match (status, v) {
-            (200 | 404, v) if v.get("found").is_some() => v,
+            (200 | 404, mut v) if v.get("found").is_some() => {
+                // (a whole `_source` goes out as the stored text, not as a response string)
+                if let Some(s) = v.get_mut("_source").filter(|_| whole) {
+                    *s = crate::util::raw_json(&s.to_string());
+                }
+                v
+            }
             (_, v) => json!({"_index": index, "_id": id, "error": v.get("error").cloned().unwrap_or(v)}),
         });
     }
@@ -159,7 +167,7 @@ pub fn explain(srv: &Server, req: &Request, index: &str, id: &str) -> EsResult<R
     if status == 404 && doc.get("found").is_some() {
         return Ok(Response::json(
             404,
-            serde_json::to_vec(&json!({"_index": doc["_index"], "_id": id, "matched": false})).unwrap_or_default(),
+            crate::util_fmt::to_vec(&json!({"_index": doc["_index"], "_id": id, "matched": false})),
         ));
     }
     if status >= 400 {

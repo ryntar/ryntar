@@ -905,10 +905,9 @@ fn write_framed(
 
 pub fn error_body(status: u16, typ: &str, reason: &str) -> Vec<u8> {
     let e = serde_json::json!({"type": typ, "reason": reason});
-    serde_json::to_vec(
+    crate::util_fmt::to_vec(
         &serde_json::json!({"error": {"root_cause": [e.clone()], "type": typ, "reason": reason}, "status": status}),
     )
-    .unwrap_or_default()
 }
 
 /// `Connection` is a comma-separated list of options (RFC 9110 §7.6.1).

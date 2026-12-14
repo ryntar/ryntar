@@ -258,7 +258,7 @@ impl Server {
                     &[("type", e.typ.as_str()), ("status", &e.status.to_string())],
                     1,
                 );
-                Response::json(e.status, serde_json::to_vec(&e.to_json()).unwrap_or_default())
+                Response::json(e.status, crate::util_fmt::to_vec(&e.to_json()))
             }
         };
         if let Some(fp) = req.param("filter_path").filter(|f| !f.is_empty()) {
@@ -1621,7 +1621,7 @@ impl Server {
         use std::io::Write;
         let reps = index.settings.read().map(|s| s.replicas).unwrap_or(0);
         let s = |out: &mut Vec<u8>, x: &str| {
-            let _ = serde_json::to_writer(&mut *out, x);
+            let _ = crate::util_fmt::to_writer(&mut *out, x);
         };
         out.push(b'{');
         s(out, action);
@@ -1840,7 +1840,7 @@ impl Server {
                 Some(s) => ok(json!({"_id": id, "found": true, "script": s})),
                 None => Ok(Response::json(
                     404,
-                    serde_json::to_vec(&json!({"_id": id, "found": false})).unwrap_or_default(),
+                    crate::util_fmt::to_vec(&json!({"_id": id, "found": false})),
                 )),
             },
             "DELETE" => {
@@ -2399,7 +2399,7 @@ impl Server {
         } else {
             200
         };
-        Ok(Response::json(st, serde_json::to_vec(&b).unwrap_or_default()))
+        Ok(Response::json(st, crate::util_fmt::to_vec(&b)))
     }
 
     fn delete_one(&self, req: &Request, idx: &str, id: &str) -> EsResult<Response> {
@@ -2421,7 +2421,7 @@ impl Server {
             } else {
                 200
             },
-            serde_json::to_vec(&b).unwrap_or_default(),
+            crate::util_fmt::to_vec(&b),
         ))
     }
 
@@ -2442,7 +2442,7 @@ impl Server {
             } else {
                 200
             },
-            serde_json::to_vec(&b).unwrap_or_default(),
+            crate::util_fmt::to_vec(&b),
         ))
     }
 
@@ -2490,7 +2490,12 @@ impl Server {
                 } else {
                     None
                 };
-                if let Some(s) = vectors.or_else(|| search::filter_source(&source, &filter)) {
+                // (the whole `_source` goes out as it was sent in)
+                let whole = || match (&filter, std::str::from_utf8(&src)) {
+                    (search::SourceFilter::All, Ok(t)) => Some(util::raw_json(t.trim())),
+                    _ => search::filter_source(&source, &filter),
+                };
+                if let Some(s) = vectors.or_else(whole) {
                     b["_source"] = s;
                 }
                 return ok(b);
@@ -2499,7 +2504,7 @@ impl Server {
         let name = list.first().map(|i| i.name.clone()).unwrap_or_else(|| idx.to_string());
         Ok(Response::json(
             404,
-            serde_json::to_vec(&json!({"_index": name, "_id": id, "found": false})).unwrap_or_default(),
+            crate::util_fmt::to_vec(&json!({"_index": name, "_id": id, "found": false})),
         ))
     }
 
@@ -3670,9 +3675,9 @@ mod server_tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// Sub-aggregations come in the order Elasticsearch's reduce leaves them (`aggs::SubOrder`): that of a
-    /// Java `HashMap` of their names when two or more shard results are reduced (a terms bucket only when two or
-    /// more shards had it), the request's on one shard. Pipelines come last.
+    /// Sub-aggregations come in the order Elasticsearch's reduce leaves them (`aggs::suborder`): that of a
+    /// Java `HashMap` of their names, which the top level and a terms bucket go through only when two or more
+    /// shards had them, every other bucket on a single shard too. Pipelines come last.
     #[test]
     fn sub_aggregation_order_as_reduced() {
         let (s, dir) = server();
@@ -3697,7 +3702,8 @@ mod server_tests {
             "f":{{"filter":{{"match_all":{{}}}},"aggs":{{{se},"hh":{{"histogram":{{"field":"p","interval":100}}}},
                 "mb":{{"max_bucket":{{"buckets_path":"hh>_count"}}}}}}}}}}}}"#
         );
-        // one shard: the request order everywhere
+        // one shard: the request order at the top level and in terms buckets; in the others that of a map whose two
+        // slots did not grow (`s`, `e` share one: last first)
         let (st, r) = call(&s, "POST", "/so1/_search", &q);
         assert_eq!(st, 200, "{r}");
         let a = &r["aggregations"];
@@ -3705,8 +3711,8 @@ mod server_tests {
         for b in a["t"]["buckets"].as_array().unwrap() {
             assert_eq!(keys(b), ["key", "doc_count", "s", "e"], "{b}");
         }
-        assert_eq!(keys(&a["h"]["buckets"][0]), ["key", "doc_count", "s", "e"]);
-        assert_eq!(keys(&a["f"]), ["doc_count", "s", "e", "hh", "mb"]);
+        assert_eq!(keys(&a["h"]["buckets"][0]), ["key", "doc_count", "e", "s"]);
+        assert_eq!(keys(&a["f"]), ["doc_count", "hh", "e", "s", "mb"]);
         // two shards: the top level is reordered, a terms bucket too unless one shard alone had it
         let (st, r) = call(&s, "POST", "/so2/_search", &q);
         assert_eq!(st, 200, "{r}");
@@ -4202,8 +4208,7 @@ mod server_tests {
             let st = v["status"].as_u64().unwrap() as u16;
             let mut out = Vec::new();
             Server::write_item_ok(&mut out, action, &index, id, &o, st, true);
-            let want =
-                serde_json::to_vec(&json!({ action.as_str(): Server::item_ok(&index, id, &o, st, true) })).unwrap();
+            let want = crate::util_fmt::to_vec(&json!({ action.as_str(): Server::item_ok(&index, id, &o, st, true) }));
             assert_eq!(
                 String::from_utf8(out).unwrap(),
                 String::from_utf8(want).unwrap(),

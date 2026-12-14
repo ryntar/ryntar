@@ -118,7 +118,7 @@ fn response(t0: Instant, s: Stats, action: &str) -> EsResult<Response> {
     }
     // Elasticsearch answers 409 when the request stopped on a conflict, with the counts so far
     let status = if failed { 409 } else { 200 };
-    Ok(Response::json(status, serde_json::to_vec(&body).unwrap_or_default()))
+    Ok(Response::json(status, crate::util_fmt::to_vec(&body)))
 }
 
 /// Scrolls over the documents matching `search` in `index` and hands every page of hits to `batch`, which

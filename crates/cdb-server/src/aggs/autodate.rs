@@ -554,7 +554,8 @@ impl AutoSt {
             let mut out = Vec::new();
             let mut group: Vec<(i64, Bucket)> = Vec::new();
             let mut key = None;
-            for (k, b) in list {
+            for (k, mut b) in list {
+                suborder::again(&d.subs, &mut b);
                 let rounded = round(idx, k);
                 if key.is_some() && key != Some(rounded) {
                     out.push(reduce(std::mem::take(&mut group), key));
@@ -626,6 +627,7 @@ impl AutoSt {
                             subs: d.subs.iter().map(new_state).collect(),
                         };
                         ext::settle(&d.subs, &mut empty);
+                        suborder::filled(&d.subs, &mut empty);
                         list.push((gap, empty));
                         gap = next(idx, gap);
                     }
@@ -642,7 +644,8 @@ impl AutoSt {
                 if n / interval + i64::from(n % interval != 0) <= target {
                     let mut merged = Vec::new();
                     let mut group: Vec<(i64, Bucket)> = Vec::new();
-                    for (i, (k, b)) in list.into_iter().enumerate() {
+                    for (i, (k, mut b)) in list.into_iter().enumerate() {
+                        suborder::again(&d.subs, &mut b);
                         if i as i64 % interval == 0 && !group.is_empty() {
                             merged.push(reduce(std::mem::take(&mut group), None));
                         }

@@ -37,7 +37,7 @@ const MAX_SEGS_PER_SHARD: usize = 100_000;
 const MAX_FILES_PER_SEG: usize = 4096;
 
 fn ok(v: J) -> EsResult<Response> {
-    Ok(Response::json(200, serde_json::to_vec(&v).unwrap_or_default()))
+    Ok(Response::json(200, crate::util_fmt::to_vec(&v)))
 }
 
 fn repo_missing(r: &str) -> EsError {
