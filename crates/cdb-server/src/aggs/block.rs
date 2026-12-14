@@ -1863,28 +1863,18 @@ impl Acc {
                     return Ok(());
                 }
                 r.load_rows(b, rows)?;
-                let count_only = *kind == MetricKind::ValueCount;
                 let nulls = r.meta(b).null_count > 0;
-                for (k, &i) in rows.iter().enumerate() {
-                    let o = ords[k];
-                    if o == NONE {
-                        continue;
-                    }
-                    let v = if !nulls || r.ok(i) {
-                        r.i[i as usize]
-                    } else {
-                        match missing {
-                            Some(x) => *x,
-                            None => continue,
-                        }
-                    };
-                    let o = o as usize;
-                    cnt[o] += 1;
-                    if !count_only {
-                        sum[o] += v;
-                        min[o] = min[o].min(v);
-                        max[o] = max[o].max(v);
-                    }
+                let vals = IntRows {
+                    vals: &r.i,
+                    valid: nulls.then_some(&r.valid[..]),
+                    missing: *missing,
+                    rows,
+                    ords,
+                };
+                match kind {
+                    MetricKind::ValueCount => vals.add::<false, false>(cnt, sum, min, max),
+                    MetricKind::Sum | MetricKind::Avg => vals.add::<true, false>(cnt, sum, min, max),
+                    _ => vals.add::<true, true>(cnt, sum, min, max),
                 }
             }
             Acc::Float {
@@ -2159,11 +2149,7 @@ impl Table {
                 Assign::Nothing => {}
                 Assign::One(o) => cnt[o as usize] += sel.rows.len() as u64,
                 Assign::Rows => {
-                    for &o in &sc.ords {
-                        if o != NONE {
-                            cnt[o as usize] += 1;
-                        }
-                    }
+                    count_rows(&sc.ords, cnt);
                 }
                 Assign::Groups => {
                     for (o, rg, _) in &sc.groups {
@@ -2355,6 +2341,76 @@ fn card_values(r: &Reader, kw: bool, seen: &FxHashSet<(u32, u64)>) -> EsResult<F
         }
     })?;
     Ok(by)
+}
+
+/// The integers of the selected rows of a block and the ordinals of these rows. The loops over them are functions
+/// of their own, with every table a local slice: inside `Acc::add_rows` the compiler reads the address and the
+/// length of each table again for every row, and their speed depended on the code around them.
+struct IntRows<'a> {
+    vals: &'a [i64],
+    /// `None`: every row has a value
+    valid: Option<&'a [u64]>,
+    missing: Option<i64>,
+    rows: &'a [u32],
+    ords: &'a [u32],
+}
+
+impl IntRows<'_> {
+    /// `SUM`: the values are added up; `EXT`: their extremes are kept too (read for `min`, `max` and `stats` only).
+    #[inline(never)]
+    fn add<const SUM: bool, const EXT: bool>(
+        &self,
+        cnt: &mut [u64],
+        sum: &mut [i64],
+        min: &mut [i64],
+        max: &mut [i64],
+    ) {
+        let n = cnt.len();
+        let (sum, min, max) = (&mut sum[..n], &mut min[..n], &mut max[..n]);
+        let (vals, missing) = (self.vals, self.missing);
+        let mut put = |o: u32, v: i64| {
+            let o = o as usize;
+            cnt[o] += 1;
+            if SUM {
+                sum[o] += v;
+            }
+            if EXT {
+                min[o] = min[o].min(v);
+                max[o] = max[o].max(v);
+            }
+        };
+        match self.valid {
+            None => {
+                for (&i, &o) in self.rows.iter().zip(self.ords) {
+                    if o != NONE {
+                        put(o, vals[i as usize]);
+                    }
+                }
+            }
+            Some(valid) => {
+                for (&i, &o) in self.rows.iter().zip(self.ords) {
+                    if o == NONE {
+                        continue;
+                    }
+                    if (valid[(i >> 6) as usize] >> (i & 63)) & 1 == 1 {
+                        put(o, vals[i as usize]);
+                    } else if let Some(x) = missing {
+                        put(o, x);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Counts every row in the table of its ordinal.
+#[inline(never)]
+fn count_rows(ords: &[u32], cnt: &mut [u64]) {
+    for &o in ords {
+        if o != NONE {
+            cnt[o as usize] += 1;
+        }
+    }
 }
 
 /// The state a double accumulator of sub-aggregation `j` (`keyer` some) or of the root continues from for
