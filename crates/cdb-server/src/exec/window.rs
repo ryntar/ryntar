@@ -112,7 +112,7 @@ pub struct Matches<'a> {
     st: &'a SegState,
     /// the lead is small enough to be materialized
     small: bool,
-    /// all live matches, once materialized (only when `small`)
+    /// all live matches, once materialized
     all: std::cell::OnceCell<RoaringBitmap>,
     /// windows computed on their own before the materialization
     windows: std::cell::Cell<u32>,
@@ -133,7 +133,7 @@ impl<'a> Matches<'a> {
         })
     }
 
-    /// All live matches of a small lead, materialized on first use.
+    /// All live matches, materialized on first use (of a small lead, or for a count that needs them all).
     fn materialized(&self) -> EsResult<&RoaringBitmap> {
         if let Some(a) = self.all.get() {
             return Ok(a);
@@ -171,7 +171,7 @@ impl<'a> Matches<'a> {
 
     /// All live matches.
     pub fn all(&self) -> EsResult<RoaringBitmap> {
-        if self.small {
+        if self.small || self.all.get().is_some() {
             return Ok(self.materialized()?.clone());
         }
         self.compute(None)
@@ -253,6 +253,14 @@ impl<'a> Matches<'a> {
                     out.over = n > l;
                 }
                 counting = Count::Skip;
+            }
+        }
+        // a limit the estimate does not reach: every match will be counted, so they are found at once (a scan by
+        // windows would read whole column blocks of every window for the few rows of the lead in it)
+        if let (Count::Upto(l), Some(lead)) = (counting, self.cs.first()) {
+            if lead.est().rows <= l {
+                self.materialized()?;
+                return self.scan(from_row, need, count);
             }
         }
         // a count that stops at its limit: a lower bound above the limit settles it without a window (a dense

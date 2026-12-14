@@ -60,6 +60,7 @@ pub(crate) mod cov {
     pub static WALKS_ABANDONED: AtomicU64 = AtomicU64::new(0);
     pub static RANGE_WALKS: AtomicU64 = AtomicU64::new(0);
     pub static FILTER_FIRST: AtomicU64 = AtomicU64::new(0);
+    pub static MATCHED_FIRST: AtomicU64 = AtomicU64::new(0);
     pub static SKIPPED_SEGS: AtomicU64 = AtomicU64::new(0);
     pub static LOOP_NATIVE: AtomicU64 = AtomicU64::new(0);
     pub static LOOP_LEGACY: AtomicU64 = AtomicU64::new(0);
@@ -73,7 +74,7 @@ pub(crate) mod cov {
         let g = |c: &AtomicU64| c.load(Ordering::Relaxed);
         format!(
             "top-k: {} sorted shards ({} left to the shard loop), {} walks ({} with range bounds, {} abandoned), \
-             {} filter-first segments, {} segments skipped by the bound; shard loop: {} segments native, {} legacy; \
+             {} filter-first segments ({} segments matched for their count first), {} segments skipped by the bound; shard loop: {} segments native, {} legacy; \
              nested: {} native clauses, {} shards sorted by a nested key, {} inner_hits on clauses",
             g(&SORTED_SHARDS),
             g(&SORTED_FALLBACK),
@@ -81,6 +82,7 @@ pub(crate) mod cov {
             g(&RANGE_WALKS),
             g(&WALKS_ABANDONED),
             g(&FILTER_FIRST),
+            g(&MATCHED_FIRST),
             g(&SKIPPED_SEGS),
             g(&LOOP_NATIVE),
             g(&LOOP_LEGACY),
@@ -946,9 +948,21 @@ pub(crate) fn sorted_shard(
             return Err(crate::error::EsError::new(500, "exception", "sort start not ranked"));
         };
         let n = st.seg.rows as u64;
-        let m = cs.iter().map(|c| c.est().rows).min().unwrap_or(n);
+        let mut m = cs.iter().map(|c| c.est().rows).min().unwrap_or(n);
         let mut rows: Option<Vec<u32>> = None;
         let mut counted = false;
+        // a count that needs every match (the estimate does not reach its limit) and is not known for free: the
+        // matches are found first, and their number, not the estimate of the smallest clause, chooses the plan
+        let mut found: Option<RoaringBitmap> = None;
+        if m > 0 && matches!(count, Count::Upto(l) if m <= l) && (cs.len() > 1 || !c.est().exact) {
+            bump!(MATCHED_FIRST);
+            let docs = Matches::new(cs.clone(), st)?.all()?;
+            ctx.mem.reserve(crate::qmem::bitmap_bytes(&docs), "<match_bitmap>")?;
+            total += docs.len();
+            counted = true;
+            m = docs.len();
+            found = Some(docs);
+        }
         if m > 0 && has_vix {
             // a range query on the sort column: the walk's bounds
             let range = match c.as_key_range() {
@@ -981,10 +995,16 @@ pub(crate) fn sorted_shard(
             Some(r) => r,
             None => {
                 bump!(FILTER_FIRST);
-                let docs = Matches::new(cs.clone(), st)?.all()?;
-                ctx.mem.reserve(crate::qmem::bitmap_bytes(&docs), "<match_bitmap>")?;
-                total += docs.len();
-                counted = true;
+                let docs = match found {
+                    Some(docs) => docs,
+                    None => {
+                        let docs = Matches::new(cs.clone(), st)?.all()?;
+                        ctx.mem.reserve(crate::qmem::bitmap_bytes(&docs), "<match_bitmap>")?;
+                        total += docs.len();
+                        counted = true;
+                        docs
+                    }
+                };
                 sr.select_filtered(&docs, k)?
             }
         };
