@@ -3642,6 +3642,9 @@ pub trait ShardExec: Sync {
     fn fetch_serialized(&self, _page: &[Cand], _req: &SearchReq, _specs: &[SortSpec]) -> Option<EsResult<Vec<J>>> {
         None
     }
+    /// Decodes the `_source` blocks a page needs and the cache does not hold, in parallel on `pool`, when they are
+    /// worth it ([`warm_sources`]). Only an optimization: the fetch reads what is missing itself.
+    fn warm(&self, _page: &[Cand], _req: &SearchReq, _pool: &rayon::ThreadPool) {}
     /// (index, shard number, node) — for describing failures
     fn describe(&self, i: usize) -> (String, u32, String);
     /// Identity of a segment of a shard's snapshot that stays valid between two query phases of one
@@ -3791,6 +3794,12 @@ impl ShardExec for Local<'_> {
     }
     fn fetch(&self, page: &[Cand], req: &SearchReq, specs: &[SortSpec]) -> EsResult<Vec<J>> {
         fetch(self.0, page, req, specs)
+    }
+    fn warm(&self, page: &[Cand], req: &SearchReq, pool: &rayon::ThreadPool) {
+        let source = matches!(req.stored, Stored::Default) && !matches!(req.source, SourceFilter::None);
+        if source && !crate::exec::legacy_enabled() && pool.current_num_threads() > 1 {
+            warm_sources(page, |c| &self.0[c.shard_idx].snap.segs[c.seg].seg, pool);
+        }
     }
     fn fetch_serialized(&self, page: &[Cand], req: &SearchReq, specs: &[SortSpec]) -> Option<EsResult<Vec<J>>> {
         let views: Vec<FetchTarget<'_>> = self
@@ -4120,6 +4129,7 @@ pub fn search_with(
         Some(r) => r,
         None => exec.fetch(&page, req, &specs),
     };
+    exec.warm(&page, req, pool);
     let mut hits = if page.len() >= PAR_FETCH {
         pool.install(|| crate::obs::with_current(&trace, || mode.run(fetch)))?
     } else {
@@ -4349,6 +4359,36 @@ pub(crate) struct FetchTarget<'a> {
 
 /// Pages of at least this many hits are fetched in parallel parts (task 4.6).
 const PAR_FETCH: usize = 64;
+
+/// From this many `_source` blocks to decode on, they are decoded in parallel (about 50 us each, a hand-over to the
+/// pool costs some tens).
+const WARM_MIN: usize = 4;
+/// A page that needs more blocks than this decodes them as it goes: they are not all kept in memory at once for it.
+const WARM_MAX: usize = 256;
+
+/// See [`ShardExec::warm`]: the hits of a sorted page are spread over the index, nearly each in a block of its
+/// own, and decoding these is most of the page's fetch.
+fn warm_sources<'a>(page: &[Cand], seg: impl Fn(&Cand) -> &'a Arc<crate::index::Seg>, pool: &rayon::ThreadPool) {
+    let mut cold: Vec<(usize, usize, usize)> = page
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| seg(c).cold_source(c.row).map(|b| (c.shard_idx, c.seg, b, i)))
+        .map(|(sh, sg, b, i)| (sh << 32 | sg, b, i))
+        .collect();
+    cold.sort_unstable();
+    cold.dedup_by_key(|x| (x.0, x.1));
+    if !(WARM_MIN..=WARM_MAX).contains(&cold.len()) {
+        return;
+    }
+    use rayon::prelude::*;
+    let cold: Vec<(&Arc<crate::index::Seg>, usize)> = cold.into_iter().map(|(_, b, i)| (seg(&page[i]), b)).collect();
+    // (an error is met again, and reported, by the fetch)
+    pool.install(|| {
+        cold.par_iter().for_each(|(s, b)| {
+            let _ = s.warm_source(*b);
+        })
+    });
+}
 
 /// The fetch phase proper. `nest` — the hits are nested objects (the `inner_hits` of a nested query): they
 /// are identified by their document and position, and their `_source` is the object.

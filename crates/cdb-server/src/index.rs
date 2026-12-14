@@ -1438,14 +1438,29 @@ impl Seg {
         Ok(blk.data.get(s..e).unwrap_or(&[]))
     }
 
-    /// A decoded `_source` block (from the cache, or decoded into it).
-    fn src_block(&self, bi: usize) -> EsResult<Arc<SrcBlock>> {
-        let key = CacheKey {
+    fn src_key(&self, bi: usize) -> CacheKey {
+        CacheKey {
             file: self.reader.file_id() ^ 0x5352_4300,
             kind: 9,
             a: bi as u32,
             b: 0,
-        };
+        }
+    }
+
+    /// The `_source` block of a row, if it is not in the cache.
+    pub fn cold_source(&self, row: u32) -> Option<usize> {
+        let bi = self.src.block_of(row);
+        self.cache.get_as::<SrcBlock>(&self.src_key(bi)).is_none().then_some(bi)
+    }
+
+    /// Decodes a `_source` block into the cache.
+    pub fn warm_source(&self, bi: usize) -> EsResult<()> {
+        self.src_block(bi).map(|_| ())
+    }
+
+    /// A decoded `_source` block (from the cache, or decoded into it).
+    fn src_block(&self, bi: usize) -> EsResult<Arc<SrcBlock>> {
+        let key = self.src_key(bi);
         let blk = match self.cache.get_as::<SrcBlock>(&key) {
             Some(b) => b,
             None => {
