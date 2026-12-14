@@ -2083,6 +2083,9 @@ fn scored_topk_run(
     let mut heap: std::collections::BinaryHeap<Entry> = std::collections::BinaryHeap::with_capacity(k + 1);
     let mut max_score = f32::NEG_INFINITY;
     let mut doc_base = 0i64;
+    // the count the shards of the request share (`window::SharedTotal`): read as the segments start, added to
+    // only once the shard is ranked here (a shard that leaves the plan for the legacy path counts again there)
+    let shared = super::window::current_total();
     for (si, st) in segs.iter().enumerate() {
         let _t = crate::obs::timer(
             &trace,
@@ -2091,7 +2094,12 @@ fn scored_topk_run(
             || serde_json::json!({"shard": shard_idx, "seg": st.seg.id, "rows": st.seg.rows}),
         );
         let dels = st.deletes.as_deref().filter(|d| !d.is_empty());
-        let mut counting = cap.is_some_and(|c| total <= c);
+        let start = total;
+        // (the shared count holds the other shards' counts only: this shard adds its own when it is done)
+        let seen = total + super::window::seen(shared.as_ref(), 0);
+        // rows this segment may count before the total passes the cap
+        let room = cap.map_or(0, |c| c.saturating_sub(seen));
+        let mut counting = cap.is_some_and(|c| seen <= c);
         // the total is counted and the page is full: a segment none of whose rows can beat the k-th score is
         // left out before its clauses are compiled (a row scoring equal to the k-th loses the tie)
         if !counting && heap.len() >= k {
@@ -2117,7 +2125,7 @@ fn scored_topk_run(
             } else if let Some(n) = match cap {
                 // only when the cap leaves every row of the segment to count: else the scorer counts up to the
                 // cap and then stops at its score bound, without the clauses' whole row sets
-                Some(c) if c.saturating_sub(total) >= st.seg.rows as u64 => const_bool_count(b, dels)?,
+                Some(_) if room >= st.seg.rows as u64 => const_bool_count(b, dels)?,
                 _ => None,
             } {
                 total += n;
@@ -2137,7 +2145,7 @@ fn scored_topk_run(
             }
             if counting {
                 total += 1;
-                if cap.is_some_and(|c| total > c) {
+                if total - start > room {
                     counting = false;
                     if let Some(t) = thr {
                         s.set_min_competitive(t);
@@ -2193,6 +2201,7 @@ fn scored_topk_run(
         })
         .collect();
     SHARDS_RANKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    super::window::add_seen(shared.as_ref(), total);
     Ok(Some(TopScored {
         total,
         cands,

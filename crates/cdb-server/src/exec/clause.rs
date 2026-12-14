@@ -632,12 +632,38 @@ pub fn compile_pure(ctx: &ShardCtx, q: &Q) -> bool {
             .chain(should)
             .chain(must_not)
             .all(|q| compile_pure(ctx, q)),
-        // a prefix over a keyword or text field: a range of the segment's dictionary and its rows, nothing
-        // converted per segment. Not `wildcard` / `regexp`: their walk of every dictionary costs the same
-        // whether the windows stop early or not, and runs better with all segments compiled in parallel.
-        Q::Prefix { field, .. } => keyword_plain(ctx, field) || text_plain(ctx, field),
+        // a prefix, `wildcard` or `regexp` over a keyword or text field: the matching terms of the segment's
+        // dictionary and their rows, nothing converted per segment (a pattern is checked when the request is
+        // read). The walks of the dictionaries are costly: `search::run_shard` compiles the segments in parallel
+        // once the windows have the page (`dict_walk`), and leaves them out once the count passes its limit.
+        Q::Prefix { field, .. } | Q::MultiTerm { field, .. } => keyword_plain(ctx, field) || text_plain(ctx, field),
         // (the expansion is built once per shard, before any segment is read: `ShardCtx::build_check`)
         Q::QueryString { ast, opts } => ctx.query_string(ast, opts).is_ok_and(|q| compile_pure(ctx, &q)),
+        _ => false,
+    }
+}
+
+/// Whether compiling `q` walks a segment's whole dictionary (a `wildcard` or `regexp` over a keyword or text
+/// field, alone or in a `bool`): its segments are worth compiling in parallel even while the windows still look
+/// for hits (`search::run_shard`).
+pub fn dict_walk(ctx: &ShardCtx, q: &Q) -> bool {
+    match q {
+        Q::Named { query, .. } => dict_walk(ctx, query),
+        Q::ConstantScore { filter, .. } => dict_walk(ctx, filter),
+        Q::MultiTerm { field, .. } => keyword_plain(ctx, field) || text_plain(ctx, field),
+        Q::Bool {
+            must,
+            filter,
+            should,
+            must_not,
+            ..
+        } => must
+            .iter()
+            .chain(filter)
+            .chain(should)
+            .chain(must_not)
+            .any(|q| dict_walk(ctx, q)),
+        Q::QueryString { ast, opts } => ctx.query_string(ast, opts).is_ok_and(|q| dict_walk(ctx, &q)),
         _ => false,
     }
 }

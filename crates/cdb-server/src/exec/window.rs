@@ -33,6 +33,59 @@ pub enum Count {
     Exact,
 }
 
+/// The matches the shards of one request (those run by this process) have counted so far, shared while they run.
+/// A shard stops counting once this count, which includes its own, passes `track_total_hits`: the response
+/// then reads "at least `track_total_hits`" whatever the shards still uncounted hold, as when each shard counts
+/// up to the limit on its own. Every count a shard adds here it also reports in its own total, so the sum of
+/// the shards' totals is above the limit whenever a shard stopped for it. Not used where a shard's total
+/// outlives the request (the shard request cache): there a shard counts on its own.
+pub type SharedTotal = std::sync::Arc<std::sync::atomic::AtomicU64>;
+
+thread_local! {
+    static TOTAL: std::cell::RefCell<Option<SharedTotal>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` (a shard's query phase) with the request's shared count visible to it.
+pub fn with_total<R>(t: Option<SharedTotal>, f: impl FnOnce() -> R) -> R {
+    let prev = TOTAL.with(|x| x.replace(t));
+    let r = f();
+    TOTAL.with(|x| *x.borrow_mut() = prev);
+    r
+}
+
+/// The shared count of the request whose shard runs on this thread.
+pub fn current_total() -> Option<SharedTotal> {
+    TOTAL.with(|x| x.borrow().clone())
+}
+
+/// The count that decides whether a shard still counts: the request's shared count (it includes the shard's
+/// own `own`), else the shard's own.
+#[inline]
+pub fn seen(shared: Option<&SharedTotal>, own: u64) -> u64 {
+    shared.map_or(own, |s| s.load(std::sync::atomic::Ordering::Relaxed).max(own))
+}
+
+/// Adds `n` matches a shard counted to the shared count.
+#[inline]
+pub fn add_seen(shared: Option<&SharedTotal>, n: u64) {
+    if let Some(s) = shared {
+        if n > 0 {
+            s.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// What a segment's count needs once `seen` matches are counted ([`seen`]), under `track_total_hits` `track`.
+#[inline]
+pub fn count_for(track: Option<u64>, seen: u64) -> Count {
+    match track {
+        None => Count::Skip,
+        Some(u64::MAX) => Count::Exact,
+        Some(l) if seen <= l => Count::Upto(l - seen),
+        Some(_) => Count::Skip,
+    }
+}
+
 /// Result of [`Matches::scan`].
 #[derive(Debug, Default)]
 pub struct Scan {

@@ -2128,6 +2128,17 @@ pub(crate) fn seg_map_for<T: Send>(
     out
 }
 
+/// Tests: the segments of a lazily compiled shard are taken as worth compiling in parallel (`run_shard`).
+#[cfg(test)]
+pub(crate) static FORCE_LAZY_PAR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tests: segments a shard stopped counting for the request's shared count, and shards whose segments past a
+/// full page were counted in parallel (`run_shard`).
+#[cfg(test)]
+pub(crate) static SHARED_STOPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+pub(crate) static PAR_COUNTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Tests: segments row windows left uncompiled (`run_shard`).
 #[cfg(test)]
 pub(crate) static WINDOW_STOPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2323,6 +2334,7 @@ pub fn run_shard(
         && exec::compile_pure(&ctx, &req.query)
         && req.post_filter.as_ref().is_none_or(|p| exec::compile_pure(&ctx, p));
     let mut lazy_par = false;
+    let walk = lazy && exec::dict_walk(&ctx, &req.query);
     let mut clauses: Vec<Option<EsResult<Box<dyn exec::Clause>>>> = match (on_clauses, plain) {
         (false, _) => Vec::new(),
         (true, true) if lazy => {
@@ -2330,6 +2342,10 @@ pub fn run_shard(
             let t0 = Instant::now();
             v[0] = compile_seg(&segs[0]);
             lazy_par = segs.len() > 1 && par_estimate(t0.elapsed(), segs[0].seg.rows as u64, &segs[1..]) > PAR_MIN;
+            #[cfg(test)]
+            {
+                lazy_par |= segs.len() > 1 && FORCE_LAZY_PAR.load(std::sync::atomic::Ordering::Relaxed);
+            }
             v
         }
         (true, true) => {
@@ -2423,13 +2439,13 @@ pub fn run_shard(
         // the score of every hit (a `_doc` order has none)
         let v = uniform_v.filter(|_| uniform);
         let mut seen_any = false;
+        let shared = exec::window::current_total();
         for (si, st) in segs.iter().enumerate() {
-            let count = match req.track_total {
-                None => Count::Skip,
-                Some(u64::MAX) => Count::Exact,
-                Some(l) if total <= l => Count::Upto(l - total),
-                Some(_) => Count::Skip,
-            };
+            let count = exec::window::count_for(req.track_total, exec::window::seen(shared.as_ref(), total));
+            #[cfg(test)]
+            if count == Count::Skip && exec::window::count_for(req.track_total, total) != Count::Skip {
+                SHARED_STOPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             let need = k.saturating_sub(cands.len());
             let wanted = need > 0 || count != Count::Skip || (v.is_some() && !seen_any);
             // (this and every later segment would only be compiled and dropped; the first one is always
@@ -2439,10 +2455,74 @@ pub fn run_shard(
                 WINDOW_STOPS.fetch_add((segs.len() - si) as u64, std::sync::atomic::Ordering::Relaxed);
                 break;
             }
+            // the page is full (or not asked for) and only the count still wants segments: the rest are counted
+            // in parallel, each compiled as its task reaches it, and left out once the count (the shard's, or the
+            // request's shared one) passes the limit
+            if lazy && lazy_par && need == 0 && count != Count::Skip && (v.is_none() || seen_any) && si + 1 < segs.len()
+            {
+                use rayon::prelude::*;
+                use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+                let own = AtomicU64::new(0);
+                let base = total;
+                #[cfg(test)]
+                PAR_COUNTS.fetch_add(1, Relaxed);
+                let slots: Vec<std::sync::Mutex<Option<EsResult<Box<dyn exec::Clause>>>>> = clauses[si..]
+                    .iter_mut()
+                    .map(|c| std::sync::Mutex::new(c.take()))
+                    .collect();
+                let counts: Vec<EsResult<u64>> = (si..segs.len())
+                    .into_par_iter()
+                    .map(|i| -> EsResult<u64> {
+                        let st = &segs[i];
+                        let seen = exec::window::seen(shared.as_ref(), base + own.load(Relaxed));
+                        let count = exec::window::count_for(req.track_total, seen);
+                        // (the first segment is always compiled: it reports the errors every segment would give)
+                        if count == Count::Skip && i > 0 {
+                            #[cfg(test)]
+                            WINDOW_STOPS.fetch_add(1, Relaxed);
+                            return Ok(0);
+                        }
+                        let _t = crate::obs::timer(&trace, 2, "seg.window", || seg_attrs(st));
+                        let pre = slots[i - si].lock().unwrap_or_else(|p| p.into_inner()).take();
+                        let c = match pre {
+                            Some(c) => c?,
+                            None => compile_seg(st).unwrap_or_else(|| exec::compile(&ctx, &req.query, st, true))?,
+                        };
+                        let pf = match &req.post_filter {
+                            Some(q) => Some(exec::compile(&ctx, q, st, false)?),
+                            None => None,
+                        };
+                        if k > 0 {
+                            key_errors(&key_sources(specs, &ctx, st)?)?;
+                        }
+                        if count == Count::Skip {
+                            return Ok(0);
+                        }
+                        let mut cs: Vec<&dyn exec::Clause> = vec![&*c];
+                        if let Some(p) = &pf {
+                            cs.push(&**p);
+                        }
+                        let n = exec::window::Matches::new(cs, st)?.scan(0, 0, count)?.counted;
+                        own.fetch_add(n, Relaxed);
+                        exec::window::add_seen(shared.as_ref(), n);
+                        Ok(n)
+                    })
+                    .collect();
+                for n in counts {
+                    total += n?;
+                }
+                break;
+            }
             let _t = crate::obs::timer(&trace, 2, "seg.window", || seg_attrs(st));
             if lazy && lazy_par && clauses[si].is_none() {
                 use rayon::prelude::*;
-                let hi = (si + rayon::current_num_threads().max(1)).min(segs.len());
+                // a dictionary walk whose first segment left the page short (few matches) and that still counts:
+                // the rest compiled at once, as without the windows
+                let hi = if walk && count != Count::Skip {
+                    segs.len()
+                } else {
+                    (si + rayon::current_num_threads().max(1)).min(segs.len())
+                };
                 let done: Vec<_> = (si..hi).into_par_iter().map(|i| (i, compile_seg(&segs[i]))).collect();
                 for (i, c) in done {
                     clauses[i] = c;
@@ -2491,6 +2571,7 @@ pub fn run_shard(
                 };
                 let sc = m.scan(from_row, need, count)?;
                 total += sc.counted;
+                exec::window::add_seen(shared.as_ref(), sc.counted);
                 if let Some(v) = v {
                     if !seen_any && (sc.any || m.any()?) {
                         max_score = max_score.max(v);
@@ -3601,6 +3682,10 @@ impl ShardExec for Local<'_> {
         let Some(base) = &self.1 else {
             return run_shard(t, i, req, specs, k, after);
         };
+        // (a cached shard total is reused by later requests: the shard counts on its own)
+        let run_shard = |t, i, req, specs, k, after| {
+            crate::exec::window::with_total(None, || run_shard(t, i, req, specs, k, after))
+        };
         let key = format!("{}/{}/{}/{i}/{k}/{base}", t.index.uuid, t.shard, t.snap.version);
         let hit = REQ_CACHE.lock().ok().and_then(|mut c| c.get(&key));
         if let Some(b) = hit {
@@ -3804,8 +3889,15 @@ pub fn search_with(
     // the bound the shards of a sorted request share (exec::topk)
     let new_exec = mode.run(|| !crate::exec::legacy_enabled());
     let bound = (new_exec && n > 1).then(|| Arc::new(crate::exec::topk::SharedBound::default()));
+    // the count of matches the shards share (exec::window::SharedTotal)
+    let shared_total = (new_exec && n > 1 && req.track_total.is_some_and(|t| t != u64::MAX))
+        .then(|| Arc::new(std::sync::atomic::AtomicU64::new(0)));
     let timed = |i: usize, specs: &[SortSpec], after: Option<&Vec<SK>>| -> EsResult<ShardResult> {
-        mode.run(|| crate::exec::topk::with_bound(bound.clone(), || timed_shard(i, specs, after)))
+        mode.run(|| {
+            crate::exec::topk::with_bound(bound.clone(), || {
+                crate::exec::window::with_total(shared_total.clone(), || timed_shard(i, specs, after))
+            })
+        })
     };
     if n == 1 {
         // on the pool as well: the shard runs its segments as pool tasks

@@ -88,7 +88,7 @@ pub mod window;
 
 pub(crate) use clause::TermsPred;
 #[allow(unused_imports)]
-pub use clause::{compile, compile_pure, const_shape, Clause, Est, KeyRange, Verifier, Within};
+pub use clause::{compile, compile_pure, const_shape, dict_walk, Clause, Est, KeyRange, Verifier, Within};
 pub(crate) use leaf_nested::scope_const;
 
 use crate::error::EsResult;
@@ -357,8 +357,9 @@ mod tests {
         assert!(crate::exec::clause::MANY_RUNS.load(std::sync::atomic::Ordering::Relaxed) > runs);
     }
 
-    /// Row windows that stop compiling segments once no later segment can give hits or counts: random queries
-    /// of native leaves, sizes and `track_total_hits` limits over many small segments give the hits, totals and
+    /// Row windows that stop compiling segments once no later segment can give hits or counts, and shards that
+    /// stop counting once the request's shared count passes the limit: random queries of native leaves and
+    /// keyword patterns, sizes and `track_total_hits` limits over many small segments give the hits, totals and
     /// max scores of the legacy executor (which reads every segment).
     #[test]
     fn windows_that_stop_early_equal_legacy() {
@@ -397,10 +398,14 @@ mod tests {
         let stops = || crate::search::WINDOW_STOPS.load(std::sync::atomic::Ordering::Relaxed);
         let stops0 = stops();
         let mut checked = 0;
-        for _ in 0..400 {
+        for round in 0..600 {
+            // (every other request with the segments past a full page counted in parallel, as on large segments)
+            crate::search::FORCE_LAZY_PAR.store(round % 2 == 1, std::sync::atomic::Ordering::Relaxed);
             let leaf = |rnd: &mut dyn FnMut(u64) -> u64| -> J {
-                match rnd(5) {
+                match rnd(7) {
                     0 => json!({"term": {"k": format!("k{}", rnd(30))}}),
+                    5 => json!({"wildcard": {"k": format!("*{}*", rnd(10))}}),
+                    6 => json!({"regexp": {"k": format!("k[0-{}].*", rnd(10))}}),
                     1 => {
                         let vs: Vec<String> = (0..rnd(90) + 1).map(|_| format!("k{}", rnd(40))).collect();
                         json!({"terms": {"k": vs}})
@@ -442,11 +447,15 @@ mod tests {
             assert_eq!(new["hits"], old["hits"], "{body}");
             checked += (st_new == 200) as u32;
         }
-        assert!(checked > 250, "{checked}");
+        crate::search::FORCE_LAZY_PAR.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(checked > 370, "{checked}");
         // nothing wanted at all: the first segment still reports the error every segment gives
         let bad = json!({"query": {"range": {"n": {"gte": "abc"}}}, "size": 0, "track_total_hits": false});
         let (st, r) = http(&s, "POST", "/we/_search", bad.to_string().as_bytes());
         assert_eq!(st, 400, "{r}");
         assert!(stops() > stops0, "no window stopped early");
+        let shared = crate::search::SHARED_STOPS.load(std::sync::atomic::Ordering::Relaxed);
+        let par = crate::search::PAR_COUNTS.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(shared > 0 && par > 0, "shared stops {shared}, parallel counts {par}");
     }
 }
