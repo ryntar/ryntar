@@ -136,8 +136,8 @@ fn sorted_terms(maps: &mut [TermMap<Acc>]) -> Vec<(String, Acc)> {
 
 /// What one range of rows contributes to an index being built.
 struct Part {
-    /// by partition ([`part_of`])
-    maps: Vec<TermMap<Acc>>,
+    /// the terms of the range with their postings, by partition ([`part_of`]); each term once
+    maps: Vec<Vec<(String, Acc)>>,
     norms: Vec<(u32, u8)>,
     present: Vec<u32>,
     doc_count: u64,
@@ -203,7 +203,7 @@ impl Stats {
 impl Part {
     fn new() -> Part {
         Part {
-            maps: new_maps(),
+            maps: (0..PARTS).map(|_| Vec::new()).collect(),
             norms: Vec::new(),
             present: Vec::new(),
             doc_count: 0,
@@ -315,7 +315,7 @@ fn analyze_range(
     }
     for (t, s) in slots {
         let acc = std::mem::replace(&mut accs[s as usize], Acc::empty());
-        part.maps[part_of(&t)].insert(t, acc);
+        part.maps[part_of(&t)].push((t, acc));
     }
     Ok(part)
 }
@@ -490,7 +490,8 @@ impl TextField {
                     .map(|&(x, y)| analyze_range(&an, f.shingle, x, y, get))
                     .collect::<EsResult<_>>()?;
                 // the partitions side by side, each taking the parts in row order
-                let mut by_part: Vec<Vec<TermMap<Acc>>> = (0..PARTS).map(|_| Vec::with_capacity(parts.len())).collect();
+                let mut by_part: Vec<Vec<Vec<(String, Acc)>>> =
+                    (0..PARTS).map(|_| Vec::with_capacity(parts.len())).collect();
                 for mut part in parts {
                     st.add(&part);
                     for (p, m) in part.maps.drain(..).enumerate() {
@@ -992,7 +993,6 @@ fn merge_field(
     rm: &crate::segparts::RowMap,
     approximate: bool,
 ) -> EsResult<()> {
-    use std::cmp::Reverse;
     let rows = rm.rows() as usize;
     let mut norms = vec![0u8; rows];
     let mut present_rows: Vec<u32> = Vec::new();
@@ -1019,16 +1019,32 @@ fn merge_field(
         .map_err(|e| crate::error::EsError::new(500, "exception", format!("{path}: merged rows out of order: {e}")))?;
     let mut w = TextWriter::create(storage, path, &norms, &present, approximate)?;
     let mut iters: Vec<crate::textfmt::TermIter<'_>> = srcs.iter().map(|f| f.all_terms()).collect();
-    let mut heap: std::collections::BinaryHeap<Reverse<(Vec<u8>, usize)>> = std::collections::BinaryHeap::new();
+    // the sources that still have terms; each step takes the smallest term and the sources that have it, in
+    // source order (a merge has a few sources: a scan over them, no copy of every term into a heap)
+    let mut live: Vec<usize> = Vec::with_capacity(iters.len());
     for (i, it) in iters.iter_mut().enumerate() {
         if it.next()? {
-            heap.push(Reverse((it.term().to_vec(), i)));
+            live.push(i);
         }
     }
-    while let Some(Reverse((t, i))) = heap.pop() {
-        w.start_term(&t);
-        let mut s = i;
-        loop {
+    let mut with: Vec<usize> = Vec::with_capacity(iters.len());
+    while !live.is_empty() {
+        with.clear();
+        for &s in &live {
+            match with.first() {
+                None => with.push(s),
+                Some(&m) => match iters[s].term().cmp(iters[m].term()) {
+                    std::cmp::Ordering::Less => {
+                        with.clear();
+                        with.push(s);
+                    }
+                    std::cmp::Ordering::Equal => with.push(s),
+                    std::cmp::Ordering::Greater => {}
+                },
+            }
+        }
+        w.start_term(iters[with[0]].term());
+        for &s in &with {
             let map = rm.source(s);
             let mut c = srcs[s].postings(&iters[s].info())?;
             while c.doc() != crate::textfmt::NO_MORE {
@@ -1044,18 +1060,21 @@ fn merge_field(
                 c.next();
             }
             c.status()?;
-            if iters[s].next()? {
-                heap.push(Reverse((iters[s].term().to_vec(), s)));
-            }
-            match heap.peek() {
-                Some(Reverse((x, j))) if *x == t => {
-                    s = *j;
-                    heap.pop();
-                }
-                _ => break,
-            }
         }
         w.finish_term()?;
+        let mut ended = false;
+        for &s in &with {
+            if !iters[s].next()? {
+                ended = true;
+                // (a source at its end is marked by an index past the sources)
+                if let Some(x) = live.iter_mut().find(|x| **x == s) {
+                    *x = usize::MAX;
+                }
+            }
+        }
+        if ended {
+            live.retain(|&s| s != usize::MAX);
+        }
     }
     let sum_ttf = w.sum_ttf();
     w.finish(doc_count, sum_ttf)
