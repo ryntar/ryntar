@@ -484,6 +484,19 @@ fn scale_json(d: &AggDef, j: &mut J, p: f64) {
                 }
             }
         }
+        // (its statistics are computed first, then the counts are scaled: `MatrixStatsResults`)
+        Kind::X(x) if x.type_name() == "matrix_stats" => {
+            if let Some(v) = o.get_mut("doc_count") {
+                scale(v);
+            }
+            let fields = o.get_mut("fields").and_then(|f| f.as_array_mut());
+            for f in fields.into_iter().flatten() {
+                if let Some(v) = f.get_mut("count") {
+                    scale(v);
+                }
+            }
+            return;
+        }
         Kind::Histogram { .. }
         | Kind::Range { .. }
         | Kind::IpRange { .. }
@@ -497,6 +510,16 @@ fn scale_json(d: &AggDef, j: &mut J, p: f64) {
                     }
                 }
             }
+        }
+        // (the centroid stays, its count is scaled: `InternalCentroid`)
+        Kind::Nums {
+            op: NumsOp::GeoCentroid,
+            ..
+        } => {
+            if let Some(v) = o.get_mut("count") {
+                scale(v);
+            }
+            return;
         }
         // metrics: scaled on their states
         _ => return,

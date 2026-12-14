@@ -408,6 +408,13 @@ fn random_sampler_refuses_what_elasticsearch_refuses() {
 fn scripted_metric_refuses_as_elasticsearch() {
     let s = index("sm", 1, props(), &[json!({"v": 1.0})]);
     let req = |x: J| json!({"size": 0, "aggs": {"p": {"scripted_metric": x}}});
+    let (st, r) = search(&s, "sm", req(json!({"map_script": "state.x = 1", "nope": 1})));
+    assert_eq!(st, 400);
+    let reason = r["error"]["reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with("[1:") && reason.ends_with("] [scripted_metric] unknown field [nope]"),
+        "{r}"
+    );
     let (st, r) = search(
         &s,
         "sm",
@@ -495,4 +502,27 @@ fn adjacency_matrix_parses_as_elasticsearch() {
         .map(|b| b["key"].as_str().unwrap())
         .collect();
     assert_eq!(keys, ["\u{1F600}", "\u{1F600}&\u{FF5E}", "\u{FF5E}"]);
+}
+
+#[test]
+fn random_sampler_scales_the_counts_of_centroids_and_matrices() {
+    let docs: Vec<J> = (0..2000)
+        .map(|i| json!({"v": (i % 10) as f64, "g": {"lat": 10.0, "lon": 20.0}}))
+        .collect();
+    let s = index(
+        "rg",
+        1,
+        json!({"v": {"type": "double"}, "g": {"type": "geo_point"}}),
+        &docs,
+    );
+    let a = ok(
+        &s,
+        "rg",
+        json!({"size": 0, "aggs": {"r": {"random_sampler": {"probability": 0.5, "seed": 5, "shard_seed": 9},
+            "aggs": {"g": {"geo_centroid": {"field": "g"}}, "m": {"matrix_stats": {"fields": ["v"]}}}}}}),
+    );
+    let twice = json!(a["r"]["doc_count"].as_u64().unwrap() * 2);
+    assert_eq!(a["r"]["g"]["count"], twice, "{a}");
+    assert_eq!(a["r"]["m"]["doc_count"], twice, "{a}");
+    assert_eq!(a["r"]["m"]["fields"][0]["count"], twice, "{a}");
 }

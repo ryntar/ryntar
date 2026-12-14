@@ -356,11 +356,13 @@ pub(super) fn parse(kind: &str, name: &str, v: &J, subs: &[AggDef]) -> EsResult<
             })
         }
         "scripted_metric" => {
-            ext::known_fields(
-                kind,
-                v,
-                &["init_script", "map_script", "combine_script", "reduce_script", "params"],
-            )?;
+            const KNOWN: [&str; 5] = ["init_script", "map_script", "combine_script", "reduce_script", "params"];
+            if let Some(k) = v
+                .as_object()
+                .and_then(|o| o.keys().find(|k| !KNOWN.contains(&k.as_str())))
+            {
+                return Err(EsError::x_content(format!("[{{pos}}] [{kind}] unknown field [{k}]")).at_key(k));
+            }
             no_subs()?;
             let script = |key: &str, java: &str| -> EsResult<J> {
                 match v.get(key) {
