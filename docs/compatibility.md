@@ -473,6 +473,15 @@ is exact — linear interpolation between the two closest ranks; beyond that a t
 bounded size, whose answers are approximate and, as in Elasticsearch, not bit-identical between runs with a
 different shard layout.
 
+Sums (`sum`, `avg`, `stats`, `extended_stats`, `weighted_avg`, `t_test`, `rate`, `geo_centroid`) are added as
+Elasticsearch adds them: one compensated sum per shard over its rows in order, then the plain results of the
+shards in the order Elasticsearch reduces them. The last digit can still differ when the rows lie differently in the two stores, and
+where Elasticsearch searches a shard in several slices at once (two or more large segments, more than 50,000
+rows to a slice): it then reduces the slices first, which rounds once more and lists sibling aggregations in
+the order of a Java hash map. The slices depend on the merges, the processors and the load of the node, so
+Elasticsearch itself answers differently from one node to the next; this server always answers as a shard
+searched in one slice, which is also what a shard merged to one segment gives.
+
 Dates in aggregation responses (`key_as_string`, `from_as_string`, `value_as_string`, the keys of a
 `multi_terms`) are printed by the `format` of the aggregation, else by the format of the field's mapping; the
 bounds of a `date_range` without a `format` are read by the format of the field. An unknown pattern letter in a
