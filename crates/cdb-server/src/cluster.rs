@@ -2665,6 +2665,7 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         ("POST" | "GET", [idx, "_search"]) if !idx.starts_with('_') => search(n, req, Some(idx)),
         ("POST" | "GET", ["_count"]) => count(n, req, "_all"),
         ("POST" | "GET", [idx, "_count"]) => count(n, req, idx),
+        ("GET", [idx, "_source", id]) => get_source(n, req, idx, id),
         ("POST", [idx, "_pit"]) => open_pit(n, req, idx),
         ("DELETE", ["_pit"]) => close_pit(n, req),
         ("POST" | "GET", ["_search", "scroll"]) | ("POST" | "GET", ["_search", "scroll", _]) => {
@@ -3664,6 +3665,34 @@ fn get_doc(n: &Node, idx: &str, id: &str, routing: Option<&str>, no_source: bool
     ))
 }
 
+/// `_source` alone, from the node that has the document.
+fn get_source(n: &Node, req: &Request, idx: &str, id: &str) -> EsResult<Response> {
+    let doc = get_doc(n, idx, id, req.param("routing"), false)?;
+    let mut doc: J = serde_json::from_slice(&doc.body).unwrap_or_default();
+    if doc["found"] != json!(true) {
+        return Err(EsError::new(
+            404,
+            "resource_not_found_exception",
+            format!("Document not found [{idx}]/[{id}]"),
+        ));
+    }
+    let source = doc["_source"].take();
+    let index = n
+        .server
+        .cat()
+        .resolve(doc["_index"].as_str().unwrap_or(idx), false)?
+        .into_iter()
+        .next();
+    if let Some(i) = index.filter(|i| i.has_vectors.load(Ordering::Relaxed)) {
+        let exclude = req.param("_source_exclude_vectors").map(|x| x == "true");
+        let raw = util::to_json_bytes(&source);
+        if let Some(s) = crate::vectors::hit_source(&i, &raw, &search::SourceFilter::All, exclude)? {
+            return ok(s);
+        }
+    }
+    ok(source)
+}
+
 fn each_primary(n: &Node, expr: &str, path: &str, extra: J) -> EsResult<usize> {
     let list = n.server.cat().resolve(expr, true)?;
     let s = n.sm.get();
@@ -3711,7 +3740,7 @@ fn forcemerge(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
 
 // ---- search
 
-fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
+pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
     let t0 = Instant::now();
     let mut b = n.server.search_body(req)?;
     if join_inner_hits(&b) {

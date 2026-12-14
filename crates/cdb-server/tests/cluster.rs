@@ -219,6 +219,36 @@ fn a_filtered_alias_hides_its_documents_on_every_node() {
     }
 }
 
+/// Requests that are answered from documents see those of every node.
+#[test]
+fn every_node_sees_the_documents_of_all() {
+    let c = Cluster::start("reads");
+    let a = c.filtered("r");
+    let lines = format!("{{\"index\":\"r\"}}\n{{\"size\":50}}\n{{\"index\":\"{a}\"}}\n{{}}\n{{}}\n{{\"size\":50}}\n");
+    for n in 0..3 {
+        let r = c.call(n, "POST", "/_msearch", &lines);
+        let got: Vec<usize> = r["responses"]
+            .as_array()
+            .expect("responses")
+            .iter()
+            .map(|r| ids(r).len())
+            .collect();
+        assert_eq!(got, [12, 6, 12], "{r}");
+        for i in 1..=12 {
+            let r = c.call(n, "GET", &format!("/r/_source/{i}"), "");
+            assert_eq!(r["k"], json!(if i % 2 == 1 { "x" } else { "y" }));
+        }
+        let (status, r) = c.try_call(n, "GET", "/r/_source/13", "").expect("an answer");
+        assert_eq!(
+            (status, &r["error"]["type"]),
+            (404, &json!("resource_not_found_exception"))
+        );
+        for path in ["/_cat/count?format=json", "/_cat/count/r?format=json"] {
+            assert_eq!(c.call(n, "GET", path, "")[0]["count"], json!("12"), "{path}");
+        }
+    }
+}
+
 #[test]
 fn changes_by_query_stay_inside_a_filtered_alias() {
     let c = Cluster::start("byquery");

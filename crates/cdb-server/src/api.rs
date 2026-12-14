@@ -3256,7 +3256,12 @@ impl Server {
                 body: body.to_vec(),
             };
             let target = index.or(idx.map(|s| s.to_string()));
-            let r = self.search(&sub, target.as_deref().map(|s| s as &str).as_ref());
+            let target = target.as_deref();
+            let r = match self.node.get() {
+                // (in a cluster the shards of a search may be on any node)
+                Some(n) => crate::cluster::search(n, &sub, target.as_ref()),
+                None => self.search(&sub, target.as_ref()),
+            };
             match r {
                 // (the response goes in as it is: a whole `_source` is the stored text)
                 Ok(resp) => {
