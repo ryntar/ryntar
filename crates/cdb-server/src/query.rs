@@ -4026,8 +4026,22 @@ impl<'a> ShardCtx<'a> {
     ) -> Vec<(String, f32)> {
         let q: Vec<char> = term.chars().collect();
         let pre: String = q.iter().take(prefix).collect();
+        if q.len() < 64 && edits <= BitWalk::MAX {
+            Self::fuzzy_walk(dicts, BitWalk::new(&q, edits, transpositions), &q, &pre, max)
+        } else {
+            Self::fuzzy_walk(dicts, EditWalk::new(&q, edits, transpositions), &q, &pre, max)
+        }
+    }
+
+    /// [`ShardCtx::fuzzy_terms`] with the given walk over the dictionaries.
+    fn fuzzy_walk<'d, S: AsRef<str> + 'd, W: TermWalk>(
+        dicts: impl Iterator<Item = &'d [S]>,
+        mut walk: W,
+        q: &[char],
+        pre: &str,
+        max: usize,
+    ) -> Vec<(String, f32)> {
         let mut found: HashMap<String, f32> = HashMap::new();
-        let mut walk = EditWalk::new(&q, edits, transpositions);
         let mut seek: Vec<u8> = Vec::new();
         for dict in dicts {
             let from = dict.partition_point(|t| t.as_ref().as_bytes() < pre.as_bytes());
@@ -5037,6 +5051,206 @@ fn below<S: AsRef<str>>(s: &[S], target: &[u8]) -> usize {
     let lo = hi / 2;
     let hi = hi.min(s.len());
     lo + s[lo..hi].partition_point(lt)
+}
+
+/// A walk over the sorted terms of a dictionary that tells which are within an edit budget of a query, keeping
+/// what it learned about the characters a term shares with the one before.
+trait TermWalk {
+    /// Forgets the previous term (a new dictionary starts).
+    fn reset(&mut self);
+    fn feed(&mut self, t: &str) -> Step;
+    /// After `feed` gave `Dead`: where the next term that may still be within the budget starts.
+    fn after_dead(&self) -> AfterDead;
+}
+
+/// The edit distances of a query of at most 63 characters to the prefixes of a term, as bits (the recurrence of
+/// [`EditWalk`]'s rows): bit `i` of `r[d]` says that the first `i` characters of the query are within `d` edits
+/// of the prefix read. A character then takes a few operations per distance instead of one per query character,
+/// and the characters that may follow a live prefix are known exactly (the step of each character of the query;
+/// any other character gives a subset of the dead one's step).
+struct BitWalk {
+    /// the query's length
+    m: u32,
+    max: usize,
+    transpositions: bool,
+    /// the query's distinct characters in code point order, each with the bits of its positions (bit `i` for
+    /// the `i`-th character, 1-based)
+    chars: Vec<(char, u64)>,
+    /// positions of ASCII characters, by code
+    ascii: [u64; 128],
+    /// per character read: the rows after it, the character's position bits, its byte end in the term
+    states: Vec<([u64; BitWalk::ROWS], u64, usize)>,
+    /// the bytes of the term read last (up to the dead character)
+    bytes: Vec<u8>,
+}
+
+impl BitWalk {
+    /// The largest budget kept in bits.
+    const MAX: u32 = 3;
+    const ROWS: usize = BitWalk::MAX as usize + 1;
+
+    fn new(q: &[char], max: u32, transpositions: bool) -> BitWalk {
+        debug_assert!(q.len() < 64 && max <= Self::MAX);
+        let mut chars: Vec<(char, u64)> = Vec::new();
+        let mut ascii = [0u64; 128];
+        for (i, &c) in q.iter().enumerate() {
+            let bit = 1u64 << (i + 1);
+            match chars.iter_mut().find(|x| x.0 == c) {
+                Some(x) => x.1 |= bit,
+                None => chars.push((c, bit)),
+            }
+            if c.is_ascii() {
+                ascii[c as usize] |= bit;
+            }
+        }
+        chars.sort_unstable_by_key(|x| x.0);
+        BitWalk {
+            m: q.len() as u32,
+            max: max as usize,
+            transpositions,
+            chars,
+            ascii,
+            states: Vec::new(),
+            bytes: Vec::new(),
+        }
+    }
+
+    /// The bits of the query's positions that hold `c`.
+    #[inline]
+    fn positions(&self, c: char) -> u64 {
+        match self.ascii.get(c as usize) {
+            Some(&b) => b,
+            None => self.chars.iter().find(|x| x.0 == c).map_or(0, |x| x.1),
+        }
+    }
+
+    /// The rows before any character: the first `d` characters of the query are `d` edits from nothing.
+    #[inline]
+    fn start(&self) -> [u64; BitWalk::ROWS] {
+        let mut r = [0u64; BitWalk::ROWS];
+        for (d, x) in r.iter_mut().enumerate().take(self.max + 1) {
+            *x = self.mask((1u64 << (d + 1)) - 1);
+        }
+        r
+    }
+
+    #[inline]
+    fn mask(&self, x: u64) -> u64 {
+        x & (u64::MAX >> (63 - self.m))
+    }
+
+    /// The rows after the character with the positions `pm`, from the rows before it (`prev`) and, for a
+    /// transposition, those before the previous character with its positions (`before`).
+    #[inline]
+    fn step(
+        &self,
+        prev: &[u64; BitWalk::ROWS],
+        pm: u64,
+        before: Option<(&[u64; BitWalk::ROWS], u64)>,
+    ) -> [u64; BitWalk::ROWS] {
+        let mut r = [0u64; BitWalk::ROWS];
+        // (a match keeps the distance; a substitution, an insertion, a deletion or the swap of two neighbours
+        // adds one)
+        r[0] = (prev[0] << 1) & pm;
+        for d in 1..=self.max {
+            let mut x = ((prev[d] << 1) & pm) | (prev[d - 1] << 1) | prev[d - 1] | (r[d - 1] << 1);
+            if let Some((b, bm)) = before {
+                x |= (b[d - 1] << 2) & bm & (pm << 1);
+            }
+            r[d] = x;
+        }
+        for x in r.iter_mut().take(self.max + 1) {
+            *x = self.mask(*x);
+        }
+        r
+    }
+
+    /// The rows before the `k`-th character read (0-based), and those before the one before it with its
+    /// positions, for [`BitWalk::step`].
+    #[inline]
+    fn before(&self, k: usize) -> ([u64; BitWalk::ROWS], Option<([u64; BitWalk::ROWS], u64)>) {
+        let prev = if k == 0 { self.start() } else { self.states[k - 1].0 };
+        let b = (self.transpositions && k > 0).then(|| {
+            let b = if k == 1 { self.start() } else { self.states[k - 2].0 };
+            (b, self.states[k - 1].1)
+        });
+        (prev, b)
+    }
+}
+
+impl TermWalk for BitWalk {
+    fn reset(&mut self) {
+        self.states.clear();
+        self.bytes.clear();
+    }
+
+    fn feed(&mut self, t: &str) -> Step {
+        let tb = t.as_bytes();
+        let shared = self.bytes.iter().zip(tb).take_while(|(a, b)| a == b).count();
+        // the characters the previous term shares, whole ones only
+        while self.states.last().is_some_and(|s| s.2 > shared) {
+            self.states.pop();
+        }
+        let mut at = self.states.last().map_or(0, |s| s.2);
+        self.bytes.truncate(at);
+        if let Some(s) = self.states.last() {
+            if s.0[self.max] == 0 {
+                return Step::Dead(at);
+            }
+        }
+        for c in t[at..].chars() {
+            let k = self.states.len();
+            let (prev, before) = self.before(k);
+            let pm = self.positions(c);
+            let r = self.step(&prev, pm, before.as_ref().map(|(b, m)| (b, *m)));
+            let end = at + c.len_utf8();
+            self.bytes.extend_from_slice(&tb[at..end]);
+            at = end;
+            self.states.push((r, pm, end));
+            if r[self.max] == 0 {
+                return Step::Dead(end);
+            }
+        }
+        let last = self.states.last().map_or_else(|| self.start(), |s| s.0);
+        match (0..=self.max).find(|&d| last[d] >> self.m & 1 == 1) {
+            Some(d) => Step::Match(d as u32, self.states.len()),
+            None => Step::Miss,
+        }
+    }
+
+    fn after_dead(&self) -> AfterDead {
+        let Some(k) = self.states.len().checked_sub(1) else {
+            return AfterDead::Run;
+        };
+        let p = if k == 0 { 0 } else { self.states[k - 1].2 };
+        let dead = std::str::from_utf8(&self.bytes[p..])
+            .ok()
+            .and_then(|s| s.chars().next());
+        let Some(dead) = dead else { return AfterDead::Run };
+        let (prev, before) = self.before(k);
+        let before = before.as_ref().map(|(b, m)| (b, *m));
+        let next = self
+            .chars
+            .iter()
+            .filter(|x| x.0 > dead)
+            .find(|x| self.step(&prev, x.1, before)[self.max] != 0);
+        match next {
+            Some(x) => AfterDead::To(p, x.0),
+            None => AfterDead::Past(p),
+        }
+    }
+}
+
+impl TermWalk for EditWalk<'_> {
+    fn reset(&mut self) {
+        EditWalk::reset(self)
+    }
+    fn feed(&mut self, t: &str) -> Step {
+        EditWalk::feed(self, t)
+    }
+    fn after_dead(&self) -> AfterDead {
+        EditWalk::after_dead(self)
+    }
 }
 
 /// Edit distances from one query term to the terms of a sorted dictionary, fed in order. The dynamic
