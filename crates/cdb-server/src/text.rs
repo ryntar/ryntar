@@ -615,6 +615,272 @@ fn fields_in_scope(index: &crate::index::Index, scope: Option<&str>) -> Vec<Fiel
     v
 }
 
+/// The values of the text fields of a build taken from `_source` without parsing all of it into a
+/// `serde_json::Value`: the keys on the way to a field's path are followed, everything else is skipped unparsed,
+/// and the value at a path is parsed and taken as `text_values_in` takes it. Equal to `text_values_in` for every
+/// document `pick` answers; a document with a key that holds a dot, or with a key on the way to a field twice in
+/// one object (`text_values_in` sees the last one, as `serde_json::Value` keeps it), is left to `text_values_in`
+/// (`pick` returns `None`), as is a set of fields where one path lies inside another.
+pub(crate) struct TextPicker {
+    /// the keys on the way to a path, and the paths: full dotted path -> (slot, the end of a wanted path)
+    nodes: HashMap<String, (usize, Option<usize>)>,
+    /// distinct wanted paths
+    paths: usize,
+    /// per field: the wanted paths it takes its values from, in the order `text_values_in` takes them (its own
+    /// path, then its `copy_to` sources); `None` for a path outside the scope of a nested table
+    fields: Vec<Vec<Option<usize>>>,
+}
+
+impl TextPicker {
+    pub(crate) fn new(child: Option<&crate::index::ChildOf>, fields: &[FieldDef]) -> Option<TextPicker> {
+        let mut wanted: Vec<String> = Vec::new();
+        let mut per_field = Vec::with_capacity(fields.len());
+        for f in fields {
+            let mut v = Vec::new();
+            for p in std::iter::once(&f.source_path).chain(&f.copy_from) {
+                let p = match child {
+                    None => Some(p.as_str()),
+                    Some(c) => p.strip_prefix(c.path.as_str()).and_then(|p| p.strip_prefix('.')),
+                };
+                v.push(p.map(|p| match wanted.iter().position(|w| w == p) {
+                    Some(i) => i,
+                    None => {
+                        wanted.push(p.to_string());
+                        wanted.len() - 1
+                    }
+                }));
+            }
+            per_field.push(v);
+        }
+        let mut nodes: HashMap<String, (usize, Option<usize>)> = HashMap::new();
+        for p in &wanted {
+            // (an empty key or path part: left to `text_values_in`)
+            if p.is_empty() || p.split('.').any(|s| s.is_empty()) {
+                return None;
+            }
+            let mut at = 0;
+            while let Some(d) = p[at..].find('.') {
+                let pre = &p[..at + d];
+                let next = nodes.len();
+                nodes.entry(pre.to_string()).or_insert((next, None));
+                at += d + 1;
+            }
+        }
+        for (i, p) in wanted.iter().enumerate() {
+            if nodes.contains_key(p.as_str()) {
+                // a path on the way to another one
+                return None;
+            }
+            let next = nodes.len();
+            nodes.insert(p.clone(), (next, Some(i)));
+        }
+        Some(TextPicker {
+            nodes,
+            paths: wanted.len(),
+            fields: per_field,
+        })
+    }
+
+    /// The values of the fields in `src`, as `text_values_in` gives them for each; `None`: not answered here.
+    pub(crate) fn pick(&self, src: &[u8]) -> Option<Vec<Option<Vec<String>>>> {
+        use serde::de::DeserializeSeed;
+        let mut vals: Vec<Vec<String>> = (0..self.paths).map(|_| Vec::new()).collect();
+        let mut de = serde_json::Deserializer::from_slice(src);
+        let mut path = String::new();
+        let seed = PickSeed {
+            p: self,
+            path: &mut path,
+            vals: &mut vals,
+            object_only: true,
+        };
+        seed.deserialize(&mut de).ok()?;
+        de.end().ok()?;
+        let mut taken: Vec<Option<Vec<String>>> = vals.into_iter().map(|v| (!v.is_empty()).then_some(v)).collect();
+        // a path several fields take from goes to the last of them as it is, cloned for the others
+        let mut uses = vec![0usize; self.paths];
+        for f in &self.fields {
+            for i in f.iter().flatten() {
+                uses[*i] += 1;
+            }
+        }
+        let mut out = Vec::with_capacity(self.fields.len());
+        for f in &self.fields {
+            let mut values: Option<Vec<String>> = None;
+            for (k, i) in f.iter().enumerate() {
+                let Some(i) = *i else { continue };
+                uses[i] -= 1;
+                let more = if uses[i] == 0 { taken[i].take() } else { taken[i].clone() };
+                let Some(more) = more else { continue };
+                if k == 0 {
+                    values = Some(more);
+                } else {
+                    values.get_or_insert_with(Vec::new).extend(more);
+                }
+            }
+            out.push(values);
+        }
+        Some(out)
+    }
+}
+
+/// The value at a path, taken as `collect_path` takes the value it reaches (strings and other scalars, arrays
+/// flattened; objects and nulls give nothing).
+fn take_values(v: serde_json::Value, out: &mut Vec<String>) {
+    use serde_json::Value as J;
+    match v {
+        J::Null | J::Object(_) => {}
+        J::String(s) => out.push(s),
+        J::Array(a) => {
+            for x in a {
+                take_values(x, out);
+            }
+        }
+        other => out.push(other.to_string()),
+    }
+}
+
+/// The value under `path` (empty: the document): an object's keys on the way to a wanted path are followed,
+/// arrays on the way are walked, anything else is skipped.
+struct PickSeed<'a> {
+    p: &'a TextPicker,
+    path: &'a mut String,
+    vals: &'a mut Vec<Vec<String>>,
+    /// the document itself: only an object is answered here
+    object_only: bool,
+}
+
+/// Why a document is left to `text_values_in`.
+const NOT_HERE: &str = "left to text_values_in";
+
+impl<'de> serde::de::DeserializeSeed<'de> for PickSeed<'_> {
+    type Value = ();
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for PickSeed<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut m: A) -> Result<(), A::Error> {
+        use serde::de::Error;
+        let base = self.path.len();
+        // slots of the keys met in this object (a key twice: left to `text_values_in`)
+        let mut seen: Vec<usize> = Vec::new();
+        while let Some(key) = m.next_key_seed(KeySeed)? {
+            let key: &str = &key;
+            if key.contains('.') || key.is_empty() {
+                return Err(A::Error::custom(NOT_HERE));
+            }
+            if base > 0 {
+                self.path.push('.');
+            }
+            self.path.push_str(key);
+            let node = self.p.nodes.get(self.path.as_str()).copied();
+            match node {
+                None => {
+                    m.next_value::<serde::de::IgnoredAny>()?;
+                }
+                Some((slot, end)) => {
+                    if seen.contains(&slot) {
+                        return Err(A::Error::custom(NOT_HERE));
+                    }
+                    seen.push(slot);
+                    match end {
+                        Some(i) => {
+                            let v: serde_json::Value = m.next_value()?;
+                            take_values(v, &mut self.vals[i]);
+                        }
+                        None => m.next_value_seed(PickSeed {
+                            p: self.p,
+                            path: &mut *self.path,
+                            vals: &mut *self.vals,
+                            object_only: false,
+                        })?,
+                    }
+                }
+            }
+            self.path.truncate(base);
+        }
+        Ok(())
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut s: A) -> Result<(), A::Error> {
+        use serde::de::Error;
+        if self.object_only {
+            return Err(A::Error::custom(NOT_HERE));
+        }
+        while s
+            .next_element_seed(PickSeed {
+                p: self.p,
+                path: &mut *self.path,
+                vals: &mut *self.vals,
+                object_only: false,
+            })?
+            .is_some()
+        {}
+        Ok(())
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<(), E> {
+        self.scalar()
+    }
+    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<(), E> {
+        self.scalar()
+    }
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<(), E> {
+        self.scalar()
+    }
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<(), E> {
+        self.scalar()
+    }
+    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<(), E> {
+        self.scalar()
+    }
+    fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> {
+        self.scalar()
+    }
+}
+
+impl PickSeed<'_> {
+    /// A scalar on the way to a path: nothing (the document itself must be an object).
+    fn scalar<E: serde::de::Error>(self) -> Result<(), E> {
+        if self.object_only {
+            return Err(E::custom(NOT_HERE));
+        }
+        Ok(())
+    }
+}
+
+/// An object key, borrowed from the input when it has no escapes.
+struct KeySeed;
+
+impl<'de> serde::de::DeserializeSeed<'de> for KeySeed {
+    type Value = std::borrow::Cow<'de, str>;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_str(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for KeySeed {
+    type Value = std::borrow::Cow<'de, str>;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a key")
+    }
+    fn visit_borrowed_str<E: serde::de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+        Ok(std::borrow::Cow::Borrowed(v))
+    }
+    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(std::borrow::Cow::Owned(v.to_string()))
+    }
+    fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+        Ok(std::borrow::Cow::Owned(v))
+    }
+}
+
 /// Plan task 6.2: the text indexes of a new segment, built at flush from the documents of the batch (each
 /// `_source` parsed once for all fields; values taken as the build from `_source` takes them, so the files
 /// equal what a later build from the stored `_source` would write).
@@ -630,11 +896,15 @@ pub(crate) fn build_at_flush(cx: &crate::segparts::BuildCx<'_>) -> EsResult<()> 
     // copy of the text), so it is released as the rows are analysed
     const CHUNK: usize = 64;
     type Chunk = std::sync::Mutex<Vec<Option<Vec<String>>>>;
+    let picker = TextPicker::new(cx.child, &fields);
     let rows: Vec<Vec<Option<Vec<String>>>> = (0..n)
         .into_par_iter()
         .with_min_len(256)
         .map(|r| -> EsResult<Vec<Option<Vec<String>>>> {
             let src = &cx.docs[cx.order[r]].source;
+            if let Some(vals) = picker.as_ref().and_then(|p| p.pick(src)) {
+                return Ok(vals);
+            }
             let v: serde_json::Value =
                 serde_json::from_slice(src).map_err(|e| crate::error::EsError::new(500, "exception", e.to_string()))?;
             Ok(fields
@@ -1126,6 +1396,66 @@ impl Bm25 {
 mod tests {
     use super::*;
     use crate::textfmt::NO_MORE;
+
+    /// `TextPicker::pick` gives what `text_values_in` gives for every document it answers, and it answers the
+    /// plain ones.
+    #[test]
+    fn picked_text_values_are_those_of_the_parsed_source() {
+        let m = crate::mapping::Mapping::from_json(&serde_json::json!({"properties": {
+            "name": {"type": "text", "fields": {"raw": {"type": "keyword"}, "en": {"type": "text"}}},
+            "dem": {"type": "text"},
+            "n": {"type": "long"},
+            "o": {"properties": {"t": {"type": "text", "copy_to": "all"}, "u": {"type": "text"}}},
+            "k": {"type": "keyword", "copy_to": "all"},
+            "all": {"type": "text"},
+            "deep": {"properties": {"x": {"properties": {"y": {"type": "text"}}}}},
+            "arr": {"type": "nested", "properties": {"t": {"type": "text"}}}
+        }}))
+        .unwrap();
+        let mut fields: Vec<FieldDef> = m.fields.values().filter(|f| f.ty.is_text()).cloned().collect();
+        fields.sort_by_key(|f| f.col);
+        assert!(fields.len() >= 7, "{fields:?}");
+        let docs = [
+            r#"{"name": "Saint-Étienne", "dem": 512, "n": 3, "o": {"t": "a b", "u": null}, "k": "kw", "all": "x"}"#,
+            r#"{"name": ["a", ["b", null, 7.5], {"x": 1}], "dem": "12", "o": [{"t": "one"}, {"t": ["two", "three"]}, 5, null]}"#,
+            r#"{"o": {"t": {"inner": "no"}}, "deep": {"x": [{"y": "p"}, {"y": ["q", true]}]}, "k": ["k1", "k2"]}"#,
+            r#"{"name": "é\n\"quoted\"", "name2": "esc key", "dem": 1e3, "deep": {"x": {"y": 18446744073709551615}}}"#,
+            r#"{"name": 1.0, "dem": -0.0, "big": {"a": [1, {"b": "c"}]}, "arr": [{"t": "nested one"}]}"#,
+            r#"{}"#,
+            // left to `text_values_in`: a key twice, a dotted key, the document not an object
+            r#"{"name": "first", "name": "second"}"#,
+            r#"{"o.t": "dotted", "o": {"t": "plain"}}"#,
+            r#"{"o": {"t": "x", "t": "y"}}"#,
+            r#"[{"name": "x"}]"#,
+        ];
+        let picker = TextPicker::new(None, &fields).expect("a plain mapping is answered");
+        let mut answered = 0;
+        for d in docs {
+            let v: serde_json::Value = serde_json::from_slice(d.as_bytes()).unwrap();
+            let want: Vec<Option<Vec<String>>> =
+                fields.iter().map(|f| crate::index::text_values_in(None, f, &v)).collect();
+            if let Some(got) = picker.pick(d.as_bytes()) {
+                assert_eq!(got, want, "{d}");
+                answered += 1;
+            }
+        }
+        assert_eq!(answered, 6);
+        // the rows of a table of nested objects: paths inside its scope
+        let child = crate::index::ChildOf {
+            path: "arr".into(),
+            tag: "n0".into(),
+        };
+        let inner: Vec<FieldDef> = fields.iter().filter(|f| f.in_scope(Some("arr"))).cloned().collect();
+        assert!(!inner.is_empty());
+        let picker = TextPicker::new(Some(&child), &inner).unwrap();
+        for d in [r#"{"t": "nested one"}"#, r#"{"t": ["a", 2]}"#, r#"{"u": "x"}"#] {
+            let v: serde_json::Value = serde_json::from_slice(d.as_bytes()).unwrap();
+            let want: Vec<Option<Vec<String>>> =
+                inner.iter().map(|f| crate::index::text_values_in(Some(&child), f, &v)).collect();
+            assert_eq!(picker.pick(d.as_bytes()), Some(want), "{d}");
+        }
+    }
+
     #[test]
     fn score_once_is_the_table_score() {
         for (boost, idf, dc, ttf) in [(1.0f32, 0.7f32, 1000u64, 5000u64), (2.5, 3.1, 0, 0), (0.3, 11.0, 7, 7)] {
