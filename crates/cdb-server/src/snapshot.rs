@@ -382,7 +382,7 @@ fn remove_own_dead(srv: &Server, stop: &AtomicBool) -> EsResult<()> {
         if readonly(&def) {
             continue;
         }
-        let mut keys = st.list("snap-").unwrap_or_default();
+        let mut keys = st.list_replaced("snap-").unwrap_or_default();
         keys.push(repo::GC_LOCK.into());
         for k in keys {
             if let Ok(Some(b)) = st.get(&k) {
@@ -2686,7 +2686,7 @@ fn delete(srv: &Server, req: &Request, rname: &str, expr: &str) -> EsResult<Resp
     let pats: Vec<&str> = expr.split(',').map(str::trim).filter(|p| !p.is_empty()).collect();
     // (names from the keys, not from the contents: a description that cannot be read can still be deleted)
     let have: Vec<String> = st
-        .list("snap-")?
+        .list_replaced("snap-")?
         .iter()
         .filter_map(|n| Some(n.strip_prefix("snap-")?.strip_suffix(".json")?.to_string()))
         .collect();
@@ -2757,7 +2757,8 @@ fn delete(srv: &Server, req: &Request, rname: &str, expr: &str) -> EsResult<Resp
     ok(json!({"acknowledged": true}))
 }
 
-/// Asks the server that makes a snapshot to abort it, and waits until it did.
+/// Asks the server that makes a snapshot to abort it, and waits until it did. The maker removes the request, unless
+/// it ended before the request was written: then it is removed here.
 fn abort_elsewhere(st: &Store, rname: &str, snap: &str, v: &J) -> EsResult<()> {
     let uuid = v["uuid"].as_str().unwrap_or("");
     let key = format!("abort-{uuid}");
@@ -2777,7 +2778,7 @@ fn abort_elsewhere(st: &Store, rname: &str, snap: &str, v: &J) -> EsResult<()> {
         std::thread::sleep(repo::HEARTBEAT / 10);
         match repo::read_doc(&**st, snap)? {
             Some(Ok(v)) if in_progress(&v) && v["uuid"] == uuid => {}
-            _ => return Ok(()),
+            _ => return st.delete(&key),
         }
     }
     Err(concurrent(
@@ -2790,6 +2791,77 @@ fn abort_elsewhere(st: &Store, rname: &str, snap: &str, v: &J) -> EsResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A store in which a step of the maker and a step of whoever aborts it meet in a chosen order.
+    struct Meeting {
+        inner: Store,
+        maker: Mutex<Option<Claim>>,
+        /// written just before the marker is deleted
+        request: Option<String>,
+    }
+
+    impl ObjectStore for Meeting {
+        fn put(&self, n: &str, d: &[u8]) -> EsResult<()> {
+            if n.starts_with("abort-") {
+                // the maker ends between the look at its marker and the request
+                drop(locked(&self.maker).take());
+            }
+            self.inner.put(n, d)
+        }
+        fn get(&self, n: &str) -> EsResult<Option<Vec<u8>>> {
+            self.inner.get(n)
+        }
+        fn list(&self, p: &str) -> EsResult<Vec<String>> {
+            self.inner.list(p)
+        }
+        fn delete(&self, n: &str) -> EsResult<()> {
+            if let Some(r) = self.request.as_ref().filter(|_| n.starts_with("snap-")) {
+                self.inner.put(r, b"{}")?;
+            }
+            self.inner.delete(n)
+        }
+        fn describe(&self) -> String {
+            String::new()
+        }
+        fn put_if_absent(&self, n: &str, d: &[u8]) -> EsResult<bool> {
+            self.inner.put_if_absent(n, d)
+        }
+        fn head(&self, n: &str) -> EsResult<Option<u64>> {
+            self.inner.head(n)
+        }
+    }
+
+    #[test]
+    fn a_request_to_abort_never_outlives_the_snapshot() {
+        let d = std::env::temp_dir().join(format!("snap-{}", util::new_id()));
+        let inner: Store = Arc::new(objstore::FsStore::new(&d).unwrap());
+        let v = json!({"state": "IN_PROGRESS", "uuid": util::uuid()});
+        let claim = |st: &Store| {
+            Claim::acquire(st, "snap-s.json", v.clone(), &Identity::default(), true)
+                .unwrap()
+                .unwrap()
+        };
+        let request = format!("abort-{}", v["uuid"].as_str().unwrap());
+
+        // the maker is gone when the request is written
+        let st: Store = Arc::new(Meeting {
+            inner: inner.clone(),
+            maker: Mutex::new(Some(claim(&inner))),
+            request: None,
+        });
+        abort_elsewhere(&st, "r", "s", &v).unwrap();
+        assert_eq!(inner.list("").unwrap(), Vec::<String>::new());
+
+        // the request is written while the maker ends, and its writer does not come back
+        let st: Store = Arc::new(Meeting {
+            inner: inner.clone(),
+            maker: Mutex::new(None),
+            request: Some(request),
+        });
+        drop(claim(&st));
+        assert_eq!(inner.list("").unwrap(), Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(d);
+    }
 
     #[test]
     fn snapshot_names_follow_es_rules() {

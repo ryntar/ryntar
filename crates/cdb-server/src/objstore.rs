@@ -13,6 +13,11 @@ pub trait ObjectStore: Send + Sync {
     fn put(&self, name: &str, data: &[u8]) -> EsResult<()>;
     fn get(&self, name: &str) -> EsResult<Option<Vec<u8>>>;
     fn list(&self, prefix: &str) -> EsResult<Vec<String>>;
+    /// [`ObjectStore::list`] for objects that are written again and again under one name (markers with a heartbeat):
+    /// every object that is there the whole time is listed, also when it is replaced meanwhile.
+    fn list_replaced(&self, prefix: &str) -> EsResult<Vec<String>> {
+        self.list(prefix)
+    }
     fn delete(&self, name: &str) -> EsResult<()>;
     #[allow(dead_code)]
     fn describe(&self) -> String;
@@ -375,6 +380,17 @@ impl ObjectStore for FsStore {
         }
         out.sort();
         Ok(out)
+    }
+    /// A file replaced by a rename while the directory is read can be missing in the result (btrfs gives the name a
+    /// new place, behind the end that the reader goes to). One pass misses it only if it is replaced during that
+    /// pass. A marker is replaced at most three times in a row (a heartbeat, the last one, the description), and
+    /// then not for a whole heartbeat, so one of five passes sees it.
+    fn list_replaced(&self, prefix: &str) -> EsResult<Vec<String>> {
+        let mut all = std::collections::BTreeSet::new();
+        for _ in 0..5 {
+            all.extend(self.list(prefix)?);
+        }
+        Ok(all.into_iter().collect())
     }
     fn delete(&self, name: &str) -> EsResult<()> {
         match std::fs::remove_file(self.path(name)?) {
@@ -1415,6 +1431,35 @@ mod tests {
         s.put("idx/u/0/wal/000002.bin", b"x").unwrap();
         assert_eq!(s.list("idx/").unwrap(), vec!["idx/u/0/wal/000002.bin".to_string()]);
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// (a plain `list` fails this on btrfs)
+    #[test]
+    fn a_replaced_file_is_always_listed() {
+        let dir = std::env::temp_dir().join(format!("objstore-replaced-{}", crate::util::new_id()));
+        let s = FsStore::new(&dir).unwrap();
+        for i in 0..40 {
+            s.put(&format!("snap-{i}.json"), b"x").unwrap();
+        }
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|sc| {
+            sc.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    for _ in 0..3 {
+                        s.put("snap-7.json", b"y").unwrap();
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            });
+            let end = Instant::now() + Duration::from_secs(2);
+            let mut short = 0;
+            while Instant::now() < end {
+                short += usize::from(s.list_replaced("snap-").unwrap().len() != 40);
+            }
+            stop.store(true, Ordering::Relaxed);
+            assert_eq!(short, 0);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1593,7 +1593,18 @@ impl Node {
             g.insert(k, Instant::now());
         }
         let prefix = format!("idx/{}/{shard}/", index.uuid);
-        let Ok(names) = self.store.list(&prefix) else { return };
+        let Ok(mut names) = self.store.list(&prefix) else {
+            return;
+        };
+        // (the pins of snapshots are written again and again: a plain listing can miss one)
+        let Ok(pins) = self.store.list_replaced(&format!("{prefix}pin/")) else {
+            return;
+        };
+        for p in pins {
+            if !names.contains(&p) {
+                names.push(p);
+            }
+        }
         let mut keep: HashSet<String> = index
             .shard_segments(shard)
             .into_iter()

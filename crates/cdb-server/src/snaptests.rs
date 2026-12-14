@@ -192,6 +192,9 @@ impl ObjectStore for Dying {
     fn list(&self, p: &str) -> EsResult<Vec<String>> {
         self.run(|| self.inner.list(p))
     }
+    fn list_replaced(&self, p: &str) -> EsResult<Vec<String>> {
+        self.run(|| self.inner.list_replaced(p))
+    }
     fn delete(&self, n: &str) -> EsResult<()> {
         self.run(|| self.inner.delete(n))
     }
@@ -779,9 +782,9 @@ fn deleting_a_running_snapshot_aborts_it() {
         good(by, "DELETE", "/_snapshot/r/s", J::Null);
         assert!(t.elapsed() < Duration::from_secs(20));
         assert!(states(&s, "r").is_empty());
-        // the thread that made it removes its files
+        // the thread that made it removes its files (it may have none yet, and still take the lock to look)
         let end = Instant::now() + Duration::from_secs(20);
-        while !st.list("blobs/").unwrap().is_empty() || st.head(snaprepo::GC_LOCK).unwrap().is_some() {
+        while crate::snapshot::in_flight(&s) > 0 {
             assert!(Instant::now() < end);
             std::thread::sleep(Duration::from_millis(10));
         }

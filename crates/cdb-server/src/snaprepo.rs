@@ -20,6 +20,8 @@
 //!    descriptions. A blob is deleted when none of them names it. If there is a live marker or a description that
 //!    cannot be read, nothing is deleted: the next collection does it. Whatever the interleaving of 2 and 4,
 //!    either the collector sees the marker or the creator does not see the deleted snapshot.
+//!    Markers are replaced all the time, and a plain listing of a directory can miss a file that is replaced while
+//!    it is read: descriptions and markers are listed with [`ObjectStore::list_replaced`].
 //! 5. Markers and the lock carry a heartbeat. A file whose heartbeat is older than [`STALE_MS`] belongs to a dead
 //!    server and is removed by whoever wins `takeover-<hash of the file>`. A live holder checks that the file is
 //!    still its own, and gives up when it could not write its heartbeat for [`FENCE`], long before that.
@@ -312,14 +314,16 @@ impl ClaimInner {
 impl Drop for Claim {
     fn drop(&mut self) {
         self.halt();
+        if !self.done && matches!(self.i.mine(), Ok(true)) {
+            let _ = self.i.st.delete(&self.i.key);
+        }
+        // (after the marker: a request written while it was there is seen here, and whoever writes one later finds
+        // no marker and removes the request)
         if self.i.watch_abort {
             let name = format!("abort-{}", self.i.uuid);
             if self.aborted() || matches!(self.i.st.head(&name), Ok(Some(_))) {
                 let _ = self.i.st.delete(&name);
             }
-        }
-        if !self.done && matches!(self.i.mine(), Ok(true)) {
-            let _ = self.i.st.delete(&self.i.key);
         }
     }
 }
@@ -359,7 +363,7 @@ pub fn read_doc(st: &dyn ObjectStore, snap: &str) -> EsResult<Option<Result<J, S
 /// Applies `f` to every description and marker of the repository (a few at a time: they can be large) and
 /// returns the results, oldest first. Unreadable files are skipped: listing must keep working.
 pub fn read_docs<T: Send>(st: &dyn ObjectStore, f: impl Fn(J) -> Option<T> + Sync) -> EsResult<Vec<T>> {
-    let names = st.list("snap-")?;
+    let names = st.list_replaced("snap-")?;
     let next = std::sync::atomic::AtomicUsize::new(0);
     let out = Mutex::new(Vec::new());
     let read = || -> EsResult<()> {
@@ -439,7 +443,7 @@ fn collect_blobs(st: &dyn ObjectStore, lock: &Claim) -> EsResult<Collected> {
         ..Default::default()
     };
     let mut used = HashSet::new();
-    for name in st.list("snap-")? {
+    for name in st.list_replaced("snap-")? {
         // the file may have been deleted between list and get; every other failure aborts the collection
         let Some(b) = st.get(&name)? else { continue };
         let doc = serde_json::from_slice::<J>(&b).ok();
