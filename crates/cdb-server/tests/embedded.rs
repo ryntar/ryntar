@@ -339,3 +339,59 @@ fn limits_apply_to_routes_and_a_shutdown_waits_for_them() {
     assert_eq!(v["_version"], 2);
     server.shutdown().unwrap();
 }
+
+/// The program, not the library: SIGTERM while it starts ends in a clean stop.
+#[cfg(target_os = "linux")]
+#[test]
+fn sigterm_during_the_start_of_the_program_stops_it_cleanly() {
+    let _one = alone();
+    let dir = Dir::new("sigterm");
+    let seed = Server::builder(config(&dir.0)).start().unwrap();
+    for i in 0..20 {
+        let path = format!("/s{i}/_doc/1?refresh=true");
+        assert_eq!(call(&seed, None, "PUT", &path, r#"{"a":1}"#).0, 201);
+    }
+    seed.shutdown().unwrap();
+
+    let mut program = std::process::Command::new(env!("CARGO_BIN_EXE_ryntar-server"))
+        .args(["--http-addr", "127.0.0.1:0", "--data-dir"])
+        .arg(&dir.0)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    // the signal is sent as soon as the program handles it, which is before it opens the data
+    let began = Instant::now();
+    let handled = || {
+        let status = std::fs::read_to_string(format!("/proc/{}/status", program.id())).unwrap_or_default();
+        let caught = status.lines().find_map(|l| l.strip_prefix("SigCgt:"));
+        caught.is_some_and(|m| u64::from_str_radix(m.trim(), 16).unwrap() >> 14 & 1 == 1)
+    };
+    while !handled() {
+        assert!(began.elapsed() < Duration::from_secs(60), "SIGTERM is never handled");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let kill = format!("kill -TERM {}", program.id());
+    assert!(std::process::Command::new("sh")
+        .args(["-c", &kill])
+        .status()
+        .unwrap()
+        .success());
+    let ended = loop {
+        if let Some(s) = program.try_wait().unwrap() {
+            break s;
+        }
+        if began.elapsed() > Duration::from_secs(60) {
+            let _ = program.kill();
+            panic!("the program did not stop");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(ended.code(), Some(0), "{ended}");
+
+    let server = Server::builder(config(&dir.0)).start().unwrap();
+    for i in 0..20 {
+        assert_eq!(count(&server, &format!("s{i}")), 1);
+    }
+    server.shutdown().unwrap();
+}
