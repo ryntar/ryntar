@@ -921,6 +921,8 @@ pub struct Seg {
     /// bytes on disk of all files of the segment (its tables included), with the [`STORE_EPOCH`] they were
     /// counted at (`Seg::store_bytes`)
     store_bytes: Mutex<Option<(u64, u64)>>,
+    /// the files stay when the segment is dropped ([`Index::keep_files`])
+    keep: std::sync::atomic::AtomicBool,
     storage: Arc<dyn Storage>,
     cache: Arc<BlockCache>,
 }
@@ -998,6 +1000,9 @@ impl Drop for Seg {
                 return;
             }
         }
+        if self.keep.load(Ordering::SeqCst) {
+            return;
+        }
         let _ = self
             .storage
             .delete(&seg_file(&self.base, self.child.as_deref(), "meta"));
@@ -1015,6 +1020,13 @@ impl Drop for Seg {
 }
 
 impl Seg {
+    fn keep_files(&self) {
+        self.keep.store(true, Ordering::SeqCst);
+        for t in &self.nested {
+            t.seg.keep_files();
+        }
+    }
+
     /// Bytes on disk of all files of the segment: core files, part files (ids, text, value and geo indexes,
     /// vectors, ...) and the files of its tables of nested objects, i.e. every `{base}.*` file. Counted once
     /// and cached until a file is added to a published segment ([`STORE_EPOCH`]). `listing`: the files of the
@@ -3851,6 +3863,17 @@ impl Index {
         Ok(())
     }
 
+    /// The files of the published segments stay when the index is dropped: the server closes and the data is
+    /// opened again later. (A dropped segment deletes its files otherwise: it was merged away, or its index was
+    /// deleted.) Nothing may change the index any more.
+    pub fn keep_files(&self) {
+        for s in &self.shards {
+            for g in &s.snapshot().segs {
+                g.seg.keep_files();
+            }
+        }
+    }
+
     /// Publish buffered changes of all shards (refresh).
     pub fn refresh(&self) -> EsResult<()> {
         // the shards side by side: a shard's build is partly sequential (the term maps of a text field)
@@ -4619,6 +4642,7 @@ impl Index {
             nested,
             child: child.map(Box::new),
             vix_cache: Default::default(),
+            keep: Default::default(),
             store_bytes: Default::default(),
             storage: self.storage.clone(),
             cache: self.cache.clone(),
@@ -4901,6 +4925,7 @@ impl Index {
             nested,
             child: child.map(Box::new),
             vix_cache: Default::default(),
+            keep: Default::default(),
             store_bytes: Default::default(),
             storage: self.storage.clone(),
             cache: self.cache.clone(),
@@ -5920,7 +5945,7 @@ pub struct StructCache {
     pub hits: AtomicU64,
     pub misses: AtomicU64,
     pub evictions: AtomicU64,
-    budget: std::sync::OnceLock<Arc<cdb_common::mem::MemoryBudget>>,
+    budget: RwLock<Option<Arc<cdb_common::mem::MemoryBudget>>>,
 }
 
 type StructKey = (u64, u8, u32);
@@ -5947,21 +5972,38 @@ impl StructCache {
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
-            budget: std::sync::OnceLock::new(),
+            budget: RwLock::new(None),
         }
     }
 
     /// Charges the entries, those cached already and those to come, to the cache pool of `budget` (once).
     pub fn set_budget(&self, budget: Arc<cdb_common::mem::MemoryBudget>) {
         let mut g = self.map.write().unwrap_or_else(|p| p.into_inner());
-        if self.budget.set(budget).is_err() {
-            return;
+        {
+            let mut b = self.budget.write().unwrap_or_else(|p| p.into_inner());
+            if b.is_some() {
+                return;
+            }
+            *b = Some(budget);
         }
         let keys: Vec<StructKey> = g.0.keys().copied().collect();
         for k in keys {
             let w = g.0.get(&k).map_or(0, |e| e.w);
             self.charge(&mut g, k, w);
         }
+    }
+
+    /// Drops all entries and the budget: the server they belong to is closed.
+    pub fn reset(&self) {
+        let mut g = self.map.write().unwrap_or_else(|p| p.into_inner());
+        let charged = g.0.drain().map(|(_, e)| e.charged).sum();
+        g.1 = 0;
+        self.release(charged);
+        *self.budget.write().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    fn budget(&self) -> Option<Arc<cdb_common::mem::MemoryBudget>> {
+        self.budget.read().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
     #[inline]
@@ -6051,7 +6093,7 @@ impl StructCache {
 
     /// Charges `bytes` more of entry `k` to the budget, evicting other entries while the budget has no room.
     fn charge(&self, g: &mut StructMap, k: StructKey, bytes: usize) {
-        let Some(b) = self.budget.get() else { return };
+        let Some(b) = self.budget() else { return };
         if bytes == 0 {
             return;
         }
@@ -6072,7 +6114,7 @@ impl StructCache {
 
     fn release(&self, charged: usize) {
         if charged > 0 {
-            if let Some(b) = self.budget.get() {
+            if let Some(b) = self.budget() {
                 b.release(cdb_common::mem::Pool::Cache, charged);
             }
         }
@@ -6202,6 +6244,7 @@ impl Index {
             nested,
             child: child.map(Box::new),
             vix_cache: Default::default(),
+            keep: Default::default(),
             store_bytes: Default::default(),
             storage: self.storage.clone(),
             cache: self.cache.clone(),

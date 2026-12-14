@@ -3575,6 +3575,11 @@ impl ReqCache {
             }
         }
     }
+    /// Drops all entries: their keys name shard snapshots, which are unique within one run of a server only.
+    pub fn clear(&mut self) {
+        self.map.clear();
+        self.bytes = 0;
+    }
     pub fn stats(&self) -> (usize, usize, u64, u64, u64) {
         (self.map.len(), self.bytes, self.hits, self.misses, self.evictions)
     }

@@ -1558,6 +1558,13 @@ pub fn drop_fresh(base: &str) {
     }
 }
 
+/// Drops all waiting graphs (the server they belong to is closed).
+pub fn clear_fresh() {
+    if let Ok(mut fresh) = FRESH.lock() {
+        fresh.clear();
+    }
+}
+
 /// When the last kNN search ran (seconds since the epoch).
 static LAST_KNN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 

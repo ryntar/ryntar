@@ -1,0 +1,769 @@
+//! A server inside a process: start, the handling of a request from authentication to the slow log, shutdown.
+use crate::auth::{self, Credential, Role};
+use crate::routes::{self, Database, Found, Request, Response, Route, Routes};
+use crate::settings::{check_cluster_secret, hostname, Config, Error, Memory};
+use crate::{api, cluster, http, ilmrun, index, merge_policy, objstore, obs, search, tasks, util, vectors, ES_VERSION};
+use cdb_common::log::{Level, Module};
+use std::collections::HashMap;
+use std::net::{SocketAddr, TcpListener};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// Whether a server runs in this process. Caches (`index::STRUCTS`, `search::REQ_CACHE`, the open segments), the
+/// credentials, the repository policy, the tasks and several limits are statics shared by all code of the process,
+/// keyed by names that are unique within one data directory only.
+#[derive(Clone, Copy, PartialEq)]
+enum Slot {
+    Free,
+    Running,
+    /// A server has run that left threads or data behind: a cluster node, or one that did not shut down cleanly.
+    Spent,
+}
+
+static SLOT: Mutex<Slot> = Mutex::new(Slot::Free);
+
+fn slot() -> std::sync::MutexGuard<'static, Slot> {
+    SLOT.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// What the handling of requests needs; shared by the connections and the [`Database`] handles.
+pub(crate) struct Core {
+    api: Arc<api::Server>,
+    routes: Routes,
+    /// requests being executed through [`Database`] handles
+    calls: AtomicUsize,
+    /// such requests are refused: the server has shut down
+    closed: AtomicBool,
+}
+
+impl Core {
+    /// A request of the program ([`Database::request`], which has checked the role).
+    pub fn execute(&self, req: &http::Request) -> http::Response {
+        struct Call<'a>(&'a AtomicUsize);
+        impl Drop for Call<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let _call = Call(&self.calls);
+        if self.closed.load(Ordering::SeqCst) {
+            return http::Response::json(
+                503,
+                http::error_body(503, "node_closed_exception", "the server has shut down"),
+            );
+        }
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.api.handle(req)))
+            .unwrap_or_else(|_| http::panicked())
+    }
+
+    /// A request that came over HTTP.
+    fn respond(self: &Arc<Self>, req: &http::Request) -> http::Response {
+        // orchestrator probes: open to everyone, carry no data
+        match req.path.as_str() {
+            "/_health/live" => return http::Response::json(200, b"{\"live\":true}".to_vec()),
+            "/_health/ready" => {
+                let ready = self.api.node.get().is_none_or(|n| n.probe_ready());
+                return http::Response::json(
+                    if ready { 200 } else { 503 },
+                    format!("{{\"ready\":{ready}}}").into_bytes(),
+                );
+            }
+            _ => {}
+        }
+        let own = if self.routes.is_empty() {
+            Found::Nothing
+        } else {
+            self.routes.find(req)
+        };
+        let need = match &own {
+            Found::Route(r, _) => Some(r.role),
+            _ => None,
+        };
+        let caller = match auth::check(req, need) {
+            Ok(c) => c,
+            Err(denied) => {
+                obs::count(
+                    "http_requests_total",
+                    &[("endpoint", "denied"), ("status", &denied.status.to_string())],
+                    1,
+                );
+                return denied;
+            }
+        };
+        if req.path == "/_prometheus/metrics" {
+            let mut out = String::new();
+            cdb_common::metrics::METRICS
+                .memory_used_bytes
+                .set(self.api.budget.used() as i64);
+            cdb_common::metrics::METRICS.render_prometheus(&mut out);
+            obs::render(&mut out, &self.api.metric_gauges());
+            return http::Response::text(200, out);
+        }
+        // request metrics by kind and status, trace (OpenTelemetry), slow log
+        let t0 = Instant::now();
+        let ep = match &own {
+            Found::Nothing => obs::endpoint(&req.method, &req.path),
+            _ => "app",
+        };
+        let trace = obs::Trace::start(req.header("traceparent"));
+        // (the read of the request: from its first byte to here, the admission queue included)
+        let read_start = trace.as_ref().and_then(|_| http::read_start());
+        if let (Some(t), Some(r)) = (&trace, read_start) {
+            t.span_at(0, "http.read", r, t0, serde_json::json!({"bytes": req.body.len()}));
+        }
+        obs::set_current(trace.clone());
+        let mut resp = match own {
+            Found::Nothing => self.api.handle(req),
+            Found::Route(route, path) => {
+                // without authentication every client may do everything, as over HTTP
+                let (name, role) =
+                    caller.map_or((None, Role::Admin), |c: &'static Credential| (Some(&*c.name), c.role));
+                route.call(req, &path, Database::new(self.clone(), name, role))
+            }
+            Found::OtherMethods(allowed) => routes::wrong_method(req, &allowed),
+        };
+        obs::set_current(None);
+        let took = t0.elapsed();
+        obs::count(
+            "http_requests_total",
+            &[("endpoint", ep), ("status", &resp.status.to_string())],
+            1,
+        );
+        obs::observe("http_request_seconds", &[("endpoint", ep)], took);
+        if let Some(t) = trace {
+            // the slow log line and the trace are finished once the response is written (or its write failed:
+            // `http.write` then has `ok` false): compression and the socket write are stages too, and the total
+            // runs to the last byte
+            let (method, path, status) = (req.method.clone(), req.path.clone(), resp.status);
+            let body = req.body[..req.body.len().min(4096)].to_vec();
+            let first = read_start.unwrap_or(t0);
+            resp.on_sent = Some(Box::new(move |sent: http::Sent| {
+                t.span_at(
+                    0,
+                    "http.encode",
+                    sent.start,
+                    sent.encoded,
+                    serde_json::json!({"gzip": sent.gzip}),
+                );
+                t.span_at(
+                    0,
+                    "http.write",
+                    sent.encoded,
+                    sent.done,
+                    serde_json::json!({"bytes": sent.bytes, "ok": sent.ok}),
+                );
+                let total = sent.done.saturating_duration_since(first);
+                if !ep.starts_with("internal") {
+                    obs::slowlog(ep, &path, &body, took, Some(total), status, Some(&t));
+                }
+                let name = if ep.starts_with("internal") {
+                    format!("internal {path}")
+                } else {
+                    format!("{method} {ep}")
+                };
+                t.finish(&name, t0, serde_json::json!({"http.method": method, "http.target": path, "http.status_code": status, "ryntar.endpoint": ep}));
+            }));
+        } else if !ep.starts_with("internal") {
+            obs::slowlog(ep, &req.path, &req.body, took, None, resp.status, None);
+        }
+        resp
+    }
+}
+
+/// A flag another thread can wait for.
+#[derive(Default)]
+struct Event {
+    set: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl Event {
+    fn set(&self) {
+        *self.set.lock().unwrap_or_else(|p| p.into_inner()) = true;
+        self.cv.notify_all();
+    }
+    fn wait(&self) {
+        let mut s = self.set.lock().unwrap_or_else(|p| p.into_inner());
+        while !*s {
+            s = self.cv.wait(s).unwrap_or_else(|p| p.into_inner());
+        }
+    }
+}
+
+/// Settings and routes of a server to be started: [`Server::builder`].
+pub struct Builder {
+    config: Config,
+    routes: Vec<Result<Route, Error>>,
+}
+
+impl Builder {
+    /// Registers a route: `handler` answers the requests with the method `method` (in upper case) whose path
+    /// matches `pattern`.
+    ///
+    /// A pattern is made of segments, each a literal (letters, digits, `_ - . ~`) or a parameter `{name}`, which
+    /// matches one segment ([`Request::path_param`]). A trailing slash of a request path is ignored; a literal
+    /// goes before a parameter (`/shop/new` before `/shop/{id}`).
+    ///
+    /// The Elasticsearch API keeps all its paths. [`Builder::start`] fails with [`Error::Route`] for a pattern that
+    /// * starts with a parameter, or with an endpoint of the API (`/_search`, `/_cat/...`);
+    /// * is one segment without a leading underscore (`/shop` is the index `shop`);
+    /// * has an underscore at the start of its second segment (`/shop/_search`, an endpoint of an index);
+    /// * matches the same paths as another route of the same method.
+    ///
+    /// For the same reason a parameter in the second segment does not match a value that starts with an underscore.
+    /// `/shop/products/{id}` and `/_shop/top` are examples of patterns that are free. A path with routes is
+    /// answered with 405 for other methods.
+    ///
+    /// With authentication on, the client needs the role `read` for `GET` and `HEAD` and `admin` for the other
+    /// methods; [`Builder::route_for`] sets another role.
+    pub fn route(
+        self,
+        method: &str,
+        pattern: &str,
+        handler: impl Fn(&Request<'_>) -> Response + Send + Sync + 'static,
+    ) -> Builder {
+        self.add(method, pattern, None, Box::new(handler))
+    }
+
+    /// [`Builder::route`] for clients with the role `role` or a higher one. The role opens the route only: what
+    /// the handler asks of [`Request::database`] is still checked against the client's own role.
+    pub fn route_for(
+        self,
+        role: Role,
+        method: &str,
+        pattern: &str,
+        handler: impl Fn(&Request<'_>) -> Response + Send + Sync + 'static,
+    ) -> Builder {
+        self.add(method, pattern, Some(role), Box::new(handler))
+    }
+
+    fn add(mut self, method: &str, pattern: &str, role: Option<Role>, handler: routes::Handler) -> Builder {
+        self.routes.push(Route::new(method, pattern, role, handler));
+        self
+    }
+
+    /// Opens the data and starts serving; returns once the address is listened on.
+    pub fn start(self) -> Result<Server, Error> {
+        let routes = Routes::new(self.routes.into_iter().collect::<Result<_, _>>()?)?;
+        {
+            let mut s = slot();
+            match *s {
+                Slot::Free => *s = Slot::Running,
+                Slot::Running => {
+                    return Err(Error::AlreadyRunning(
+                        "a server already runs in this process, and a process runs one at a time: shut it down first, \
+                         or use another process"
+                            .into(),
+                    ))
+                }
+                Slot::Spent => {
+                    return Err(Error::AlreadyRunning(
+                        "a server that ran in this process in cluster mode, or did not shut down cleanly, cannot be \
+                         followed by another one: use another process"
+                            .into(),
+                    ))
+                }
+            }
+        }
+        // (a panic below leaves the slot taken)
+        let mut reached = Slot::Free;
+        let r = start(self.config, routes, &mut reached);
+        if r.is_err() {
+            *slot() = reached;
+        }
+        r
+    }
+}
+
+/// Installs the credentials and the cluster secret, checked as the command line checks them.
+fn init_auth(cfg: &mut Config) -> Result<(), Error> {
+    check_cluster_secret(cfg.cluster_secret.as_deref(), cfg.cluster.is_some())?;
+    let credentials = std::mem::take(&mut cfg.credentials);
+    for (i, c) in credentials.iter().enumerate() {
+        // (a colon ends the name in the Authorization header: such a name could never sign in)
+        if c.name.is_empty() || c.secret.is_empty() || c.name.contains(':') {
+            return Err(Error::Config(format!(
+                "credential [{}]: the name and the secret must not be empty, and the name must not contain a colon",
+                c.name
+            )));
+        }
+        if credentials[..i].iter().any(|o| o.name == c.name) {
+            return Err(Error::Config(format!("credential [{}] is given twice", c.name)));
+        }
+    }
+    let open = credentials.is_empty();
+    auth::init(auth::Auth {
+        cluster_secret: cfg.cluster_secret.take(),
+        credentials,
+    });
+    let addr = cfg.http_addr.as_str();
+    let loopback = addr
+        .rsplit_once(':')
+        .map(|(h, _)| h.trim_matches(['[', ']']))
+        .is_some_and(|h| h == "localhost" || h.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()));
+    if open && !loopback {
+        cdb_common::log!(Module::Core, Level::Warn,
+            "client API is open without authentication on a non-loopback address: restrict network access or configure credentials (RYNTAR_AUTH_FILE / RYNTAR_PASSWORD)";
+            addr = addr);
+    }
+    Ok(())
+}
+
+fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> Result<JoinHandle<()>, Error> {
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(f)
+        .map_err(|e| Error::Start(format!("cannot start the thread [{name}]: {e}")))
+}
+
+/// Sleeps for `time`, or until `end` is raised; whether it is. A shutdown waits for the background threads.
+fn nap(time: Duration, end: &AtomicBool) -> bool {
+    let until = Instant::now() + time;
+    while !end.load(Ordering::Relaxed) {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(50)));
+    }
+    true
+}
+
+/// `reached`: the state of the process if the start fails.
+fn start(mut cfg: Config, routes: Routes, reached: &mut Slot) -> Result<Server, Error> {
+    let memory = Memory::of(&cfg)?;
+    init_auth(&mut cfg)?;
+    // where snapshot repositories may live (ES `path.repo`) and which storage endpoints besides Google's are
+    // trusted with repository traffic; both are empty by default
+    objstore::configure_repo_policy(&cfg.path_repo, &cfg.gcs_endpoints)
+        .map_err(|e| Error::Config(format!("repository policy: {}", e.reason)))?;
+
+    // the cache pool holds the block cache and the structure cache (index::STRUCTS, capped below)
+    let budget = cdb_common::mem::MemoryBudget::new(
+        memory.limit,
+        memory.block_cache + memory.limit * 45 / 100,
+        memory.query,
+        memory.ingest,
+    );
+    cdb_common::metrics::METRICS.memory_limit_bytes.set(memory.limit as i64);
+    let data = cfg.data_dir.join("server");
+    obs::set_data_dir(cfg.data_dir.clone());
+    obs::set_slowlog_ms(cfg.slowlog_ms.unwrap_or(u64::MAX));
+    obs::init_tracing(cfg.otlp_endpoint.take(), cfg.trace_sample, cfg.service_name.clone());
+    // data persists across restarts: catalog + shard manifests (ADR-0027)
+    let storage: Arc<dyn cdb_format::storage::Storage> =
+        Arc::new(cdb_format::storage::LocalFs::new(&data).map_err(|e| Error::Start(format!("data dir: {e}")))?);
+    // server memory quotas (ADR-0030): the structure cache (columns, text indices) gets 45% of the limit,
+    // the raw block cache at most 15% (it is needed mainly for _source and one-off decoding)
+    index::STRUCTS.cap.store(memory.limit * 45 / 100, Ordering::Relaxed);
+    index::STRUCTS.set_budget(budget.clone());
+    // indexing buffers of all shards: 10% of the memory limit (each shard still flushes at 48 MiB)
+    index::PENDING_BUDGET.store(memory.limit / 10, Ordering::Relaxed);
+    let cache = cdb_format::BlockCache::new(memory.block_cache, budget.clone());
+    let threads = if cfg.threads == 0 {
+        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
+    } else {
+        cfg.threads
+    };
+    let pool = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("search-{i}"))
+            .build()
+            .map_err(|e| Error::Start(format!("thread pool: {e}")))?,
+    );
+    let conf = api::ServerConf {
+        version: ES_VERSION.into(),
+        cluster_name: cfg.cluster_name.clone(),
+        node_name: cfg.node_name.clone(),
+    };
+    util::PRESSURE.limit.store(memory.limit * 15 / 100, Ordering::Relaxed);
+    if let Ok(mut c) = search::REQ_CACHE.lock() {
+        // results cache: 2% of the memory limit, at least 16 MB
+        c.cap = (memory.limit / 50).max(16 << 20);
+    }
+    // large responses are compressed in parallel parts on the search pool
+    http::set_gzip_pool(Some(pool.clone()));
+    let core = Arc::new(Core {
+        api: Arc::new(api::Server::new(conf, storage, cache, pool, budget)),
+        routes,
+        calls: AtomicUsize::new(0),
+        closed: AtomicBool::new(false),
+    });
+    let mut server = Server {
+        core,
+        addr: SocketAddr::from(([0, 0, 0, 0], 0)),
+        gate: http::Gate::new(cfg.http.clone()),
+        term: Arc::new(Event::default()),
+        served: Arc::new(Event::default()),
+        stop: Arc::new(AtomicBool::new(false)),
+        quit: Arc::new(AtomicBool::new(false)),
+        threads: Vec::new(),
+        grace: cfg.drain_timeout,
+        clustered: cfg.cluster.is_some(),
+        open: true,
+    };
+    let started = server.run(&cfg, memory.limit);
+    if let Err(e) = started {
+        // nothing was served: there is nothing to write out
+        if server.close(false).is_err() || server.clustered {
+            *reached = Slot::Spent;
+        }
+        return Err(e);
+    }
+    Ok(server)
+}
+
+/// A running server. Dropping it shuts it down as [`Server::shutdown`] does.
+pub struct Server {
+    core: Arc<Core>,
+    addr: SocketAddr,
+    gate: Arc<http::Gate>,
+    /// a shutdown was asked for
+    term: Arc<Event>,
+    /// connections are no longer accepted
+    served: Arc<Event>,
+    /// the node has left the cluster, the buffers are written out: serving and the background work stop
+    stop: Arc<AtomicBool>,
+    /// the server closes: the catalog is no longer saved in the background
+    quit: Arc<AtomicBool>,
+    threads: Vec<JoinHandle<()>>,
+    grace: Duration,
+    clustered: bool,
+    open: bool,
+}
+
+/// Stops a server from another thread, a signal handler's for example: [`Server::stop_handle`].
+#[derive(Clone)]
+pub struct StopHandle(Arc<Event>);
+
+impl StopHandle {
+    /// Asks the server to stop, and returns at once; [`Server::wait`] returns when it has stopped.
+    pub fn stop(&self) {
+        self.0.set();
+    }
+}
+
+impl Server {
+    /// A server to be started with these settings.
+    pub fn builder(config: Config) -> Builder {
+        Builder {
+            config,
+            routes: Vec::new(),
+        }
+    }
+
+    /// The address listened on, with the port chosen if port 0 was asked for.
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// The database for work of the program that no client asked for (setting up indices, periodic jobs), with
+    /// the permissions of `role`, whether or not authentication is on.
+    ///
+    /// Handlers of routes should use [`Request::database`], which has the permissions of their client.
+    pub fn database(&self, role: Role) -> Database {
+        Database::new(self.core.clone(), None, role)
+    }
+
+    /// A handle that stops this server.
+    pub fn stop_handle(&self) -> StopHandle {
+        StopHandle(self.term.clone())
+    }
+
+    /// Waits until the server was asked to stop ([`StopHandle::stop`]), what was buffered is written out (in a
+    /// cluster: the shards have moved to other nodes) and connections are no longer accepted. Requests may still
+    /// be running then: [`Server::shutdown`] waits for those too.
+    pub fn wait(&self) {
+        self.served.wait();
+        // the slow log lines still queued to its writer thread are written before the process exits; a stuck
+        // stderr delays the exit by at most the timeout
+        obs::flush_slowlog(Duration::from_secs(2));
+    }
+
+    /// Stops the server: no more connections are accepted, running requests and background work are finished, for
+    /// at most `drain_timeout`, all data is written out and everything is closed. Another server may be started
+    /// in the process then, except after one in cluster mode.
+    pub fn shutdown(mut self) -> Result<(), Error> {
+        self.end()
+    }
+
+    fn end(&mut self) -> Result<(), Error> {
+        self.term.set();
+        self.wait();
+        let r = self.close(true);
+        *slot() = match r {
+            Ok(()) if !self.clustered => Slot::Free,
+            _ => Slot::Spent,
+        };
+        r
+    }
+
+    /// Loads the data and starts the threads, the accepting one last.
+    fn run(&mut self, cfg: &Config, memory_limit: usize) -> Result<(), Error> {
+        let core = &self.core;
+        let single = cfg.cluster.is_none();
+        if single {
+            let t0 = Instant::now();
+            let n = core
+                .api
+                .load_catalog()
+                .map_err(|e| Error::Start(format!("load catalog: {}", e.reason)))?;
+            cdb_common::log!(Module::Core, Level::Info, "catalog loaded"; indices = n as u64, ms = t0.elapsed().as_millis() as u64);
+            let (core, quit) = (core.clone(), self.quit.clone());
+            self.threads.push(spawn("catalog-saver", move || {
+                let mut last = String::new();
+                while !nap(Duration::from_millis(500), &quit) {
+                    if let Err(e) = core.api.save_catalog(&mut last) {
+                        cdb_common::log!(Module::Core, Level::Warn, "catalog save failed"; error = e.reason.as_str());
+                    }
+                }
+            })?);
+        }
+        let core = &self.core;
+        ilmrun::RUNNER.store(single, Ordering::Relaxed);
+        let node = match &cfg.cluster {
+            None => None,
+            Some(c) => {
+                // cluster mode: replication buffers and recoveries need headroom — the structure cache gets 30% of
+                // the limit
+                index::STRUCTS.cap.store(memory_limit * 30 / 100, Ordering::Relaxed);
+                let port = cfg.http_addr.rsplit(':').next().unwrap_or("9200").to_string();
+                obs::set_node_id(c.node_id.clone());
+                let conf = cluster::NodeConf {
+                    id: c.node_id.clone(),
+                    addr: c.advertise.clone().unwrap_or_else(|| format!("{}:{port}", hostname())),
+                    zone: c.zone.clone(),
+                    master: c.roles.contains("master"),
+                    data: c.roles.contains("data"),
+                    masters: c.masters.clone(),
+                    store_url: c
+                        .store
+                        .clone()
+                        .unwrap_or_else(|| format!("file://{}/objects", cfg.data_dir.display())),
+                    wal: c.wal,
+                };
+                let n = cluster::Node::start(conf, core.api.clone(), cfg.data_dir.join("cluster"), self.stop.clone())
+                    .map_err(|e| Error::Start(format!("cluster: {}", e.reason)))?;
+                let _ = core.api.node.set(n.clone());
+                cdb_common::log!(Module::Core, Level::Info, "cluster node started"; id = c.node_id.as_str(), roles = c.roles.as_str());
+                Some(n)
+            }
+        };
+        if single {
+            self.background()?;
+        }
+        cdb_common::log!(Module::Core, Level::Info, "ryntar-server listening"; addr = cfg.http_addr.as_str(), version = ES_VERSION);
+        let listen = |e: std::io::Error| Error::Listen(format!("listen {}: {e}", cfg.http_addr));
+        let listener = TcpListener::bind(&cfg.http_addr).map_err(listen)?;
+        listener.set_nonblocking(true).map_err(listen)?;
+        self.addr = listener.local_addr().map_err(listen)?;
+
+        // once asked to stop, the server goes on serving until the node has left the cluster
+        let (core, term, stop, grace) = (self.core.clone(), self.term.clone(), self.stop.clone(), self.grace);
+        self.threads.push(spawn("stopper", move || {
+            term.wait();
+            if let Some(n) = node {
+                cdb_common::log!(Module::Core, Level::Info, "SIGTERM: draining node before exit");
+                n.drain(grace);
+            } else {
+                // single-node mode: flush buffers into segments and save the catalog
+                let _ = core.flush();
+            }
+            stop.store(true, Ordering::Relaxed);
+        })?);
+        let core = self.core.clone();
+        let handler: http::Handler = Arc::new(move |req: &http::Request| core.respond(req));
+        let (gate, stop, served) = (self.gate.clone(), self.stop.clone(), self.served.clone());
+        self.threads.push(spawn("http-accept", move || {
+            http::serve(listener, handler, gate, stop);
+            served.set();
+        })?);
+        Ok(())
+    }
+
+    /// The background work of a single node (a cluster node has loops of its own).
+    fn background(&mut self) -> Result<(), Error> {
+        // refresh by index.refresh_interval
+        let (core, stop) = (self.core.clone(), self.stop.clone());
+        self.threads.push(spawn("refresher", move || {
+            let server = &core.api;
+            let mut last: HashMap<String, Instant> = HashMap::new();
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(100));
+                // expired scrolls and points in time release the segments they pin
+                server.expire_contexts();
+                for i in server.indices() {
+                    let Some(iv) = i.settings.read().ok().map(|s| s.refresh_interval.clone().unwrap_or_else(|| "1s".into())).and_then(|x| util::parse_duration(&x)) else { continue };
+                    let t = last.entry(i.name.clone()).or_insert_with(Instant::now);
+                    if t.elapsed() >= iv {
+                        *t = Instant::now();
+                        if let Err(e) = i.refresh_scheduled() {
+                            cdb_common::log!(Module::Ingest, Level::Warn, "background refresh failed"; index = i.name.as_str(), error = e.reason.as_str());
+                        }
+                    }
+                }
+            }
+        })?);
+
+        // index lifecycle policies
+        let (server, stop) = (self.core.api.clone(), self.stop.clone());
+        self.threads.push(spawn("ilm", move || ilmrun::runner(server, stop))?);
+
+        // merges by the merge policy
+        if !merge_policy::enabled() {
+            return Ok(());
+        }
+        let (core, stop) = (self.core.clone(), self.stop.clone());
+        self.threads.push(spawn("merger", move || {
+            let server = &core.api;
+            while !stop.load(Ordering::Relaxed) {
+                // the shards over their budget now: two of them are merged side by side (two merges each);
+                // a single one runs four merges. (One shard at a time fell behind a bulk load: its merges
+                // were left to the force-merge at the end.)
+                let due: Vec<(Arc<index::Index>, u32)> = server
+                    .indices()
+                    .iter()
+                    .flat_map(|i| (0..i.shard_count()).filter(|s| i.merge_wanted(*s)).map(|s| (i.clone(), s)))
+                    .collect();
+                let alone = due.len() == 1;
+                let next = AtomicUsize::new(0);
+                let merged = AtomicBool::new(false);
+                let work = || {
+                    while let Some((i, shard)) = due.get(next.fetch_add(1, Ordering::SeqCst)) {
+                        // a merge of an index deleted meanwhile is dropped, not published
+                        let exists = || server.catalog.read().is_ok_and(|c| c.indices.get(&i.name).is_some_and(|x| Arc::ptr_eq(x, i)));
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if !exists() {
+                            continue;
+                        }
+                        match i.merge_background(*shard, &exists, alone) {
+                            Ok(m) => {
+                                merged.fetch_or(m, Ordering::Relaxed);
+                            }
+                            Err(e) => cdb_common::log!(Module::Ingest, Level::Warn, "background merge failed"; index = i.name.as_str(), error = e.reason.as_str()),
+                        }
+                    }
+                };
+                if due.len() > 1 {
+                    std::thread::scope(|sc| {
+                        sc.spawn(work);
+                        work();
+                    });
+                } else {
+                    work();
+                }
+                // the next round starts at once while shards are over their budget
+                if !merged.load(Ordering::Relaxed) {
+                    nap(merge_policy::IDLE, &stop);
+                }
+            }
+        })?);
+        Ok(())
+    }
+
+    /// Ends all work and lets go of the data, after `served` (or after a failed start: `flush` false). On an error
+    /// the data that could be written out is, and the rest of the server stays in memory.
+    fn close(&mut self, flush: bool) -> Result<(), Error> {
+        if !std::mem::replace(&mut self.open, false) {
+            return Ok(());
+        }
+        let deadline = Instant::now() + self.grace;
+        let mut left: Vec<String> = Vec::new();
+        let mut settle = |what: &str, running: &dyn Fn() -> usize| {
+            while running() > 0 {
+                if Instant::now() >= deadline {
+                    left.push(format!("{} {what}", running()));
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        self.stop.store(true, Ordering::Relaxed);
+        self.gate.close();
+        settle("requests", &|| self.gate.busy());
+        self.core.closed.store(true, Ordering::SeqCst);
+        settle("requests of the program", &|| self.core.calls.load(Ordering::SeqCst));
+        settle("tasks", &tasks::running);
+        self.quit.store(true, Ordering::Relaxed);
+        if self.clustered {
+            // (the threads of a cluster node are not joined: the process does not start another server)
+            return self.unfinished(left, None);
+        }
+        // (the stopper of a server that failed to start waits for this)
+        self.term.set();
+        settle("background threads", &|| {
+            self.threads.iter().filter(|t| !t.is_finished()).count()
+        });
+        // what was written since the flush before `stop`
+        let failed = if flush { self.core.flush().err() } else { None };
+        settle("vector graph builds", &vectors::graphs_pending);
+        if !left.is_empty() || failed.is_some() {
+            return self.unfinished(left, failed);
+        }
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+        self.core.api.close_data();
+        index::STRUCTS.reset();
+        vectors::clear_fresh();
+        tasks::clear();
+        http::set_gzip_pool(None);
+        if let Ok(mut c) = search::REQ_CACHE.lock() {
+            c.clear();
+        }
+        obs::flush_slowlog(Duration::from_secs(2));
+        Ok(())
+    }
+
+    /// The end of a server whose data stays open: a dropped segment would delete its files.
+    fn unfinished(&self, left: Vec<String>, failed: Option<String>) -> Result<(), Error> {
+        std::mem::forget(self.core.clone());
+        let mut what = Vec::new();
+        if let Some(e) = failed {
+            what.push(format!("data was not written out: {e}"));
+        }
+        if !left.is_empty() {
+            what.push(format!(
+                "still running after {} s: {}",
+                self.grace.as_secs(),
+                left.join(", ")
+            ));
+        }
+        if what.is_empty() {
+            return Ok(());
+        }
+        Err(Error::Shutdown(what.join("; ")))
+    }
+}
+
+impl Core {
+    /// Writes the buffers of all indices into segments and saves the catalog; the first error after trying all.
+    fn flush(&self) -> Result<(), String> {
+        let mut first = None;
+        for i in self.api.indices() {
+            if let Err(e) = i.refresh() {
+                first.get_or_insert(format!("index [{}]: {}", i.name, e.reason));
+            }
+        }
+        if let Err(e) = self.api.save_catalog(&mut String::new()) {
+            first.get_or_insert(format!("catalog: {}", e.reason));
+        }
+        first.map_or(Ok(()), Err)
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        if self.open {
+            if let Err(e) = self.end() {
+                cdb_common::log!(Module::Core, Level::Error, "shutdown is not clean"; error = e.to_string().as_str());
+            }
+        }
+    }
+}

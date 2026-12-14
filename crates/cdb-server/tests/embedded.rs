@@ -1,0 +1,336 @@
+//! The library started inside a process, through its public interface only.
+use cdb_server::{encode_segment, Config, Credential, Error, HttpLimits, Response, Role, Server};
+use serde_json::{json, Value};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+/// One server runs in a process at a time, and tests run side by side.
+fn alone() -> MutexGuard<'static, ()> {
+    static ONE: Mutex<()> = Mutex::new(());
+    ONE.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new(name: &str) -> Dir {
+        let d = std::env::temp_dir().join(format!("ryntar-embedded-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        Dir(d)
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn config(dir: &Path) -> Config {
+    Config {
+        http_addr: "127.0.0.1:0".into(),
+        data_dir: dir.into(),
+        memory_limit: Some(256 << 20),
+        threads: 2,
+        drain_timeout: Duration::from_secs(60),
+        ..Config::default()
+    }
+}
+
+fn credential(name: &str, role: Role) -> Credential {
+    Credential {
+        name: name.into(),
+        secret: "secret".into(),
+        role,
+    }
+}
+
+/// One request on a connection of its own: the status and the body.
+fn call(server: &Server, user: Option<&str>, method: &str, path: &str, body: &str) -> (u16, Value) {
+    let (status, _, text) = raw(server, user, method, path, body);
+    (status, serde_json::from_str(&text).unwrap_or(Value::String(text)))
+}
+
+fn raw(server: &Server, user: Option<&str>, method: &str, path: &str, body: &str) -> (u16, String, String) {
+    use base64::Engine;
+    let auth = user.map_or(String::new(), |u| {
+        let token = base64::engine::general_purpose::STANDARD.encode(format!("{u}:secret"));
+        format!("Authorization: Basic {token}\r\n")
+    });
+    let mut c = std::net::TcpStream::connect(server.addr()).expect("connect");
+    c.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    let head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: t\r\n{auth}Connection: close\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    let _ = c.write_all(head.as_bytes());
+    let _ = c.write_all(body.as_bytes());
+    let mut out = String::new();
+    c.read_to_string(&mut out).expect("response");
+    let (head, text) = out.split_once("\r\n\r\n").expect("head");
+    let status = head.split(' ').nth(1).and_then(|s| s.parse().ok()).expect("status");
+    (status, head.to_string(), text.to_string())
+}
+
+fn count(server: &Server, index: &str) -> Value {
+    let r = server
+        .database(Role::Read)
+        .request("GET", &format!("/{index}/_count"), "");
+    serde_json::from_slice::<Value>(r.body()).unwrap()["count"].clone()
+}
+
+#[test]
+fn own_routes_next_to_the_api_and_data_after_a_restart() {
+    let _one = alone();
+    let dir = Dir::new("routes");
+    let server = Server::builder(config(&dir.0))
+        .route("GET", "/shop/names/{id}", |req| {
+            let id = encode_segment(req.path_param("id").unwrap());
+            let r = req.database().request("GET", &format!("/goods/_doc/{id}"), "");
+            if !r.is_success() {
+                return r;
+            }
+            let doc: Value = serde_json::from_slice(r.body()).unwrap();
+            let suffix = req.query_param("suffix").unwrap_or("");
+            Response::text(200, format!("{}{suffix}", doc["_source"]["name"].as_str().unwrap()))
+                .header("X-Agent", req.header("x-agent").unwrap_or("none"))
+        })
+        .route("POST", "/shop/echo", |req| Response::json(201, req.body()))
+        .route("GET", "/shop/panic", |_| panic!("a bug in the program"))
+        .start()
+        .unwrap();
+    assert_ne!(server.addr().port(), 0);
+
+    let mapping = r#"{"mappings":{"properties":{"parts":{"type":"nested"}}}}"#;
+    assert_eq!(call(&server, None, "PUT", "/goods", mapping).0, 200);
+    // the API over HTTP, the routes, and the API inside the process see the same data
+    let (s, _) = call(
+        &server,
+        None,
+        "PUT",
+        "/goods/_doc/a%2Fb?refresh=true",
+        r#"{"name":"lamp"}"#,
+    );
+    assert_eq!(s, 201);
+    let (s, head, text) = raw(&server, None, "GET", "/shop/names/a%2Fb?suffix=%21", "");
+    assert_eq!((s, text.as_str()), (200, "lamp!"));
+    assert!(head.contains("X-Agent: none"), "{head}");
+    assert_eq!(call(&server, None, "GET", "/shop/names/none", "").0, 404);
+    assert_eq!(
+        call(&server, None, "POST", "/shop/echo", r#"{"a":1}"#),
+        (201, json!({"a": 1}))
+    );
+    assert_eq!(call(&server, None, "PUT", "/shop/echo", "").0, 405);
+    // what is not a route is the API's, with the API's errors
+    assert_eq!(call(&server, None, "GET", "/shop/_count", "").0, 404);
+    assert_eq!(call(&server, None, "GET", "/goods/_count", "").1["count"], 1);
+    assert_eq!(call(&server, None, "GET", "/", "").1["version"]["number"], "9.5.7");
+
+    // a panicking handler: 500, and the server goes on
+    for _ in 0..3 {
+        let (s, v) = call(&server, None, "GET", "/shop/panic", "");
+        assert_eq!((s, &v["status"]), (500, &json!(500)));
+    }
+    assert_eq!(count(&server, "goods"), 1);
+    // requests of routes are counted as the others are
+    let (_, _, metrics) = raw(&server, None, "GET", "/_prometheus/metrics", "");
+    let counted = |status: u16| {
+        metrics.lines().any(|l| {
+            l.starts_with("ryntar_http_requests_total{")
+                && l.contains("\"app\"")
+                && l.contains(&format!("\"{status}\""))
+        })
+    };
+    assert!(counted(200) && counted(500), "{metrics}");
+
+    // written and not refreshed: the shutdown writes it out
+    let r = server
+        .database(Role::Write)
+        .request("PUT", "/goods/_doc/2", r#"{"name":"desk","parts":[{"n":1}]}"#);
+    assert_eq!(r.status(), 201, "{}", String::from_utf8_lossy(r.body()));
+    let late = server.database(Role::Admin);
+    let addr = server.addr();
+    let idle = std::net::TcpStream::connect(addr).unwrap();
+    server.shutdown().unwrap();
+    assert_eq!(late.request("GET", "/goods/_count", "").status(), 503);
+    assert!(std::net::TcpStream::connect(addr).is_err(), "the port is closed");
+    drop(idle);
+
+    let server = Server::builder(config(&dir.0)).start().unwrap();
+    assert_eq!(count(&server, "goods"), 2);
+    let (s, v) = call(&server, None, "GET", "/goods/_doc/2", "");
+    assert_eq!((s, &v["_source"]["name"]), (200, &json!("desk")));
+    let (_, v) = call(
+        &server,
+        None,
+        "POST",
+        "/goods/_search",
+        r#"{"query":{"match":{"name":"lamp"}}}"#,
+    );
+    assert_eq!(v["hits"]["total"]["value"], 1);
+    let nested = r#"{"query":{"nested":{"path":"parts","query":{"term":{"parts.n":1}}}}}"#;
+    let (_, v) = call(&server, None, "POST", "/goods/_search", nested);
+    assert_eq!(v["hits"]["hits"][0]["_id"], "2", "{v}");
+    // an end by drop is a shutdown too
+    drop(server);
+    let server = Server::builder(config(&dir.0)).start().unwrap();
+    assert_eq!(count(&server, "goods"), 2);
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn permissions_of_routes_and_of_requests_inside() {
+    let _one = alone();
+    let dir = Dir::new("auth");
+    let write = |req: &cdb_server::Request<'_>| {
+        req.database().request(
+            "PUT",
+            "/notes/_doc/1?refresh=true",
+            format!("{{\"by\":{:?}}}", req.user().unwrap_or("-")),
+        )
+    };
+    let server = Server::builder(Config {
+        credentials: vec![
+            credential("reader", Role::Read),
+            credential("writer", Role::Write),
+            credential("root", Role::Admin),
+        ],
+        ..config(&dir.0)
+    })
+    .route("GET", "/app/whoami", |req| {
+        Response::text(200, req.user().unwrap_or("-"))
+    })
+    .route("POST", "/app/write", write)
+    .route_for(Role::Read, "POST", "/app/write-open", write)
+    .route_for(Role::Read, "GET", "/app/internal", |req| {
+        req.database().request("GET", "/_internal/state", "")
+    })
+    .start()
+    .unwrap();
+
+    // without credentials or with wrong ones a route is closed
+    assert_eq!(call(&server, None, "GET", "/app/whoami", "").0, 401);
+    assert_eq!(call(&server, Some("nobody"), "GET", "/app/whoami", "").0, 401);
+    assert_eq!(call(&server, None, "GET", "/app/unknown", "").0, 401);
+    assert_eq!(raw(&server, Some("reader"), "GET", "/app/whoami", "").2, "reader");
+    // a route that is not a GET needs the admin role unless it names another
+    assert_eq!(call(&server, Some("writer"), "POST", "/app/write", "").0, 403);
+    assert_eq!(call(&server, Some("root"), "POST", "/app/write", "").0, 201);
+    // a route open to readers does not let them write through it
+    let (s, v) = call(&server, Some("reader"), "POST", "/app/write-open", "");
+    assert_eq!((s, &v["error"]["type"]), (403, &json!("security_exception")));
+    assert_eq!(call(&server, Some("writer"), "POST", "/app/write-open", "").0, 200);
+    let (_, v) = call(&server, Some("reader"), "GET", "/notes/_doc/1", "");
+    assert_eq!(v["_source"]["by"], "writer");
+    // node-to-node endpoints are closed inside too
+    assert_eq!(call(&server, Some("root"), "GET", "/app/internal", "").0, 403);
+
+    // the program's own handle has the role it was made with
+    let read = server.database(Role::Read);
+    assert_eq!(read.request("GET", "/notes/_doc/1", "").status(), 200);
+    assert_eq!(read.request("DELETE", "/notes", "").status(), 403);
+    assert_eq!(
+        server.database(Role::Admin).request("DELETE", "/notes", "").status(),
+        200
+    );
+    server.shutdown().unwrap();
+
+    // the credentials go with the server they were given to
+    let server = Server::builder(config(&dir.0)).start().unwrap();
+    assert_eq!(call(&server, None, "GET", "/", "").0, 200);
+    assert_eq!(server.database(Role::Read).request("PUT", "/x", "").status(), 403);
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn refused_starts_leave_the_process_free() {
+    let _one = alone();
+    let dir = Dir::new("refused");
+    let other = Dir::new("refused-other");
+    let ok = |_: &cdb_server::Request<'_>| Response::text(200, "");
+    for path in ["/_search", "/goods", "/goods/_search", "/{x}/y"] {
+        let r = Server::builder(config(&dir.0)).route("GET", path, ok).start();
+        assert!(matches!(&r, Err(Error::Route(m)) if m.contains(path)), "{path}");
+    }
+    let twice = Server::builder(config(&dir.0))
+        .route("GET", "/a/{x}", ok)
+        .route("GET", "/a/{y}", ok)
+        .start();
+    assert!(matches!(twice, Err(Error::Route(_))));
+    let small = Config {
+        memory_limit: Some(1),
+        ..config(&dir.0)
+    };
+    assert!(matches!(Server::builder(small).start(), Err(Error::Config(_))));
+    assert!(!dir.0.exists(), "a refused start touches no data");
+
+    let server = Server::builder(config(&dir.0)).start().unwrap();
+    assert_eq!(call(&server, None, "PUT", "/goods/_doc/1?refresh=true", "{}").0, 201);
+    // a second server in the process, with a data directory of its own
+    let second = Server::builder(config(&other.0)).start();
+    assert!(matches!(&second, Err(Error::AlreadyRunning(m)) if m.contains("one at a time")));
+    assert_eq!(count(&server, "goods"), 1);
+    server.shutdown().unwrap();
+
+    // an address in use: the data is closed untouched
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let busy = Config {
+        http_addr: taken.local_addr().unwrap().to_string(),
+        ..config(&dir.0)
+    };
+    assert!(matches!(Server::builder(busy).start(), Err(Error::Listen(_))));
+    let server = Server::builder(config(&dir.0)).start().unwrap();
+    assert_eq!(count(&server, "goods"), 1);
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn limits_apply_to_routes_and_a_shutdown_waits_for_them() {
+    let _one = alone();
+    let dir = Dir::new("limits");
+    let server = Server::builder(Config {
+        http: HttpLimits {
+            max_body: 1000,
+            max_inflight: 1,
+            max_queue: 0,
+            ..HttpLimits::default()
+        },
+        ..config(&dir.0)
+    })
+    .route("POST", "/app/slow", |req| {
+        std::thread::sleep(Duration::from_millis(700));
+        // (the one place in flight is this request's own: a request inside needs none)
+        req.database().request("PUT", "/late/_doc/1", "{}")
+    })
+    .start()
+    .unwrap();
+    assert_eq!(call(&server, None, "POST", "/app/slow", &"x".repeat(1001)).0, 413);
+    std::thread::scope(|sc| {
+        let slow = sc.spawn(|| call(&server, None, "POST", "/app/slow", "").0);
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(call(&server, None, "GET", "/", "").0, 429);
+        assert_eq!(slow.join().unwrap(), 201);
+    });
+    let addr = server.addr();
+    let slow = std::thread::spawn(move || {
+        let mut c = std::net::TcpStream::connect(addr).unwrap();
+        c.write_all(b"POST /app/slow HTTP/1.1\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+            .unwrap();
+        let mut out = String::new();
+        c.read_to_string(&mut out).unwrap();
+        out
+    });
+    std::thread::sleep(Duration::from_millis(250));
+    let t = Instant::now();
+    server.shutdown().unwrap();
+    assert!(t.elapsed() < Duration::from_secs(20));
+    let out = slow.join().unwrap();
+    assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+    // what that request wrote after the stop was asked for is there
+    let server = Server::builder(config(&dir.0)).start().unwrap();
+    let (_, v) = call(&server, None, "GET", "/late/_doc/1", "");
+    assert_eq!(v["_version"], 2);
+    server.shutdown().unwrap();
+}

@@ -1,0 +1,160 @@
+//! ryntar as a library: the server behind the `ryntar-server` binary (an HTTP server compatible with a subset of
+//! the Elasticsearch REST API, on top of the ryntar core), started inside another program, with HTTP routes of
+//! that program next to the Elasticsearch ones.
+//!
+//! ```no_run
+//! use cdb_server::{Config, Response, Server};
+//!
+//! let server = Server::builder(Config {
+//!     data_dir: "./data".into(),
+//!     memory_limit: Some(1 << 30),
+//!     ..Config::default()
+//! })
+//! .route("GET", "/shop/products/{id}", |req| {
+//!     // runs in this process, with the permissions of the client that called the route
+//!     let id = req.path_param("id").unwrap_or_default();
+//!     req.database().request("GET", &format!("/products/_doc/{}", cdb_server::encode_segment(id)), "")
+//! })
+//! .start()?;
+//! println!("listening on {}", server.addr());
+//! // ... until the program wants to end:
+//! server.shutdown()?;
+//! # Ok::<(), cdb_server::Error>(())
+//! ```
+//!
+//! # Routes
+//!
+//! [`Builder::route`] registers a method and a path pattern; see there for the patterns and for what is refused:
+//! a route never takes a request away from the Elasticsearch API. A handler is an ordinary blocking function,
+//! run on the thread of the client's connection, as the handlers of the Elasticsearch API are. Its requests pass
+//! the same body size limit, admission queue, authentication, request metrics, tracing and slow log. A panic in a
+//! handler is answered with status 500 (unless the program is built with `panic = "abort"`).
+//!
+//! # One server per process
+//!
+//! The caches, the credentials and several limits are process-wide, so one server runs in a process at a time:
+//! starting a second one fails with [`Error::AlreadyRunning`], whatever its data directory. After
+//! [`Server::shutdown`] another one may be started, except after a server in cluster mode.
+//!
+//! # What the library leaves to the program
+//!
+//! It installs no global allocator, no signal handlers and no panic hook, and does not change the limit of open
+//! files; the `ryntar-server` binary does these in its `main.rs`. It writes its log to stderr (level `info`);
+//! [`init_logging`] changes the level and format and is never called by the library. Its threads for vector graph
+//! builds, segment builds, the slow log and trace export, once started, stay for the life of the process, and
+//! it uses rayon's global thread pool. Some rarely used settings are read from the environment only
+//! (`RYNTAR_DESTRUCTIVE_REQUIRES_NAME`, `RYNTAR_BACKGROUND_MERGE`, `RYNTAR_BUILD_THREADS`, `RYNTAR_BUILD_SLOTS`,
+//! `RYNTAR_STORE_FSYNC`, and the credentials of object stores).
+// Complex server types (tuples of buckets and passages) read more easily in place than through aliases.
+#![allow(clippy::type_complexity)]
+
+mod admin;
+#[cfg(test)]
+mod agg_shape_tests;
+mod aggmath;
+mod aggs;
+mod analysis;
+mod api;
+mod auth;
+mod brstem;
+mod byquery;
+mod cluster;
+mod col;
+mod datastream;
+mod datemath;
+mod decfmt;
+mod dictseg;
+mod dmname;
+mod docapi;
+mod docpos;
+mod embed;
+mod eql;
+mod error;
+mod esql;
+mod exec;
+mod fielddata;
+mod geo;
+mod gix;
+mod greekstem;
+mod grok;
+mod hitfields;
+mod hll;
+mod hll_tables;
+mod hnsw;
+mod http;
+mod idtable;
+mod ilm;
+mod ilmrun;
+mod index;
+mod ingest;
+mod ip;
+mod jmap;
+mod join;
+mod joinagg;
+mod kuromoji;
+mod langstem;
+mod lattice;
+mod mapping;
+mod merge_policy;
+mod mlt;
+mod multiterm;
+mod multival;
+mod nested;
+mod nori;
+mod objstore;
+mod obs;
+#[cfg(test)]
+mod oracle;
+mod painless;
+mod percolate;
+mod phrase;
+mod pipeline;
+mod qmem;
+mod qsyntax;
+mod query;
+mod querystring;
+mod raft;
+mod ranges;
+mod rewrite;
+mod routes;
+mod runtime;
+mod scorefn;
+mod script;
+mod search;
+mod segparts;
+mod settings;
+#[cfg(test)]
+mod shape_tests;
+mod sloppy;
+mod smartcn;
+mod snapshot;
+mod snowball;
+mod spans;
+mod sql;
+mod stem;
+mod suggest;
+mod tasks;
+mod templates;
+mod text;
+mod textfmt;
+mod thai;
+mod tz;
+mod uax29;
+mod uax29_tables;
+mod util;
+mod util_fmt;
+mod vectors;
+mod version;
+mod vix;
+mod vixpart;
+
+pub use auth::{Credential, Role};
+pub use embed::{Builder, Server, StopHandle};
+pub use http::Limits as HttpLimits;
+pub use routes::{encode_segment, Database, Request, Response};
+pub use settings::{init_logging, ClusterConfig, Config, Error};
+
+/// The Elasticsearch version the server pretends to be (the test bench reference).
+pub(crate) const ES_VERSION: &str = "9.5.7";
+/// Internal index version identifier (index.version.created).
+pub(crate) const VERSION_ID: &str = "9039000";

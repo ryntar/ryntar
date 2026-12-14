@@ -6,7 +6,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
@@ -143,11 +143,16 @@ impl Response {
     }
 }
 
+/// Limits of the HTTP layer.
 #[derive(Clone, Debug)]
 pub struct Limits {
+    /// Largest request body in bytes, before and after decompression.
     pub max_body: usize,
+    /// Requests executing at once; further ones wait.
     pub max_inflight: usize,
+    /// Requests waiting at once; further ones are answered with 429.
     pub max_queue: usize,
+    /// How long a request may wait before it is answered with 429.
     pub queue_timeout: Duration,
     /// How long a keep-alive connection may sit with no request in progress.
     pub idle_timeout: Duration,
@@ -195,11 +200,33 @@ pub struct Gate {
     state: Mutex<(usize, usize)>, // (executing, waiting)
     cv: Condvar,
     limits: Limits,
+    /// no request is admitted any more ([`Gate::close`]); changed under the lock of `state`
+    closed: AtomicBool,
+    /// requests read whose response is not written yet
+    busy: AtomicUsize,
+}
+
+/// A request between its reading and the end of the write of its response, counted in [`Gate::busy`].
+struct Busy<'a>(&'a Gate);
+
+impl<'a> Busy<'a> {
+    fn new(gate: &'a Gate) -> Self {
+        gate.busy.fetch_add(1, Ordering::SeqCst);
+        Busy(gate)
+    }
+}
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.busy.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 pub enum Admit {
     Ok,
     Rejected,
+    /// the server is shutting down
+    Closed,
 }
 
 impl Gate {
@@ -208,12 +235,31 @@ impl Gate {
             state: Mutex::new((0, 0)),
             cv: Condvar::new(),
             limits,
+            closed: AtomicBool::new(false),
+            busy: AtomicUsize::new(0),
         })
+    }
+    /// Admits no request from here on: those waiting and those to come are answered with 503 and their connections
+    /// closed, idle connections are closed within [`TICK`]. Those executing go on (see [`Gate::busy`]).
+    pub fn close(&self) {
+        let _s = self.state.lock();
+        self.closed.store(true, Ordering::SeqCst);
+        self.cv.notify_all();
+    }
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+    /// Requests read whose response is not written yet.
+    pub fn busy(&self) -> usize {
+        self.busy.load(Ordering::SeqCst)
     }
     fn enter(&self) -> Admit {
         let Ok(mut s) = self.state.lock() else {
             return Admit::Rejected;
         };
+        if self.is_closed() {
+            return Admit::Closed;
+        }
         if s.0 < self.limits.max_inflight {
             s.0 += 1;
             return Admit::Ok;
@@ -232,6 +278,10 @@ impl Gate {
             match self.cv.wait_timeout(s, deadline - now) {
                 Ok((g, _)) => s = g,
                 Err(_) => return Admit::Rejected,
+            }
+            if self.is_closed() {
+                s.1 -= 1;
+                return Admit::Closed;
             }
         }
         s.1 -= 1;
@@ -322,6 +372,7 @@ enum ReadErr {
 /// while idle the limit is `idle_until`, inside a request it is the absolute `deadline`.
 struct Timed {
     s: TcpStream,
+    gate: Arc<Gate>,
     idle_until: Instant,
     deadline: Option<Instant>,
     /// The request deadline passed (as opposed to the connection being idle or broken).
@@ -342,7 +393,8 @@ impl Read for Timed {
                     return Ok(n);
                 }
                 Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
-                    if Instant::now() >= self.deadline.unwrap_or(self.idle_until) {
+                    let closing = self.deadline.is_none() && self.gate.is_closed();
+                    if closing || Instant::now() >= self.deadline.unwrap_or(self.idle_until) {
                         self.expired = self.deadline.is_some();
                         return Err(e);
                     }
@@ -589,19 +641,11 @@ fn read_request(r: &mut Reader, limits: &Limits) -> Result<(Request, bool, Insta
         }
         body = out;
     }
-    let (p, q) = target.split_once('?').unwrap_or((&target, ""));
-    let query = q
-        .split('&')
-        .filter(|s| !s.is_empty())
-        .map(|kv| match kv.split_once('=') {
-            Some((k, v)) => (decode_pct(k, true), decode_pct(v, true)),
-            None => (decode_pct(kv, true), String::new()),
-        })
-        .collect();
+    let (path, query) = parse_target(&target);
     Ok((
         Request {
             method,
-            path: decode_path(p),
+            path,
             query,
             headers,
             body,
@@ -611,10 +655,32 @@ fn read_request(r: &mut Reader, limits: &Limits) -> Result<(Request, bool, Insta
     ))
 }
 
+/// The path and the query parameters of a request target, decoded as [`Request`] has them.
+pub fn parse_target(target: &str) -> (String, Vec<(String, String)>) {
+    let (p, q) = target.split_once('?').unwrap_or((target, ""));
+    let query = q
+        .split('&')
+        .filter(|s| !s.is_empty())
+        .map(|kv| match kv.split_once('=') {
+            Some((k, v)) => (decode_pct(k, true), decode_pct(v, true)),
+            None => (decode_pct(kv, true), String::new()),
+        })
+        .collect();
+    (decode_path(p), query)
+}
+
 fn status_text(s: u16) -> &'static str {
     match s {
         200 => "OK",
         201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
         400 => "Bad Request",
         404 => "Not Found",
         405 => "Method Not Allowed",
@@ -622,12 +688,16 @@ fn status_text(s: u16) -> &'static str {
         403 => "Forbidden",
         408 => "Request Timeout",
         409 => "Conflict",
+        410 => "Gone",
         413 => "Request Entity Too Large",
         414 => "URI Too Long",
+        415 => "Unsupported Media Type",
+        422 => "Unprocessable Content",
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         501 => "Not Implemented",
+        502 => "Bad Gateway",
         503 => "Service Unavailable",
         504 => "Gateway Timeout",
         505 => "HTTP Version Not Supported",
@@ -636,7 +706,11 @@ fn status_text(s: u16) -> &'static str {
 }
 
 /// The pool that compresses the parts of large responses (the search pool; unset: scoped threads).
-pub static GZIP_POOL: std::sync::OnceLock<std::sync::Arc<rayon::ThreadPool>> = std::sync::OnceLock::new();
+static GZIP_POOL: RwLock<Option<Arc<rayon::ThreadPool>>> = RwLock::new(None);
+
+pub fn set_gzip_pool(pool: Option<Arc<rayon::ThreadPool>>) {
+    *GZIP_POOL.write().unwrap_or_else(|p| p.into_inner()) = pool;
+}
 
 /// Bodies from this size on are compressed in parallel parts ([`gzip_parallel`]).
 const GZIP_PAR_MIN: usize = 192 << 10;
@@ -650,7 +724,8 @@ const GZIP_PART_MIN: usize = 32 << 10;
 /// concatenation is one deflate stream; the CRC of the parts is combined. The decompressed bytes are `body`.
 /// `None`: a part failed (the caller compresses the usual way).
 fn gzip_parallel(body: &[u8]) -> Option<Vec<u8>> {
-    gzip_parts(body, GZIP_POOL.get().map(|p| &**p))
+    let pool = GZIP_POOL.read().unwrap_or_else(|p| p.into_inner()).clone();
+    gzip_parts(body, pool.as_deref())
 }
 
 /// Raw deflate compressors kept for reuse, reset. `Compress::new` allocates about 320 KB of state and zeroes
@@ -910,11 +985,22 @@ pub fn error_body(status: u16, typ: &str, reason: &str) -> Vec<u8> {
     )
 }
 
+/// The answer to a request whose handler panicked.
+pub fn panicked() -> Response {
+    Response::json(
+        500,
+        error_body(500, "exception", "internal error while handling the request"),
+    )
+}
+
 /// `Connection` is a comma-separated list of options (RFC 9110 §7.6.1).
 fn connection_has(req: &Request, option: &str) -> bool {
     req.header("connection")
         .is_some_and(|c| c.split(',').any(|o| o.trim().eq_ignore_ascii_case(option)))
 }
+
+/// How long a connection sleeps in a read at most before it looks at the clock and at [`Gate::close`].
+const TICK: Duration = Duration::from_secs(5);
 
 fn handle_conn(stream: TcpStream, handler: Handler, gate: Arc<Gate>, limits: Limits) {
     let _ = stream.set_nodelay(true);
@@ -922,7 +1008,7 @@ fn handle_conn(stream: TcpStream, handler: Handler, gate: Arc<Gate>, limits: Lim
     let tick = limits
         .idle_timeout
         .min(limits.header_timeout)
-        .min(Duration::from_secs(5))
+        .min(TICK)
         .max(Duration::from_millis(10));
     let _ = stream.set_read_timeout(Some(tick));
     let _ = stream.set_write_timeout(Some(limits.write_timeout));
@@ -931,6 +1017,7 @@ fn handle_conn(stream: TcpStream, handler: Handler, gate: Arc<Gate>, limits: Lim
         64 * 1024,
         Timed {
             s: stream,
+            gate: gate.clone(),
             idle_until: Instant::now() + limits.idle_timeout,
             deadline: None,
             expired: false,
@@ -967,7 +1054,8 @@ fn handle_conn(stream: TcpStream, handler: Handler, gate: Arc<Gate>, limits: Lim
         };
         // the handler runs without a read deadline; the next request gets a fresh one
         r.get_mut().deadline = None;
-        let keep_alive = if http10 {
+        let _busy = Busy::new(&gate);
+        let mut keep_alive = if http10 {
             connection_has(&req, "keep-alive")
         } else {
             !connection_has(&req, "close")
@@ -987,14 +1075,17 @@ fn handle_conn(stream: TcpStream, handler: Handler, gate: Arc<Gate>, limits: Lim
                 );
                 Response::json(429, error_body(429, "es_rejected_execution_exception", &reason))
             }
+            Admit::Closed => {
+                keep_alive = false;
+                Response::json(
+                    503,
+                    error_body(503, "node_closed_exception", "the server is shutting down"),
+                )
+            }
             Admit::Ok => {
                 let h = handler.clone();
-                let resp = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h(&req))).unwrap_or_else(|_| {
-                    Response::json(
-                        500,
-                        error_body(500, "exception", "internal error while handling the request"),
-                    )
-                });
+                let resp =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h(&req))).unwrap_or_else(|_| panicked());
                 gate.leave();
                 resp
             }
@@ -1045,11 +1136,10 @@ fn wait_readable(listener: &TcpListener, ms: i32) {
     }
 }
 
-/// Start the server; returns when `stop` becomes true.
-pub fn serve(addr: &str, handler: Handler, limits: Limits, stop: Arc<AtomicBool>) -> std::io::Result<()> {
-    let listener = TcpListener::bind(addr)?;
-    listener.set_nonblocking(true)?;
-    let gate = Gate::new(limits.clone());
+/// Accepts and serves connections on `listener` (a non-blocking one); returns when `stop` becomes true. The
+/// connections open then are served on until `gate` is closed.
+pub fn serve(listener: TcpListener, handler: Handler, gate: Arc<Gate>, stop: Arc<AtomicBool>) {
+    let limits = gate.limits.clone();
     let conns = Arc::new(AtomicUsize::new(0));
     while !stop.load(Ordering::Relaxed) {
         match listener.accept() {
@@ -1086,7 +1176,6 @@ pub fn serve(addr: &str, handler: Handler, limits: Limits, stop: Arc<AtomicBool>
             Err(_) => std::thread::sleep(Duration::from_millis(10)),
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]

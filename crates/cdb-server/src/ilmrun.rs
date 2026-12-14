@@ -540,7 +540,13 @@ pub fn runner(srv: Arc<Server>, stop: Arc<AtomicBool>) {
     RUNNER.store(true, Ordering::Relaxed);
     let mut checked: HashMap<String, Instant> = HashMap::new();
     while !stop.load(Ordering::Relaxed) {
-        std::thread::sleep(Duration::from_secs(1));
+        // (one second, in pieces: a server being shut down does not wait for it)
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(100));
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+        }
         let m = mode(&srv);
         if m != "RUNNING" {
             if m == "STOPPING" {

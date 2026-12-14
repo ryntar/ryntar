@@ -81,6 +81,18 @@ pub fn spawn(
     Ok(format!("{}:{id}", crate::obs::node_id()))
 }
 
+/// Tasks still running.
+pub fn running() -> usize {
+    lock().map_or(0, |t| t.values().filter(|t| matches!(t.state, State::Running)).count())
+}
+
+/// Forgets the finished tasks (a server ends in a process that may start another).
+pub fn clear() {
+    if let Ok(mut t) = lock() {
+        t.retain(|_, t| matches!(t.state, State::Running));
+    }
+}
+
 fn describe(id: u64, t: &Task) -> J {
     let nanos = match &t.state {
         State::Running => t.started.elapsed().as_nanos() as u64,

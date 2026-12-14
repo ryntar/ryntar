@@ -15,7 +15,7 @@
 //! The secret travels in a header, exactly like Basic credentials: it authenticates peers, it does not protect
 //! the wire. Confidentiality on an untrusted network is the job of the transport below (mesh mTLS, WireGuard).
 use crate::http::{error_body, Request, Response};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicPtr, Ordering};
 
 pub const CLUSTER_HEADER: &str = "x-ryntar-cluster-auth";
 /// Secrets shorter than this are refused at startup: the cluster secret guards cluster-state writes.
@@ -43,24 +43,37 @@ impl Role {
     }
 }
 
-#[derive(Clone, Debug)]
+/// A client that may use the server, by `Authorization: Basic` or `ApiKey` with `base64(name:secret)`.
+#[derive(Clone)]
 pub struct Credential {
     pub name: String,
     pub secret: String,
     pub role: Role,
 }
 
-#[derive(Debug, Default)]
+/// (The secret stays out of debug output.)
+impl std::fmt::Debug for Credential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credential")
+            .field("name", &self.name)
+            .field("role", &self.role)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Default)]
 pub struct Auth {
     pub cluster_secret: Option<String>,
     pub credentials: Vec<Credential>,
 }
 
-static AUTH: OnceLock<Auth> = OnceLock::new();
+static AUTH: AtomicPtr<Auth> = AtomicPtr::new(std::ptr::null_mut());
 
-/// Installs the process-wide configuration. Called once at startup, before the listener is opened.
+/// Installs the process-wide configuration. Called at the start of a server, before its listener is opened. The
+/// configuration is never freed: requests hold references to it without counting them, and a process starts a
+/// server once, or a few times (an embedding program that restarts it).
 pub fn init(auth: Auth) {
-    let _ = AUTH.set(auth);
+    AUTH.store(Box::into_raw(Box::new(auth)), Ordering::Release);
 }
 
 fn get() -> &'static Auth {
@@ -68,7 +81,8 @@ fn get() -> &'static Auth {
         cluster_secret: None,
         credentials: Vec::new(),
     };
-    AUTH.get().unwrap_or(&NONE)
+    // SAFETY: null, or a pointer from `Box::into_raw` in `init` that is never freed nor written through
+    unsafe { AUTH.load(Ordering::Acquire).as_ref() }.unwrap_or(&NONE)
 }
 
 pub fn clients_enabled() -> bool {
@@ -252,8 +266,10 @@ fn client_credential(req: &Request) -> Option<&'static Credential> {
     found
 }
 
-/// Decides whether the request may proceed. `None` — yes; `Some(response)` — the rejection to send.
-pub fn check(req: &Request) -> Option<Response> {
+/// Decides whether the request may proceed: the credential it came with (`None`: client authentication is off, or
+/// a node-to-node request), or the rejection to send. `need` is the role the request needs when that is not
+/// decided by its path (a route of the embedding program).
+pub fn check(req: &Request, need: Option<Role>) -> Result<Option<&'static Credential>, Response> {
     let path = req.path.trim_start_matches('/');
     let first = path.split('/').next().unwrap_or("");
     if first == "_internal" {
@@ -261,15 +277,10 @@ pub fn check(req: &Request) -> Option<Response> {
             (Some(want), Some(got)) => ct_eq(want.as_bytes(), got.as_bytes()),
             _ => false,
         };
-        return (!ok).then(|| {
-            security_error(
-                403,
-                "cluster transport endpoints require the cluster secret and are not part of the client API",
-            )
-        });
+        return if ok { Ok(None) } else { Err(transport_denied()) };
     }
     if first == "_health" || !clients_enabled() {
-        return None;
+        return Ok(None);
     }
     let Some(cred) = client_credential(req) else {
         let reason = if req.header("authorization").is_some() {
@@ -277,22 +288,46 @@ pub fn check(req: &Request) -> Option<Response> {
         } else {
             format!("missing authentication credentials for REST request [{}]", req.path)
         };
-        return Some(security_error(401, &reason));
+        return Err(security_error(401, &reason));
     };
-    let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let need = need.unwrap_or_else(|| {
+        let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        required_role(&req.method, &parts)
+    });
+    if cred.role < need {
+        return Err(role_denied(req, &cred.name, need));
+    }
+    Ok(Some(cred))
+}
+
+fn transport_denied() -> Response {
+    security_error(
+        403,
+        "cluster transport endpoints require the cluster secret and are not part of the client API",
+    )
+}
+
+fn role_denied(req: &Request, name: &str, need: Role) -> Response {
+    security_error(
+        403,
+        &format!(
+            "action [{} {}] is unauthorized for [{name}]: it requires the [{}] role",
+            req.method,
+            req.path,
+            format!("{need:?}").to_ascii_lowercase()
+        ),
+    )
+}
+
+/// [`check`] for a request made inside the process on behalf of `name` with the role `role`: the same roles, and
+/// node-to-node endpoints are refused always. `None`: it may proceed.
+pub fn check_internal(req: &Request, name: &str, role: Role) -> Option<Response> {
+    let parts: Vec<&str> = req.path.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.first() == Some(&"_internal") {
+        return Some(transport_denied());
+    }
     let need = required_role(&req.method, &parts);
-    (cred.role < need).then(|| {
-        security_error(
-            403,
-            &format!(
-                "action [{} {}] is unauthorized for [{}]: it requires the [{}] role",
-                req.method,
-                req.path,
-                cred.name,
-                format!("{need:?}").to_ascii_lowercase()
-            ),
-        )
-    })
+    (role < need).then(|| role_denied(req, name, need))
 }
 
 #[cfg(test)]

@@ -39,6 +39,25 @@ es, _ := elasticsearch.NewClient(elasticsearch.Config{Addresses: []string{"http:
 Any Elasticsearch client works the same way (Python, Java, JavaScript, curl).
 What is supported and how it differs from Elasticsearch: [docs/compatibility.md](docs/compatibility.md).
 
+## Inside another program
+
+The crate `cdb-server` is also a library: a Rust program can start the server in its own process, add HTTP routes of
+its own next to the Elasticsearch API, and query the database from them without a network round trip. One server runs
+in a process at a time. The program then contains ryntar, so its licence (AGPL-3.0) applies to the whole.
+
+```rust
+let server = Server::builder(Config { data_dir: "./data".into(), ..Config::default() })
+    .route("GET", "/shop/products/{id}", |req| {
+        let id = encode_segment(req.path_param("id").unwrap_or_default());
+        req.database().request("GET", &format!("/products/_doc/{id}"), "")
+    })
+    .start()?;
+```
+
+A complete program: [crates/cdb-server/examples/own_route.rs](crates/cdb-server/examples/own_route.rs); the rules for
+paths, authentication and shutdown are in the documentation of the crate (`cargo doc -p cdb-server --lib --open`).
+For development, `cargo build --profile fast -p cdb-server` builds without link-time optimization.
+
 ## Security
 
 The server binds to `127.0.0.1` by default. Cluster nodes authenticate each other with a shared secret
@@ -70,7 +89,7 @@ cargo build --release -p cdb-cli && target/release/ryntar help
 | `cdb-format` | storage, segments, block cache, manifests |
 | `cdb-engine` | expressions, scanning, top-N, aggregations, tables, sharding, replication |
 | `cdb-cli` | the `ryntar` binary: `config`, `serve`, `gen`, `compact`, `bench` |
-| `cdb-server` | the `ryntar-server` binary: Elasticsearch REST API on top of the core |
+| `cdb-server` | the `ryntar-server` binary and its library: Elasticsearch REST API on top of the core |
 
 ## License
 

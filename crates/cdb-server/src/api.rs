@@ -229,6 +229,10 @@ impl Server {
             Err(p) => p.into_inner(),
         }
     }
+    /// All indices at this moment.
+    pub fn indices(&self) -> Vec<Arc<Index>> {
+        self.cat().indices.values().cloned().collect()
+    }
     pub(crate) fn cat_mut(&self) -> std::sync::RwLockWriteGuard<'_, Catalog> {
         match self.catalog.write() {
             Ok(c) => c,
@@ -462,6 +466,23 @@ impl Server {
         self.storage.rename("catalog.json.tmp", "catalog.json")?;
         *last = s;
         Ok(())
+    }
+
+    /// Lets go of the indices and the pinned search contexts with the data left on disk: the server has stopped,
+    /// nothing runs on it any more, and what was buffered is written out.
+    pub fn close_data(&self) {
+        let mut cat = self.cat_mut();
+        for i in cat.indices.values() {
+            i.keep_files();
+        }
+        *cat = Catalog::default();
+        drop(cat);
+        if let Ok(mut m) = self.pits.lock() {
+            m.clear();
+        }
+        if let Ok(mut m) = self.scrolls.lock() {
+            m.clear();
+        }
     }
 
     /// Open indices and their segments after a restart (single-node mode).

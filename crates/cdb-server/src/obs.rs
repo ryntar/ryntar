@@ -155,17 +155,22 @@ pub fn endpoint(method: &str, path: &str) -> &'static str {
 
 // ------------------------------------------------------------------ process
 
-static DATA_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
+static DATA_DIR: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+/// The last walk of the data directory ([`disk_used`]).
+static DISK_USED: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
 
 pub fn set_data_dir(p: std::path::PathBuf) {
-    let _ = DATA_DIR.set(p);
+    if let Ok(mut last) = DISK_USED.lock() {
+        *last = None;
+    }
+    if let Ok(mut d) = DATA_DIR.lock() {
+        *d = Some(p);
+    }
 }
 
 /// Bytes in the data directory (walked once every 30 s, between walks — the remembered value).
 pub fn disk_used() -> Option<u64> {
-    static LAST: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
-    let dir = DATA_DIR.get()?;
-    let mut l = LAST.lock().ok()?;
+    let mut l = DISK_USED.lock().ok()?;
     if let Some((t, v)) = *l {
         if t.elapsed() < Duration::from_secs(30) {
             return Some(v);
@@ -181,7 +186,8 @@ pub fn disk_used() -> Option<u64> {
             })
             .sum()
     }
-    let v = walk(dir);
+    let dir = DATA_DIR.lock().ok()?.clone()?;
+    let v = walk(&dir);
     *l = Some((Instant::now(), v));
     Some(v)
 }
@@ -202,7 +208,7 @@ pub fn open_fds() -> Option<usize> {
 
 static SLOW_MS: AtomicU64 = AtomicU64::new(u64::MAX);
 
-/// Slow log threshold (ms); u64::MAX — disabled. Set by `--slowlog-ms` / `RYNTAR_SLOWLOG_MS`.
+/// Slow log threshold (ms); [`u64::MAX`] — disabled. Set by `--slowlog-ms` / `RYNTAR_SLOWLOG_MS`.
 pub fn set_slowlog_ms(ms: u64) {
     SLOW_MS.store(ms, Ordering::Relaxed);
 }
@@ -384,14 +390,21 @@ fn rand_hex(bytes: usize) -> String {
 static SAMPLE_PPM: AtomicU64 = AtomicU64::new(0);
 static EXPORTER: OnceLock<Mutex<Vec<J>>> = OnceLock::new();
 
+/// Where the exporter thread sends traces (the endpoint and the service name); `None`: they are dropped.
+static EXPORT_TO: Mutex<Option<(String, String)>> = Mutex::new(None);
+
 /// Enable export: `endpoint` — OTLP/HTTP (`http://collector:4318/v1/traces`), `ratio` — fraction of traces 0..1.
 pub fn init_tracing(endpoint: Option<String>, ratio: f64, service: String) {
     SAMPLE_PPM.store((ratio.clamp(0.0, 1.0) * 1e6) as u64, Ordering::Relaxed);
-    let Some(ep) = endpoint.filter(|e| !e.is_empty()) else {
+    let to = endpoint.filter(|e| !e.is_empty()).map(|e| (e, service));
+    let wanted = to.is_some();
+    if let Ok(mut t) = EXPORT_TO.lock() {
+        *t = to;
+    }
+    // (the thread is started with the first server that exports and serves the later ones of the process too)
+    if !wanted || EXPORTER.set(Mutex::new(Vec::new())).is_err() {
         return;
-    };
-    let q = EXPORTER.get_or_init(|| Mutex::new(Vec::new()));
-    let _ = q;
+    }
     std::thread::Builder::new()
         .name("otlp-export".into())
         .spawn(move || loop {
@@ -403,6 +416,9 @@ pub fn init_tracing(endpoint: Option<String>, ratio: f64, service: String) {
             if batch.is_empty() {
                 continue;
             }
+            let Some((ep, service)) = EXPORT_TO.lock().ok().and_then(|t| t.clone()) else {
+                continue;
+            };
             let body = json!({"resourceSpans": [{
                 "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": service}}]},
                 "scopeSpans": [{"scope": {"name": "ryntar"}, "spans": batch}]
