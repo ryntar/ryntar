@@ -446,7 +446,7 @@ pub fn resolve_index(srv: &Server, expr: &str) -> EsResult<Response> {
     let cat = srv.cat();
     let matches = |name: &str| {
         expr.split(',')
-            .any(|p| p == name || crate::util::wildcard(p, name) || p == "_all")
+            .any(|p| p == name || ((crate::util::wildcard(p, name) || p == "_all") && !name.starts_with(".ds-")))
     };
     let mut indices = Vec::new();
     for (name, _) in cat.indices.iter().filter(|(n, _)| matches(n)) {
@@ -458,10 +458,12 @@ pub fn resolve_index(srv: &Server, expr: &str) -> EsResult<Response> {
             .filter(|a| crate::scope::visible(&cat, a))
             .collect();
         aliases.sort();
-        let mut e = json!({"name": name, "attributes": ["open"]});
+        let mut e = json!({"name": name});
         if !aliases.is_empty() {
             e["aliases"] = json!(aliases);
         }
+        e["attributes"] = json!(["open"]);
+        e["mode"] = json!("standard");
         indices.push(e);
     }
     let aliases: Vec<J> = cat
@@ -470,10 +472,18 @@ pub fn resolve_index(srv: &Server, expr: &str) -> EsResult<Response> {
         .filter(|(a, _)| matches(a))
         .map(|(a, m)| json!({"name": a, "indices": m.keys().collect::<Vec<_>>()}))
         .collect();
-    if indices.is_empty() && aliases.is_empty() && !expr.contains('*') && expr != "_all" {
+    let streams: Vec<J> = cat
+        .meta
+        .get("data_streams")
+        .into_iter()
+        .flatten()
+        .filter(|(n, _)| matches(n))
+        .map(|(n, d)| json!({"name": n, "backing_indices": d["indices"], "timestamp_field": "@timestamp"}))
+        .collect();
+    if indices.is_empty() && aliases.is_empty() && streams.is_empty() && !expr.contains('*') && expr != "_all" {
         return Err(EsError::index_not_found(expr));
     }
-    ok(json!({"indices": indices, "aliases": aliases, "data_streams": []}))
+    ok(json!({"indices": indices, "aliases": aliases, "data_streams": streams}))
 }
 
 // ---------------------------------------------------------------------------------------------------------

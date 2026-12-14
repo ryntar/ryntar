@@ -1167,7 +1167,12 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
         depth: 0,
     };
     let mut sel = p.select()?;
-    if let Some(named) = crate::scope::narrow(srv, "POST", "_sql", Some(&sel.from))? {
+    let named = crate::scope::narrow(srv, "POST", "_sql", Some(&sel.from)).map_err(|e| match e.status {
+        // (what the caller may not read does not exist for it)
+        403 => verification(vec![(sel.from_at, format!("Unknown index [{}]", sel.from))]),
+        _ => e,
+    })?;
+    if let Some(named) = named {
         let named = named.into_owned();
         sel.from = named;
     }

@@ -2517,8 +2517,25 @@ struct Plan {
 
 fn field_cols(srv: &Server, names: &[String], src: &str) -> EsResult<(String, Vec<Col>)> {
     let expr = names.join(",");
-    let named = crate::scope::narrow(srv, "POST", "_query", Some(&expr))?;
+    let named = match crate::scope::narrow(srv, "POST", "_query", Some(&expr)) {
+        // (nothing but names the caller may not read: they do not exist for it)
+        Err(e) if e.status == 403 && names.iter().all(|n| crate::scope::denies(srv, n)) => {
+            return Err(EsError::new(
+                400,
+                "verification_exception",
+                format!("Unknown index [{expr}]"),
+            ));
+        }
+        n => n?,
+    };
     let expr = named.map_or_else(String::new, |n| n.into_owned());
+    if crate::scope::is_limited() && crate::scope::is_nothing(&expr) {
+        let none = Col {
+            name: "<no-fields>".into(),
+            ty: Ty::Null,
+        };
+        return Ok((expr, vec![none]));
+    }
     let indices = srv.cat().resolve(&expr, true).map_err(|e| {
         if e.typ == "index_not_found_exception" {
             EsError::new(400, "verification_exception", format!("Unknown index [{expr}]"))

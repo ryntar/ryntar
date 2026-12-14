@@ -112,6 +112,11 @@ impl Credential {
             .fold(self.role, Role::max)
     }
 
+    /// Whether it has `need` on some index.
+    pub(crate) fn grants(&self, need: Role) -> bool {
+        self.role >= need || self.indices.iter().any(|i| i.role >= need)
+    }
+
     /// The roles as the auth file writes them.
     pub(crate) fn roles_text(&self) -> String {
         let mut out = Vec::new();
@@ -360,15 +365,29 @@ fn required_role_of(method: &str, parts: &[&str], endpoint: &str) -> Role {
 }
 
 fn security_error(status: u16, reason: &str) -> Response {
-    let mut r = Response::json(status, error_body(status, "security_exception", reason));
     if status == 401 {
+        let mut e = crate::error::EsError::new(status, "security_exception", reason);
+        e.extra = vec![(
+            "header".into(),
+            serde_json::json!({"WWW-Authenticate": ["Basic realm=\"security\", charset=\"UTF-8\"", "ApiKey"]}),
+        )];
+        let mut r = Response::json(status, crate::util_fmt::to_vec(&e.to_json()));
         r.headers.push((
             "WWW-Authenticate".into(),
             "Basic realm=\"security\", charset=\"UTF-8\"".into(),
         ));
         r.headers.push(("WWW-Authenticate".into(), "ApiKey".into()));
+        return r;
     }
-    r
+    Response::json(status, error_body(status, "security_exception", reason))
+}
+
+/// The user a request with basic authentication names.
+fn basic_name(req: &Request) -> Option<String> {
+    let (scheme, value) = req.header("authorization")?.split_once(' ')?;
+    let decoded = base64_decode(value.trim()).filter(|_| scheme.eq_ignore_ascii_case("basic"))?;
+    let name = decoded.split(|c| *c == b':').next()?;
+    Some(String::from_utf8_lossy(name).into_owned())
 }
 
 fn client_credential(req: &Request) -> Option<&'static Credential> {
@@ -407,7 +426,9 @@ pub fn check(req: &Request, need: Option<Role>) -> Result<Option<&'static Creden
         return Ok(None);
     }
     let Some(cred) = client_credential(req) else {
-        let reason = if req.header("authorization").is_some() {
+        let reason = if let Some(name) = basic_name(req) {
+            format!("unable to authenticate user [{name}] for REST request [{}]", req.path)
+        } else if req.header("authorization").is_some() {
             "unable to authenticate: invalid credentials".to_string()
         } else {
             format!("missing authentication credentials for REST request [{}]", req.path)

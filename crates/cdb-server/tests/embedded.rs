@@ -275,7 +275,7 @@ fn roles_on_indices_apply_to_routes_and_inside() {
     assert_eq!((s, &v["error"]["type"]), (403, &json!("security_exception")), "{v}");
     assert_eq!(call(&server, shop, "GET", "/app/reader", "").0, 403);
     assert_eq!(call(&server, shop, "GET", "/_prometheus/metrics", "").0, 403);
-    assert_eq!(call(&server, shop, "GET", "/", "").0, 200);
+    assert_eq!(call(&server, shop, "GET", "/", "").0, 403);
     assert_eq!(call(&server, None, "GET", "/_count", "").0, 401);
     // the permissions of one request do not stay for the next one of the same thread, nor for the program
     assert_eq!(count(&server, "secret"), 1);

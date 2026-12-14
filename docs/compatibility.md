@@ -814,8 +814,10 @@ time, error rate, store size and segment count are real.
 4. **`reason` texts** in errors match in meaning and type, but not always verbatim (for example, the position `[1:17]`
    in a field parse error).
 5. **Cluster mode** (`--masters`) places replicas and survives the loss of a data node (ADR-0032). A single
-   node keeps `number_of_replicas` > 0 unassigned and reports `yellow`, as single-node ES does. `_reindex`-style
-   APIs, filtered aliases and cross-cluster features are absent in both modes.
+   node keeps `number_of_replicas` > 0 unassigned and reports `yellow`, as single-node ES does. Cross-cluster
+   features are absent in both modes. In a cluster `_stats`, `_cluster/stats`, `_cat/shards/{index}`, `_cat/segments`
+   and the statistics of `_termvectors` cover the node that is asked, and `percolate` queries and `suggest` are not
+   available.
 6. **Results with several segments in a shard**: the metric summation order is the same as ES's for one segment;
    after `_forcemerge?max_num_segments=1` (as in the bench) the match is exact when the merged segment keeps
    the documents in the order they were indexed. Floating-point sums of sub-aggregations reduced over several

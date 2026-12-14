@@ -164,8 +164,8 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
         ["_cluster", "state", ..] => cluster,
         ["_cluster", "settings" | "stats" | "pending_tasks" | "allocation", ..] => monitor,
         ["_nodes", ..] | ["_license"] | ["_xpack"] => monitor,
-        ["_tasks", ..] | ["_scripts", ..] | ["_ingest", ..] | ["_snapshot" | "_slm", ..] => cluster,
-        ["_index_template" | "_component_template" | "_template", ..] => cluster,
+        ["_tasks", ..] | ["_index_template" | "_component_template" | "_template", ..] => monitor,
+        ["_scripts", ..] | ["_ingest", ..] | ["_snapshot" | "_slm", ..] => cluster,
         ["_ilm", "policy" | "status" | "start" | "stop", ..] => cluster,
         ["_analyze"] => Cluster(Role::Monitor),
         // ---- lists
@@ -241,8 +241,13 @@ fn denied(cred: &Credential, action: (&str, &str), names: &[&str]) -> EsError {
         cred.roles_text()
     );
     if names.is_empty() {
+        let kind = if action.starts_with("cluster:") || action.contains("_template") {
+            "cluster"
+        } else {
+            "index"
+        };
         reason.push_str(&format!(
-            ", this action is granted by the cluster privileges [{privileges}]"
+            ", this action is granted by the {kind} privileges [{privileges}]"
         ));
     } else {
         reason.push_str(&format!(
@@ -253,44 +258,72 @@ fn denied(cred: &Credential, action: (&str, &str), names: &[&str]) -> EsError {
     EsError::new(403, "security_exception", reason)
 }
 
+const STATE: (&str, &str) = (
+    "cluster:monitor/state",
+    "cross_cluster_replication,read_ccr,transport_client,manage_ccr,monitor,manage,all",
+);
+
 /// The action Elasticsearch knows the endpoint by, and the privileges that grant it.
 fn action(method: &str, parts: &[&str]) -> (&'static str, &'static str) {
     const READ: &str = "read,all";
     const VIEW: &str = "view_index_metadata,manage,all";
     const MONITOR: &str = "monitor,manage,all";
     const MANAGE: &str = "manage,all";
-    const INDEX: &str = "create_doc,create,index,write,all";
+    const STATS: &str = "monitor,cross_cluster_replication,manage,all";
+    const SNAPSHOTS: &str = "monitor_snapshot,create_snapshot,manage,all";
+    const TEMPLATES: (&str, &str) = (
+        "indices:admin/index_template/get",
+        "manage_index_templates,monitor,manage,all",
+    );
     const MAINTAIN: &str = "maintenance,manage,all";
+    const WRITE: (&str, &str) = ("indices:data/write/bulk[s]", "create_doc,create,delete,index,write,all");
+    const PIPELINES: &str = "manage_ingest_pipelines,manage_pipeline,manage,all";
     let endpoint = parts.iter().copied().find(|p| p.starts_with('_') && *p != "_all");
     let get = matches!(method, "GET" | "HEAD");
     match endpoint {
+        None if parts.is_empty() => ("cluster:monitor/main", MONITOR),
         None => match method {
             "PUT" => ("indices:admin/create", "create_index,manage,all"),
             "DELETE" => ("indices:admin/delete", "delete_index,manage,all"),
             _ => ("indices:admin/get", VIEW),
         },
+        Some("_cat") => match parts.get(1).copied().unwrap_or("") {
+            "count" => ("indices:data/read/search", READ),
+            "indices" => ("indices:monitor/settings/get", "monitor,view_index_metadata,manage,all"),
+            "aliases" => ("indices:admin/aliases/get", VIEW),
+            "segments" => ("indices:monitor/segments", MONITOR),
+            "recovery" => ("indices:monitor/recovery", MONITOR),
+            "shards" => ("indices:monitor/stats", STATS),
+            "nodes" => ("cluster:monitor/nodes/info", MONITOR),
+            "health" => ("cluster:monitor/health", MONITOR),
+            "tasks" => ("cluster:monitor/tasks/lists", MONITOR),
+            "templates" | "component_templates" => TEMPLATES,
+            "repositories" => ("cluster:admin/repository/get", SNAPSHOTS),
+            "snapshots" => ("cluster:admin/snapshot/get", SNAPSHOTS),
+            _ => STATE,
+        },
         Some(e) => match e {
             "_search" | "_count" | "_msearch" | "_eql" | "_sql" => ("indices:data/read/search", READ),
-            "_query" => ("indices:data/read/esql", READ),
+            "_query" => ("indices:data/read/esql/search_shards", READ),
             "_pit" => ("indices:data/read/open_point_in_time", READ),
             "_mget" | "_source" => ("indices:data/read/get", READ),
             "_doc" | "_create" if get => ("indices:data/read/get", READ),
             "_doc" if method == "DELETE" => ("indices:data/write/delete", "delete,write,all"),
-            "_doc" | "_create" => ("indices:data/write/index", INDEX),
+            "_doc" | "_create" => ("indices:data/write/index", "create_doc,create,index,write,all"),
             "_update" => ("indices:data/write/update", "index,write,all"),
-            "_bulk" | "_reindex" => ("indices:data/write/bulk[s]", "create_doc,create,delete,index,write,all"),
+            "_bulk" | "_reindex" => WRITE,
             "_delete_by_query" => ("indices:data/write/delete/byquery", "delete,write,all"),
             "_update_by_query" => ("indices:data/write/update/byquery", "index,write,all"),
             "_explain" => ("indices:data/read/explain", READ),
-            "_termvectors" => ("indices:data/read/termvectors", READ),
-            "_field_caps" => ("indices:data/read/field_caps", "view_index_metadata,read,manage,all"),
-            "_terms_enum" => ("indices:data/read/terms_enum", READ),
+            "_termvectors" => ("indices:data/read/tv", READ),
+            "_field_caps" => ("indices:data/read/field_caps", "view_index_metadata,manage,read,all"),
+            "_terms_enum" => ("indices:data/read/xpack/termsenum/list", READ),
             "_validate" => ("indices:admin/validate/query", VIEW),
             "_search_shards" => ("indices:admin/search/search_shards", VIEW),
             "_refresh" => ("indices:admin/refresh", MAINTAIN),
             "_flush" => ("indices:admin/flush", MAINTAIN),
             "_forcemerge" => ("indices:admin/forcemerge", MAINTAIN),
-            "_cache" => ("indices:admin/cache/clear", MAINTAIN),
+            "_cache" => ("indices:admin/cache/clear", MANAGE),
             "_mapping" if get => ("indices:admin/mappings/get", VIEW),
             "_mapping" => ("indices:admin/mapping/put", MANAGE),
             "_settings" if get => ("indices:monitor/settings/get", "monitor,view_index_metadata,manage,all"),
@@ -299,37 +332,40 @@ fn action(method: &str, parts: &[&str]) -> (&'static str, &'static str) {
             "_alias" | "_aliases" => ("indices:admin/aliases", MANAGE),
             "_analyze" => ("indices:admin/analyze", MANAGE),
             "_block" => ("indices:admin/block/add", MANAGE),
-            "_rollover" => ("indices:admin/rollover", MANAGE),
-            "_resolve" => ("indices:admin/resolve/index", VIEW),
+            "_rollover" => ("indices:admin/rollover", "manage_follow_index,manage,all"),
+            "_resolve" => ("indices:admin/resolve/index", "view_index_metadata,manage,read,all"),
             "_data_stream" if get => ("indices:admin/data_stream/get", VIEW),
             "_data_stream" if method == "DELETE" => ("indices:admin/data_stream/delete", "delete_index,manage,all"),
             "_data_stream" => ("indices:admin/data_stream/create", "create_index,manage,all"),
             "_segments" => ("indices:monitor/segments", MONITOR),
             "_recovery" => ("indices:monitor/recovery", MONITOR),
-            "_stats" | "_cat" => ("indices:monitor/stats", MONITOR),
-            "_ilm" if get => ("indices:admin/ilm/explain", VIEW),
+            "_stats" => ("indices:monitor/stats", STATS),
+            "_ilm" if get => ("indices:admin/ilm/explain", "manage_ilm,view_index_metadata,manage,all"),
             "_ilm" => ("indices:admin/ilm/manage", MANAGE),
             "_cluster" if parts.get(1) == Some(&"health") => ("cluster:monitor/health", MONITOR),
-            "_cluster" if parts.get(1) == Some(&"state") => ("cluster:monitor/state", MONITOR),
-            "_cluster" if get => ("cluster:monitor/stats", MONITOR),
+            "_cluster" if parts.get(1) == Some(&"state") => STATE,
+            "_cluster" if parts.get(1) == Some(&"stats") => (
+                "cluster:monitor/stats",
+                "cross_cluster_search,monitor_stats,monitor,manage,all",
+            ),
+            "_cluster" if get => ("cluster:monitor/settings", MONITOR),
             "_nodes" => ("cluster:monitor/nodes/info", MONITOR),
             "_tasks" => ("cluster:monitor/tasks/lists", MONITOR),
-            "_snapshot" | "_slm" if get => (
-                "cluster:admin/snapshot/get",
-                "monitor_snapshot,create_snapshot,manage,all",
-            ),
+            "_snapshot" if parts.len() < 3 && get => ("cluster:admin/repository/get", SNAPSHOTS),
+            "_snapshot" if parts.len() < 3 => ("cluster:admin/repository/put", MANAGE),
+            "_snapshot" | "_slm" if get => ("cluster:admin/snapshot/get", SNAPSHOTS),
             "_snapshot" | "_slm" => ("cluster:admin/snapshot", "create_snapshot,manage,all"),
             "_ingest" if get => (
                 "cluster:admin/ingest/pipeline/get",
-                "read_pipeline,manage_ingest_pipelines,manage,all",
+                "read_pipeline,manage_ingest_pipelines,manage_pipeline,manage,all",
             ),
-            "_ingest" => (
-                "cluster:admin/ingest/pipeline/put",
-                "manage_ingest_pipelines,manage,all",
-            ),
-            "_index_template" | "_component_template" | "_template" if get => {
-                ("indices:admin/index_template/get", MONITOR)
-            }
+            "_ingest" if method == "DELETE" => ("cluster:admin/ingest/pipeline/delete", PIPELINES),
+            "_ingest" => ("cluster:admin/ingest/pipeline/put", PIPELINES),
+            "_scripts" if get => ("cluster:admin/script/get", MANAGE),
+            "_scripts" if method == "DELETE" => ("cluster:admin/script/delete", MANAGE),
+            "_scripts" => ("cluster:admin/script/put", MANAGE),
+            "_license" => ("cluster:monitor/xpack/license/get", MONITOR),
+            "_index_template" | "_component_template" | "_template" if get => TEMPLATES,
             "_index_template" | "_component_template" | "_template" => {
                 ("indices:admin/index_template/put", "manage_index_templates,manage,all")
             }
@@ -364,6 +400,16 @@ fn expand(
         // (what looks like a list or a wildcard would match a pattern as text and then be read as several names)
         return if ok(expr) && !expr.contains([',', '*', '?']) && !expr.starts_with('-') && expr != "_all" {
             Ok(expr.to_string())
+        } else if act.0 == "indices:data/read/get" && expr.contains('*') {
+            Err(EsError::illegal(format!(
+                "the action {} does not support wildcards; the provided index expression(s) [{expr}] are not allowed",
+                act.0
+            )))
+        } else if act.0 == "indices:data/read/get" && expr.contains(',') {
+            Err(EsError::index_not_found(expr))
+        } else if act.0 == "indices:admin/aliases" {
+            // (the name of a new alias is not called an index)
+            Err(denied(cred, act, &[]))
         } else {
             Err(denied(cred, act, &[expr]))
         };
@@ -376,18 +422,17 @@ fn expand(
         }
     };
     let expr = if expr.trim().is_empty() { "*" } else { expr };
-    let mut any = false;
     for part in expr.split(',').map(str::trim).filter(|p| !p.is_empty()) {
-        if part.starts_with('-') {
-            // an exclusion takes names away only: it stays, for what is left to the resolver
-            out.push(part.to_string());
+        if let Some(not) = part.strip_prefix('-') {
+            // it takes away names found so far, as in Elasticsearch: an index that is also reached through a
+            // permitted alias stays. Left to the resolver it would hide that one too
+            out.retain(|n| n != not && !util::wildcard(not, n));
             continue;
         }
         let part = if part == "_all" { "*" } else { part };
         if !part.contains(['*', '?']) {
             if ok(part) {
                 add(part, &mut out);
-                any = true;
             } else if !lenient {
                 refused.push(part);
             }
@@ -397,7 +442,6 @@ fn expand(
             for n in cat.indices.keys() {
                 if !n.starts_with('.') && util::wildcard(part, n) && ok(n) {
                     add(n, &mut out);
-                    any = true;
                 }
             }
         }
@@ -405,7 +449,6 @@ fn expand(
             for n in cat.aliases.keys() {
                 if util::wildcard(part, n) && ok(n) {
                     add(n, &mut out);
-                    any = true;
                 }
             }
         }
@@ -413,15 +456,35 @@ fn expand(
             for n in cat.meta.get("data_streams").into_iter().flat_map(|d| d.keys()) {
                 if util::wildcard(part, n) && ok(n) {
                     add(n, &mut out);
-                    any = true;
                 }
             }
         }
     }
     if !refused.is_empty() {
+        if names == Names::Aliases {
+            refused.clear();
+        }
         return Err(denied(cred, act, &refused));
     }
-    Ok(if any { out.join(",") } else { nothing(names).into() })
+    if out.is_empty() && !cred.grants(need) && OWN.with(|o| o.borrow().is_empty()) {
+        // (nothing anywhere it could be meant for)
+        return Err(denied(cred, act, &[]));
+    }
+    Ok(if out.is_empty() {
+        nothing(names).into()
+    } else {
+        out.join(",")
+    })
+}
+
+/// Whether the caller may not read `name`, which is not a wildcard.
+pub(crate) fn denies(srv: &Server, name: &str) -> bool {
+    !name.contains(['*', '?']) && limited().is_some_and(|c| !permitted(&srv.cat(), c, Role::Read, name))
+}
+
+/// Whether an index expression made by [`narrow`] leaves nothing to read.
+pub(crate) fn is_nothing(expr: &str) -> bool {
+    expr == nothing(Names::Any)
 }
 
 /// The index expression `expr` (`None`: all indices) as the caller may read it.
@@ -450,7 +513,19 @@ pub(crate) fn narrow<'a>(
 /// A write of a document to `name`, where it goes to after the pipelines.
 pub(crate) fn check_write(srv: &Server, name: &str) -> EsResult<()> {
     match limited() {
-        Some(c) if !permitted(&srv.cat(), c, Role::Write, name) => Err(denied(c, action("POST", &["_bulk"]), &[name])),
+        Some(c) if !permitted(&srv.cat(), c, Role::Write, name) => {
+            let cat = srv.cat();
+            let there = cat.indices.contains_key(name)
+                || cat.aliases.contains_key(name)
+                || cat.meta.get("data_streams").is_some_and(|d| d.contains_key(name));
+            let act = if there {
+                action("POST", &["_bulk"])
+            } else {
+                // (the write would create it)
+                ("indices:admin/auto_create", "auto_configure,create_index,manage,all")
+            };
+            Err(denied(c, act, &[name]))
+        }
         _ => Ok(()),
     }
 }
@@ -458,6 +533,11 @@ pub(crate) fn check_write(srv: &Server, name: &str) -> EsResult<()> {
 /// Whether the caller may know of the index, alias or data stream `name`.
 pub(crate) fn visible(cat: &Catalog, name: &str) -> bool {
     limited().is_none_or(|c| permitted(cat, c, Role::Read, name))
+}
+
+/// Whether the index `name` is in a list of everything: the backing indices of data streams are not.
+pub(crate) fn listed(cat: &Catalog, name: &str) -> bool {
+    !is_limited() || (!name.starts_with(".ds-") && visible(cat, name))
 }
 
 /// Checks a request of a limited caller and returns it with the names it may use; `None`: it may run as it is.
@@ -474,7 +554,11 @@ fn gate_of(srv: &Server, cred: &Credential, req: &Request) -> EsResult<Option<Re
     let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
     let method = req.method.as_str();
     let need = required_role(method, &parts);
-    let act = action(method, &parts);
+    let mut act = action(method, &parts);
+    if matches!(act.0, "indices:data/write/index" | "indices:data/write/delete") && cred.grants(Role::Write) {
+        // (with a right to write somewhere Elasticsearch refuses the bulk request it makes of a single write)
+        act = action("POST", &["_bulk"]);
+    }
     if parts.first() == Some(&"_internal") {
         return Err(denied(cred, ("internal:transport", "none"), &[]));
     }
@@ -492,13 +576,46 @@ fn gate_of(srv: &Server, cred: &Credential, req: &Request) -> EsResult<Option<Re
             .fold(String::new(), |p, s| p + "/" + &util::url_encode(s));
         r
     };
+    if parts.last() == Some(&"_bulk") && !cred.grants(Role::Write) {
+        return Err(denied(cred, ("indices:data/write/bulk", act.1), &[]));
+    }
+    // an alias asked for by its name
+    if let (true, Some(at)) = (
+        act.0 == "indices:admin/aliases/get",
+        parts.iter().position(|p| *p == "_alias"),
+    ) {
+        let cat = srv.cat();
+        for a in parts.get(at + 1).into_iter().flat_map(|n| n.split(',')) {
+            if !a.contains(['*', '?']) && !a.starts_with('-') && a != "_all" && !permitted(&cat, cred, need, a) {
+                return Err(denied(cred, act, &[]));
+            }
+        }
+    }
+    let none_allowed = req.param("allow_no_indices") != Some("false");
+    let found = |given: &str, e: String| {
+        if none_allowed || lenient || e != nothing(Names::Any) {
+            return Ok(e);
+        }
+        // (named as the client wrote it, not as it was narrowed)
+        let mut e = EsError::index_not_found(given);
+        e.extra.retain(|(k, _)| !k.starts_with("resource."));
+        Err(e)
+    };
+    // these tables read the state of the cluster besides the indices
+    let state =
+        matches!(parts.as_slice(), ["_cat", "indices" | "shards" | "segments", ..]) && cred.role < Role::Monitor;
     match place {
+        Place::Open if parts.is_empty() && cred.role < Role::Monitor => Err(denied(cred, act, &[])),
         Place::Open | Place::Handler | Place::AliasList => Ok(None),
         Place::Cluster(role) if cred.role >= role => Ok(None),
         Place::Cluster(_) => Err(denied(cred, act, &[])),
         Place::Insert(..) if parts == ["_search"] && searches_pit(req) => Ok(None),
         Place::Insert(at, names) => {
-            let e = expand(&srv.cat(), cred, need, act, "_all", names, lenient)?;
+            let e = expand(&srv.cat(), cred, need, act, "_all", names, lenient);
+            if state {
+                return Err(denied(cred, STATE, &[]));
+            }
+            let e = found("_all", e?)?;
             let mut s = segments.clone();
             s.insert(at.min(s.len()), e);
             Ok(Some(rebuilt(&s)))
@@ -510,7 +627,36 @@ fn gate_of(srv: &Server, cred: &Credential, req: &Request) -> EsResult<Option<Re
                     // the names put in would hide the wildcard from this check
                     util::check_destructive(&segments[at])?;
                 }
-                s[at] = expand(&srv.cat(), cred, need, act, &segments[at], names, lenient)?;
+                let e = expand(&srv.cat(), cred, need, act, &segments[at], names, lenient)?;
+                s[at] = if names == Names::Any {
+                    found(&segments[at], e)?
+                } else {
+                    e
+                };
+            }
+            if state {
+                return Err(denied(cred, STATE, &[]));
+            }
+            if let (Place::Path([(i, _), (a, Names::Aliases)]), true) = (place, act.0 == "indices:admin/aliases") {
+                // a wildcard among aliases means those of the indices
+                let cat = srv.cat();
+                let of = cat.resolve(&s[*i], true)?;
+                let has = |n: &&str| {
+                    cat.aliases
+                        .get(*n)
+                        .is_some_and(|m| of.iter().any(|i| m.contains_key(&i.name)))
+                };
+                let l: Vec<&str> = s[*a].split(',').filter(has).collect();
+                if l.is_empty() {
+                    let given = &segments[*a];
+                    let mut e = EsError::new(404, "aliases_not_found_exception", format!("aliases [{given}] missing"));
+                    e.extra = vec![
+                        ("resource.type".into(), J::from("aliases")),
+                        ("resource.id".into(), J::from(given.as_str())),
+                    ];
+                    return Err(e);
+                }
+                s[*a] = l.join(",");
             }
             Ok(Some(rebuilt(&s)))
         }
@@ -518,8 +664,9 @@ fn gate_of(srv: &Server, cred: &Credential, req: &Request) -> EsResult<Option<Re
             let body: J = serde_json::from_slice(&req.body).unwrap_or(J::Null);
             let aliases = body.get("aliases").and_then(|a| a.as_object());
             let cat = srv.cat();
-            for n in std::iter::once(parts[0]).chain(aliases.into_iter().flat_map(|a| a.keys().map(String::as_str))) {
-                expand(&cat, cred, need, act, n, Names::One, false)?;
+            expand(&cat, cred, need, act, parts[0], Names::One, false)?;
+            for n in aliases.into_iter().flat_map(|a| a.keys()) {
+                expand(&cat, cred, need, action("PUT", &["_alias"]), n, Names::One, false)?;
             }
             Ok(None)
         }
@@ -694,13 +841,42 @@ mod tests {
         ] {
             assert_eq!(names(&good(&s, r, &format!("GET {p}"), "")), all, "{p}");
         }
-        assert_eq!(
-            names(&good(&s, r, "GET /*,-secret/_search", "")),
-            ["open1/1", "open2/1"]
-        );
+        // (the exclusion takes the index away, not the alias that leads to it)
+        assert_eq!(names(&good(&s, r, "GET /*,-secret/_search", "")), all);
+        assert_eq!(names(&good(&s, r, "GET /*,-open2,-openalias/_search", "")), ["open1/1"]);
         assert_eq!(names(&good(&s, r, "GET /secret*/_search", "")), [""; 0]);
         assert_eq!(good(&s, r, "GET /_count", "")["count"], json!(3));
-        assert_eq!(call(&s, r, "GET /secret*/_search?allow_no_indices=false", "").0, 404);
+        let (st, v) = call(&s, r, "GET /secret*/_search?allow_no_indices=false", "");
+        assert_eq!((st, &v["error"]["reason"]), (404, &json!("no such index [secret*]")));
+        // tables about the cluster need `monitor` as well
+        refused(&s, r, "GET /_cat/indices", "");
+        let both = cred(Credential::new("b", "x", Role::Monitor).on(Role::Read, ["open*"]));
+        let t = text(&s, both, "GET /_cat/indices?h=index&s=index", "").1;
+        assert!(t.contains("open1") && !t.contains("secretds"), "{t}");
+        refused(&s, r, "GET /", "");
+        good(&s, both, "GET /", "");
+        // an alias by its name, several documents' index
+        refused(&s, r, "GET /_alias/hiddenalias", "");
+        assert_eq!(call(&s, r, "GET /open1,secret/_doc/1", "").0, 404);
+        assert_eq!(call(&s, r, "GET /open*/_doc/1", "").0, 400);
+        // for a query language it is an index that does not exist
+        for (line, q) in [
+            ("POST /_query", "FROM secret | LIMIT 1"),
+            ("POST /_sql?format=json", "SELECT k FROM secret"),
+        ] {
+            let (st, v) = call(&s, r, line, &json!({"query": q}).to_string());
+            assert_eq!(
+                (st, &v["error"]["type"]),
+                (400, &json!("verification_exception")),
+                "{v}"
+            );
+        }
+        refused(&s, r, "POST /_query", r#"{"query":"FROM open1,secret | LIMIT 1"}"#);
+        let e = good(&s, r, "POST /_query", r#"{"query":"FROM secre* | LIMIT 1"}"#);
+        assert_eq!(
+            (&e["columns"], &e["values"]),
+            (&json!([{"name": "<no-fields>", "type": "null"}]), &json!([]))
+        );
         // a name without permission is an error, or left out
         refused(&s, r, "GET /secret/_search", "");
         refused(&s, r, "GET /open1,secret/_search", "");
@@ -801,10 +977,9 @@ mod tests {
         )
         .1
         .contains("TOPSECRET"));
-        for body in [terms, mlt] {
-            refused(&s, r, "POST /open1/_search", body);
-            good(&s, None, "POST /open1/_search", body);
-        }
+        assert_eq!(names(&good(&s, r, "POST /open1/_search", mlt)), [""; 0]);
+        refused(&s, r, "POST /open1/_search", terms);
+        good(&s, None, "POST /open1/_search", terms);
         refused(&s, r, "POST /open2/_search", perc);
         assert_eq!(names(&good(&s, None, "POST /open2/_search", perc)), ["open2/1"]);
         let own = r#"{"query":{"percolate":{"field":"q","document":{"t":"words"}}}}"#;
@@ -901,12 +1076,19 @@ mod tests {
             )["created"],
             json!(2)
         );
-        refused(
+        let (st, v) = call(
             &s,
             w,
             "POST /_reindex",
             r#"{"source":{"index":"open1"},"dest":{"index":"secret"}}"#,
         );
+        assert_eq!(
+            (st, &v["created"], &v["failures"][0]["cause"]["type"]),
+            (403, &json!(0), &json!("security_exception")),
+            "{v}"
+        );
+        // without any right to write the whole request is refused
+        refused(&s, reader(), "POST /_bulk", "{\"index\":{\"_index\":\"open1\"}}\n{}\n");
         // by query through an alias: what its filter shows, in an index not permitted by its name
         let only = cred(Credential::new("a", "x", Role::None).on(Role::Write, ["openalias"]));
         assert_eq!(
@@ -978,7 +1160,9 @@ mod tests {
         refused(&s, m, "PUT /_cluster/settings", "{}");
         refused(&s, m, "GET /_cluster/state", "");
         refused(&s, m, "GET /open1/_search", "");
-        assert_eq!(names(&good(&s, m, "GET /_search", "")), [""; 0]);
+        good(&s, m, "GET /_tasks", "");
+        refused(&s, m, "GET /_search", "");
+        refused(&s, m, "GET /_cat/indices", "");
     }
 
     #[test]

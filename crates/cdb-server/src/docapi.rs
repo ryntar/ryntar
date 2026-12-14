@@ -141,7 +141,19 @@ pub fn mget(srv: &Server, req: &Request, default_index: Option<&str>) -> EsResul
                 }
                 v
             }
-            (_, v) => json!({"_index": index, "_id": id, "error": v.get("error").cloned().unwrap_or(v)}),
+            (_, v) => {
+                let mut e = v.get("error").cloned().unwrap_or(v);
+                if status == 403 {
+                    // (the action is that of the whole request)
+                    let texts = [e.pointer("/reason"), e.pointer("/root_cause/0/reason")].map(|t| t.cloned());
+                    for (at, t) in ["/reason", "/root_cause/0/reason"].iter().zip(texts) {
+                        if let (Some(to), Some(t)) = (e.pointer_mut(at), t.as_ref().and_then(|t| t.as_str())) {
+                            *to = json!(t.replacen("[indices:data/read/get]", "[indices:data/read/mget[shard]]", 1));
+                        }
+                    }
+                }
+                json!({"_index": index, "_id": id, "error": e})
+            }
         });
     }
     ok(json!({ "docs": docs }))

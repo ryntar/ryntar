@@ -65,8 +65,9 @@ Optional. Without credentials the client API is open — the same as Elasticsear
 
 * `--auth-file` / `RYNTAR_AUTH_FILE`: one `name:role:secret` per line, `#` comments. Roles, each includes the ones
   before it:
-  * `none` — only to connect: `GET /`, for a credential with rights on some indices;
-  * `monitor` — the cluster as a whole, without documents: health, nodes, statistics, `_cluster/settings`;
+  * `none` — nothing outside of the indices it has rights on;
+  * `monitor` — the cluster as a whole, without documents: `GET /`, health, nodes, statistics, tasks, index templates,
+    `_cluster/settings`;
   * `read` — search, get, counts, `_cat`, monitoring, scroll and point-in-time handling;
   * `write` — `read` plus document writes (index, bulk, update, delete, by-query, refresh); a write may create its
     index;
@@ -86,10 +87,13 @@ The role field may hold several parts separated by `;`. A part `role` holds ever
 `admin` only). A name gets the strongest of the roles that match it.
 
 ```
-shop:write=orders-*,customers;read=catalog:...
-reports:monitor;read=*-public:...
+shop:monitor;write=orders-*,customers;read=catalog:...
+reports:read=*-public:...
 dashboard:read;write=dashboard-state:...
 ```
+
+Give a client `monitor` too if it calls `GET /` (`info()` and `ping()` of the official clients) or `_cat/indices`: as in
+Elasticsearch these are refused without a right on the cluster.
 
 Files with one role per line mean what they meant. Servers before this version refuse a line with index roles.
 
@@ -100,25 +104,30 @@ index roles register it with `Role::None` and let the database decide.
 What a credential without its role everywhere may do, as in Elasticsearch:
 
 * **Names are checked as they are written.** A permission on an alias gives the documents its filter shows, not the
-  index behind it; one on an index does not cover an alias by another name. Backing indices of a data stream follow
+  index behind it; one on an index does not cover an alias by another name. An exclusion (`*,-secret`) takes the name
+  away, not an alias that leads to it. Backing indices of a data stream follow
   the name of the stream.
 * **Wildcards, `_all` and no index** mean the permitted names they match, and nothing is no error. A name without
   permission is answered with 403 `security_exception`, whether or not it exists; with `ignore_unavailable=true` it is
-  left out.
+  left out. A client without the right on any index gets 403 also for a wildcard.
 * **Names in bodies** are checked the same way: `_msearch`, `_mget`, `_reindex`, the actions of `_aliases`, aliases of
   a new index, `terms` lookup, `more_like_this`, `percolate`, `indexed_shape`, ES|QL, SQL, EQL. In `_bulk` each item is
   checked by the index it goes to after the pipelines, and refused alone.
-* `_cat/indices`, `_cat/shards`, `_stats`, `_mapping`, `_resolve/index`, `_data_stream`, `_alias` and the like list
+* For ES|QL and SQL an index that may not be read does not exist (400 `Unknown index`); a `more_like_this` document
+  that may not be read is ignored.
+* `_cat/indices`, `_cat/shards` and `_cat/segments` need `monitor` as well. They, `_stats`, `_mapping`, `_resolve/index`, `_data_stream`, `_alias` and the like list
   permitted names only.
 * **Scrolls and points in time** belong to the credential that opened them, for every credential: another one gets 404.
   In a cluster, where the id holds the context, it carries a mark made with the cluster secret.
-* **What is not about single indices** needs its role everywhere: templates, pipelines, stored scripts, lifecycle
-  policies, tasks, snapshots and restore (a snapshot holds the indices of everyone), `_cluster/state`. Health, nodes
-  and statistics need `monitor`.
+* **What is not about single indices** needs its role everywhere: changes of templates, pipelines, stored scripts, lifecycle
+  policies, snapshots and restore (a snapshot holds the indices of everyone), `_cluster/state`. Health, nodes, tasks,
+  templates (reading) and statistics need `monitor`.
 * An endpoint the server does not classify is refused; a test fails when the router has one that is not classified.
 
 Differences from Elasticsearch: the roles are fixed sets instead of single privileges (`read` includes the metadata and
-statistics of an index, which are `view_index_metadata` and `monitor` there); there is no security by field or document
+statistics of an index, which are `view_index_metadata` and `monitor` there); `_cluster/state` is not open to
+`monitor`; `_search_shards`, `_eql` and the source of a `_reindex` answer 403 for an index without permission, where
+Elasticsearch answers with an empty list or 404; there is no security by field or document
 (use an alias with a filter) and no API to manage users.
 
 ### Open endpoints

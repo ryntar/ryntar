@@ -977,7 +977,7 @@ impl Server {
                     found = true;
                 }
             }
-            if (name.is_none() && (idx.is_some() || crate::scope::visible(&cat, i))) || !am.is_empty() {
+            if (name.is_none() && (idx.is_some() || crate::scope::listed(&cat, i))) || !am.is_empty() {
                 out.insert(i.clone(), json!({ "aliases": J::Object(am) }));
             }
         }
@@ -7432,7 +7432,7 @@ mod server_tests {
         let (_, r) = call(&s, "GET", "/_resolve/index/q*", "");
         assert_eq!(
             r["indices"],
-            json!([{"name": "q", "attributes": ["open"], "aliases": ["qa"]}])
+            json!([{"name": "q", "aliases": ["qa"], "attributes": ["open"], "mode": "standard"}])
         );
         assert_eq!(r["aliases"], json!([{"name": "qa", "indices": ["q"]}]));
         assert_eq!(call(&s, "GET", "/_resolve/index/nope", "").0, 404);

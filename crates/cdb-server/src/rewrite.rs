@@ -251,8 +251,13 @@ fn like_docs(srv: &Server, items: &mut J, default_index: Option<&str>) -> EsResu
             .or(o.get("_routing"))
             .and_then(|x| x.as_str())
             .map(String::from);
-        if let Some(src) = fetch(srv, &index, &id, routing.as_deref())? {
-            o.insert("doc".into(), src);
+        match fetch(srv, &index, &id, routing.as_deref()) {
+            Ok(Some(src)) => {
+                o.insert("doc".into(), src);
+            }
+            // (a document the caller may not read is as one that is not there)
+            Err(e) if e.status != 403 => return Err(e),
+            _ => {}
         }
         Ok(())
     };

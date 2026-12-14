@@ -87,7 +87,8 @@ impl Options {
 /// The counts of the request; `action` names the ones Elasticsearch prints (`delete_by_query` only
 /// `deleted`, `update_by_query` no `created`).
 fn response(t0: Instant, s: Stats, action: &str) -> EsResult<Response> {
-    let failed = !s.failures.is_empty();
+    // the strongest failure: 409 when the request stopped on a conflict, with the counts so far
+    let failed = s.failures.iter().filter_map(|f| f["status"].as_u64()).max();
     let mut body = json!({
         "took": t0.elapsed().as_millis() as u64,
         "timed_out": false,
@@ -116,8 +117,7 @@ fn response(t0: Instant, s: Stats, action: &str) -> EsResult<Response> {
             _ => {}
         }
     }
-    // Elasticsearch answers 409 when the request stopped on a conflict, with the counts so far
-    let status = if failed { 409 } else { 200 };
+    let status = failed.map_or(200, |f| f.max(200) as u16);
     Ok(Response::json(status, crate::util_fmt::to_vec(&body)))
 }
 
@@ -390,7 +390,6 @@ pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
             format!("Validation Failed: 1: reindex cannot write into an index its reading from [{to}];"),
         ));
     }
-    crate::scope::check_write(srv, to)?;
     let action = match dest.get("op_type").and_then(|x| x.as_str()).unwrap_or("index") {
         "index" => "index",
         "create" => "create",
