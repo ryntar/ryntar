@@ -1122,12 +1122,9 @@ pub fn cat(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> {
             )
         }
         ["count"] | ["count", _] => {
-            let n: u64 = srv
-                .cat()
-                .resolve(parts.get(1).copied().unwrap_or("_all"), true)?
-                .iter()
-                .map(|i| i.doc_count())
-                .sum();
+            // (a count as any other: through the filters of aliases, and from every node)
+            let path = parts.get(1).map_or("/_count".to_string(), |i| format!("/{i}/_count"));
+            let n = srv.dispatch("GET", &path, vec![], &J::Null)?["count"].clone();
             table(
                 req,
                 &["epoch", "timestamp", "count"],

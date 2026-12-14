@@ -304,7 +304,7 @@ fn sampling_type(d: &AggDef) -> (&'static str, bool) {
             #[allow(unreachable_patterns)]
             _ => ("this", false),
         },
-        Kind::Global => ("global", false),
+        Kind::Global(_) => ("global", false),
         Kind::Nested { .. } => ("nested", false),
         Kind::ReverseNested { .. } => ("reverse_nested", false),
         Kind::X(x) => match &**x {

@@ -42,7 +42,7 @@ pub(super) fn mark_many(defs: &mut [AggDef], many: bool) {
                 &d.kind,
                 Kind::Filter(_)
                     | Kind::Missing { .. }
-                    | Kind::Global
+                    | Kind::Global(_)
                     | Kind::Nested { .. }
                     | Kind::ReverseNested { .. }
             ) && !matches!(&d.kind, Kind::X(x) if matches!(**x, XDef::Sampler { .. } | XDef::Random(_)));

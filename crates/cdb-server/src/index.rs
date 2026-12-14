@@ -5748,6 +5748,19 @@ impl Catalog {
                     reach(n, None, &mut out);
                 }
             }
+            // (a data stream reads from its backing indices)
+            for (n, ds) in self.meta.get("data_streams").into_iter().flatten() {
+                if n == part || util::wildcard(part, n) {
+                    for b in ds["indices"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|x| x.as_str())
+                    {
+                        reach(b, None, &mut out);
+                    }
+                }
+            }
             for (a, members) in &self.aliases {
                 if a == part || util::wildcard(part, a) {
                     for (m, meta) in members {
@@ -5759,11 +5772,11 @@ impl Catalog {
         out
     }
 
-    /// Wraps the `query` of a search body in the alias filters of `expr`, when any applies.
-    pub fn apply_alias_filters(&self, expr: &str, body: &mut J) {
+    /// The documents a search of `expr` may see, when it goes through aliases with filters.
+    pub fn alias_filter(&self, expr: &str) -> Option<J> {
         let filters = self.alias_filters(expr);
         if filters.values().all(Option::is_none) {
-            return;
+            return None;
         }
         let mut open: Vec<J> = Vec::new();
         let mut per_index: Vec<J> = Vec::new();
@@ -5783,13 +5796,13 @@ impl Catalog {
         if !open.is_empty() {
             per_index.push(serde_json::json!({"terms": {"_index": open}}));
         }
-        let query = body
-            .get("query")
-            .cloned()
-            .unwrap_or_else(|| serde_json::json!({"match_all": {}}));
-        let wrapped = serde_json::json!({"bool": {"must": [query], "filter": [{"bool": {"should": per_index}}]}});
-        if let Some(o) = body.as_object_mut() {
-            o.insert("query".into(), wrapped);
+        Some(serde_json::json!({"bool": {"should": per_index}}))
+    }
+
+    /// Limits a search body to [`Catalog::alias_filter`] of `expr`, when any applies.
+    pub fn apply_alias_filters(&self, expr: &str, body: &mut J) {
+        if let Some(f) = self.alias_filter(expr) {
+            filter_search(body, &f);
         }
     }
 
@@ -5894,6 +5907,61 @@ impl Catalog {
             return Ok(self.indices.get(&target).cloned());
         }
         Ok(None)
+    }
+}
+
+/// Limits what a search body finds to the documents that match `f`: its query, its `knn` sections or its
+/// retriever, and the `global` aggregations, which look past the query.
+pub(crate) fn filter_search(body: &mut J, f: &J) {
+    // (a search without a body is one too)
+    if body.is_null() {
+        *body = serde_json::json!({});
+    }
+    let Some(o) = body.as_object_mut() else { return };
+    let narrow = |s: &mut serde_json::Map<String, J>| {
+        let mut all = match s.remove("filter") {
+            None | Some(J::Null) => vec![],
+            Some(J::Array(l)) => l,
+            Some(one) => vec![one],
+        };
+        all.push(f.clone());
+        s.insert("filter".into(), J::Array(all));
+    };
+    // (sections that stand in for the query; a retriever of another kind is refused by the parser)
+    let mut instead = false;
+    if let Some(k) = o.get_mut("knn").filter(|k| !k.is_null()) {
+        instead = true;
+        let sections = match k {
+            J::Array(l) => l.iter_mut().collect(),
+            one => vec![one],
+        };
+        sections.into_iter().filter_map(|s| s.as_object_mut()).for_each(narrow);
+    }
+    if let Some(r) = o.get_mut("retriever") {
+        instead = true;
+        let kinds = r.as_object_mut().into_iter().flat_map(|r| r.values_mut());
+        kinds.filter_map(|s| s.as_object_mut()).for_each(narrow);
+    }
+    for key in ["aggs", "aggregations"] {
+        for a in o
+            .get_mut(key)
+            .and_then(|a| a.as_object_mut())
+            .into_iter()
+            .flat_map(|a| a.values_mut())
+        {
+            // (over whatever a client may have put under this key)
+            if let Some(g) = a.get_mut("global").and_then(|g| g.as_object_mut()) {
+                g.insert(crate::aggs::SEEN_THROUGH.into(), f.clone());
+            }
+        }
+    }
+    let query = o.get("query").cloned();
+    if query.is_some() || !instead {
+        let query = query.unwrap_or_else(|| serde_json::json!({"match_all": {}}));
+        o.insert(
+            "query".into(),
+            serde_json::json!({"bool": {"must": [query], "filter": [f]}}),
+        );
     }
 }
 

@@ -1,0 +1,252 @@
+//! Three nodes as processes of their own (one process holds at most one node) over a shared file store: what a
+//! client gets must not depend on the node it asks, nor on where the shards are.
+
+use serde_json::{json, Value as J};
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+struct Cluster {
+    nodes: Vec<Child>,
+    ports: Vec<u16>,
+    dir: PathBuf,
+}
+
+impl Drop for Cluster {
+    fn drop(&mut self) {
+        for n in &mut self.nodes {
+            let _ = n.kill();
+            let _ = n.wait();
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Cluster {
+    fn start(name: &str) -> Cluster {
+        let dir = std::env::temp_dir().join(format!("ryntar-cluster-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("store")).expect("directory");
+        // (all three are bound at once, so that they differ)
+        let free: Vec<_> = (0..3)
+            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("a free port"))
+            .collect();
+        let ports: Vec<u16> = free.iter().map(|l| l.local_addr().expect("address").port()).collect();
+        drop(free);
+        let masters: Vec<String> = (0..3).map(|i| format!("n{i}=127.0.0.1:{}", ports[i])).collect();
+        let nodes = (0..3)
+            .map(|i| {
+                let log = std::fs::File::create(dir.join(format!("n{i}.log"))).expect("log");
+                Command::new(env!("CARGO_BIN_EXE_ryntar-server"))
+                    .args(["--http-addr", &format!("127.0.0.1:{}", ports[i])])
+                    .args(["--advertise", &format!("127.0.0.1:{}", ports[i])])
+                    .args(["--node-id", &format!("n{i}"), "--masters", &masters.join(",")])
+                    .arg("--data-dir")
+                    .arg(dir.join(format!("n{i}")))
+                    .args(["--store", &format!("file://{}", dir.join("store").display())])
+                    .args(["--memory-limit", "200MB"])
+                    .env("RYNTAR_CLUSTER_SECRET", "a secret of this test only")
+                    .stdout(log.try_clone().expect("log"))
+                    .stderr(Stdio::from(log))
+                    .spawn()
+                    .expect("start of a node")
+            })
+            .collect();
+        let c = Cluster { nodes, ports, dir };
+        let end = Instant::now() + Duration::from_secs(60);
+        while !(0..3).all(|n| {
+            c.try_call(n, "GET", "/_cluster/health", "")
+                .is_some_and(|(_, h)| h["number_of_data_nodes"] == 3)
+        }) {
+            if Instant::now() > end {
+                for i in 0..3 {
+                    eprintln!(
+                        "{}",
+                        std::fs::read_to_string(c.dir.join(format!("n{i}.log"))).unwrap_or_default()
+                    );
+                }
+                panic!("the nodes did not form a cluster");
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        c
+    }
+
+    fn try_call(&self, node: usize, method: &str, path: &str, body: &str) -> Option<(u16, J)> {
+        let r = ureq::request(method, &format!("http://127.0.0.1:{}{path}", self.ports[node]))
+            .set("content-type", "application/json")
+            .timeout(Duration::from_secs(60));
+        let r = match if body.is_empty() { r.call() } else { r.send_string(body) } {
+            Ok(r) | Err(ureq::Error::Status(_, r)) => r,
+            Err(_) => return None,
+        };
+        let status = r.status();
+        Some((status, serde_json::from_str(&r.into_string().ok()?).unwrap_or(J::Null)))
+    }
+
+    fn call(&self, node: usize, method: &str, path: &str, body: &str) -> J {
+        let (status, r) = self.try_call(node, method, path, body).expect("an answer");
+        assert!(status < 300, "{method} {path} {body}: {status} {r}");
+        r
+    }
+
+    /// An index of six shards with the documents 1..=12, `k` is "x" for the odd ones; its alias `{name}x` shows these.
+    fn filtered(&self, name: &str) -> String {
+        let m = r#"{"settings":{"number_of_shards":6,"number_of_replicas":0},"mappings":{"properties":{"k":{"type":"keyword"},"n":{"type":"long"}}}}"#;
+        self.call(0, "PUT", &format!("/{name}"), m);
+        let docs: String = (1..=12)
+            .map(|i| {
+                format!(
+                    "{{\"index\":{{\"_id\":\"{i}\"}}}}\n{{\"k\":\"{}\",\"n\":0}}\n",
+                    if i % 2 == 1 { "x" } else { "y" }
+                )
+            })
+            .collect();
+        let r = self.call(1, "POST", &format!("/{name}/_bulk?refresh=true"), &docs);
+        assert_eq!(r["errors"], json!(false), "{r}");
+        let alias = format!("{name}x");
+        self.call(
+            2,
+            "PUT",
+            &format!("/{name}/_alias/{alias}"),
+            r#"{"filter":{"term":{"k":"x"}}}"#,
+        );
+        // (every node must know the alias before it is asked)
+        let end = Instant::now() + Duration::from_secs(20);
+        while !(0..3).all(|n| {
+            self.try_call(n, "GET", &format!("/_alias/{alias}"), "")
+                .is_some_and(|r| r.0 == 200)
+        }) {
+            assert!(Instant::now() < end, "the alias did not reach every node");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        alias
+    }
+
+    /// `_id` and `n` of every document of an index.
+    fn docs(&self, index: &str) -> Vec<(u32, i64)> {
+        self.call(0, "POST", &format!("/{index}/_refresh"), "");
+        let r = self.call(0, "GET", &format!("/{index}/_search?size=100"), "");
+        let mut l: Vec<_> = hits(&r)
+            .map(|h| (id(h), h["_source"]["n"].as_i64().expect("n")))
+            .collect();
+        l.sort();
+        l
+    }
+}
+
+fn hits(r: &J) -> impl Iterator<Item = &J> {
+    r["hits"]["hits"].as_array().expect("hits").iter()
+}
+
+fn id(h: &J) -> u32 {
+    h["_id"].as_str().and_then(|i| i.parse().ok()).expect("_id")
+}
+
+fn ids(r: &J) -> Vec<u32> {
+    let mut l: Vec<u32> = hits(r).map(id).collect();
+    l.sort();
+    l
+}
+
+const SEEN: [u32; 6] = [1, 3, 5, 7, 9, 11];
+
+#[test]
+fn a_filtered_alias_hides_its_documents_on_every_node() {
+    let c = Cluster::start("alias");
+    let a = c.filtered("a");
+    let on: BTreeSet<String> = c.call(0, "GET", "/_cluster/state", "")["indices"]["a"]["routing"]
+        .as_array()
+        .expect("routing")
+        .iter()
+        .map(|r| r["primary"].to_string())
+        .collect();
+    assert!(on.len() > 1, "the shards are on one node: {on:?}");
+    let all = r#"{"size":50,"query":{"match_all":{}}}"#;
+    for n in 0..3 {
+        for body in ["", "{}", all] {
+            let r = c.call(n, "POST", &format!("/{a}/_search?size=50"), body);
+            assert_eq!(
+                (ids(&r), &r["hits"]["total"]["value"]),
+                (SEEN.to_vec(), &json!(6)),
+                "{body}"
+            );
+        }
+        for body in ["", r#"{"query":{"match_all":{}}}"#] {
+            assert_eq!(
+                c.call(n, "POST", &format!("/{a}/_count"), body)["count"],
+                json!(6),
+                "{body}"
+            );
+        }
+        let r = c.call(n, "GET", &format!("/_cat/count/{a}?format=json"), "");
+        assert_eq!(r[0]["count"], json!("6"), "{r}");
+        let r = c.call(
+            n,
+            "POST",
+            &format!("/{a}/_search"),
+            r#"{"size":0,"aggs":{"k":{"terms":{"field":"k"}},"g":{"global":{}}}}"#,
+        );
+        assert_eq!(r["aggregations"]["g"]["doc_count"], json!(6), "{r}");
+        assert_eq!(
+            r["aggregations"]["k"]["buckets"],
+            json!([{"key": "x", "doc_count": 6}]),
+            "{r}"
+        );
+        // pages of a scroll and of a point in time, each asked of the next node
+        for body in ["", r#"{"query":{"match_all":{}}}"#] {
+            let mut r = c.call(n, "POST", &format!("/{a}/_search?scroll=1m&size=4"), body);
+            let mut got = Vec::new();
+            while hits(&r).next().is_some() {
+                got.extend(ids(&r));
+                let next = json!({"scroll": "1m", "scroll_id": r["_scroll_id"]}).to_string();
+                r = c.call((n + got.len()) % 3, "POST", "/_search/scroll", &next);
+            }
+            got.sort();
+            assert_eq!(got, SEEN, "{body}");
+        }
+        let pit = c.call(n, "POST", &format!("/{a}/_pit?keep_alive=1m"), "")["id"].clone();
+        for more in [json!({}), json!({"query": {"match_all": {}}})] {
+            let mut b = more.clone();
+            b["pit"] = json!({"id": pit});
+            b["size"] = json!(50);
+            assert_eq!(
+                ids(&c.call((n + 1) % 3, "POST", "/_search", &b.to_string())),
+                SEEN,
+                "{more}"
+            );
+        }
+    }
+}
+
+#[test]
+fn changes_by_query_stay_inside_a_filtered_alias() {
+    let c = Cluster::start("byquery");
+    let all = r#"{"query":{"match_all":{}}}"#;
+    for (n, path, body) in [
+        (0, "_delete_by_query", all),
+        (1, "_delete_by_query?slices=2", all),
+        (2, "_delete_by_query?q=*", ""),
+    ] {
+        let name = format!("d{n}");
+        let a = c.filtered(&name);
+        let r = c.call(n, "POST", &format!("/{a}/{path}"), body);
+        assert_eq!((&r["total"], &r["deleted"]), (&json!(6), &json!(6)), "{path}: {r}");
+        let left: Vec<u32> = c.docs(&name).into_iter().map(|d| d.0).collect();
+        assert_eq!(left, [2, 4, 6, 8, 10, 12], "{path}");
+    }
+    let script = r#"{"script":{"source":"ctx._source.n = 7"}}"#;
+    let both = r#"{"query":{"match_all":{}},"script":{"source":"ctx._source.n = 7"}}"#;
+    for (n, path, body) in [
+        (0, "_update_by_query", script),
+        (1, "_update_by_query?slices=2", both),
+        (2, "_update_by_query?q=*", script),
+    ] {
+        let name = format!("u{n}");
+        let a = c.filtered(&name);
+        let r = c.call(n, "POST", &format!("/{a}/{path}"), body);
+        assert_eq!((&r["total"], &r["updated"]), (&json!(6), &json!(6)), "{path}: {r}");
+        let want: Vec<_> = (1..=12).map(|i| (i, if i % 2 == 1 { 7 } else { 0 })).collect();
+        assert_eq!(c.docs(&name), want, "{path}");
+    }
+}

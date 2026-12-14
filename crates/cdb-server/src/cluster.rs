@@ -3720,6 +3720,18 @@ fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
         ));
     }
     crate::rewrite::rewrite(&n.server, &mut b, idx.copied())?;
+    let pit_context = match b.get("pit") {
+        Some(p) if idx.is_none() => Some(decode_pit(p["id"].as_str().unwrap_or(""))?),
+        _ => None,
+    };
+    let seen = match (idx, &pit_context) {
+        (Some(i), _) => n.server.cat().alias_filter(i),
+        (None, Some((_, f))) => f.clone(),
+        _ => None,
+    };
+    if let Some(f) = seen {
+        crate::index::filter_search(&mut b, &f);
+    }
     let had_knn = b.get("knn").is_some_and(|k| !k.is_null());
     let with_query = b.get("query").is_some();
     if had_knn {
@@ -3748,7 +3760,10 @@ fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
                     "Validation Failed: 1: [indices] cannot be used with point in time;",
                 ));
             }
-            decode_ctx_id(p["id"].as_str().unwrap_or(""))?
+            match pit_context {
+                Some((shards, _)) => shards,
+                None => decode_pit(p["id"].as_str().unwrap_or(""))?.0,
+            }
         }
         None => n.rshards(idx.copied().unwrap_or("_all"), req)?,
     };
@@ -3934,7 +3949,8 @@ fn decode_rs(v: &J) -> Vec<RShard> {
         .collect()
 }
 
-fn decode_ctx_id(id: &str) -> EsResult<Vec<RShard>> {
+/// The shards of a point in time and the filters of the aliases it was opened through.
+fn decode_pit(id: &str) -> EsResult<(Vec<RShard>, Option<J>)> {
     let raw = id.strip_prefix("cdbP").ok_or_else(|| {
         EsError::new(
             404,
@@ -3944,7 +3960,10 @@ fn decode_ctx_id(id: &str) -> EsResult<Vec<RShard>> {
     })?;
     let v: J = serde_json::from_slice(&unhex(raw))
         .map_err(|_| EsError::new(400, "illegal_argument_exception", "invalid point in time id"))?;
-    Ok(decode_rs(&v))
+    Ok(match v.get("filter") {
+        Some(f) => (decode_rs(&v["shards"]), Some(f.clone())),
+        None => (decode_rs(&v), None),
+    })
 }
 
 /// Open a context on a single copy of each shard.
@@ -4065,6 +4084,7 @@ fn count(n: &Node, req: &Request, idx: &str) -> EsResult<Response> {
         .unwrap_or(json!({"match_all": {}}));
     let mut body = json!({"query": q, "size": 0, "track_total_hits": true, "sort": ["_doc"]});
     crate::rewrite::rewrite(&n.server, &mut body, Some(idx))?;
+    n.server.cat().apply_alias_filters(idx, &mut body);
     let sreq = SearchReq::parse(&body, &[])?;
     let shards = n.rshards(idx, req)?;
     let k = shards.len();
@@ -4093,7 +4113,11 @@ fn open_pit(n: &Node, req: &Request, idx: &str) -> EsResult<Response> {
     let ms = util::parse_keep_alive(ka)?.as_millis() as u64;
     let shards = pin(n, n.rshards(idx, req)?, ms)?;
     let k = shards.len();
-    let id = format!("cdbP{}", hex(encode_rs(&shards).to_string().as_bytes()));
+    let context = match n.server.cat().alias_filter(idx) {
+        Some(f) => json!({"shards": encode_rs(&shards), "filter": f}),
+        None => encode_rs(&shards),
+    };
+    let id = format!("cdbP{}", hex(context.to_string().as_bytes()));
     ok(json!({"id": id, "_shards": {"total": k, "successful": k, "skipped": 0, "failed": 0}}))
 }
 
@@ -4124,7 +4148,7 @@ fn close_pit(n: &Node, req: &Request) -> EsResult<Response> {
             "Validation Failed: 1: no pit ids specified;",
         )
     })?;
-    let shards = decode_ctx_id(id)?;
+    let (shards, _) = decode_pit(id)?;
     let freed = close_ctxs(n, &shards);
     let ok_ = freed > 0;
     Ok(Response::json(

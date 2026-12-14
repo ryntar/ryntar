@@ -2840,10 +2840,7 @@ impl Server {
                 .ok()
                 .and_then(|m| m.get(pid).and_then(|p| p.alias_filter.clone()));
             if let Some(f) = filter {
-                let query = body.get("query").cloned().unwrap_or_else(|| json!({"match_all": {}}));
-                if let Some(o) = body.as_object_mut() {
-                    o.insert("query".into(), json!({"bool": {"must": [query], "filter": [f]}}));
-                }
+                crate::index::filter_search(&mut body, &f);
             }
         }
         let pit = body.get("pit").cloned();
@@ -3157,11 +3154,7 @@ impl Server {
         })?;
         let keep_alive = parse_keep_alive(ka)?;
         let targets = self.targets(idx, req)?;
-        let alias_filter = {
-            let mut probe = json!({});
-            self.cat().apply_alias_filters(idx, &mut probe);
-            probe.pointer("/query/bool/filter/0").cloned()
-        };
+        let alias_filter = self.cat().alias_filter(idx);
         let id = util::new_id();
         let pit_id = scroll_id_encode(&id);
         let n = targets.len();
@@ -4840,6 +4833,102 @@ mod server_tests {
             call(&s, "POST", "/_search", &body).1["hits"]["total"]["value"],
             json!(1)
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The filter of an alias holds for a search without a body, for `knn` sections and for `global` aggregations,
+    /// and does not hide a data stream searched next to the alias.
+    #[test]
+    fn alias_filter_holds_for_every_part_of_a_search() {
+        let (s, dir) = server();
+        let m = r#"{"mappings":{"properties":{"k":{"type":"keyword"},"v":{"type":"dense_vector","dims":2,"similarity":"l2_norm"}}}}"#;
+        assert_eq!(call(&s, "PUT", "/af", m).0, 200);
+        for (id, k) in [("1", "x"), ("2", "y"), ("3", "x")] {
+            let d = format!(r#"{{"k":"{k}","v":[{id},0]}}"#);
+            assert_eq!(call(&s, "PUT", &format!("/af/_doc/{id}?refresh=true"), &d).0, 201);
+        }
+        call(&s, "PUT", "/af/_alias/fx", r#"{"filter":{"term":{"k":"x"}}}"#);
+        let t = r#"{"index_patterns":["dsx*"],"data_stream":{}}"#;
+        assert_eq!(call(&s, "PUT", "/_index_template/dsx", t).0, 200);
+        assert_eq!(
+            call(&s, "POST", "/dsx/_doc?refresh=true", r#"{"@timestamp":"2026-12-01"}"#).0,
+            201
+        );
+        assert_eq!(
+            call(&s, "GET", "/_cat/count/fx?format=json", "").1[0]["count"],
+            json!("2")
+        );
+        let pit = call(&s, "POST", "/fx/_pit?keep_alive=1m", "").1["id"].clone();
+        let ids = |r: &J| -> Vec<String> {
+            let l = r["hits"]["hits"].as_array().expect("hits");
+            l.iter().map(|h| h["_id"].as_str().unwrap().to_string()).collect()
+        };
+        assert_eq!(ids(&call(&s, "GET", "/fx/_search", "").1), ["1", "3"]);
+        assert_eq!(
+            call(&s, "GET", "/fx,dsx/_search", "").1["hits"]["total"]["value"],
+            json!(3)
+        );
+        for filter in [
+            J::Null,
+            json!({"exists": {"field": "k"}}),
+            json!([{"exists": {"field": "k"}}]),
+        ] {
+            let mut knn = json!({"field": "v", "query_vector": [2, 0], "k": 2, "num_candidates": 10});
+            if !filter.is_null() {
+                knn["filter"] = filter;
+            }
+            for knn in [knn.clone(), json!([knn])] {
+                let (st, r) = call(&s, "POST", "/fx/_search", &json!({"knn": knn}).to_string());
+                let mut got = ids(&r);
+                got.sort();
+                assert_eq!((st, got), (200, vec!["1".to_string(), "3".into()]), "{r}");
+                let r = call(
+                    &s,
+                    "POST",
+                    "/_search",
+                    &json!({"knn": knn, "pit": {"id": pit}}).to_string(),
+                )
+                .1;
+                assert_eq!(ids(&r).len(), 2, "{r}");
+                assert!(!ids(&r).contains(&"2".to_string()), "{r}");
+            }
+        }
+        let knn = json!({"field": "v", "query_vector": [2, 0], "k": 2, "num_candidates": 10});
+        for r in [
+            json!({"standard": {}}),
+            json!({"standard": {"query": {"match_all": {}}, "filter": {"exists": {"field": "k"}}}}),
+            json!({"knn": knn}),
+        ] {
+            for b in [json!({"retriever": r}), json!({"retriever": r, "pit": {"id": pit}})] {
+                let path = if b["pit"].is_null() { "/fx/_search" } else { "/_search" };
+                let (st, r) = call(&s, "POST", path, &b.to_string());
+                assert_eq!(st, 200, "{r}");
+                let mut got = ids(&r);
+                got.sort();
+                assert_eq!(got, ["1", "3"], "{b}");
+            }
+        }
+        // the key the filter travels under gives a client nothing
+        let own = json!({"size": 0, "aggs": {"g": {"global": {crate::aggs::SEEN_THROUGH: {"match_all": {}}}}}});
+        let r = call(&s, "POST", "/fx/_search", &own.to_string()).1;
+        assert_eq!(r["aggregations"]["g"]["doc_count"], json!(2), "{r}");
+        for sub in [json!({"t": {"terms": {"field": "k"}}}), json!({"t": {"top_hits": {}}})] {
+            let body = |pit: &J| {
+                let mut b =
+                    json!({"size": 0, "query": {"term": {"k": "none"}}, "aggs": {"g": {"global": {}, "aggs": sub}}});
+                if !pit.is_null() {
+                    b["pit"] = json!({"id": pit});
+                }
+                b.to_string()
+            };
+            for (path, p) in [("/fx/_search", &J::Null), ("/_search", &pit)] {
+                let (_, r) = call(&s, "POST", path, &body(p));
+                assert_eq!(r["aggregations"]["g"]["doc_count"], json!(2), "{r}");
+                assert!(!r.to_string().contains("\"y\""), "{r}");
+            }
+            let (_, r) = call(&s, "POST", "/af/_search", &body(&J::Null));
+            assert_eq!(r["aggregations"]["g"]["doc_count"], json!(3), "{r}");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

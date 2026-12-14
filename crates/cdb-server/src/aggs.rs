@@ -424,7 +424,8 @@ pub enum Kind {
     /// the other pipeline aggregations (see `pipeline`)
     Pipe(Arc<crate::pipeline::Pipe>),
     /// `global`: every document of the index, whatever the query
-    Global,
+    /// every document the search may see: all, or those of the filtered aliases it goes through
+    Global(Option<Q>),
     /// `nested`: the nested objects of a path of the documents (or enclosing objects) of the bucket
     Nested {
         path: String,
@@ -2088,7 +2089,7 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
             Some(s) => parse(s)?,
             None => vec![],
         };
-        if let Some(g) = subs.iter().find(|s| matches!(s.kind, Kind::Global)) {
+        if let Some(g) = subs.iter().find(|s| matches!(s.kind, Kind::Global(_))) {
             return Err(EsError::new(
                 400,
                 "aggregation_initialization_exception",
@@ -2115,12 +2116,13 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
             }
             kind = Some(match k.as_str() {
                 "global" => {
-                    if v.as_object().is_some_and(|o| !o.is_empty()) {
+                    let seen = v.get(SEEN_THROUGH).map(query::parse).transpose()?;
+                    if v.as_object().is_some_and(|o| o.keys().any(|k| k != SEEN_THROUGH)) {
                         return Err(EsError::parsing(format!(
                             "Unexpected token in [{name}]: [global] takes no parameters"
                         )));
                     }
-                    Kind::Global
+                    Kind::Global(seen)
                 }
                 "nested" => Kind::Nested {
                     path: v
@@ -3155,11 +3157,23 @@ fn new_state(d: &AggDef) -> St {
         Kind::MultiTerms { .. } => St::MTerms(CompMap::default(), 0, 0),
         Kind::Nums { op, .. } => St::Nums(op.start()),
         Kind::BucketScript { .. } | Kind::BucketSort { .. } | Kind::Pipe(_) => St::None,
-        Kind::Global => St::One(Box::new(Bucket {
+        Kind::Global(_) => St::One(Box::new(Bucket {
             count: 0,
             subs: d.subs.iter().map(new_state).collect(),
         })),
         Kind::X(x) => St::X(Box::new(ext::new_state(x, d))),
+    }
+}
+
+/// The parameter of `global` that carries the filters of the aliases the search goes through
+/// (`index::filter_search`).
+pub(crate) const SEEN_THROUGH: &str = "\u{1}alias_filter";
+
+/// The rows `global` collects.
+fn global_rows(d: &AggDef, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<RoaringBitmap> {
+    match &d.kind {
+        Kind::Global(Some(q)) => Ok(crate::exec::filter_docs(ctx, q, st)? & live_rows(st)),
+        _ => Ok(live_rows(st)),
     }
 }
 
@@ -4214,7 +4228,7 @@ fn collect_rare(
 ) -> EsResult<()> {
     let r = row as usize;
     match (&d.kind, s) {
-        (Kind::Global, St::One(b)) => {
+        (Kind::Global(_), St::One(b)) => {
             b.count += 1;
             for (i, sd) in d.subs.iter().enumerate() {
                 collect_one(sd, &mut p.subs[i], &mut b.subs[i], row, score, ctx, st)?;
@@ -5529,7 +5543,7 @@ impl ShardAggs {
         }
         let mut counted = Vec::with_capacity(self.defs.len());
         for d in &self.defs {
-            if matches!(d.kind, Kind::Global) {
+            if matches!(d.kind, Kind::Global(_)) {
                 return Ok(false);
             }
             let Some(p) = block::plan_root(d, ctx, st)? else {
@@ -5602,8 +5616,11 @@ impl ShardAggs {
         let mut live: Option<RoaringBitmap> = None;
         for (i, b) in plans.into_iter().enumerate() {
             if let Some(b) = b {
-                if matches!(self.defs[i].kind, Kind::Global) {
-                    let all = live.get_or_insert_with(|| live_rows(st));
+                if matches!(self.defs[i].kind, Kind::Global(_)) {
+                    let all = match &mut live {
+                        Some(l) => l,
+                        l => l.insert(global_rows(&self.defs[i], ctx, st)?),
+                    };
                     block::run_root(b, &self.defs[i], &mut self.states[i], ctx, st, all, None)?;
                     continue;
                 }
@@ -5622,9 +5639,12 @@ impl ShardAggs {
             if preps[i].idle {
                 continue;
             }
-            if matches!(d.kind, Kind::Global) {
+            if matches!(d.kind, Kind::Global(_)) {
                 // every live row of the segment, not only those the query matched
-                let all = live.get_or_insert_with(|| live_rows(st));
+                let all = match &mut live {
+                    Some(l) => l,
+                    l => l.insert(global_rows(&self.defs[i], ctx, st)?),
+                };
                 for row in all.iter() {
                     collect_one(d, &mut preps[i], &mut self.states[i], row, 0.0, ctx, st)?;
                 }
@@ -6838,7 +6858,7 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
             apply_pipelines(&d.subs, &mut out)?;
             json!({"doc_count_error_upper_bound": if error == u64::MAX { -1i64 } else { error as i64 }, "sum_other_doc_count": other, "buckets": out})
         }
-        (Kind::Missing { .. } | Kind::Filter(_) | Kind::Global | Kind::Nested { .. }, St::One(b))
+        (Kind::Missing { .. } | Kind::Filter(_) | Kind::Global(_) | Kind::Nested { .. }, St::One(b))
         | (Kind::ReverseNested { .. }, St::Rev(b, _)) => {
             let mut o = Map::new();
             o.insert("doc_count".into(), json!(b.count));

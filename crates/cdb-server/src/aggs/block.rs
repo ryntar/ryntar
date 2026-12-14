@@ -768,7 +768,7 @@ impl Keyer {
                 ),
                 single: false,
             })),
-            Kind::Global => Ok(Some(Keyer::All)),
+            Kind::Global(_) => Ok(Some(Keyer::All)),
             Kind::Missing {
                 field: name,
                 never: false,

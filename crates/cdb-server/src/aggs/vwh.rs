@@ -703,7 +703,7 @@ mod tests {
     fn agg() -> AggDef {
         AggDef {
             name: "h".into(),
-            kind: Kind::Global,
+            kind: Kind::Global(None),
             subs: Vec::new(),
             format: None,
             meta: None,
