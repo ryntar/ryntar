@@ -51,7 +51,10 @@ pub fn spawn(
             state: State::Running,
         },
     );
+    // the task has the permissions of who started it
+    let caller = crate::scope::current();
     let run = move || {
+        let _scope = crate::scope::enter(caller);
         // a panic of the operation must not leave the task running forever
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
             .unwrap_or_else(|_| Err(EsError::new(500, "exception", "the operation panicked")))

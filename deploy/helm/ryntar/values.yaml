@@ -54,7 +54,7 @@ clusterSecret:
   existingSecret: ""
 
 # Client authentication (optional). A Secret with the key `credentials`: one `name:role:secret` per line,
-# role is read | write | admin. Clients then use Basic auth or `Authorization: ApiKey base64(name:secret)`.
+# role is read | write | admin, or roles on indices (docs/security.md). Clients then use Basic auth or `Authorization: ApiKey base64(name:secret)`.
 auth:
   existingSecret: ""
 

@@ -63,9 +63,13 @@ A program that embeds the server sets `Config.tls`.
 
 Optional. Without credentials the client API is open — the same as Elasticsearch with security disabled.
 
-* `--auth-file` / `RYNTAR_AUTH_FILE`: one `name:role:secret` per line, `#` comments. Roles:
+* `--auth-file` / `RYNTAR_AUTH_FILE`: one `name:role:secret` per line, `#` comments. Roles, each includes the ones
+  before it:
+  * `none` — only to connect: `GET /`, for a credential with rights on some indices;
+  * `monitor` — the cluster as a whole, without documents: health, nodes, statistics, `_cluster/settings`;
   * `read` — search, get, counts, `_cat`, monitoring, scroll and point-in-time handling;
-  * `write` — `read` plus document writes (index, bulk, update, delete, by-query, refresh);
+  * `write` — `read` plus document writes (index, bulk, update, delete, by-query, refresh); a write may create its
+    index;
   * `admin` — everything: index and alias management, mappings, settings, snapshots, cluster APIs.
 * `RYNTAR_PASSWORD` (or `RYNTAR_PASSWORD_FILE`): password of the built-in `elastic` user with the `admin` role,
   the same convention as the Elasticsearch image.
@@ -75,8 +79,52 @@ Clients authenticate the way Elasticsearch clients do: `Authorization: Basic bas
 Missing or wrong credentials give 401 `security_exception` with `WWW-Authenticate`; a role that does not cover
 the request gives 403. An endpoint the server does not classify requires `admin`.
 
+### Roles on some indices
+
+The role field may hold several parts separated by `;`. A part `role` holds everywhere (at most one; none means
+`none`), a part `role=pattern,pattern` on the names that match (`*` any characters, `?` one; `read`, `write` and
+`admin` only). A name gets the strongest of the roles that match it.
+
+```
+shop:write=orders-*,customers;read=catalog:...
+reports:monitor;read=*-public:...
+dashboard:read;write=dashboard-state:...
+```
+
+Files with one role per line mean what they meant. Servers before this version refuse a line with index roles.
+
+A program that embeds the server writes `Credential::new(name, secret, Role::None).on(Role::Read, ["catalog"])`. The
+`Database` of a request has the permissions of its client. A route needs its role everywhere, so for clients with
+index roles register it with `Role::None` and let the database decide.
+
+What a credential without its role everywhere may do, as in Elasticsearch:
+
+* **Names are checked as they are written.** A permission on an alias gives the documents its filter shows, not the
+  index behind it; one on an index does not cover an alias by another name. Backing indices of a data stream follow
+  the name of the stream.
+* **Wildcards, `_all` and no index** mean the permitted names they match, and nothing is no error. A name without
+  permission is answered with 403 `security_exception`, whether or not it exists; with `ignore_unavailable=true` it is
+  left out.
+* **Names in bodies** are checked the same way: `_msearch`, `_mget`, `_reindex`, the actions of `_aliases`, aliases of
+  a new index, `terms` lookup, `more_like_this`, `percolate`, `indexed_shape`, ES|QL, SQL, EQL. In `_bulk` each item is
+  checked by the index it goes to after the pipelines, and refused alone.
+* `_cat/indices`, `_cat/shards`, `_stats`, `_mapping`, `_resolve/index`, `_data_stream`, `_alias` and the like list
+  permitted names only.
+* **Scrolls and points in time** belong to the credential that opened them, for every credential: another one gets 404.
+  In a cluster, where the id holds the context, it carries a mark made with the cluster secret.
+* **What is not about single indices** needs its role everywhere: templates, pipelines, stored scripts, lifecycle
+  policies, tasks, snapshots and restore (a snapshot holds the indices of everyone), `_cluster/state`. Health, nodes
+  and statistics need `monitor`.
+* An endpoint the server does not classify is refused; a test fails when the router has one that is not classified.
+
+Differences from Elasticsearch: the roles are fixed sets instead of single privileges (`read` includes the metadata and
+statistics of an index, which are `view_index_metadata` and `monitor` there); there is no security by field or document
+(use an alias with a filter) and no API to manage users.
+
+### Open endpoints
+
 `GET /_health/live` and `GET /_health/ready` are always open — they carry no data and are what the Kubernetes
-probes use. `/_prometheus/metrics` requires the `read` role when credentials are configured.
+probes use. `/_prometheus/metrics` requires the `monitor` role when credentials are configured (it names all indices).
 
 ## Files named in analysis settings
 

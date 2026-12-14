@@ -1,0 +1,1079 @@
+//! Permissions by index: what a credential that does not have its role everywhere may reach.
+//!
+//! Such a credential ([`Credential::limited`]) has a role outside of indices (`none` or `monitor`, or a role that
+//! holds everywhere) and roles on names that match its patterns. Everything rests on one place, [`gate`]: every
+//! request passes it on its way to the router, those the server makes to itself (the searches of by-query
+//! operations, the documents of `_mget`, a `terms` lookup) included. It
+//!
+//! * finds the endpoint in [`place`]; what is not in the table is refused, so a new endpoint is closed until it is
+//!   classified (a test compares the table with the router);
+//! * checks the names in the path as they are written: an alias is permitted by its own name, not by the names of its
+//!   indices, and the backing indices of a data stream by the name of the stream;
+//! * replaces wildcards, `_all` and a missing index by the permitted names they match, as Elasticsearch does, so what
+//!   runs afterwards never sees a name the client may not use.
+//!
+//! Names in bodies that do not become a request of their own (the headers of `_msearch`, the items of `_bulk`, `FROM`
+//! of ES|QL and SQL) are checked where they are read, with [`narrow`] and [`check`].
+//!
+//! The caller is kept per thread for the time of the request. Work handed to another thread has no caller there, so
+//! names are checked before it is handed over.
+use crate::api::Server;
+use crate::auth::{required_role, Credential, Role};
+use crate::error::{EsError, EsResult};
+use crate::http::Request;
+use crate::index::Catalog;
+use crate::util;
+use serde_json::Value as J;
+use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
+
+thread_local! {
+    static CALLER: Cell<Option<&'static Credential>> = const { Cell::new(None) };
+    /// names the server itself uses on behalf of the caller (see [`with_names`])
+    static OWN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Puts the previous caller back when the request is done.
+pub(crate) struct Entered(Option<&'static Credential>);
+
+impl Drop for Entered {
+    fn drop(&mut self) {
+        CALLER.with(|c| c.set(self.0));
+    }
+}
+
+/// The requests of this thread are those of `caller` until the guard is dropped.
+pub(crate) fn enter(caller: Option<&'static Credential>) -> Entered {
+    Entered(CALLER.with(|c| c.replace(caller)))
+}
+
+/// The name scroll and point-in-time contexts are bound to: `None` without authentication.
+pub(crate) fn caller() -> Option<&'static str> {
+    CALLER.with(Cell::get).map(|c| c.name.as_str())
+}
+
+/// The caller, for a thread that works on.
+pub(crate) fn current() -> Option<&'static Credential> {
+    CALLER.with(Cell::get)
+}
+
+/// A scroll or point-in-time id of a cluster, which holds the context itself: marked as given to the caller.
+pub(crate) fn seal(id: String) -> String {
+    match caller() {
+        Some(name) => format!("{id}.{}", crate::auth::seal(name, &id)),
+        None => id,
+    }
+}
+
+/// An id made by [`seal`] without its mark; `None` if it was given to another client, or is not marked and the caller
+/// may not reach every index (it could be made up).
+pub(crate) fn unseal(id: &str) -> Option<&str> {
+    let Some(cred) = current() else {
+        return Some(id.split_once('.').map_or(id, |(i, _)| i));
+    };
+    match id.split_once('.') {
+        Some((i, mark)) => crate::auth::sealed(&cred.name, i, mark).then_some(i),
+        // (opened before the upgrade that brought the marks)
+        None => (cred.role >= Role::Read).then_some(id),
+    }
+}
+
+/// The caller, when it has not the same role everywhere.
+fn limited() -> Option<&'static Credential> {
+    CALLER.with(Cell::get).filter(|c| c.limited())
+}
+
+pub(crate) fn is_limited() -> bool {
+    limited().is_some()
+}
+
+/// Runs `work` with `names` permitted besides those of the caller: indices an expression that was checked leads to,
+/// which the server then addresses by their own names.
+pub(crate) fn with_names<T>(names: impl IntoIterator<Item = String>, work: impl FnOnce() -> T) -> T {
+    struct Back(usize);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            OWN.with(|o| o.borrow_mut().truncate(self.0));
+        }
+    }
+    if limited().is_none() {
+        return work();
+    }
+    let _back = OWN.with(|o| {
+        let mut o = o.borrow_mut();
+        let len = o.len();
+        o.extend(names);
+        Back(len)
+    });
+    work()
+}
+
+/// What an index expression of a request may name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Names {
+    /// Indices, aliases and data streams, with wildcards.
+    Any,
+    /// The same, for an endpoint that matches the names itself instead of resolving the expression.
+    Listed,
+    /// Exactly one name: a wildcard in it is not expanded.
+    One,
+    /// Indices only (their deletion).
+    Indices,
+    Aliases,
+    Streams,
+}
+
+/// Where the names of an endpoint are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Place {
+    /// Nothing that belongs to an index or to the cluster's state.
+    Open,
+    /// Not about single indices: needs this role everywhere.
+    Cluster(Role),
+    /// Names in these segments of the path.
+    Path(&'static [(usize, Names)]),
+    /// None in the path, which means all indices: they go in as this segment.
+    Insert(usize, Names),
+    /// In the body, or in a context the client opened: checked by the handler.
+    Handler,
+    /// The actions of `POST /_aliases`.
+    AliasActions,
+    /// The creation of an index, whose body may name aliases.
+    Create,
+    /// Aliases are listed: the handler leaves out those the caller may not see.
+    AliasList,
+}
+
+/// The classification of every endpoint of the router. `None`: not known, refused.
+pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
+    use Names::*;
+    use Place::*;
+    const FIRST: Place = Path(&[(0, Any)]);
+    const FIRST_ONE: Place = Path(&[(0, One)]);
+    let monitor = Cluster(if matches!(method, "GET" | "HEAD") {
+        Role::Monitor
+    } else {
+        Role::Admin
+    });
+    // the role the whole cluster needs for it; a limited credential rarely has it
+    let cluster = Cluster(required_role(method, parts));
+    Some(match parts {
+        [] => Open,
+        // ---- the cluster
+        ["_cluster", "health", ..] => Cluster(Role::Monitor),
+        ["_cluster", "state", ..] => cluster,
+        ["_cluster", "settings" | "stats" | "pending_tasks" | "allocation", ..] => monitor,
+        ["_nodes", ..] | ["_license"] | ["_xpack"] => monitor,
+        ["_tasks", ..] | ["_scripts", ..] | ["_ingest", ..] | ["_snapshot" | "_slm", ..] => cluster,
+        ["_index_template" | "_component_template" | "_template", ..] => cluster,
+        ["_ilm", "policy" | "status" | "start" | "stop", ..] => cluster,
+        ["_analyze"] => Cluster(Role::Monitor),
+        // ---- lists
+        ["_cat", "indices" | "count" | "shards" | "segments" | "recovery"] => Insert(2, Any),
+        ["_cat", "indices" | "count" | "shards" | "segments" | "recovery", _] => Path(&[(2, Any)]),
+        ["_cat", "aliases", ..] => AliasList,
+        ["_cat", "snapshots" | "repositories" | "tasks" | "templates" | "component_templates", ..] => cluster,
+        ["_cat", ..] => monitor,
+        ["_resolve", "index", _] => Path(&[(2, Listed)]),
+        ["_alias" | "_aliases"] if method == "GET" => AliasList,
+        ["_alias", _] if matches!(method, "GET" | "HEAD") => AliasList,
+        ["_aliases"] => AliasActions,
+        ["_data_stream"] => Insert(1, Streams),
+        ["_data_stream", _] if method == "PUT" => Path(&[(1, One)]),
+        ["_data_stream", _] => Path(&[(1, Streams)]),
+        ["_ilm", "move", _] => Path(&[(2, One)]),
+        // ---- names in the body or in a context
+        ["_bulk" | "_msearch" | "_mget" | "_reindex" | "_query" | "_sql" | "_pit"] | ["_sql", _] => Handler,
+        ["_search", "scroll"] | ["_search", "scroll", _] => Handler,
+        // ---- all indices
+        ["_search" | "_count" | "_refresh" | "_flush" | "_forcemerge" | "_field_caps" | "_search_shards"] => {
+            Insert(0, Any)
+        }
+        ["_stats" | "_segments" | "_recovery" | "_mapping" | "_settings"] => Insert(0, Any),
+        ["_stats", _] | ["_cache", "clear"] | ["_validate", "query"] | ["_mapping", "field", _] => Insert(0, Any),
+        // ---- one expression in front (a name does not start with `_`)
+        [first, ..] if first.starts_with('_') && *first != "_all" => return None,
+        [_] => match method {
+            "PUT" => Create,
+            "DELETE" => Path(&[(0, Indices)]),
+            "GET" | "HEAD" => FIRST,
+            _ => return None,
+        },
+        // (the index in the path is the one of lines without their own)
+        [_, "_bulk" | "_msearch" | "_mget"] => Handler,
+        [_, "_search" | "_count" | "_refresh" | "_flush" | "_forcemerge" | "_field_caps" | "_search_shards"] => FIRST,
+        [_, "_stats" | "_segments" | "_recovery" | "_mapping" | "_settings" | "_pit" | "_analyze"] => FIRST,
+        [_, "_stats", _] | [_, "_cache", "clear"] | [_, "_validate", "query"] | [_, "_mapping", "field", _] => FIRST,
+        [_, "_terms_enum"] | [_, "_eql", "search"] | [_, "_ilm", "explain" | "retry" | "remove"] => FIRST,
+        [_, "_delete_by_query" | "_update_by_query"] | [_, "_block", _] | [_, "_ryntar", "termstats"] => FIRST,
+        [_, "_doc"] | [_, "_doc" | "_create" | "_update" | "_source" | "_explain", _] => FIRST_ONE,
+        [_, "_doc", _, "_update"] | [_, "_termvectors"] | [_, "_termvectors", _] => FIRST_ONE,
+        [_, "_rollover"] => FIRST_ONE,
+        [_, "_rollover", _] => Path(&[(0, One), (2, One)]),
+        [_, "_alias"] | [_, "_alias", _] if method == "GET" => FIRST,
+        [_, "_alias" | "_aliases", _] if method == "DELETE" => Path(&[(0, Any), (2, Aliases)]),
+        [_, "_alias" | "_aliases", _] => Path(&[(0, Any), (2, One)]),
+        _ => return None,
+    })
+}
+
+/// Whether `cred` has `need` on the index, alias or data stream `name`.
+fn permitted(cat: &Catalog, cred: &Credential, need: Role, name: &str) -> bool {
+    if cred.role_on(name) >= need || OWN.with(|o| o.borrow().iter().any(|n| n == name)) {
+        return true;
+    }
+    // a backing index follows its data stream
+    name.starts_with(".ds-")
+        && cat.meta.get("data_streams").into_iter().flatten().any(|(stream, ds)| {
+            cred.role_on(stream) >= need
+                && ds["indices"]
+                    .as_array()
+                    .is_some_and(|l| l.iter().any(|i| i.as_str() == Some(name)))
+        })
+}
+
+/// The request of `cred` is refused: the text of Elasticsearch.
+fn denied(cred: &Credential, action: (&str, &str), names: &[&str]) -> EsError {
+    let (action, privileges) = action;
+    let mut reason = format!(
+        "action [{action}] is unauthorized for user [{}] with effective roles [{}]",
+        cred.name,
+        cred.roles_text()
+    );
+    if names.is_empty() {
+        reason.push_str(&format!(
+            ", this action is granted by the cluster privileges [{privileges}]"
+        ));
+    } else {
+        reason.push_str(&format!(
+            " on indices [{}], this action is granted by the index privileges [{privileges}]",
+            names.join(",")
+        ));
+    }
+    EsError::new(403, "security_exception", reason)
+}
+
+/// The action Elasticsearch knows the endpoint by, and the privileges that grant it.
+fn action(method: &str, parts: &[&str]) -> (&'static str, &'static str) {
+    const READ: &str = "read,all";
+    const VIEW: &str = "view_index_metadata,manage,all";
+    const MONITOR: &str = "monitor,manage,all";
+    const MANAGE: &str = "manage,all";
+    const INDEX: &str = "create_doc,create,index,write,all";
+    const MAINTAIN: &str = "maintenance,manage,all";
+    let endpoint = parts.iter().copied().find(|p| p.starts_with('_') && *p != "_all");
+    let get = matches!(method, "GET" | "HEAD");
+    match endpoint {
+        None => match method {
+            "PUT" => ("indices:admin/create", "create_index,manage,all"),
+            "DELETE" => ("indices:admin/delete", "delete_index,manage,all"),
+            _ => ("indices:admin/get", VIEW),
+        },
+        Some(e) => match e {
+            "_search" | "_count" | "_msearch" | "_eql" | "_sql" => ("indices:data/read/search", READ),
+            "_query" => ("indices:data/read/esql", READ),
+            "_pit" => ("indices:data/read/open_point_in_time", READ),
+            "_mget" | "_source" => ("indices:data/read/get", READ),
+            "_doc" | "_create" if get => ("indices:data/read/get", READ),
+            "_doc" if method == "DELETE" => ("indices:data/write/delete", "delete,write,all"),
+            "_doc" | "_create" => ("indices:data/write/index", INDEX),
+            "_update" => ("indices:data/write/update", "index,write,all"),
+            "_bulk" | "_reindex" => ("indices:data/write/bulk[s]", "create_doc,create,delete,index,write,all"),
+            "_delete_by_query" => ("indices:data/write/delete/byquery", "delete,write,all"),
+            "_update_by_query" => ("indices:data/write/update/byquery", "index,write,all"),
+            "_explain" => ("indices:data/read/explain", READ),
+            "_termvectors" => ("indices:data/read/termvectors", READ),
+            "_field_caps" => ("indices:data/read/field_caps", "view_index_metadata,read,manage,all"),
+            "_terms_enum" => ("indices:data/read/terms_enum", READ),
+            "_validate" => ("indices:admin/validate/query", VIEW),
+            "_search_shards" => ("indices:admin/search/search_shards", VIEW),
+            "_refresh" => ("indices:admin/refresh", MAINTAIN),
+            "_flush" => ("indices:admin/flush", MAINTAIN),
+            "_forcemerge" => ("indices:admin/forcemerge", MAINTAIN),
+            "_cache" => ("indices:admin/cache/clear", MAINTAIN),
+            "_mapping" if get => ("indices:admin/mappings/get", VIEW),
+            "_mapping" => ("indices:admin/mapping/put", MANAGE),
+            "_settings" if get => ("indices:monitor/settings/get", "monitor,view_index_metadata,manage,all"),
+            "_settings" => ("indices:admin/settings/update", MANAGE),
+            "_alias" | "_aliases" if get => ("indices:admin/aliases/get", VIEW),
+            "_alias" | "_aliases" => ("indices:admin/aliases", MANAGE),
+            "_analyze" => ("indices:admin/analyze", MANAGE),
+            "_block" => ("indices:admin/block/add", MANAGE),
+            "_rollover" => ("indices:admin/rollover", MANAGE),
+            "_resolve" => ("indices:admin/resolve/index", VIEW),
+            "_data_stream" if get => ("indices:admin/data_stream/get", VIEW),
+            "_data_stream" if method == "DELETE" => ("indices:admin/data_stream/delete", "delete_index,manage,all"),
+            "_data_stream" => ("indices:admin/data_stream/create", "create_index,manage,all"),
+            "_segments" => ("indices:monitor/segments", MONITOR),
+            "_recovery" => ("indices:monitor/recovery", MONITOR),
+            "_stats" | "_cat" => ("indices:monitor/stats", MONITOR),
+            "_ilm" if get => ("indices:admin/ilm/explain", VIEW),
+            "_ilm" => ("indices:admin/ilm/manage", MANAGE),
+            "_cluster" if parts.get(1) == Some(&"health") => ("cluster:monitor/health", MONITOR),
+            "_cluster" if parts.get(1) == Some(&"state") => ("cluster:monitor/state", MONITOR),
+            "_cluster" if get => ("cluster:monitor/stats", MONITOR),
+            "_nodes" => ("cluster:monitor/nodes/info", MONITOR),
+            "_tasks" => ("cluster:monitor/tasks/lists", MONITOR),
+            "_snapshot" | "_slm" if get => (
+                "cluster:admin/snapshot/get",
+                "monitor_snapshot,create_snapshot,manage,all",
+            ),
+            "_snapshot" | "_slm" => ("cluster:admin/snapshot", "create_snapshot,manage,all"),
+            "_ingest" if get => (
+                "cluster:admin/ingest/pipeline/get",
+                "read_pipeline,manage_ingest_pipelines,manage,all",
+            ),
+            "_ingest" => (
+                "cluster:admin/ingest/pipeline/put",
+                "manage_ingest_pipelines,manage,all",
+            ),
+            "_index_template" | "_component_template" | "_template" if get => {
+                ("indices:admin/index_template/get", MONITOR)
+            }
+            "_index_template" | "_component_template" | "_template" => {
+                ("indices:admin/index_template/put", "manage_index_templates,manage,all")
+            }
+            _ if get => ("cluster:monitor", MONITOR),
+            _ => ("cluster:admin", "manage,all"),
+        },
+    }
+}
+
+/// An expression that finds nothing and is not an error: for one that is resolved, and for one the endpoint matches
+/// against names itself (no name starts with `-`).
+fn nothing(names: Names) -> &'static str {
+    match names {
+        Names::Listed | Names::Aliases | Names::Streams => "-*",
+        _ => "*,-*",
+    }
+}
+
+/// `expr` with its wildcards replaced by the permitted names; a name without permission is an error, or left out
+/// with `ignore_unavailable`.
+fn expand(
+    cat: &Catalog,
+    cred: &Credential,
+    need: Role,
+    act: (&str, &str),
+    expr: &str,
+    names: Names,
+    lenient: bool,
+) -> EsResult<String> {
+    let ok = |n: &str| permitted(cat, cred, need, n);
+    if names == Names::One {
+        // (what looks like a list or a wildcard would match a pattern as text and then be read as several names)
+        return if ok(expr) && !expr.contains([',', '*', '?']) && !expr.starts_with('-') && expr != "_all" {
+            Ok(expr.to_string())
+        } else {
+            Err(denied(cred, act, &[expr]))
+        };
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut refused: Vec<&str> = Vec::new();
+    let add = |n: &str, out: &mut Vec<String>| {
+        if !out.iter().any(|o| o == n) {
+            out.push(n.to_string());
+        }
+    };
+    let expr = if expr.trim().is_empty() { "*" } else { expr };
+    let mut any = false;
+    for part in expr.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        if part.starts_with('-') {
+            // an exclusion takes names away only: it stays, for what is left to the resolver
+            out.push(part.to_string());
+            continue;
+        }
+        let part = if part == "_all" { "*" } else { part };
+        if !part.contains(['*', '?']) {
+            if ok(part) {
+                add(part, &mut out);
+                any = true;
+            } else if !lenient {
+                refused.push(part);
+            }
+            continue;
+        }
+        if matches!(names, Names::Any | Names::Listed | Names::Indices) {
+            for n in cat.indices.keys() {
+                if !n.starts_with('.') && util::wildcard(part, n) && ok(n) {
+                    add(n, &mut out);
+                    any = true;
+                }
+            }
+        }
+        if matches!(names, Names::Any | Names::Listed | Names::Aliases) {
+            for n in cat.aliases.keys() {
+                if util::wildcard(part, n) && ok(n) {
+                    add(n, &mut out);
+                    any = true;
+                }
+            }
+        }
+        if matches!(names, Names::Any | Names::Listed | Names::Streams) {
+            for n in cat.meta.get("data_streams").into_iter().flat_map(|d| d.keys()) {
+                if util::wildcard(part, n) && ok(n) {
+                    add(n, &mut out);
+                    any = true;
+                }
+            }
+        }
+    }
+    if !refused.is_empty() {
+        return Err(denied(cred, act, &refused));
+    }
+    Ok(if any { out.join(",") } else { nothing(names).into() })
+}
+
+/// The index expression `expr` (`None`: all indices) as the caller may read it.
+pub(crate) fn narrow<'a>(
+    srv: &Server,
+    method: &str,
+    endpoint: &str,
+    expr: Option<&'a str>,
+) -> EsResult<Option<Cow<'a, str>>> {
+    let Some(cred) = limited().filter(|c| c.role < Role::Read) else {
+        return Ok(expr.map(Cow::Borrowed));
+    };
+    let act = action(method, &[endpoint]);
+    let e = expand(
+        &srv.cat(),
+        cred,
+        Role::Read,
+        act,
+        expr.unwrap_or("_all"),
+        Names::Any,
+        false,
+    )?;
+    Ok(Some(Cow::Owned(e)))
+}
+
+/// A write of a document to `name`, where it goes to after the pipelines.
+pub(crate) fn check_write(srv: &Server, name: &str) -> EsResult<()> {
+    match limited() {
+        Some(c) if !permitted(&srv.cat(), c, Role::Write, name) => Err(denied(c, action("POST", &["_bulk"]), &[name])),
+        _ => Ok(()),
+    }
+}
+
+/// Whether the caller may know of the index, alias or data stream `name`.
+pub(crate) fn visible(cat: &Catalog, name: &str) -> bool {
+    limited().is_none_or(|c| permitted(cat, c, Role::Read, name))
+}
+
+/// Checks a request of a limited caller and returns it with the names it may use; `None`: it may run as it is.
+#[inline]
+pub(crate) fn gate(srv: &Server, req: &Request) -> EsResult<Option<Request>> {
+    match limited() {
+        None => Ok(None),
+        Some(cred) => gate_of(srv, cred, req),
+    }
+}
+
+fn gate_of(srv: &Server, cred: &Credential, req: &Request) -> EsResult<Option<Request>> {
+    let segments = req.segments();
+    let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
+    let method = req.method.as_str();
+    let need = required_role(method, &parts);
+    let act = action(method, &parts);
+    if parts.first() == Some(&"_internal") {
+        return Err(denied(cred, ("internal:transport", "none"), &[]));
+    }
+    if cred.role >= need {
+        return Ok(None);
+    }
+    let Some(place) = place(method, &parts) else {
+        return Err(denied(cred, act, &[]));
+    };
+    let lenient = req.flag("ignore_unavailable");
+    let rebuilt = |segments: &[String]| {
+        let mut r = req.clone();
+        r.path = segments
+            .iter()
+            .fold(String::new(), |p, s| p + "/" + &util::url_encode(s));
+        r
+    };
+    match place {
+        Place::Open | Place::Handler | Place::AliasList => Ok(None),
+        Place::Cluster(role) if cred.role >= role => Ok(None),
+        Place::Cluster(_) => Err(denied(cred, act, &[])),
+        Place::Insert(..) if parts == ["_search"] && searches_pit(req) => Ok(None),
+        Place::Insert(at, names) => {
+            let e = expand(&srv.cat(), cred, need, act, "_all", names, lenient)?;
+            let mut s = segments.clone();
+            s.insert(at.min(s.len()), e);
+            Ok(Some(rebuilt(&s)))
+        }
+        Place::Path(list) => {
+            let mut s = segments.clone();
+            for &(at, names) in list {
+                if names == Names::Indices {
+                    // the names put in would hide the wildcard from this check
+                    util::check_destructive(&segments[at])?;
+                }
+                s[at] = expand(&srv.cat(), cred, need, act, &segments[at], names, lenient)?;
+            }
+            Ok(Some(rebuilt(&s)))
+        }
+        Place::Create => {
+            let body: J = serde_json::from_slice(&req.body).unwrap_or(J::Null);
+            let aliases = body.get("aliases").and_then(|a| a.as_object());
+            let cat = srv.cat();
+            for n in std::iter::once(parts[0]).chain(aliases.into_iter().flat_map(|a| a.keys().map(String::as_str))) {
+                expand(&cat, cred, need, act, n, Names::One, false)?;
+            }
+            Ok(None)
+        }
+        Place::AliasActions => {
+            let mut body = crate::api::body_json(req)?;
+            for a in body
+                .get_mut("actions")
+                .and_then(|a| a.as_array_mut())
+                .into_iter()
+                .flatten()
+            {
+                for (kind, p) in a.as_object_mut().into_iter().flatten() {
+                    let adds = kind == "add";
+                    // the indices of the action, for a wildcard among its aliases
+                    let mut of: Vec<String> = Vec::new();
+                    for e in ["index", "indices"].iter().filter_map(|k| p.get(*k)).flat_map(strings) {
+                        let cat = srv.cat();
+                        let e = expand(&cat, cred, need, act, &e, Names::Any, false)?;
+                        of.extend(cat.resolve(&e, true).into_iter().flatten().map(|i| i.name.clone()));
+                    }
+                    for (k, v) in p.as_object_mut().into_iter().flatten() {
+                        let names = match k.as_str() {
+                            "index" | "indices" if kind == "remove_index" => Names::Indices,
+                            "index" | "indices" => Names::Any,
+                            "alias" | "aliases" if adds => Names::One,
+                            "alias" | "aliases" => Names::Aliases,
+                            _ => continue,
+                        };
+                        let given = strings(v);
+                        let mut out = Vec::new();
+                        for g in &given {
+                            if names == Names::Indices {
+                                util::check_destructive(g)?;
+                            }
+                            let e = expand(&srv.cat(), cred, need, act, g, names, false)?;
+                            if names == Names::Aliases {
+                                // (one alias an entry, and each must be there: those of other indices are left out)
+                                let cat = srv.cat();
+                                let there = |a: &str| {
+                                    !g.contains(['*', '?'])
+                                        || cat.aliases.get(a).is_some_and(|m| of.iter().any(|i| m.contains_key(i)))
+                                };
+                                let l: Vec<J> = e.split(',').filter(|a| there(a)).map(J::from).collect();
+                                out.extend(if l.is_empty() { vec![J::from(nothing(names))] } else { l });
+                            } else {
+                                out.push(J::String(e));
+                            }
+                        }
+                        *v = J::Array(out);
+                    }
+                }
+            }
+            let mut r = req.clone();
+            r.body = util::to_json_bytes(&body);
+            Ok(Some(r))
+        }
+    }
+}
+
+/// A name or a list of names.
+fn strings(v: &J) -> Vec<String> {
+    match v {
+        J::String(s) => vec![s.clone()],
+        J::Array(l) => l.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
+        _ => vec![],
+    }
+}
+
+/// Whether the body of a search names a point in time, whose indices were checked when it was opened.
+fn searches_pit(req: &Request) -> bool {
+    serde_json::from_slice::<J>(&req.body).is_ok_and(|b| b.get("pit").is_some_and(|p| p.is_object()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn cred(c: Credential) -> Option<&'static Credential> {
+        Some(Box::leak(Box::new(c)))
+    }
+
+    fn text(s: &Server, who: Option<&'static Credential>, line: &str, body: &str) -> (u16, String) {
+        let _scope = enter(who);
+        let (method, target) = line.split_once(' ').unwrap();
+        let (path, query) = crate::http::parse_target(target);
+        let r = s.handle(&Request {
+            method: method.into(),
+            path,
+            query,
+            headers: vec![],
+            body: body.as_bytes().to_vec(),
+        });
+        (r.status, String::from_utf8_lossy(&r.body).into_owned())
+    }
+
+    fn call(s: &Server, who: Option<&'static Credential>, line: &str, body: &str) -> (u16, J) {
+        let (st, t) = text(s, who, line, body);
+        (st, serde_json::from_str(&t).unwrap_or(J::Null))
+    }
+
+    fn good(s: &Server, who: Option<&'static Credential>, line: &str, body: &str) -> J {
+        let (st, v) = call(s, who, line, body);
+        assert!(st < 300, "{line}: {st} {v}");
+        v
+    }
+
+    fn refused(s: &Server, who: Option<&'static Credential>, line: &str, body: &str) {
+        let (st, v) = call(s, who, line, body);
+        assert_eq!(
+            (st, &v["error"]["type"]),
+            (403, &json!("security_exception")),
+            "{line}: {v}"
+        );
+    }
+
+    /// `open1`, `open2` (with the percolator field `q`), `secret` with a document the readers of `open*` must not
+    /// see; the aliases `openalias` (a filter on `secret`) and `hiddenalias` (on `open1`); the data stream `secretds`.
+    fn seeded() -> Server {
+        let s = crate::oracle::server();
+        let m = r#"{"settings":{"number_of_shards":1},"mappings":{"properties":{"k":{"type":"keyword"},"t":{"type":"text"},"q":{"type":"percolator"},"n":{"type":"long"}}}}"#;
+        for i in ["open1", "open2", "secret"] {
+            good(&s, None, &format!("PUT /{i}"), m);
+        }
+        let docs = concat!(
+            "{\"index\":{\"_index\":\"open1\",\"_id\":\"1\"}}\n{\"k\":\"a\",\"t\":\"plain words\",\"n\":1}\n",
+            "{\"index\":{\"_index\":\"open2\",\"_id\":\"1\"}}\n{\"k\":\"b\",\"t\":\"plain words\",\"n\":2,\"q\":{\"match\":{\"t\":\"words\"}}}\n",
+            "{\"index\":{\"_index\":\"secret\",\"_id\":\"1\"}}\n{\"k\":\"TOPSECRET\",\"t\":\"TOPSECRET words\",\"n\":77001}\n",
+            "{\"index\":{\"_index\":\"secret\",\"_id\":\"2\"}}\n{\"k\":\"shared\",\"t\":\"plain words\",\"n\":3}\n",
+        );
+        assert_eq!(good(&s, None, "POST /_bulk?refresh=true", docs)["errors"], json!(false));
+        let a = r#"{"actions":[{"add":{"index":"secret","alias":"openalias","filter":{"term":{"k":"shared"}}}},{"add":{"index":"open1","alias":"hiddenalias"}}]}"#;
+        good(&s, None, "POST /_aliases", a);
+        good(
+            &s,
+            None,
+            "PUT /_index_template/t",
+            r#"{"index_patterns":["secretds*","opends*"],"data_stream":{}}"#,
+        );
+        for d in ["secretds", "opends"] {
+            good(&s, None, &format!("PUT /_data_stream/{d}"), "");
+        }
+        s
+    }
+
+    fn reader() -> Option<&'static Credential> {
+        cred(Credential::new("r", "x", Role::None).on(Role::Read, ["open*"]))
+    }
+
+    fn names(v: &J) -> Vec<String> {
+        let mut n: Vec<String> = v["hits"]["hits"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|h| format!("{}/{}", h["_index"].as_str().unwrap(), h["_id"].as_str().unwrap()))
+            .collect();
+        n.sort();
+        n
+    }
+
+    #[test]
+    fn wildcards_give_the_permitted_names() {
+        let (s, r) = (seeded(), reader());
+        let all = vec!["open1/1", "open2/1", "secret/2"];
+        for p in [
+            "/_search",
+            "/_all/_search",
+            "/*/_search",
+            "/*,-x*/_search",
+            "/open*/_search",
+            "/open1,op*/_search",
+        ] {
+            assert_eq!(names(&good(&s, r, &format!("GET {p}"), "")), all, "{p}");
+        }
+        assert_eq!(
+            names(&good(&s, r, "GET /*,-secret/_search", "")),
+            ["open1/1", "open2/1"]
+        );
+        assert_eq!(names(&good(&s, r, "GET /secret*/_search", "")), [""; 0]);
+        assert_eq!(good(&s, r, "GET /_count", "")["count"], json!(3));
+        assert_eq!(call(&s, r, "GET /secret*/_search?allow_no_indices=false", "").0, 404);
+        // a name without permission is an error, or left out
+        refused(&s, r, "GET /secret/_search", "");
+        refused(&s, r, "GET /open1,secret/_search", "");
+        refused(&s, r, "GET /nothere/_search", "");
+        assert_eq!(call(&s, r, "GET /opennothere/_search", "").0, 404);
+        let l = good(&s, r, "GET /open1,secret/_search?ignore_unavailable=true", "");
+        assert_eq!(names(&l), ["open1/1"]);
+        // the text of the error
+        let (_, v) = call(&s, r, "GET /open1,secret,x/_search", "");
+        assert_eq!(
+            v["error"]["reason"],
+            json!("action [indices:data/read/search] is unauthorized for user [r] with effective roles [read=open*] on indices [secret,x], this action is granted by the index privileges [read,all]")
+        );
+        let i = good(&s, r, "GET /_mapping", "");
+        assert_eq!(
+            i.as_object().unwrap().keys().filter(|k| !k.starts_with(".ds-")).count(),
+            3,
+            "{i}"
+        );
+    }
+
+    /// Nothing of `secret` that the alias does not show is in any answer to a reader of `open*`, whatever way it asks.
+    #[test]
+    fn no_request_shows_what_is_not_permitted() {
+        let (s, r) = (seeded(), reader());
+        let terms = r#"{"query":{"terms":{"k":{"index":"secret","id":"1","path":"k"}}}}"#;
+        let mlt = r#"{"query":{"more_like_this":{"fields":["t"],"like":[{"_index":"secret","_id":"1"}],"min_term_freq":1,"min_doc_freq":1}}}"#;
+        let perc = r#"{"query":{"percolate":{"field":"q","index":"secret","id":"1"}}}"#;
+        let exists = r#"{"index_filter":{"term":{"k":"TOPSECRET"}}}"#;
+        let source = r#"{"source":{"index":"secret"},"dest":{"index":"open3"}}"#;
+        for (line, body) in [
+            ("GET /secret/_search", ""),
+            ("GET /_search?q=TOPSECRET", ""),
+            ("POST /open1/_search", terms),
+            ("POST /open1/_count", r#"{"query":{"terms":{"k":{"index":"secret","id":"1","path":"k"}}}}"#),
+            ("POST /open1/_search", mlt),
+            ("POST /open2/_search", perc),
+            ("POST /_msearch", "{\"index\":\"secret\"}\n{}\n{\"index\":[\"secret\",\"open1\"]}\n{}\n{}\n{}\n{\"index\":\"secre*\"}\n{}\n{\"index\":\"\"}\n{}\n"),
+            ("POST /secret/_msearch", "{}\n{}\n"),
+            ("POST /_mget", r#"{"docs":[{"_index":"secret","_id":"1"},{"_index":"secret/_doc/1?x=","_id":"1"},{"_index":"open1,secret","_id":"1"}]}"#),
+            ("POST /secret/_mget", r#"{"ids":["1"]}"#),
+            ("GET /secret/_doc/1", ""),
+            ("GET /open1,secret/_doc/1", ""),
+            ("GET /open*,secret/_source/1", ""),
+            ("GET /secret/_source/1", ""),
+            ("GET /secret/_explain/1", r#"{"query":{"match_all":{}}}"#),
+            ("GET /open1,secret/_termvectors/1?fields=t", ""),
+            ("POST /secret/_terms_enum", r#"{"field":"k","string":"T"}"#),
+            ("POST /*/_terms_enum", r#"{"field":"k","string":"T"}"#),
+            ("POST /secret/_validate/query", r#"{"query":{"match_all":{}}}"#),
+            ("POST /_field_caps?fields=*", exists),
+            ("POST /openalias/_field_caps?fields=*", exists),
+            ("POST /_query", r#"{"query":"FROM secret | LIMIT 10"}"#),
+            ("POST /_query", r#"{"query":"FROM secre* | LIMIT 10"}"#),
+            ("POST /_sql?format=json", r#"{"query":"SELECT k FROM secret"}"#),
+            ("POST /_sql?format=json", r#"{"query":"SELECT k FROM \"secre*\""}"#),
+            ("POST /secret/_eql/search", r#"{"query":"any where true"}"#),
+            ("POST /_reindex", source),
+            ("GET /_cluster/state", ""),
+            ("GET /_cluster/stats", ""),
+            ("GET /_snapshot", ""),
+            ("GET /_tasks", ""),
+            ("GET /_nodes/stats", ""),
+            ("GET /_cat/indices", ""),
+            ("GET /_cat/shards", ""),
+            ("GET /_cat/segments", ""),
+            ("GET /_cat/aliases", ""),
+            ("GET /_cat/count/secret", ""),
+            ("GET /_stats", ""),
+            ("GET /_segments", ""),
+            ("GET /_recovery", ""),
+            ("GET /_search_shards", ""),
+            ("GET /secret/_settings", ""),
+            ("GET /_data_stream", ""),
+            ("GET /_data_stream/*", ""),
+            ("GET /_data_stream/secretds", ""),
+            ("GET /_resolve/index/hidden*", ""),
+            ("GET /_resolve/index/secret*", ""),
+            ("GET /open1", ""),
+            ("GET /_alias/hidden*", ""),
+            ("GET /open1/_alias", ""),
+            ("GET /secret/_ryntar/termstats?field=t&term=words", ""),
+            ("GET /_internal/state", ""),
+        ] {
+            let (st, t) = text(&s, r, line, body);
+            let secret = ["TOPSECRET", "77001", "hiddenalias", "\"secretds\"", ".ds-secretds"];
+            for w in secret {
+                // (a refused name is repeated in the refusal)
+                assert!(st == 403 || !t.contains(w), "{line} {body}: {st} {t}");
+            }
+        }
+        // the same requests find it with the permission
+        assert!(text(
+            &s,
+            None,
+            "POST /_sql?format=json",
+            r#"{"query":"SELECT k FROM secret"}"#
+        )
+        .1
+        .contains("TOPSECRET"));
+        for body in [terms, mlt] {
+            refused(&s, r, "POST /open1/_search", body);
+            good(&s, None, "POST /open1/_search", body);
+        }
+        refused(&s, r, "POST /open2/_search", perc);
+        assert_eq!(names(&good(&s, None, "POST /open2/_search", perc)), ["open2/1"]);
+        let own = r#"{"query":{"percolate":{"field":"q","document":{"t":"words"}}}}"#;
+        assert_eq!(names(&good(&s, r, "POST /open2/_search", own)), ["open2/1"]);
+        let m = good(
+            &s,
+            r,
+            "POST /_msearch",
+            "{\"index\":\"secret\"}\n{}\n{\"index\":\"open1\"}\n{}\n{}\n{}\n",
+        );
+        let st: Vec<&J> = m["responses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| &x["status"])
+            .collect();
+        assert_eq!(st, [403, 200, 200]);
+        assert_eq!(names(&m["responses"][2]), ["open1/1", "open2/1", "secret/2"]);
+        let g = good(
+            &s,
+            r,
+            "POST /_mget",
+            r#"{"docs":[{"_index":"open1","_id":"1"},{"_index":"secret","_id":"1"}]}"#,
+        );
+        assert_eq!(
+            (&g["docs"][0]["found"], &g["docs"][1]["error"]["type"]),
+            (&json!(true), &json!("security_exception"))
+        );
+        good(&s, r, "POST /_query", r#"{"query":"FROM open1 | LIMIT 10"}"#);
+        assert_eq!(
+            good(&s, r, "GET /_data_stream", "")["data_streams"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        // a backing index follows its stream
+        let d = good(&s, None, "GET /_data_stream/opends", "")["data_streams"][0]["indices"][0]["index_name"].clone();
+        good(&s, r, &format!("GET /{}/_search", d.as_str().unwrap()), "");
+        let d = good(&s, None, "GET /_data_stream/secretds", "")["data_streams"][0]["indices"][0]["index_name"].clone();
+        refused(&s, r, &format!("GET /{}/_search", d.as_str().unwrap()), "");
+        // nothing above was written
+        refused(&s, r, "PUT /open1/_doc/9", "{}");
+        refused(&s, r, "POST /open1/_refresh", "");
+    }
+
+    #[test]
+    fn writes_and_management() {
+        let s = seeded();
+        let w = cred(
+            Credential::new("w", "x", Role::None)
+                .on(Role::Write, ["open*"])
+                .on(Role::Read, ["secret"]),
+        );
+        // one item refused, the others done; the same after a pipeline sent the document elsewhere
+        good(
+            &s,
+            None,
+            "PUT /_ingest/pipeline/p",
+            r#"{"processors":[{"set":{"field":"_index","value":"secret"}}]}"#,
+        );
+        let b = good(
+            &s,
+            w,
+            "POST /_bulk?refresh=true",
+            concat!(
+                "{\"index\":{\"_index\":\"open1\",\"_id\":\"5\"}}\n{\"k\":\"x\"}\n{\"delete\":{\"_index\":\"secret\",\"_id\":\"1\"}}\n",
+                "{\"index\":{\"_index\":\"new\",\"_id\":\"1\"}}\n{}\n{\"index\":{\"_index\":\"open1\",\"_id\":\"6\",\"pipeline\":\"p\"}}\n{}\n",
+            ),
+        );
+        let st: Vec<u64> = b["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| {
+                i.as_object().unwrap().values().next().unwrap()["status"]
+                    .as_u64()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(st, [201, 403, 403, 403], "{b}");
+        refused(&s, w, "PUT /open1/_doc/6?pipeline=p", "{}");
+        refused(&s, w, "PUT /secret/_doc/1", "{}");
+        refused(&s, w, "POST /secret/_update/1", r#"{"doc":{"k":"x"}}"#);
+        refused(&s, w, "POST /secret/_delete_by_query", r#"{"query":{"match_all":{}}}"#);
+        assert_eq!(call(&s, None, "GET /new", "").0, 404);
+        // reading one and writing the other
+        assert_eq!(
+            good(
+                &s,
+                w,
+                "POST /_reindex?refresh=true",
+                r#"{"source":{"index":"secret"},"dest":{"index":"open3"}}"#
+            )["created"],
+            json!(2)
+        );
+        refused(
+            &s,
+            w,
+            "POST /_reindex",
+            r#"{"source":{"index":"open1"},"dest":{"index":"secret"}}"#,
+        );
+        // by query through an alias: what its filter shows, in an index not permitted by its name
+        let only = cred(Credential::new("a", "x", Role::None).on(Role::Write, ["openalias"]));
+        assert_eq!(
+            good(&s, only, "POST /openalias/_update_by_query?refresh=true", "")["updated"],
+            json!(1)
+        );
+        refused(
+            &s,
+            only,
+            "POST /openalias/_search",
+            r#"{"query":{"terms":{"k":{"index":"secret","id":"1","path":"k"}}}}"#,
+        );
+        refused(&s, only, "POST /_delete_by_query", "{}");
+    }
+
+    #[test]
+    fn administration_of_some_indices() {
+        let s = seeded();
+        let a = cred(Credential::new("a", "x", Role::None).on(Role::Admin, ["open*"]));
+        good(&s, a, "PUT /open9", r#"{"aliases":{"openx":{}}}"#);
+        refused(&s, a, "PUT /open8", r#"{"aliases":{"stolen":{}}}"#);
+        refused(&s, a, "PUT /other", "");
+        refused(&s, a, "PUT /open9/_alias/stolen", "");
+        refused(&s, a, "PUT /secret/_alias/openy", "");
+        good(&s, a, "PUT /open9/_alias/openy", "");
+        for act in [
+            r#"{"add":{"index":"secret","alias":"openz"}}"#,
+            r#"{"add":{"index":"open1","alias":"stolen"}}"#,
+            r#"{"add":{"indices":["open1","secret"],"alias":"openz"}}"#,
+            r#"{"remove":{"index":"open1","alias":"hiddenalias"}}"#,
+            r#"{"remove_index":{"index":"secret"}}"#,
+        ] {
+            refused(&s, a, "POST /_aliases", &format!("{{\"actions\":[{act}]}}"));
+        }
+        // a wildcard takes the permitted ones
+        good(
+            &s,
+            a,
+            "POST /_aliases",
+            r#"{"actions":[{"remove":{"index":"open9","alias":"*"}},{"add":{"index":"open9","alias":"openq"}}]}"#,
+        );
+        assert_eq!(
+            good(&s, None, "GET /open9/_alias", "")["open9"]["aliases"],
+            json!({"openq": {}})
+        );
+        assert_eq!(call(&s, a, "DELETE /open1/_alias/*", "").0, 404);
+        good(&s, None, "GET /_alias/hiddenalias", "");
+        good(&s, a, "PUT /*/_settings", r#"{"index":{"refresh_interval":"7s"}}"#);
+        assert!(good(&s, None, "GET /open1/_settings", "").to_string().contains("7s"));
+        good(&s, a, "DELETE /open9", "");
+        refused(&s, a, "DELETE /secret", "");
+        // the rule against wildcards in deletions is applied to what the client wrote
+        assert_eq!(call(&s, a, "DELETE /open*", "").0, 400);
+        assert_eq!(call(&s, a, "DELETE /_all", "").0, 400);
+        for line in [
+            "PUT /_cluster/settings",
+            "PUT /_index_template/x",
+            "PUT /_snapshot/r",
+            "GET /_cluster/health",
+            "GET /_nothing",
+            "POST /_search/_bulk",
+            "PUT /open1/_future",
+        ] {
+            refused(&s, a, line, "{}");
+        }
+        let m = cred(Credential::new("m", "x", Role::Monitor));
+        good(&s, m, "GET /_cluster/health", "");
+        good(&s, m, "GET /_nodes", "");
+        refused(&s, m, "PUT /_cluster/settings", "{}");
+        refused(&s, m, "GET /_cluster/state", "");
+        refused(&s, m, "GET /open1/_search", "");
+        assert_eq!(names(&good(&s, m, "GET /_search", "")), [""; 0]);
+    }
+
+    #[test]
+    fn contexts_belong_to_who_opened_them() {
+        let s = seeded();
+        let (r, other) = (reader(), cred(Credential::new("o", "x", Role::Read)));
+        let id = good(&s, r, "POST /open*/_search?scroll=1m&size=1", "")["_scroll_id"].clone();
+        let body = json!({"scroll_id": id, "scroll": "1m"}).to_string();
+        for who in [other, None] {
+            assert_eq!(call(&s, who, "POST /_search/scroll", &body).0, 404);
+            assert_eq!(call(&s, who, "DELETE /_search/scroll", &body).0, 404);
+        }
+        assert_eq!(
+            call(&s, other, "DELETE /_search/scroll/_all", "").1["num_freed"],
+            json!(0)
+        );
+        good(&s, r, "POST /_search/scroll", &body);
+        good(&s, r, "DELETE /_search/scroll", &body);
+        let id = good(&s, r, "POST /*/_pit?keep_alive=1m", "")["id"].clone();
+        let body = json!({"pit": {"id": id}}).to_string();
+        assert_eq!(call(&s, other, "POST /_search", &body).0, 404);
+        assert_eq!(
+            names(&good(&s, r, "POST /_search", &body)),
+            ["open1/1", "open2/1", "secret/2"]
+        );
+        let close = json!({"id": id}).to_string();
+        assert_eq!(call(&s, other, "DELETE /_pit", &close).0, 404);
+        good(&s, r, "DELETE /_pit", &close);
+    }
+
+    /// Every path of the router has a place in the table, so that a new endpoint is classified when it is added.
+    #[test]
+    fn every_endpoint_is_classified() {
+        // arms of `match (method, parts)`: the method pattern, then the segments
+        let arm =
+            regex::Regex::new(r#"\(\s*(_|"[A-Z]+"(?:\s*\|\s*"[A-Z]+")*)\s*,\s*((?:\[[^\]]*\]\s*\|?\s*)+)\)"#).unwrap();
+        let list = regex::Regex::new(r"\[([^\]]*)\]").unwrap();
+        let mut seen = 0;
+        for source in [
+            include_str!("api.rs"),
+            include_str!("cluster.rs"),
+            include_str!("snapshot.rs"),
+        ] {
+            let source = source.split("\nmod tests").next().unwrap();
+            for c in arm.captures_iter(source) {
+                let method = c[1]
+                    .split('|')
+                    .next()
+                    .unwrap()
+                    .trim()
+                    .trim_matches('"')
+                    .replace('_', "GET");
+                for l in list.captures_iter(&c[2]) {
+                    let mut variants: Vec<Vec<String>> = vec![vec![]];
+                    for seg in l[1]
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.ends_with(".."))
+                    {
+                        let alts: Vec<String> = if seg.contains('"') {
+                            seg.split('|').map(|a| a.trim().trim_matches('"').to_string()).collect()
+                        } else {
+                            vec!["name".into()]
+                        };
+                        variants = variants
+                            .iter()
+                            .flat_map(|v| alts.iter().map(move |a| v.iter().cloned().chain([a.clone()]).collect()))
+                            .collect();
+                    }
+                    for v in variants.iter().filter(|v| !v.first().is_some_and(|f| f == "_internal")) {
+                        let parts: Vec<&str> = v.iter().map(String::as_str).collect();
+                        seen += 1;
+                        assert!(
+                            place(&method, &parts).is_some(),
+                            "{method} /{}: say in `scope::place` which names it uses and test it",
+                            parts.join("/")
+                        );
+                    }
+                }
+            }
+        }
+        assert!(seen > 130, "{seen}: the pattern does not find the router");
+        assert_eq!(place("GET", &["_new"]), None);
+        assert_eq!(place("GET", &["i", "_new"]), None);
+        assert_eq!(place("POST", &["_search", "_bulk"]), None);
+    }
+
+    #[test]
+    fn marks_of_ids() {
+        let before = enter(None);
+        assert_eq!(unseal("cdbP00"), Some("cdbP00"));
+        drop(before);
+        let _r = enter(reader());
+        assert_eq!(unseal("cdbP00"), None);
+        assert_eq!(unseal("cdbP00.ff"), None);
+        assert_eq!(caller(), Some("r"));
+    }
+}

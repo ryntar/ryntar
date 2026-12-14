@@ -455,6 +455,7 @@ pub fn resolve_index(srv: &Server, expr: &str) -> EsResult<Response> {
             .iter()
             .filter(|(_, m)| m.contains_key(name))
             .map(|(a, _)| a)
+            .filter(|a| crate::scope::visible(&cat, a))
             .collect();
         aliases.sort();
         let mut e = json!({"name": name, "attributes": ["open"]});

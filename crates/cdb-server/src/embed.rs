@@ -119,13 +119,13 @@ impl Core {
             t.span_at(0, "http.read", r, t0, serde_json::json!({"bytes": req.body.len()}));
         }
         obs::set_current(trace.clone());
+        let _scope = crate::scope::enter(caller);
         let mut resp = match own {
             Found::Nothing => self.api.handle(req),
             Found::Route(route, path) => {
                 // without authentication every client may do everything, as over HTTP
-                let (name, role) =
-                    caller.map_or((None, Role::Admin), |c: &'static Credential| (Some(&*c.name), c.role));
-                route.call(req, &path, Database::new(self.clone(), name, role))
+                let role = caller.map_or(Role::Admin, |c: &'static Credential| c.role);
+                route.call(req, &path, Database::new(self.clone(), caller, role))
             }
             Found::OtherMethods(allowed) => routes::wrong_method(req, &allowed),
         };
@@ -233,7 +233,8 @@ impl Builder {
     }
 
     /// [`Builder::route`] for clients with the role `role` or a higher one. The role opens the route only: what
-    /// the handler asks of [`Request::database`] is still checked against the client's own role.
+    /// the handler asks of [`Request::database`] is still checked against the client's own permissions. A
+    /// client whose role holds on some indices only needs [`Role::None`] here.
     pub fn route_for(
         self,
         role: Role,
@@ -474,7 +475,12 @@ impl Server {
     ///
     /// Handlers of routes should use [`Request::database`], which has the permissions of their client.
     pub fn database(&self, role: Role) -> Database {
-        Database::new(self.core.clone(), None, role)
+        // below `read` the endpoints decide, as for a client with such a role
+        static LOW: std::sync::LazyLock<[Credential; 2]> = std::sync::LazyLock::new(|| {
+            [Role::None, Role::Monitor].map(|r| Credential::new("embedding program", "", r))
+        });
+        let caller = LOW.iter().find(|c| c.role == role);
+        Database::new(self.core.clone(), caller, role)
     }
 
     /// A handle that stops this server.

@@ -34,7 +34,7 @@ with `icu_analyzer`, `smartcn`, `kuromoji`, `nori` and `thai`.
 | connection limit, idle timeout | yes |
 | `Expect: 100-continue` → `100 Continue`, 413 for a body over the limit, 417 for another expectation | yes |
 | HTTPS (TLS 1.2, 1.3), client certificates, reload of renewed files | optional ([security.md](security.md#tls)); `xpack.security.http.ssl.*` settings do not exist, see the flags there |
-| authentication: `Authorization: Basic` / `ApiKey`, roles read / write / admin → 401 / 403 `security_exception` | optional, off by default ([security.md](security.md)) |
+| authentication: `Authorization: Basic` / `ApiKey`, roles none / monitor / read / write / admin, everywhere or on index patterns → 401 / 403 `security_exception` | optional, off by default ([security.md](security.md)) |
 | `GET /_health/live`, `GET /_health/ready` (not in ES) | probes, always open |
 | `filter_path` (includes, `-excludes`, `*`, `**`) | yes |
 | `error_trace`, `pretty`, `human` | ignored (same response, no formatting) |

@@ -40,11 +40,7 @@ fn config(dir: &Path) -> Config {
 }
 
 fn credential(name: &str, role: Role) -> Credential {
-    Credential {
-        name: name.into(),
-        secret: "secret".into(),
-        role,
-    }
+    Credential::new(name, "secret", role)
 }
 
 /// One request on a connection of its own: the status and the body.
@@ -241,6 +237,48 @@ fn permissions_of_routes_and_of_requests_inside() {
     let server = Server::builder(config(&dir.0)).start().unwrap();
     assert_eq!(call(&server, None, "GET", "/", "").0, 200);
     assert_eq!(server.database(Role::Read).request("PUT", "/x", "").status(), 403);
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn roles_on_indices_apply_to_routes_and_inside() {
+    let _one = alone();
+    let dir = Dir::new("scoped");
+    let conf = Config {
+        credentials: vec![
+            credential("shop", Role::None).on(Role::Write, ["orders-*"]),
+            credential("root", Role::Admin),
+        ],
+        ..config(&dir.0)
+    };
+    let server = Server::builder(conf)
+        .route("GET", "/app/reader", |_| {
+            Response::text(200, "for readers of everything")
+        })
+        .route_for(Role::None, "GET", "/app/{index}/count", |req| {
+            let i = encode_segment(req.path_param("index").unwrap());
+            req.database().request("GET", &format!("/{i}/_count"), "")
+        })
+        .start()
+        .unwrap();
+    for i in ["orders-1", "secret"] {
+        let path = format!("/{i}/_doc/1?refresh=true");
+        assert_eq!(call(&server, Some("root"), "PUT", &path, "{}").0, 201);
+    }
+    let shop = Some("shop");
+    assert_eq!(call(&server, shop, "PUT", "/orders-1/_doc/2?refresh=true", "{}").0, 201);
+    assert_eq!(call(&server, shop, "PUT", "/secret/_doc/2", "{}").0, 403);
+    assert_eq!(call(&server, shop, "GET", "/_count", "").1["count"], 2);
+    assert_eq!(call(&server, shop, "GET", "/app/orders-1/count", "").1["count"], 2);
+    assert_eq!(call(&server, shop, "GET", "/app/*/count", "").1["count"], 2);
+    let (s, v) = call(&server, shop, "GET", "/app/secret/count", "");
+    assert_eq!((s, &v["error"]["type"]), (403, &json!("security_exception")), "{v}");
+    assert_eq!(call(&server, shop, "GET", "/app/reader", "").0, 403);
+    assert_eq!(call(&server, shop, "GET", "/_prometheus/metrics", "").0, 403);
+    assert_eq!(call(&server, shop, "GET", "/", "").0, 200);
+    assert_eq!(call(&server, None, "GET", "/_count", "").0, 401);
+    // the permissions of one request do not stay for the next one of the same thread, nor for the program
+    assert_eq!(count(&server, "secret"), 1);
     server.shutdown().unwrap();
 }
 

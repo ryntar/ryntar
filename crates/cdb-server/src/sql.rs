@@ -1166,7 +1166,11 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
         text,
         depth: 0,
     };
-    let sel = p.select()?;
+    let mut sel = p.select()?;
+    if let Some(named) = crate::scope::narrow(srv, "POST", "_sql", Some(&sel.from))? {
+        let named = named.into_owned();
+        sel.from = named;
+    }
     let schema = Schema::load(srv, &sel.from, sel.from_at)?;
 
     let is_agg =

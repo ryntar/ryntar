@@ -2517,6 +2517,8 @@ struct Plan {
 
 fn field_cols(srv: &Server, names: &[String], src: &str) -> EsResult<(String, Vec<Col>)> {
     let expr = names.join(",");
+    let named = crate::scope::narrow(srv, "POST", "_query", Some(&expr))?;
+    let expr = named.map_or_else(String::new, |n| n.into_owned());
     let indices = srv.cat().resolve(&expr, true).map_err(|e| {
         if e.typ == "index_not_found_exception" {
             EsError::new(400, "verification_exception", format!("Unknown index [{expr}]"))

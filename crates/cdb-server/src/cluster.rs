@@ -2420,11 +2420,17 @@ impl Node {
     /// Shards of the expression in ES order (index name, shard number) with started copies on live nodes.
     fn rshards(&self, expr: &str, req: &Request) -> EsResult<Vec<RShard>> {
         let allow_none = req.param("allow_no_indices") != Some("false");
+        let named = crate::scope::narrow(&self.server, "POST", "_search", Some(expr))?;
+        let expr = named.as_deref().unwrap_or(expr);
         let list = match self.server.cat().resolve(expr, allow_none) {
             Ok(l) => l,
             Err(_) if req.param("ignore_unavailable") == Some("true") => vec![],
             Err(e) => return Err(e),
         };
+        // (a wildcard that matches nothing resolves to nothing; here the client does not allow that)
+        if list.is_empty() && !allow_none && req.param("ignore_unavailable") != Some("true") {
+            return Err(EsError::index_not_found(expr));
+        }
         let only: Option<Vec<u32>> = req
             .param("preference")
             .and_then(|p| p.strip_prefix("_shards:"))
@@ -2929,7 +2935,7 @@ fn cat_nodes(n: &Node) -> EsResult<Response> {
     let s = n.sm.get();
     let leader = n.raft.as_ref().and_then(|r| r.leader()).map(|l| l.0).or_else(|| {
         n.conf.masters.iter().find_map(|(_, a)| {
-            n.internal_get(&crate::tls::peer_url(&a, "/_internal/raft/status"))
+            n.internal_get(&crate::tls::peer_url(a, "/_internal/raft/status"))
                 .call()
                 .ok()
                 .and_then(|r| serde_json::from_str::<J>(&r.into_string().ok()?).ok())
@@ -2995,6 +3001,7 @@ struct WOp {
 }
 
 fn write_index(n: &Node, name: &str) -> EsResult<Arc<Index>> {
+    crate::scope::check_write(&n.server, name)?;
     let i = write_index_unchecked(n, name)?;
     i.check_write_block()?;
     Ok(i)
@@ -3826,7 +3833,7 @@ pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Re
         }
         let (mut o, page) = search::search_with(&exec, &sreq, &n.server.pool, allow_partial)?;
         let st = json!({"ctx": encode_rs(&pinned), "body": b, "params": params, "cursor": encode_cursor(page.last()), "ms": ms, "dfs": exec.dfs});
-        o["_scroll_id"] = J::String(format!("cdbS{}", hex(st.to_string().as_bytes())));
+        o["_scroll_id"] = J::String(crate::scope::seal(format!("cdbS{}", hex(st.to_string().as_bytes()))));
         o
     } else {
         let mut exec = Remote {
@@ -3980,13 +3987,15 @@ fn decode_rs(v: &J) -> Vec<RShard> {
 
 /// The shards of a point in time and the filters of the aliases it was opened through.
 fn decode_pit(id: &str) -> EsResult<(Vec<RShard>, Option<J>)> {
-    let raw = id.strip_prefix("cdbP").ok_or_else(|| {
-        EsError::new(
-            404,
-            "search_context_missing_exception",
-            format!("No search context found for id [{id}]"),
-        )
-    })?;
+    let raw = crate::scope::unseal(id)
+        .and_then(|i| i.strip_prefix("cdbP"))
+        .ok_or_else(|| {
+            EsError::new(
+                404,
+                "search_context_missing_exception",
+                format!("No search context found for id [{id}]"),
+            )
+        })?;
     let v: J = serde_json::from_slice(&unhex(raw))
         .map_err(|_| EsError::new(400, "illegal_argument_exception", "invalid point in time id"))?;
     Ok(match v.get("filter") {
@@ -4043,7 +4052,7 @@ fn cat_indices(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response
             headers: vec![],
             body: vec![],
         };
-        let docs = count(n, &creq, &i.name)
+        let docs = crate::scope::with_names([i.name.clone()], || count(n, &creq, &i.name))
             .ok()
             .and_then(|r| serde_json::from_slice::<J>(&r.body).ok())
             .and_then(|v| v["count"].as_u64())
@@ -4146,7 +4155,7 @@ fn open_pit(n: &Node, req: &Request, idx: &str) -> EsResult<Response> {
         Some(f) => json!({"shards": encode_rs(&shards), "filter": f}),
         None => encode_rs(&shards),
     };
-    let id = format!("cdbP{}", hex(context.to_string().as_bytes()));
+    let id = crate::scope::seal(format!("cdbP{}", hex(context.to_string().as_bytes())));
     ok(json!({"id": id, "_shards": {"total": k, "successful": k, "skipped": 0, "failed": 0}}))
 }
 
@@ -4193,13 +4202,15 @@ fn encode_cursor(last: Option<&Cand>) -> J {
 }
 
 fn decode_scroll(id: &str) -> EsResult<J> {
-    let raw = id.strip_prefix("cdbS").ok_or_else(|| {
-        EsError::new(
-            404,
-            "search_context_missing_exception",
-            format!("No search context found for id [{id}]"),
-        )
-    })?;
+    let raw = crate::scope::unseal(id)
+        .and_then(|i| i.strip_prefix("cdbS"))
+        .ok_or_else(|| {
+            EsError::new(
+                404,
+                "search_context_missing_exception",
+                format!("No search context found for id [{id}]"),
+            )
+        })?;
     serde_json::from_slice(&unhex(raw))
         .map_err(|_| EsError::new(400, "illegal_argument_exception", "invalid scroll id"))
 }
@@ -4261,7 +4272,7 @@ fn scroll(n: &Node, req: &Request, path_id: Option<&str>) -> EsResult<Response> 
     if let Some(last) = page.last() {
         next["cursor"] = encode_cursor(Some(last));
     }
-    out["_scroll_id"] = J::String(format!("cdbS{}", hex(next.to_string().as_bytes())));
+    out["_scroll_id"] = J::String(crate::scope::seal(format!("cdbS{}", hex(next.to_string().as_bytes()))));
     ok(crate::api::with_took_first(out, t0))
 }
 

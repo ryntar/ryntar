@@ -132,6 +132,7 @@ mod rewrite;
 mod routes;
 mod runtime;
 mod s3;
+mod scope;
 mod scorefn;
 mod scoreform;
 mod script;

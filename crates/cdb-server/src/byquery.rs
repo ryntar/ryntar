@@ -203,6 +203,19 @@ fn bulk(srv: &Server, lines: &str, s: &mut Stats, o: &Options) -> EsResult<bool>
     Ok(go_on)
 }
 
+/// [`bulk`] of changes to `hits`: they are addressed by the index they are in, where the request may have named an
+/// alias.
+fn bulk_of(srv: &Server, hits: &[J], lines: &str, s: &mut Stats, o: &Options) -> EsResult<bool> {
+    if !crate::scope::is_limited() {
+        return bulk(srv, lines, s, o);
+    }
+    let names: std::collections::BTreeSet<String> = hits
+        .iter()
+        .filter_map(|h| h["_index"].as_str().map(String::from))
+        .collect();
+    crate::scope::with_names(names, || bulk(srv, lines, s, o))
+}
+
 fn failure(item: &J, status: u64) -> J {
     json!({
         "index": item["_index"],
@@ -283,7 +296,7 @@ pub fn delete_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
         for h in &hits[..n] {
             lines.push_str(&meta_line("delete", &h["_index"], &h["_id"], &condition(h)));
         }
-        let go_on = n == 0 || bulk(srv, &lines, &mut s, &o)?;
+        let go_on = n == 0 || bulk_of(srv, &hits[..n], &lines, &mut s, &o)?;
         Ok(go_on && o.max_docs.is_none_or(|m| seen < m))
     })?;
     refresh(srv, index, &o);
@@ -337,7 +350,7 @@ pub fn update_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
         if lines.is_empty() {
             return Ok(o.max_docs.is_none_or(|m| seen < m));
         }
-        let go_on = n == 0 || bulk(srv, &lines, &mut s, &o)?;
+        let go_on = n == 0 || bulk_of(srv, &hits[..n], &lines, &mut s, &o)?;
         Ok(go_on && o.max_docs.is_none_or(|m| seen < m))
     })?;
     refresh(srv, index, &o);
@@ -377,6 +390,7 @@ pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
             format!("Validation Failed: 1: reindex cannot write into an index its reading from [{to}];"),
         ));
     }
+    crate::scope::check_write(srv, to)?;
     let action = match dest.get("op_type").and_then(|x| x.as_str()).unwrap_or("index") {
         "index" => "index",
         "create" => "create",

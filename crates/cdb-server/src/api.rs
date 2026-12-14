@@ -20,6 +20,8 @@ pub struct ServerConf {
 
 struct Pit {
     targets: Vec<Target>,
+    /// the credential that opened it; another one does not find it
+    owner: Option<&'static str>,
     /// the alias filters of the opening expression, applied to every search through this PIT
     alias_filter: Option<J>,
     expires: Instant,
@@ -27,6 +29,7 @@ struct Pit {
 
 struct Scroll {
     targets: Vec<Target>,
+    owner: Option<&'static str>,
     req: SearchReq,
     /// the last hit returned so far; `None` until a page has returned a hit
     cursor: Option<search::Cursor>,
@@ -447,6 +450,8 @@ impl Server {
     }
 
     fn route_resolved(&self, req: &Request) -> EsResult<Response> {
+        let permitted = crate::scope::gate(self, req)?;
+        let req = permitted.as_ref().unwrap_or(req);
         if let Some(n) = self.node.get() {
             let segments = req.segments();
             let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
@@ -911,7 +916,7 @@ impl Server {
         let cat = self.cat();
         let mut rows = Vec::new();
         for (a, m) in &cat.aliases {
-            if name.is_some_and(|n| !n.split(',').any(|p| util::wildcard(p, a))) {
+            if name.is_some_and(|n| !n.split(',').any(|p| util::wildcard(p, a))) || !crate::scope::visible(&cat, a) {
                 continue;
             }
             for (i, meta) in m {
@@ -950,7 +955,8 @@ impl Server {
         for i in &indices {
             let mut am = Map::new();
             for (a, members) in &cat.aliases {
-                if name.is_some_and(|n| !n.split(',').any(|p| util::wildcard(p, a))) {
+                if name.is_some_and(|n| !n.split(',').any(|p| util::wildcard(p, a))) || !crate::scope::visible(&cat, a)
+                {
                     continue;
                 }
                 if let Some(meta) = members.get(i) {
@@ -971,7 +977,7 @@ impl Server {
                     found = true;
                 }
             }
-            if name.is_none() || !am.is_empty() {
+            if (name.is_none() && (idx.is_some() || crate::scope::visible(&cat, i))) || !am.is_empty() {
                 out.insert(i.clone(), json!({ "aliases": J::Object(am) }));
             }
         }
@@ -1416,7 +1422,7 @@ impl Server {
         for i in cat.resolve(expr, false)? {
             let mut am = Map::new();
             for (a, m) in &cat.aliases {
-                if m.contains_key(&i.name) {
+                if m.contains_key(&i.name) && crate::scope::visible(&cat, a) {
                     am.insert(a.clone(), json!({}));
                 }
             }
@@ -1687,6 +1693,7 @@ impl Server {
     }
 
     fn write_target_op(&self, name: &str, create: bool, source: Option<&[u8]>) -> EsResult<Arc<Index>> {
+        crate::scope::check_write(self, name)?;
         let i = self.write_target_unchecked(name, create, source)?;
         i.check_write_block()?;
         Ok(i)
@@ -2274,7 +2281,12 @@ impl Server {
                     (i, join)
                 })
             };
-            targets.insert(idx.as_str(), plain.then(resolve));
+            // (the permission is checked here for every target: the threads below do not know the caller)
+            let target = match crate::scope::check_write(self, idx) {
+                Ok(()) => plain.then(resolve),
+                Err(e) => Some(Err(e)),
+            };
+            targets.insert(idx.as_str(), target);
         }
         // parse documents in parallel; apply in order
         type Prepared = EsResult<(Arc<Index>, Option<crate::index::ParsedDoc>)>;
@@ -2676,6 +2688,8 @@ impl Server {
     pub(crate) fn targets(&self, expr: &str, req: &Request) -> EsResult<Vec<Target>> {
         let allow_none = req.param("allow_no_indices") != Some("false");
         let ignore = req.param("ignore_unavailable") == Some("true");
+        let named = crate::scope::narrow(self, "POST", "_search", Some(expr))?;
+        let expr = named.as_deref().unwrap_or(expr);
         let list = match self.cat().resolve(expr, allow_none) {
             Ok(l) => l,
             Err(e) if ignore => {
@@ -2684,6 +2698,10 @@ impl Server {
             }
             Err(e) => return Err(e),
         };
+        // (a wildcard that matches nothing resolves to nothing; here the client does not allow that)
+        if list.is_empty() && !allow_none && req.param("ignore_unavailable") != Some("true") {
+            return Err(EsError::index_not_found(expr));
+        }
         // preference=_shards:0,2 — only the given shards
         let only: Option<Vec<u32>> = req
             .param("preference")
@@ -2870,7 +2888,8 @@ impl Server {
                     .lock()
                     .map_err(|_| EsError::new(500, "exception", "pit lock"))?;
                 self.expire(&mut pits);
-                let entry = pits.get_mut(id).ok_or_else(|| {
+                let own = |p: &&mut Pit| p.owner == crate::scope::caller();
+                let entry = pits.get_mut(id).filter(own).ok_or_else(|| {
                     EsError::new(
                         404,
                         "search_context_missing_exception",
@@ -3004,6 +3023,7 @@ impl Server {
                 id.clone(),
                 Scroll {
                     targets: targets.clone(),
+                    owner: crate::scope::caller(),
                     req: sreq,
                     cursor: page.last().map(search::Cursor::of),
                     expires: Instant::now() + ka,
@@ -3087,7 +3107,8 @@ impl Server {
                 .lock()
                 .map_err(|_| EsError::new(500, "exception", "scroll lock"))?;
             self.expire(&mut sc);
-            let s = sc.get_mut(&id).ok_or_else(|| {
+            let own = |s: &&mut Scroll| s.owner == crate::scope::caller();
+            let s = sc.get_mut(&id).filter(own).ok_or_else(|| {
                 EsError::new(
                     404,
                     "search_context_missing_exception",
@@ -3131,10 +3152,14 @@ impl Server {
         let mut n = 0;
         if ids.iter().any(|i| i == "_all") {
             n = sc.len();
-            sc.clear();
+            sc.retain(|_, s| s.owner != crate::scope::caller());
+            n -= sc.len();
         } else {
             for i in &ids {
-                n += sc.remove(&scroll_id_decode(i)).is_some() as usize;
+                let id = scroll_id_decode(i);
+                if sc.get(&id).is_some_and(|s| s.owner == crate::scope::caller()) {
+                    n += sc.remove(&id).is_some() as usize;
+                }
             }
         }
         let st = if n == 0 && !ids.is_empty() { 404 } else { 200 };
@@ -3170,6 +3195,7 @@ impl Server {
             pit_id.clone(),
             Pit {
                 targets,
+                owner: crate::scope::caller(),
                 alias_filter,
                 expires: Instant::now() + keep_alive,
             },
@@ -3187,12 +3213,14 @@ impl Server {
                 "Validation Failed: 1: no pit ids specified;",
             )
         })?;
-        let removed = self
-            .pits
-            .lock()
-            .map_err(|_| EsError::new(500, "exception", "pit lock"))?
-            .remove(id)
-            .is_some();
+        let removed = {
+            let mut pits = self
+                .pits
+                .lock()
+                .map_err(|_| EsError::new(500, "exception", "pit lock"))?;
+            let own = pits.get(id).is_some_and(|p| p.owner == crate::scope::caller());
+            own && pits.remove(id).is_some()
+        };
         Ok(Response::json(
             if removed { 200 } else { 404 },
             serde_json::to_vec(&json!({"succeeded": removed, "num_freed": removed as u32})).unwrap_or_default(),
@@ -3256,12 +3284,19 @@ impl Server {
                 body: body.to_vec(),
             };
             let target = index.or(idx.map(|s| s.to_string()));
-            let target = target.as_deref();
-            let r = match self.node.get() {
-                // (in a cluster the shards of a search may be on any node)
-                Some(n) => crate::cluster::search(n, &sub, target.as_ref()),
-                None => self.search(&sub, target.as_ref()),
+            let pit = crate::scope::is_limited()
+                && serde_json::from_slice::<J>(body).is_ok_and(|b| b.get("pit").is_some_and(|p| p.is_object()));
+            // (a point in time goes without an index: its owner is checked)
+            let target = if pit && target.is_none() {
+                Ok(None)
+            } else {
+                crate::scope::narrow(self, "POST", "_search", target.as_deref())
             };
+            let r = target.and_then(|t| match self.node.get() {
+                // (in a cluster the shards of a search may be on any node)
+                Some(n) => crate::cluster::search(n, &sub, t.as_deref().as_ref()),
+                None => self.search(&sub, t.as_deref().as_ref()),
+            });
             match r {
                 // (the response goes in as it is: a whole `_source` is the stored text)
                 Ok(resp) => {

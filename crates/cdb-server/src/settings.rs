@@ -255,11 +255,7 @@ fn credentials(rest: &[String]) -> Result<Vec<Credential>, String> {
         if credentials.iter().any(|c| c.name == "elastic") {
             return Err("user [elastic] is defined both in the auth file and by RYNTAR_PASSWORD".into());
         }
-        credentials.push(Credential {
-            name: "elastic".into(),
-            secret: password,
-            role: Role::Admin,
-        });
+        credentials.push(Credential::new("elastic", password, Role::Admin));
     }
     Ok(credentials)
 }

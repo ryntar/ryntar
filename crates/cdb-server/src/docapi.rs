@@ -364,8 +364,14 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
     if let Some(filter) = body.get("index_filter").filter(|f| !f.is_null()) {
         let mut kept = Vec::new();
         for i in indices {
-            let search = json!({"query": filter, "size": 0, "terminate_after": 1, "track_total_hits": 1});
-            let (status, r) = srv.call("POST", &format!("/{}/_search", i.name), vec![], &search);
+            let mut search = json!({"query": filter, "size": 0, "terminate_after": 1, "track_total_hits": 1});
+            let mut target = i.name.clone();
+            // (the index may be permitted only through an alias: it is searched by the names of the request)
+            if let (true, Some(named)) = (crate::scope::is_limited(), index) {
+                search["query"] = json!({"bool": {"filter": [filter, {"term": {"_index": i.name}}]}});
+                target = named.to_string();
+            }
+            let (status, r) = srv.call("POST", &format!("/{target}/_search"), vec![], &search);
             if status >= 400 {
                 return Err(error_of(status, &r));
             }
