@@ -174,8 +174,10 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 
 **The stored format is ryntar's own.** A repository written by Elasticsearch cannot be read by ryntar, nor the
 other way round; do not point both at one location. Snapshots made on a single node can be restored in a cluster
-and back (except data streams, see below), and those made by version 1.0.0 stay readable. Version 1.0.0 must not
-write into a repository that a newer version uses: it does not know the newer one's locks. How it works and what it
+and back (except data streams, see below), and those made by version 1.0.0 stay readable. Version 1.0.0 and
+this one can use one repository at the same time: they respect each other's locks, and 1.0.0 restores the snapshots
+of this version that have state `SUCCESS` (without data streams and global state, and as far as it can read the
+segments: checked with `keyword`, `text` and numeric fields). How it works and what it
 guarantees: `docs/adr/0043-snapshots.md`.
 
 | request | options that work | refused or different |

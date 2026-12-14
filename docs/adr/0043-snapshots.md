@@ -37,11 +37,17 @@ written before the first file.
 minutes. A server frozen for over 15 minutes in the instant between its last check and the write after it could finish a
 snapshot that was taken over; it checks again afterwards and reports a failure.
 
+**Version 1.0.0 in the same repository.** It names blobs by the same rule, so its collector keeps what our
+descriptions name; it skips the collection when it meets a marker, a state or a file it does not know, and both use
+`gc.lock`. So nothing has to keep it out. One weakness is its own: it refreshes the marker of a snapshot only between
+two files, so one that copies a single file for more than 15 minutes looks dead. This version gives its markers a day; another
+1.0.0 does not.
+
 **Alternatives.** Elasticsearch's format would let both read one repository, but its files are Lucene's. One
 global index of the repository (as `index-N` there) makes listing one request, but needs a single writer per
 repository; here listing reads one object per snapshot.
 
 **Tests.** `snaptests.rs`: a kill at every operation of a create, a delete and a restore; captures under writes,
 merges and deletes against the known sequence of operations; damaged files; two servers in one repository; a
-description as version 1.0.0 wrote it; a fake S3 service that checks signatures, throttles, breaks connections and loses
-answers.
+description as version 1.0.0 wrote it; fake S3 and GCS services that throttle, break connections and lose answers (the S3
+one checks signatures).
