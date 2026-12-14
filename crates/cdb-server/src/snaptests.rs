@@ -1833,6 +1833,65 @@ fn ordered(text: &str, all: bool) -> String {
     serde_json::from_str::<J>(text).map_or_else(|_| text.into(), |v| walk(&v, all).to_string())
 }
 
+/// The words of files go with the index into a snapshot and come back with it: the repository's reader needs no
+/// files of its own.
+#[test]
+fn words_from_files_are_in_the_snapshot() {
+    let (d, d2, rd, conf) = (
+        Dir::new("anf"),
+        Dir::new("anf2"),
+        Dir::new("anf-repo"),
+        Dir::new("anf-conf"),
+    );
+    std::fs::write(conf.0.join("syn.txt"), "quick, very fast\n").unwrap();
+    crate::analysis_files::configure(Some(&conf.0)).unwrap();
+    let reg = Reg::new(fs(&rd.0));
+    let s = server(&d.0);
+    good(&s, "PUT", "/_snapshot/r", reg.def());
+    good(
+        &s,
+        "PUT",
+        "/w",
+        json!({"settings": {"analysis": {
+                   "filter": {"syn": {"type": "synonym_graph", "synonyms_path": "syn.txt"}},
+                   "analyzer": {"a": {"type": "custom", "tokenizer": "standard", "filter": ["lowercase", "syn"]}}}},
+               "mappings": {"properties": {"t": {"type": "text", "analyzer": "standard", "search_analyzer": "a"}}}}),
+    );
+    good(&s, "PUT", "/w/_doc/1?refresh=true", json!({"t": "a very fast car"}));
+    good(&s, "PUT", "/_snapshot/r/one?wait_for_completion=true", J::Null);
+    crate::analysis_files::configure(None).unwrap();
+
+    let t = server(&d2.0);
+    good(&t, "PUT", "/_snapshot/r", reg.def());
+    good(
+        &t,
+        "POST",
+        "/_snapshot/r/one/_restore?wait_for_completion=true",
+        J::Null,
+    );
+    let found = |s: &Server| {
+        let r = good(
+            s,
+            "POST",
+            "/w/_search",
+            json!({"query": {"match_phrase": {"t": "quick car"}}}),
+        );
+        r["hits"]["total"]["value"].clone()
+    };
+    assert_eq!((found(&s), found(&t)), (json!(1), json!(1)));
+    let version = |s: &Server| {
+        s.cat().resolve("w", false).unwrap()[0]
+            .settings
+            .read()
+            .unwrap()
+            .analysis_version
+    };
+    assert_eq!(
+        (version(&s), version(&t)),
+        (crate::analysis::VERSION, crate::analysis::VERSION)
+    );
+}
+
 /// The requests of `testdata/es_recorded_snapshots.json` get the recorded answers of Elasticsearch 9.5.7, byte for
 /// byte but for what differs from run to run.
 #[test]

@@ -48,7 +48,7 @@ probes use. `/_prometheus/metrics` requires the `read` role when credentials are
 ## Files named in analysis settings
 
 `synonyms_path`, `user_dictionary` and the like read files of the directory given with `--path-conf` /
-`RYNTAR_PATH_CONF`, and nothing without it. Absolute paths, `..`, links that leave the directory and anything but
+`RYNTAR_PATH_CONF` (`path_conf` of `Config` in a program that embeds the server), and nothing without it. Absolute paths, `..`, links that leave the directory and anything but
 regular files are refused; a file is at most 5 MiB, the files of an index 10 MiB. Any client that may call
 `_analyze` can learn words of these files, so the directory must hold word lists only, never credentials. See
 "Files with words" in [compatibility.md](compatibility.md).

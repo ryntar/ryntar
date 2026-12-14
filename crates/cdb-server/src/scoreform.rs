@@ -272,6 +272,14 @@ impl ShardCtx<'_> {
     /// without a boost that has only optional, or only required ones.
     fn parts(&self, q: &Q) -> EsResult<Option<Parts>> {
         if let Some(g) = self.graph_query(q)? {
+            // (the clauses in `g` have the boost of the query; a query of several clauses with one stays together)
+            let boosted = matches!(q, Q::Match { boost, .. }
+                | Q::BoolPrefix { boost, .. }
+                | Q::MatchPhrase { boost, .. }
+                | Q::MatchPhrasePrefix { boost, .. } if *boost != 1.0);
+            if boosted && matches!(g, Q::Bool { .. } | Q::Match { .. }) {
+                return Ok(None);
+            }
             return Ok(Some(self.parts(&g)?.unwrap_or_else(|| Parts::Any(vec![g]))));
         }
         Ok(match q {
@@ -389,7 +397,12 @@ impl ShardCtx<'_> {
                     None
                 }
             }
-            Q::BoolPrefix { field, query, boost, more } => {
+            Q::BoolPrefix {
+                field,
+                query,
+                boost,
+                more,
+            } => {
                 let Some(f) = self.mapping.get(field).filter(|f| f.ty.is_text()) else {
                     return Ok(None);
                 };

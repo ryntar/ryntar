@@ -2676,8 +2676,8 @@ fn tokenizer_of(t: &str, d: &J, cx: Cx) -> EsResult<Tokenizer> {
             let word = |l: &str| l.split(',').next().unwrap_or("").trim().to_string();
             let user = match cx.user_rules(d, word)? {
                 Some(rules) if rules.is_empty() => None,
-                Some(rules) => Some(std::sync::Arc::new(crate::kuromoji::UserDict::parse(&rules, cx.version > 0).map_err(
-                    |e| {
+                Some(rules) => Some(std::sync::Arc::new(
+                    crate::kuromoji::UserDict::parse(&rules, cx.version > 0).map_err(|e| {
                         // (ES checks duplicates itself; Lucene's parse errors are runtime ones)
                         if e.starts_with("Found duplicate") {
                             EsError::illegal(e)
@@ -2686,8 +2686,8 @@ fn tokenizer_of(t: &str, d: &J, cx: Cx) -> EsResult<Tokenizer> {
                         } else {
                             EsError::new(500, "runtime_exception", e)
                         }
-                    },
-                )?)),
+                    })?,
+                )),
                 None => None,
             };
             let mode = d.get("mode").and_then(|x| x.as_str()).unwrap_or("search");

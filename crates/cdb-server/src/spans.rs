@@ -414,13 +414,7 @@ enum Node<'a> {
 }
 
 /// Binds a query to a segment. `terms` collects every term involved (for the idf of the query).
-fn bind<'a>(
-    q: &SpanQ,
-    tf: &'a TextField,
-    ctx: &ShardCtx<'_>,
-    f: &crate::mapping::FieldDef,
-    terms: &mut Vec<String>,
-) -> EsResult<Node<'a>> {
+fn bind<'a>(q: &SpanQ, tf: &'a TextField, terms: &mut Vec<String>) -> EsResult<Node<'a>> {
     Ok(match q {
         SpanQ::Term { term } => {
             terms.push(term.clone());
@@ -448,25 +442,17 @@ fn bind<'a>(
             slop,
             in_order,
         } => Node::Near {
-            clauses: clauses
-                .iter()
-                .map(|c| bind(c, tf, ctx, f, terms))
-                .collect::<EsResult<_>>()?,
+            clauses: clauses.iter().map(|c| bind(c, tf, terms)).collect::<EsResult<_>>()?,
             slop: *slop,
             in_order: *in_order,
         },
         SpanQ::Adjacent(clauses) => Node::Adjacent(
             clauses
                 .iter()
-                .map(|(gap, c)| Ok((*gap, bind(c, tf, ctx, f, terms)?)))
+                .map(|(gap, c)| Ok((*gap, bind(c, tf, terms)?)))
                 .collect::<EsResult<_>>()?,
         ),
-        SpanQ::Or(clauses) => Node::Or(
-            clauses
-                .iter()
-                .map(|c| bind(c, tf, ctx, f, terms))
-                .collect::<EsResult<_>>()?,
-        ),
+        SpanQ::Or(clauses) => Node::Or(clauses.iter().map(|c| bind(c, tf, terms)).collect::<EsResult<_>>()?),
         SpanQ::Not {
             include,
             exclude,
@@ -476,18 +462,18 @@ fn bind<'a>(
             // the excluded terms do not take part in scoring
             let mut unused = Vec::new();
             Node::Not {
-                include: Box::new(bind(include, tf, ctx, f, terms)?),
-                exclude: Box::new(bind(exclude, tf, ctx, f, &mut unused)?),
+                include: Box::new(bind(include, tf, terms)?),
+                exclude: Box::new(bind(exclude, tf, &mut unused)?),
                 pre: *pre,
                 post: *post,
             }
         }
-        SpanQ::First { inner, end } => Node::First(Box::new(bind(inner, tf, ctx, f, terms)?), *end),
+        SpanQ::First { inner, end } => Node::First(Box::new(bind(inner, tf, terms)?), *end),
         SpanQ::Filter { a, b, rel, negate } => {
             let mut unused = Vec::new();
             Node::Filter {
-                a: Box::new(bind(a, tf, ctx, f, terms)?),
-                b: Box::new(bind(b, tf, ctx, f, if *negate { &mut unused } else { terms })?),
+                a: Box::new(bind(a, tf, terms)?),
+                b: Box::new(bind(b, tf, if *negate { &mut unused } else { terms })?),
                 rel: *rel,
                 negate: *negate,
             }
@@ -750,7 +736,7 @@ pub fn eval(ctx: &ShardCtx<'_>, q: &Positional, boost: f32, st: &SegState, need:
         return Ok(Res { docs, scores });
     }
     let mut terms = Vec::new();
-    let node = bind(&q.query, &tf, ctx, f, &mut terms)?;
+    let node = bind(&q.query, &tf, &mut terms)?;
     let mut candidates = node.candidates();
     if let Some(d) = &st.deletes {
         candidates -= &**d;

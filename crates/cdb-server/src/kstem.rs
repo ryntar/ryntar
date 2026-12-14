@@ -45,7 +45,11 @@ struct Word {
 
 impl Word {
     fn at(&self, i: isize) -> u8 {
-        usize::try_from(i).ok().and_then(|i| self.buf.get(i)).copied().unwrap_or(0)
+        usize::try_from(i)
+            .ok()
+            .and_then(|i| self.buf.get(i))
+            .copied()
+            .unwrap_or(0)
     }
     fn set(&mut self, i: isize, c: u8) {
         if let Some(b) = usize::try_from(i).ok().and_then(|i| self.buf.get_mut(i)) {
@@ -716,4 +720,46 @@ pub fn stem(word: &str) -> Option<String> {
     }
     let out = String::from_utf8_lossy(&w.buf[..w.len.min(w.buf.len())]).into_owned();
     (out != word).then_some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stem;
+
+    #[test]
+    fn words_go_down_to_words_of_the_dictionary() {
+        for (word, want) in [
+            ("calories", "calorie"),
+            ("ponies", "pony"),
+            ("running", "running"), // (a word of its own there)
+            ("jumping", "jump"),
+            ("stopped", "stop"),
+            ("nationality", "nationality"),
+            ("is", "is"),
+            ("x2s", "x2s"),
+            ("naïves", "naïves"),
+            ("Running", "Running"),
+        ] {
+            assert_eq!(stem(word).as_deref().unwrap_or(word), want, "{word}");
+        }
+    }
+
+    /// No input breaks the rules, which look around in the word.
+    #[test]
+    fn any_letters_are_accepted() {
+        let endings = [
+            "", "s", "es", "ies", "ied", "ed", "ing", "ity", "ness", "ization", "ition", "ication", "ation", "izer",
+            "er", "or", "ly", "al", "ical", "ive", "ative", "ize", "ment", "able", "ism", "ic", "ency", "ance",
+        ];
+        for a in ["", "a", "bb", "ee", "qz", "att", "iiii", "un", "sss"] {
+            for b in endings {
+                for c in endings {
+                    let _ = stem(&format!("{a}{b}{c}"));
+                }
+            }
+        }
+        for n in 45..55 {
+            let _ = stem(&format!("{}ization", "a".repeat(n - 7)));
+        }
+    }
 }

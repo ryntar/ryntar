@@ -552,9 +552,12 @@ impl Node<'_> {
                     Interval::new(at, at, 0)
                 })
                 .collect(),
-            Node::Related { a, b, rel, negate } => {
-                related(Cursor::new(a.intervals(doc)), Cursor::new(b.intervals(doc)), *rel, *negate)
-            }
+            Node::Related { a, b, rel, negate } => related(
+                Cursor::new(a.intervals(doc)),
+                Cursor::new(b.intervals(doc)),
+                *rel,
+                *negate,
+            ),
         }
     }
 }

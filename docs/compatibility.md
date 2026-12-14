@@ -683,7 +683,7 @@ directory of Elasticsearch). Without it these settings are refused.
 An index remembers the version its analysis settings were made with, and one made before this was introduced keeps
 its tokens: `synonym` / `synonym_graph` put all words of a group one after another, character filters and the options
 of the built-in analyzers are ignored, and filters that read dictionary attributes act in the tokenizer wherever
-they stand. Its queries do not follow token graphs either (synonym groups are phrases, as they were). Only the types
+they stand. Its queries do not follow token graphs either (synonym groups are phrases, as they were), except `intervals`. Only the types
 and position lengths `_analyze` shows are new. Reindexing brings the rest.
 
 Scores are computed the same way for all indexes; see "Scores" below for what changed in them.
@@ -696,6 +696,13 @@ clauses, a `dis_max` of one clause is that clause. The sums are Lucene's: the re
 are added separately in double precision, each sum is rounded to a float, and then the two are added. Versions before
 this one added all clauses in one sum, so the last digit of the score of a `bool` with `must` and `should`, of
 nested `bool`, `dis_max` and `multi_match` queries may differ from what they gave.
+
+Other queries that answer differently than before, on indexes of every version: `intervals` (their scores, and
+`match` with a word named twice, which now must stand twice), spans over a word that no document has (its weight),
+`match_bool_prefix` (`analyzer`, `operator` and `minimum_should_match` are taken into account, and a last word with
+something after it, a space or a removed stop word, is a whole word and not a prefix).
+
+A last digit still differs where two words of a fuzzy `match` stand for the same indexed word: Lucene joins the two.
 
 BM25 with Lucene arithmetic (float, SmallFloat norms, k1 + 1 in the weight) — `_score` matches ES to 1e-5.
 

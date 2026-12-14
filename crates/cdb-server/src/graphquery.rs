@@ -529,11 +529,31 @@ impl ShardCtx<'_> {
         let Some(f) = self.mapping.get(field).filter(|f| f.ty.is_text()) else {
             return Ok(None);
         };
+        let an = self.search_analyzer(f, analyzer)?;
+        if let Q::BoolPrefix { more, .. } = q {
+            // a word with something after it (a space, a stop word) is a whole word, not the start of one; only a
+            // text that is a graph takes its last part for a prefix in any case
+            let toks = an.analyze(text);
+            let whole = toks.last().is_some_and(|t| (t.end as usize) < text.len());
+            if whole && (!an.graph || f.shingle != 0 || toks.iter().all(|t| t.len <= 1)) {
+                return Ok(Some(Q::Match {
+                    field: field.clone(),
+                    query: text.clone(),
+                    and: more.and,
+                    fuzz: Fuzz::None,
+                    prefix_length: 0,
+                    max_expansions: 50,
+                    msm: more.msm.clone(),
+                    boost,
+                    analyzer: more.analyzer.clone(),
+                    split_synonyms: false,
+                }));
+            }
+        }
         // (the shingle fields of `search_as_you_type` count words their own way)
         if f.shingle != 0 {
             return Ok(None);
         }
-        let an = self.search_analyzer(f, analyzer)?;
         let Some(toks) = stacked(&an, text) else {
             return Ok(None);
         };
