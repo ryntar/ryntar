@@ -4170,6 +4170,8 @@ fn query_type(q: &Q) -> &'static str {
         Q::DisMax { .. } => "DisjunctionMaxQuery",
         Q::Match { .. } => "BooleanQuery",
         Q::MatchPhrase { .. } => "PhraseQuery",
+        Q::Synonyms { .. } => "SynonymQuery",
+        Q::MultiPhrase { .. } => "MultiPhraseQuery",
         Q::MatchPhrasePrefix { .. } => "MultiPhraseQuery",
         Q::MultiTerm { .. } | Q::Prefix { .. } => "MultiTermQueryConstantScoreBlendedWrapper",
         Q::Fuzzy { .. } => "FuzzyQuery",
@@ -5075,13 +5077,17 @@ fn highlight_field(
         };
         let toks = crate::text::shingle_for(f.shingle, an.analyze(v));
         for q in &terms {
+            let (apart, q) = match q.strip_prefix(query::WORDS) {
+                Some(q) => (true, q),
+                None => (false, q.as_str()),
+            };
             if let Some((first, rest)) = q.split_once(query::PHRASE_SEP) {
                 let words: Vec<&str> = std::iter::once(first).chain(rest.split(query::PHRASE_SEP)).collect();
                 for (i, t) in toks.iter().enumerate() {
                     if t.term != words[0] {
                         continue;
                     }
-                    let mut last = t;
+                    let mut on = vec![t];
                     let mut ok = true;
                     for (k, w) in words.iter().enumerate().skip(1) {
                         match toks[i..]
@@ -5089,25 +5095,31 @@ fn highlight_field(
                             .take_while(|x| x.pos <= t.pos + k as u32)
                             .find(|x| x.pos == t.pos + k as u32 && x.term == *w)
                         {
-                            Some(x) => last = x,
+                            Some(x) => on.push(x),
                             None => {
                                 ok = false;
                                 break;
                             }
                         }
                     }
-                    if ok {
-                        matches.push((base + t.start, base + last.end, q.clone()));
+                    if ok && apart {
+                        let word = |t: &&crate::analysis::Token| {
+                            (base + t.start as usize, base + t.end as usize, t.term.clone())
+                        };
+                        matches.extend(on.iter().map(word));
+                    } else if ok {
+                        let end = on.last().map_or(t.end, |t| t.end);
+                        matches.push((base + t.start as usize, base + end as usize, q.to_string()));
                     }
                 }
             } else {
                 for t in &toks {
                     let hit = match q.strip_suffix('*') {
                         Some(p) => t.term.starts_with(p),
-                        None => *q == t.term,
+                        None => q == t.term,
                     };
                     if hit {
-                        matches.push((base + t.start, base + t.end, q.clone()));
+                        matches.push((base + t.start as usize, base + t.end as usize, q.to_string()));
                     }
                 }
             }

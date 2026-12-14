@@ -325,6 +325,42 @@ impl Scanner<'_> {
     }
 }
 
+/// The type Lucene's `StandardTokenizer` gives a token.
+pub fn kind(term: &str) -> crate::analysis::Kind {
+    use crate::analysis::Kind;
+    let hangul = |c: char| {
+        matches!(c as u32, 0x1100..=0x11FF | 0x3131..=0x318E | 0xA960..=0xA97C | 0xAC00..=0xD7A3 | 0xD7B0..=0xD7FB
+            | 0xFFA0..=0xFFDC)
+    };
+    let mut all: Option<Kind> = None;
+    for c in term.chars() {
+        let class = class_of(c);
+        let one = match class & WORD_BREAK {
+            _ if c == KEYCAP => return Kind::Emoji,
+            REGIONAL_INDICATOR => return Kind::Emoji,
+            EXTEND | FORMAT | ZWJ => continue,
+            // (what joins the digits of a number)
+            MIDNUM | MIDNUMLET | SINGLE_QUOTE | EXTENDNUMLET if all == Some(Kind::Num) => continue,
+            NUMERIC => Kind::Num,
+            KATAKANA => Kind::Katakana,
+            ALETTER if hangul(c) => Kind::Hangul,
+            EXTENDNUMLET if all.is_none() => continue,
+            _ if class & HAN != 0 => Kind::Ideographic,
+            _ if class & HIRAGANA != 0 => Kind::Hiragana,
+            _ if class & COMPLEX_CONTEXT != 0 => Kind::SoutheastAsian,
+            _ if !c.is_ascii() && class & (EMOJI_CHAR | EMOJI_MODIFIER | EMOJI_MODIFIER_BASE) != 0 => {
+                return Kind::Emoji
+            }
+            _ => return Kind::Alphanum,
+        };
+        if all.is_some_and(|k| k != one) {
+            return Kind::Alphanum;
+        }
+        all = Some(one);
+    }
+    all.unwrap_or(Kind::Alphanum)
+}
+
 /// UTF-16 length of a piece of text.
 fn units(s: &str) -> usize {
     s.chars().map(char::len_utf16).sum()
@@ -334,12 +370,7 @@ fn units(s: &str) -> usize {
 /// size ends, and the rest is scanned as new text — which is how Lucene splits long tokens.
 pub fn tokenize(text: &str, max_len: usize, out: &mut Vec<Token>) {
     scan(text, max_len, |start, end, pos| {
-        out.push(Token {
-            term: text[start..end].to_string(),
-            pos,
-            start,
-            end,
-        })
+        out.push(Token::word(text[start..end].to_string(), pos, start, end))
     });
 }
 

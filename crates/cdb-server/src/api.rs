@@ -654,6 +654,7 @@ impl Server {
             ("GET", [idx, "_settings"]) => self.get_settings(req, idx),
             ("GET", ["_settings"]) => self.get_settings(req, "_all"),
             ("PUT", [idx, "_settings"]) => self.put_settings(idx, req),
+            ("POST" | "GET", [idx, "_reload_search_analyzers"]) => self.reload_analyzers(idx),
             ("PUT", [idx, "_block", block]) => self.set_block(idx, block, true),
             ("DELETE", [idx, "_block", block]) => self.set_block(idx, block, false),
             ("PUT" | "POST", [idx, "_doc", id]) => self.index_one(req, idx, Some(id), false),
@@ -1254,6 +1255,17 @@ impl Server {
     }
 
     pub fn create_index_inner(&self, name: &str, body: &J) -> EsResult<Arc<Index>> {
+        self.create_index_like(name, body, None)
+    }
+
+    /// Creates an index; `analysis_of`: its analysis settings are read as those of another index are (the version
+    /// and the files of that one).
+    pub fn create_index_like(
+        &self,
+        name: &str,
+        body: &J,
+        analysis_of: Option<(u32, crate::analysis_files::Files)>,
+    ) -> EsResult<Arc<Index>> {
         valid_index_name(name)?;
         // index templates contribute settings, mappings and aliases; the request goes on top
         let body = &self.templates().apply(name, body);
@@ -1285,7 +1297,11 @@ impl Server {
                 format!("Validation Failed: 1: this action would add [{add}] shards, but this cluster currently has [{open}]/[{MAX_SHARDS}] maximum normal shards open;"),
             ));
         }
-        let settings = Settings::parse(body.get("settings").unwrap_or(&J::Null), util::uuid(), util::now_ms())?;
+        let mut settings = Settings::parse(body.get("settings").unwrap_or(&J::Null), util::uuid(), util::now_ms())?;
+        match analysis_of {
+            Some(other) => (settings.analysis_version, settings.analysis_files) = other,
+            None => settings.analysis_files = crate::analysis_files::collect(&settings.analysis)?,
+        }
         let mapping = match body.get("mappings") {
             Some(m) => Mapping::from_json(m)?,
             None => Mapping::new(),
@@ -1299,6 +1315,7 @@ impl Server {
             )));
         }
         let idx = Index::new(name, settings, mapping, self.storage.clone(), self.cache.clone())?.into_shared();
+        crate::index::check_analyzers(&idx.mapping(), &idx.analyzers)?;
         if let Some(a) = body.get("aliases").and_then(|x| x.as_object()) {
             for (an, f) in a.iter().filter_map(|(an, ad)| Some((an, ad.get("filter")?))) {
                 check_alias_filter(an, f)?;
@@ -1436,6 +1453,7 @@ impl Server {
             copy.update(&body)?;
             let analysis = i.settings.read().map(|s| s.analysis.clone()).unwrap_or(J::Null);
             copy.resolve(&analysis)?;
+            crate::index::check_analyzers(&copy, &i.analyzers)?;
             if let Ok(settings) = i.settings.read() {
                 crate::nested::check_fields_limit(&copy, &settings)?;
             }
@@ -1453,6 +1471,19 @@ impl Server {
             out.insert(i.name.clone(), json!({ "settings": s }));
         }
         ok(J::Object(out))
+    }
+
+    /// `_reload_search_analyzers`: the `updateable` filters take their words from the files again.
+    fn reload_analyzers(&self, expr: &str) -> EsResult<Response> {
+        let mut details = Vec::new();
+        for i in self.cat().resolve(expr, false)? {
+            let (names, files) = i.reread_analysis_files()?;
+            if !names.is_empty() {
+                i.set_analysis_files(files)?;
+            }
+            details.push((i.name.clone(), names, vec![crate::obs::node_id().to_string()]));
+        }
+        ok(reload_response(details))
     }
 
     fn put_settings(&self, expr: &str, req: &Request) -> EsResult<Response> {
@@ -2895,7 +2926,14 @@ impl Server {
             params.sort();
             // (the executor is part of the key: tests run one request through both and compare)
             let exec = if crate::exec::legacy_enabled() { "#legacy" } else { "" };
-            format!("{}?{:?}{exec}", body, params)
+            // (and so are the analyzers, once they were reloaded)
+            let reloads: u64 = targets.iter().map(|t| t.index.analyzers.generation()).sum();
+            let reloaded = if reloads > 0 {
+                format!("#{reloads}")
+            } else {
+                String::new()
+            };
+            format!("{}?{:?}{exec}{reloaded}", body, params)
         });
         // a request relative to `now` gives a different answer every millisecond: its text is not a cache key
         let cache_key =
@@ -3271,6 +3309,68 @@ impl Server {
         ok(J::Array(out))
     }
 
+    /// The analyzer an `_analyze` request defines itself (`tokenizer`, `filter`, `char_filter`), if it does. Names
+    /// are those of the index, when there is one.
+    fn adhoc_analyzer(
+        &self,
+        body: &J,
+        idx: Option<&&str>,
+    ) -> EsResult<Option<std::sync::Arc<crate::analysis::Analyzer>>> {
+        let part = |name: &str| body.get(name).filter(|v| !v.is_null() && v.as_array() != Some(&vec![]));
+        let tokenizer = match (part("tokenizer"), part("filter"), part("char_filter")) {
+            (Some(t), ..) => t.clone(),
+            (None, None, None) => return Ok(None),
+            // the filters of a normalizer: the text is one token
+            (None, filter, _) => {
+                for f in filter.and_then(|f| f.as_array()).into_iter().flatten() {
+                    let name = f.as_str().or_else(|| f["type"].as_str()).unwrap_or("");
+                    // (a filter of the index: its type)
+                    let of_index = match (f.as_str(), idx) {
+                        (Some(name), Some(i)) => {
+                            let index = self.cat().resolve(i, false)?.into_iter().next();
+                            let settings = index.as_ref().and_then(|i| i.settings.read().ok());
+                            settings.and_then(|s| s.analysis["filter"][name]["type"].as_str().map(String::from))
+                        }
+                        _ => None,
+                    };
+                    if !crate::analysis::normalizes(of_index.as_deref().unwrap_or(name)) {
+                        return Err(EsError::illegal(format!(
+                            "Custom normalizer may not use filter [{name}]"
+                        )));
+                    }
+                }
+                json!("keyword")
+            }
+        };
+        let list = |v: Option<&J>| match v {
+            Some(J::Array(a)) => J::Array(a.clone()),
+            Some(v) => json!([v]),
+            None => json!([]),
+        };
+        let own = json!({
+            "type": "custom",
+            "tokenizer": tokenizer,
+            "filter": list(part("filter")),
+            "char_filter": list(part("char_filter")),
+        });
+        let mut files = crate::analysis_files::collect(&own)?;
+        let mut def = json!({});
+        let unknown = |e: EsError| crate::analysis::unknown_global(&e).unwrap_or(e);
+        if let Some(i) = idx {
+            let index = self.cat().resolve(i, false)?.into_iter().next();
+            let settings = index.as_ref().and_then(|i| i.settings.read().ok());
+            if let Some(s) = &settings {
+                for kind in ["tokenizer", "filter", "char_filter"] {
+                    def[kind] = s.analysis.get(kind).cloned().unwrap_or(json!({}));
+                }
+                files = s.analysis_files.updated(&files);
+            }
+        }
+        def["analyzer"] = json!({"_adhoc": own});
+        let registry = crate::analysis::Registry::new(&def, crate::analysis::VERSION, &files).map_err(unknown)?;
+        Ok(Some(registry.get("_adhoc").map_err(unknown)?))
+    }
+
     fn analyze(&self, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
         let body = body_json(req)?;
         let texts: Vec<String> = match body.get("text") {
@@ -3284,13 +3384,7 @@ impl Server {
                 ))
             }
         };
-        let adhoc = match body.get("tokenizer") {
-            Some(tok) => {
-                let def = json!({"analyzer": {"_adhoc": {"type": "custom", "tokenizer": tok, "filter": body.get("filter").cloned().unwrap_or(json!([]))}}});
-                Some(crate::analysis::Registry::from_settings(&def)?.get("_adhoc")?)
-            }
-            None => None,
-        };
+        let adhoc = self.adhoc_analyzer(&body, idx)?;
         let an = match (
             idx,
             body.get("analyzer").and_then(|x| x.as_str()),
@@ -3326,11 +3420,12 @@ impl Server {
                     .ok_or_else(|| EsError::index_not_found(i))?;
                 (index.analyzers.get(a)?, 0)
             }
-            (None, a, _) => (
-                crate::analysis::shared(a.unwrap_or("standard"))
-                    .ok_or_else(|| EsError::illegal("failed to find analyzer"))?,
-                0,
-            ),
+            (None, a, _) => {
+                let name = a.unwrap_or("standard");
+                let found = crate::analysis::shared(name);
+                let a = found.ok_or_else(|| EsError::illegal(format!("failed to find global analyzer [{name}]")))?;
+                (a, 0)
+            }
             _ => (
                 crate::analysis::shared("standard").ok_or_else(|| EsError::illegal("failed to find analyzer"))?,
                 0,
@@ -3358,7 +3453,7 @@ impl Server {
                 n += c.len_utf16();
             }
             units[t.len()] = n;
-            let toks = crate::text::shingle_for(an.1, an.0.analyze(t));
+            let toks = crate::text::shingle_for(an.1, an.0.analyze_typed(t));
             // the last position counts tokens a filter removed, as Lucene's final position increment does
             let mut end_pos = toks.iter().map(|t| t.pos as i64).max().unwrap_or(-1);
             // (a bigram filter ends on its last bigram, not on the last character)
@@ -3369,35 +3464,13 @@ impl Server {
                     .iter()
                     .any(|f| matches!(f, crate::analysis::Filter::CjkBigram))
             {
-                let mut raw = Vec::new();
-                an.0.tokenizer.tokenize(t, &mut raw);
+                let raw = an.0.tokens(t);
                 end_pos = end_pos.max(raw.iter().map(|t| t.pos as i64).max().unwrap_or(-1));
             }
-            // a shingle filter at the end: its shingles are typed and span positions
-            let shingle = match an.0.filters.last() {
-                Some(crate::analysis::Filter::Shingle(o)) if !o.sep.is_empty() => Some(o.clone()),
-                _ => None,
-            };
-            // (kuromoji and nori type their tokens as words)
-            let ty = if matches!(
-                an.0.tokenizer,
-                crate::analysis::Tokenizer::Kuromoji(_) | crate::analysis::Tokenizer::Nori(_)
-            ) {
-                "word"
-            } else {
-                "<ALPHANUM>"
-            };
             for tok in toks {
-                let mut v = json!({"token": tok.term, "start_offset": base_offset + units[tok.start], "end_offset": base_offset + units[tok.end], "type": ty, "position": last_pos + 1 + tok.pos as i64});
-                if let Some(o) = &shingle {
-                    let n = tok.term.matches(o.sep.as_str()).count() + 1;
-                    if n >= 2 {
-                        v["type"] = json!("shingle");
-                        let len = n + 1 - if o.unigrams { 1 } else { o.min };
-                        if len > 1 {
-                            v["positionLength"] = json!(len);
-                        }
-                    }
+                let mut v = json!({"token": tok.term, "start_offset": base_offset + units[tok.start as usize], "end_offset": base_offset + units[tok.end as usize], "type": tok.kind.name(), "position": last_pos + 1 + tok.pos as i64});
+                if tok.len != 1 {
+                    v["positionLength"] = json!(tok.len);
                 }
                 tokens.push(v);
             }
@@ -3406,6 +3479,20 @@ impl Server {
         }
         ok(json!({ "tokens": tokens }))
     }
+}
+
+/// The answer of `_reload_search_analyzers`: the analyzers reloaded, by index.
+/// (every node that holds a copy of an index reloads its analyzers once: those are the "shards")
+pub fn reload_response(details: Vec<(String, Vec<String>, Vec<String>)>) -> J {
+    let shards: usize = details.iter().map(|d| d.2.len()).sum();
+    let details: Vec<J> = details
+        .into_iter()
+        .map(|(index, names, nodes)| json!({"index": index, "reloaded_analyzers": names, "reloaded_node_ids": nodes}))
+        .collect();
+    json!({
+        "_shards": {"total": shards, "successful": shards, "failed": 0},
+        "reload_details": details,
+    })
 }
 
 trait HasExpiry {
@@ -3685,6 +3772,254 @@ mod server_tests {
             node_name: "n".into(),
         };
         (Server::new(conf, storage, cache, pool, budget), dir)
+    }
+
+    /// The hits of a search: ids in order, with their scores.
+    fn found(s: &Server, index: &str, query: J) -> Vec<(String, f64)> {
+        let body = json!({"size": 50, "sort": ["_score", {"id": "asc"}], "query": query}).to_string();
+        let (st, r) = call(s, "POST", &format!("/{index}/_search"), &body);
+        assert_eq!(st, 200, "{body}: {r}");
+        let hits = r["hits"]["hits"].as_array().expect("hits");
+        hits.iter()
+            .map(|h| {
+                (
+                    h["_id"].as_str().unwrap_or("").to_string(),
+                    h["_score"].as_f64().unwrap_or(0.0),
+                )
+            })
+            .collect()
+    }
+
+    fn found_ids(s: &Server, index: &str, query: J) -> Vec<String> {
+        let mut ids: Vec<String> = found(s, index, query).into_iter().map(|h| h.0).collect();
+        ids.sort();
+        ids
+    }
+
+    fn fill(s: &Server, index: &str, field: &str, docs: &[&str]) {
+        let mut b = String::new();
+        for (i, d) in docs.iter().enumerate() {
+            let id = i + 1;
+            b.push_str(&format!(
+                "{}\n",
+                json!({"index": {"_index": index, "_id": id.to_string()}})
+            ));
+            b.push_str(&format!("{}\n", json!({"id": id, field: d})));
+        }
+        let (st, r) = call(s, "POST", "/_bulk?refresh=true", &b);
+        assert_eq!((st, r["errors"].clone()), (200, json!(false)), "{r}");
+    }
+
+    /// Queries whose text gives a token graph: synonyms of several words are phrases or adjacent spans.
+    #[test]
+    fn queries_follow_the_token_graph() {
+        let (s, dir) = server();
+        let create = json!({
+            "settings": {"number_of_shards": 1, "analysis": {
+                "filter": {"syn": {"type": "synonym_graph", "synonyms": ["dns, domain name system", "tv, telly"]}},
+                "analyzer": {"syn": {"tokenizer": "standard", "filter": ["lowercase", "syn"]}}
+            }},
+            "mappings": {"properties": {"t": {"type": "text", "analyzer": "standard", "search_analyzer": "syn"}}}
+        });
+        let (st, r) = call(&s, "PUT", "/g", &create.to_string());
+        assert_eq!(st, 200, "{r}");
+        fill(
+            &s,
+            "g",
+            "t",
+            &[
+                "the dns is down",
+                "the domain name system is down",
+                "a system whose domain has a name",
+                "telly tv telly",
+                "a tv",
+                "dns server is down",
+            ],
+        );
+        let ids = |q: J| found_ids(&s, "g", q);
+        assert_eq!(ids(json!({"match": {"t": "dns"}})), vec!["1", "2", "6"]);
+        assert_eq!(ids(json!({"match": {"t": "domain name system"}})), vec!["1", "2", "6"]);
+        let words = json!({"match": {"t": {"query": "dns", "auto_generate_synonyms_phrase_query": false}}});
+        assert_eq!(ids(words), vec!["1", "2", "3", "6"]);
+        assert_eq!(
+            ids(json!({"match": {"t": {"query": "dns down", "operator": "and"}}})),
+            vec!["1", "2", "6"]
+        );
+        assert_eq!(ids(json!({"match_phrase": {"t": "the dns is"}})), vec!["1", "2"]);
+        assert_eq!(
+            ids(json!({"match_phrase": {"t": "domain name system is down"}})),
+            vec!["1", "2"]
+        );
+        assert_eq!(
+            ids(json!({"match_phrase": {"t": {"query": "dns is down", "slop": 1}}})),
+            vec!["1", "2", "6"]
+        );
+        assert_eq!(
+            ids(json!({"match_phrase_prefix": {"t": "the dns is do"}})),
+            vec!["1", "2"]
+        );
+        assert_eq!(
+            ids(json!({"match_bool_prefix": {"t": "dns serv"}})),
+            vec!["1", "2", "6"]
+        );
+        assert_eq!(ids(json!({"query_string": {"query": "t:\"dns is\""}})), vec!["1", "2"]);
+        assert_eq!(
+            ids(json!({"multi_match": {"query": "dns is", "fields": ["t"], "type": "phrase"}})),
+            vec!["1", "2"]
+        );
+        assert_eq!(
+            ids(json!({"intervals": {"t": {"match": {"query": "dns is", "max_gaps": 0, "ordered": true}}}})),
+            vec!["1", "2"]
+        );
+        assert_eq!(
+            ids(json!({"bool": {"filter": [{"match_phrase": {"t": "dns is"}}]}})),
+            vec!["1", "2"]
+        );
+        // single words at one position count as one term: the document with more of them is ahead
+        let tv = found(&s, "g", json!({"match": {"t": "tv"}}));
+        assert_eq!(tv.iter().map(|h| h.0.as_str()).collect::<Vec<_>>(), vec!["4", "5"]);
+        assert_eq!(tv, found(&s, "g", json!({"match": {"t": "telly"}})));
+        assert_eq!(ids(json!({"match_phrase": {"t": "a tv"}})), vec!["5"]);
+        // a whole phrase is highlighted
+        let q = json!({"query": {"match": {"t": "dns"}}, "highlight": {"fields": {"t": {"number_of_fragments": 0}}}});
+        let (_, r) = call(&s, "POST", "/g/_search", &q.to_string());
+        let marked: Vec<&str> = r["hits"]["hits"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|h| h["highlight"]["t"][0].as_str())
+            .collect();
+        assert!(
+            marked.contains(&"the <em>domain name system</em> is down")
+                || marked.contains(&"the <em>domain</em> <em>name</em> <em>system</em> is down"),
+            "{marked:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn analyze_shows_graphs_types_and_ends() {
+        let (s, dir) = server();
+        let tokens = |b: J| {
+            let (st, r) = call(&s, "POST", "/_analyze", &b.to_string());
+            assert_eq!(st, 200, "{b}: {r}");
+            r["tokens"].as_array().cloned().unwrap_or_default()
+        };
+        let t = tokens(
+            json!({"tokenizer": "standard", "filter": [{"type": "synonym_graph", "synonyms": ["dns, domain name"]}], "text": "dns 1"}),
+        );
+        assert_eq!(
+            t,
+            vec![
+                json!({"token": "domain", "start_offset": 0, "end_offset": 3, "type": "SYNONYM", "position": 0}),
+                json!({"token": "dns", "start_offset": 0, "end_offset": 3, "type": "<ALPHANUM>", "position": 0, "positionLength": 2}),
+                json!({"token": "name", "start_offset": 0, "end_offset": 3, "type": "SYNONYM", "position": 1}),
+                json!({"token": "1", "start_offset": 4, "end_offset": 5, "type": "<NUM>", "position": 2}),
+            ]
+        );
+        let t = tokens(
+            json!({"tokenizer": "whitespace", "char_filter": [{"type": "mapping", "mappings": ["& => and"]}], "text": "a & b"}),
+        );
+        assert_eq!(
+            (t[1]["token"].clone(), t[1]["type"].clone()),
+            (json!("and"), json!("word"))
+        );
+        assert_eq!(
+            (t[2]["start_offset"].clone(), t[2]["end_offset"].clone()),
+            (json!(4), json!(5))
+        );
+        let t = tokens(json!({"filter": ["lowercase"], "text": "A B"}));
+        assert_eq!((t.len(), t[0]["token"].clone()), (1, json!("a b")));
+        let (st, _) = call(&s, "POST", "/_analyze", r#"{"filter":["stop"],"text":"a"}"#);
+        assert_eq!(st, 400);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Words of files are taken when an index is made; afterwards only `_reload_search_analyzers` reads them.
+    #[test]
+    fn analysis_files_are_kept_with_the_index() {
+        let (s, dir) = server();
+        let conf = dir.join("conf");
+        std::fs::create_dir_all(conf.join("analysis")).unwrap();
+        std::fs::write(conf.join("analysis/syn.txt"), "quick, fast\n").unwrap();
+        std::fs::write(conf.join("stop.txt"), "the\n").unwrap();
+        std::fs::write(dir.join("secret.txt"), "top-secret\n").unwrap();
+        crate::analysis_files::configure(Some(&conf)).unwrap();
+        let create = |updateable: bool, analyzer: &str, path: &str| {
+            json!({
+                "settings": {"number_of_shards": 1, "analysis": {
+                    "filter": {
+                        "syn": {"type": "synonym_graph", "synonyms_path": path, "updateable": updateable},
+                        "stops": {"type": "stop", "stopwords_path": "stop.txt"}
+                    },
+                    "analyzer": {
+                        "plain": {"tokenizer": "standard", "filter": ["stops"]},
+                        "syn": {"tokenizer": "standard", "filter": ["syn"]}
+                    }
+                }},
+                "mappings": {"properties": {"t": {"type": "text", "analyzer": analyzer, "search_analyzer": "syn"}}}
+            })
+            .to_string()
+        };
+        // paths stay in the directory, and nothing of another file is shown
+        for path in [
+            "../secret.txt",
+            "/etc/hosts",
+            "none.txt",
+            "analysis",
+            "a/../../secret.txt",
+        ] {
+            let (st, r) = call(&s, "PUT", "/bad", &create(true, "plain", path));
+            assert_eq!(st, 400, "{path}: {r}");
+            assert!(!r.to_string().contains("top-secret"), "{r}");
+            assert_eq!(call(&s, "GET", "/bad", "").0, 404);
+        }
+        // a filter that may change is for searches only
+        let (st, r) = call(&s, "PUT", "/bad", &create(true, "syn", "analysis/syn.txt"));
+        assert_eq!(st, 400, "{r}");
+        assert!(
+            r["error"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("not allowed to run in index time mode"),
+            "{r}"
+        );
+        assert_eq!(call(&s, "GET", "/bad", "").0, 404);
+
+        let (st, r) = call(&s, "PUT", "/w", &create(true, "plain", "analysis/syn.txt"));
+        assert_eq!(st, 200, "{r}");
+        fill(&s, "w", "t", &["a fast car", "a rapid car", "the car"]);
+        let ids = |s: &Server, q: &str| found_ids(s, "w", json!({"match": {"t": q}}));
+        assert_eq!(ids(&s, "quick"), vec!["1"]);
+        assert!(ids(&s, "the").is_empty());
+        // the file changes: nothing happens until it is reloaded
+        std::fs::write(conf.join("analysis/syn.txt"), "quick, fast, rapid\n").unwrap();
+        std::fs::write(conf.join("stop.txt"), "car\n").unwrap();
+        assert_eq!(ids(&s, "quick"), vec!["1"]);
+        let (st, r) = call(&s, "POST", "/w/_reload_search_analyzers", "");
+        assert_eq!(st, 200, "{r}");
+        assert_eq!(r["reload_details"][0]["index"], "w");
+        assert_eq!(r["reload_details"][0]["reloaded_analyzers"], json!(["syn"]));
+        assert_eq!(ids(&s, "quick"), vec!["1", "2"]);
+        // (the stop words are not updateable)
+        let (_, r) = call(&s, "POST", "/w/_analyze", r#"{"analyzer":"plain","text":"the car"}"#);
+        assert_eq!(r["tokens"][0]["token"], "car");
+        // a file that cannot be read any more changes nothing
+        std::fs::remove_file(conf.join("analysis/syn.txt")).unwrap();
+        assert_eq!(call(&s, "POST", "/w/_reload_search_analyzers", "").0, 400);
+        assert_eq!(ids(&s, "quick"), vec!["1", "2"]);
+        // the words are in the catalog, not in what the API shows
+        let shown = call(&s, "GET", "/w", "").1.to_string();
+        assert!(!shown.contains("rapid") && !shown.contains("analysis_files"), "{shown}");
+        call(&s, "POST", "/w/_flush", "");
+        s.save_catalog().unwrap();
+        let (s2, dir2) = server();
+        std::fs::copy(dir.join("catalog.json"), dir2.join("catalog.json")).unwrap();
+        assert_eq!(s2.load_catalog().unwrap(), 1);
+        let (st, r) = call(&s2, "POST", "/w/_analyze", r#"{"analyzer":"syn","text":"quick"}"#);
+        assert_eq!((st, r["tokens"].as_array().map(Vec::len)), (200, Some(3)), "{r}");
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(dir2);
     }
 
     /// A default pipeline applies however the write names its index: directly, through an alias, or as a new

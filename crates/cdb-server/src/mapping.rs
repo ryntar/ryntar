@@ -1542,6 +1542,12 @@ pub struct Settings {
     /// before this existed place every document by its `_id`)
     #[serde(default)]
     pub routed: bool,
+    /// how the analysis settings are read (`analysis::VERSION`; 0 — an index made before versions existed)
+    #[serde(default)]
+    pub analysis_version: u32,
+    /// the files the analysis settings name, as they were when the index was made
+    #[serde(default, skip_serializing_if = "crate::analysis_files::Files::is_empty")]
+    pub analysis_files: crate::analysis_files::Files,
 }
 
 fn default_true() -> bool {
@@ -1649,6 +1655,8 @@ impl Settings {
             request_cache: !matches!(flat.get("index.requests.cache.enable"), Some(J::Bool(false)))
                 && flat.get("index.requests.cache.enable").and_then(|x| x.as_str()) != Some("false"),
             routed: true,
+            analysis_version: crate::analysis::VERSION,
+            analysis_files: Default::default(),
             raw: J::Object(flat.into_iter().collect()),
         })
     }

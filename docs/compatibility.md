@@ -304,8 +304,7 @@ and `use_field`; `query_string` types `cross_fields`, `phrase_prefix`, `bool_pre
 
 Where scores differ from Elasticsearch by construction: `cross_fields` and `combined_fields` find the same
 documents but do not blend term statistics across fields (BM25F); `random_score` is a hash of the seed and the
-document id, so the order is repeatable but not the one Elasticsearch produces; span and interval scores follow
-the same formulas (sloppy-phrase frequency, interval saturation) over this server's own match enumeration.
+document id, so the order is repeatable but not the one Elasticsearch produces.
 
 Limits (ES defaults): 4096 clauses per query (`indices.query.bool.max_clause_count`), nesting depth 30
 (`indices.query.bool.max_nested_depth`), 65536 values in `terms` (`index.max_terms_count`).
@@ -571,17 +570,21 @@ Analyzers: `standard`, `simple`, `stop`, `whitespace`, `keyword`, the language a
 `finnish`, `french`, `galician`, `german`, `greek`, `hindi`, `hungarian`, `indonesian`, `irish`, `italian`,
 `latvian`, `lithuanian`, `norwegian`, `persian`, `portuguese`, `romanian`, `russian`, `serbian`, `sorani`,
 `spanish`, `swedish`, `turkish`, and `icu_analyzer`, `smartcn`, `kuromoji`, `nori`, `thai`. The language analyzers
-use Lucene's default stop word lists and no `stem_exclusion`. All Snowball stemmers are generated from the
+use Lucene's default stop word lists; a definition of one of them (`{"type": "german", ...}`) may give `stopwords` /
+`stopwords_path`, `standard` also `max_token_length`, `kuromoji` also `mode` and a user dictionary, `nori` also
+`decompound_mode`, `stoptags` and a user dictionary; a non-empty `stem_exclusion` is refused. All Snowball stemmers are generated from the
 Snowball revision Lucene 10.5.2 uses (the bundled `rust-stemmers` versions differed on Danish, Dutch, Finnish,
 French and German words); the Greek and Brazilian stemmers are ports of Lucene's. The `stemmer` token filter
-(`language` or `name`) takes the languages these give, plus `english` / `porter`, `porter2`, `german2`,
+(`language` or `name`) takes the languages these give, plus `english` / `porter`, `porter2`, `light_english` / `kstem`, `german2`,
 `possessive_english` and the `light_*` stemmers of French, German, Italian, Portuguese and Spanish; the other
-languages Elasticsearch knows (`light_english` / `kstem`, `minimal_*`, `light_russian`, `spanish_plural`, ...)
+languages Elasticsearch knows (`minimal_*`, `light_russian`, `spanish_plural`, ...)
 are refused, and an unknown one gives the reference's `Invalid stemmer class specified` error. The `snowball`
 filter takes the Snowball class names. Each was compared with Elasticsearch on
 thousands of words built from its own suffix tables (2,500 to 74,000 per language), with no difference.
 `_analyze` over an array of texts numbers positions and offsets as Elasticsearch does (a position gap of 100,
-none for the plugin analyzers; one offset unit between values). Token `type` is always `<ALPHANUM>`.
+none for the plugin analyzers; one offset unit between values), reports the `type` the tokenizer or filter gives, and `positionLength` when it is
+not 1. It takes `tokenizer`, `filter` and `char_filter` by name or as inline definitions; without a tokenizer the
+text is one token (a normalizer). `explain` and `attributes` are not implemented.
 
 Tokenizers: `standard` (`max_token_length`), `letter`, `icu_tokenizer`, `keyword`, `whitespace`, `edge_ngram` (`token_chars` by Unicode general
 category, like `Character.isLetter`), `thai`, `smartcn_tokenizer`, `kuromoji_tokenizer` (`mode` normal / search /
@@ -589,10 +592,17 @@ extended, `discard_punctuation`, `discard_compound_token`), `nori_tokenizer` (`d
 mixed, `discard_punctuation`).
 
 Filters: `lowercase`, `icu_normalizer`, `icu_folding` (checked against ES on 13 scripts), `asciifolding`, `stop`
-(`_english_`, `_none_` or a list), `porter_stem`, snowball stemmers, `decimal_digit`, `synonym_graph`
-(comma-separated groups; multi-word ones as phrases, as in ES), `edge_ngram`, `shingle`, `cjk_width`,
+(a named list, a list or a file; `ignore_case`), `porter_stem`, `kstem`, snowball stemmers, `decimal_digit`, `synonym`,
+`synonym_graph`, `flatten_graph`, `word_delimiter`, `word_delimiter_graph`, `dictionary_decompounder`,
+`keyword_marker`, `stemmer_override`, `keep`, `elision`, `edge_ngram`, `shingle`, `cjk_width`,
 `kuromoji_baseform`, `kuromoji_part_of_speech` (`stoptags`), `kuromoji_stemmer` (`minimum_length`), `ja_stop`,
-`hiragana_uppercase`, `katakana_uppercase`, `nori_part_of_speech` (`stoptags`), `nori_readingform`, `smartcn_stop`.
+`hiragana_uppercase`, `katakana_uppercase`, `kuromoji_readingform` (`use_romaji`), `kuromoji_number`,
+`kuromoji_completion` (`mode` index / query; at most 4,096 spellings of one token), `nori_part_of_speech`
+(`stoptags`), `nori_readingform`, `nori_number`, `smartcn_stop`.
+
+Character filters: `mapping`, `kuromoji_iteration_mark`. Others (`html_strip`, `pattern_replace`,
+`icu_normalizer`) are refused.
+
 A tokenizer or filter may be given by name or as an inline definition, in index settings and in `_analyze`.
 
 The dictionary analyzers are ports of the reference implementations over the same data (see
@@ -611,13 +621,81 @@ offsets:
 `kuromoji_tokenizer` takes inline `user_dictionary_rules` (`surface,segments,readings,part of speech`): the longest
 user word at a position replaces the system dictionary there and comes out as its segments
 (`scripts/compat/kuromoji-user-dict.txt`); `nori_tokenizer` takes `user_dictionary_rules` (`word [segment...]`) the
-same way, as common nouns (`scripts/compat/nori-user-dict.txt`; `_analyze` does not report the `positionLength` of a
-compound kept whole in `mixed` mode). Not implemented, and refused with an error rather than ignored: file user
-dictionaries (`user_dictionary`), `nbest_cost` / `nbest_examples`, the filters `kuromoji_readingform`, `kuromoji_number`,
-`kuromoji_completion`, `nori_number`, the `kuromoji_iteration_mark` character filter. A filter that reads dictionary
-attributes (part of speech, base form, reading) is applied where the tokenizer produces the word, whatever its
-place in the filter list; this differs from the reference only when a filter that restructures tokens (synonyms,
-shingles) is put before it.
+same way, as common nouns (`scripts/compat/nori-user-dict.txt`). Both take the rules from a file too
+(`user_dictionary`). A filter that reads dictionary attributes (part of speech, base form, reading) right after the
+tokenizer is applied inside it; elsewhere the words carry their attributes along.
+
+Refused with an error rather than ignored: `nbest_cost` / `nbest_examples`, `synonyms_set` (there is no `_synonyms`
+API), `keywords_pattern`, `remove_trailing: false` of `stop`, `hyphenation_decompounder`, options of `cjk_bigram`,
+and the tokenizers and filters not listed here.
+
+### Synonyms
+
+`synonym` and `synonym_graph` take groups (`a, b c`), explicit rules (`a b => c, d e`), `expand`, `lenient`,
+`format: wordnet`, escapes and comments, inline or from `synonyms_path`. The rules are analysed with the tokenizer
+and the filters before the synonym filter, with the exceptions and the errors of Elasticsearch (a
+`word_delimiter_graph`, `shingle` or similar filter before it "cannot be used to parse synonyms"). An `updateable`
+filter may only be used by a search analyzer.
+
+### Token graphs in queries
+
+A token may stand at the position of the one before it and may span several positions: synonyms, word parts,
+compounds of `nori` (`mixed`) and of the `kuromoji` search modes, edge n-grams, shingles. Queries are built from that
+graph as Elasticsearch builds them: single terms at one position count as one term (`SynonymQuery`), a multi-word
+way through the graph is a phrase (or, with `auto_generate_synonyms_phrase_query: false`, all its words), a
+`match_phrase` is a row of adjacent spans, or with a `slop` one phrase for each way. This holds for `match`,
+`match_phrase`, `match_phrase_prefix`, `match_bool_prefix`, `query_string`, `simple_query_string`, the field-centric types
+of `multi_match`, and `intervals` `match`. Not built from the graph: `multi_match` of type `cross_fields` and
+`combined_fields`, the shingle subfields of `search_as_you_type`, `more_like_this` and suggesters, which take the
+tokens as plain terms. A graph that stands for more texts than the limit of clauses is refused.
+
+Highlighting marks a phrase as one piece, and the words of a multi-word synonym one by one when the phrase was
+searched as adjacent spans (`match_phrase` over a token graph), as Elasticsearch does.
+
+`intervals` follow Lucene's interval iterators (minimal intervals, `max_gaps`, the choice of the next interval in an
+unordered or ordered group), so they find and score the same documents.
+
+### Files with words
+
+`synonyms_path`, `stopwords_path`, `keywords_path`, `keep_words_path`, `rules_path`, `mappings_path`,
+`word_list_path`, `protected_words_path`, `type_table_path`, `articles_path`, `stoptags_path` and `user_dictionary`
+name a file relative to the configuration directory: `--path-conf DIR` or `RYNTAR_PATH_CONF` (the `config/`
+directory of Elasticsearch). Without it these settings are refused.
+
+* A path stays in the directory: absolute paths, `..` and links that lead out of it are refused, and so is
+  anything but a regular file. A file is UTF-8, at most 5 MiB; the files of one index are at most 10 MiB together.
+* Whoever may create an index or call `_analyze` can learn the words of the files through the tokens, as in
+  Elasticsearch: keep nothing else in that directory, above all no credentials.
+* A filter that names a file and has the words inline too takes the file, as in Elasticsearch.
+* Errors name the setting and the path as it was given, where Elasticsearch writes the absolute path below its own
+  `config` directory, and an absolute path is refused without the `not_entitled_exception` cause. As in Elasticsearch, a rule that cannot be parsed is shown; never other
+  contents of the file.
+* The text of the files is read when the index is created and kept with the index: in the catalog of a single
+  node, in the cluster state, in snapshots. An index therefore opens and analyses the same way when a file was
+  changed or removed, and on nodes that do not have it. This differs from Elasticsearch, which reads the files again
+  whenever it opens an index, and cannot open the index without them.
+* `POST /{index}/_reload_search_analyzers` reads the files of the `updateable` filters again (in a cluster: the files of
+  the node that takes the request, for all nodes). When one of them cannot be read or parsed, nothing changes. The
+  other files are read again only by making a new index.
+
+### Indexes made by earlier versions
+
+An index remembers the version its analysis settings were made with, and one made before this was introduced keeps
+its tokens: `synonym` / `synonym_graph` put all words of a group one after another, character filters and the options
+of the built-in analyzers are ignored, and filters that read dictionary attributes act in the tokenizer wherever
+they stand. Its queries do not follow token graphs either (synonym groups are phrases, as they were). Only the types
+and position lengths `_analyze` shows are new. Reindexing brings the rest.
+
+Scores are computed the same way for all indexes; see "Scores" below for what changed in them.
+
+### Scores
+
+A query is brought to the form Lucene scores before it runs: nested `should` lists are joined, conjunctions are
+merged into the outer one, equal clauses count once with the sum of their boosts, a boost goes down to the
+clauses, a `dis_max` of one clause is that clause. The sums are Lucene's: the required clauses and the optional ones
+are added separately in double precision, each sum is rounded to a float, and then the two are added. Versions before
+this one added all clauses in one sum, so the last digit of the score of a `bool` with `must` and `should`, of
+nested `bool`, `dis_max` and `multi_match` queries may differ from what they gave.
 
 BM25 with Lucene arithmetic (float, SmallFloat norms, k1 + 1 in the weight) — `_score` matches ES to 1e-5.
 
@@ -687,7 +765,8 @@ time, error rate, store size and segment count are real.
    a dictionary, symbols that were pictographs in older emoji data, letters added in Unicode 17. The `standard`
    tokenizer has no such difference: it runs Lucene's grammar over the Unicode 12.1 tables the grammar is compiled
    against, and agrees with the reference on every code point.
-2. **Explicit synonym rules** (`a, b => c`) in `synonym_graph` are rejected; comma-separated groups work.
+2. **Files with words** (`synonyms_path`, `user_dictionary`, ...) are kept with the index when it is created and are not
+   read again when the index is opened, see [Files with words](#files-with-words).
 3. **Arrays** of keyword, numeric, date and boolean values and arrays of objects are supported with the
    Elasticsearch doc-values semantics (ADR-0033): any value matches a query, sorting takes the smallest value
    ascending and the largest descending, metrics see every value, a bucket counts a document once. Arrays of

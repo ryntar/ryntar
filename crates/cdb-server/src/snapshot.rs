@@ -986,6 +986,8 @@ fn local_meta(i: &Index) -> EsResult<IndexMeta> {
         replicas: s.replicas,
         routing: vec![],
         routed: s.routed,
+        analysis_version: s.analysis_version,
+        analysis_files: s.analysis_files,
     })
 }
 

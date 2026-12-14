@@ -1982,6 +1982,44 @@ pub struct Index {
     this: std::sync::OnceLock<std::sync::Weak<Index>>,
 }
 
+/// What a new mapping is checked for (an index that exists is opened as it is): its analyzers exist, and no
+/// field is indexed with one that is for searches only.
+pub fn check_analyzers(mapping: &Mapping, analyzers: &Registry) -> EsResult<()> {
+    let for_index = |name: &str| {
+        analyzers.get_for_index(name).map_err(|e| {
+            if e.typ != "mapper_exception" {
+                return e;
+            }
+            let mut outer = EsError::new(
+                400,
+                "mapper_parsing_exception",
+                format!("Failed to parse mapping: {}", e.reason),
+            );
+            outer.extra.push(("caused_by".into(), J::Object(e.cause())));
+            outer.inner = Some(Box::new(e));
+            outer
+        })
+    };
+    for f in mapping.fields.values() {
+        match &f.ty {
+            FType::Text {
+                analyzer,
+                search_analyzer,
+            } => {
+                for_index(analyzer)?;
+                if let Some(s) = search_analyzer {
+                    analyzers.get(s)?;
+                }
+            }
+            FType::SearchAsYouType { analyzer } => {
+                for_index(analyzer)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// A batch taken from a shard's buffer to be written out without the lock (see `Index::flush_unlocked`).
 struct Batch {
     /// the number of its first document
@@ -2262,6 +2300,33 @@ impl Index {
         self.check_blocks(&["read_only", "read_only_allow_delete", "metadata"])
     }
 
+    /// Reads the files of the `updateable` filters again: the analyzers that use them, and the files of the
+    /// index with the new ones. Nothing changes before [`Index::set_analysis_files`].
+    pub fn reread_analysis_files(&self) -> EsResult<(Vec<String>, crate::analysis_files::Files)> {
+        let settings = self
+            .settings
+            .read()
+            .map_err(|_| EsError::new(500, "exception", "settings lock"))?
+            .clone();
+        let names = self.analyzers.reloadable();
+        let newer = crate::analysis_files::collect_updateable(&settings.analysis)?;
+        let files = settings.analysis_files.updated(&newer);
+        Registry::new(&settings.analysis, settings.analysis_version, &files)?;
+        Ok((names, files))
+    }
+
+    /// Builds the analyzers from `files` and keeps them.
+    pub fn set_analysis_files(&self, files: crate::analysis_files::Files) -> EsResult<()> {
+        let mut settings = self
+            .settings
+            .write()
+            .map_err(|_| EsError::new(500, "exception", "settings lock"))?;
+        let analyzers = Registry::new(&settings.analysis, settings.analysis_version, &files)?;
+        settings.analysis_files = files;
+        self.analyzers.replace(analyzers);
+        Ok(())
+    }
+
     pub fn new(
         name: &str,
         settings: Settings,
@@ -2270,7 +2335,7 @@ impl Index {
         cache: Arc<BlockCache>,
     ) -> EsResult<Index> {
         mapping.resolve(&settings.analysis)?;
-        let analyzers = Registry::from_settings(&settings.analysis)?;
+        let analyzers = Registry::new(&settings.analysis, settings.analysis_version, &settings.analysis_files)?;
         // all mapping analyzers must exist
         for f in mapping.fields.values() {
             if let FType::Text {

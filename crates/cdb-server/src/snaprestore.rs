@@ -716,7 +716,13 @@ fn make_plan(srv: &Server, rname: &str, snap: &str, info: &J, b: &J) -> EsResult
         }
         check_target(&at, &target, &srv.cat())?;
         // (a setting this mode does not support is refused before anything is written)
-        settings_for(&p.meta)?;
+        let s = settings_for(&p.meta)?;
+        if s.analysis_version > crate::analysis::VERSION {
+            return Err(restore_err(format!(
+                "{at} index [{name}] was analysed by a newer version of ryntar"
+            )));
+        }
+        crate::analysis::Registry::new(&s.analysis, s.analysis_version, &s.analysis_files)?;
         indices.push(p);
     }
     let global = if include_global {
@@ -1373,6 +1379,8 @@ mod tests {
             replicas: 0,
             routing: vec![],
             routed: true,
+            analysis_version: crate::analysis::VERSION,
+            analysis_files: Default::default(),
         };
         let mut meta = serde_json::to_value(meta).unwrap();
         meta["shards"] = json!(shards);

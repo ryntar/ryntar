@@ -389,8 +389,8 @@ fn term(text: &str, t: &J, targets: &[crate::search::Target]) -> EsResult<Vec<J>
         options.truncate(size);
         entries.push(json!({
             "text": crate::util::utf8_json(&tok.term),
-            "offset": utf16(tok.start),
-            "length": utf16(tok.end) - utf16(tok.start),
+            "offset": utf16(tok.start as usize),
+            "length": utf16(tok.end as usize) - utf16(tok.start as usize),
             "options": options.into_iter().map(|(s, f, t)| json!({"text": t, "score": crate::search::score_json(s), "freq": f})).collect::<Vec<_>>(),
         }));
     }

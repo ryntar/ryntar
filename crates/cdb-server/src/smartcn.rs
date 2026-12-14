@@ -473,12 +473,7 @@ pub fn tokenize(text: &str, out: &mut Vec<Token>) {
                     WordType::SentenceBegin | WordType::SentenceEnd => continue,
                 };
                 if let Some(term) = term {
-                    out.push(Token {
-                        term,
-                        pos,
-                        start: byte_of[a],
-                        end: byte_of[b],
-                    });
+                    out.push(Token::word(term, pos, byte_of[a], byte_of[b]));
                 }
                 pos += 1;
             }

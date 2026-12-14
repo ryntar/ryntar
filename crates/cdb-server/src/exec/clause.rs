@@ -173,6 +173,15 @@ pub fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<B
             return legacy();
         }
     }
+    // (text that gives a token graph: the queries it stands for)
+    if let Some(g) = ctx.graph_query(q)? {
+        return compile(ctx, &g, st, scored);
+    }
+    if need {
+        if let Some(form) = ctx.score_form(q)? {
+            return compile(ctx, &form, st, scored);
+        }
+    }
     // `_id` (the id table) and `_ignored` (a per-segment map), as `ShardCtx::id_query` / `ignored_query`
     const ID: &str = "_id";
     match q {

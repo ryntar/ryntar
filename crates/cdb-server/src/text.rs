@@ -219,7 +219,9 @@ impl Part {
 /// lowercase filter (the default analyzer) does not build the tokens: the terms go to `f` from one buffer.
 fn for_each_term(an: &crate::analysis::Analyzer, shingle: u8, text: &str, f: &mut dyn FnMut(&str, u32)) {
     use crate::analysis::{Filter, Tokenizer};
-    if let (0, Tokenizer::Standard { max_len }, [] | [Filter::Lowercase]) = (shingle, &an.tokenizer, &an.filters[..]) {
+    if let (0, [], Tokenizer::Standard { max_len }, [] | [Filter::Lowercase]) =
+        (shingle, &an.char_filters[..], &an.tokenizer, &an.filters[..])
+    {
         let lower = !an.filters.is_empty();
         let mut buf = String::new();
         crate::uax29::scan(text, *max_len, |start, end, pos| {
@@ -1415,12 +1417,12 @@ pub fn shingle_for(shingle: u8, toks: Vec<crate::analysis::Token>) -> Vec<crate:
                     let chars: Vec<(usize, char)> = term.char_indices().collect();
                     for len in 1..=20usize.min(chars.len()) {
                         let e = chars[len - 1].0 + chars[len - 1].1.len_utf8();
-                        out.push(Token {
-                            term: term[..e].to_string(),
-                            pos: toks[i].pos,
-                            start: w[0].start,
-                            end: w[n - 1].end,
-                        });
+                        out.push(Token::word(
+                            term[..e].to_string(),
+                            toks[i].pos,
+                            w[0].start as usize,
+                            w[n - 1].end as usize,
+                        ));
                     }
                 }
             }
@@ -1429,11 +1431,13 @@ pub fn shingle_for(shingle: u8, toks: Vec<crate::analysis::Token>) -> Vec<crate:
         n => {
             let n = n as usize;
             toks.windows(n)
-                .map(|w| Token {
-                    term: w.iter().map(|t| t.term.as_str()).collect::<Vec<_>>().join(" "),
-                    pos: w[0].pos,
-                    start: w[0].start,
-                    end: w[n - 1].end,
+                .map(|w| {
+                    Token::word(
+                        w.iter().map(|t| t.term.as_str()).collect::<Vec<_>>().join(" "),
+                        w[0].pos,
+                        w[0].start as usize,
+                        w[n - 1].end as usize,
+                    )
                 })
                 .collect()
         }
@@ -1682,6 +1686,38 @@ mod tests {
             for_each_term(&an, 0, text, &mut |t, p| got.push((t.to_string(), p)));
             let want: Vec<(String, u32)> = an.analyze(text).into_iter().map(|t| (t.term, t.pos)).collect();
             assert_eq!(got, want, "{text}");
+        }
+    }
+
+    /// Analysis throughput of the indexing path, per chain (run by hand, see docs/compatibility.md, "Text
+    /// analysis"): `test --config profile.test.opt-level=3 -- --ignored --nocapture analysis_throughput`.
+    #[test]
+    #[ignore]
+    fn analysis_throughput() {
+        let reg = Registry::from_settings(&serde_json::json!({"analyzer": {
+            "stemmed": {"tokenizer": "standard", "filter": ["lowercase", {"type": "stop"}, "porter_stem"]},
+            "folded": {"tokenizer": "whitespace", "filter": ["lowercase", "asciifolding"]},
+        }}))
+        .unwrap();
+        let words = "The quick brown fox jumps over the lazy dog while Natalia counts 42 boxes of café supplies in \
+                     Wi-Fi covered warehouses, O'Neill said; Клиника работает ежедневно";
+        let rows: Vec<String> = (0..4000)
+            .map(|i| {
+                let shift = words.char_indices().nth(i % 60).map_or(0, |c| c.0);
+                format!("{} {i} {} {words}", &words[shift..], i * 7919 % 10007)
+            })
+            .collect();
+        let bytes: usize = rows.iter().map(String::len).sum();
+        let get = |r: u32| Ok(rows.get(r as usize).map(|v| vec![v.clone()]));
+        for name in ["standard", "stemmed", "folded", "nori", "kuromoji"] {
+            let an = reg.get(name).unwrap();
+            let mut best = f64::MAX;
+            for _ in 0..15 {
+                let t = std::time::Instant::now();
+                std::hint::black_box(analyze_range(&an, 0, 0, rows.len() as u32, &get).unwrap().sum_ttf);
+                best = best.min(t.elapsed().as_secs_f64());
+            }
+            println!("{name}: {:.1} MB/s", bytes as f64 / best / 1e6);
         }
     }
 

@@ -24,8 +24,11 @@ origins and terms, and the notices those projects require, is in
 THIRD-PARTY.md. In short:
 
 - Apache Lucene 10.5.2 (Apache License 2.0): ports of SloppyMath,
-  GreekStemmer, BrazilianStemmer; kuromoji, nori and smartcn dictionaries;
-  stop word lists.
+  GreekStemmer, BrazilianStemmer, the synonym, word delimiter, graph, number
+  and reading token filters and the mapping and iteration mark character
+  filters; kuromoji, nori and smartcn dictionaries;
+  stop word lists; KStem (developed by Bob Krovetz and Sergio Guzman-Lara,
+  CIIR-UMass Amherst, under the BSD-license); intervals.
   Apache Lucene, Copyright 2001-2025 The Apache Software Foundation.
   This product includes software developed at The Apache Software Foundation
   (http://www.apache.org/).

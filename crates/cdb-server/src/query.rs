@@ -172,6 +172,21 @@ pub enum Q {
         msm: Option<J>,
         boost: f32,
         analyzer: Option<String>,
+        /// `auto_generate_synonyms_phrase_query: false`: the words of a multi-word synonym stand anywhere
+        split_synonyms: bool,
+    },
+    /// terms that count as one: their frequencies add up (Lucene's `SynonymQuery`)
+    Synonyms {
+        field: String,
+        terms: Arc<Vec<String>>,
+        boost: f32,
+    },
+    /// a phrase with one of several terms at each position (relative to the first)
+    MultiPhrase {
+        field: String,
+        positions: Arc<Vec<(Vec<String>, u32)>>,
+        slop: u32,
+        boost: f32,
     },
     MatchPhrase {
         field: String,
@@ -235,6 +250,7 @@ pub enum Q {
         field: String,
         query: String,
         boost: f32,
+        more: Arc<crate::scoreform::PrefixMore>,
     },
     GeoBox {
         field: String,
@@ -340,6 +356,8 @@ impl Q {
             | Q::Match { field, .. }
             | Q::MatchPhrase { field, .. }
             | Q::MatchPhrasePrefix { field, .. }
+            | Q::Synonyms { field, .. }
+            | Q::MultiPhrase { field, .. }
             | Q::MultiTerm { field, .. }
             | Q::Fuzzy { field, .. }
             | Q::BoolPrefix { field, .. }
@@ -437,6 +455,16 @@ pub struct MultiMatchMore {
     pub slop: u32,
     pub max_expansions: usize,
     pub analyzer: Option<String>,
+    pub split_synonyms: bool,
+}
+
+/// `auto_generate_synonyms_phrase_query`, on by default: its negation.
+pub(crate) fn split_synonyms(params: &J) -> bool {
+    match params.get("auto_generate_synonyms_phrase_query") {
+        Some(J::Bool(b)) => !b,
+        Some(J::String(s)) => s == "false",
+        _ => false,
+    }
 }
 
 fn boost_of(v: &J) -> f32 {
@@ -499,7 +527,7 @@ pub fn parse(v: &J) -> EsResult<Q> {
 
 /// Limits over the parsed tree. Depth counts compound queries (bool, dis_max, constant_score); the JSON
 /// itself cannot nest deeper than serde_json's recursion limit, so the walk is bounded.
-fn check_limits(q: &Q, depth: usize, clauses: &mut usize) -> EsResult<()> {
+pub(crate) fn check_limits(q: &Q, depth: usize, clauses: &mut usize) -> EsResult<()> {
     let nested = |list: &[&[Q]], clauses: &mut usize| -> EsResult<()> {
         if depth + 1 > limits::MAX_NESTED_DEPTH {
             return Err(EsError::illegal(format!(
@@ -1203,6 +1231,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                         msm: m.get("minimum_should_match").cloned(),
                         boost: boost_of(p),
                         analyzer: m.get("analyzer").and_then(|x| x.as_str()).map(String::from),
+                        split_synonyms: split_synonyms(p),
                     },
                     p,
                 ),
@@ -1216,6 +1245,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                     msm: None,
                     boost: 1.0,
                     analyzer: None,
+                    split_synonyms: false,
                 },
             }
         }
@@ -1255,6 +1285,14 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 field,
                 query: p.get("query").map(json_text).unwrap_or_else(|| json_text(p)),
                 boost: boost_of(p),
+                more: Arc::new(crate::scoreform::PrefixMore {
+                    analyzer: p.get("analyzer").and_then(|x| x.as_str()).map(String::from),
+                    and: p
+                        .get("operator")
+                        .and_then(|x| x.as_str())
+                        .is_some_and(|o| o.eq_ignore_ascii_case("and")),
+                    msm: p.get("minimum_should_match").cloned(),
+                }),
             }
         }
         "multi_match" | "combined_fields" => {
@@ -1342,6 +1380,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                     msm: body.get("minimum_should_match").cloned(),
                     slop: body.get("slop").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
                     max_expansions: body.get("max_expansions").and_then(|x| x.as_u64()).unwrap_or(50) as usize,
+                    split_synonyms: split_synonyms(body),
                     analyzer: body.get("analyzer").and_then(|x| x.as_str()).map(String::from),
                 }),
             };
@@ -2249,6 +2288,14 @@ impl<'a> ShardCtx<'a> {
             let scores = need.then(|| const_scores(&docs, rows, boost));
             Res { docs, scores }
         };
+        if let Some(g) = self.graph_query(q)? {
+            return self.eval(&g, st, scored);
+        }
+        if need {
+            if let Some(form) = self.score_form(q)? {
+                return self.eval(&form, st, scored);
+            }
+        }
         if let Some(f) = q.searched_field().and_then(|f| self.field(f)) {
             if f.declared.as_deref() == Some("histogram") {
                 let why = format!(
@@ -2452,23 +2499,29 @@ impl<'a> ShardCtx<'a> {
             }
             Q::DisMax { queries, tie, boost } => {
                 let mut docs = RoaringBitmap::new();
-                // running maximum and sum per row: one clause's scores are alive at a time
-                let mut acc = need.then(|| (vec![0f32; rows as usize], vec![0f32; rows as usize]));
+                // running maximum and sum of the others per row: one clause's scores are alive at a time
+                // (the arithmetic of `scoreform::best`)
+                let mut acc = need.then(|| (vec![0f32; rows as usize], vec![0f64; rows as usize]));
                 for q in queries {
                     let p = self.eval(q, st, true)?;
-                    if let (Some((max, sum)), Some(ps)) = (acc.as_mut(), p.scores.as_ref()) {
+                    if let (Some((max, others)), Some(ps)) = (acc.as_mut(), p.scores.as_ref()) {
                         for d in &p.docs {
-                            let v = ps[d as usize];
-                            max[d as usize] = max[d as usize].max(v);
-                            sum[d as usize] += v;
+                            let d = d as usize;
+                            let v = ps[d];
+                            if v >= max[d] {
+                                others[d] += max[d] as f64;
+                                max[d] = v;
+                            } else {
+                                others[d] += v as f64;
+                            }
                         }
                     }
                     docs |= p.docs;
                 }
-                let scores = acc.map(|(mut max, sum)| {
+                let scores = acc.map(|(mut max, others)| {
                     for d in &docs {
-                        let (m, s) = (max[d as usize], sum[d as usize]);
-                        max[d as usize] = (m + (s - m) * tie) * boost;
+                        let (m, s) = (max[d as usize], others[d as usize]);
+                        max[d as usize] = (m as f64 + s * *tie as f64) as f32 * boost;
                     }
                     max
                 });
@@ -2484,6 +2537,7 @@ impl<'a> ShardCtx<'a> {
                 msm,
                 boost,
                 analyzer,
+                ..
             } => self.eval_match(
                 st,
                 field,
@@ -2497,6 +2551,13 @@ impl<'a> ShardCtx<'a> {
                 analyzer.as_deref(),
                 need,
             )?,
+            Q::Synonyms { field, terms, boost } => self.eval_synonyms(st, field, terms, *boost, need)?,
+            Q::MultiPhrase {
+                field,
+                positions,
+                slop,
+                boost,
+            } => self.eval_multi_phrase(st, field, positions, *slop, *boost, need)?,
             Q::MatchPhrase {
                 field,
                 query,
@@ -2521,7 +2582,12 @@ impl<'a> ShardCtx<'a> {
                 analyzer.as_deref(),
                 need,
             )?,
-            Q::BoolPrefix { field, query, boost } => self.eval_bool_prefix(st, field, query, *boost, need)?,
+            Q::BoolPrefix {
+                field,
+                query,
+                boost,
+                more,
+            } => self.eval_bool_prefix(st, field, query, *boost, more, need)?,
             Q::Tolerant {
                 query,
                 lenient,
@@ -3095,7 +3161,10 @@ impl<'a> ShardCtx<'a> {
     ) -> EsResult<Res> {
         let rows = st.seg.rows;
         let mut docs: Option<RoaringBitmap> = None;
-        let mut scores: Option<Vec<f64>> = need.then(|| vec![0f64; rows as usize]);
+        let sums = |any: bool| -> Option<Vec<f64>> { (need && any).then(|| vec![0f64; rows as usize]) };
+        // (required and optional clauses are added up apart: `scoreform::both`)
+        let mut scores = sums(!must.is_empty() || should.is_empty());
+        let mut optional = sums(!should.is_empty());
         let and = |docs: &mut Option<RoaringBitmap>, b: &RoaringBitmap| match docs {
             Some(d) => *d &= b,
             None => *docs = Some(b.clone()),
@@ -3163,7 +3232,7 @@ impl<'a> ShardCtx<'a> {
         let mut should_res: Vec<RoaringBitmap> = Vec::with_capacity(should.len());
         for q in should {
             let r = self.eval(q, st, true)?;
-            add(&mut scores, &r);
+            add(&mut optional, &r);
             should_res.push(r.docs);
         }
         let n_should = should.len() as i64;
@@ -3200,7 +3269,15 @@ impl<'a> ShardCtx<'a> {
         if let Some(d) = &st.deletes {
             docs -= &**d;
         }
-        let scores = scores.map(|s| s.into_iter().map(|x| (x as f32) * boost).collect());
+        let scores = match (scores, optional) {
+            (Some(m), Some(s)) => Some(
+                m.into_iter()
+                    .zip(s)
+                    .map(|(m, s)| crate::scoreform::both(m, s) * boost)
+                    .collect(),
+            ),
+            (m, s) => m.or(s).map(|s| s.into_iter().map(|x| (x as f32) * boost).collect()),
+        };
         Ok(Res { docs, scores })
     }
 
@@ -3867,6 +3944,11 @@ impl<'a> ShardCtx<'a> {
                     field: f,
                     query: query.to_string(),
                     boost: b,
+                    more: Arc::new(crate::scoreform::PrefixMore {
+                        analyzer: more.analyzer.clone(),
+                        and,
+                        msm: more.msm.clone(),
+                    }),
                 },
                 "phrase" => Q::MatchPhrase {
                     field: f,
@@ -3893,6 +3975,7 @@ impl<'a> ShardCtx<'a> {
                     msm: more.msm.clone(),
                     boost: b,
                     analyzer: more.analyzer.clone(),
+                    split_synonyms: more.split_synonyms,
                 },
             })
             .collect();
@@ -3915,7 +3998,7 @@ impl<'a> ShardCtx<'a> {
     }
 
     /// Whether the text of a full-text query has no terms after analysis (only stop words, punctuation).
-    fn analyzes_to_nothing(&self, q: &Q) -> EsResult<bool> {
+    pub(crate) fn analyzes_to_nothing(&self, q: &Q) -> EsResult<bool> {
         let empty = |field: &str, text: &str, analyzer: Option<&str>| -> EsResult<bool> {
             match self.field(field).filter(|f| f.ty.is_text()) {
                 Some(f) => Ok(self.search_analyzer(f, analyzer)?.terms(text).is_empty()),
@@ -4668,27 +4751,7 @@ impl<'a> ShardCtx<'a> {
             return parts.finish(false, None);
         }
         // the last position is the union of the postings of the expanded terms present in this segment
-        let mut merged: Vec<(u32, &[u32])> = Vec::new();
-        for (t, _) in &exp.terms {
-            if let Some(p) = tf.term(t) {
-                merged.extend(p.docs.iter().enumerate().map(|(i, d)| (*d, p.positions_of(i))));
-            }
-        }
-        merged.sort_unstable_by_key(|m| m.0);
-        let mut union = crate::text::Postings::default();
-        for (d, pos) in merged {
-            if union.docs.last() != Some(&d) {
-                union.docs.push(d);
-                union.pos_start.push(union.positions.len() as u32);
-            }
-            union.positions.extend_from_slice(pos);
-        }
-        union.pos_start.push(union.positions.len() as u32);
-        // positions of one document may come from several terms: each document's run is put in order
-        for i in 0..union.docs.len() {
-            let (a, b) = (union.pos_start[i] as usize, union.pos_start[i + 1] as usize);
-            union.positions[a..b].sort_unstable();
-        }
+        let union = union_postings(&tf, exp.terms.iter().map(|(t, _)| t.as_str()));
         let mut lists: Vec<&crate::text::Postings> = Vec::with_capacity(toks.len());
         for t in &toks[..toks.len() - 1] {
             match tf.term(&t.term) {
@@ -4704,6 +4767,89 @@ impl<'a> ShardCtx<'a> {
             let mut sum = exp.sum_idf;
             for t in lead {
                 sum += idf(self.doc_freq(f, &t.term)?, dc) as f64;
+            }
+            Ok(sum)
+        })
+    }
+
+    /// The first `max` terms of the shard that start with one of the prefixes, in the order of the prefixes and
+    /// of the dictionary.
+    pub(crate) fn prefixed_terms(&self, f: &FieldDef, prefixes: &[String], max: usize) -> EsResult<Vec<String>> {
+        let mut out: Vec<String> = Vec::new();
+        for prefix in prefixes {
+            let key = format!("pt\u{1}{}\u{1}{prefix}\u{1}{max}", f.col);
+            let exp = self.expansion(key, || {
+                let mut terms: Vec<String> = Vec::new();
+                for s in &self.snap.segs {
+                    let tf = s.seg.text_field(f, &self.index.analyzers)?;
+                    terms.extend(tf.prefix(prefix).take(max).map(|(_, s)| s.to_string()));
+                }
+                terms.sort_unstable();
+                terms.dedup();
+                terms.truncate(max);
+                Ok(Expansion {
+                    terms: terms.into_iter().map(|t| (t, 1.0)).collect(),
+                    df: 0,
+                    sum_idf: 0.0,
+                    doc_count: 0,
+                    entries: HashMap::new(),
+                })
+            })?;
+            for (t, _) in &exp.terms {
+                if out.len() < max && !out.contains(t) {
+                    out.push(t.clone());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn eval_synonyms(&self, st: &SegState, field: &str, terms: &[String], boost: f32, need: bool) -> EsResult<Res> {
+        let Some(f) = self.field(field).filter(|f| f.ty.is_text()) else {
+            return Ok(no_rows(st.seg.rows, need));
+        };
+        let tf = st.seg.text_field(f, &self.index.analyzers)?;
+        let (dc, ttf) = if need { self.field_stats(f)? } else { (0, 0) };
+        let alts: Vec<Vec<String>> = terms.iter().map(|t| vec![t.clone()]).collect();
+        self.synonym_res(st, &tf, f, &alts, boost, dc, ttf, need)
+    }
+
+    fn eval_multi_phrase(
+        &self,
+        st: &SegState,
+        field: &str,
+        positions: &[(Vec<String>, u32)],
+        slop: u32,
+        boost: f32,
+        need: bool,
+    ) -> EsResult<Res> {
+        let none = || no_rows(st.seg.rows, need);
+        let Some(f) = self.field(field).filter(|f| f.ty.is_text()) else {
+            return Ok(none());
+        };
+        let tf = st.seg.text_field(f, &self.index.analyzers)?;
+        let (dc, ttf) = if need { self.field_stats(f)? } else { (0, 0) };
+        // (one term: its postings; several: their union)
+        let unions: Vec<Option<crate::text::Postings>> = positions
+            .iter()
+            .map(|(terms, _)| (terms.len() != 1).then(|| union_postings(&tf, terms.iter().map(String::as_str))))
+            .collect();
+        let mut lists = Vec::with_capacity(positions.len());
+        for ((terms, _), union) in positions.iter().zip(&unions) {
+            match union.as_ref().or_else(|| tf.term(&terms[0])) {
+                Some(u) if !u.docs.is_empty() => lists.push(u),
+                _ => return Ok(none()),
+            }
+        }
+        let offs: Vec<u32> = positions.iter().map(|p| p.1).collect();
+        self.phrase_lists(st, &tf, &lists, &offs, slop, boost, dc, ttf, need, || {
+            let mut sum = 0f64;
+            for t in positions.iter().flat_map(|p| &p.0) {
+                // (a term no document holds weighs nothing: another one of its position matched)
+                let df = self.doc_freq(f, t)?;
+                if df > 0 {
+                    sum += idf(df, dc) as f64;
+                }
             }
             Ok(sum)
         })
@@ -4753,7 +4899,15 @@ impl<'a> ShardCtx<'a> {
         self.phrase_res(st, &tf, f, &terms, &offs, slop, boost, dc, ttf, need)
     }
 
-    fn eval_bool_prefix(&self, st: &SegState, field: &str, query: &str, boost: f32, need: bool) -> EsResult<Res> {
+    fn eval_bool_prefix(
+        &self,
+        st: &SegState,
+        field: &str,
+        query: &str,
+        boost: f32,
+        more: &crate::scoreform::PrefixMore,
+        need: bool,
+    ) -> EsResult<Res> {
         let rows = st.seg.rows;
         let none = || Res {
             docs: RoaringBitmap::new(),
@@ -4790,7 +4944,7 @@ impl<'a> ShardCtx<'a> {
             }
             return Ok(none());
         }
-        let an = self.search_analyzer(f, None)?;
+        let an = self.search_analyzer(f, more.analyzer.as_deref())?;
         let mut terms = crate::text::shingle_for(if f.shingle == 255 { 0 } else { f.shingle }, an.analyze(query));
         if terms.is_empty() {
             return Ok(none());
@@ -4836,8 +4990,41 @@ impl<'a> ShardCtx<'a> {
             }
         };
         parts.push(last_res);
-        parts.finish(false, None)
+        parts.finish(more.and, more.msm.as_ref())
     }
+}
+
+/// Nothing matched.
+fn no_rows(rows: u32, need: bool) -> Res {
+    Res {
+        docs: RoaringBitmap::new(),
+        scores: need.then(|| vec![0.0; rows as usize]),
+    }
+}
+
+/// The postings of several terms as those of one: the positions of each document in order.
+fn union_postings<'t>(tf: &TextField, terms: impl Iterator<Item = &'t str>) -> crate::text::Postings {
+    let mut merged: Vec<(u32, &[u32])> = Vec::new();
+    for t in terms {
+        if let Some(p) = tf.term(t) {
+            merged.extend(p.docs.iter().enumerate().map(|(i, d)| (*d, p.positions_of(i))));
+        }
+    }
+    merged.sort_unstable_by_key(|m| m.0);
+    let mut union = crate::text::Postings::default();
+    for (d, pos) in merged {
+        if union.docs.last() != Some(&d) {
+            union.docs.push(d);
+            union.pos_start.push(union.positions.len() as u32);
+        }
+        union.positions.extend_from_slice(pos);
+    }
+    union.pos_start.push(union.positions.len() as u32);
+    for i in 0..union.docs.len() {
+        let (a, b) = (union.pos_start[i] as usize, union.pos_start[i + 1] as usize);
+        union.positions[a..b].sort_unstable();
+    }
+    union
 }
 
 pub(crate) fn value_text(v: &J) -> String {
@@ -5492,6 +5679,56 @@ impl EditRows {
 /// For highlighting: all query terms for a field (with fuzzy and prefix expansion).
 /// Separator of phrase terms in the highlight term list.
 pub const PHRASE_SEP: &str = "\u{1}";
+/// Before a phrase whose words are marked one by one (a phrase that is evaluated as spans).
+pub const WORDS: char = '\u{2}';
+
+/// The terms to highlight of a query whose text gives a token graph; `false` when it does not.
+fn graph_terms(q: &Q, ctx: &ShardCtx, out: &mut Vec<String>) -> EsResult<bool> {
+    // (a phrase with a slop is one phrase for every way through the graph, and those are what is looked for;
+    // Elasticsearch marks such a phrase as a whole, and the words of one without a slop, its spans, one by one)
+    let sloppy = match q.clone() {
+        Q::MatchPhrase {
+            field,
+            query,
+            slop: 0,
+            boost,
+            analyzer,
+        } => Q::MatchPhrase {
+            field,
+            query,
+            slop: 1,
+            boost,
+            analyzer,
+        },
+        Q::MatchPhrasePrefix {
+            field,
+            query,
+            slop: 0,
+            max_expansions,
+            boost,
+            analyzer,
+        } => Q::MatchPhrasePrefix {
+            field,
+            query,
+            slop: 1,
+            max_expansions,
+            boost,
+            analyzer,
+        },
+        q => q,
+    };
+    let (Some(g), Some(field)) = (ctx.graph_query(&sloppy)?, q.searched_field()) else {
+        return Ok(false);
+    };
+    let from = out.len();
+    highlight_terms(&g, field, ctx, out)?;
+    if let Some(Q::Positional(..)) = ctx.graph_query(q)? {
+        for phrase in out[from..].iter_mut().filter(|t| t.contains(PHRASE_SEP)) {
+            phrase.insert(0, WORDS);
+        }
+    }
+    Ok(true)
+}
 
 pub fn highlight_terms(q: &Q, field: &str, ctx: &ShardCtx<'_>, out: &mut Vec<String>) -> EsResult<()> {
     match q {
@@ -5510,6 +5747,27 @@ pub fn highlight_terms(q: &Q, field: &str, ctx: &ShardCtx<'_>, out: &mut Vec<Str
         Q::ConstantScore { filter, .. } => highlight_terms(filter, field, ctx, out)?,
         Q::Nested(n) => highlight_terms(&n.query, field, ctx, out)?,
         Q::Term { field: f, value, .. } if f == field => out.push(value_text(value)),
+        Q::Match { field: f, .. }
+        | Q::MatchPhrase { field: f, .. }
+        | Q::MatchPhrasePrefix { field: f, .. }
+        | Q::BoolPrefix { field: f, .. }
+            if f == field && graph_terms(q, ctx, out)? => {}
+        Q::Synonyms { field: f, terms, .. } if f == field => out.extend(terms.iter().cloned()),
+        Q::MultiPhrase {
+            field: f, positions, ..
+        } if f == field => {
+            // every phrase it stands for, as long as they are few
+            let mut phrases: Vec<String> = vec![String::new()];
+            for (i, (terms, _)) in positions.iter().enumerate() {
+                let room = 1024 / phrases.len();
+                let sep = if i == 0 { "" } else { PHRASE_SEP };
+                phrases = phrases
+                    .iter()
+                    .flat_map(|p| terms.iter().take(room.max(1)).map(move |t| format!("{p}{sep}{t}")))
+                    .collect();
+            }
+            out.extend(phrases);
+        }
         Q::Match {
             field: f,
             query,
@@ -5580,6 +5838,7 @@ pub fn highlight_terms(q: &Q, field: &str, ctx: &ShardCtx<'_>, out: &mut Vec<Str
                             field: field.into(),
                             query: query.clone(),
                             boost: 1.0,
+                            more: crate::scoreform::PrefixMore::none(),
                         }
                     } else {
                         Q::Match {
@@ -5592,15 +5851,18 @@ pub fn highlight_terms(q: &Q, field: &str, ctx: &ShardCtx<'_>, out: &mut Vec<Str
                             msm: None,
                             boost: 1.0,
                             analyzer: None,
+                            split_synonyms: false,
                         }
                     };
                     highlight_terms(&sub, field, ctx, out)?;
                 }
             }
         }
-        Q::BoolPrefix { field: f, query, .. } if f == field => {
+        Q::BoolPrefix {
+            field: f, query, more, ..
+        } if f == field => {
             if let Some(fd) = ctx.mapping.get(f) {
-                let mut ts = ctx.search_analyzer(fd, None)?.terms(query);
+                let mut ts = ctx.search_analyzer(fd, more.analyzer.as_deref())?.terms(query);
                 if let Some(last) = ts.pop() {
                     out.extend(ts);
                     // on search_as_you_type the prefix is searched in the ._index_prefix field and does not reach the field's highlight

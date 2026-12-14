@@ -77,6 +77,9 @@ pub struct Config {
     /// Endpoints of S3-compatible services that snapshot repositories of the type `s3` may name, besides those of
     /// Amazon. Default: none. (Credentials come from the environment: `RYNTAR_S3_CLIENT_*`.)
     pub s3_endpoints: Vec<String>,
+    /// Directory of the word lists, synonyms and user dictionaries analysis settings name (`config/` of
+    /// Elasticsearch): a path in the settings cannot lead out of it. Default: none, such settings are refused.
+    pub path_conf: Option<PathBuf>,
     /// Requests that take at least this many milliseconds are written to the slow log (JSON lines on stderr).
     /// Default: off.
     pub slowlog_ms: Option<u64>,
@@ -126,6 +129,7 @@ impl Default for Config {
             path_repo: Vec::new(),
             gcs_endpoints: Vec::new(),
             s3_endpoints: Vec::new(),
+            path_conf: None,
             slowlog_ms: None,
             otlp_endpoint: None,
             trace_sample: 0.0,
@@ -340,6 +344,9 @@ impl Config {
             path_repo: list("path-repo", "RYNTAR_PATH_REPO"),
             gcs_endpoints: list("gcs-endpoints", "RYNTAR_GCS_ENDPOINTS"),
             s3_endpoints: list("s3-endpoints", "RYNTAR_S3_ENDPOINTS"),
+            path_conf: Some(get("path-conf", "RYNTAR_PATH_CONF", "").trim())
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from),
             slowlog_ms: get("slowlog-ms", "RYNTAR_SLOWLOG_MS", "").parse().ok(),
             otlp_endpoint: Some(get(
                 "otlp-endpoint",
@@ -428,6 +435,7 @@ mod tests {
             "--slowlog-ms=0",
             "--path-repo=/a, /b,",
             "--s3-endpoints=http://minio:9000",
+            "--path-conf=/etc/ryntar",
         ]))
         .unwrap();
         assert_eq!(c.http_addr, "127.0.0.1:0");
@@ -437,6 +445,7 @@ mod tests {
         assert_eq!(c.slowlog_ms, Some(0));
         assert_eq!(c.path_repo, ["/a", "/b"]);
         assert_eq!(c.s3_endpoints, ["http://minio:9000"]);
+        assert_eq!(c.path_conf.as_deref(), Some(std::path::Path::new("/etc/ryntar")));
         assert!(matches!(
             Config::from_args(&args(&["--masters", "a=h:1"])),
             Err(Error::Config(m)) if m.starts_with("cluster mode requires")

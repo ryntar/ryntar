@@ -45,6 +45,14 @@ the request gives 403. An endpoint the server does not classify requires `admin`
 `GET /_health/live` and `GET /_health/ready` are always open — they carry no data and are what the Kubernetes
 probes use. `/_prometheus/metrics` requires the `read` role when credentials are configured.
 
+## Files named in analysis settings
+
+`synonyms_path`, `user_dictionary` and the like read files of the directory given with `--path-conf` /
+`RYNTAR_PATH_CONF`, and nothing without it. Absolute paths, `..`, links that leave the directory and anything but
+regular files are refused; a file is at most 5 MiB, the files of an index 10 MiB. Any client that may call
+`_analyze` can learn words of these files, so the directory must hold word lists only, never credentials. See
+"Files with words" in [compatibility.md](compatibility.md).
+
 ## Destructive operations
 
 `DELETE /<expression>` refuses wildcards and `_all` (Elasticsearch `action.destructive_requires_name`, default

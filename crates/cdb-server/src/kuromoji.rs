@@ -4,13 +4,14 @@
 //! The text is a lattice of every dictionary word (and of "unknown" words by character class); the path with
 //! the least sum of word costs and connection costs between neighbours is the segmentation. Search mode adds a
 //! penalty to long words so that compounds come apart. The dictionary is Lucene's build of IPADIC, repacked.
-use crate::analysis::Token;
+use crate::analysis::{DictAttr, Token};
 use crate::lattice::{partition, Lattice, Link};
 use std::io::Read;
 
 static ENTRIES: &[u8] = include_bytes!("../data/kuromoji/entries.bin.gz");
 static CONNECTIONS: &[u8] = include_bytes!("../data/kuromoji/conn.bin.gz");
 static UNKNOWN: &[u8] = include_bytes!("../data/kuromoji/unknown.bin.gz");
+static READINGS: &[u8] = include_bytes!("../data/kuromoji/readings.bin.gz");
 static POS: &str = include_str!("../data/kuromoji/pos.txt");
 static STOP_TAGS: &str = include_str!("../data/kuromoji/stoptags.txt");
 pub static STOP_WORDS: &str = include_str!("../data/kuromoji/stopwords.txt");
@@ -217,7 +218,8 @@ struct Arc {
     /// where the word starts, and which arc ending there precedes it
     from: u32,
     from_arc: u32,
-    base: u32,
+    /// number of the dictionary entry + 1 (0 — an unknown word); for a user word the number of its rule
+    word: u32,
     left: u16,
     right: u16,
     word_cost: i16,
@@ -276,6 +278,10 @@ pub struct Options {
     pub stop: Option<std::sync::Arc<[bool]>>,
     /// `user_dictionary_rules`
     pub user: Option<std::sync::Arc<UserDict>>,
+    /// the single characters of `extended` mode are symbols, as in Lucene, not what the unknown word was taken for
+    pub symbol_ngrams: bool,
+    /// tokens carry what the dictionary says of them, for filters later in the chain
+    pub attributes: bool,
 }
 
 /// A user dictionary (Lucene's `UserDictionary`): surfaces and the segments each is given as.
@@ -283,17 +289,21 @@ pub struct Options {
 pub struct UserDict {
     /// (surface in UTF-16 units, lengths of its segments in units)
     entries: Vec<(Vec<u16>, Vec<usize>)>,
+    /// per entry: the readings of its segments and its part of speech
+    details: Vec<(Vec<String>, String)>,
 }
 
-/// The part of speech that marks a user dictionary word on the lattice (its `base` is the entry).
+/// The part of speech that marks a user dictionary word on the lattice (its `word` is the entry).
 const USER_POS: u16 = u16::MAX;
 const USER_COST: i16 = i16::MIN;
 const USER_ID: u16 = 5;
 
 impl UserDict {
     /// Rules `surface,segmentation,readings,part of speech` (`#` starts a comment).
-    pub fn parse(rules: &[String]) -> Result<UserDict, String> {
+    /// `strict`: the segmentation must spell the word, not only be as long.
+    pub fn parse(rules: &[String], strict: bool) -> Result<UserDict, String> {
         let mut entries: Vec<(Vec<u16>, Vec<usize>)> = Vec::new();
+        let mut details = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for (i, line) in rules.iter().enumerate() {
             let line = line.trim();
@@ -302,9 +312,9 @@ impl UserDict {
             }
             let parts: Vec<&str> = line.split(',').map(str::trim).collect();
             if parts.len() < 4 {
-                return Err(format!(
-                    "Illegal user dictionary entry {line} - the format is not right"
-                ));
+                // (what comes of reading the columns in Lucene)
+                let n = parts.len();
+                return Err(format!("Index {n} out of bounds for length {n}"));
             }
             let segs: Vec<&str> = parts[1].split_whitespace().collect();
             let readings: Vec<&str> = parts[2].split_whitespace().collect();
@@ -325,7 +335,8 @@ impl UserDict {
             }
             let surface: Vec<u16> = parts[0].encode_utf16().collect();
             let lens: Vec<usize> = segs.iter().map(|x| x.encode_utf16().count()).collect();
-            if surface.is_empty() || lens.iter().sum::<usize>() != surface.len() {
+            let spelled = segs.concat() == parts[0].split_whitespace().collect::<String>();
+            if surface.is_empty() || lens.iter().sum::<usize>() != surface.len() || (strict && !spelled) {
                 return Err(format!(
                     "Illegal user dictionary entry {} - the concatenated segmentation ({}) does not match the surface form ({})",
                     parts[0],
@@ -334,8 +345,9 @@ impl UserDict {
                 ));
             }
             entries.push((surface, lens));
+            details.push((readings.iter().map(|r| r.to_string()).collect(), parts[3].to_string()));
         }
-        Ok(UserDict { entries })
+        Ok(UserDict { entries, details })
     }
 
     /// The longest entry that starts at `pos`.
@@ -361,6 +373,8 @@ impl Options {
             base_form: false,
             stop: None,
             user: None,
+            symbol_ngrams: false,
+            attributes: false,
         }
     }
     /// The tokenizer of the `kuromoji` analyzer, with its base form and part-of-speech filters.
@@ -392,12 +406,91 @@ pub fn stop_tags(tags: Option<&[String]>) -> std::sync::Arc<[bool]> {
     }
 }
 
+/// The part of speech of a single character of an unknown word (Lucene's `NGRAM`): a general symbol.
+fn symbol_pos() -> u16 {
+    static AT: std::sync::LazyLock<u16> =
+        std::sync::LazyLock::new(|| POS.lines().position(|p| p == "記号-一般").unwrap_or(0) as u16);
+    *AT
+}
+
+/// Whether a part of speech of a user dictionary is one of `tags` (`None` — the default list).
+pub fn is_stop_tag(tags: Option<&[String]>, pos: &str) -> bool {
+    match tags {
+        None => STOP_TAGS.lines().any(|t| t.trim() == pos && !pos.starts_with('#')),
+        Some(tags) => tags.iter().any(|t| t == pos),
+    }
+}
+
 /// One word of the result: `[start, end)` in UTF-16 units, its part of speech and base form.
 struct Word {
     start: usize,
     end: usize,
     pos: u16,
-    base: u32,
+    /// as [`Arc::word`]
+    word: u32,
+    /// the number of words it is written as next to it (a compound), else 1
+    parts: u16,
+}
+
+/// What the dictionary and the user dictionary say of the words of the tokens.
+impl DictAttr {
+    fn japanese(d: &Dict, o: &Options, w: &Word, surface: &str) -> DictAttr {
+        let morph = w.word.checked_sub(1).map(|k| d.morphs[k as usize]);
+        DictAttr {
+            japanese_pos: w.pos,
+            user_pos: None,
+            base: match morph {
+                Some(m) if m.base != 0 && !o.base_form => Some(d.bases[m.base as usize].clone()),
+                _ => None,
+            },
+            reading: morph.map(|_| reading(w.word as usize - 1, surface)),
+            korean_tag: None,
+        }
+    }
+}
+
+/// The reading of dictionary entry `k` in katakana; an entry without one reads as it is written.
+fn reading(k: usize, surface: &str) -> Box<str> {
+    // per entry: a length `n << 1 | 1` and `n` katakana as offsets from U+30A0, or `n << 1` and `n` UTF-16 units
+    static R: std::sync::LazyLock<(Vec<u8>, Vec<u32>)> = std::sync::LazyLock::new(|| {
+        let raw = unpack(READINGS);
+        let mut at = Vec::with_capacity(dict().morphs.len());
+        let mut i = 0usize;
+        while i < raw.len() {
+            at.push(i as u32);
+            let n = raw[i] as usize;
+            i += 1 + if n & 1 == 1 { n >> 1 } else { n };
+        }
+        (raw, at)
+    });
+    let (raw, at) = &*R;
+    let i = at[k] as usize;
+    let n = raw[i] as usize;
+    if n == 0 {
+        return katakana_of(surface).into();
+    }
+    if n & 1 == 1 {
+        return raw[i + 1..i + 1 + (n >> 1)]
+            .iter()
+            .filter_map(|b| char::from_u32(0x30A0 + *b as u32))
+            .collect::<String>()
+            .into();
+    }
+    let units: Vec<u16> = raw[i + 1..i + 1 + n]
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    String::from_utf16_lossy(&units).into()
+}
+
+/// Hiragana letters as katakana, the rest as it is.
+pub fn katakana_of(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '\u{3041}'..='\u{3096}' => char::from_u32(c as u32 + 0x60).unwrap_or(c),
+            c => c,
+        })
+        .collect()
 }
 
 /// The arcs between `start` and `end` cost again, this time with the penalty on long words (and only the
@@ -486,7 +579,8 @@ fn commit(
                             start: arc.from as usize,
                             end: pos,
                             pos: arc.pos,
-                            base: arc.base,
+                            word: arc.word,
+                            parts: 1,
                         });
                         arc = arcs[pos][i];
                         parts = 0;
@@ -495,13 +589,18 @@ fn commit(
             }
         }
         let start = arc.from as usize;
-        if let Some(c) = compound.take_if(|c| c.start >= start) {
+        if let Some(mut c) = compound.take_if(|c| c.start >= start) {
             // the parts are all given but the first one: the compound goes before it
             if parts > 0 && !o.discard_compound {
+                c.parts = parts + 1;
                 out.push(c);
             }
         }
         if o.mode == Mode::Extended && arc.unknown {
+            let symbol = match o.symbol_ngrams {
+                true => symbol_pos(),
+                false => arc.pos,
+            };
             // an unknown word is given character by character
             let mut at = pos;
             while at > start {
@@ -513,8 +612,9 @@ fn commit(
                     out.push(Word {
                         start: from,
                         end: at,
-                        pos: arc.pos,
-                        base: 0,
+                        pos: symbol,
+                        word: 0,
+                        parts: 1,
                     });
                     parts += 1;
                 }
@@ -525,7 +625,8 @@ fn commit(
                 start,
                 end: pos,
                 pos: arc.pos,
-                base: arc.base,
+                word: arc.word,
+                parts: 1,
             });
             parts += 1;
         }
@@ -545,7 +646,7 @@ fn segment(text: &[u16], d: &Dict, o: &Options) -> Vec<Word> {
             cost: 0,
             from: 0,
             from_arc: 0,
-            base: 0,
+            word: 0,
             left: 0,
             right: 0,
             word_cost: 0,
@@ -553,7 +654,7 @@ fn segment(text: &[u16], d: &Dict, o: &Options) -> Vec<Word> {
             unknown: false,
         },
     );
-    let add = |lattice: &mut Lattice<Arc>, start: usize, end: usize, m: &Morph, unknown: bool| {
+    let add = |lattice: &mut Lattice<Arc>, start: usize, end: usize, m: &Morph, word: u32, unknown: bool| {
         let mut least = i32::MAX;
         let mut least_arc = 0u32;
         for (i, a) in lattice.arcs[start].iter().enumerate() {
@@ -569,7 +670,7 @@ fn segment(text: &[u16], d: &Dict, o: &Options) -> Vec<Word> {
                 cost: least + m.cost as i32,
                 from: start as u32,
                 from_arc: least_arc,
-                base: m.base,
+                word,
                 left: m.left,
                 right: m.right,
                 word_cost: m.cost,
@@ -602,9 +703,9 @@ fn segment(text: &[u16], d: &Dict, o: &Options) -> Vec<Word> {
                 right: USER_ID,
                 cost: USER_COST,
                 pos: USER_POS,
-                base: i as u32,
+                base: 0,
             };
-            add(&mut lattice, pos, pos + len, &m, false);
+            add(&mut lattice, pos, pos + len, &m, i as u32, false);
             any = true;
         }
         // every dictionary word that starts here: narrow the range of surfaces unit by unit
@@ -618,7 +719,7 @@ fn segment(text: &[u16], d: &Dict, o: &Options) -> Vec<Word> {
             if d.bounds[lo + 1] - d.bounds[lo] == len as u32 {
                 any = true;
                 for k in d.first[lo]..d.first[lo + 1] {
-                    add(&mut lattice, pos, pos + len, &d.morphs[k as usize], false);
+                    add(&mut lattice, pos, pos + len, &d.morphs[k as usize], k + 1, false);
                 }
             }
             if pos + len >= n {
@@ -648,7 +749,7 @@ fn segment(text: &[u16], d: &Dict, o: &Options) -> Vec<Word> {
             }
             if let Some(list) = d.unknown.get(class as usize) {
                 for m in list {
-                    add(&mut lattice, pos, pos + len, m, true);
+                    add(&mut lattice, pos, pos + len, m, 0, true);
                 }
             }
         }
@@ -698,22 +799,29 @@ pub fn tokenize(text: &str, o: &Options, out: &mut Vec<Token>) {
         last_start = w.start;
         if w.pos == USER_POS {
             // a user word is given as its segments, one position each
-            let lens = o
-                .user
-                .as_ref()
-                .map(|ud| ud.entries[w.base as usize].1.clone())
-                .unwrap_or_default();
+            let Some(ud) = &o.user else { continue };
+            let (lens, (readings, part_of_speech)) = (&ud.entries[w.word as usize].1, &ud.details[w.word as usize]);
             let mut at = w.start;
             for (k, l) in lens.iter().enumerate() {
                 if k > 0 {
                     pos += 1;
                 }
-                out.push(Token {
-                    term: String::from_utf16_lossy(&all[at..at + l]),
+                let mut t = Token::word(
+                    String::from_utf16_lossy(&all[at..at + l]),
                     pos,
-                    start: byte_of[at],
-                    end: byte_of[at + l],
-                });
+                    byte_of[at],
+                    byte_of[at + l],
+                );
+                if o.attributes {
+                    t.attr = Some(Box::new(DictAttr {
+                        japanese_pos: USER_POS,
+                        user_pos: Some(part_of_speech.as_str().into()),
+                        base: None,
+                        reading: readings.get(k).map(|r| r.as_str().into()),
+                        korean_tag: None,
+                    }));
+                }
+                out.push(t);
                 at += l;
             }
             continue;
@@ -724,17 +832,22 @@ pub fn tokenize(text: &str, o: &Options, out: &mut Vec<Token>) {
         {
             continue;
         }
-        let term = if o.base_form && w.base != 0 {
-            d.bases[w.base as usize].to_string()
-        } else {
-            String::from_utf16_lossy(&all[w.start..w.end])
+        let base = match w.word.checked_sub(1) {
+            Some(k) if o.base_form => d.morphs[k as usize].base,
+            _ => 0,
         };
-        out.push(Token {
-            term,
-            pos,
-            start: byte_of[w.start],
-            end: byte_of[w.end],
-        });
+        let surface = || String::from_utf16_lossy(&all[w.start..w.end]);
+        let term = if base != 0 {
+            d.bases[base as usize].to_string()
+        } else {
+            surface()
+        };
+        let mut t = Token::word(term, pos, byte_of[w.start], byte_of[w.end]);
+        t.len = w.parts;
+        if o.attributes {
+            t.attr = Some(Box::new(DictAttr::japanese(d, o, &w, &surface())));
+        }
+        out.push(t);
     }
 }
 

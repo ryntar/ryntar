@@ -210,7 +210,9 @@ fn required_role_of(method: &str, parts: &[&str], endpoint: &str) -> Role {
     ];
     if matches!(method, "GET" | "HEAD") {
         // refresh and flush change what searches see and what is on disk, so they are writes on every method
-        return if matches!(endpoint, "_refresh" | "_flush") {
+        return if endpoint == "_reload_search_analyzers" {
+            Role::Admin
+        } else if matches!(endpoint, "_refresh" | "_flush") {
             Role::Write
         } else {
             Role::Read

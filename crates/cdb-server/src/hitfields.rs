@@ -735,6 +735,10 @@ impl<'c, 'a> Explainer<'c, 'a> {
                 node(score, how, details)
             }
             Q::ConstantScore { filter, .. } => node(score, format!("ConstantScore({})", describe(filter)), vec![]),
+            Q::Match { .. } if self.ctx.graph_query(q)?.is_some() => match self.ctx.graph_query(q)? {
+                Some(g) => return self.explain(&g, seg_idx, st, row),
+                None => node(score, describe(q), vec![]),
+            },
             Q::Match {
                 field, boost, analyzer, ..
             } => match self.ctx.mapping.get(field).filter(|f| f.ty.is_text()) {
@@ -886,6 +890,20 @@ pub fn describe(q: &Q) -> String {
         }
         Q::Match { field, query, .. } | Q::BoolPrefix { field, query, .. } => format!("{field}:{query}"),
         Q::MatchPhrase { field, query, .. } => format!("{field}:\"{query}\""),
+        Q::Synonyms { field, terms, .. } => {
+            let terms: Vec<String> = terms.iter().map(|t| format!("{field}:{t}")).collect();
+            format!("Synonym({})", terms.join(" "))
+        }
+        Q::MultiPhrase { field, positions, .. } => {
+            let row: Vec<String> = positions
+                .iter()
+                .map(|(terms, _)| match terms.as_slice() {
+                    [t] => t.clone(),
+                    _ => format!("({})", terms.join(" ")),
+                })
+                .collect();
+            format!("{field}:\"{}\"", row.join(" "))
+        }
         Q::MatchPhrasePrefix { field, query, .. } => format!("{field}:\"{query}*\""),
         Q::MultiTerm { field, name, .. } => format!("{field}:{name}"),
         Q::Fuzzy { field, value, .. } => format!("{field}:{value}~"),

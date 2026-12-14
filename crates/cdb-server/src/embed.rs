@@ -343,6 +343,7 @@ fn start(mut cfg: Config, routes: Routes, reached: &mut Slot) -> Result<Server, 
     // Google and Amazon are trusted with repository traffic; all are empty by default
     objstore::configure_repo_policy(&cfg.path_repo, &cfg.gcs_endpoints, &cfg.s3_endpoints)
         .map_err(|e| Error::Config(format!("repository policy: {}", e.reason)))?;
+    crate::analysis_files::configure(cfg.path_conf.as_deref()).map_err(|e| Error::Config(e.reason))?;
 
     // buffer sizes and parallelism for this much memory, before anything is opened or built
     let sizes = memgov::init(memory.limit, cdb_common::sysinfo::total_memory() as usize);

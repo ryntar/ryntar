@@ -24,8 +24,8 @@
 //!
 //! **Exact scores.** Each scorer computes the legacy evaluator's arithmetic: a term `sim.score(freq, norm)`; a
 //! phrase `sim.score(phrase_freq, norm)` with the summed idf; a `match` of several parts the `f64` sum of the
-//! parts' `f32` scores in clause order (`Combiner`), back to `f32`; a `bool` the `f64` sum over `must` then
-//! `should` in request order, to `f32`, times the boost (`eval_bool`). The oracle compares the scores exactly.
+//! parts' `f32` scores in clause order (`Combiner`), back to `f32`; a `bool` the `f64` sums over `must` and
+//! over `should`, each to `f32`, then added (`both`), in the form Lucene scores a query in (`scoreform`). The oracle compares the scores exactly.
 
 use super::clause::{compile, const_shape, Clause, Verifier};
 use super::leaf_phrase::PhraseScorer;
@@ -34,6 +34,7 @@ use crate::error::{EsError, EsResult};
 use crate::index::{Dv, SegState};
 use crate::mapping::{FType, FieldDef};
 use crate::query::{fuzz_edits, parse_msm, value_text, Fuzz, ShardCtx, Q};
+use crate::scoreform::both;
 use crate::search::{Cand, SearchReq, SK};
 use crate::text::{idf, Bm25, TextField};
 use crate::textfmt::{TermInfo, NO_MORE};
@@ -193,6 +194,14 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
     if ctx.scope.is_some() {
         return Ok(None);
     }
+    if let Some(g) = ctx.graph_query(q)? {
+        return plan_with(ctx, &g, scored);
+    }
+    if scored && ctx.scores {
+        if let Some(form) = ctx.score_form(q)? {
+            return plan_with(ctx, &form, scored);
+        }
+    }
     Ok(Some(match q {
         Q::Named { query, .. } => return plan_with(ctx, query, scored),
         Q::Term { field, value, boost } => {
@@ -213,6 +222,7 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
             msm,
             boost,
             analyzer,
+            ..
         } if !matches!(fuzz, Fuzz::None | Fuzz::Fixed(0)) => {
             let Some(f) = text_field(ctx, field) else {
                 return Ok(None);
@@ -390,7 +400,12 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
         }
         // `match_bool_prefix` over a text field (`eval_bool_prefix`): its terms, the last one a prefix with the
         // constant score `boost`, at least one of them
-        Q::BoolPrefix { field, query, boost } => {
+        Q::BoolPrefix {
+            field,
+            query,
+            boost,
+            more,
+        } => {
             let Some(f) = text_field(ctx, field) else {
                 return Ok(None);
             };
@@ -398,7 +413,7 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
                 // (a search_as_you_type field takes its prefixes from a subfield)
                 return Ok(None);
             }
-            let an = ctx.search_analyzer(f, None)?;
+            let an = ctx.search_analyzer(f, more.analyzer.as_deref())?;
             let mut terms = crate::text::shingle_for(if f.shingle == 255 { 0 } else { f.shingle }, an.analyze(query));
             let Some(last) = terms.pop() else {
                 return Ok(Some(Node::Nothing));
@@ -418,7 +433,8 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
             if parts.len() == 1 {
                 return Ok(parts.pop());
             }
-            Node::Sum { parts, min: 1 }
+            let min = more.min(parts.len())?.max(1) as usize;
+            Node::Sum { parts, min }
         }
         Q::MultiMatch { .. } => match ctx.multi_match_expand(q) {
             Some(x) => return plan_with(ctx, &x, scored),
@@ -1033,8 +1049,8 @@ fn dis_max_bound0(m: f32, boost: f32) -> f32 {
     }
 }
 
-/// `dis_max` (`eval` of `Q::DisMax`): per row the maximum `m` of the parts' scores (from 0) and their `f32` sum
-/// `s`, both over the parts on the row in clause order; score `(m + (s - m) * tie) * boost`.
+/// `dis_max` (`eval` of `Q::DisMax`): per row the maximum `m` of the parts' scores (from 0) and the sum of the
+/// others, over the parts on the row in clause order; score `scoreform::best * boost`.
 struct DisMaxScorer<'a> {
     ps: Vec<Box<dyn DocScorer + 'a>>,
     tie: f32,
@@ -1088,15 +1104,8 @@ impl<'a> DisMaxScorer<'a> {
         if cand == NO_MORE {
             return NO_MORE;
         }
-        let (mut m, mut s) = (0f32, 0f32);
-        for p in self.ps.iter_mut() {
-            if p.doc() == cand {
-                let v = p.score();
-                m = m.max(v);
-                s += v;
-            }
-        }
-        self.score = (m + (s - m) * self.tie) * self.boost;
+        let on = self.ps.iter_mut().filter(|p| p.doc() == cand).map(|p| p.score());
+        self.score = crate::scoreform::best(on, self.tie) * self.boost;
         cand
     }
 }
@@ -1500,14 +1509,14 @@ impl<'a> BoolScorer<'a> {
         // the score's own arithmetic over the parts' maxima (an optional part that does not match adds 0): rounding
         // is monotone, so no row scores above it
         let bound = {
-            let mut acc = 0f64;
+            let (mut req, mut opt) = (0f64, 0f64);
             for p in &must {
-                acc += p.max_score() as f64;
+                req += p.max_score() as f64;
             }
             for p in &should {
-                acc += p.max_score().max(0.0) as f64;
+                opt += p.max_score().max(0.0) as f64;
             }
-            let b = (acc as f32) * boost;
+            let b = both(req, opt) * boost;
             if b.is_nan() || boost < 0.0 {
                 f32::INFINITY
             } else {
@@ -1619,16 +1628,16 @@ impl<'a> BoolScorer<'a> {
                 continue;
             }
             // clause scores in request order: must, then should
-            let mut acc = 0f64;
+            let (mut must, mut should) = (0f64, 0f64);
             for p in self.must.iter_mut() {
-                acc += p.score() as f64;
+                must += p.score() as f64;
             }
             for (i, p) in self.should.iter_mut().enumerate() {
                 if self.should_on[i] {
-                    acc += p.score() as f64;
+                    should += p.score() as f64;
                 }
             }
-            self.score = (acc as f32) * self.boost;
+            self.score = both(must, should) * self.boost;
             return cand;
         }
     }
@@ -2017,16 +2026,16 @@ fn seg_bound(ctx: &ShardCtx, st: &SegState, n: &Node) -> EsResult<Option<f32>> {
                 }
             };
             // (as `BoolScorer::new`)
-            let mut acc = 0f64;
+            let (mut req, mut opt) = (0f64, 0f64);
             for p in must {
                 let Some(m) = part(p)? else { return Ok(None) };
-                acc += m as f64;
+                req += m as f64;
             }
             for p in should {
                 let Some(m) = part(p)? else { return Ok(None) };
-                acc += m.max(0.0) as f64;
+                opt += m.max(0.0) as f64;
             }
-            let b = (acc as f32) * boost;
+            let b = both(req, opt) * boost;
             if b.is_nan() || *boost < 0.0 {
                 None
             } else {

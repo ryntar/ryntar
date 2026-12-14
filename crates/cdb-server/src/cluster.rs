@@ -75,6 +75,11 @@ pub struct IndexMeta {
     /// documents with a `_routing` live on the shard of their routing (false for indices made before)
     #[serde(default)]
     pub routed: bool,
+    /// as in the settings of an index (`mapping::Settings`)
+    #[serde(default)]
+    pub analysis_version: u32,
+    #[serde(default, skip_serializing_if = "crate::analysis_files::Files::is_empty")]
+    pub analysis_files: crate::analysis_files::Files,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -300,6 +305,13 @@ fn apply_cmd(s: &mut CState, c: &J) -> J {
             }
             J::Bool(true)
         }
+        "analysis_files" => match (s.indices.get_mut(&name), serde_json::from_value(c["files"].clone())) {
+            (Some(im), Ok(files)) if c["uuid"].as_str() == Some(im.uuid.as_str()) => {
+                im.analysis_files = files;
+                J::Bool(true)
+            }
+            _ => json!({"error": "no index"}),
+        },
         "set_aliases" => {
             if let Ok(a) = serde_json::from_value(c["aliases"].clone()) {
                 s.aliases = a;
@@ -1207,6 +1219,13 @@ impl Node {
                             }
                         }
                         let want = settings_for(im)?;
+                        let files_changed = i.settings.read().is_ok_and(|s| s.analysis_files != want.analysis_files);
+                        if files_changed {
+                            // (checked by the node that read them; the analyzers stay as they are otherwise)
+                            if let Err(e) = i.set_analysis_files(want.analysis_files.clone()) {
+                                cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "analyzers not reloaded"; index = name.as_str(), error = e.reason.as_str());
+                            }
+                        }
                         if let Ok(mut st) = i.settings.write() {
                             if st.replicas != want.replicas
                                 || st.refresh_interval != want.refresh_interval
@@ -1881,6 +1900,8 @@ pub(crate) fn settings_for(im: &IndexMeta) -> EsResult<Settings> {
     }
     s.replicas = im.replicas;
     s.routed = im.routed;
+    s.analysis_version = im.analysis_version;
+    s.analysis_files = im.analysis_files.clone();
     Ok(s)
 }
 
@@ -2618,6 +2639,7 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         ("DELETE", [idx]) if !idx.starts_with('_') => delete_index(n, idx),
         ("PUT" | "POST", [idx, "_mapping"]) => put_mapping(n, idx, req),
         ("PUT", [idx, "_settings"]) => put_settings(n, idx, req),
+        ("POST" | "GET", [idx, "_reload_search_analyzers"]) => reload_analyzers(n, idx),
         ("POST", ["_aliases"]) | ("PUT" | "POST" | "DELETE", [_, "_alias" | "_aliases", _]) => aliases(n, req),
         ("POST" | "PUT", ["_bulk"]) => bulk(n, req, None),
         ("POST" | "PUT", [idx, "_bulk"]) => bulk(n, req, Some(idx)),
@@ -2634,7 +2656,7 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         ("POST", [idx, "_forcemerge"]) => forcemerge(n, idx, req),
         (_, ["_cluster", "health"]) => health(n, req, None),
         (_, ["_cluster", "health", idx]) => health(n, req, Some(idx)),
-        ("GET", ["_cluster", "state"]) => ok(serde_json::to_value(&*n.sm.get()).unwrap_or(J::Null)),
+        ("GET", ["_cluster", "state"]) => ok(shown_state(&n.sm.get())),
         ("GET", ["_cat", "nodes"]) => cat_nodes(n),
         ("GET", ["_cat", "shards"]) => cat_shards(n),
         ("GET", ["_cat", "indices"]) => cat_indices(n, req, None),
@@ -2654,6 +2676,17 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         _ => return None,
     };
     Some(r)
+}
+
+/// The cluster state without the texts of the analysis files: those are shown nowhere.
+fn shown_state(s: &CState) -> J {
+    let mut v = serde_json::to_value(s).unwrap_or(J::Null);
+    for im in v["indices"].as_object_mut().into_iter().flat_map(|m| m.values_mut()) {
+        if let Some(im) = im.as_object_mut() {
+            im.remove("analysis_files");
+        }
+    }
+    v
 }
 
 // ---- indices and metadata
@@ -2713,13 +2746,17 @@ fn create_index_cmd(n: &Node, name: &str, b: &J) -> EsResult<J> {
     // index templates contribute settings, mappings and aliases; the request goes on top
     let b = &n.sm.get().templates.apply(name, b);
     // validation and parsing as on a single node
-    let settings = Settings::parse(b.get("settings").unwrap_or(&J::Null), util::uuid(), util::now_ms())?;
+    let mut settings = Settings::parse(b.get("settings").unwrap_or(&J::Null), util::uuid(), util::now_ms())?;
+    settings.analysis_files = crate::analysis_files::collect(&settings.analysis)?;
     let mapping = match b.get("mappings") {
         Some(m) => Mapping::from_json(m)?,
         None => Mapping::new(),
     };
     mapping.check_index_sort(&settings.sort)?;
     crate::nested::check_fields_limit(&mapping, &settings)?;
+    let analyzers =
+        crate::analysis::Registry::new(&settings.analysis, settings.analysis_version, &settings.analysis_files)?;
+    crate::index::check_analyzers(&mapping, &analyzers)?;
     let mut body = b.clone();
     if let Some(o) = body.as_object_mut() {
         o.remove("mappings");
@@ -2734,6 +2771,8 @@ fn create_index_cmd(n: &Node, name: &str, b: &J) -> EsResult<J> {
         replicas: settings.replicas,
         routing: vec![],
         routed: true,
+        analysis_version: settings.analysis_version,
+        analysis_files: settings.analysis_files,
     };
     n.propose_sync(json!({"op": "create_index", "name": name, "meta": meta}))
 }
@@ -2790,6 +2829,7 @@ fn put_mapping(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
         copy.update(&b)?;
         let analysis = i.settings.read().map(|s| s.analysis.clone()).unwrap_or(J::Null);
         copy.resolve(&analysis)?;
+        crate::index::check_analyzers(&copy, &i.analyzers)?;
         if let Ok(settings) = i.settings.read() {
             crate::nested::check_fields_limit(&copy, &settings)?;
         }
@@ -2807,6 +2847,22 @@ fn put_settings(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
         n.propose_sync(json!({"op": "settings_update", "name": i.name, "update": b}))?;
     }
     ok(json!({"acknowledged": true}))
+}
+
+/// `_reload_search_analyzers`: this node reads the files, and all nodes take them from the cluster state.
+fn reload_analyzers(n: &Node, expr: &str) -> EsResult<Response> {
+    let mut details = Vec::new();
+    for i in n.server.cat().resolve(expr, false)? {
+        let (names, files) = i.reread_analysis_files()?;
+        if !names.is_empty() {
+            n.propose_sync(json!({"op": "analysis_files", "name": i.name, "uuid": i.uuid, "files": files}))?;
+        }
+        let state = n.sm.get();
+        let routing = state.indices.get(&i.name).into_iter().flat_map(|m| &m.routing);
+        let holders: std::collections::BTreeSet<String> = routing.flat_map(|r| r.copies()).collect();
+        details.push((i.name.clone(), names, holders.into_iter().collect()));
+    }
+    ok(crate::api::reload_response(details))
 }
 
 fn aliases(n: &Node, req: &Request) -> EsResult<Response> {
@@ -4212,6 +4268,8 @@ mod tests {
                 replicas: 1,
                 routing: vec![Routing::default()],
                 routed: true,
+                analysis_version: crate::analysis::VERSION,
+                analysis_files: Default::default(),
             },
         );
         s
@@ -4224,6 +4282,36 @@ mod tests {
                 &json!({"op": "set_routing", "name": name, "uuid": uuid, "shard": sh, "routing": r, "expect": old}),
             );
         }
+    }
+
+    #[test]
+    fn analysis_files_travel_with_the_index_and_are_not_shown() {
+        let mut s = state_with_shard();
+        let (name, uuid) = s
+            .indices
+            .iter()
+            .map(|(n, i)| (n.clone(), i.uuid.clone()))
+            .next()
+            .unwrap();
+        let files = crate::analysis_files::Files::of(&[("syn.txt", "a, b\n")]);
+        let op = |uuid: &str| json!({"op": "analysis_files", "name": name, "uuid": uuid, "files": files});
+        // (an index made again under the same name has files of its own)
+        apply_cmd(&mut s, &op("another"));
+        assert!(s.indices[&name].analysis_files.is_empty());
+        apply_cmd(&mut s, &op(&uuid));
+        let stored: CState = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
+        assert!(stored.indices[&name].analysis_files == files);
+        let settings = settings_for(&stored.indices[&name]).unwrap();
+        assert_eq!(settings.analysis_files.get("syn.txt"), Some("a, b\n"));
+        assert_eq!(settings.analysis_version, crate::analysis::VERSION);
+        assert!(shown_state(&s)["indices"][&name].get("analysis_files").is_none());
+        // the state of an earlier version has neither
+        let mut old = serde_json::to_value(&s).unwrap();
+        let im = old["indices"][&name].as_object_mut().unwrap();
+        im.remove("analysis_files");
+        im.remove("analysis_version");
+        let old: CState = serde_json::from_value(old).unwrap();
+        assert_eq!(old.indices[&name].analysis_version, 0);
     }
 
     #[test]

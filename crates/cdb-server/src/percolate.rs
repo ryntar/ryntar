@@ -272,7 +272,12 @@ pub fn rewrite(srv: &Server, target: &str, body: &J, slots: &mut Slots) -> EsRes
     if !analysis.is_null() {
         create["settings"]["index"]["analysis"] = analysis;
     }
-    srv.create_index_inner(&temp, &create)?;
+    let analysis_of = first
+        .settings
+        .read()
+        .map(|s| (s.analysis_version, s.analysis_files.clone()))
+        .ok();
+    srv.create_index_like(&temp, &create, analysis_of)?;
     let guard = TempIndex {
         srv,
         name: temp.clone(),

@@ -837,8 +837,8 @@ pub fn termvectors(srv: &Server, req: &Request, index: &str, id: Option<&str>) -
                 let utf16 = |byte: usize| prefix.get(byte).copied().unwrap_or(units);
                 terms.entry(tok.term.clone()).or_default().push((
                     pos_base + tok.pos,
-                    off_base + utf16(tok.start),
-                    off_base + utf16(tok.end),
+                    off_base + utf16(tok.start as usize),
+                    off_base + utf16(tok.end as usize),
                 ));
                 last = last.max(tok.pos + 1);
             }
