@@ -1431,6 +1431,9 @@ struct BoolScorer<'a> {
     doc: u32,
     score: f32,
     should_on: Vec<bool>,
+    /// `should` parts that no longer lead (MaxScore): a row matching only such parts scores at most the
+    /// minimum competitive score, so rows are taken from the other parts and these are only advanced to them
+    trails: Vec<bool>,
     err: Option<EsError>,
     /// an upper bound of every score (`f32::INFINITY` when the parts give none)
     bound: f32,
@@ -1513,6 +1516,7 @@ impl<'a> BoolScorer<'a> {
             doc: 0,
             score: 0.0,
             should_on: vec![false; n],
+            trails: vec![false; n],
             err: None,
             bound,
             done: false,
@@ -1542,8 +1546,10 @@ impl<'a> BoolScorer<'a> {
             },
             Lead::Should => {
                 let mut c = NO_MORE;
-                for p in self.should.iter_mut() {
-                    c = c.min(p.advance(target));
+                for (p, trails) in self.should.iter_mut().zip(&self.trails) {
+                    if !trails {
+                        c = c.min(p.advance(target));
+                    }
                 }
                 c
             }
@@ -1650,7 +1656,32 @@ impl DocScorer for BoolScorer<'_> {
     fn set_min_competitive(&mut self, thr: f32) {
         if thr >= self.bound {
             self.done = true;
+            return;
         }
+        if !matches!(self.lead, Lead::Should) || self.boost.is_nan() || self.boost < 0.0 {
+            return;
+        }
+        // the parts with the smallest maxima trail while the score of a row matching only them stays at or below
+        // `thr`: bounded by the score's own arithmetic over their maxima (in request order, an optional part
+        // that does not match adds 0, rounding is monotone); at least one part keeps leading
+        let mut order: Vec<usize> = (0..self.should.len()).collect();
+        order.sort_by(|&a, &b| self.should[a].max_score().total_cmp(&self.should[b].max_score()).then(a.cmp(&b)));
+        let mut trails = vec![false; self.should.len()];
+        for &i in &order[..order.len().saturating_sub(1)] {
+            trails[i] = true;
+            let mut acc = 0f64;
+            for (p, t) in self.should.iter().zip(&trails) {
+                if *t {
+                    acc += p.max_score().max(0.0) as f64;
+                }
+            }
+            let b = (acc as f32) * self.boost;
+            if b.is_nan() || b > thr {
+                trails[i] = false;
+                break;
+            }
+        }
+        self.trails = trails;
     }
     fn cost(&self) -> u64 {
         match &self.lead {
