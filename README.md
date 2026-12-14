@@ -65,7 +65,7 @@ For development, `cargo build --profile fast -p cdb-server` builds without link-
 
 The server binds to `127.0.0.1` by default. Cluster nodes authenticate each other with a shared secret
 (`RYNTAR_CLUSTER_SECRET_FILE`, mandatory in cluster mode); client authentication with roles is optional
-(`RYNTAR_AUTH_FILE`, `RYNTAR_PASSWORD`). Details and limits: [docs/security.md](docs/security.md).
+(`RYNTAR_AUTH_FILE`, `RYNTAR_PASSWORD`), and so is TLS (`RYNTAR_TLS_CERT`, `RYNTAR_TLS_KEY`). Details and limits: [docs/security.md](docs/security.md).
 
 ## Deployment
 

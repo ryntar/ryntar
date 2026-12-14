@@ -4,6 +4,7 @@ use crate::routes::{self, Database, Found, Request, Response, Route, Routes};
 use crate::settings::{check_cluster_secret, hostname, Config, Error, Memory};
 use crate::{
     api, cluster, http, ilmrun, index, memgov, merge_policy, objstore, obs, s3, search, snaprestore, snapshot, tasks,
+    tls,
     util, vectors, ES_VERSION,
 };
 use cdb_common::log::{Level, Module};
@@ -339,6 +340,7 @@ pub(crate) fn nap(time: Duration, end: &AtomicBool) -> bool {
 fn start(mut cfg: Config, routes: Routes, reached: &mut Slot) -> Result<Server, Error> {
     let memory = Memory::of(&cfg)?;
     init_auth(&mut cfg)?;
+    let tls = tls::start(cfg.tls.as_ref(), cfg.cluster.is_some())?;
     // where snapshot repositories may live (ES `path.repo`) and which storage endpoints besides those of
     // Google and Amazon are trusted with repository traffic; all are empty by default
     objstore::configure_repo_policy(&cfg.path_repo, &cfg.gcs_endpoints, &cfg.s3_endpoints)
@@ -412,7 +414,7 @@ fn start(mut cfg: Config, routes: Routes, reached: &mut Slot) -> Result<Server, 
         clustered: cfg.cluster.is_some(),
         open: true,
     };
-    let started = server.run(&cfg, memory.limit);
+    let started = server.run(&cfg, memory.limit, tls);
     if let Err(e) = started {
         // nothing was served: there is nothing to write out
         if server.close(false).is_err() || server.clustered {
@@ -509,12 +511,22 @@ impl Server {
     }
 
     /// Loads the data and starts the threads, the accepting one last.
-    fn run(&mut self, cfg: &Config, memory_limit: usize) -> Result<(), Error> {
+    fn run(
+        &mut self,
+        cfg: &Config,
+        memory_limit: usize,
+        tls: Option<(Arc<tls::Tls>, tls::Follower)>,
+    ) -> Result<(), Error> {
         // what is measured from here on keeps the process under its memory
         if let Some(mut governor) = memgov::Governor::new(cfg.release_memory) {
             let (relief, quit) = (Relief(Arc::downgrade(&self.core)), self.quit.clone());
             self.threads
                 .push(spawn("memory", move || governor.run(&relief, &quit))?);
+        }
+        let (tls, follow) = tls.unzip();
+        if let Some(follow) = follow {
+            let stop = self.stop.clone();
+            self.threads.push(spawn("tls-files", move || follow.run(&stop))?);
         }
         let core = &self.core;
         let single = cfg.cluster.is_none();
@@ -575,7 +587,7 @@ impl Server {
         let (core, stop) = (self.core.clone(), self.stop.clone());
         self.threads
             .push(spawn("snapshot-janitor", move || snapshot::janitor(&core.api, &stop))?);
-        cdb_common::log!(Module::Core, Level::Info, "ryntar-server listening"; addr = cfg.http_addr.as_str(), version = ES_VERSION);
+        cdb_common::log!(Module::Core, Level::Info, "ryntar-server listening"; addr = cfg.http_addr.as_str(), tls = cfg.tls.is_some(), version = ES_VERSION);
         let listen = |e: std::io::Error| Error::Listen(format!("listen {}: {e}", cfg.http_addr));
         let listener = TcpListener::bind(&cfg.http_addr).map_err(listen)?;
         listener.set_nonblocking(true).map_err(listen)?;
@@ -598,7 +610,7 @@ impl Server {
         let handler: http::Handler = Arc::new(move |req: &http::Request| core.respond(req));
         let (gate, stop, served) = (self.gate.clone(), self.stop.clone(), self.served.clone());
         self.threads.push(spawn("http-accept", move || {
-            http::serve(listener, handler, gate, stop);
+            http::serve(listener, tls, handler, gate, stop);
             served.set();
         })?);
         Ok(())

@@ -805,7 +805,7 @@ impl Node {
         } else {
             None
         };
-        let agent = ureq::AgentBuilder::new()
+        let agent = crate::tls::peer_agent(ureq::AgentBuilder::new())
             .timeout_connect(Duration::from_secs(1))
             .timeout(Duration::from_secs(60))
             .max_idle_connections_per_host(32)
@@ -857,8 +857,8 @@ impl Node {
 
     /// Internal request; continues the trace of the current request (W3C traceparent).
     fn req(&self, addr: &str, path: &str) -> ureq::Request {
-        let r =
-            crate::auth::sign(self.agent.post(&format!("http://{addr}{path}"))).set("content-type", "application/json");
+        let r = crate::auth::sign(self.agent.post(&crate::tls::peer_url(addr, path)))
+            .set("content-type", "application/json");
         match crate::obs::current() {
             Some(t) => r.set("traceparent", &t.traceparent()),
             None => r,
@@ -997,7 +997,7 @@ impl Node {
         for addr in nodes {
             while Instant::now() < end {
                 let v = self
-                    .internal_get(&format!("http://{addr}/_internal/state/applied"))
+                    .internal_get(&crate::tls::peer_url(&addr, "/_internal/state/applied"))
                     .timeout(Duration::from_secs(1))
                     .call()
                     .ok()
@@ -1017,7 +1017,7 @@ impl Node {
         let mut best = self.sm.version();
         for (_, addr) in &self.conf.masters {
             if let Ok(v) = self
-                .internal_get(&format!("http://{addr}/_internal/state/version"))
+                .internal_get(&crate::tls::peer_url(addr, "/_internal/state/version"))
                 .timeout(Duration::from_secs(2))
                 .call()
             {
@@ -1062,7 +1062,7 @@ impl Node {
             if self.raft.is_none() {
                 // non-master: state from any master (long poll)
                 for (_, addr) in &self.conf.masters {
-                    let url = format!("http://{addr}/_internal/state?since={}", self.sm.version());
+                    let url = crate::tls::peer_url(addr, &format!("/_internal/state?since={}", self.sm.version()));
                     if let Ok(r) = self.internal_get(&url).timeout(Duration::from_secs(5)).call() {
                         if let Ok(s) = serde_json::from_str::<CState>(&r.into_string().unwrap_or_default()) {
                             if s.version > self.sm.version() {
@@ -1103,7 +1103,7 @@ impl Node {
             for (id, n) in &s.nodes {
                 let ok = id == &self.conf.id
                     || self
-                        .internal_get(&format!("http://{}/_internal/ping", n.addr))
+                        .internal_get(&crate::tls::peer_url(&n.addr, "/_internal/ping"))
                         .timeout(Duration::from_millis(800))
                         .call()
                         .is_ok();
@@ -2928,7 +2928,7 @@ fn cat_nodes(n: &Node) -> EsResult<Response> {
     let s = n.sm.get();
     let leader = n.raft.as_ref().and_then(|r| r.leader()).map(|l| l.0).or_else(|| {
         n.conf.masters.iter().find_map(|(_, a)| {
-            n.internal_get(&format!("http://{a}/_internal/raft/status"))
+            n.internal_get(&crate::tls::peer_url(&a, "/_internal/raft/status"))
                 .call()
                 .ok()
                 .and_then(|r| serde_json::from_str::<J>(&r.into_string().ok()?).ok())

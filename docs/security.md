@@ -23,8 +23,41 @@ it are answered with 403, and without a configured secret the routes do not exis
   (`clusterSecret.existingSecret` supplies your own). All nodes must share one value: rotating it means
   restarting every node together.
 
-The secret authenticates peers; it does not encrypt the wire. On a network you do not trust, run the cluster
-over an encrypted transport (service-mesh mTLS, WireGuard).
+The secret authenticates peers; it does not encrypt the wire. On a network you do not trust, turn on TLS (below) or
+run the cluster over an encrypted transport (service-mesh mTLS, WireGuard).
+
+## TLS
+
+Off by default. With a certificate the port speaks HTTPS only (HTTP/1.1 over TLS 1.2 or 1.3); there is no second
+plain port.
+
+| flag | variable | |
+|---|---|---|
+| `--tls-cert` | `RYNTAR_TLS_CERT` | PEM file with the certificate of the server, followed by the intermediate ones |
+| `--tls-key` | `RYNTAR_TLS_KEY` | PEM file with its private key (PKCS#8, PKCS#1 or SEC1, not encrypted) |
+| `--tls-client-ca` | `RYNTAR_TLS_CLIENT_CA` | optional: only clients with a certificate of these authorities may connect |
+| `--tls-ca` | `RYNTAR_TLS_CA` | the authorities of the certificates of the other nodes; required in cluster mode |
+
+A program that embeds the server sets `Config.tls`.
+
+* The server does not start if a file is missing, cannot be read or is not PEM, if the key is encrypted or belongs to
+  another certificate, or if the certificate is expired or not yet valid. The message names the file, never its
+  contents.
+* The files are looked at every 10 seconds. A changed certificate is used for new connections, without a restart;
+  what cannot be used is logged once and the old one stays. Renew by replacing the files (rename over them, or a
+  mounted Kubernetes secret).
+* A handshake has 10 seconds (or `--http-header-timeout-s`, if that is less), runs on the thread of its connection,
+  and the connection counts towards the limit of connections from its first byte: a client that stalls does not keep
+  others waiting. Failures are counted in `ryntar_tls_handshake_failures_total` and logged at `debug`.
+* A client certificate admits to the connection. Who the client is and what it may do is still decided by its
+  credentials, if there are any. The probes of Kubernetes have no certificate, so they fail with `--tls-client-ca`.
+* **Between nodes**: with a certificate, all `/_internal/` traffic uses TLS too. Each node checks the certificate of
+  the other against `--tls-ca` and the host name in `--advertise` / `--masters`, so certificates have to name those
+  hosts, and presents its own certificate where `--tls-client-ca` is set. A cluster cannot run with TLS on some nodes
+  only: turn it on with a restart of all nodes. The cluster secret stays mandatory.
+* Implementation: rustls with the `ring` provider (no OpenSSL). HTTP/2 is not offered, as Elasticsearch does not
+  either.
+* Helm: `tls.existingSecret` names a Secret with `tls.crt`, `tls.key` and `ca.crt`.
 
 ## Client authentication
 
@@ -104,6 +137,9 @@ encryption by ryntar (`server_side_encryption` asks S3 to encrypt them).
 | `keep_alive` | 24 h | `search.max_keep_alive` |
 | scroll batch, `from + size` | `index.max_result_window` | same |
 | shards | 1000 per data node | `cluster.max_shards_per_node` |
+
+A client that sends `Expect: 100-continue` (libcurl does for bodies over 1 MiB) is asked to go on at once, or gets 413
+before it has sent a body that is too large.
 
 The HTTP parser is strict where leniency enables request smuggling behind a proxy: a header name followed by
 whitespace, folded header lines, `Transfer-Encoding` other than `chunked`, `Transfer-Encoding` together with

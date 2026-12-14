@@ -39,12 +39,30 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// The PEM files of TLS. They are read again within ten seconds after a change; files that cannot be used then are
+/// reported in the log and the old ones stay in use.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TlsConfig {
+    /// The certificate of the server, followed by the intermediate ones.
+    pub cert: PathBuf,
+    /// Its private key, without a passphrase.
+    pub key: PathBuf,
+    /// If set, clients must present a certificate signed by one of these authorities (in a cluster the other nodes
+    /// too: they present their `cert`). It opens the connection; who the client is, [`Config::credentials`] decide.
+    pub client_ca: Option<PathBuf>,
+    /// In cluster mode: the authorities that sign the certificates of the nodes. A node connects to others only if
+    /// their certificates name the host of their address.
+    pub ca: Option<PathBuf>,
+}
+
 /// The settings of a server. The defaults are those of `ryntar-server` started without flags and variables.
 #[derive(Clone)]
 pub struct Config {
     /// Address to listen on, `host:port`; port 0 takes a free one ([`crate::Server::addr`] tells which).
     /// Default `127.0.0.1:9200`.
     pub http_addr: String,
+    /// TLS on `http_addr`, for clients and for the other nodes of a cluster. Default: none, plain HTTP.
+    pub tls: Option<TlsConfig>,
     /// Data directory. Default `./data`.
     pub data_dir: PathBuf,
     /// Memory limit in bytes for caches, searches and indexing buffers. Default: 75% of the memory of the machine
@@ -101,6 +119,7 @@ impl std::fmt::Debug for Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Config")
             .field("http_addr", &self.http_addr)
+            .field("tls", &self.tls)
             .field("data_dir", &self.data_dir)
             .field("memory_limit", &self.memory_limit)
             .field("http", &self.http)
@@ -114,6 +133,7 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             http_addr: "127.0.0.1:9200".into(),
+            tls: None,
             data_dir: "./data".into(),
             memory_limit: None,
             release_memory: None,
@@ -244,6 +264,26 @@ fn credentials(rest: &[String]) -> Result<Vec<Credential>, String> {
     Ok(credentials)
 }
 
+fn tls_config(get: &dyn Fn(&str, &str, &str) -> String) -> Result<Option<TlsConfig>, Error> {
+    let path = |name: &str, env: &str| Some(get(name, env, "")).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let (cert, key) = (path("tls-cert", "RYNTAR_TLS_CERT"), path("tls-key", "RYNTAR_TLS_KEY"));
+    let client_ca = path("tls-client-ca", "RYNTAR_TLS_CLIENT_CA");
+    let ca = path("tls-ca", "RYNTAR_TLS_CA");
+    match (cert, key) {
+        (Some(cert), Some(key)) => Ok(Some(TlsConfig {
+            cert,
+            key,
+            client_ca,
+            ca,
+        })),
+        (None, None) if client_ca.is_none() && ca.is_none() => Ok(None),
+        _ => Err(Error::Config(
+            "TLS needs both a certificate and its key: --tls-cert and --tls-key (RYNTAR_TLS_CERT, RYNTAR_TLS_KEY)"
+                .into(),
+        )),
+    }
+}
+
 fn core_config(args: &[String]) -> Result<cdb_common::config::Config, Error> {
     let env: Vec<(String, String)> = std::env::vars_os()
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
@@ -329,6 +369,7 @@ impl Config {
         let otel_ratio = std::env::var("OTEL_TRACES_SAMPLER_ARG").unwrap_or_else(|_| "0".into());
         Ok(Config {
             http_addr: get("http-addr", "RYNTAR_HTTP_ADDR", &d.http_addr),
+            tls: tls_config(&get)?,
             data_dir: core.data_dir,
             memory_limit: Some(core.memory_limit),
             release_memory: None,
@@ -451,5 +492,20 @@ mod tests {
             Err(Error::Config(m)) if m.starts_with("cluster mode requires")
         ));
         assert!(Config::from_args(&args(&["--memory-limit=1MB"])).is_err());
+        let tls = Config::from_args(&args(&["--tls-cert=/c.pem", "--tls-key", "/k.pem", "--tls-ca=/ca.pem"]))
+            .unwrap()
+            .tls;
+        assert_eq!(
+            tls,
+            Some(TlsConfig {
+                cert: "/c.pem".into(),
+                key: "/k.pem".into(),
+                client_ca: None,
+                ca: Some("/ca.pem".into()),
+            })
+        );
+        for half in ["--tls-cert=/c.pem", "--tls-key=/k.pem", "--tls-client-ca=/a.pem"] {
+            assert!(Config::from_args(&args(&[half])).is_err());
+        }
     }
 }

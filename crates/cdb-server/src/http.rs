@@ -3,6 +3,8 @@
 //!
 //! Why a custom one rather than hyper/tokio: request handlers are synchronous computations on the core pool (rayon);
 //! an async runtime would only add context switches here. One thread per connection, bounded by `max_connections`.
+use crate::tls::{self, Tls};
+use cdb_common::log::{Level, Module};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -382,8 +384,8 @@ enum ReadErr {
 /// Socket reader with deadlines. The socket itself has a short read timeout (`tick`); every wake-up and every
 /// completed read compares the clock with the current limit, so there is no `setsockopt` per request:
 /// while idle the limit is `idle_until`, inside a request it is the absolute `deadline`.
-struct Timed {
-    s: TcpStream,
+struct Timed<S> {
+    s: S,
     gate: Arc<Gate>,
     idle_until: Instant,
     deadline: Option<Instant>,
@@ -391,7 +393,7 @@ struct Timed {
     expired: bool,
 }
 
-impl Read for Timed {
+impl<S: Read> Read for Timed<S> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         loop {
             match self.s.read(buf) {
@@ -418,9 +420,9 @@ impl Read for Timed {
     }
 }
 
-type Reader = BufReader<Timed>;
+type Reader<S> = BufReader<Timed<S>>;
 
-fn io_err(r: &Reader) -> ReadErr {
+fn io_err<S: Read>(r: &Reader<S>) -> ReadErr {
     if r.get_ref().expired {
         ReadErr::Timeout
     } else {
@@ -430,7 +432,7 @@ fn io_err(r: &Reader) -> ReadErr {
 
 /// Reads one line including its `\n` into `out` (cleared first); at most `max` bytes are ever buffered.
 /// `Ok(false)` — clean end of stream before any byte of the line.
-fn read_line(r: &mut Reader, out: &mut Vec<u8>, max: usize, too_long: u16) -> Result<bool, ReadErr> {
+fn read_line<S: Read>(r: &mut Reader<S>, out: &mut Vec<u8>, max: usize, too_long: u16) -> Result<bool, ReadErr> {
     out.clear();
     loop {
         let buf = match r.fill_buf() {
@@ -472,7 +474,7 @@ fn too_large(limits: &Limits) -> ReadErr {
 }
 
 /// Appends exactly `n` body bytes to `body`. Memory is committed as bytes arrive, not up front.
-fn read_body(r: &mut Reader, body: &mut Vec<u8>, n: usize) -> Result<(), ReadErr> {
+fn read_body<S: Read>(r: &mut Reader<S>, body: &mut Vec<u8>, n: usize) -> Result<(), ReadErr> {
     body.reserve(n.min(BODY_RESERVE));
     let want = body.len() + n;
     match r.by_ref().take(n as u64).read_to_end(body) {
@@ -499,7 +501,7 @@ fn chunk_size(line: &[u8]) -> Option<usize> {
 /// Reads one request. Framing is strict where leniency enables request smuggling behind a proxy
 /// (RFC 9112 §6): a header name with whitespace, obsolete line folding, Transfer-Encoding other than `chunked`,
 /// Transfer-Encoding together with Content-Length, and conflicting Content-Length values are all rejected.
-fn read_request(r: &mut Reader, limits: &Limits) -> Result<Read1, ReadErr> {
+fn read_request<S: Read + Write>(r: &mut Reader<S>, limits: &Limits) -> Result<Read1, ReadErr> {
     // idle phase: wait (up to idle_timeout) for the first byte of the next request
     {
         let t = r.get_mut();
@@ -592,6 +594,27 @@ fn read_request(r: &mut Reader, limits: &Limits) -> Result<Read1, ReadErr> {
     }
     if chunked && content_length.is_some() {
         return Err(bad("both Transfer-Encoding and Content-Length are present"));
+    }
+
+    // a client that asks first (libcurl does for bodies over 1 MiB) waits up to a second for the answer
+    match all("expect").next() {
+        Some(v) if !http10 && !v.eq_ignore_ascii_case("100-continue") => {
+            return Err(ReadErr::Bad(417, format!("unsupported expectation [{v}]")));
+        }
+        Some(_)
+            if !http10
+                && (chunked || content_length.is_some_and(|n| n > 0 && n <= limits.max_body))
+                && r.buffer().is_empty() =>
+        {
+            let s = &mut r.get_mut().s;
+            if s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+                .and_then(|()| s.flush())
+                .is_err()
+            {
+                return Err(ReadErr::Closed);
+            }
+        }
+        _ => {}
     }
 
     let body_start = Instant::now();
@@ -713,7 +736,9 @@ fn status_text(s: u16) -> &'static str {
         410 => "Gone",
         413 => "Request Entity Too Large",
         414 => "URI Too Long",
+        406 => "Not Acceptable",
         415 => "Unsupported Media Type",
+        417 => "Expectation Failed",
         422 => "Unprocessable Content",
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
@@ -914,7 +939,7 @@ fn gzip_member(parts: Vec<(Vec<u8>, flate2::Crc)>, len: usize) -> Vec<u8> {
 }
 
 fn write_response(
-    w: &mut TcpStream,
+    w: &mut impl Write,
     req_method: &str,
     accept_gzip: bool,
     compat: Option<&str>,
@@ -929,7 +954,7 @@ fn write_response(
 
 /// [`write_response`] up to the last byte written.
 fn write_framed(
-    w: &mut TcpStream,
+    w: &mut impl Write,
     req_method: &str,
     accept_gzip: bool,
     compat: Option<&str>,
@@ -1024,7 +1049,7 @@ fn connection_has(req: &Request, option: &str) -> bool {
 /// How long a connection sleeps in a read at most before it looks at the clock and at [`Gate::close`].
 const TICK: Duration = Duration::from_secs(5);
 
-fn handle_conn(stream: TcpStream, handler: Handler, gate: Arc<Gate>, limits: Limits) {
+fn handle_conn(stream: TcpStream, tls: Option<&Tls>, handler: Handler, gate: Arc<Gate>, limits: Limits) {
     let _ = stream.set_nodelay(true);
     // deadlines are enforced by `Timed` on every wake-up; the socket timeout is only its clock granularity
     let tick = limits
@@ -1034,7 +1059,21 @@ fn handle_conn(stream: TcpStream, handler: Handler, gate: Arc<Gate>, limits: Lim
         .max(Duration::from_millis(10));
     let _ = stream.set_read_timeout(Some(tick));
     let _ = stream.set_write_timeout(Some(limits.write_timeout));
-    let Ok(mut w) = stream.try_clone() else { return };
+    let Some(tls) = tls else {
+        return talk(stream, handler, gate, limits);
+    };
+    let deadline = Instant::now() + limits.header_timeout.min(tls::HANDSHAKE);
+    match tls::Conn::accept(stream, tls, deadline, &|| gate.is_closed()) {
+        Ok(c) => talk(c, handler, gate, limits),
+        Err(e) => {
+            crate::obs::count("tls_handshake_failures_total", &[], 1);
+            cdb_common::log!(Module::Core, Level::Debug, "TLS handshake failed"; error = e.to_string().as_str());
+        }
+    }
+}
+
+/// Serves the requests of a connection until it ends.
+fn talk<S: Read + Write>(stream: S, handler: Handler, gate: Arc<Gate>, limits: Limits) {
     let mut r = BufReader::with_capacity(
         64 * 1024,
         Timed {
@@ -1054,7 +1093,7 @@ fn handle_conn(stream: TcpStream, handler: Handler, gate: Arc<Gate>, limits: Lim
             Err(ReadErr::Closed) => return,
             Err(ReadErr::Busy(e)) => {
                 let body = serde_json::to_vec(&e.to_json()).unwrap_or_default();
-                let _ = write_response(&mut w, "GET", false, None, Response::json(e.status, body), false);
+                let _ = write_response(&mut r.get_mut().s, "GET", false, None, Response::json(e.status, body), false);
                 return;
             }
             Err(e) => {
@@ -1069,7 +1108,7 @@ fn handle_conn(stream: TcpStream, handler: Handler, gate: Arc<Gate>, limits: Lim
                     ReadErr::Closed | ReadErr::Busy(_) => return,
                 };
                 let _ = write_response(
-                    &mut w,
+                    &mut r.get_mut().s,
                     "GET",
                     false,
                     None,
@@ -1117,8 +1156,8 @@ fn handle_conn(stream: TcpStream, handler: Handler, gate: Arc<Gate>, limits: Lim
                 resp
             }
         };
-        if write_response(&mut w, &req.method, accept_gzip, compat.as_deref(), resp, keep_alive).is_err() || !keep_alive
-        {
+        let w = &mut r.get_mut().s;
+        if write_response(w, &req.method, accept_gzip, compat.as_deref(), resp, keep_alive).is_err() || !keep_alive {
             return;
         }
     }
@@ -1164,8 +1203,9 @@ fn wait_readable(listener: &TcpListener, ms: i32) {
 }
 
 /// Accepts and serves connections on `listener` (a non-blocking one); returns when `stop` becomes true. The
-/// connections open then are served on until `gate` is closed.
-pub fn serve(listener: TcpListener, handler: Handler, gate: Arc<Gate>, stop: Arc<AtomicBool>) {
+/// connections open then are served on until `gate` is closed. With `tls` they speak TLS; the handshake is made on the
+/// thread of the connection, which holds its slot from the accept on.
+pub fn serve(listener: TcpListener, tls: Option<Arc<Tls>>, handler: Handler, gate: Arc<Gate>, stop: Arc<AtomicBool>) {
     let limits = gate.limits.clone();
     let conns = Arc::new(AtomicUsize::new(0));
     while !stop.load(Ordering::Relaxed) {
@@ -1173,6 +1213,10 @@ pub fn serve(listener: TcpListener, handler: Handler, gate: Arc<Gate>, stop: Arc
             Ok((stream, _)) => {
                 let _ = stream.set_nonblocking(false);
                 if conns.load(Ordering::Relaxed) >= limits.max_connections {
+                    if tls.is_some() {
+                        // (an answer would need a handshake, which is what there is no room for)
+                        continue;
+                    }
                     let mut s = stream;
                     let _ = write_response(
                         &mut s,
@@ -1190,13 +1234,13 @@ pub fn serve(listener: TcpListener, handler: Handler, gate: Arc<Gate>, stop: Arc
                 // the slot is released when the guard drops: on normal exit, on a panic in the connection thread,
                 // and when the thread could not be spawned (the closure, with the guard in it, is dropped)
                 let slot = ConnSlot::take(&conns);
-                let (h, g, l) = (handler.clone(), gate.clone(), limits.clone());
+                let (h, g, l, t) = (handler.clone(), gate.clone(), limits.clone(), tls.clone());
                 let _ = std::thread::Builder::new()
                     .name("http-conn".into())
                     .stack_size(8 << 20)
                     .spawn(move || {
                         let _slot = slot;
-                        handle_conn(stream, h, g, l);
+                        handle_conn(stream, t.as_deref(), h, g, l);
                     });
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => wait_readable(&listener, 100),
@@ -1218,7 +1262,7 @@ mod tests {
         let gate = Gate::new(limits.clone());
         std::thread::spawn(move || {
             let (s, _) = listener.accept().unwrap();
-            handle_conn(s, handler, gate, limits);
+            handle_conn(s, None, handler, gate, limits);
         });
         let c = TcpStream::connect(addr).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -1268,7 +1312,7 @@ mod tests {
         let gate = Gate::new(limits.clone());
         std::thread::spawn(move || {
             let (s, _) = listener.accept().unwrap();
-            handle_conn(s, handler, gate, limits);
+            handle_conn(s, None, handler, gate, limits);
         });
         let mut c = TcpStream::connect(addr).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -1315,6 +1359,34 @@ mod tests {
         assert!(out.contains("POST /a 3"), "{out}");
         assert!(out.contains("POST /b 5"), "{out}");
         assert_eq!(out.matches("HTTP/1.1 200").count(), 2);
+    }
+
+    /// A client that announces its body waits for `100 Continue`; a body that is refused is refused at once.
+    #[test]
+    fn expect_continue() {
+        let mut c = connect(fast());
+        c.write_all(b"POST /a HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 3\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let want = b"HTTP/1.1 100 Continue\r\n\r\n";
+        let mut got = vec![0; want.len()];
+        c.read_exact(&mut got).unwrap();
+        assert_eq!(got, want);
+        c.write_all(b"abc").unwrap();
+        let mut out = String::new();
+        c.read_to_string(&mut out).unwrap();
+        assert!(out.starts_with("HTTP/1.1 200") && out.ends_with("POST /a 3"), "{out}");
+        for (head, code) in [
+            ("Expect: 100-continue\r\nContent-Length: 2000000", "413"),
+            ("Expect: a-miracle\r\nContent-Length: 1", "417"),
+        ] {
+            assert_eq!(
+                status(&exchange(
+                    fast(),
+                    format!("POST / HTTP/1.1\r\n{head}\r\n\r\n").as_bytes()
+                )),
+                code
+            );
+        }
     }
 
     #[test]

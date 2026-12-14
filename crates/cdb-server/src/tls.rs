@@ -1,0 +1,662 @@
+//! TLS on the client port and between the nodes of a cluster: rustls with the `ring` provider (both are in the tree
+//! for the object stores), TLS 1.2 and 1.3, certificates from PEM files that are read again when they change.
+use crate::settings::{Error, TlsConfig};
+use cdb_common::log::{Level, Module};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::WebPkiClientVerifier;
+use rustls::{ClientConfig, RootCertStore, ServerConfig, ServerConnection};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::TcpStream;
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// How often the files are looked at for a change.
+const RELOAD_EVERY: Duration = Duration::from_secs(10);
+/// A handshake takes at most this long (or the header timeout of the HTTP layer, if that is shorter).
+pub const HANDSHAKE: Duration = Duration::from_secs(10);
+
+/// The contents of the files, as read together.
+#[derive(Clone, Default, PartialEq)]
+struct Files {
+    cert: Vec<u8>,
+    key: Vec<u8>,
+    client_ca: Option<Vec<u8>>,
+    ca: Option<Vec<u8>>,
+}
+
+impl Files {
+    fn read(c: &TlsConfig) -> Result<Files, String> {
+        let read = |what: &str, p: &Path| {
+            std::fs::read(p).map_err(|e| format!("TLS: cannot read the {what} file [{}]: {e}", p.display()))
+        };
+        Ok(Files {
+            cert: read("certificate", &c.cert)?,
+            key: read("key", &c.key)?,
+            client_ca: c.client_ca.as_deref().map(|p| read("client CA", p)).transpose()?,
+            ca: c.ca.as_deref().map(|p| read("CA", p)).transpose()?,
+        })
+    }
+}
+
+/// What is in use; replaced as a whole when the files change.
+struct Active {
+    server: Arc<ServerConfig>,
+    /// for connections to the other nodes
+    client: Option<Arc<ClientConfig>>,
+}
+
+/// The TLS side of a server.
+pub struct Tls {
+    conf: TlsConfig,
+    active: RwLock<Active>,
+}
+
+/// The server of this process, if its nodes talk TLS to each other.
+static PEERS: RwLock<Option<Arc<Tls>>> = RwLock::new(None);
+
+fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+fn certificates(pem: &[u8], what: &str, path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
+    let l: Result<Vec<_>, _> = CertificateDer::pem_slice_iter(pem).collect();
+    let l = l.map_err(|e| format!("TLS: the {what} file [{}] is not valid PEM: {e}", path.display()))?;
+    if l.is_empty() {
+        return Err(format!(
+            "TLS: the {what} file [{}] holds no certificate in PEM format",
+            path.display()
+        ));
+    }
+    Ok(l)
+}
+
+fn roots(pem: &[u8], what: &str, path: &Path) -> Result<RootCertStore, String> {
+    let mut store = RootCertStore::empty();
+    for c in certificates(pem, what, path)? {
+        store
+            .add(c)
+            .map_err(|e| format!("TLS: a certificate of the {what} file [{}]: {e}", path.display()))?;
+    }
+    Ok(store)
+}
+
+/// One DER element: its tag, its contents and what follows it.
+fn der(b: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&tag, b) = b.split_first()?;
+    let (&first, mut b) = b.split_first()?;
+    let mut len = first as usize;
+    if first >= 0x80 {
+        let n = (first & 0x7f) as usize;
+        if n == 0 || n > 4 || b.len() < n {
+            return None;
+        }
+        len = b[..n].iter().fold(0, |a, &x| (a << 8) | x as usize);
+        b = &b[n..];
+    }
+    (b.len() >= len).then(|| (tag, &b[..len], &b[len..]))
+}
+
+/// Seconds since 1970 of an ASN.1 time (`YYMMDDHHMMSSZ` or `YYYYMMDDHHMMSSZ`).
+fn asn1_time(tag: u8, text: &[u8]) -> Option<i64> {
+    let digits = text.strip_suffix(b"Z")?;
+    let full = match (tag, digits.len()) {
+        // (RFC 5280: two-digit years are 1950 to 2049)
+        (0x17, 12) if digits[0] >= b'5' => [b"19", digits].concat(),
+        (0x17, 12) => [b"20", digits].concat(),
+        (0x18, 14) => digits.to_vec(),
+        _ => return None,
+    };
+    if !full.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let n = |a: usize, b: usize| full[a..b].iter().fold(0i64, |v, c| v * 10 + (c - b'0') as i64);
+    let (y, m, d) = (n(0, 4), n(4, 6), n(6, 8));
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    // days since 1970 of a date of the Gregorian calendar (the year starts in March)
+    let (y, m) = if m <= 2 { (y - 1, m + 9) } else { (y, m - 3) };
+    let days = y * 365 + y.div_euclid(4) - y.div_euclid(100) + y.div_euclid(400) + (m * 153 + 2) / 5 + d - 1 - 719_468;
+    Some(days * 86_400 + n(8, 10) * 3600 + n(10, 12) * 60 + n(12, 14))
+}
+
+/// The first and the last second a certificate is valid.
+fn validity(cert: &[u8]) -> Option<(i64, i64)> {
+    let (0x30, cert, _) = der(cert)? else { return None };
+    let (0x30, mut tbs, _) = der(cert)? else { return None };
+    // version (optional), serial number, signature algorithm, issuer
+    if tbs.first() == Some(&0xa0) {
+        tbs = der(tbs)?.2;
+    }
+    for _ in 0..3 {
+        tbs = der(tbs)?.2;
+    }
+    let (0x30, times, _) = der(tbs)? else { return None };
+    let (tag, from, rest) = der(times)?;
+    let (tag2, to, _) = der(rest)?;
+    Some((asn1_time(tag, from)?, asn1_time(tag2, to)?))
+}
+
+fn build(conf: &TlsConfig, f: &Files) -> Result<Active, String> {
+    let chain = certificates(&f.cert, "certificate", &conf.cert)?;
+    let key = PrivateKeyDer::from_pem_slice(&f.key).map_err(|e| {
+        let encrypted = f.key.windows(21).any(|w| w == b"ENCRYPTED PRIVATE KEY");
+        let why = match e {
+            _ if encrypted => "the key is encrypted: store it without a passphrase".to_string(),
+            rustls::pki_types::pem::Error::NoItemsFound => "it holds no private key in PEM format".into(),
+            // (the parser's messages quote markers of the file, never key material)
+            e => format!("not valid PEM: {e}"),
+        };
+        format!("TLS: the key file [{}]: {why}", conf.key.display())
+    })?;
+    let path = conf.cert.display();
+    let (from, to) = validity(&chain[0]).ok_or_else(|| format!("TLS: the certificate [{path}] is malformed"))?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    if now > to {
+        return Err(format!("TLS: the certificate [{path}] has expired"));
+    }
+    if now < from {
+        return Err(format!("TLS: the certificate [{path}] is not valid yet"));
+    }
+    let fail = |e: rustls::Error| match e {
+        rustls::Error::InconsistentKeys(_) => format!(
+            "TLS: the key [{}] does not belong to the certificate [{path}]",
+            conf.key.display()
+        ),
+        e => format!("TLS: certificate [{path}], key [{}]: {e}", conf.key.display()),
+    };
+    let builder = ServerConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .map_err(fail)?;
+    let builder = match (&f.client_ca, &conf.client_ca) {
+        (Some(pem), Some(path)) => {
+            let store = Arc::new(roots(pem, "client CA", path)?);
+            let verifier = WebPkiClientVerifier::builder_with_provider(store, provider())
+                .build()
+                .map_err(|e| format!("TLS: the client CA file [{}]: {e}", path.display()))?;
+            builder.with_client_cert_verifier(verifier)
+        }
+        _ => builder.with_no_client_auth(),
+    };
+    let mut server = builder.with_single_cert(chain.clone(), key.clone_key()).map_err(fail)?;
+    server.alpn_protocols = vec![b"http/1.1".to_vec(), b"http/1.0".to_vec()];
+    // sessions are resumed by tickets: clients that connect for every request skip most of the handshake
+    server.ticketer = rustls::crypto::ring::Ticketer::new().map_err(fail)?;
+    let client = match (&f.ca, &conf.ca) {
+        (Some(pem), Some(path)) => Some(Arc::new(
+            ClientConfig::builder_with_provider(provider())
+                .with_safe_default_protocol_versions()
+                .map_err(fail)?
+                .with_root_certificates(roots(pem, "CA", path)?)
+                .with_client_auth_cert(chain, key)
+                .map_err(fail)?,
+        )),
+        _ => None,
+    };
+    Ok(Active {
+        server: Arc::new(server),
+        client,
+    })
+}
+
+impl Tls {
+    /// Reads and checks the files.
+    fn load(conf: TlsConfig) -> Result<(Tls, Files), String> {
+        let files = Files::read(&conf)?;
+        let active = RwLock::new(build(&conf, &files)?);
+        Ok((Tls { conf, active }, files))
+    }
+
+    fn server(&self) -> Arc<ServerConfig> {
+        self.active.read().unwrap_or_else(|p| p.into_inner()).server.clone()
+    }
+
+    fn client(&self) -> Option<Arc<ClientConfig>> {
+        self.active.read().unwrap_or_else(|p| p.into_inner()).client.clone()
+    }
+
+    /// Looks at the files once: `seen` is what they held the last time. New connections use the new files; what
+    /// cannot be used is reported once and leaves the old ones in force.
+    fn refresh(&self, seen: &mut Files) {
+        let files = match Files::read(&self.conf) {
+            Ok(f) if f == *seen => return,
+            Ok(f) => f,
+            Err(e) => {
+                // (an empty `seen` differs from every readable state: the next good read is taken)
+                if *seen != Files::default() {
+                    cdb_common::log!(Module::Core, Level::Warn, "TLS files not reloaded, the old ones stay in use"; error = e.as_str());
+                    *seen = Files::default();
+                }
+                return;
+            }
+        };
+        match build(&self.conf, &files) {
+            Ok(a) => {
+                *self.active.write().unwrap_or_else(|p| p.into_inner()) = a;
+                cdb_common::log!(Module::Core, Level::Info, "TLS files reloaded"; cert = self.conf.cert.display().to_string().as_str());
+            }
+            Err(e) => {
+                cdb_common::log!(Module::Core, Level::Warn, "TLS files not reloaded, the old ones stay in use"; error = e.as_str())
+            }
+        }
+        *seen = files;
+    }
+}
+
+/// The work of the thread that follows changes of the files.
+pub struct Follower {
+    tls: Arc<Tls>,
+    seen: Files,
+}
+
+impl Follower {
+    pub fn run(mut self, stop: &AtomicBool) {
+        while !crate::embed::nap(RELOAD_EVERY, stop) {
+            self.tls.refresh(&mut self.seen);
+        }
+    }
+}
+
+/// The TLS side of a server started with `conf`: the files are read and checked.
+pub fn start(conf: Option<&TlsConfig>, cluster: bool) -> Result<Option<(Arc<Tls>, Follower)>, Error> {
+    *PEERS.write().unwrap_or_else(|p| p.into_inner()) = None;
+    let Some(conf) = conf else { return Ok(None) };
+    if cluster && conf.ca.is_none() {
+        return Err(Error::Config(
+            "TLS in cluster mode needs the authority that signed the certificates of the nodes: set --tls-ca \
+             (RYNTAR_TLS_CA)"
+                .into(),
+        ));
+    }
+    let (tls, seen) = Tls::load(conf.clone()).map_err(Error::Config)?;
+    let tls = Arc::new(tls);
+    if cluster {
+        *PEERS.write().unwrap_or_else(|p| p.into_inner()) = Some(tls.clone());
+    }
+    let follower = Follower { tls: tls.clone(), seen };
+    Ok(Some((tls, follower)))
+}
+
+fn peers() -> Option<Arc<Tls>> {
+    PEERS.read().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+/// The URL of `path` on the node `addr`.
+pub fn peer_url(addr: &str, path: &str) -> String {
+    let scheme = if peers().is_some() { "https" } else { "http" };
+    format!("{scheme}://{addr}{path}")
+}
+
+/// An agent for node-to-node requests: with TLS on it trusts the authority of `--tls-ca` only and shows the
+/// certificate of this node.
+pub fn peer_agent(b: ureq::AgentBuilder) -> ureq::AgentBuilder {
+    struct Connector(Arc<Tls>);
+    impl ureq::TlsConnector for Connector {
+        fn connect(&self, name: &str, io: Box<dyn ureq::ReadWrite>) -> Result<Box<dyn ureq::ReadWrite>, ureq::Error> {
+            match self.0.client() {
+                Some(c) => c.connect(name, io),
+                None => Err(std::io::Error::other("no authority for node-to-node TLS").into()),
+            }
+        }
+    }
+    match peers() {
+        Some(t) => b.tls_connector(Arc::new(Connector(t))),
+        None => b,
+    }
+}
+
+/// A connection of a client. Reads take one read of the socket at most, so that the caller sees the clock between
+/// them whatever the client sends; a timeout of the socket surfaces as it is, and the read can be repeated.
+pub struct Conn {
+    sock: BufReader<TcpStream>,
+    tls: ServerConnection,
+}
+
+impl Conn {
+    /// Completes the handshake until `deadline`, unless `closing` says that the server goes down.
+    pub fn accept(sock: TcpStream, tls: &Tls, deadline: Instant, closing: &dyn Fn() -> bool) -> std::io::Result<Conn> {
+        let mut c = Conn {
+            sock: BufReader::with_capacity(32 << 10, sock),
+            tls: ServerConnection::new(tls.server()).map_err(std::io::Error::other)?,
+        };
+        loop {
+            c.send()?;
+            if !c.tls.is_handshaking() {
+                return Ok(c);
+            }
+            match c.receive() {
+                Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
+                Ok(_) => {}
+                Err(e) if timed_out(&e) => {}
+                Err(e) => return Err(e),
+            }
+            if Instant::now() >= deadline || closing() {
+                return Err(ErrorKind::TimedOut.into());
+            }
+        }
+    }
+
+    /// Writes what the protocol has to send.
+    fn send(&mut self) -> std::io::Result<()> {
+        while self.tls.wants_write() {
+            if self.tls.write_tls(self.sock.get_mut())? == 0 {
+                return Err(ErrorKind::WriteZero.into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes in what one read of the socket gives; 0 at its end.
+    fn receive(&mut self) -> std::io::Result<usize> {
+        if self.sock.buffer().is_empty() {
+            match self.sock.fill_buf() {
+                Err(e) if e.kind() == ErrorKind::Interrupted => return self.receive(),
+                r => r?,
+            };
+        }
+        let n = self.tls.read_tls(&mut self.sock)?;
+        if let Err(e) = self.tls.process_new_packets() {
+            // the alert that says why
+            let _ = self.send();
+            return Err(std::io::Error::new(ErrorKind::InvalidData, e));
+        }
+        Ok(n)
+    }
+}
+
+fn timed_out(e: &std::io::Error) -> bool {
+    matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+}
+
+impl Read for Conn {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            match self.tls.reader().read(buf) {
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                r => return r,
+            }
+            // (key updates are answered here)
+            self.send()?;
+            let more = !self.sock.buffer().is_empty();
+            self.receive()?;
+            if !more {
+                // after a read of the socket the caller looks at the clock, if there is nothing for it yet
+                return match self.tls.reader().read(buf) {
+                    Err(e) if e.kind() == ErrorKind::WouldBlock && !self.sock.buffer().is_empty() => continue,
+                    r => r,
+                };
+            }
+        }
+    }
+}
+
+impl Write for Conn {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.tls.writer().write(buf)?;
+        self.send()?;
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.send()
+    }
+}
+
+impl Drop for Conn {
+    /// Tells the client that nothing was cut off.
+    fn drop(&mut self) {
+        let _ = self.sock.get_ref().set_write_timeout(Some(Duration::from_millis(500)));
+        self.tls.send_close_notify();
+        let _ = self.send();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::{self, Gate, Handler, Limits, Request, Response};
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+    use std::net::{SocketAddr, TcpListener};
+    use std::path::PathBuf;
+
+    struct Ca(rcgen::Certificate, KeyPair);
+
+    fn ca() -> Ca {
+        let key = KeyPair::generate().unwrap();
+        let mut p = CertificateParams::new(vec![]).unwrap();
+        p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        Ca(p.self_signed(&key).unwrap(), key)
+    }
+
+    /// A certificate for `localhost` and its key, in PEM.
+    fn leaf(ca: &Ca, years: (i32, i32)) -> (String, String) {
+        let key = KeyPair::generate().unwrap();
+        let mut p = CertificateParams::new(vec!["localhost".into()]).unwrap();
+        p.not_before = rcgen::date_time_ymd(years.0, 1, 1);
+        p.not_after = rcgen::date_time_ymd(years.1, 1, 1);
+        (p.signed_by(&key, &ca.0, &ca.1).unwrap().pem(), key.serialize_pem())
+    }
+
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new(name: &str) -> Dir {
+            let d = std::env::temp_dir().join(format!("ryntar-tls-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            Dir(d)
+        }
+        fn put(&self, name: &str, text: &str) -> PathBuf {
+            let p = self.0.join(name);
+            std::fs::write(&p, text).unwrap();
+            p
+        }
+        fn pair(&self, pair: &(String, String)) -> TlsConfig {
+            TlsConfig {
+                cert: self.put("cert.pem", &pair.0),
+                key: self.put("key.pem", &pair.1),
+                ..TlsConfig::default()
+            }
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct Srv {
+        addr: SocketAddr,
+        stop: Arc<AtomicBool>,
+        gate: Arc<Gate>,
+    }
+
+    impl Drop for Srv {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.gate.close();
+        }
+    }
+
+    fn serve(tls: Arc<Tls>, limits: Limits) -> Srv {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        let addr = l.local_addr().unwrap();
+        let handler: Handler = Arc::new(|r: &Request| Response::text(200, format!("{} {}", r.path, r.body.len())));
+        let (gate, stop) = (Gate::new(limits), Arc::new(AtomicBool::new(false)));
+        let (g, s) = (gate.clone(), stop.clone());
+        std::thread::spawn(move || http::serve(l, Some(tls), handler, g, s));
+        Srv { addr, stop, gate }
+    }
+
+    type Client = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
+
+    fn connect(
+        addr: SocketAddr,
+        ca: &Ca,
+        versions: &[&'static rustls::SupportedProtocolVersion],
+        own: Option<&(String, String)>,
+    ) -> Client {
+        let mut store = RootCertStore::empty();
+        store.add(ca.0.der().clone()).unwrap();
+        let b = ClientConfig::builder_with_provider(provider())
+            .with_protocol_versions(versions)
+            .unwrap()
+            .with_root_certificates(store);
+        let c = match own {
+            None => b.with_no_client_auth(),
+            Some((cert, key)) => b
+                .with_client_auth_cert(
+                    certificates(cert.as_bytes(), "test", Path::new("")).unwrap(),
+                    PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap(),
+                )
+                .unwrap(),
+        };
+        let s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let name = "localhost".try_into().unwrap();
+        rustls::StreamOwned::new(rustls::ClientConnection::new(Arc::new(c), name).unwrap(), s)
+    }
+
+    fn ask(c: &mut Client, body: usize) -> std::io::Result<String> {
+        let head = format!("POST /a HTTP/1.1\r\nContent-Length: {body}\r\nConnection: close\r\n\r\n");
+        c.write_all(head.as_bytes())?;
+        c.write_all(&vec![b'x'; body])?;
+        let mut out = String::new();
+        // (fails without the close_notify of the server)
+        c.read_to_string(&mut out)?;
+        Ok(out)
+    }
+
+    const BOTH: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS12, &rustls::version::TLS13];
+
+    #[test]
+    fn requests_in_both_versions() {
+        let (ca, d) = (ca(), Dir::new("versions"));
+        let tls = Arc::new(Tls::load(d.pair(&leaf(&ca, (2020, 2090)))).unwrap().0);
+        let s = serve(tls, Limits::default());
+        for v in BOTH {
+            let mut c = connect(s.addr, &ca, &[v], None);
+            let out = ask(&mut c, 3 << 20).unwrap();
+            assert!(out.starts_with("HTTP/1.1 200") && out.ends_with("/a 3145728"), "{out}");
+            assert_eq!(c.conn.protocol_version(), Some(v.version));
+        }
+        // another authority, and a client that speaks no TLS
+        assert!(ask(&mut connect(s.addr, &self::ca(), BOTH, None), 1).is_err());
+        let mut c = TcpStream::connect(s.addr).unwrap();
+        c.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+        let mut out = Vec::new();
+        let _ = c.read_to_end(&mut out);
+        assert!(!out.starts_with(b"HTTP"));
+    }
+
+    #[test]
+    fn client_certificates() {
+        let (ca, clients, d) = (ca(), self::ca(), Dir::new("clients"));
+        let mut conf = d.pair(&leaf(&ca, (2020, 2090)));
+        conf.client_ca = Some(d.put("clients.pem", &clients.0.pem()));
+        let s = serve(Arc::new(Tls::load(conf).unwrap().0), Limits::default());
+        let good = leaf(&clients, (2020, 2090));
+        assert!(ask(&mut connect(s.addr, &ca, BOTH, Some(&good)), 1).is_ok());
+        assert!(ask(&mut connect(s.addr, &ca, BOTH, None), 1).is_err());
+        let other = leaf(&ca, (2020, 2090));
+        assert!(ask(&mut connect(s.addr, &ca, BOTH, Some(&other)), 1).is_err());
+        let old = leaf(&clients, (2020, 2021));
+        assert!(ask(&mut connect(s.addr, &ca, BOTH, Some(&old)), 1).is_err());
+    }
+
+    /// Connections that never finish their handshake keep nobody else out, hold their slots, and are closed.
+    #[test]
+    fn stalled_handshakes() {
+        let (ca, d) = (ca(), Dir::new("stalled"));
+        let limits = Limits {
+            max_connections: 4,
+            header_timeout: Duration::from_millis(600),
+            ..Limits::default()
+        };
+        let s = serve(Arc::new(Tls::load(d.pair(&leaf(&ca, (2020, 2090)))).unwrap().0), limits);
+        // silent, and one that trickles a record
+        let mut idle: Vec<TcpStream> = (0..3).map(|_| TcpStream::connect(s.addr).unwrap()).collect();
+        idle[0].write_all(&[0x16, 3, 1, 0x10, 0]).unwrap();
+        let t = Instant::now();
+        assert!(ask(&mut connect(s.addr, &ca, BOTH, None), 1).is_ok());
+        assert!(t.elapsed() < Duration::from_millis(500), "{:?}", t.elapsed());
+        idle.push(TcpStream::connect(s.addr).unwrap());
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            ask(&mut connect(s.addr, &ca, BOTH, None), 1).is_err(),
+            "all slots are taken"
+        );
+        while t.elapsed() < Duration::from_secs(2) {
+            let _ = idle[0].write_all(&[0]);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(ask(&mut connect(s.addr, &ca, BOTH, None), 1).is_ok());
+    }
+
+    #[test]
+    fn unusable_files() {
+        let (ca, d) = (ca(), Dir::new("unusable"));
+        let good = leaf(&ca, (2020, 2090));
+        let fails = |c: &TlsConfig, want: &str| {
+            let e = Tls::load(c.clone()).err().unwrap();
+            assert!(e.contains(want) && e.contains(d.0.to_str().unwrap()), "{e}");
+            assert!(!e.contains("BEGIN"), "{e}");
+        };
+        let mut c = d.pair(&good);
+        assert!(Tls::load(c.clone()).is_ok());
+        c.key = d.0.join("none.pem");
+        fails(&c, "cannot read the key file");
+        fails(&d.pair(&(good.0.clone(), good.0.clone())), "holds no private key");
+        fails(&d.pair(&(good.1.clone(), good.1.clone())), "holds no certificate");
+        fails(&d.pair(&("".into(), good.1.clone())), "holds no certificate");
+        let key = good.1.replace("PRIVATE KEY", "ENCRYPTED PRIVATE KEY");
+        fails(&d.pair(&(good.0.clone(), key)), "encrypted");
+        fails(
+            &d.pair(&(good.0.clone(), leaf(&ca, (2020, 2090)).1)),
+            "does not belong to the certificate",
+        );
+        fails(&d.pair(&leaf(&ca, (2020, 2021))), "has expired");
+        fails(&d.pair(&leaf(&ca, (2080, 2090))), "is not valid yet");
+        let mut c = d.pair(&good);
+        c.client_ca = Some(d.put("ca.pem", "nothing"));
+        fails(&c, "client CA file");
+    }
+
+    #[test]
+    fn changed_files_are_taken_and_bad_ones_are_not() {
+        let (first, second, d) = (ca(), ca(), Dir::new("reload"));
+        let pair = leaf(&first, (2020, 2090));
+        let (tls, mut seen) = Tls::load(d.pair(&pair)).unwrap();
+        let tls = Arc::new(tls);
+        let s = serve(tls.clone(), Limits::default());
+        let ok = |ca: &Ca| ask(&mut connect(s.addr, ca, BOTH, None), 1).is_ok();
+        let new = leaf(&second, (2020, 2090));
+        // half of a change: the new certificate with the old key
+        d.pair(&(new.0.clone(), pair.1.clone()));
+        tls.refresh(&mut seen);
+        assert!(ok(&first) && !ok(&second));
+        std::fs::remove_file(d.0.join("key.pem")).unwrap();
+        tls.refresh(&mut seen);
+        assert!(ok(&first));
+        d.pair(&new);
+        tls.refresh(&mut seen);
+        assert!(!ok(&first) && ok(&second));
+    }
+
+    #[test]
+    fn certificate_times() {
+        assert_eq!(asn1_time(0x17, b"700101000000Z"), Some(0));
+        assert_eq!(asn1_time(0x17, b"261215120000Z"), Some(1_797_336_000));
+        assert_eq!(asn1_time(0x18, b"20520229235959Z"), Some(2_592_863_999));
+        assert_eq!(asn1_time(0x17, b"2612151200Z"), None);
+        assert_eq!(asn1_time(0x18, b"20521329235959Z"), None);
+        assert_eq!(der(&[0x30, 0x82, 0xff]), None);
+        assert_eq!(validity(b"nonsense"), None);
+    }
+}

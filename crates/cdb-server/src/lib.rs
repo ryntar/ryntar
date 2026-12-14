@@ -158,6 +158,7 @@ mod templates;
 mod text;
 mod textfmt;
 mod thai;
+mod tls;
 mod tokengraph;
 mod tz;
 mod uax29;
@@ -173,7 +174,7 @@ pub use auth::{Credential, Role};
 pub use embed::{Builder, Server, StopHandle};
 pub use http::Limits as HttpLimits;
 pub use routes::{encode_segment, Database, Request, Response};
-pub use settings::{init_logging, ClusterConfig, Config, Error};
+pub use settings::{init_logging, ClusterConfig, Config, Error, TlsConfig};
 
 /// The Elasticsearch version the server pretends to be (the test bench reference).
 pub(crate) const ES_VERSION: &str = "9.5.7";

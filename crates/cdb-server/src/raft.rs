@@ -157,7 +157,7 @@ impl Raft {
             sm.restore(&p.snap);
         }
         let applied = p.snap_index;
-        let agent = ureq::AgentBuilder::new()
+        let agent = crate::tls::peer_agent(ureq::AgentBuilder::new())
             .timeout_connect(Duration::from_millis(500))
             .timeout(Duration::from_secs(3))
             .build();
@@ -454,8 +454,11 @@ impl Raft {
 
     /// The single place where outgoing internal requests are built (authentication headers go here).
     fn request(&self, addr: &str, what: &str) -> ureq::Request {
-        crate::auth::sign(self.agent.post(&format!("http://{addr}/_internal/raft/{what}")))
-            .set("content-type", "application/json")
+        crate::auth::sign(
+            self.agent
+                .post(&crate::tls::peer_url(addr, &format!("/_internal/raft/{what}"))),
+        )
+        .set("content-type", "application/json")
     }
 
     fn rpc(&self, addr: &str, what: &str, body: &J) -> Option<J> {
