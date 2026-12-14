@@ -12,6 +12,7 @@ roaring.workspace = true
 libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+rustc-hash = "2"
 
 [dev-dependencies]
 proptest.workspace = true

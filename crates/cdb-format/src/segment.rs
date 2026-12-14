@@ -317,30 +317,38 @@ impl SegmentWriter {
             });
         }
         let is_valid = |i: usize| validity.is_none_or(|v| v.get(i));
-        let mut uniq: HashMap<&[u8], u32> = HashMap::new();
+        // the distinct values in the order met (each value hashed once), the number of each row's value among
+        // them, then the values sorted: a row's code is the rank of its value
+        let mut uniq: HashMap<&[u8], u32, rustc_hash::FxBuildHasher> = HashMap::default();
+        let mut met: Vec<&[u8]> = Vec::new();
+        let mut row_val = vec![0u32; n];
         for i in (0..n).filter(|i| is_valid(*i)) {
-            uniq.entry(values.get(i)).or_insert(0);
+            let v = values.get(i);
+            row_val[i] = *uniq.entry(v).or_insert_with(|| {
+                met.push(v);
+                (met.len() - 1) as u32
+            });
         }
-        for v in extra {
-            uniq.entry(v).or_insert(0);
+        for &v in extra {
+            uniq.entry(v).or_insert_with(|| {
+                met.push(v);
+                (met.len() - 1) as u32
+            });
         }
-        let mut sorted: Vec<&[u8]> = uniq.keys().copied().collect();
-        sorted.sort_unstable();
-        for (code, k) in sorted.iter().enumerate() {
-            if let Some(c) = uniq.get_mut(k) {
-                *c = code as u32;
-            }
+        drop(uniq);
+        let mut order: Vec<u32> = (0..met.len() as u32).collect();
+        order.sort_unstable_by(|a, b| met[*a as usize].cmp(met[*b as usize]));
+        let sorted: Vec<&[u8]> = order.iter().map(|&k| met[k as usize]).collect();
+        let mut code_of = vec![0u32; met.len()];
+        for (code, &k) in order.iter().enumerate() {
+            code_of[k as usize] = code as u32;
         }
+        drop(order);
         let card = sorted.len();
         let codes: Vec<i64> = (0..n)
-            .map(|i| {
-                if is_valid(i) {
-                    uniq.get(values.get(i)).copied().unwrap_or(0) as i64
-                } else {
-                    0
-                }
-            })
+            .map(|i| if is_valid(i) { code_of[row_val[i] as usize] as i64 } else { 0 })
             .collect();
+        drop(row_val);
 
         // dictionary in chunks
         let mut dict = Vec::with_capacity(card.div_ceil(DICT_CHUNK));

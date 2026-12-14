@@ -644,3 +644,31 @@ fn prefix_sort_equals_byte_sort() {
         }
     }
 }
+
+/// The bytes of keyword columns (dictionary with further values, rows without a value, inverted index and bloom
+/// filter on and off) are pinned: the dictionary codes are ranks of the sorted distinct values.
+#[test]
+fn keyword_column_bytes_are_pinned() {
+    let st = MemStorage::new();
+    let mut w = SegmentWriter::create(&st, "k", WriteOpts::default()).unwrap();
+    let n = 5000usize;
+    let mut s = StrVec::with_capacity(n, 0);
+    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    for i in 0..n {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        let v = format!("{}-{}", WORDS[(x % 12) as usize], x % (1 + i as u64 % 700));
+        s.push(v.as_bytes());
+    }
+    let valid = Bitmap::from_fn(n, |i| i % 7 != 3);
+    let extra: Vec<&[u8]> = vec![b"zz-extra", WORDS[0].as_bytes(), b"", "clinic-1".as_bytes(), b"zz-extra"];
+    let opts = |inv, bloom| KeywordOpts { inverted: inv, bloom };
+    w.write_keyword(1, &s, None, opts(None, true)).unwrap();
+    w.write_keyword(2, &s, Some(&valid), opts(Some(true), false)).unwrap();
+    w.write_keyword_with_dict(3, &s, Some(&valid), &extra, opts(Some(false), true)).unwrap();
+    w.write_keyword_with_dict(4, &s, None, &extra, opts(None, false)).unwrap();
+    w.finish().unwrap();
+    let b = st.read_at("k", 0, st.size("k").unwrap() as usize).unwrap();
+    assert_eq!((b.len(), crc32fast::hash(&b)), (168091, 2886322316));
+}
