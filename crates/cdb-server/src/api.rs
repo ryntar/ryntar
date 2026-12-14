@@ -2013,19 +2013,31 @@ impl Server {
         // documents rewritten by a pipeline: (index, id, source); the actions borrow the sources from here
         let mut replaced: Vec<Option<(String, Option<String>, Vec<u8>)>> = Vec::new();
         while let Some(line) = lines.next() {
-            let meta: J = serde_json::from_slice(line).map_err(|e| {
-                EsError::illegal(format!(
-                    "Malformed action/metadata line [{}], expected a simple value for field [_index] but found [{e}]",
-                    ops.len() + 1
-                ))
-            })?;
-            let (action, m) = meta
-                .as_object()
-                .and_then(|o| o.iter().next())
-                .ok_or_else(|| EsError::illegal("Malformed action/metadata line"))?;
-            let idx = m
-                .get("_index")
-                .and_then(|x| x.as_str())
+            // the common line `{"index": {"_index": "name", "_id": "id"}}` is read without building a JSON tree;
+            // any other line goes through the full parse (both give the same fields)
+            let simple = simple_action_line(line);
+            let meta: J = match simple {
+                Some(_) => J::Null,
+                None => serde_json::from_slice(line).map_err(|e| {
+                    EsError::illegal(format!(
+                        "Malformed action/metadata line [{}], expected a simple value for field [_index] but found [{e}]",
+                        ops.len() + 1
+                    ))
+                })?,
+            };
+            let empty = J::Object(serde_json::Map::new());
+            let (action, m, simple_index, simple_id) = match simple {
+                Some((action, index, id)) => (action, &empty, index, id),
+                None => {
+                    let (action, m) = meta
+                        .as_object()
+                        .and_then(|o| o.iter().next())
+                        .ok_or_else(|| EsError::illegal("Malformed action/metadata line"))?;
+                    (action.as_str(), m, None, None)
+                }
+            };
+            let idx = simple_index
+                .or_else(|| m.get("_index").and_then(|x| x.as_str()))
                 .map(String::from)
                 .or(default_index.map(|s| s.to_string()))
                 .ok_or_else(|| {
@@ -2036,11 +2048,14 @@ impl Server {
                     )
                 })?;
             let idx = crate::dmname::resolve(&idx)?;
-            let id = m
-                .get("_id")
-                .filter(|x| !x.is_null())
-                .map(|x| x.as_str().map(String::from).unwrap_or_else(|| x.to_string()));
-            let src = match action.as_str() {
+            let id = match simple_id {
+                Some(id) => Some(id.to_string()),
+                None => m
+                    .get("_id")
+                    .filter(|x| !x.is_null())
+                    .map(|x| x.as_str().map(String::from).unwrap_or_else(|| x.to_string())),
+            };
+            let src = match action {
                 "index" | "create" | "update" => Some(lines.next().ok_or_else(|| EsError::illegal("The bulk request must be terminated by a newline [\\n]"))?),
                 "delete" => None,
                 other => return Err(EsError::illegal(format!("Malformed action/metadata line [{}], expected one of [create, delete, index, update] but found [{other}]", ops.len() + 1))),
@@ -2062,7 +2077,7 @@ impl Server {
                 routings.push(self.write_routing(&idx, given.as_deref())?);
                 last_alias = Some((idx.clone(), alias));
             }
-            ops.push((action.clone(), idx, id, src, retry, Self::cas_meta(m)?));
+            ops.push((action.to_string(), idx, id, src, retry, Self::cas_meta(m)?));
         }
         // ingest pipelines: named in the request, in an action, or set on an index. Most requests have none,
         // and then nothing below runs.
@@ -3425,6 +3440,74 @@ fn fp_exclude(v: &mut J, paths: &[Vec<String>]) {
         J::Array(a) => a.iter_mut().for_each(|x| fp_exclude(x, paths)),
         _ => {}
     }
+}
+
+/// A bulk action line of the form `{"index"|"create": {"_index": "...", "_id": "..."}}` (either key optional,
+/// each at most once, strings without escapes or control characters, JSON whitespace anywhere):
+/// (action, index, id). `None` — any other line, read by the full JSON parser.
+fn simple_action_line(line: &[u8]) -> Option<(&'static str, Option<&str>, Option<&str>)> {
+    let mut p = 0usize;
+    let ws = |p: &mut usize| {
+        while line.get(*p).is_some_and(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r')) {
+            *p += 1;
+        }
+    };
+    let byte = |p: &mut usize, want: u8| -> Option<()> {
+        ws(p);
+        (line.get(*p) == Some(&want)).then(|| *p += 1)
+    };
+    let string = |p: &mut usize| -> Option<&str> {
+        ws(p);
+        if line.get(*p) != Some(&b'"') {
+            return None;
+        }
+        let start = *p + 1;
+        let len = line[start..].iter().position(|&b| b == b'"' || b == b'\\' || b < 0x20)?;
+        if line[start + len] != b'"' {
+            return None;
+        }
+        *p = start + len + 1;
+        std::str::from_utf8(&line[start..start + len]).ok()
+    };
+    byte(&mut p, b'{')?;
+    let action = match string(&mut p)? {
+        "index" => "index",
+        "create" => "create",
+        _ => return None,
+    };
+    byte(&mut p, b':')?;
+    byte(&mut p, b'{')?;
+    let (mut index, mut id) = (None, None);
+    ws(&mut p);
+    if line.get(p) == Some(&b'}') {
+        p += 1;
+    } else {
+        loop {
+            let key = string(&mut p)?;
+            byte(&mut p, b':')?;
+            let value = string(&mut p)?;
+            let slot = match key {
+                "_index" => &mut index,
+                "_id" => &mut id,
+                _ => return None,
+            };
+            if slot.replace(value).is_some() {
+                return None;
+            }
+            ws(&mut p);
+            match line.get(p) {
+                Some(b',') => p += 1,
+                Some(b'}') => {
+                    p += 1;
+                    break;
+                }
+                _ => return None,
+            }
+        }
+    }
+    byte(&mut p, b'}')?;
+    ws(&mut p);
+    (p == line.len()).then_some((action, index, id))
 }
 
 #[cfg(test)]
@@ -8911,5 +8994,55 @@ mod server_tests {
         assert_eq!(find(nested("a", json!({"term": {"a.k": "y"}}))), ["1", "2"]);
         assert_eq!(find(nested("a.c", json!({"exists": {"field": "a.c.z"}}))), ["1"]);
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod action_line_tests {
+    use super::simple_action_line;
+
+    /// what the full parse reads from the same line: (action, _index, _id)
+    fn full(line: &str) -> Option<(String, Option<String>, Option<String>)> {
+        let v: serde_json::Value = serde_json::from_str(line).ok()?;
+        let (a, m) = v.as_object()?.iter().next()?;
+        let s = |k: &str| m.get(k).and_then(|x| x.as_str()).map(String::from);
+        Some((a.clone(), s("_index"), s("_id")))
+    }
+
+    #[test]
+    fn simple_lines_read_as_the_parser_reads_them() {
+        for line in [
+            r#"{"index":{}}"#,
+            r#"{"index": {"_index": "geonames"}}"#,
+            r#" { "create" : { "_id" : "7", "_index" : "x" } } "#,
+            "{\"index\":{\"_index\":\"a\u{e9}b\"}}\r",
+            r#"{"index":{"_index":"g","_id":"1"}}"#,
+        ] {
+            let got = simple_action_line(line.as_bytes()).expect(line);
+            let got = (got.0.to_string(), got.1.map(String::from), got.2.map(String::from));
+            assert_eq!(Some(got), full(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn other_lines_go_to_the_parser() {
+        for line in [
+            r#"{"delete":{"_index":"x","_id":"1"}}"#,
+            r#"{"update":{"_id":"1"}}"#,
+            r#"{"index":{"_id":1}}"#,
+            r#"{"index":{"_id":null}}"#,
+            r#"{"index":{"_index":"a\"b"}}"#,
+            r#"{"index":{"_index":"a","_index":"b"}}"#,
+            r#"{"index":{"routing":"r"}}"#,
+            r#"{"index":{"_index":"a"},"create":{}}"#,
+            r#"{"index":{"_index":"a"}} x"#,
+            r#"{"index":{"_index":"a",}}"#,
+            r#"{"index":{"_index":"a"}"#,
+            "{\"index\":{\"_index\":\"a\tb\"}}",
+            r#"["index"]"#,
+            "",
+        ] {
+            assert!(simple_action_line(line.as_bytes()).is_none(), "{line}");
+        }
     }
 }
