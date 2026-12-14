@@ -4,6 +4,7 @@
 //! their validity.
 
 use super::clause::{BitSink, Clause, Est, Verifier, Within};
+use super::leaf_col::by_block;
 use crate::col::{Col, ColCursor};
 use crate::error::EsResult;
 use crate::index::SegState;
@@ -108,6 +109,22 @@ impl Verifier for ExistsVerifier<'_> {
         }
         Ok(false)
     }
+
+    fn matches_of(&mut self, acc: &RoaringBitmap) -> EsResult<Option<RoaringBitmap>> {
+        let [cur] = self.curs.as_slice() else { return Ok(None) };
+        let col = cur.col();
+        let out = by_block(acc, col, |b, base, rows, out| {
+            let nulls = col.block_meta(b).null_count as usize;
+            if nulls == 0 {
+                out.extend(rows.iter().map(|i| base + i));
+            } else if nulls < col.rows_in_block(b) {
+                let blk = col.block(b)?;
+                out.extend(rows.iter().filter(|&&i| blk.is_valid(i as usize)).map(|i| base + i));
+            }
+            Ok(())
+        })?;
+        Ok(Some(out))
+    }
 }
 
 impl Clause for ExistsLeaf {
@@ -122,6 +139,9 @@ impl Clause for ExistsLeaf {
             Some(Within::Set(s)) => {
                 if s.len().saturating_mul(8) < self.est.rows {
                     let mut v = self.verifier().expect("exists verifies");
+                    if let Some(m) = v.matches_of(s)? {
+                        return Ok(m);
+                    }
                     let mut out = RoaringBitmap::new();
                     for r in s.iter().take_while(|&r| r < self.rows) {
                         if v.matches(r)? {
