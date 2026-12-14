@@ -2056,7 +2056,30 @@ pub fn dot_i8(a: &[i8], b: &[i8]) -> i32 {
             vaddvq_s32(vaddq_s32(lo, hi))
         }
     };
-    #[cfg(not(target_arch = "aarch64"))]
+    // SSE2 (part of every x86_64 target): bytes widened to 16 bits, multiplied and added in pairs into 32-bit
+    // sums by one instruction (`pmaddwd`)
+    #[cfg(target_arch = "x86_64")]
+    let sum = {
+        use std::arch::x86_64::*;
+        // SAFETY: SSE2 is part of the x86_64 baseline; the unaligned loads read 16 bytes at offsets below
+        // `done <= n`, within both slices.
+        unsafe {
+            let (mut s0, mut s1) = (_mm_setzero_si128(), _mm_setzero_si128());
+            for i in (0..done).step_by(16) {
+                let x = _mm_loadu_si128(a.as_ptr().add(i) as *const __m128i);
+                let y = _mm_loadu_si128(b.as_ptr().add(i) as *const __m128i);
+                // (a byte in the upper half of a 16-bit lane, shifted down arithmetically: its sign extension)
+                let xl = _mm_srai_epi16(_mm_unpacklo_epi8(x, x), 8);
+                let yl = _mm_srai_epi16(_mm_unpacklo_epi8(y, y), 8);
+                let xh = _mm_srai_epi16(_mm_unpackhi_epi8(x, x), 8);
+                let yh = _mm_srai_epi16(_mm_unpackhi_epi8(y, y), 8);
+                s0 = _mm_add_epi32(s0, _mm_madd_epi16(xl, yl));
+                s1 = _mm_add_epi32(s1, _mm_madd_epi16(xh, yh));
+            }
+            hsum_i32(_mm_add_epi32(s0, s1))
+        }
+    };
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let sum = {
         let mut acc = [0i32; 16];
         for (x, y) in a[..done].chunks_exact(16).zip(b[..done].chunks_exact(16)) {
@@ -2098,7 +2121,31 @@ pub fn square_distance_i8(a: &[i8], b: &[i8]) -> i32 {
             vaddvq_s32(vaddq_s32(lo, hi))
         }
     };
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    let sum = {
+        use std::arch::x86_64::*;
+        // SAFETY: as in `dot_i8`.
+        unsafe {
+            let (mut s0, mut s1) = (_mm_setzero_si128(), _mm_setzero_si128());
+            for i in (0..done).step_by(16) {
+                let x = _mm_loadu_si128(a.as_ptr().add(i) as *const __m128i);
+                let y = _mm_loadu_si128(b.as_ptr().add(i) as *const __m128i);
+                // 16-bit differences (|d| <= 255), squared and added in pairs into 32-bit sums
+                let dl = _mm_sub_epi16(
+                    _mm_srai_epi16(_mm_unpacklo_epi8(x, x), 8),
+                    _mm_srai_epi16(_mm_unpacklo_epi8(y, y), 8),
+                );
+                let dh = _mm_sub_epi16(
+                    _mm_srai_epi16(_mm_unpackhi_epi8(x, x), 8),
+                    _mm_srai_epi16(_mm_unpackhi_epi8(y, y), 8),
+                );
+                s0 = _mm_add_epi32(s0, _mm_madd_epi16(dl, dl));
+                s1 = _mm_add_epi32(s1, _mm_madd_epi16(dh, dh));
+            }
+            hsum_i32(_mm_add_epi32(s0, s1))
+        }
+    };
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let sum = {
         let mut acc = [0i32; 16];
         for (x, y) in a[..done].chunks_exact(16).zip(b[..done].chunks_exact(16)) {
@@ -2117,6 +2164,19 @@ pub fn square_distance_i8(a: &[i8], b: &[i8]) -> i32 {
             d * d
         })
         .sum::<i32>()
+}
+
+/// The sum of the four 32-bit lanes (wrapping, as integer sums of any order agree).
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn hsum_i32(v: std::arch::x86_64::__m128i) -> i32 {
+    use std::arch::x86_64::*;
+    // SAFETY: SSE2 is part of the x86_64 baseline.
+    unsafe {
+        let v = _mm_add_epi32(v, _mm_shuffle_epi32(v, 0b01_00_11_10));
+        let v = _mm_add_epi32(v, _mm_shuffle_epi32(v, 0b10_11_00_01));
+        _mm_cvtsi128_si32(v)
+    }
 }
 
 /// Number of differing bits.
