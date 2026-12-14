@@ -4111,8 +4111,13 @@ impl<'a> ShardCtx<'a> {
             // blended frequency: df = maximum over the selected terms
             let mut df = 0u64;
             if need {
+                // (from the dictionary entries: the postings are not decoded for their length)
                 for (t, _) in &terms {
-                    df = df.max(tfs.iter().map(|tf| tf.term(t).map_or(0, |p| p.docs.len() as u64)).sum());
+                    let mut n = 0u64;
+                    for tf in &tfs {
+                        n += tf.term_info(t)?.map_or(0, |ti| ti.df as u64);
+                    }
+                    df = df.max(n);
                 }
             }
             Ok(Expansion {
