@@ -2362,18 +2362,24 @@ impl Index {
         let has_nested = !m.nested.is_empty();
         let mut stack: Vec<(String, &serde_json::Map<String, J>)> = vec![(prefix, obj)];
         let mut key = String::new();
+        // the path of a key below the top: built in one buffer
+        let mut deep = String::new();
         while let Some((prefix, obj)) = stack.pop() {
             for (k, v) in obj {
-                let path = if prefix.is_empty() {
-                    k.clone()
+                let path: &str = if prefix.is_empty() {
+                    k
                 } else {
-                    format!("{prefix}.{k}")
+                    deep.clear();
+                    deep.push_str(&prefix);
+                    deep.push('.');
+                    deep.push_str(k);
+                    &deep
                 };
-                if has_disabled && m.disabled.contains(&path) {
+                if has_disabled && m.disabled.contains(path) {
                     continue;
                 }
                 if has_nested {
-                    if let Some(def) = m.nested.get(&path) {
+                    if let Some(def) = m.nested.get(path) {
                         if def.include_in_parent || def.include_in_root {
                             return Ok(false);
                         }
@@ -2393,15 +2399,15 @@ impl Index {
                                 return Ok(false);
                             }
                             let mut child = ParsedDoc::default();
-                            if !self.known_into(m, path.clone(), o, &mut child, count, limit)? {
+                            if !self.known_into(m, path.to_string(), o, &mut child, count, limit)? {
                                 return Ok(false);
                             }
-                            self.finish_with(m, &mut child, Some(&path))?;
+                            self.finish_with(m, &mut child, Some(path))?;
                             out.ignored.append(&mut child.ignored);
                             let source =
                                 serde_json::to_vec(item).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
                             out.nested.push(NestedDoc {
-                                path: path.clone(),
+                                path: path.to_string(),
                                 row: PendingDoc {
                                     id: String::new(),
                                     source: Arc::from(source),
@@ -2414,11 +2420,11 @@ impl Index {
                         continue;
                     }
                 }
-                let Some(f) = m.get(&path) else {
+                let Some(f) = m.get(path) else {
                     match v {
                         J::Null => continue,
-                        J::Object(o) if m.objects.contains(&path) => {
-                            stack.push((path, o));
+                        J::Object(o) if m.objects.contains(path) => {
+                            stack.push((path.to_string(), o));
                             continue;
                         }
                         _ => return Ok(false),
@@ -2434,7 +2440,7 @@ impl Index {
                     if !matches!(f.ty, FType::GeoPoint | FType::GeoShape | FType::Ip)
                         && f.declared.as_deref() != Some("completion")
                     {
-                        stack.push((path, o));
+                        stack.push((path.to_string(), o));
                         continue;
                     }
                 }
@@ -2452,7 +2458,7 @@ impl Index {
                     continue;
                 }
                 key.clear();
-                key.push_str(&path);
+                key.push_str(path);
                 key.push('.');
                 let subs = m
                     .fields
@@ -3143,7 +3149,8 @@ impl Index {
                 } else {
                     x
                 };
-                let tname = def.declared.clone().unwrap_or_else(|| def.ty.name().to_string());
+                // (for errors only: not allocated per value)
+                let tname: &str = def.declared.as_deref().unwrap_or_else(|| def.ty.name());
                 let fail = |cause: EsError| match (x, &def.ty) {
                     // a number is read as the field's float type first
                     (J::Number(n), FType::Float | FType::HalfFloat)

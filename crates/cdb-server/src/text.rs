@@ -91,10 +91,13 @@ impl Acc {
         }
     }
     fn new() -> Acc {
+        // (room for the end of the first row: most terms of a range are in one row)
+        let mut pos_start = Vec::with_capacity(2);
+        pos_start.push(0);
         Acc {
             docs: Vec::new(),
             freqs: Vec::new(),
-            pos_start: vec![0],
+            pos_start,
             positions: Vec::new(),
         }
     }
