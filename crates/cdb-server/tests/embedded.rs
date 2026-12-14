@@ -297,6 +297,7 @@ fn limits_apply_to_routes_and_a_shutdown_waits_for_them() {
             max_queue: 0,
             ..HttpLimits::default()
         },
+        slowlog_ms: Some(500),
         ..config(&dir.0)
     })
     .route("POST", "/app/slow", |req| {
@@ -313,6 +314,10 @@ fn limits_apply_to_routes_and_a_shutdown_waits_for_them() {
         assert_eq!(call(&server, None, "GET", "/", "").0, 429);
         assert_eq!(slow.join().unwrap(), 201);
     });
+    // the slow log counts the route (and has a line about it on stderr)
+    let (_, _, metrics) = raw(&server, None, "GET", "/_prometheus/metrics", "");
+    let slow = r#"ryntar_slow_requests_total{endpoint="app"} 1"#;
+    assert!(metrics.lines().any(|l| l == slow), "{metrics}");
     let addr = server.addr();
     let slow = std::thread::spawn(move || {
         let mut c = std::net::TcpStream::connect(addr).unwrap();
