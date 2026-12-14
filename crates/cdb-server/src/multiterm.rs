@@ -64,16 +64,52 @@ fn lit(l: Vec<u8>) -> Tok {
 }
 
 /// The position of the next try of the token after a `*` at or after `from`: a literal can only match where it
-/// occurs (`None`: nowhere), any other token anywhere.
+/// occurs (`None`: nowhere), any other token anywhere. With `FOLD` the literal (lower case) is looked for in
+/// ASCII text of any case.
 #[inline]
-fn resume(next: Option<&Tok>, s: &[u8], from: usize) -> Option<usize> {
+fn resume<const FOLD: bool>(next: Option<&Tok>, s: &[u8], from: usize) -> Option<usize> {
     match next {
+        Some(Tok::Lit(l, _)) if FOLD => find_folded(l, &s[from..]).map(|o| from + o),
         Some(Tok::Lit(_, f)) => f.find(&s[from..]).map(|o| from + o),
         _ => Some(from),
     }
 }
 
-fn glob(toks: &[Tok], s: &[u8]) -> bool {
+/// The first position of `l` (lower case, not empty) in `s` with ASCII letters of `s` in either case.
+#[inline]
+fn find_folded(l: &[u8], s: &[u8]) -> Option<usize> {
+    let (first, rest) = l.split_first()?;
+    let up = first.to_ascii_uppercase();
+    let mut at = 0;
+    while at + l.len() <= s.len() {
+        let hay = &s[at..=s.len() - l.len()];
+        let o = if up == *first {
+            memchr::memchr(*first, hay)?
+        } else {
+            memchr::memchr2(*first, up, hay)?
+        };
+        let i = at + o;
+        if s[i + 1..i + l.len()].eq_ignore_ascii_case(rest) {
+            return Some(i);
+        }
+        at = i + 1;
+    }
+    None
+}
+
+/// Whether `s` starts with `l`; with `FOLD` (`l` in lower case) ASCII letters of `s` in either case.
+#[inline]
+fn starts<const FOLD: bool>(s: &[u8], l: &[u8]) -> bool {
+    if FOLD {
+        s.len() >= l.len() && s[..l.len()].eq_ignore_ascii_case(l)
+    } else {
+        s.starts_with(l)
+    }
+}
+
+/// The glob `toks` over `s`; with `FOLD` the literals (lower case) match ASCII text of either case, which is the
+/// match of the lower-cased text when `s` is ASCII.
+fn glob<const FOLD: bool>(toks: &[Tok], s: &[u8]) -> bool {
     let (mut ti, mut si) = (0usize, 0usize);
     // where to resume after the last `*`: (token after it, position it has consumed up to)
     let mut star: Option<(usize, usize)> = None;
@@ -81,7 +117,7 @@ fn glob(toks: &[Tok], s: &[u8]) -> bool {
         let step = match toks.get(ti) {
             Some(Tok::Many) => {
                 // the positions before the next occurrence of the literal after the star would all fail
-                let Some(at) = resume(toks.get(ti + 1), s, si) else {
+                let Some(at) = resume::<FOLD>(toks.get(ti + 1), s, si) else {
                     return false;
                 };
                 si = at;
@@ -90,7 +126,7 @@ fn glob(toks: &[Tok], s: &[u8]) -> bool {
                 continue;
             }
             Some(Tok::One) if si < s.len() => Some(utf8_len(s[si])),
-            Some(Tok::Lit(l, _)) if s[si..].starts_with(l) => Some(l.len()),
+            Some(Tok::Lit(l, _)) if starts::<FOLD>(&s[si..], l) => Some(l.len()),
             None if si == s.len() => return true,
             _ => None,
         };
@@ -100,7 +136,7 @@ fn glob(toks: &[Tok], s: &[u8]) -> bool {
                 ti += 1;
             }
             (None, Some((t, p))) if p < s.len() => {
-                let Some(next) = resume(toks.get(t), s, p + utf8_len(s[p])) else {
+                let Some(next) = resume::<FOLD>(toks.get(t), s, p + utf8_len(s[p])) else {
                     return false;
                 };
                 star = Some((t, next));
@@ -258,18 +294,15 @@ impl TermMatcher {
         match &self.kind {
             Kind::Prefix => term.starts_with(self.prefix.as_str()),
             Kind::Glob(toks) if self.fold => {
-                // an ASCII term is lower-cased on the stack: `to_lowercase` of ASCII text is the ASCII mapping
-                let mut buf = [0u8; 128];
-                if term.len() <= buf.len() && term.is_ascii() {
-                    let b = &mut buf[..term.len()];
-                    b.copy_from_slice(term.as_bytes());
-                    b.make_ascii_lowercase();
-                    glob(toks, b)
+                // an ASCII term is matched in place with the literals folded: `to_lowercase` of ASCII text is the
+                // ASCII mapping
+                if term.is_ascii() {
+                    glob::<true>(toks, term.as_bytes())
                 } else {
-                    glob(toks, term.to_lowercase().as_bytes())
+                    glob::<false>(toks, term.to_lowercase().as_bytes())
                 }
             }
-            Kind::Glob(toks) => glob(toks, term.as_bytes()),
+            Kind::Glob(toks) => glob::<false>(toks, term.as_bytes()),
             Kind::Regex(re, _) => re.is_match(term),
         }
     }
@@ -883,8 +916,8 @@ mod tests {
 
     #[test]
     fn literal_search_after_star_matches_like_trying_every_position() {
-        let alphabet = ['a', 'b', 'é', 'A', 'É'];
-        let pattern_chars = ['a', 'b', 'é', 'A', '*', '?', '*'];
+        let alphabet = ['a', 'b', 'é', 'A', 'É', 'B', 'a', 'B'];
+        let pattern_chars = ['a', 'b', 'é', 'A', 'B', '*', '?', '*'];
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
         let mut next = move |n: usize| {
             seed ^= seed << 13;
@@ -901,7 +934,7 @@ mod tests {
                     let term: String = (0..next(9)).map(|_| alphabet[next(alphabet.len())]).collect();
                     let folded = if ci { term.to_lowercase() } else { term.clone() };
                     let want = glob_reference(toks, folded.as_bytes());
-                    assert_eq!(glob(toks, folded.as_bytes()), want, "{pattern:?} {term:?}");
+                    assert_eq!(glob::<false>(toks, folded.as_bytes()), want, "{pattern:?} {term:?}");
                     assert_eq!(m.is_match(&term), want, "{pattern:?} {term:?} ci {ci}");
                 }
             }
