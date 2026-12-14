@@ -114,6 +114,8 @@ pub(crate) enum Node {
         min_should: usize,
         boost: f32,
     },
+    /// the nearest documents of a `knn` section (its first pass), with their scores
+    KnnDocs(Arc<crate::vectors::KnnDocs>),
 }
 
 /// Dictionary entries of a term looked up for the shard statistics, sorted by segment file id (empty when the
@@ -484,6 +486,7 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
                 boost: *boost,
             }
         }
+        Q::KnnDocs(d) => Node::KnnDocs(d.clone()),
         // `query_string` / `simple_query_string`: the query they expand to (once per shard and request)
         Q::QueryString { ast, opts } => {
             let q = ctx.query_string(ast, opts)?;
@@ -629,6 +632,10 @@ pub(crate) fn bind(ctx: &ShardCtx, st: &SegState, n: &Node) -> EsResult<Option<B
         Node::Blended { f, terms } => {
             let tf = ctx.seg_text_field(st, f)?;
             let (docs, scores) = blend(&tf, terms, st)?;
+            Bound::Sparse { docs, scores }
+        }
+        Node::KnnDocs(d) => {
+            let (docs, scores) = crate::vectors::seg_docs(d, st);
             Bound::Sparse { docs, scores }
         }
         Node::DisMax { parts, tie, boost } => {

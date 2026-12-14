@@ -3171,6 +3171,15 @@ pub struct KnnDocs {
     segs: HashMap<usize, (Vec<u32>, Vec<f32>)>,
 }
 
+/// The rows of a segment among the nearest documents of a `knn` section, ascending, with the scores
+/// [`eval_docs`] gives them (for the scorers of `exec::wand`).
+pub fn seg_docs(d: &KnnDocs, st: &SegState) -> (Vec<u32>, Vec<f32>) {
+    match d.segs.get(&(Arc::as_ptr(&st.seg) as usize)) {
+        Some((rows, scores)) => (rows.clone(), scores.iter().map(|x| x * 1.0).collect()),
+        None => (Vec::new(), Vec::new()),
+    }
+}
+
 #[cold]
 #[inline(never)]
 pub fn eval_docs(d: &KnnDocs, st: &SegState, need: bool) -> Res {
@@ -4509,6 +4518,51 @@ mod tests {
                         assert_eq!(g.to_bits(), want.to_bits(), "{func:?} w {w} scaled {scaled} row {row}");
                     }
                 }
+            }
+        }
+    }
+
+    /// A `knn` section with a `query`: the nearest documents scored by the scorers of `exec::wand` (their rows
+    /// and scores given in advance) next to the query's give the hits, scores and totals of the legacy
+    /// evaluation, over several shards and segments, with deleted documents.
+    #[test]
+    fn knn_with_a_query_scores_as_the_legacy_evaluation() {
+        use crate::oracle::{http, server};
+        let s = server();
+        let body = json!({"settings": {"number_of_shards": 2},
+            "mappings": {"properties": {"v": {"type": "dense_vector", "dims": 4, "similarity": "l2_norm"},
+                "tag": {"type": "keyword"}, "t": {"type": "text"}}}});
+        let (st, r) = http(&s, "PUT", "/kq", body.to_string().as_bytes());
+        assert_eq!(st, 200, "{r}");
+        for part in 0..3u32 {
+            let mut bulk = String::new();
+            for i in part * 300..(part + 1) * 300 {
+                bulk.push_str(&format!("{{\"index\":{{\"_id\":\"{i}\"}}}}\n"));
+                let v: Vec<f32> = (0..4).map(|d| ((i * 7 + d * 13) % 101) as f32 / 10.0).collect();
+                let doc = json!({"v": v, "tag": format!("t{}", i % 7), "t": format!("w{} w{}", i % 5, i % 11)});
+                bulk.push_str(&doc.to_string());
+                bulk.push('\n');
+            }
+            let (st, r) = http(&s, "POST", "/kq/_bulk?refresh=true", bulk.as_bytes());
+            assert_eq!(st, 200, "{r}");
+        }
+        let (st, r) = http(&s, "POST", "/kq/_delete_by_query?refresh=true", br#"{"query":{"term":{"tag":"t3"}}}"#);
+        assert_eq!(st, 200, "{r}");
+        let knn = json!({"field": "v", "query_vector": [1.0, 2.5, 0.5, 7.0], "k": 25, "num_candidates": 60});
+        for query in [
+            json!({"term": {"tag": {"value": "t2", "boost": 0.1}}}),
+            json!({"match": {"t": "w3 w7"}}),
+            json!({"bool": {"should": [{"term": {"tag": "t1"}}, {"match": {"t": "w4"}}]}}),
+            json!({"bool": {"must": [{"match": {"t": "w2"}}], "filter": [{"term": {"tag": "t5"}}]}}),
+        ] {
+            for size in [3, 10, 40] {
+                let body = json!({"knn": knn, "query": query, "size": size, "_source": false});
+                let b = body.to_string();
+                let (st, new) = http(&s, "POST", "/kq/_search", b.as_bytes());
+                assert_eq!(st, 200, "{new}");
+                let (_, old) = crate::exec::with_legacy(true, || http(&s, "POST", "/kq/_search", b.as_bytes()));
+                assert_eq!(new["hits"], old["hits"], "{body}");
+                assert!(new["hits"]["hits"].as_array().is_some_and(|h| !h.is_empty()), "{body}");
             }
         }
     }
