@@ -935,6 +935,11 @@ fn parse_plain(v: &J) -> EsResult<Q> {
         )));
     }
     let (name, body) = o.iter().next().ok_or_else(|| EsError::parsing("empty query"))?;
+    if !body.is_object() {
+        return Err(
+            EsError::parsing(format!("[{name}] query malformed, no start_object after query name")).at_value(name),
+        );
+    }
     let list = |x: Option<&J>| -> EsResult<Vec<Q>> {
         match x {
             None => Ok(vec![]),
@@ -1112,6 +1117,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                     _ => return Err(EsError::illegal("value cannot be null")),
                 },
                 J::String(s) => s.clone(),
+                x @ (J::Number(_) | J::Bool(_)) => x.to_string(),
                 _ => return Err(EsError::parsing("[prefix] malformed")),
             };
             if p.get("case_insensitive").and_then(|x| x.as_bool()) == Some(true) {
@@ -1228,7 +1234,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
             }
             // a clause that fails to parse is reported as the field of `bool` it is in
             let clause = |k: &str| {
-                list(body.get(k)).map_err(|e| EsError::wrapped(e, &format!("[bool] failed to parse field [{k}]")))
+                list(body.get(k).filter(|x| !x.is_null())).map_err(|e| EsError::wrapped(e, &format!("[bool] failed to parse field [{k}]")))
             };
             let (must, filter, should, must_not) = (
                 clause("must")?,
@@ -1245,7 +1251,8 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 filter,
                 should,
                 must_not,
-                msm: body.get("minimum_should_match").cloned(),
+                // (a null is not read, as in Elasticsearch)
+                msm: body.get("minimum_should_match").filter(|x| !x.is_null()).cloned(),
                 boost: boost_of(body),
             }
         }

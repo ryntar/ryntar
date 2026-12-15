@@ -394,6 +394,22 @@ fn parse_script_sort(m: &Map<String, J>) -> EsResult<SortSpec> {
     })
 }
 
+/// The sorts of one element of `sort`: an object holds one per key, in order (none when empty), as
+/// Elasticsearch reads it.
+fn sort_items(v: &J) -> EsResult<Vec<SortSpec>> {
+    match v {
+        J::Object(m) if m.len() != 1 => m
+            .iter()
+            .map(|(k, o)| {
+                let mut one = Map::new();
+                one.insert(k.clone(), o.clone());
+                parse_sort_item(&J::Object(one))
+            })
+            .collect(),
+        _ => Ok(vec![parse_sort_item(v)?]),
+    }
+}
+
 fn parse_sort_item(v: &J) -> EsResult<SortSpec> {
     let mk = |name: &str, opts: Option<&J>| -> EsResult<SortSpec> {
         let field = match name {
@@ -562,7 +578,38 @@ impl SearchReq {
                     | "knn"
                     | "retriever"
             ) {
-                return Err(EsError::parsing(format!("Unknown key for a START_OBJECT in [{k}].")));
+                return Err(EsError::parsing(format!(
+                    "Unknown key for a {} in [{k}].",
+                    crate::vectors::token_name(&o[k.as_str()])
+                ))
+                .at_value(k));
+            }
+        }
+        // (the tokens each key is read from in Elasticsearch's `SearchSourceBuilder`: a value, an object, an array)
+        for (k, v) in o {
+            let (value, object, array) = match k.as_str() {
+                "query" | "post_filter" | "script_fields" | "highlight" | "aggs" | "aggregations" | "collapse"
+                | "ext" | "pit" | "retriever" => (false, true, false),
+                "from" | "size" | "timeout" | "terminate_after" | "min_score" | "version" | "seq_no_primary_term"
+                | "explain" | "track_scores" | "track_total_hits" | "profile" => (true, false, false),
+                "docvalue_fields" | "fields" | "indices_boost" | "stats" | "search_after" => (false, false, true),
+                "stored_fields" => (true, false, true),
+                "knn" | "rescore" => (false, true, true),
+                "_source" | "sort" => (true, true, true),
+                _ => continue,
+            };
+            let fits = match v {
+                J::Object(_) => object,
+                J::Array(_) => array,
+                J::Null => false,
+                _ => value,
+            };
+            if !fits {
+                return Err(EsError::parsing(format!(
+                    "Unknown key for a {} in [{k}].",
+                    crate::vectors::token_name(v)
+                ))
+                .at_value(k));
             }
         }
         let param = |n: &str| params.iter().rev().find(|(k, _)| k == n).map(|(_, v)| v.clone());
@@ -581,14 +628,25 @@ impl SearchReq {
         };
         let num = |k: &str, d: usize| -> EsResult<usize> {
             match (o.get(k), param(k)) {
+                // (Elasticsearch reads an int from a number with a fraction or from a string of one, truncated)
                 (Some(J::Number(n)), _) => n
                     .as_i64()
+                    .or_else(|| n.as_f64().filter(|f| f.is_finite()).map(|f| f.trunc() as i64))
                     .filter(|x| *x >= 0)
                     .map(|x| x as usize)
                     .ok_or_else(|| EsError::illegal(format!("[{k}] parameter cannot be negative, found [{n}]"))),
                 (Some(J::String(s)), _) => s
-                    .parse()
-                    .map_err(|_| EsError::illegal(format!("failed to parse [{k}]"))),
+                    .trim()
+                    .parse::<usize>()
+                    .ok()
+                    .or_else(|| {
+                        s.trim()
+                            .parse::<f64>()
+                            .ok()
+                            .filter(|f| *f >= 0.0 && f.is_finite())
+                            .map(|f| f as usize)
+                    })
+                    .ok_or_else(|| EsError::illegal(format!("failed to parse [{k}]"))),
                 (None, Some(s)) => s
                     .parse()
                     .map_err(|_| EsError::illegal(format!("failed to parse [{k}]"))),
@@ -599,8 +657,8 @@ impl SearchReq {
         let size = num("size", 10)?;
         let sort: Vec<SortSpec> = match o.get("sort") {
             None => vec![],
-            Some(J::Array(a)) => a.iter().map(parse_sort_item).collect::<EsResult<_>>()?,
-            Some(x) => vec![parse_sort_item(x)?],
+            Some(J::Array(a)) => a.iter().map(sort_items).collect::<EsResult<Vec<_>>>()?.concat(),
+            Some(x) => sort_items(x)?,
         };
         let explicit_sort = !sort.is_empty();
         let flag = |k: &str| -> EsResult<bool> {
@@ -808,7 +866,7 @@ impl SearchReq {
         let track_total = match o.get("track_total_hits") {
             Some(J::Bool(true)) => Some(u64::MAX),
             Some(J::Bool(false)) => None,
-            Some(J::Number(n)) => match n.as_i64() {
+            Some(J::Number(n)) => match n.as_i64().or_else(|| n.as_f64().map(|f| f.trunc() as i64)) {
                 Some(-1) => None,
                 Some(x) if x >= 0 => Some(x as u64),
                 _ => {

@@ -987,7 +987,8 @@ fn write_framed(
         }
     }
     let ctype = match (resp.content_type, compat) {
-        ("application/json", Some(v)) => format!("application/vnd.elasticsearch+json;compatible-with={v}"),
+        (REFUSED_MEDIA, _) => "application/json".to_string(),
+        ("application/json", Some(t)) => t.to_string(),
         (c, _) => c.to_string(),
     };
     let mut head = format!(
@@ -1129,10 +1130,8 @@ fn talk<S: Read + Write>(stream: S, handler: Handler, gate: Arc<Gate>, limits: L
         let accept_gzip = req
             .header("accept-encoding")
             .is_some_and(|v| v.to_ascii_lowercase().contains("gzip"));
-        let compat = req
-            .header("accept")
-            .and_then(|a| a.split("compatible-with=").nth(1))
-            .map(|v| v.trim().trim_end_matches(';').to_string());
+        // (the content type of a JSON answer; read before the handler, which takes the request)
+        let compat = json_type(&req);
         let resp = match gate.enter() {
             Admit::Rejected => {
                 let reason = format!(
@@ -1641,5 +1640,282 @@ mod gzip_tests {
             }
             eprintln!("{name} reset: {:?}/iter", t.elapsed() / n as u32);
         }
+    }
+}
+
+/// The content type of the answer of [`media_error`]: JSON, whatever version the client asked for.
+const REFUSED_MEDIA: &str = "application/json; refused media";
+
+/// What Elasticsearch answers before routing a request whose `Accept` or `Content-Type` it cannot use: a header
+/// it cannot parse, compatible versions it does not serve or that do not agree (400, `RestRequest` and
+/// `RestCompatibleVersionHelper`), or a body of a type it cannot read (406, `RestController`).
+pub fn media_error(req: &Request) -> Option<Response> {
+    let header_error = |names: &str, cause: serde_json::Value| {
+        let reason = format!("Invalid media-type value on headers [{names}]");
+        let typ = "media_type_header_exception";
+        let body = serde_json::json!({
+            "error": {"root_cause": [{"type": typ, "reason": reason}], "type": typ, "reason": reason, "caused_by": cause},
+            "status": 400
+        });
+        let mut r = Response::json(400, crate::util_fmt::to_vec(&body));
+        r.content_type = REFUSED_MEDIA;
+        Some(r)
+    };
+    let illegal = |r: String| serde_json::json!({"type": "illegal_argument_exception", "reason": r});
+    let mut parsed: [Option<Media>; 2] = [None, None];
+    for (i, name) in ["Accept", "Content-Type"].into_iter().enumerate() {
+        let values: Vec<&str> = req
+            .headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        let Some(v) = values.first() else { continue };
+        let found = if values.len() > 1 {
+            Err(format!("Incorrect header [{name}]. Only one value should be provided"))
+        } else if v.trim().is_empty() {
+            Err(format!("Header [{name}] cannot be empty."))
+        } else {
+            Media::parse(v)
+        };
+        match found {
+            Ok(m) => parsed[i] = m,
+            Err(r) => return header_error(name, illegal(r)),
+        }
+    }
+    let [accept, ctype] = parsed;
+    let has_content = !req.body.is_empty();
+    // (a value that is not a number ends the connection in Elasticsearch; here it is a bad parameter)
+    let version = |m: &Option<Media>, raw: &str| -> Result<Option<i64>, serde_json::Value> {
+        match m.as_ref().and_then(|m| m.compatible.as_deref()) {
+            None => Ok(None),
+            Some(v) => v
+                .parse::<i8>()
+                .map(|v| Some(v as i64))
+                .map_err(|_| illegal(format!("invalid parameters for header [{raw}]"))),
+        }
+    };
+    let raw = |m: &Option<Media>| m.as_ref().map_or("null".to_string(), |m| m.raw.clone());
+    let status = |r: String| serde_json::json!({"type": "status_exception", "reason": r});
+    let a = match version(&accept, &raw(&accept)) {
+        Ok(v) => v,
+        Err(c) => return header_error("Accept", c),
+    };
+    let c = match version(&ctype, &raw(&ctype)) {
+        Ok(v) => v,
+        Err(c) => return header_error("Content-Type", c),
+    };
+    let both = "Content-Type, Accept";
+    let (av, cv) = (a.unwrap_or(9), c.unwrap_or(9));
+    if !(8..=9).contains(&av) {
+        return header_error(
+            both,
+            status(format!(
+                "Accept version must be either version 9 or 8, but found {av}. Accept={}",
+                raw(&accept)
+            )),
+        );
+    }
+    if has_content {
+        if !(8..=9).contains(&cv) {
+            return header_error(
+                both,
+                status(format!(
+                    "Content-Type version must be either version 9 or 8, but found {cv}. Content-Type={}",
+                    raw(&ctype)
+                )),
+            );
+        }
+        let required = "A compatible version is required on both Content-Type and Accept headers if either one has requested a compatible version";
+        if cv != av {
+            return header_error(
+                both,
+                status(format!(
+                    "{required} and the compatible versions must match. Accept={}, Content-Type={}",
+                    raw(&accept),
+                    raw(&ctype)
+                )),
+            );
+        }
+        if a.is_some() != c.is_some() {
+            return header_error(
+                both,
+                status(format!("{required}. Accept={}, Content-Type={}", raw(&accept), raw(&ctype))),
+            );
+        }
+        if !ctype.as_ref().is_some_and(|m| m.readable()) {
+            let given = req.header("content-type").unwrap_or("");
+            let body = serde_json::json!({"error": format!("Content-Type header [{given}] is not supported"), "status": 406});
+            let mut r = Response::json(406, crate::util_fmt::to_vec(&body));
+            r.content_type = REFUSED_MEDIA;
+            return Some(r);
+        }
+    }
+    None
+}
+
+/// The JSON family `Accept` asks for: `Some(false)` plain JSON, `Some(true)` the vendor type of Elasticsearch,
+/// `None` neither (absent, a list, another type).
+fn accept_json(req: &Request) -> Option<(bool, Media)> {
+    json_family(req, "accept")
+}
+
+fn json_family(req: &Request, header: &str) -> Option<(bool, Media)> {
+    let m = Media::parse(req.header(header)?).ok()??;
+    match m.name.as_str() {
+        "application/json" | "application/x-ndjson" | "application/*" => Some((false, m)),
+        "application/vnd.elasticsearch+json" | "application/vnd.elasticsearch+x-ndjson" => Some((true, m)),
+        _ => None,
+    }
+}
+
+/// Whether a `_cat` table is answered as JSON: `format=json`, or no `format` and an `Accept` of JSON.
+pub fn wants_json(req: &Request) -> bool {
+    match req.param("format") {
+        Some(f) => f == "json",
+        None => accept_json(req).is_some(),
+    }
+}
+
+/// The content type of a JSON answer, as Elasticsearch writes it: the type of `format=json` or that of the
+/// JSON family of `Accept`, then every parameter of `Accept`. `None` for plain `application/json`.
+pub fn json_type(req: &Request) -> Option<String> {
+    let accept = || Media::parse(req.header("accept")?).ok()?;
+    let (base, m) = match req.param("format") {
+        Some("json") => ("application/json", accept()),
+        Some(_) => return None,
+        None => match accept_json(req) {
+            Some((false, m)) => ("application/json", Some(m)),
+            Some((true, m)) => ("application/vnd.elasticsearch+json", Some(m)),
+            // (without a JSON `Accept`, the vendor type of the body of the request, with its version; the
+            // recordings show no other case)
+            None => {
+                let (vendor, m) = json_family(req, "content-type")?;
+                let v = m.compatible.filter(|_| vendor)?;
+                return Some(format!("application/vnd.elasticsearch+json;compatible-with={v}"));
+            }
+        },
+    };
+    let params = m.map(|m| m.params).unwrap_or_default();
+    if base == "application/json" && params.is_empty() {
+        return None;
+    }
+    Some(params.iter().fold(base.to_string(), |t, (k, v)| format!("{t};{k}={v}")))
+}
+
+/// A media type as Elasticsearch's `ParsedMediaType` reads it.
+struct Media {
+    raw: String,
+    /// `type/subtype`, lower case
+    name: String,
+    compatible: Option<String>,
+    /// the parameters, lower case, in order
+    params: Vec<(String, String)>,
+}
+
+impl Media {
+    /// `None` for a media range (a list, `*/*`), which Elasticsearch does not read.
+    fn parse(v: &str) -> Result<Option<Media>, String> {
+        if v.contains(',') || v == "*/*" {
+            return Ok(None);
+        }
+        let lower = v.to_ascii_lowercase();
+        let mut elements = lower.split(';');
+        let first = elements.next().unwrap_or("");
+        let tchar = |s: &str| {
+            !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+        };
+        let parts: Vec<&str> = first.split('/').collect();
+        if !(parts.len() == 2 && tchar(parts[0].trim()) && tchar(parts[1].trim())) {
+            return Err(format!("invalid media-type [{v}]"));
+        }
+        let mut compatible = None;
+        let mut params = Vec::new();
+        for p in elements {
+            let p = p.trim();
+            if p.is_empty() {
+                continue;
+            }
+            let kv: Vec<&str> = p.split('=').filter(|s| !s.is_empty()).collect();
+            let split_ok = p.split('=').count() == 2 && kv.len() == 2;
+            if !split_ok || kv[0].ends_with(' ') || kv[1].starts_with(' ') {
+                return Err(format!("invalid parameters for header [{v}]"));
+            }
+            if kv[0] == "compatible-with" {
+                compatible = Some(kv[1].to_string());
+            }
+            params.push((kv[0].to_string(), kv[1].to_string()));
+        }
+        Ok(Some(Media {
+            raw: v.to_string(),
+            name: format!("{}/{}", parts[0].trim(), parts[1].trim()),
+            compatible,
+            params,
+        }))
+    }
+
+    /// A type of body Elasticsearch reads (its `XContentType` registry).
+    fn readable(&self) -> bool {
+        matches!(
+            self.name.as_str(),
+            "application/json"
+                | "application/x-ndjson"
+                | "application/*"
+                | "application/smile"
+                | "application/cbor"
+                | "application/yaml"
+                | "application/vnd.elasticsearch+json"
+                | "application/vnd.elasticsearch+x-ndjson"
+                | "application/vnd.elasticsearch+smile"
+                | "application/vnd.elasticsearch+cbor"
+                | "application/vnd.elasticsearch+yaml"
+        )
+    }
+}
+
+#[cfg(test)]
+mod media_tests {
+    use super::*;
+
+    fn ask(headers: &[(&str, &str)], body: &str) -> Option<(u16, String)> {
+        let req = Request {
+            method: "POST".into(),
+            path: "/i/_search".into(),
+            query: vec![],
+            headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            body: body.as_bytes().to_vec(),
+        };
+        media_error(&req).map(|r| (r.status, String::from_utf8(r.body).unwrap()))
+    }
+
+    #[test]
+    fn headers_as_elasticsearch_reads_them() {
+        let json = ("Content-Type", "application/json");
+        assert_eq!(ask(&[json], "{}"), None);
+        assert_eq!(ask(&[("Content-Type", "application/x-ndjson; charset=UTF-8")], "{}"), None);
+        assert_eq!(ask(&[], ""), None);
+        let (s, b) = ask(&[("Accept", ""), json], "{}").unwrap();
+        assert_eq!(s, 400);
+        assert!(b.contains("headers [Accept]") && b.contains("Header [Accept] cannot be empty."), "{b}");
+        let (_, b) = ask(&[("Content-Type", "nonsense")], "{}").unwrap();
+        assert!(b.contains("invalid media-type [nonsense]"), "{b}");
+        let v9 = "application/vnd.elasticsearch+json; compatible-with=9";
+        assert_eq!(ask(&[("Accept", v9), ("Content-Type", v9)], "{}"), None);
+        assert_eq!(ask(&[("Accept", v9)], ""), None);
+        let (_, b) = ask(&[("Content-Type", v9)], "{}").unwrap();
+        assert!(
+            b.contains("required on both Content-Type and Accept headers if either one has requested a compatible version. Accept=null"),
+            "{b}"
+        );
+        let v8 = "application/vnd.elasticsearch+json; compatible-with=8";
+        let (_, b) = ask(&[("Accept", v9), ("Content-Type", v8)], "{}").unwrap();
+        assert!(b.contains("must match"), "{b}");
+        let (_, b) = ask(&[("Accept", "application/vnd.elasticsearch+json; compatible-with=7")], "").unwrap();
+        assert!(b.contains("but found 7") && b.contains("headers [Content-Type, Accept]"), "{b}");
+        let (s, b) = ask(&[], "{}").unwrap();
+        assert_eq!((s, b.as_str()), (406, r#"{"error":"Content-Type header [] is not supported","status":406}"#));
+        assert_eq!(ask(&[("Content-Type", "text/plain")], "{}").unwrap().0, 406);
+        // a list in Accept is not read
+        assert_eq!(ask(&[("Accept", "text/plain, application/json"), json], "{}"), None);
     }
 }

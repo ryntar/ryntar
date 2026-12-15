@@ -82,6 +82,12 @@ impl Core {
         } else {
             self.routes.find(req)
         };
+        // (the headers are checked as Elasticsearch checks them for its API, not for the routes of the program)
+        if matches!(own, Found::Nothing) {
+            if let Some(refused) = http::media_error(req) {
+                return refused;
+            }
+        }
         let need = match &own {
             Found::Route(r, _) => Some(r.role),
             _ => None,

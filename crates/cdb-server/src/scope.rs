@@ -1171,16 +1171,17 @@ mod tests {
         let (r, other) = (reader(), cred(Credential::new("o", "x", Role::Read)));
         let id = good(&s, r, "POST /open*/_search?scroll=1m&size=1", "")["_scroll_id"].clone();
         let body = json!({"scroll_id": id, "scroll": "1m"}).to_string();
+        let clear = json!({"scroll_id": id}).to_string();
         for who in [other, None] {
             assert_eq!(call(&s, who, "POST /_search/scroll", &body).0, 404);
-            assert_eq!(call(&s, who, "DELETE /_search/scroll", &body).0, 404);
+            assert_eq!(call(&s, who, "DELETE /_search/scroll", &clear).0, 404);
         }
         assert_eq!(
             call(&s, other, "DELETE /_search/scroll/_all", "").1["num_freed"],
             json!(0)
         );
         good(&s, r, "POST /_search/scroll", &body);
-        good(&s, r, "DELETE /_search/scroll", &body);
+        good(&s, r, "DELETE /_search/scroll", &clear);
         let id = good(&s, r, "POST /*/_pit?keep_alive=1m", "")["id"].clone();
         let body = json!({"pit": {"id": id}}).to_string();
         assert_eq!(call(&s, other, "POST /_search", &body).0, 404);

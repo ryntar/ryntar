@@ -2160,7 +2160,7 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                 "cardinality" => {
                     let threshold = match v.get("precision_threshold") {
                         None | Some(J::Null) => 3000,
-                        Some(x) => x.as_u64().ok_or_else(|| {
+                        Some(x) => x.as_u64().or_else(|| x.as_str().and_then(|s| s.trim().parse().ok())).ok_or_else(|| {
                             let mut e = EsError::x_content("[cardinality] failed to parse field [precision_threshold]");
                             e.extra = vec![(
                                 "caused_by".into(),
@@ -2542,7 +2542,7 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                         }
                     } else {
                         v.get("interval")
-                            .and_then(|x| x.as_f64())
+                            .and_then(|x| x.as_f64().or_else(|| x.as_str().and_then(|s| s.trim().parse().ok())))
                             .ok_or_else(|| EsError::illegal("[interval] must be >0 for histogram aggregation"))?
                     };
                     if interval <= 0.0 {

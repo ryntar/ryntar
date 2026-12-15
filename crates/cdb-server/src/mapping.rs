@@ -769,6 +769,10 @@ impl Mapping {
             } else {
                 format!("{prefix}.{name}")
             };
+            // (an empty list stands for an empty map, for clients that cannot write one, as in Elasticsearch)
+            if v.as_array().is_some_and(|a| a.is_empty()) {
+                continue;
+            }
             if !v.is_object() {
                 return Err(EsError::mapper_parsing(format!(
                     "Expected map for property [fields] on field [{name}] but got a class java.lang.String"

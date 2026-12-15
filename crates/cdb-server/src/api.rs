@@ -81,6 +81,91 @@ pub(crate) fn ok(v: J) -> EsResult<Response> {
     Ok(Response::json(200, body))
 }
 
+/// The keys of a create index request, looked at in the order of Elasticsearch, which reads the body into a
+/// `HashMap` (16 buckets of the Java string hash; keys of one bucket in the order given).
+pub(crate) fn check_create_body(body: &J) -> EsResult<()> {
+    let Some(o) = body.as_object() else { return Ok(()) };
+    let bucket = |k: &str| {
+        let h = k.encode_utf16().fold(0u32, |h, c| h.wrapping_mul(31).wrapping_add(c as u32));
+        (h ^ (h >> 16)) & 15
+    };
+    let mut keys: Vec<&String> = o.keys().collect();
+    keys.sort_by_key(|k| bucket(k));
+    for k in keys {
+        let bad = |r: String| Err(EsError::new(400, "parse_exception", r));
+        match k.as_str() {
+            "settings" | "mappings" | "aliases" => {
+                if !o[k.as_str()].is_object() {
+                    return bad(format!("key [{k}] must be an object"));
+                }
+            }
+            _ => return bad(format!("unknown key [{k}] for create index")),
+        }
+    }
+    Ok(())
+}
+
+/// What Elasticsearch requires of the body of `_bulk` before it reads a line: there is one, and it ends with a newline.
+pub(crate) fn check_bulk_body(req: &Request) -> EsResult<()> {
+    if req.body.is_empty() {
+        return Err(EsError::new(400, "parse_exception", "request body is required"));
+    }
+    if req.body.last() != Some(&b'\n') {
+        return Err(EsError::illegal("The bulk request must be terminated by a newline [\\n]"));
+    }
+    if req.body.iter().all(|b| b.is_ascii_whitespace()) {
+        return Err(EsError::new(
+            400,
+            "action_request_validation_exception",
+            "Validation Failed: 1: no requests added;",
+        ));
+    }
+    Ok(())
+}
+
+/// The settings of a request to update them; Elasticsearch refuses one without any.
+pub(crate) fn settings_to_update(body: &J) -> EsResult<&J> {
+    let s = body.get("settings").unwrap_or(body);
+    let mut flat = std::collections::BTreeMap::new();
+    crate::mapping::flatten_settings("", s, &mut flat);
+    if flat.is_empty() && s.as_object().is_none_or(|o| o.is_empty()) {
+        return Err(EsError::new(
+            400,
+            "action_request_validation_exception",
+            "Validation Failed: 1: no settings to update;",
+        ));
+    }
+    Ok(s)
+}
+
+/// The body of a request that takes an object, or `null` without a body: a body that holds something else
+/// fails as in Elasticsearch, which reads it with the parser of a search source.
+pub(crate) fn object_body(req: &Request) -> EsResult<J> {
+    if req.body.is_empty() {
+        return Ok(J::Null);
+    }
+    let Some(at) = req.body.iter().position(|b| !b.is_ascii_whitespace()) else {
+        let mut e = EsError::parsing("Expected [START_OBJECT] but found [null]");
+        e.extra.push(("line".into(), json!(1)));
+        e.extra.push(("col".into(), json!(0)));
+        return Err(e);
+    };
+    let v = body_json(req)?;
+    if v.is_object() {
+        return Ok(v);
+    }
+    let before = &req.body[..at];
+    let line = 1 + before.iter().filter(|b| **b == b'\n').count();
+    let col = 1 + at - before.iter().rposition(|b| *b == b'\n').map_or(0, |p| p + 1);
+    let mut e = EsError::parsing(format!(
+        "Expected [START_OBJECT] but found [{}]",
+        crate::vectors::token_name(&v)
+    ));
+    e.extra.push(("line".into(), json!(line)));
+    e.extra.push(("col".into(), json!(col)));
+    Err(e)
+}
+
 pub(crate) fn body_json(req: &Request) -> EsResult<J> {
     if req.body.iter().all(|b| b.is_ascii_whitespace()) {
         return Ok(J::Null);
@@ -738,14 +823,31 @@ impl Server {
                     req.path
                 ),
             )),
-            _ => Err(EsError::new(
-                405,
-                "illegal_argument_exception",
-                format!(
-                    "Incorrect HTTP method for uri [{}] and method [{m}], allowed: [GET, POST]",
-                    req.path
-                ),
-            )),
+            // (what Elasticsearch answers for a path its routes take with other methods only, and for one no
+            // route of it takes)
+            _ => {
+                let allowed = match parts.as_slice() {
+                    [i] if !i.starts_with('_') => Some("GET, PUT, DELETE, HEAD"),
+                    [i, "_doc"] if !i.starts_with('_') => Some("POST"),
+                    [.., "_search" | "_count" | "_msearch" | "_mget" | "_field_caps" | "_validate"] => Some("GET, POST"),
+                    _ => None,
+                };
+                let (status, error) = match allowed {
+                    Some(a) => (
+                        405,
+                        format!("Incorrect HTTP method for uri [{}] and method [{m}], allowed: [{a}]", req.path),
+                    ),
+                    None => (400, format!("no handler found for uri [{}] and method [{m}]", req.path)),
+                };
+                let mut r = Response::json(
+                    status,
+                    crate::util_fmt::to_vec(&json!({"error": error, "status": status})),
+                );
+                if let Some(a) = allowed {
+                    r.headers.push(("Allow".into(), a.into()));
+                }
+                Ok(r)
+            }
         }
     }
 
@@ -818,7 +920,7 @@ impl Server {
             None => cols.to_vec(),
         };
         let idx: Vec<usize> = wanted.iter().filter_map(|w| cols.iter().position(|c| c == w)).collect();
-        if req.param("format") == Some("json") {
+        if crate::http::wants_json(req) {
             let arr: Vec<J> = rows
                 .iter()
                 .map(|r| {
@@ -1123,13 +1225,25 @@ impl Server {
 
     fn update_aliases(&self, req: &Request) -> EsResult<Response> {
         let body = body_json(req)?;
-        let actions = body.get("actions").and_then(|a| a.as_array()).ok_or_else(|| {
-            EsError::new(
-                400,
-                "action_request_validation_exception",
-                "Validation Failed: 1: no actions specified;",
-            )
-        })?;
+        // (one action may stand without its array)
+        let one;
+        let actions = match body.get("actions") {
+            Some(J::Array(a)) => a,
+            Some(o @ J::Object(_)) => {
+                one = vec![o.clone()];
+                &one
+            }
+            _ => {
+                return Err(EsError::new(
+                    400,
+                    "action_request_validation_exception",
+                    "Validation Failed: 1: no actions specified;",
+                ))
+            }
+        };
+        if actions.is_empty() {
+            return Err(EsError::illegal("No action specified"));
+        }
         // atomic: check and apply to a copy, then swap it in
         let mut cat = self.cat_mut();
         let mut aliases = cat.aliases.clone();
@@ -1339,6 +1453,7 @@ impl Server {
 
     fn create_index(&self, req: &Request, name: &str) -> EsResult<Response> {
         let body = body_json(req)?;
+        check_create_body(&body)?;
         if let Some(t) = self.templates().data_stream_template(name) {
             return Err(EsError::illegal(format!(
                 "cannot create index with name [{name}], because it matches with template [{t}] that creates data streams only, use create data stream api instead"
@@ -1494,7 +1609,7 @@ impl Server {
 
     fn put_settings(&self, expr: &str, req: &Request) -> EsResult<Response> {
         let body = body_json(req)?;
-        let s = body.get("settings").unwrap_or(&body);
+        let s = settings_to_update(&body)?;
         let list = self.cat().resolve(expr, false)?;
         // (a change of the blocks themselves is always allowed)
         let mut flat = std::collections::BTreeMap::new();
@@ -2111,6 +2226,7 @@ impl Server {
 
     fn bulk(&self, req: &Request, default_index: Option<&&str>) -> EsResult<Response> {
         let t0 = Instant::now();
+        check_bulk_body(req)?;
         let _press = util::PRESSURE.acquire(req.body.len() * 3)?;
         crate::memgov::admit_write(req.body.len())?;
         let body = &req.body;
@@ -2732,7 +2848,7 @@ impl Server {
     }
 
     pub(crate) fn search_body(&self, req: &Request) -> EsResult<J> {
-        let mut body = body_json(req)?;
+        let mut body = object_body(req)?;
         // URL parameters that duplicate the body
         for (k, v) in &req.query {
             match k.as_str() {
@@ -3073,7 +3189,7 @@ impl Server {
         let t0 = Instant::now();
         let trace = crate::obs::current();
         let c = crate::obs::clock(&trace);
-        let body = body_json(req)?;
+        let (body_ids, body_keep) = scroll_body(req, false)?;
         crate::obs::stage(
             &trace,
             0,
@@ -3082,10 +3198,9 @@ impl Server {
             || json!({"part": "json", "bytes": req.body.len()}),
         );
         let c = crate::obs::clock(&trace);
-        let raw_id = body
-            .get("scroll_id")
-            .and_then(|x| x.as_str())
-            .map(String::from)
+        let raw_id = body_ids
+            .into_iter()
+            .next()
             .or(path_id.map(|s| s.to_string()))
             .or(req.param("scroll_id").map(String::from))
             .ok_or_else(|| {
@@ -3095,12 +3210,13 @@ impl Server {
                     "Validation Failed: 1: scrollId is missing;",
                 )
             })?;
+        if !raw_id.starts_with(SCROLL_PREFIX) {
+            if let Some(e) = scroll_id_unreadable(&raw_id) {
+                return Err(e);
+            }
+        }
         let id = scroll_id_decode(&raw_id);
-        let ka = body
-            .get("scroll")
-            .and_then(|x| x.as_str())
-            .map(String::from)
-            .or(req.param("scroll").map(String::from));
+        let ka = body_keep.or(req.param("scroll").map(String::from));
         let (targets, mut sreq) = {
             let mut sc = self
                 .scrolls
@@ -3137,14 +3253,12 @@ impl Server {
     }
 
     fn clear_scroll(&self, req: &Request, path_id: Option<&&str>) -> EsResult<Response> {
-        let body = body_json(req)?;
-        let ids: Vec<String> = match body.get("scroll_id") {
-            Some(J::String(s)) => vec![s.clone()],
-            Some(J::Array(a)) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
-            _ => path_id
-                .map(|s| s.split(',').map(String::from).collect())
-                .unwrap_or_default(),
-        };
+        let ids = clear_scroll_ids(req, path_id.copied())?;
+        for i in ids.iter().filter(|i| *i != "_all" && !i.starts_with(SCROLL_PREFIX)) {
+            if let Some(e) = scroll_id_unreadable(i) {
+                return Err(e);
+            }
+        }
         let mut sc = self
             .scrolls
             .lock()
@@ -3228,7 +3342,7 @@ impl Server {
     }
 
     fn count(&self, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
-        let body = body_json(req)?;
+        let body = object_body(req)?;
         if let Some(o) = body.as_object() {
             if o.keys().any(|k| k != "query") {
                 let k = o.keys().find(|k| *k != "query").cloned().unwrap_or_default();
@@ -3262,6 +3376,9 @@ impl Server {
 
     fn msearch(&self, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
         let t0 = Instant::now();
+        if !req.body.is_empty() && req.body.last() != Some(&b'\n') {
+            return Err(EsError::illegal("The msearch request must be terminated by a newline [\n]"));
+        }
         let mut lines = req
             .body
             .split(|b| *b == b'\n')
@@ -3556,11 +3673,109 @@ pub fn with_took_first(out: J, t0: Instant) -> J {
     J::Object(m)
 }
 
+/// The scroll ids and keep-alive of the body of `_search/scroll` (`clear` false) or of a request to clear scrolls,
+/// read as Elasticsearch's `SearchScrollRequest` and `ClearScrollRequest` read them.
+pub(crate) fn scroll_body(req: &Request, clear: bool) -> EsResult<(Vec<String>, Option<String>)> {
+    let (mut ids, mut keep) = (Vec::new(), None);
+    if req.body.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok((ids, keep));
+    }
+    let body = body_json(req)?;
+    let o = body
+        .as_object()
+        .ok_or_else(|| EsError::illegal("Malformed content, must start with an object"))?;
+    let text = |v: &J| match v {
+        J::String(s) => Some(s.clone()),
+        J::Number(n) => Some(n.to_string()),
+        J::Bool(b) => Some(b.to_string()),
+        _ => None,
+    };
+    for (k, v) in o {
+        match (k.as_str(), v) {
+            ("scroll_id", J::Array(a)) if clear => {
+                for x in a {
+                    ids.push(
+                        text(x).ok_or_else(|| EsError::illegal("scroll_id array element should only contain scroll_id"))?,
+                    );
+                }
+            }
+            ("scroll_id", v) if clear => {
+                ids.push(text(v).ok_or_else(|| EsError::illegal("scroll_id element should only contain scroll_id"))?)
+            }
+            ("scroll_id", J::String(s)) if !clear => ids.push(s.clone()),
+            ("scroll", J::String(s)) if !clear => keep = Some(s.clone()),
+            _ => {
+                return Err(EsError::illegal(format!(
+                    "Unknown parameter [{k}] in request body or parameter is of the wrong type[{}] ",
+                    crate::vectors::token_name(v)
+                )))
+            }
+        }
+    }
+    Ok((ids, keep))
+}
+
+/// The error of Elasticsearch for a scroll id it cannot read, as far as it can be told: the id is base64 of a
+/// string with its length first. `None` when that much reads.
+pub(crate) fn scroll_id_unreadable(id: &str) -> Option<EsError> {
+    use base64::Engine;
+    let engine = base64::engine::GeneralPurpose::new(
+        &base64::alphabet::URL_SAFE,
+        base64::engine::GeneralPurposeConfig::new()
+            .with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent)
+            .with_decode_allow_trailing_bits(true),
+    );
+    let cause = match engine.decode(id) {
+        Err(e) => json!({"type": "illegal_argument_exception", "reason": e.to_string()}),
+        Ok(bytes) => {
+            // a variable-length int, then that many bytes
+            let (mut n, mut shift, mut used) = (0u64, 0, None);
+            for (i, b) in bytes.iter().take(5).enumerate() {
+                n |= ((b & 0x7f) as u64) << shift;
+                shift += 7;
+                if b & 0x80 == 0 {
+                    used = Some(i + 1);
+                    break;
+                }
+            }
+            match used {
+                None => json!({"type": "e_o_f_exception", "reason": null,
+                    "caused_by": {"type": "buffer_underflow_exception", "reason": null}}),
+                Some(u) if n as usize > bytes.len() - u => json!({"type": "e_o_f_exception",
+                    "reason": format!("tried to read: {n} bytes but only {} remaining", bytes.len() - u)}),
+                Some(_) => return None,
+            }
+        }
+    };
+    let mut e = EsError::illegal("Cannot parse scroll id");
+    e.extra.push(("caused_by".into(), cause));
+    Some(e)
+}
+
+/// The ids of a request to clear scrolls: of the path, then of the body; at least one, each readable.
+pub(crate) fn clear_scroll_ids(req: &Request, path_id: Option<&str>) -> EsResult<Vec<String>> {
+    let mut ids: Vec<String> = path_id
+        .map(|s| s.split(',').filter(|x| !x.is_empty()).map(String::from).collect())
+        .unwrap_or_default();
+    ids.extend(scroll_body(req, true)?.0);
+    if ids.is_empty() {
+        return Err(EsError::new(
+            400,
+            "action_request_validation_exception",
+            "Validation Failed: 1: no scroll ids specified;",
+        ));
+    }
+    Ok(ids)
+}
+
+/// `\x14include_context_uuid` in base64: how the ids of Elasticsearch start, and those of a single node here.
+const SCROLL_PREFIX: &str = "FGluY2x1ZGVfY29udGV4dF91dWlk";
+
 fn scroll_id_encode(id: &str) -> String {
-    format!("FGluY2x1ZGVfY29udGV4dF91dWlk{id}")
+    format!("{SCROLL_PREFIX}{id}")
 }
 fn scroll_id_decode(s: &str) -> String {
-    s.strip_prefix("FGluY2x1ZGVfY29udGV4dF91dWlk").unwrap_or(s).to_string()
+    s.strip_prefix(SCROLL_PREFIX).unwrap_or(s).to_string()
 }
 
 fn merge_json(a: &mut J, b: &J) {

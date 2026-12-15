@@ -58,7 +58,8 @@ fn raw(server: &Server, user: Option<&str>, method: &str, path: &str, body: &str
     let mut c = std::net::TcpStream::connect(server.addr()).expect("connect");
     c.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
     let head = format!(
-        "{method} {path} HTTP/1.1\r\nHost: t\r\n{auth}Connection: close\r\nContent-Length: {}\r\n\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: t\r\n{auth}Connection: close\r\n{}Content-Length: {}\r\n\r\n",
+        if body.is_empty() { "" } else { "Content-Type: application/json\r\n" },
         body.len()
     );
     let _ = c.write_all(head.as_bytes());

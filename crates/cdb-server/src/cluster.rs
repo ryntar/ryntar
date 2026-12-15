@@ -2791,6 +2791,7 @@ fn create_index(n: &Node, name: &str, req: &Request) -> EsResult<Response> {
         serde_json::from_slice(&req.body)
             .map_err(|e| EsError::x_content(format!("[1:{}] Failed to parse request body: {e}", e.column())))?
     };
+    crate::api::check_create_body(&b)?;
     crate::api::valid_index_name(name)?;
     if n.server.cat().aliases.contains_key(name) {
         return Err(EsError::new(
@@ -2847,6 +2848,7 @@ fn put_mapping(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
 
 fn put_settings(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
     let b = body(req);
+    crate::api::settings_to_update(&b)?;
     for i in n.server.cat().resolve(expr, false)? {
         // validation on the local copy
         let mut s = i.settings.read().map_err(err500)?.clone();
@@ -3370,6 +3372,7 @@ fn replica_ops(n: &Node, b: &J) -> EsResult<J> {
 }
 
 fn parse_bulk(n: &Node, req: &Request, default_index: Option<&&str>) -> EsResult<(Vec<WOp>, Vec<(usize, String, J)>)> {
+    crate::api::check_bulk_body(req)?;
     let mut lines = req
         .body
         .split(|b| *b == b'\n')
@@ -4217,11 +4220,10 @@ fn decode_scroll(id: &str) -> EsResult<J> {
 
 fn scroll(n: &Node, req: &Request, path_id: Option<&str>) -> EsResult<Response> {
     let t0 = Instant::now();
-    let b = body(req);
-    let raw = b
-        .get("scroll_id")
-        .and_then(|x| x.as_str())
-        .map(String::from)
+    let (body_ids, _) = crate::api::scroll_body(req, false)?;
+    let raw = body_ids
+        .into_iter()
+        .next()
         .or(path_id.map(String::from))
         .or(req.param("scroll_id").map(String::from))
         .ok_or_else(|| {
@@ -4231,7 +4233,7 @@ fn scroll(n: &Node, req: &Request, path_id: Option<&str>) -> EsResult<Response> 
                 "Validation Failed: 1: scrollId is missing;",
             )
         })?;
-    let st = decode_scroll(&raw)?;
+    let st = decode_scroll(&raw).map_err(|e| crate::api::scroll_id_unreadable(&raw).unwrap_or(e))?;
     let shards = decode_rs(&st["ctx"]);
     let mut body = st["body"].clone();
     let params: Vec<(String, String)> = serde_json::from_value(st["params"].clone()).unwrap_or_default();
@@ -4277,14 +4279,14 @@ fn scroll(n: &Node, req: &Request, path_id: Option<&str>) -> EsResult<Response> 
 }
 
 fn clear_scroll(n: &Node, req: &Request, path_id: Option<&str>) -> EsResult<Response> {
-    let b = body(req);
-    let ids: Vec<String> = match b.get("scroll_id") {
-        Some(J::String(s)) => vec![s.clone()],
-        Some(J::Array(a)) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
-        _ => path_id
-            .map(|s| s.split(',').map(String::from).collect())
-            .unwrap_or_default(),
-    };
+    let ids = crate::api::clear_scroll_ids(req, path_id)?;
+    for id in &ids {
+        if id != "_all" && decode_scroll(id).is_err() {
+            if let Some(e) = crate::api::scroll_id_unreadable(id) {
+                return Err(e);
+            }
+        }
+    }
     let mut freed = 0;
     for id in &ids {
         if let Ok(st) = decode_scroll(id) {

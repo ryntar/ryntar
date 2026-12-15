@@ -27,6 +27,8 @@ with `icu_analyzer`, `smartcn`, `kuromoji`, `nori` and `thai`.
 | gzip of request body (`Content-Encoding: gzip`) and response (`Accept-Encoding: gzip`) | yes |
 | headers `X-elastic-product: Elasticsearch`, `content-type: application/json` | yes |
 | `Accept: application/vnd.elasticsearch+json;compatible-with=N` → same content-type in the response | yes |
+| content-type of a JSON answer from `format=json` or the JSON type of `Accept` with its parameters (`charset`, `pretty`, `compatible-with`); `_cat` tables as JSON when `Accept` asks for JSON | yes; YAML, CBOR and Smile answers are JSON |
+| `Accept` / `Content-Type` checked as Elasticsearch checks them: 400 `media_type_header_exception` for an empty or unparsable value and for compatible versions other than 8 and 9 or that do not agree; 406 for a body without a type Elasticsearch reads | yes, for the API (not for the routes of an embedding program); `compatible-with=x` is a 400 here, Elasticsearch closes the connection |
 | `GET /` and `HEAD /` with version 9.5.7, `lucene_version`, `minimum_*_compatibility_version` | yes |
 | body limit (`--http-max-body`, default 100 MB) → 413; request line 16 KiB → 414; headers 64 KiB → 431 | yes |
 | slow clients: headers within 30 s, body at ≥ 16 KiB/s → 408 | yes (Elasticsearch has no such limit) |
