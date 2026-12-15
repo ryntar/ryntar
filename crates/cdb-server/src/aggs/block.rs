@@ -406,8 +406,17 @@ struct Sel<'a> {
 /// (tests: a few, so that small segments take the path).
 pub(super) const PAR_VALUES: u64 = if cfg!(test) { 64 } else { 8192 };
 
+/// Whether the pool has threads beyond one per shard of the index: the shards of a search run at the same time,
+/// so only then do the metrics of one segment gain from running apart (each of them walks the rows again).
+pub(super) fn spare_threads(ctx: &ShardCtx<'_>) -> bool {
+    rayon::current_num_threads() > ctx.index.shards.len()
+}
+
 /// Up to this many selected rows of a segment are listed once for all its aggregations.
 const MAX_LISTED: u64 = 1 << 16;
+
+/// ... and only when fewer than one row in this many of the segment is selected.
+const LIST_SHARE: u64 = 8;
 
 /// The selected rows of a segment, shared by the root aggregations over them.
 pub(super) struct Rows<'a> {
@@ -460,7 +469,8 @@ impl std::ops::Deref for Rows<'_> {
 /// `f(block, selection)` for every block of `blocks` with selected rows, in order. A block's selection is
 /// counted from the bitmap's containers; only a partly selected block lists its rows.
 fn walk(docs: &Rows, geo: &Geo, blocks: Range<usize>, f: &mut dyn FnMut(usize, Sel) -> EsResult<()>) -> EsResult<()> {
-    if docs.len() <= MAX_LISTED {
+    // (only a sparse selection: a dense one is walked block by block, its full blocks without a list)
+    if docs.len() <= MAX_LISTED && docs.len().saturating_mul(LIST_SHARE) < u64::from(geo.rows) {
         let l = docs.listed.get_or_init(|| Listed::of(docs, geo));
         let from = l.blocks.partition_point(|x| (x.0 as usize) < blocks.start);
         for (b, rg) in &l.blocks[from..] {
@@ -2958,7 +2968,7 @@ fn run_table(
             done = true;
         }
     }
-    if !done && threads > 1 && t.accs.len() > 1 && docs.len() * t.accs.len() as u64 >= PAR_VALUES {
+    if !done && spare_threads(ctx) && t.accs.len() > 1 && docs.len() * t.accs.len() as u64 >= PAR_VALUES {
         // the accumulators on two threads, the rows in order for each of them
         if let Some(mut other) = t.split()? {
             bump!(TABLES_SPLIT);

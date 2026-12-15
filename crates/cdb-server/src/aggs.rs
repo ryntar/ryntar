@@ -5721,7 +5721,8 @@ impl ShardAggs {
         // each over the rows in order
         let n = plans.iter().flatten().count();
         let threads = rayon::current_num_threads();
-        if n > 1 && threads > 1 && docs.len().saturating_mul(n as u64) >= block::PAR_VALUES {
+        if n > 1 && threads > 1 && block::spare_threads(ctx) && docs.len().saturating_mul(n as u64) >= block::PAR_VALUES
+        {
             use rayon::prelude::*;
             let mode = crate::exec::Mode::current();
             let mut work = Vec::with_capacity(n);
