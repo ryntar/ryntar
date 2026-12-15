@@ -209,11 +209,17 @@ impl Marker<'_, '_> {
                     Some(g) => return self.query(&g, known, unscored),
                     None => {}
                 }
-                let (query, analyzer, prefix) = match q {
-                    Q::MatchPhrase { query, analyzer, .. } => (query, analyzer, false),
-                    Q::MatchPhrasePrefix { query, analyzer, .. } => (query, analyzer, true),
+                let (query, analyzer, max_exp) = match q {
+                    Q::MatchPhrase { query, analyzer, .. } => (query, analyzer, None),
+                    Q::MatchPhrasePrefix {
+                        query,
+                        analyzer,
+                        max_expansions,
+                        ..
+                    } => (query, analyzer, Some(*max_expansions)),
                     _ => return Ok(known),
                 };
+                let prefix = max_exp.is_some();
                 let Some(f) = ctx.mapping.get(self.field) else {
                     return Ok(false);
                 };
@@ -232,7 +238,15 @@ impl Marker<'_, '_> {
                         let word = if last { Word::Starts(t.term) } else { Word::Is(t.term) };
                         (vec![word], t.pos - base)
                     })
-                    .collect();
+                    .collect::<Vec<_>>();
+                // (the last word is the terms of the index it expands to: which slots repeat words depends on them)
+                let mut slots = slots;
+                if let (Some(max), Some((last, _))) = (max_exp, slots.last_mut()) {
+                    if let [Word::Starts(p)] = &last[..] {
+                        let exp = ctx.prefix_expansion(f, p, max, false, 0)?;
+                        *last = exp.terms.iter().map(|(t, _)| Word::Is(t.clone())).collect();
+                    }
+                }
                 self.phrase(&slots, *slop)
             }
             Q::MultiPhrase { positions, slop, .. } => {

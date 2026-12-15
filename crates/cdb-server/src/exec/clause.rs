@@ -269,7 +269,7 @@ pub fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<B
             let Some(f) = ctx.mapping.get(field) else {
                 return Ok(Box::new(MatchNone::new(score_of(need, *boost))));
             };
-            if matches!(f.ty, FType::Range(_) | FType::DenseVector(_)) {
+            if f.ty.is_text() || matches!(f.ty, FType::Range(_) | FType::DenseVector(_)) {
                 return legacy();
             }
             let (pred, keys) = terms_pred_cached(ctx, f, values)?;

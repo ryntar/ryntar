@@ -1230,11 +1230,21 @@ fn parse_plain(v: &J) -> EsResult<Q> {
             let clause = |k: &str| {
                 list(body.get(k)).map_err(|e| EsError::wrapped(e, &format!("[bool] failed to parse field [{k}]")))
             };
+            let (must, filter, should, must_not) = (
+                clause("must")?,
+                clause("filter")?,
+                clause("should")?,
+                clause("must_not")?,
+            );
+            if must.is_empty() && filter.is_empty() && should.is_empty() && must_not.is_empty() {
+                // (Elasticsearch's `BoolQueryBuilder`: no clauses is every document, scored 1)
+                return Ok(Q::MatchAll(boost_of(body)));
+            }
             Q::Bool {
-                must: clause("must")?,
-                filter: clause("filter")?,
-                should: clause("should")?,
-                must_not: clause("must_not")?,
+                must,
+                filter,
+                should,
+                must_not,
                 msm: body.get("minimum_should_match").cloned(),
                 boost: boost_of(body),
             }
@@ -1699,6 +1709,30 @@ fn parse_plain(v: &J) -> EsResult<Q> {
             }
         }
         "terms_set" => {
+            // (its parser takes one field object and nothing else beside it)
+            if let Some(o) = body.as_object() {
+                let token = |v: &J| match v {
+                    J::Number(_) => "VALUE_NUMBER",
+                    J::String(_) => "VALUE_STRING",
+                    J::Bool(_) => "VALUE_BOOLEAN",
+                    J::Null => "VALUE_NULL",
+                    J::Array(_) => "START_ARRAY",
+                    J::Object(_) => "START_OBJECT",
+                };
+                let mut it = o.iter();
+                match it.next() {
+                    Some((k, v)) if !v.is_object() => {
+                        let why = format!("[terms_set] unknown token [{}]", token(v));
+                        return Err(EsError::parsing(why).at_value(&format!("terms_set\0{k}")));
+                    }
+                    _ => {}
+                }
+                if let Some((k, _)) = it.next() {
+                    return Err(
+                        EsError::parsing("[terms_set] unknown token [FIELD_NAME]").at_key(&format!("terms_set\0{k}"))
+                    );
+                }
+            }
             let (field, p) = single_field(name, body)?;
             let m = p
                 .as_object()
@@ -1976,7 +2010,7 @@ pub struct ShardCtx<'a> {
 /// A term expanded over the dictionaries of all segments of the shard.
 pub(crate) struct Expansion {
     /// (term, score weight relative to an exact match)
-    terms: Vec<(String, f32)>,
+    pub(crate) terms: Vec<(String, f32)>,
     /// largest document frequency among the terms (blended-frequency scoring)
     df: u64,
     /// sum of the terms' idf (phrase scoring)
@@ -2437,6 +2471,12 @@ impl<'a> ShardCtx<'a> {
                         return Ok(filt(docs, *boost));
                     }
                     FType::DenseVector(_) => return Err(crate::vectors::no_query(f, "term")),
+                    _ if f.ty.is_text() => {
+                        // (any of the terms, with a constant score: Lucene's `TermInSetQuery`)
+                        let alts: Vec<String> = values.iter().map(value_text).collect();
+                        let docs = self.text_terms(st, f, &[alts], false, *boost, false)?.docs;
+                        return Ok(filt(docs, *boost));
+                    }
                     _ => {}
                 }
                 let docs = self.pred(st, f, |f| terms_pred(f, values))?;
@@ -2694,6 +2734,11 @@ impl<'a> ShardCtx<'a> {
                         Some(f) => self.search_analyzer(f, more.analyzer.as_deref())?.terms(query),
                         None => vec![query.clone()],
                     };
+                    if typ == "cross_fields" && need {
+                        if let Some(r) = self.cross_fields_blended(st, &resolved, &terms, *tie, *boost, *and, more)? {
+                            return Ok(r);
+                        }
+                    }
                     let per_term: Vec<Q> = terms
                         .iter()
                         .map(|t| Q::DisMax {
@@ -3924,6 +3969,118 @@ impl<'a> ShardCtx<'a> {
         parts.finish(and, msm)
     }
 
+    /// The last word of a `match_phrase_prefix` expanded: the first `max_exp` distinct terms of the field with the
+    /// prefix, in dictionary order across the segments (with the sum of their idf when `need`).
+    pub(crate) fn prefix_expansion(
+        &self,
+        f: &FieldDef,
+        prefix: &str,
+        max_exp: usize,
+        need: bool,
+        dc: u64,
+    ) -> EsResult<Arc<Expansion>> {
+        let key = format!("pp\u{1}{}\u{1}{}\u{1}{max_exp}\u{1}{need}", f.col, prefix);
+        self.expansion(key, || {
+            let mut tfs = Vec::with_capacity(self.snap.segs.len());
+            for s in &self.snap.segs {
+                tfs.push(s.seg.text_field(f, &self.index.analyzers)?);
+            }
+            let mut terms: Vec<String> = Vec::new();
+            for t in &tfs {
+                terms.extend(t.prefix(prefix).take(max_exp).map(|(_, s)| s));
+            }
+            terms.sort_unstable();
+            terms.dedup();
+            terms.truncate(max_exp);
+            let mut sum_idf = 0f64;
+            if need {
+                for t in &terms {
+                    let df: u64 = tfs.iter().map(|x| x.term(t).map_or(0, |p| p.docs.len() as u64)).sum();
+                    sum_idf += idf(df, dc) as f64;
+                }
+            }
+            Ok(Expansion {
+                terms: terms.into_iter().map(|t| (t.to_string(), 1.0)).collect(),
+                df: 0,
+                sum_idf,
+                doc_count: 0,
+                entries: HashMap::new(),
+            })
+        })
+    }
+
+    /// A `cross_fields` `multi_match` over text fields of one analyzer, scored as Elasticsearch's blended term
+    /// query: each word is a `dis_max` over the fields, its document frequency in each field raised towards the
+    /// largest one (the field where it is most frequent keeps that, each less frequent one gets one more than the
+    /// one before, at most the documents with the field). `None` for other fields.
+    #[allow(clippy::too_many_arguments)]
+    fn cross_fields_blended(
+        &self,
+        st: &SegState,
+        resolved: &[(String, f32)],
+        terms: &[String],
+        tie: f32,
+        boost: f32,
+        and: bool,
+        more: &MultiMatchMore,
+    ) -> EsResult<Option<Res>> {
+        let fields: Vec<(&FieldDef, f32)> = resolved
+            .iter()
+            .filter_map(|(f, b)| self.field(f).map(|f| (f, *b)))
+            .collect();
+        if fields.len() != resolved.len()
+            || fields.len() < 2
+            || fields.iter().any(|(f, _)| !f.ty.is_text())
+            || fields
+                .iter()
+                .any(|(f, _)| format!("{:?}", f.ty) != format!("{:?}", fields[0].0.ty))
+        {
+            return Ok(None);
+        }
+        let rows = st.seg.rows;
+        let stats: Vec<(u64, u64)> = fields
+            .iter()
+            .map(|(f, _)| self.field_stats(f))
+            .collect::<EsResult<_>>()?;
+        let tfs: Vec<Arc<TextField>> = fields
+            .iter()
+            .map(|(f, _)| self.seg_text_field(st, f))
+            .collect::<EsResult<_>>()?;
+        let mut parts = Combiner::new(rows, true);
+        for t in terms {
+            let dfs: Vec<u64> = fields
+                .iter()
+                .map(|(f, _)| self.doc_freq(f, t))
+                .collect::<EsResult<_>>()?;
+            let blended = blend_dfs(&dfs, &stats);
+            let mut docs = RoaringBitmap::new();
+            let mut per_field: Vec<Vec<f32>> = Vec::with_capacity(fields.len());
+            for (i, (_, b)) in fields.iter().enumerate() {
+                let (dc, ttf) = stats[i];
+                let exp = Expansion {
+                    terms: vec![(t.clone(), 1.0)],
+                    df: blended[i],
+                    sum_idf: 0.0,
+                    doc_count: 0,
+                    entries: HashMap::new(),
+                };
+                let r = self.blended_res(st, &tfs[i], &exp, boost * b, dc, ttf, true);
+                docs |= &r.docs;
+                per_field.push(r.scores.unwrap_or_else(|| vec![0.0; rows as usize]));
+            }
+            let mut scores = vec![0f32; rows as usize];
+            for d in &docs {
+                let d = d as usize;
+                scores[d] = crate::scoreform::best(per_field.iter().map(|s| s[d]), tie);
+            }
+            parts.push(Res {
+                docs,
+                scores: Some(scores),
+            });
+        }
+        Ok(Some(parts.finish(and, more.msm.as_ref())?))
+    }
+
     /// The fields a `multi_match` searches, with their boosts: the patterns resolved in the mapping.
     fn multi_match_resolve(&self, fields: &[(String, f32)], query: &str) -> Vec<(String, f32)> {
         let mut resolved: Vec<(String, f32)> = Vec::new();
@@ -4773,35 +4930,7 @@ impl<'a> ShardCtx<'a> {
         let Some(last) = toks.last() else { return Ok(none()) };
         let tf = st.seg.text_field(f, &self.index.analyzers)?;
         let (dc, ttf) = if need { self.field_stats(f)? } else { (0, 0) };
-        let key = format!("pp\u{1}{}\u{1}{}\u{1}{max_exp}\u{1}{need}", f.col, last.term);
-        let exp = self.expansion(key, || {
-            let mut tfs = Vec::with_capacity(self.snap.segs.len());
-            for s in &self.snap.segs {
-                tfs.push(s.seg.text_field(f, &self.index.analyzers)?);
-            }
-            // the first `max_exp` distinct terms with the prefix, in dictionary order across the segments
-            let mut terms: Vec<String> = Vec::new();
-            for t in &tfs {
-                terms.extend(t.prefix(&last.term).take(max_exp).map(|(_, s)| s));
-            }
-            terms.sort_unstable();
-            terms.dedup();
-            terms.truncate(max_exp);
-            let mut sum_idf = 0f64;
-            if need {
-                for t in &terms {
-                    let df: u64 = tfs.iter().map(|x| x.term(t).map_or(0, |p| p.docs.len() as u64)).sum();
-                    sum_idf += idf(df, dc) as f64;
-                }
-            }
-            Ok(Expansion {
-                terms: terms.into_iter().map(|t| (t.to_string(), 1.0)).collect(),
-                df: 0,
-                sum_idf,
-                doc_count: 0,
-                entries: HashMap::new(),
-            })
-        })?;
+        let exp = self.prefix_expansion(f, &last.term, max_exp, need, dc)?;
         if toks.len() == 1 {
             // a single position: a disjunction of the expanded terms, each scored on its own
             let mut parts = Combiner::new(rows, need);
@@ -6100,6 +6229,55 @@ mod limit_tests {
         }
     }
 
+    /// Queries whose own keys stand beside the field keep taking them there; the queries of one field refuse
+    /// them (as Elasticsearch 9.5.7 does).
+    #[test]
+    fn keys_beside_the_field() {
+        for q in [
+            json!({"terms": {"t": ["a"], "boost": 2, "_name": "x"}}),
+            json!({"terms": {"boost": 2, "t": ["a"]}}),
+            json!({"ids": {"values": ["1"], "boost": 2, "_name": "x"}}),
+            json!({"geo_distance": {"p": [1, 2], "distance": "1km", "boost": 2, "_name": "x"}}),
+            json!({"geo_bounding_box": {"p": {"top_left": [0, 1], "bottom_right": [1, 0]}, "boost": 2, "_name": "x"}}),
+            json!({"more_like_this": {"fields": ["t"], "like": "a b", "boost": 2, "_name": "x"}}),
+            json!({"exists": {"field": "t", "boost": 2, "_name": "x"}}),
+            json!({"term": {"t": {"value": "a", "boost": 2, "_name": "x"}}}),
+        ] {
+            if let Err(e) = parse(&q) {
+                panic!("{q}: {}", e.reason);
+            }
+        }
+        for (q, why) in [
+            (
+                json!({"term": {"t": {"value": "a"}, "boost": 2}}),
+                "[term] query doesn't support multiple fields, found [t] and [boost]",
+            ),
+            (
+                json!({"prefix": {"t": "a", "_name": "x"}}),
+                "[prefix] query doesn't support multiple fields, found [t] and [_name]",
+            ),
+            (
+                json!({"match": {"t": "a", "u": "b"}}),
+                "[match] query doesn't support multiple fields, found [t] and [u]",
+            ),
+            (
+                json!({"range": {"n": {"gte": 1}, "boost": 1}}),
+                "[range] query does not support [boost]",
+            ),
+            (
+                json!({"terms_set": {"t": {"terms": ["a"], "minimum_should_match_field": "n"}, "boost": 2}}),
+                "[terms_set] unknown token [FIELD_NAME]",
+            ),
+            (
+                json!({"terms_set": {"boost": 2, "t": {"terms": ["a"]}}}),
+                "[terms_set] unknown token [VALUE_NUMBER]",
+            ),
+        ] {
+            assert_eq!(err(q.clone()).reason, why, "{q}");
+        }
+        assert!(matches!(parse(&json!({"bool": {}})), Ok(Q::MatchAll(b)) if b == 1.0));
+    }
+
     #[test]
     fn fuzziness_is_auto_or_at_most_two_edits() {
         let fuzz = |v: J| parse_fuzz(Some(&v));
@@ -6416,4 +6594,38 @@ mod fuzzy_walk_tests {
         assert_eq!(run_len(&d[4..], b"b"), 2);
         assert_eq!(run_len(&d[..0], b"a"), 0);
     }
+}
+
+/// The document frequencies of one word in the fields of a blended query (Elasticsearch's `BlendedTermQuery`):
+/// fields where the word is from the most frequent down, the first at the largest frequency, each less frequent
+/// one at one more than the one before, never above the documents with the field nor the smallest sum of term
+/// frequencies; a field without the word keeps none.
+pub(crate) fn blend_dfs(dfs: &[u64], stats: &[(u64, u64)]) -> Vec<u64> {
+    let mut out = dfs.to_vec();
+    let max = dfs.iter().copied().max().unwrap_or(0);
+    if dfs.len() < 2 || max == 0 {
+        return out;
+    }
+    let min_ttf = dfs
+        .iter()
+        .zip(stats)
+        .filter(|(d, _)| **d > 0)
+        .map(|(_, s)| s.1)
+        .min()
+        .unwrap_or(u64::MAX);
+    let mut order: Vec<usize> = (0..dfs.len()).collect();
+    order.sort_by(|a, b| dfs[*b].cmp(&dfs[*a]));
+    let mut prev = dfs[order[0]];
+    let mut actual = max.min(min_ttf);
+    for i in order {
+        if dfs[i] == 0 {
+            break;
+        }
+        if prev > dfs[i] {
+            actual += 1;
+        }
+        out[i] = actual.min(stats[i].0).min(min_ttf);
+        prev = dfs[i];
+    }
+    out
 }

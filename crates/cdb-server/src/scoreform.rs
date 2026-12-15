@@ -335,7 +335,8 @@ impl ShardCtx<'_> {
                 self.pull_up(&mut new)?;
                 self.demanded(&mut new)?;
                 new.merge();
-                if new.min > 0 && !new.must.is_empty() && new.should.len() as i64 == new.min {
+                // (a `minimum_should_match` of all optional clauses makes them required; without one, Lucene's is 0)
+                if new.min > 0 && (msm.is_some() || !new.must.is_empty()) && new.should.len() as i64 == new.min {
                     new.must.append(&mut new.should);
                     new.min = 0;
                     new.changed = true;
@@ -413,6 +414,77 @@ impl ShardCtx<'_> {
             }
             _ => Ok(None),
         }
+    }
+
+    /// The words of a `cross_fields` `multi_match`, each a query of its own (a blended `dis_max` over the fields)
+    /// that Lucene pulls up into the query around it.
+    fn cross_parts(&self, q: &Q) -> EsResult<Option<Parts>> {
+        let Q::MultiMatch {
+            fields,
+            query,
+            and,
+            fuzz,
+            boost,
+            more,
+            ..
+        } = q
+        else {
+            return Ok(None);
+        };
+        if !matches!(fuzz, Fuzz::None) {
+            return Ok(None);
+        }
+        let first = fields
+            .iter()
+            .flat_map(|(f, _)| self.mapping.matching(f))
+            .find(|f| f.ty.is_text());
+        let Some(f) = first else { return Ok(None) };
+        let an = self.search_analyzer(f, more.analyzer.as_deref())?;
+        let words = an.terms(query);
+        let n = words.len();
+        // (a word must stay itself when analyzed again)
+        if n < 2 || *boost != 1.0 || words.iter().any(|w| an.terms(w) != std::slice::from_ref(w)) {
+            return Ok(None);
+        }
+        let min = if *and {
+            n as i64
+        } else {
+            least(more.msm.as_ref(), n, false)?
+        };
+        let one = |w: &String| match q {
+            Q::MultiMatch {
+                fields,
+                typ,
+                fuzz,
+                prefix_length,
+                tie,
+                boost,
+                more,
+                ..
+            } => Q::MultiMatch {
+                fields: fields.clone(),
+                query: w.clone(),
+                typ: typ.clone(),
+                and: false,
+                fuzz: fuzz.clone(),
+                prefix_length: *prefix_length,
+                tie: *tie,
+                boost: *boost,
+                more: Arc::new(crate::query::MultiMatchMore {
+                    msm: None,
+                    ..(**more).clone()
+                }),
+            },
+            _ => unreachable!(),
+        };
+        let v: Vec<Q> = words.iter().map(one).collect();
+        Ok(if min <= 1 {
+            Some(Parts::Any(v))
+        } else if min >= n as i64 {
+            Some(Parts::All(v, vec![], vec![]))
+        } else {
+            None
+        })
     }
 
     /// Puts the clauses of nested queries in the place of these.
@@ -558,6 +630,7 @@ impl ShardCtx<'_> {
                 let q = self.query_string(ast, opts)?;
                 Some(self.parts(&q)?.unwrap_or_else(|| Parts::Any(vec![(*q).clone()])))
             }
+            Q::MultiMatch { typ, .. } if typ == "cross_fields" => self.cross_parts(q)?,
             Q::MultiMatch { .. } => match self.multi_match_expand(q) {
                 Some(x) => Some(self.parts(&x)?.unwrap_or_else(|| Parts::Any(vec![x]))),
                 None => None,

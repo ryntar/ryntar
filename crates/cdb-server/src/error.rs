@@ -32,6 +32,8 @@ pub enum Spot {
     End,
     /// the start of its value, the key being the one right after that of a sibling
     Beside,
+    /// the `n`th closing brace after its value: the end of an object around it
+    Close(u8),
 }
 
 pub type EsResult<T> = Result<T, EsError>;
@@ -223,6 +225,12 @@ impl EsError {
         }
     }
     /// The error is about the key itself.
+    /// At the end of the object `n` levels around the value of the last key of `path`.
+    pub fn at_close(mut self, path: &[&str], n: u8) -> Self {
+        self.at = Some(Box::new((path.join("\0"), Spot::Close(n))));
+        self
+    }
+
     pub fn at_key(mut self, key: &str) -> Self {
         self.at = Some(Box::new((key.to_string(), Spot::Key)));
         self
@@ -457,6 +465,19 @@ pub fn position(body: &[u8], key: &str, spot: Spot) -> Option<(usize, usize)> {
         Spot::Value => start,
         Spot::End => start + value_text(&body[from..], last)?.len().checked_sub(1)?,
         Spot::Beside => return None,
+        Spot::Close(n) => {
+            let mut i = start + value_text(&body[from..], last)?.len();
+            for k in 0..n {
+                i += body[i..].iter().take_while(|b| b.is_ascii_whitespace()).count();
+                if body.get(i) != Some(&b'}') {
+                    return None;
+                }
+                if k + 1 < n {
+                    i += 1;
+                }
+            }
+            i
+        }
     };
     Some(line_col(body, target))
 }
@@ -561,6 +582,7 @@ mod tests {
         assert_eq!(position(body, "prefix\0b\0boost", Spot::Beside), None);
         assert_eq!(position(body, "prefix\0boost", Spot::Beside), None);
         assert_eq!(position(body, "x\0prefix", Spot::Beside), Some((1, 49)));
+        assert_eq!(position(body, "x\0prefix\0a\0boost", Spot::Close(1)), Some((1, 66)));
         // (as Elasticsearch 9.5.7 placed `pre_tags are set but post_tags are not set`)
         let body = br#"{"_source": false, "query": {"match": {"t": "smile"}}, "highlight": {"pre_tags": ["<\ud83d\ude00>"], "fields": {"t": {}}}}"#;
         assert_eq!(position(body, "highlight", Spot::End), Some((1, 121)));

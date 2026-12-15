@@ -128,9 +128,11 @@ pub fn parse_span(name: &str, body: &J) -> EsResult<(String, SpanQ)> {
         match boost.map(crate::query::json_text).and_then(|x| x.parse::<f32>().ok()) {
             Some(x) if x != 1.0 => {
                 let why = format!("{name} [{what}] as a nested span clause can't have non-default boost value [{x:?}]");
-                // (the place of an element of a list is not known here)
+                // (at the end of the clause, from its boost: in `{"span_term": {"t": {"boost": ..}}}` three levels
+                // around it, beside another span query two)
                 Err(if what == "clauses" {
-                    bad(why)
+                    let levels = if k == "span_term" { 3 } else { 2 };
+                    bad(why).at_close(&[name, what, "boost"], levels)
                 } else {
                     bad(why).at_end(&[name, what])
                 })
@@ -725,13 +727,22 @@ fn near_unordered(lists: Vec<(u32, Vec<Span>)>, slop: u32) -> Vec<Span> {
     let mut out = Vec::new();
     let mut end = lists.iter().map(|(_, l)| l[0].end).max().unwrap_or(0);
     let mut covered: u32 = lists.iter().map(|(_, l)| l[0].end - l[0].start).sum();
-    while let Some((top, i)) = lists
-        .iter()
-        .zip(&at)
-        .enumerate()
-        .map(|(i, ((_, l), at))| ((l[*at].start, l[*at].end), i))
-        .min()
-    {
+    // the clauses in Lucene's priority queue (a binary heap from 1, ties left where they are): which of two
+    // clauses at the same place moves on decides the matches that follow
+    let cur = |at: &[usize], i: usize| (lists[i].1[at[i]].start, lists[i].1[at[i]].end);
+    let mut heap: Vec<usize> = vec![usize::MAX];
+    for i in 0..lists.len() {
+        heap.push(i);
+        let mut k = heap.len() - 1;
+        while k > 1 && cur(&at, i) < cur(&at, heap[k / 2]) {
+            heap[k] = heap[k / 2];
+            k /= 2;
+        }
+        heap[k] = i;
+    }
+    while heap.len() > 1 {
+        let i = heap[1];
+        let top = cur(&at, i);
         let width = end - top.0;
         if i64::from(width) - i64::from(covered) <= i64::from(slop) {
             out.push(Span {
@@ -744,6 +755,23 @@ fn near_unordered(lists: Vec<(u32, Vec<Span>)>, slop: u32) -> Vec<Span> {
         let Some(next) = lists[i].1.get(at[i]) else { break };
         covered = covered - (top.1 - top.0) + (next.end - next.start);
         end = end.max(next.end);
+        // (`PriorityQueue.updateTop`)
+        let (mut k, n) = (1, heap.len());
+        loop {
+            let mut j = 2 * k;
+            if j >= n {
+                break;
+            }
+            if j + 1 < n && cur(&at, heap[j + 1]) < cur(&at, heap[j]) {
+                j += 1;
+            }
+            if cur(&at, heap[j]) >= cur(&at, i) {
+                break;
+            }
+            heap[k] = heap[j];
+            k = j;
+        }
+        heap[k] = i;
     }
     out
 }

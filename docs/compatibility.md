@@ -302,8 +302,9 @@ Not supported — a "not supported" error: `has_child` / `has_parent` / `parent_
 and `use_field`; `query_string` types `cross_fields`, `phrase_prefix`, `bool_prefix`; `simple_query_string`
 `flags` and `quote_field_suffix`.
 
-Where scores differ from Elasticsearch by construction: `cross_fields` and `combined_fields` find the same
-documents but do not blend term statistics across fields (BM25F); `random_score` is a hash of the seed and the
+Where scores differ from Elasticsearch by construction: `combined_fields` finds the same documents but does not
+blend term statistics across fields (BM25F), nor does `cross_fields` over fields of different analyzers or types
+(over text fields of one analyzer it blends the document frequencies of each word as Elasticsearch does); `random_score` is a hash of the seed and the
 document id, so the order is repeatable but not the one Elasticsearch produces.
 
 Limits (ES defaults): 4096 clauses per query (`indices.query.bool.max_clause_count`), nesting depth 30
@@ -715,7 +716,16 @@ Other queries that answer differently than before, on indexes of every version:
 * A `boost` that is not a power of two: the last digit (the boost is multiplied by k1 + 1 before the idf).
 * A key beside the field of `match`, `term`, `prefix`, `range` and the other queries of one field (`boost`, `_name`, a
   second field) is an error, as in Elasticsearch; before, `boost` and `_name` there were ignored or taken. Only
-  `terms` takes them there. A boost of a clause inside a span query is an error too.
+  `terms` takes them there (`terms_set` refuses them with its own message). A boost of a clause inside a span query
+  is an error too.
+* `terms` on a `text` field finds the documents with any of the terms (before, it found none).
+* `bool` without clauses scores every document 1, as `match_all` (before, 0).
+* `multi_match` of type `cross_fields` over text fields of one analyzer: the document frequencies of each word are
+  blended over the fields (the scores change).
+* `span_near` with `in_order: false`: of two clauses at the same place, the one that moves on is the one Lucene
+  moves, which can change how often a document matches.
+* Highlighting of `match_phrase_prefix` with a `slop`: the last word is the terms it expands to, so repeated words
+  are found as Lucene finds them.
 * `match_bool_prefix`: `analyzer`, `operator` and `minimum_should_match` are taken into account, and a last word with
   something after it, a space or a removed stop word, is a whole word and not a prefix.
 
