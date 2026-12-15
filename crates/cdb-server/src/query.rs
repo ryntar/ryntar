@@ -6,6 +6,7 @@
 use crate::error::{EsError, EsResult};
 use crate::index::{parse_date, Index, SegState, ShardSnapshot};
 use crate::mapping::{FType, FieldDef, Mapping};
+use crate::phrasematch::{Repeats, Sloppy};
 use crate::text::{idf, Bm25, TextField};
 use cdb_engine::scan::Pred;
 use cdb_engine::schema::Value;
@@ -83,7 +84,7 @@ pub mod limits {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Fuzz {
     None,
     Fixed(u32),
@@ -472,21 +473,62 @@ fn boost_of(v: &J) -> f32 {
 }
 
 /// `{field: value}` or `{field: {value/query: .., ...}}` → (field, parameters)
-fn single_field<'a>(name: &str, v: &'a J) -> EsResult<(String, &'a J)> {
+pub(crate) fn single_field<'a>(name: &str, v: &'a J) -> EsResult<(String, &'a J)> {
     let o = v
         .as_object()
         .ok_or_else(|| EsError::parsing(format!("[{name}] query malformed, no start_object after query name")))?;
-    let mut it = o.iter().filter(|(k, _)| k.as_str() != "boost" && k.as_str() != "_name");
+    let mut it = o.iter();
     let (f, p) = it
         .next()
         .ok_or_else(|| EsError::illegal(format!("[{name}] query doesn't support multiple fields, found none")))?;
-    if it.next().is_some() {
-        return Err(EsError::parsing(format!(
-            "[{name}] query doesn't support multiple fields, found [{}] and others",
-            f
-        )));
+    // (`boost` and `_name` belong into the object of the field: beside it they are read as fields)
+    if let Some((g, _)) = it.next() {
+        let why = format!("[{name}] query doesn't support multiple fields, found [{f}] and [{g}]");
+        return Err(EsError::parsing(why).at_beside(&[name, f, g]));
     }
     Ok((f.clone(), p))
+}
+
+/// The error about a plain value in the body of a query whose fields have objects or lists.
+fn not_a_field(name: &str, body: &J, allowed: &[&str]) -> Option<EsError> {
+    let o = body.as_object()?;
+    let plain =
+        |(k, v): (&String, &J)| !v.is_object() && !v.is_array() && !v.is_null() && !allowed.contains(&k.as_str());
+    let at = o.iter().position(plain)?;
+    let k = o.keys().nth(at)?;
+    let e = EsError::parsing(format!("[{name}] query does not support [{k}]"));
+    Some(match at.checked_sub(1).and_then(|i| o.keys().nth(i)) {
+        Some(before) => e.at_beside(&[name, before, k]),
+        None => e.at_beside(&[name, k]),
+    })
+}
+
+/// The field of a `terms` query, beside which its `boost` and `_name` stand.
+fn terms_field(v: &J) -> EsResult<(String, &J)> {
+    let o = v
+        .as_object()
+        .ok_or_else(|| EsError::parsing("[terms] query malformed, no start_object after query name"))?;
+    let mut it = o
+        .iter()
+        .filter(|(k, v)| v.is_array() || v.is_object() || !matches!(k.as_str(), "boost" | "_name"));
+    let (f, p) = it.next().ok_or_else(|| {
+        let why = "[terms] query requires a field name, followed by array of terms or a document lookup specification";
+        EsError::parsing(why).at_end(&["terms"])
+    })?;
+    if let Some(e) = not_a_field("terms", v, &["boost", "_name"]) {
+        return Err(e);
+    }
+    match it.next() {
+        Some((g, J::Array(_))) => {
+            Err(EsError::parsing("[terms] query does not support multiple fields").at_beside(&["terms", f, g]))
+        }
+        Some((g, _)) => {
+            let why =
+                format!("[terms] query does not support more than one field. Already got: [{f}] but also found [{g}]");
+            Err(EsError::parsing(why).at_beside(&["terms", f, g]))
+        }
+        None => Ok((f.clone(), p)),
+    }
 }
 
 /// `fuzziness`: `AUTO` (optionally `AUTO:low,high`) or an edit distance 0..=2 given as a number or a string.
@@ -956,7 +998,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
         }
         "terms" => {
             let bo = boost_of(body);
-            let (field, p) = single_field(name, body)?;
+            let (field, p) = terms_field(body)?;
             // a lookup (`{index, id, path}`) has been replaced by its values on the coordinator (see `rewrite`)
             let values = p.as_array().cloned().ok_or_else(|| {
                 EsError::parsing(
@@ -970,6 +1012,10 @@ fn parse_plain(v: &J) -> EsResult<Q> {
             }
         }
         "range" => {
+            // (beside the field nothing but another field is read)
+            if let Some(e) = not_a_field(name, body, &[]) {
+                return Err(e);
+            }
             let (field, p) = single_field(name, body)?;
             if let J::Object(m) = p {
                 only(
@@ -1364,6 +1410,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
             if !matches!(fuzz, Fuzz::None) && matches!(typ.as_str(), "cross_fields" | "phrase" | "phrase_prefix") {
                 return Err(EsError::illegal(format!("Fuzziness not allowed for type [{typ}]")));
             }
+            let sums = matches!(typ.as_str(), "most_fields" | "bool_prefix");
             let q = Q::MultiMatch {
                 fields,
                 query,
@@ -1374,7 +1421,12 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                     .is_some_and(|s| s.eq_ignore_ascii_case("and")),
                 fuzz,
                 prefix_length: body.get("prefix_length").and_then(|x| x.as_u64()).unwrap_or(0) as usize,
-                tie: body.get("tie_breaker").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+                tie: match body.get("tie_breaker").and_then(|x| x.as_f64()) {
+                    Some(t) => t as f32,
+                    // (`most_fields` and `bool_prefix` add up the fields)
+                    None if sums => 1.0,
+                    None => 0.0,
+                },
                 boost: boost_of(body),
                 more: Arc::new(MultiMatchMore {
                     msm: body.get("minimum_should_match").cloned(),
@@ -1818,7 +1870,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
     })
 }
 
-fn json_text(v: &J) -> String {
+pub(crate) fn json_text(v: &J) -> String {
     match v {
         J::String(s) => s.clone(),
         other => other.to_string(),
@@ -3670,7 +3722,8 @@ impl<'a> ShardCtx<'a> {
                 }
             }
         }
-        self.phrase_lists(st, tf, &lists, offs, slop, boost, dc, ttf, need, || {
+        let words: Vec<&[String]> = terms.iter().map(std::slice::from_ref).collect();
+        self.phrase_lists(st, tf, &lists, offs, &words, slop, boost, dc, ttf, need, || {
             let mut sum_idf = 0f64;
             for t in terms {
                 sum_idf += idf(self.doc_freq(f, t)?, dc) as f64;
@@ -3680,14 +3733,16 @@ impl<'a> ShardCtx<'a> {
     }
 
     /// Phrase matching over postings lists, one per position (`offs` — the positions relative to the first).
+    /// `words` — the terms at each position.
     /// `sum_idf` — the idf of the phrase: the sum over its terms, computed only when scores are needed.
     #[allow(clippy::too_many_arguments)]
-    fn phrase_lists(
+    fn phrase_lists<T: PartialEq>(
         &self,
         st: &SegState,
         tf: &TextField,
         lists: &[&crate::text::Postings],
         offs: &[u32],
+        words: &[&[T]],
         slop: u32,
         boost: f32,
         dc: u64,
@@ -3696,6 +3751,11 @@ impl<'a> ShardCtx<'a> {
         sum_idf: impl FnOnce() -> EsResult<f64>,
     ) -> EsResult<Res> {
         let rows = st.seg.rows;
+        let repeats = if slop > 0 {
+            Repeats::of(words)
+        } else {
+            Repeats::default()
+        };
         // intersection of documents
         let mut idx = vec![0usize; lists.len()];
         let mut docs = RoaringBitmap::new();
@@ -3725,7 +3785,7 @@ impl<'a> ShardCtx<'a> {
             }
             if st.live(target) {
                 let pos: Vec<&[u32]> = lists.iter().enumerate().map(|(k, l)| l.positions_of(idx[k])).collect();
-                let fr = phrase_freq(&pos, offs, slop);
+                let fr = phrase_freq(&pos, offs, slop, &repeats);
                 if fr > 0.0 {
                     docs.insert(target);
                     freqs.push((target, fr));
@@ -3979,7 +4039,7 @@ impl<'a> ShardCtx<'a> {
                 },
             })
             .collect();
-        if typ == "most_fields" || typ == "bool_prefix" {
+        if tie == 1.0 && matches!(typ, "most_fields" | "bool_prefix") {
             Q::Bool {
                 must: vec![],
                 filter: vec![],
@@ -4763,7 +4823,10 @@ impl<'a> ShardCtx<'a> {
         let base = toks[0].pos;
         let offs: Vec<u32> = toks.iter().map(|t| t.pos - base).collect();
         let lead = &toks[..toks.len() - 1];
-        self.phrase_lists(st, &tf, &lists, &offs, slop, boost, dc, ttf, need, || {
+        let last: Vec<&str> = exp.terms.iter().map(|(t, _)| t.as_str()).collect();
+        let words: Vec<[&str; 1]> = lead.iter().map(|t| [t.term.as_str()]).collect();
+        let words: Vec<&[&str]> = words.iter().map(|w| &w[..]).chain([&last[..]]).collect();
+        self.phrase_lists(st, &tf, &lists, &offs, &words, slop, boost, dc, ttf, need, || {
             let mut sum = exp.sum_idf;
             for t in lead {
                 sum += idf(self.doc_freq(f, &t.term)?, dc) as f64;
@@ -4842,7 +4905,8 @@ impl<'a> ShardCtx<'a> {
             }
         }
         let offs: Vec<u32> = positions.iter().map(|p| p.1).collect();
-        self.phrase_lists(st, &tf, &lists, &offs, slop, boost, dc, ttf, need, || {
+        let words: Vec<&[String]> = positions.iter().map(|p| &p.0[..]).collect();
+        self.phrase_lists(st, &tf, &lists, &offs, &words, slop, boost, dc, ttf, need, || {
             let mut sum = 0f64;
             for t in positions.iter().flat_map(|p| &p.0) {
                 // (a term no document holds weighs nothing: another one of its position matched)
@@ -5161,7 +5225,7 @@ impl Combiner {
 }
 
 /// Phrase frequency: exact (slop = 0) — number of occurrences; with slop — sum of 1/(1+distance) (SloppyPhraseMatcher).
-pub(crate) fn phrase_freq(pos: &[&[u32]], offs: &[u32], slop: u32) -> f32 {
+pub(crate) fn phrase_freq(pos: &[&[u32]], offs: &[u32], slop: u32, repeats: &Repeats) -> f32 {
     if slop == 0 {
         let mut n = 0;
         'p: for &p0 in pos[0] {
@@ -5175,11 +5239,14 @@ pub(crate) fn phrase_freq(pos: &[&[u32]], offs: &[u32], slop: u32) -> f32 {
         }
         return n as f32;
     }
-    // Lucene SloppyPhraseMatcher (without special handling of repeated terms):
+    // Lucene SloppyPhraseMatcher (`Sloppy`; here without repeated terms and what they need):
     // queue of positions by (position, offset, order), minimizing match length, weight 1/(1+length)
     let n = pos.len();
     if pos.iter().any(|p| p.is_empty()) {
         return 0.0;
+    }
+    if !repeats.is_empty() {
+        return Sloppy::new(pos, offs, slop, repeats).freq();
     }
     let mut idx = vec![0usize; n];
     let mut cur: Vec<i64> = (0..n).map(|k| pos[k][0] as i64 - offs[k] as i64).collect();
@@ -5730,6 +5797,60 @@ fn graph_terms(q: &Q, ctx: &ShardCtx, out: &mut Vec<String>) -> EsResult<bool> {
     Ok(true)
 }
 
+/// The words of a `match` or `match_bool_prefix` on the field whose text is no graph, each as the patterns that find
+/// it, and the prefix that is searched in another field (of a `search_as_you_type` field).
+pub(crate) fn match_words(q: &Q, field: &str, ctx: &ShardCtx<'_>) -> EsResult<(Vec<Vec<String>>, Option<String>)> {
+    let mut out = Vec::new();
+    let Some(fd) = ctx.mapping.get(field) else {
+        return Ok((out, None));
+    };
+    match q {
+        Q::Match {
+            query,
+            fuzz,
+            prefix_length,
+            max_expansions,
+            analyzer,
+            ..
+        } => {
+            let an = ctx.search_analyzer(fd, analyzer.as_deref())?;
+            let exact = matches!(fuzz, Fuzz::None | Fuzz::Fixed(0));
+            for seg in ctx.query_graph(&an, query) {
+                if exact || !(seg.len() == 1 && seg[0].len() == 1) {
+                    // (a multi-word synonym is a phrase, highlighted as a whole)
+                    out.push(seg.into_iter().map(|alt| alt.join(PHRASE_SEP)).collect());
+                    continue;
+                }
+                let t = &seg[0][0];
+                let edits = fuzz_edits(fuzz, t);
+                let exp = ctx.fuzzy_expansion(fd, t, edits, *prefix_length, *max_expansions, true, false)?;
+                out.push(exp.terms.iter().map(|x| x.0.clone()).collect());
+            }
+        }
+        Q::BoolPrefix { query, more, .. } => {
+            let mut ts = ctx.search_analyzer(fd, more.analyzer.as_deref())?.terms(query);
+            let last = ts.pop();
+            out.extend(ts.into_iter().map(|t| vec![t]));
+            if crate::marks::prefix_apart(fd) {
+                return Ok((out, last));
+            }
+            out.extend(last.map(|t| vec![format!("{t}*")]));
+        }
+        _ => {}
+    }
+    Ok((out, None))
+}
+
+/// How many of the `n` words of a `match` or `match_bool_prefix` must match.
+pub(crate) fn words_min(q: &Q, n: usize) -> EsResult<i64> {
+    match q {
+        Q::Match { and: true, .. } => Ok(n as i64),
+        Q::Match { msm, .. } => crate::scoreform::least(msm.as_ref(), n, false),
+        Q::BoolPrefix { more, .. } => more.min(n),
+        _ => Ok(1),
+    }
+}
+
 pub fn highlight_terms(q: &Q, field: &str, ctx: &ShardCtx<'_>, out: &mut Vec<String>) -> EsResult<()> {
     match q {
         Q::Bool {
@@ -5768,46 +5889,8 @@ pub fn highlight_terms(q: &Q, field: &str, ctx: &ShardCtx<'_>, out: &mut Vec<Str
             }
             out.extend(phrases);
         }
-        Q::Match {
-            field: f,
-            query,
-            fuzz,
-            prefix_length,
-            max_expansions,
-            analyzer,
-            ..
-        } if f == field => {
-            if let Some(fd) = ctx.mapping.get(f) {
-                let an = ctx.search_analyzer(fd, analyzer.as_deref())?;
-                if matches!(fuzz, Fuzz::None | Fuzz::Fixed(0)) {
-                    for seg in ctx.query_graph(&an, query) {
-                        for alt in seg {
-                            // multi-word synonym — a phrase query, highlighted as a whole
-                            out.push(alt.join(PHRASE_SEP));
-                        }
-                    }
-                } else {
-                    for seg in ctx.query_graph(&an, query) {
-                        if !(seg.len() == 1 && seg[0].len() == 1) {
-                            for alt in seg {
-                                out.push(alt.join(PHRASE_SEP));
-                            }
-                            continue;
-                        }
-                        let t = seg[0][0].clone();
-                        let exp = ctx.fuzzy_expansion(
-                            fd,
-                            &t,
-                            fuzz_edits(fuzz, &t),
-                            *prefix_length,
-                            *max_expansions,
-                            true,
-                            false,
-                        )?;
-                        out.extend(exp.terms.iter().map(|x| x.0.clone()));
-                    }
-                }
-            }
+        Q::Match { field: f, .. } if f == field => {
+            out.extend(match_words(q, field, ctx)?.0.into_iter().flatten());
         }
         Q::MatchPhrase {
             field: f,
@@ -5858,19 +5941,8 @@ pub fn highlight_terms(q: &Q, field: &str, ctx: &ShardCtx<'_>, out: &mut Vec<Str
                 }
             }
         }
-        Q::BoolPrefix {
-            field: f, query, more, ..
-        } if f == field => {
-            if let Some(fd) = ctx.mapping.get(f) {
-                let mut ts = ctx.search_analyzer(fd, more.analyzer.as_deref())?.terms(query);
-                if let Some(last) = ts.pop() {
-                    out.extend(ts);
-                    // on search_as_you_type the prefix is searched in the ._index_prefix field and does not reach the field's highlight
-                    if !matches!(fd.ty, FType::SearchAsYouType { .. }) {
-                        out.push(format!("{last}*"));
-                    }
-                }
-            }
+        Q::BoolPrefix { field: f, .. } if f == field => {
+            out.extend(match_words(q, field, ctx)?.0.into_iter().flatten());
         }
         Q::Prefix { field: f, value, .. } if f == field => out.push(format!("{value}*")),
         Q::QueryString { ast, opts } => highlight_terms(&*ctx.query_string(ast, opts)?, field, ctx, out)?,

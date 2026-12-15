@@ -1499,9 +1499,14 @@ pub struct Bm25 {
 impl Bm25 {
     pub fn new(boost: f32, idf: f32, doc_count: u64, sum_ttf: u64) -> Bm25 {
         let mut s = Self::plain(boost, idf, doc_count, sum_ttf);
-        // as in ES 9 (Lucene BM25Similarity with the k1 + 1 multiplier in the weight)
-        s.weight = boost * idf * (K1 + 1.0);
+        s.weight = Self::weight(boost, idf);
         s
+    }
+
+    /// As in ES 9: Lucene's BM25Similarity given the boost multiplied by k1 + 1.
+    #[inline]
+    fn weight(boost: f32, idf: f32) -> f32 {
+        boost * (K1 + 1.0) * idf
     }
 
     /// Lucene's own BM25 (no `k1 + 1` multiplier), as its memory index scores.
@@ -1534,7 +1539,7 @@ impl Bm25 {
     /// `new(..).score(freq, norm)` (`plain(..)` with `plain`), bit for bit, without building the norm table:
     /// for a caller that scores one (frequency, norm) pair, such as a term over a keyword.
     pub fn score_once(boost: f32, idf: f32, doc_count: u64, sum_ttf: u64, plain: bool, freq: f32, norm: u8) -> f32 {
-        let weight = if plain { boost * idf } else { boost * idf * (K1 + 1.0) };
+        let weight = if plain { boost * idf } else { Self::weight(boost, idf) };
         let ni = Self::inv_norm(Self::avgdl(doc_count, sum_ttf), norm);
         weight - weight / (1.0 + freq * ni)
     }

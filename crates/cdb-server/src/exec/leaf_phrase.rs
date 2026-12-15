@@ -8,6 +8,7 @@
 use super::leaf_text::TermDocs;
 use super::wand::DocScorer;
 use crate::error::{EsError, EsResult};
+use crate::phrasematch::Repeats;
 use crate::text::Bm25;
 use crate::textfmt::{PostingsCursor, NO_MORE};
 
@@ -18,6 +19,7 @@ pub(crate) struct PhraseScorer<'a> {
     order: Vec<usize>,
     offs: &'a [u32],
     slop: u32,
+    repeats: Repeats,
     sim: &'a Bm25,
     norms: &'a [u8],
     doc: u32,
@@ -32,12 +34,19 @@ impl<'a> PhraseScorer<'a> {
         let cs: Vec<PostingsCursor<'a>> = terms.iter().map(|t| t.cursor()).collect::<EsResult<_>>()?;
         let mut order: Vec<usize> = (0..cs.len()).collect();
         order.sort_by_key(|&i| (cs[i].df(), i));
+        let repeats = if slop > 0 {
+            let words: Vec<[u32; 1]> = terms.iter().map(|t| [t.ti.ord]).collect();
+            Repeats::of(&words.iter().map(|w| &w[..]).collect::<Vec<_>>())
+        } else {
+            Repeats::default()
+        };
         let mut s = PhraseScorer {
             pos: vec![Vec::new(); cs.len()],
             cs,
             order,
             offs,
             slop,
+            repeats,
             sim,
             norms: &terms[0].tf.norms,
             doc: 0,
@@ -81,10 +90,10 @@ impl<'a> PhraseScorer<'a> {
                 for (r, p) in refs.iter_mut().zip(&self.pos) {
                     *r = p.as_slice();
                 }
-                crate::query::phrase_freq(&refs[..self.pos.len()], self.offs, self.slop)
+                crate::query::phrase_freq(&refs[..self.pos.len()], self.offs, self.slop, &self.repeats)
             } else {
                 let refs: Vec<&[u32]> = self.pos.iter().map(|p| p.as_slice()).collect();
-                crate::query::phrase_freq(&refs, self.offs, self.slop)
+                crate::query::phrase_freq(&refs, self.offs, self.slop, &self.repeats)
             };
             if fr > 0.0 {
                 self.freq = fr;

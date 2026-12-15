@@ -5024,9 +5024,7 @@ fn highlight_field(
     if !f.ty.is_text() && !matches!(f.ty, FType::Keyword { .. }) {
         return Ok(None);
     }
-    let mut terms = Vec::new();
-    query::highlight_terms(&req.query, &f.path, ctx, &mut terms)?;
-    if terms.is_empty() {
+    if !crate::marks::touches(ctx, &req.query, &f.path) {
         return Ok(None);
     }
     let Some(vals) = st.seg.text_values(&f.source_path, row)? else {
@@ -5048,7 +5046,7 @@ fn highlight_field(
         .unwrap_or(hl.fragments);
     // content: values joined via U+2029 (like MULTIVAL_SEP_CHAR in ES), matches in byte offsets
     let mut content = String::new();
-    let mut matches: Vec<(usize, usize, String)> = Vec::new();
+    let mut values: Vec<crate::marks::Value> = Vec::new();
     let mut value_bounds: Vec<(usize, usize)> = Vec::new();
     for (vi, v) in vals.iter().enumerate() {
         if vi > 0 {
@@ -5075,56 +5073,9 @@ fn highlight_field(
             }
             None => v,
         };
-        let toks = crate::text::shingle_for(f.shingle, an.analyze(v));
-        for q in &terms {
-            let (apart, q) = match q.strip_prefix(query::WORDS) {
-                Some(q) => (true, q),
-                None => (false, q.as_str()),
-            };
-            if let Some((first, rest)) = q.split_once(query::PHRASE_SEP) {
-                let words: Vec<&str> = std::iter::once(first).chain(rest.split(query::PHRASE_SEP)).collect();
-                for (i, t) in toks.iter().enumerate() {
-                    if t.term != words[0] {
-                        continue;
-                    }
-                    let mut on = vec![t];
-                    let mut ok = true;
-                    for (k, w) in words.iter().enumerate().skip(1) {
-                        match toks[i..]
-                            .iter()
-                            .take_while(|x| x.pos <= t.pos + k as u32)
-                            .find(|x| x.pos == t.pos + k as u32 && x.term == *w)
-                        {
-                            Some(x) => on.push(x),
-                            None => {
-                                ok = false;
-                                break;
-                            }
-                        }
-                    }
-                    if ok && apart {
-                        let word = |t: &&crate::analysis::Token| {
-                            (base + t.start as usize, base + t.end as usize, t.term.clone())
-                        };
-                        matches.extend(on.iter().map(word));
-                    } else if ok {
-                        let end = on.last().map_or(t.end, |t| t.end);
-                        matches.push((base + t.start as usize, base + end as usize, q.to_string()));
-                    }
-                }
-            } else {
-                for t in &toks {
-                    let hit = match q.strip_suffix('*') {
-                        Some(p) => t.term.starts_with(p),
-                        None => q == t.term,
-                    };
-                    if hit {
-                        matches.push((base + t.start as usize, base + t.end as usize, q.to_string()));
-                    }
-                }
-            }
-        }
+        values.push((base, crate::text::shingle_for(f.shingle, an.analyze(v))));
     }
+    let mut matches = crate::marks::marks(ctx, st, row, &req.query, f, &values)?;
     if matches.is_empty() {
         return Ok(None);
     }

@@ -649,8 +649,13 @@ of `multi_match`, and `intervals` `match`. Not built from the graph: `multi_matc
 `combined_fields`, the shingle subfields of `search_as_you_type`, `more_like_this` and suggesters, which take the
 tokens as plain terms. A graph that stands for more texts than the limit of clauses is refused.
 
-Highlighting marks a phrase as one piece, and the words of a multi-word synonym one by one when the phrase was
-searched as adjacent spans (`match_phrase` over a token graph), as Elasticsearch does.
+Highlighting marks a phrase (one with a `slop` and `match_phrase_prefix` too) as one piece, and the words of a
+multi-word synonym one by one when the phrase was searched as adjacent spans (`match_phrase` over a token graph), as
+Elasticsearch does. Only clauses that match the document are marked: the words of a `match` with `operator: and`, or
+of a `bool` inside `should` or `dis_max`, are left alone when the clause as a whole does not match; inside a filter,
+`constant_score` or a clause with `boost: 0` optional clauses beside required ones are not marked. A query with a
+`nested` or `knn` part is highlighted by its terms, whatever clause they are in. `span_*` queries and `intervals` are
+not highlighted.
 
 `intervals` follow Lucene's interval iterators (minimal intervals, `max_gaps`, the choice of the next interval in an
 unordered or ordered group), so they find and score the same documents.
@@ -697,10 +702,22 @@ are added separately in double precision, each sum is rounded to a float, and th
 this one added all clauses in one sum, so the last digit of the score of a `bool` with `must` and `should`, of
 nested `bool`, `dis_max` and `multi_match` queries may differ from what they gave.
 
-Other queries that answer differently than before, on indexes of every version: `intervals` (their scores, and
-`match` with a word named twice, which now must stand twice), spans over a word that no document has (its weight),
-`match_bool_prefix` (`analyzer`, `operator` and `minimum_should_match` are taken into account, and a last word with
-something after it, a space or a removed stop word, is a whole word and not a prefix).
+Other queries that answer differently than before, on indexes of every version:
+
+* `intervals`: their scores, and `match` with a word named twice, which now must stand twice.
+* `span_*`: `span_near` finds the spans Lucene's iterators find and weighs them by its widths (an unordered one by
+  the length of the whole window), the positions left inside a nested span no longer count against the `slop` of the
+  outer one, so more documents match; a word that no document has weighs nothing; the words `span_multi` stands for
+  count in the weight.
+* `match_phrase` and `match_phrase_prefix` with a `slop` and a word named twice: the word must stand twice.
+* `match` with a word named twice: one clause with twice the boost (the last digit).
+* `multi_match` of type `most_fields` or `bool_prefix` with a `tie_breaker`: it is applied.
+* A `boost` that is not a power of two: the last digit (the boost is multiplied by k1 + 1 before the idf).
+* A key beside the field of `match`, `term`, `prefix`, `range` and the other queries of one field (`boost`, `_name`, a
+  second field) is an error, as in Elasticsearch; before, `boost` and `_name` there were ignored or taken. Only
+  `terms` takes them there. A boost of a clause inside a span query is an error too.
+* `match_bool_prefix`: `analyzer`, `operator` and `minimum_should_match` are taken into account, and a last word with
+  something after it, a space or a removed stop word, is a whole word and not a prefix.
 
 A last digit still differs where two words of a fuzzy `match` stand for the same indexed word: Lucene joins the two.
 

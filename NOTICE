@@ -28,7 +28,8 @@ THIRD-PARTY.md. In short:
   and reading token filters and the mapping and iteration mark character
   filters; kuromoji, nori and smartcn dictionaries;
   stop word lists; KStem (developed by Bob Krovetz and Sergio Guzman-Lara,
-  CIIR-UMass Amherst, under the BSD-license); intervals.
+  CIIR-UMass Amherst, under the BSD-license); intervals, spans and
+  phrases with a slop.
   Apache Lucene, Copyright 2001-2025 The Apache Software Foundation.
   This product includes software developed at The Apache Software Foundation
   (http://www.apache.org/).

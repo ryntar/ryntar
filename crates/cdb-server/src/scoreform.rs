@@ -10,11 +10,9 @@ use crate::query::{parse_msm, Fuzz, ShardCtx, Q};
 use serde_json::{json, Value as J};
 use std::sync::Arc;
 
-/// `q` with its boost multiplied by `by`; `None` for a kind that keeps no boost of its own.
-fn scaled(q: &Q, by: f32) -> Option<Q> {
-    let mut q = q.clone();
-    match &mut q {
-        Q::MatchNone => {}
+/// The boost of `q`; `None` for a kind that keeps none of its own.
+fn boost_mut(q: &mut Q) -> Option<&mut f32> {
+    match q {
         Q::MatchAll(boost)
         | Q::Positional(_, boost)
         | Q::Term { boost, .. }
@@ -35,16 +33,70 @@ fn scaled(q: &Q, by: f32) -> Option<Q> {
         | Q::MultiMatch { boost, .. }
         | Q::BoolPrefix { boost, .. }
         | Q::GeoGrid { boost, .. }
-        | Q::GeoDistance { boost, .. } => *boost *= by,
+        | Q::GeoDistance { boost, .. } => Some(boost),
         Q::Named { query, .. }
         | Q::Tolerant {
             query,
             zero_terms_all: false,
             ..
-        } => **query = scaled(query, by)?,
-        _ => return None,
+        } => boost_mut(query),
+        _ => None,
+    }
+}
+
+/// `q` with its boost multiplied by `by`; `None` for a kind that keeps no boost of its own.
+fn scaled(q: &Q, by: f32) -> Option<Q> {
+    let mut q = q.clone();
+    if !matches!(q, Q::MatchNone) {
+        *boost_mut(&mut q)? *= by;
     }
     Some(q)
+}
+
+/// `q` without a boost.
+fn unboosted(q: &Q) -> Q {
+    let mut q = q.clone();
+    if let Some(b) = boost_mut(&mut q) {
+        *b = 1.0;
+    }
+    q
+}
+
+/// The only clause of a compound query of one clause, with the boosts of both.
+fn only(q: &Q) -> Q {
+    let (one, by) = match q {
+        Q::Named { query, .. } => (&**query, 1.0),
+        Q::Bool {
+            must,
+            filter,
+            should,
+            must_not,
+            msm,
+            boost,
+        } if filter.is_empty() && must_not.is_empty() => match (must.as_slice(), should.as_slice()) {
+            ([one], []) if msm.is_none() => (one, *boost),
+            ([], [one]) if least(msm.as_ref(), 1, false).is_ok_and(|m| m == 1) => (one, *boost),
+            _ => return q.clone(),
+        },
+        Q::DisMax { queries, boost, .. } if queries.len() == 1 => (&queries[0], *boost),
+        _ => return q.clone(),
+    };
+    // (a boost of zero asks the clause for no scores)
+    match by {
+        1.0 => only(one),
+        by if by > 0.0 && by.is_finite() => scaled(one, by).map_or_else(|| q.clone(), |one| only(&one)),
+        _ => q.clone(),
+    }
+}
+
+/// Whether two lists hold the same clauses with the same boosts, in any order.
+fn same_set(a: &[Q], b: &[Q]) -> bool {
+    let mut left: Vec<&Q> = b.iter().collect();
+    a.len() == b.len()
+        && a.iter().all(|x| {
+            let at = left.iter().position(|y| same(x, y).is_some_and(|(i, j)| i == j));
+            at.map(|i| left.swap_remove(i)).is_some()
+        })
 }
 
 /// The clauses with their boosts multiplied by `by`; `None` when one of them has none.
@@ -110,8 +162,99 @@ fn same(a: &Q, b: &Q) -> Option<(f32, f32)> {
                 analyzer: a,
             },
         ) if field == f && query == q && slop == s && analyzer == a => Some((*boost, *b)),
+        (
+            Q::Fuzzy {
+                field,
+                value,
+                fuzz,
+                prefix_length,
+                max_expansions,
+                transpositions,
+                boost,
+            },
+            Q::Fuzzy {
+                field: f,
+                value: v,
+                fuzz: z,
+                prefix_length: p,
+                max_expansions: m,
+                transpositions: t,
+                boost: b,
+            },
+        ) if (field, value, fuzz) == (f, v, z) && (prefix_length, max_expansions, transpositions) == (p, m, t) => {
+            Some((*boost, *b))
+        }
         (Q::ConstantScore { filter, boost }, Q::ConstantScore { filter: f, boost: b }) => {
             same(filter, f).map(|_| (*boost, *b))
+        }
+        (Q::MatchAll(a), Q::MatchAll(b)) => Some((*a, *b)),
+        (
+            Q::Match {
+                field,
+                query,
+                and,
+                fuzz,
+                prefix_length,
+                max_expansions,
+                msm,
+                boost,
+                analyzer,
+                split_synonyms,
+            },
+            Q::Match {
+                field: f,
+                query: q,
+                and: n,
+                fuzz: z,
+                prefix_length: p,
+                max_expansions: m,
+                msm: s,
+                boost: b,
+                analyzer: a,
+                split_synonyms: y,
+            },
+        ) if (field, query, and, fuzz) == (f, q, n, z)
+            && (prefix_length, max_expansions, msm) == (p, m, s)
+            && (analyzer, split_synonyms) == (a, y) =>
+        {
+            Some((*boost, *b))
+        }
+        (
+            Q::Bool {
+                must,
+                filter,
+                should,
+                must_not,
+                msm,
+                boost,
+            },
+            Q::Bool {
+                must: m,
+                filter: f,
+                should: s,
+                must_not: n,
+                msm: k,
+                boost: b,
+            },
+        ) if msm == k && same_set(must, m) && same_set(filter, f) && same_set(should, s) && same_set(must_not, n) => {
+            Some((*boost, *b))
+        }
+        (
+            Q::DisMax { queries, tie, boost },
+            Q::DisMax {
+                queries: q,
+                tie: t,
+                boost: b,
+            },
+        ) if tie == t && same_set(queries, q) => Some((*boost, *b)),
+        // (rarely named twice, so compared the long way)
+        (Q::Range { field, boost, .. }, Q::Range { field: f, boost: c, .. })
+        | (Q::Exists { field, boost }, Q::Exists { field: f, boost: c })
+        | (Q::MatchPhrasePrefix { field, boost, .. }, Q::MatchPhrasePrefix { field: f, boost: c, .. })
+        | (Q::BoolPrefix { field, boost, .. }, Q::BoolPrefix { field: f, boost: c, .. })
+            if field == f && format!("{:?}", unboosted(a)) == format!("{:?}", unboosted(b)) =>
+        {
+            Some((*boost, *c))
         }
         _ => None,
     }
@@ -139,13 +282,7 @@ fn merge(clauses: &mut Vec<Q>) -> bool {
         }
     }
     for (k, sum) in sums {
-        if let Q::Term { boost, .. }
-        | Q::Prefix { boost, .. }
-        | Q::Synonyms { boost, .. }
-        | Q::MultiPhrase { boost, .. }
-        | Q::MatchPhrase { boost, .. }
-        | Q::ConstantScore { boost, .. } = &mut clauses[k]
-        {
+        if let Some(boost) = boost_mut(&mut clauses[k]) {
             *boost = sum as f32;
         }
     }
@@ -161,7 +298,7 @@ enum Parts {
 }
 
 /// The optional clauses that must match, of `n`.
-fn least(msm: Option<&J>, n: usize, required: bool) -> EsResult<i64> {
+pub(crate) fn least(msm: Option<&J>, n: usize, required: bool) -> EsResult<i64> {
     let n = n as i64;
     Ok(match msm {
         Some(v) if !required => parse_msm(v, n)?.max(1.min(n)),
@@ -183,46 +320,35 @@ impl ShardCtx<'_> {
                 msm,
                 boost,
             } => {
+                let required = !must.is_empty() || !filter.is_empty();
                 let mut new = Form {
-                    must: Vec::new(),
+                    must: must.iter().map(only).collect(),
                     filter: filter.clone(),
-                    should: Vec::new(),
+                    should: should.iter().map(only).collect(),
                     must_not: must_not.clone(),
+                    min: least(msm.as_ref(), should.len(), required)?,
                     changed: false,
                 };
-                for c in must {
-                    match self.parts(c)? {
-                        Some(Parts::All(m, f, n)) => {
-                            new.must.extend(m);
-                            new.filter.extend(f);
-                            new.must_not.extend(n);
-                            new.changed = true;
-                        }
-                        _ => new.must.push(c.clone()),
-                    }
-                }
-                let required = !must.is_empty() || !filter.is_empty();
-                let min = least(msm.as_ref(), should.len(), required)?;
-                for c in should {
-                    match self.parts(c)? {
-                        Some(Parts::Any(v)) if min <= 1 => {
-                            new.should.extend(v);
-                            new.changed = true;
-                        }
-                        _ => new.should.push(c.clone()),
-                    }
-                }
-                new.changed |= merge(&mut new.must);
-                new.changed |= min <= 1 && merge(&mut new.should);
-                let mut msm = msm.clone();
-                if new.changed {
-                    msm = msm.map(|_| json!(min));
-                }
-                if min > 0 && !new.must.is_empty() && new.should.len() as i64 == min {
+                // in the order of `BooleanQuery.rewrite`: clauses named twice are one before any is pulled up
+                self.demanded(&mut new)?;
+                new.merge();
+                self.pull_up(&mut new)?;
+                self.demanded(&mut new)?;
+                new.merge();
+                if new.min > 0 && !new.must.is_empty() && new.should.len() as i64 == new.min {
                     new.must.append(&mut new.should);
-                    msm = None;
+                    new.min = 0;
                     new.changed = true;
+                    self.pull_up(&mut new)?;
                 }
+                let required = !new.must.is_empty() || !new.filter.is_empty();
+                let msm = if !new.changed {
+                    msm.clone()
+                } else if new.should.is_empty() || least(None, new.should.len(), required)? == new.min {
+                    None
+                } else {
+                    Some(json!(new.min))
+                };
                 let mut boost = *boost;
                 if boost != 1.0 && boost > 0.0 && boost.is_finite() {
                     if let (Some(m), Some(s)) = (all_scaled(&new.must, boost), all_scaled(&new.should, boost)) {
@@ -264,8 +390,122 @@ impl ShardCtx<'_> {
                     None => Ok(None),
                 }
             }
+            // a word named twice is one clause with twice the boost
+            Q::Match { .. } => {
+                let Some((mut terms, min)) = self.match_clauses(q)? else {
+                    return Ok(None);
+                };
+                let n = terms.len() as i64;
+                if (min > 1 && min < n) || !merge(&mut terms) {
+                    return Ok(None);
+                }
+                let (must, should) = if min > 1 { (terms, vec![]) } else { (vec![], terms) };
+                Ok(Some(Q::Bool {
+                    must,
+                    filter: vec![],
+                    should,
+                    must_not: vec![],
+                    msm: None,
+                    boost: 1.0,
+                }))
+            }
             _ => Ok(None),
         }
+    }
+
+    /// Puts the clauses of nested queries in the place of these.
+    fn pull_up(&self, form: &mut Form) -> EsResult<()> {
+        for c in std::mem::take(&mut form.must) {
+            match self.parts(&c)? {
+                Some(Parts::All(m, f, n)) => {
+                    form.must.extend(m);
+                    form.filter.extend(f);
+                    form.must_not.extend(n);
+                    form.changed = true;
+                }
+                _ => form.must.push(c),
+            }
+        }
+        if form.min > 1 {
+            return Ok(());
+        }
+        for c in std::mem::take(&mut form.should) {
+            match self.parts(&c)? {
+                Some(Parts::Any(v)) => {
+                    form.should.extend(v);
+                    form.changed = true;
+                }
+                _ => form.should.push(c),
+            }
+        }
+        Ok(())
+    }
+
+    /// An optional clause that is also a filter is a required one, which changes what its score is added to.
+    fn demanded(&self, form: &mut Form) -> EsResult<()> {
+        if form.filter.is_empty() {
+            return Ok(());
+        }
+        let mut filters = Vec::new();
+        for f in &form.filter {
+            self.filter_parts(f, &mut filters)?;
+        }
+        let is_filter = |c: &Q| {
+            filters
+                .iter()
+                .any(|f| same(f, c).is_some_and(|(_, boost)| boost == 1.0))
+        };
+        // any of several words, with nothing else to score, are optional clauses beside the filter
+        if let ([one], true) = (form.must.as_slice(), form.should.is_empty()) {
+            if let Some(Parts::Any(v)) = self.parts(one)? {
+                if v.len() > 1 && v.iter().any(is_filter) {
+                    (form.must, form.should, form.min, form.changed) = (vec![], v, 1, true);
+                }
+            }
+        }
+        if !form.should.iter().any(is_filter) {
+            return Ok(());
+        }
+        for c in std::mem::take(&mut form.should) {
+            if is_filter(&c) {
+                form.must.push(c);
+                form.min = (form.min - 1).max(0);
+            } else {
+                form.should.push(c);
+            }
+        }
+        form.changed = true;
+        Ok(())
+    }
+
+    /// The clauses that a filter demands, itself included, without boosts.
+    fn filter_parts(&self, q: &Q, out: &mut Vec<Q>) -> EsResult<()> {
+        let q = unboosted(&only(q));
+        match &q {
+            Q::ConstantScore { filter, .. } => return self.filter_parts(filter, out),
+            Q::Bool {
+                must,
+                filter,
+                should,
+                msm,
+                ..
+            } if !(must.is_empty() && filter.is_empty()) => {
+                if least(msm.as_ref(), should.len(), true)? == 0 {
+                    for c in must.iter().chain(filter) {
+                        self.filter_parts(c, out)?;
+                    }
+                    return Ok(());
+                }
+            }
+            Q::Match { .. } => match self.parts(&q)? {
+                Some(Parts::Any(mut v)) if v.len() == 1 => out.append(&mut v),
+                Some(Parts::All(v, ..)) => out.extend(v),
+                _ => {}
+            },
+            _ => {}
+        }
+        out.push(q);
+        Ok(())
     }
 
     /// The clauses a nested query is made of when Lucene pulls them up into the query around it: those of a `bool`
@@ -333,7 +573,11 @@ impl ShardCtx<'_> {
                     } if !boosted(q) && *boost == 1.0 => {
                         let bare = filter.is_empty() && must_not.is_empty();
                         if must.is_empty() && bare && !should.is_empty() {
-                            (least(msm.as_ref(), should.len(), false)? <= 1).then(|| Parts::Any(should.clone()))
+                            match should.as_slice() {
+                                [one] => Some(self.parts(one)?.unwrap_or_else(|| Parts::Any(vec![one.clone()]))),
+                                _ if least(msm.as_ref(), should.len(), false)? > 1 => None,
+                                _ => Some(Parts::Any(should.clone())),
+                            }
                         } else if let ([one], true, true) = (must.as_slice(), bare, should.is_empty()) {
                             Some(self.parts(one)?.unwrap_or_else(|| Parts::Any(vec![one.clone()])))
                         } else if should.is_empty() && !must.is_empty() {
@@ -346,57 +590,12 @@ impl ShardCtx<'_> {
                     one => Some(self.parts(one)?.unwrap_or_else(|| Parts::Any(vec![one.clone()]))),
                 }
             }
-            Q::Match {
-                field,
-                query,
-                and,
-                fuzz,
-                prefix_length,
-                max_expansions,
-                msm,
-                boost,
-                analyzer,
-                ..
-            } => {
-                let Some(f) = self.mapping.get(field).filter(|f| f.ty.is_text()) else {
-                    return Ok(None);
-                };
-                let an = self.search_analyzer(f, analyzer.as_deref())?;
-                let graph = self.query_graph(&an, query);
-                let n = graph.len();
-                if n == 0 || (n > 1 && *boost != 1.0) || graph.iter().any(|a| a.len() != 1 || a[0].len() != 1) {
-                    return Ok(None);
-                }
-                let min = if *and { n as i64 } else { least(msm.as_ref(), n, false)? };
-                let exact = matches!(fuzz, Fuzz::None | Fuzz::Fixed(0));
-                let terms = graph
-                    .into_iter()
-                    .map(|mut a| a.remove(0).remove(0))
-                    .map(|t| match exact {
-                        true => Q::Term {
-                            field: field.clone(),
-                            value: J::String(t),
-                            boost: *boost,
-                        },
-                        false => Q::Fuzzy {
-                            field: field.clone(),
-                            value: t,
-                            fuzz: fuzz.clone(),
-                            prefix_length: *prefix_length,
-                            max_expansions: *max_expansions,
-                            transpositions: true,
-                            boost: *boost,
-                        },
-                    })
-                    .collect();
-                if n == 1 || min <= 1 {
-                    Some(Parts::Any(terms))
-                } else if min >= n as i64 {
-                    Some(Parts::All(terms, vec![], vec![]))
-                } else {
-                    None
-                }
-            }
+            Q::Match { boost, .. } => match self.match_clauses(q)? {
+                Some((terms, _)) if terms.len() > 1 && *boost != 1.0 => None,
+                Some((terms, min)) if min <= 1 || terms.len() == 1 => Some(Parts::Any(terms)),
+                Some((terms, min)) if min >= terms.len() as i64 => Some(Parts::All(terms, vec![], vec![])),
+                _ => None,
+            },
             Q::BoolPrefix {
                 field,
                 query,
@@ -434,6 +633,58 @@ impl ShardCtx<'_> {
         })
     }
 
+    /// The words of a `match` as clauses, and how many of them must match; `None` when it is not made of single
+    /// words of a text field.
+    fn match_clauses(&self, q: &Q) -> EsResult<Option<(Vec<Q>, i64)>> {
+        let Q::Match {
+            field,
+            query,
+            and,
+            fuzz,
+            prefix_length,
+            max_expansions,
+            msm,
+            boost,
+            analyzer,
+            ..
+        } = q
+        else {
+            return Ok(None);
+        };
+        let Some(f) = self.mapping.get(field).filter(|f| f.ty.is_text()) else {
+            return Ok(None);
+        };
+        let an = self.search_analyzer(f, analyzer.as_deref())?;
+        let graph = self.query_graph(&an, query);
+        let n = graph.len();
+        if n == 0 || graph.iter().any(|a| a.len() != 1 || a[0].len() != 1) {
+            return Ok(None);
+        }
+        let min = if *and { n as i64 } else { least(msm.as_ref(), n, false)? };
+        let exact = matches!(fuzz, Fuzz::None | Fuzz::Fixed(0));
+        let terms = graph
+            .into_iter()
+            .map(|mut a| a.remove(0).remove(0))
+            .map(|t| match exact {
+                true => Q::Term {
+                    field: field.clone(),
+                    value: J::String(t),
+                    boost: *boost,
+                },
+                false => Q::Fuzzy {
+                    field: field.clone(),
+                    value: t,
+                    fuzz: fuzz.clone(),
+                    prefix_length: *prefix_length,
+                    max_expansions: *max_expansions,
+                    transpositions: true,
+                    boost: *boost,
+                },
+            })
+            .collect();
+        Ok(Some((terms, min)))
+    }
+
     /// The last word of a `match_bool_prefix`: a prefix, on a `search_as_you_type` field a term of its prefixes.
     pub(crate) fn last_prefix(&self, f: &crate::mapping::FieldDef, prefix: &str, boost: f32) -> Q {
         let field = format!("{}._index_prefix", f.source_path);
@@ -460,7 +711,16 @@ struct Form {
     filter: Vec<Q>,
     should: Vec<Q>,
     must_not: Vec<Q>,
+    /// how many of `should` must match
+    min: i64,
     changed: bool,
+}
+
+impl Form {
+    fn merge(&mut self) {
+        self.changed |= merge(&mut self.must);
+        self.changed |= self.min <= 1 && merge(&mut self.should);
+    }
 }
 
 /// Whether the compound query has a boost of its own (its clauses stay together).

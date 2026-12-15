@@ -30,6 +30,8 @@ pub enum Spot {
     Value,
     /// the last character of its value, an object
     End,
+    /// the start of its value, the key being the one right after that of a sibling
+    Beside,
 }
 
 pub type EsResult<T> = Result<T, EsError>;
@@ -195,6 +197,11 @@ impl EsError {
     /// The error is about the object at `path` as a whole: the parser stands at its closing brace.
     pub fn at_end(mut self, path: &[&str]) -> Self {
         self.at = Some(Box::new((path.join("\0"), Spot::End)));
+        self
+    }
+    /// The error is about the last key of `path`, which stands right after the value of the one before it.
+    pub fn at_beside(mut self, path: &[&str]) -> Self {
+        self.at = Some(Box::new((path.join("\0"), Spot::Beside)));
         self
     }
     /// The error with its place looked for inside the value of `outer`, when it is about `key` or something in
@@ -438,6 +445,10 @@ impl From<cdb_common::Error> for EsError {
 /// before it, joined with `\0`.
 pub fn position(body: &[u8], key: &str, spot: Spot) -> Option<(usize, usize)> {
     let (path, last) = key.rsplit_once('\0').unwrap_or(("", key));
+    if spot == Spot::Beside {
+        let target = beside(body, path, last)?;
+        return Some(line_col(body, target));
+    }
     let mut parts = path.split('\0').filter(|k| !k.is_empty());
     let from = parts.try_fold(0, |from, k| Some(key_at(body, from, k)?.1))?;
     let (at, start) = key_at(body, from, last)?;
@@ -445,11 +456,44 @@ pub fn position(body: &[u8], key: &str, spot: Spot) -> Option<(usize, usize)> {
         Spot::Key => at,
         Spot::Value => start,
         Spot::End => start + value_text(&body[from..], last)?.len().checked_sub(1)?,
+        Spot::Beside => return None,
     };
+    Some(line_col(body, target))
+}
+
+/// Where the value of `last` is in the first object `outer` that has the key `first` and then `last` (`path` is the
+/// two joined with `\0`), or in the first one that starts with `last` (`path` is `outer` alone).
+fn beside(body: &[u8], path: &str, last: &str) -> Option<usize> {
+    let blanks = |i: usize| i + body[i..].iter().take_while(|b| b.is_ascii_whitespace()).count();
+    let (outer, first) = path.split_once('\0').unwrap_or((path, ""));
+    let mut from = 0;
+    loop {
+        from = key_at(body, from, outer)?.1;
+        if first.is_empty() {
+            match key_at(body, from, last) {
+                Some((at, value)) if body[from] == b'{' && at == blanks(from + 1) => return Some(value),
+                _ => continue,
+            }
+        }
+        let Some((_, start)) = key_at(body, from, first) else {
+            continue;
+        };
+        let mut values = serde_json::Deserializer::from_slice(&body[start..]).into_iter::<serde::de::IgnoredAny>();
+        values.next()?.ok()?;
+        let after = start + values.byte_offset();
+        let next = blanks(after);
+        match key_at(body, after, last) {
+            Some((at, value)) if body[next] == b',' && at == blanks(next + 1) => return Some(value),
+            _ => {}
+        }
+    }
+}
+
+fn line_col(body: &[u8], target: usize) -> (usize, usize) {
     let before = &body[..target];
     let line = 1 + before.iter().filter(|b| **b == b'\n').count();
     let col = 1 + target - before.iter().rposition(|b| *b == b'\n').map_or(0, |p| p + 1);
-    Some((line, col))
+    (line, col)
 }
 
 /// The text of the value of the first `"key":` of a JSON document, as it is written there.
@@ -512,6 +556,11 @@ mod tests {
         assert_eq!(position(body, "\u{1F600}", Spot::Value), Some((2, 29)));
         assert_eq!(position(body, "x", Spot::Value), None);
         assert_eq!(position(b"{\"a", "a", Spot::Value), None);
+        let body = br#"{"prefix": {"a": {"boost": 1}}, "x": {"prefix": {"a": {"boost": 1} , "boost": 2}}}"#;
+        assert_eq!(position(body, "prefix\0a\0boost", Spot::Beside), Some((1, 79)));
+        assert_eq!(position(body, "prefix\0b\0boost", Spot::Beside), None);
+        assert_eq!(position(body, "prefix\0boost", Spot::Beside), None);
+        assert_eq!(position(body, "x\0prefix", Spot::Beside), Some((1, 48)));
         // (as Elasticsearch 9.5.7 placed `pre_tags are set but post_tags are not set`)
         let body = br#"{"_source": false, "query": {"match": {"t": "smile"}}, "highlight": {"pre_tags": ["<\ud83d\ude00>"], "fields": {"t": {}}}}"#;
         assert_eq!(position(body, "highlight", Spot::End), Some((1, 121)));
