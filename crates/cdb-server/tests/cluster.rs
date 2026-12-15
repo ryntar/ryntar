@@ -205,6 +205,12 @@ fn a_filtered_alias_hides_its_documents_on_every_node() {
             got.sort();
             assert_eq!(got, SEEN, "{body}");
         }
+        // an id that looks like one of the cluster is judged as such; one Elasticsearch could not read is refused
+        // as it refuses it
+        let (_, r) = c.try_call(n, "POST", "/_search/scroll", r#"{"scroll_id":"cdbS00"}"#).unwrap();
+        assert_ne!(r["error"]["reason"], json!("Cannot parse scroll id"), "{r}");
+        let (status, r) = c.try_call(n, "POST", "/_search/scroll", r#"{"scroll_id":"abc"}"#).unwrap();
+        assert_eq!((status, &r["error"]["reason"]), (400, &json!("Cannot parse scroll id")), "{r}");
         let pit = c.call(n, "POST", &format!("/{a}/_pit?keep_alive=1m"), "")["id"].clone();
         for more in [json!({}), json!({"query": {"match_all": {}}})] {
             let mut b = more.clone();

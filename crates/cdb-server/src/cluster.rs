@@ -4204,6 +4204,15 @@ fn encode_cursor(last: Option<&Cand>) -> J {
         .map_or(J::Null, |b| J::String(hex(&b)))
 }
 
+/// The error of Elasticsearch for a scroll id that is not one of a cluster (`cdbS`, sealed) and that it could
+/// not read either; one of a cluster that does not open (another caller's, made up) stays unknown: 404.
+fn unreadable_scroll(id: &str) -> Option<EsError> {
+    if id.starts_with("cdbS") {
+        return None;
+    }
+    crate::api::scroll_id_unreadable(id)
+}
+
 fn decode_scroll(id: &str) -> EsResult<J> {
     let raw = crate::scope::unseal(id)
         .and_then(|i| i.strip_prefix("cdbS"))
@@ -4233,7 +4242,7 @@ fn scroll(n: &Node, req: &Request, path_id: Option<&str>) -> EsResult<Response> 
                 "Validation Failed: 1: scrollId is missing;",
             )
         })?;
-    let st = decode_scroll(&raw).map_err(|e| crate::api::scroll_id_unreadable(&raw).unwrap_or(e))?;
+    let st = decode_scroll(&raw).map_err(|e| unreadable_scroll(&raw).unwrap_or(e))?;
     let shards = decode_rs(&st["ctx"]);
     let mut body = st["body"].clone();
     let params: Vec<(String, String)> = serde_json::from_value(st["params"].clone()).unwrap_or_default();
@@ -4282,7 +4291,7 @@ fn clear_scroll(n: &Node, req: &Request, path_id: Option<&str>) -> EsResult<Resp
     let ids = crate::api::clear_scroll_ids(req, path_id)?;
     for id in &ids {
         if id != "_all" && decode_scroll(id).is_err() {
-            if let Some(e) = crate::api::scroll_id_unreadable(id) {
+            if let Some(e) = unreadable_scroll(id) {
                 return Err(e);
             }
         }
