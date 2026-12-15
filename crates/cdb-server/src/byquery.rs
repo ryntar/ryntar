@@ -107,12 +107,13 @@ fn response(t0: Instant, s: Stats, action: &str) -> EsResult<Response> {
     });
     if let Some(o) = body.as_object_mut() {
         match action {
+            // (`shift_remove` keeps the order of the keys; `remove` would move `failures` up)
             "delete" => {
-                o.remove("updated");
-                o.remove("created");
+                o.shift_remove("updated");
+                o.shift_remove("created");
             }
             "update" => {
-                o.remove("created");
+                o.shift_remove("created");
             }
             _ => {}
         }

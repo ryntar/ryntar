@@ -250,14 +250,33 @@ pub fn validate(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<Re
         }
         ok(out)
     };
+    // (a body or a query of the wrong shape is answered without shards, as Elasticsearch answers it; the
+    // recordings show these cases only)
+    let unread = |e: EsError| -> EsResult<Response> {
+        let shape = e.reason.contains("malformed") || e.reason.starts_with("Expected [START_OBJECT]");
+        if e.typ != "parsing_exception" || !shape {
+            return failed(format!("{}: {}", e.typ, e.reason));
+        }
+        let mut out = json!({"valid": false});
+        if explain {
+            out["error"] = J::String(format!("{}: {}", e.typ, e.reason));
+        }
+        ok(out)
+    };
     let body = match srv.search_body(req) {
         Ok(b) => b,
-        Err(e) => return failed(format!("{}: {}", e.typ, e.reason)),
+        Err(e) => return unread(e),
     };
-    let query = body.get("query").cloned().unwrap_or(json!({"match_all": {}}));
+    let query = match body.get("query") {
+        None => json!({"match_all": {}}),
+        Some(q) if !q.is_object() => {
+            return unread(EsError::parsing("query malformed, must start with start_object"))
+        }
+        Some(q) => q.clone(),
+    };
     let parsed = match crate::query::parse(&query) {
         Ok(q) => q,
-        Err(e) => return failed(format!("{}: {}", e.typ, e.reason)),
+        Err(e) => return unread(e),
     };
     // values are checked against the mappings by running the query for no hits
     let path = match index {
