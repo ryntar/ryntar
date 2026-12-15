@@ -7,7 +7,7 @@ by changing only the address.
 ## Quick start
 
 ```bash
-docker run -p 9200:9200 -v ryntar-data:/data ryntar/ryntar:1.0.0
+docker run -p 9200:9200 -v ryntar-data:/data ryntar/ryntar:1.1.0
 curl -s localhost:9200/
 ```
 
@@ -20,7 +20,7 @@ Images for linux/amd64 and linux/arm64, about 31 MB to download.
 Rally, seven tracks (geonames, pmc, http_logs, nested, geopoint, dense_vector, nyc_taxis), both engines on the same
 machine on the same day with a 4 GB memory limit, Elasticsearch 9.5.7: of 157 operations 143 have p50, p90 and
 throughput not worse than Elasticsearch, 3 are worse; median search p50 1.84 ms against 5.08 ms. Details and the
-operations that do not pass: [release notes for 1.0.0](https://github.com/ryntar/ryntar/releases/tag/v1.0.0).
+operations that do not pass: [release notes for 1.1.0](https://github.com/ryntar/ryntar/releases/tag/v1.1.0).
 
 ## ryntar-server from source
 
