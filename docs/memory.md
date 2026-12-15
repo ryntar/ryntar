@@ -1,0 +1,74 @@
+# Memory: what a server needs, measured
+
+The server keeps under the memory of its container (or machine) with the default settings. It does not rely on
+`--memory-limit` alone for this. It measures the process, and when memory runs short it makes writes wait, refuses
+them with 429 after 30 s, and refuses heavy searches with 429 `circuit_breaking_exception`. A document answered
+with success is never lost. See ADR-0044.
+
+`scripts/small_memory.py` runs the scenarios below in containers of a given size and prints this table. Run it
+before a release on an otherwise idle machine:
+
+    scripts/small_memory.py --binary target/release/ryntar-server --memory 256,512 --cpus 1
+
+## Minimum memory per scenario
+
+The memory is the container's limit with no swap, and the server runs with its defaults. Measured on 2026-12-15
+(Mac, OrbStack, arm64), 1 CPU unless noted. 5a0d7cc is the change; de510b5 is the server before it. "refused" means
+some heavy searches got 429 at their end; no bulk was ever refused and no document was lost.
+
+| scenario | before (de510b5) | after (5a0d7cc) |
+|---|---|---|
+| `load`: 500,000 geonames docs, 1 client, bulks of 1,000, force merge, searches | 768 MB | 128 MB (refused); 512 MB ok |
+| `clients4`: the same from 4 clients | above 512 MB | 256 MB (refused); 512 MB ok |
+| `clients4` on 4 CPUs | above 512 MB | 256 MB (refused); 512 MB ok |
+| `bulk10mb`: bulks of 10 MB, 2 clients | above 1024 MB | 256 MB (refused); 1024 MB ok |
+| `wide`: 20,000 docs of 400 fields | above 512 MB | 256 MB ok |
+| `aggs`: `load` while 2 clients run terms aggregations with sub-aggregations and a sort over all docs | above 1024 MB | 256 MB (refused); 1024 MB ok |
+| `indices20`: 500,000 docs into 20 indices at once | above 512 MB | 256 MB ok |
+| `vectors`: 100,000 int8_hnsw vectors of 96 dims, kNN | 512 MB | 256 MB ok |
+| `big`: ten times the memory in docs, then a force merge to one segment | above 1024 MB | 256 MB (refused), three runs out of three |
+
+The heavy searches that get 429 are a terms aggregation over 500,000 docs with 1,000 buckets and three
+sub-aggregations, and a sort of all docs by two fields. These need more memory than the container has. In 512 MB
+they only fail while a load runs beside them; with 1 GB they all pass.
+
+Peak memory (anonymous / resident, MB) of the final runs:
+
+| scenario | 256 MB: load | merge | search | 512 MB: load | merge | search |
+|---|---|---|---|---|---|---|
+| load | 175/194 | 158/191 | 191/203 | 255/265 | 182/247 | 415/432 |
+| clients4 | 193/209 | 154/193 | 195/205 | 311/347 | 262/313 | 416/433 |
+| bulk10mb | 218/229 | 168/185 | 198/209 | 350/362 | 273/313 | 427/444 |
+| wide | 175/196 | 116/160 | - | 284/315 | 203/321 | - |
+| aggs | 223/236 | 151/187 | 188/198 | 421/438 | 226/292 | 425/442 |
+| indices20 | 179/197 | 156/175 | - | 285/298 | 249/283 | - |
+| vectors | 153/163 | 138/149 | 77/96 | 137/147 | 213/224 | - |
+| big | 247/249 | 216/234 | 208/216 | 453/499 | 423/439 | 426/427 |
+
+(`big` at 512 MB comes from a build of the same changes before the rebase onto the library split.)
+
+Below 256 MB the server logs a warning at start and makes no promise. A 128 MB container still finished `load`
+(force merge 67 s instead of 1.4 s).
+
+## Where the memory went
+
+* Memory counted by `--memory-limit` (caches, part of a search) was less than half of what the process held.
+* The rest was the following:
+  * keyword columns decoded to strings during merges (800 of 1,156 MB in one merge);
+  * parsed bulk documents, several times the size of their JSON;
+  * term maps and sorters of segment builds;
+  * aggregation buckets and the copy made of them for the request cache;
+  * freed memory the allocator had not yet returned;
+  * 90 to 170 MB of transparent huge pages, charged to the container but not shown as resident.
+* Page cache did not matter: the kernel reclaimed it. A volume or the container's own layer as data directory made
+  no difference.
+
+## At normal memory
+
+A 2.5 GB container with `--memory-limit 1500MB` uses the full sizes, as before. A geonames load (11.4 million docs,
+2 clients), 3+3 interleaved runs on the Mac:
+
+| | time (s) | server CPU (s) | peak RSS (MB) |
+|---|---|---|---|
+| before | 89.7, 88.9, 91.0 | 177.0, 175.6, 180.0 | 1660, 1605, 1613 |
+| after | 88.0, 92.1, 88.8 | 173.7, 182.1, 175.6 | 1457, 1358, 1439 |

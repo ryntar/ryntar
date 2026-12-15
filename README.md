@@ -37,6 +37,9 @@ es, _ := elasticsearch.NewClient(elasticsearch.Config{Addresses: []string{"http:
 ```
 
 Any Elasticsearch client works the same way (Python, Java, JavaScript, curl).
+
+Memory: the server stays within its container's memory from 256 MB on; below that it starts with a warning.
+Measured minimum per workload and how to check it: [docs/memory.md](docs/memory.md).
 What is supported and how it differs from Elasticsearch: [docs/compatibility.md](docs/compatibility.md).
 
 ## Inside another program
