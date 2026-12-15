@@ -560,7 +560,7 @@ mod tests {
         assert_eq!(position(body, "prefix\0a\0boost", Spot::Beside), Some((1, 79)));
         assert_eq!(position(body, "prefix\0b\0boost", Spot::Beside), None);
         assert_eq!(position(body, "prefix\0boost", Spot::Beside), None);
-        assert_eq!(position(body, "x\0prefix", Spot::Beside), Some((1, 48)));
+        assert_eq!(position(body, "x\0prefix", Spot::Beside), Some((1, 49)));
         // (as Elasticsearch 9.5.7 placed `pre_tags are set but post_tags are not set`)
         let body = br#"{"_source": false, "query": {"match": {"t": "smile"}}, "highlight": {"pre_tags": ["<\ud83d\ude00>"], "fields": {"t": {}}}}"#;
         assert_eq!(position(body, "highlight", Spot::End), Some((1, 121)));

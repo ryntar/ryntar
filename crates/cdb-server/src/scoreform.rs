@@ -395,6 +395,8 @@ impl ShardCtx<'_> {
                 let Some((mut terms, min)) = self.match_clauses(q)? else {
                     return Ok(None);
                 };
+                // (the limit counts the words as written)
+                crate::query::limits::check_clauses(terms.len())?;
                 let n = terms.len() as i64;
                 if (min > 1 && min < n) || !merge(&mut terms) {
                     return Ok(None);
